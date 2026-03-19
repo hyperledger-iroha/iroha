@@ -148,7 +148,9 @@ const NETWORK_PERMIT_STALE_TTL: Duration = Duration::from_secs(60 * 60 * 12);
 // Keep test-network parallelism conservative; DA/RBC-heavy suites are resource intensive.
 const DEFAULT_NETWORK_PARALLELISM_PEERS: usize = 64;
 const TEST_CONCURRENCY_OVERSUBSCRIPTION: usize = 2;
-const TEST_CONCURRENCY_MIN_THREADS: usize = 4;
+// Keep per-peer worker defaults modest on smaller hosts. For 4-peer localnets, forcing each peer
+// to reserve four scheduler/Rayon/pipeline workers can starve one peer during bootstrap.
+const TEST_CONCURRENCY_MIN_THREADS: usize = 2;
 const PERMISSIONED_BLS_DOMAIN: &str = "bls-iroha2:permissioned-sumeragi:v1";
 const NPOS_BLS_DOMAIN: &str = "bls-iroha2:npos-sumeragi:v1";
 const PIPELINE_SIDECARS_DATA_FILE: &str = "sidecars.norito";
