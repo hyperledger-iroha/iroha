@@ -2,7 +2,7 @@
 
 use std::{fmt, str::FromStr, string::String, vec::Vec};
 
-use iroha_crypto::{PolicyCommitment, PublicKey, Signature, SignatureOf};
+use iroha_crypto::{Hash, PolicyCommitment, PublicKey, Signature, SignatureOf};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 
@@ -56,6 +56,11 @@ pub enum IdentifierNormalization {
 
 impl IdentifierNormalization {
     /// Canonicalize an external identifier string according to this mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentifierNormalizationError`] when the trimmed input is empty or when the
+    /// selected normalization mode rejects the supplied format.
     pub fn normalize(self, raw: &str) -> Result<String, IdentifierNormalizationError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -182,6 +187,8 @@ pub struct IdentifierClaimRecord {
     pub policy_id: IdentifierPolicyId,
     /// Bound opaque identifier.
     pub opaque_id: OpaqueAccountId,
+    /// Hidden-function receipt hash that produced the opaque identifier.
+    pub receipt_hash: Hash,
     /// UAID that owns the identifier claim.
     pub uaid: UniversalAccountId,
     /// Canonical account currently bound to the UAID.
@@ -205,6 +212,8 @@ pub struct IdentifierResolutionReceipt {
     pub policy_id: IdentifierPolicyId,
     /// Opaque identifier derived by the hidden-function resolver.
     pub opaque_id: OpaqueAccountId,
+    /// Hidden-function receipt hash covering the evaluation transcript.
+    pub receipt_hash: Hash,
     /// UAID reached by the opaque identifier.
     pub uaid: UniversalAccountId,
     /// Canonical account currently bound to the UAID.
@@ -230,6 +239,8 @@ pub struct IdentifierResolutionReceiptPayload {
     pub policy_id: IdentifierPolicyId,
     /// Opaque identifier derived by the hidden-function resolver.
     pub opaque_id: OpaqueAccountId,
+    /// Hidden-function receipt hash covering the evaluation transcript.
+    pub receipt_hash: Hash,
     /// UAID reached by the opaque identifier.
     pub uaid: UniversalAccountId,
     /// Canonical account currently bound to the UAID.
@@ -249,11 +260,20 @@ impl IdentifierResolutionReceipt {
         IdentifierResolutionReceiptPayload {
             policy_id: self.policy_id.clone(),
             opaque_id: self.opaque_id,
+            receipt_hash: self.receipt_hash,
             uaid: self.uaid,
             account_id: self.account_id.clone(),
             resolved_at_ms: self.resolved_at_ms,
             expires_at_ms: self.expires_at_ms,
         }
+    }
+
+    /// Encode the canonical signed payload bytes used by resolver signatures.
+    ///
+    /// # Errors
+    /// Returns the underlying Norito encoding error when the payload cannot be encoded.
+    pub fn payload_bytes(&self) -> Result<Vec<u8>, norito::core::Error> {
+        norito::to_bytes(&self.payload())
     }
 
     /// Verify the receipt signature against the provided public key.
@@ -273,33 +293,6 @@ pub mod prelude {
         IdentifierPolicy, IdentifierPolicyId, IdentifierPolicyIdParseError,
         IdentifierResolutionReceipt, IdentifierResolutionReceiptPayload,
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identifier_policy_id_roundtrip() {
-        let id: IdentifierPolicyId = "phone#retail".parse().expect("valid policy id");
-        assert_eq!(id.to_string(), "phone#retail");
-    }
-
-    #[test]
-    fn phone_normalization_strips_formatting() {
-        let normalized = IdentifierNormalization::PhoneE164
-            .normalize(" +1 (555) 123-4567 ")
-            .expect("phone should normalize");
-        assert_eq!(normalized, "+15551234567");
-    }
-
-    #[test]
-    fn email_normalization_lowercases_and_trims() {
-        let normalized = IdentifierNormalization::EmailAddress
-            .normalize(" Alice.Example@Example.COM ")
-            .expect("email should normalize");
-        assert_eq!(normalized, "alice.example@example.com");
-    }
 }
 
 fn normalize_phone_e164(raw: &str) -> Result<String, IdentifierNormalizationError> {
@@ -349,4 +342,31 @@ fn normalize_account_number(raw: &str) -> Result<String, IdentifierNormalization
         ));
     }
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_policy_id_roundtrip() {
+        let id: IdentifierPolicyId = "phone#retail".parse().expect("valid policy id");
+        assert_eq!(id.to_string(), "phone#retail");
+    }
+
+    #[test]
+    fn phone_normalization_strips_formatting() {
+        let normalized = IdentifierNormalization::PhoneE164
+            .normalize(" +1 (555) 123-4567 ")
+            .expect("phone should normalize");
+        assert_eq!(normalized, "+15551234567");
+    }
+
+    #[test]
+    fn email_normalization_lowercases_and_trims() {
+        let normalized = IdentifierNormalization::EmailAddress
+            .normalize(" Alice.Example@Example.COM ")
+            .expect("email should normalize");
+        assert_eq!(normalized, "alice.example@example.com");
+    }
 }

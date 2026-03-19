@@ -4476,6 +4476,68 @@ fn derive_identifier_request_draft(
 }
 
 #[cfg(feature = "app_api")]
+fn identifier_policy_summary_dto(
+    policy: &iroha_data_model::identifier::IdentifierPolicy,
+) -> routing::IdentifierPolicySummaryDto {
+    let public_parameters = identifier_resolution::decode_bfv_public_parameters(policy).ok();
+    routing::IdentifierPolicySummaryDto {
+        policy_id: policy.id.to_string(),
+        owner: policy.owner.to_string(),
+        active: policy.active,
+        normalization: identifier_normalization_label(policy.normalization).to_owned(),
+        resolver_public_key: policy.resolver_public_key.to_string(),
+        backend: policy.commitment.backend.as_str().to_owned(),
+        input_encryption: public_parameters.as_ref().map(|_| "bfv-v1".to_owned()),
+        input_encryption_public_parameters: public_parameters
+            .as_ref()
+            .and_then(|value| norito::to_bytes(value).ok())
+            .map(hex::encode_upper),
+        input_encryption_public_parameters_decoded: public_parameters,
+        note: policy.note.clone(),
+    }
+}
+
+#[cfg(feature = "app_api")]
+fn identifier_receipt_response(
+    receipt: &iroha_data_model::identifier::IdentifierResolutionReceipt,
+    backend: &str,
+) -> Result<routing::IdentifierResolveResponseDto, Error> {
+    let signature_payload = receipt.payload();
+    let signature_payload_hex = receipt
+        .payload_bytes()
+        .map(hex::encode_upper)
+        .map_err(|err| identifier_internal_error(err.to_string()))?;
+    Ok(routing::IdentifierResolveResponseDto {
+        policy_id: receipt.policy_id.to_string(),
+        opaque_id: receipt.opaque_id.to_string(),
+        receipt_hash: receipt.receipt_hash.to_string(),
+        uaid: receipt.uaid.to_string(),
+        account_id: receipt.account_id.to_string(),
+        resolved_at_ms: receipt.resolved_at_ms,
+        expires_at_ms: receipt.expires_at_ms,
+        backend: backend.to_owned(),
+        signature: hex::encode_upper(receipt.signature.payload()),
+        signature_payload_hex,
+        signature_payload,
+    })
+}
+
+#[cfg(feature = "app_api")]
+fn identifier_claim_lookup_response(
+    claim: &iroha_data_model::identifier::IdentifierClaimRecord,
+) -> routing::IdentifierClaimLookupResponseDto {
+    routing::IdentifierClaimLookupResponseDto {
+        policy_id: claim.policy_id.to_string(),
+        opaque_id: claim.opaque_id.to_string(),
+        receipt_hash: claim.receipt_hash.to_string(),
+        uaid: claim.uaid.to_string(),
+        account_id: claim.account_id.to_string(),
+        verified_at_ms: claim.verified_at_ms,
+        expires_at_ms: claim.expires_at_ms,
+    }
+}
+
+#[cfg(feature = "app_api")]
 fn parse_domain_id(raw: &str) -> Result<DomainId, Error> {
     raw.parse::<DomainId>()
         .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))
@@ -13473,23 +13535,7 @@ async fn handler_identifier_policies(
     let world = app.state.world_view();
     let items = world
         .identifier_policies_iter()
-        .map(|policy| routing::IdentifierPolicySummaryDto {
-            policy_id: policy.id.to_string(),
-            owner: policy.owner.to_string(),
-            active: policy.active,
-            normalization: identifier_normalization_label(policy.normalization).to_owned(),
-            resolver_public_key: policy.resolver_public_key.to_string(),
-            backend: policy.commitment.backend.as_str().to_owned(),
-            input_encryption: identifier_resolution::decode_bfv_public_parameters(policy)
-                .ok()
-                .map(|_| "bfv-v1".to_owned()),
-            input_encryption_public_parameters:
-                identifier_resolution::decode_bfv_public_parameters(policy)
-                    .ok()
-                    .and_then(|public_parameters| norito::to_bytes(&public_parameters).ok())
-                    .map(hex::encode_upper),
-            note: policy.note.clone(),
-        })
+        .map(identifier_policy_summary_dto)
         .collect::<Vec<_>>();
     json_ok(routing::IdentifierPolicyListDto {
         total: u64::try_from(items.len()).unwrap_or(u64::MAX),
@@ -13539,17 +13585,10 @@ async fn handler_identifier_resolve(
                 err.to_string(),
             ))
         })?;
-
-    json_ok(routing::IdentifierResolveResponseDto {
-        policy_id: policy.id.to_string(),
-        opaque_id: receipt.opaque_id.to_string(),
-        uaid: receipt.uaid.to_string(),
-        account_id: receipt.account_id.to_string(),
-        resolved_at_ms: receipt.resolved_at_ms,
-        expires_at_ms: receipt.expires_at_ms,
-        backend: draft.backend.as_str().to_owned(),
-        signature: hex::encode_upper(receipt.signature.payload()),
-    })
+    json_ok(identifier_receipt_response(
+        &receipt,
+        draft.backend.as_str(),
+    )?)
 }
 
 #[cfg(feature = "app_api")]
@@ -13602,17 +13641,33 @@ async fn handler_identifier_claim_receipt(
                 err.to_string(),
             ))
         })?;
+    json_ok(identifier_receipt_response(
+        &receipt,
+        draft.backend.as_str(),
+    )?)
+}
 
-    json_ok(routing::IdentifierResolveResponseDto {
-        policy_id: policy.id.to_string(),
-        opaque_id: receipt.opaque_id.to_string(),
-        uaid: receipt.uaid.to_string(),
-        account_id: receipt.account_id.to_string(),
-        resolved_at_ms: receipt.resolved_at_ms,
-        expires_at_ms: receipt.expires_at_ms,
-        backend: draft.backend.as_str().to_owned(),
-        signature: hex::encode_upper(receipt.signature.payload()),
-    })
+#[cfg(feature = "app_api")]
+async fn handler_identifier_receipt_lookup(
+    State(app): State<SharedAppState>,
+    headers: axum::http::HeaderMap,
+    AxPath(receipt_hash_literal): AxPath<String>,
+) -> Result<AxResponse, Error> {
+    check_access(
+        &app,
+        &headers,
+        None,
+        "v1/identifiers/receipts/{receipt_hash}",
+    )
+    .await?;
+    let receipt_hash = Hash::from_str(receipt_hash_literal.trim()).map_err(|err| {
+        identifier_conversion_error(format!("invalid identifier receipt hash: {err}"))
+    })?;
+    let world = app.state.world_view();
+    let Some(claim) = world.resolve_identifier_claim_by_receipt_hash(&receipt_hash) else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    json_ok(identifier_claim_lookup_response(&claim))
 }
 
 fn normalise_alias(input: &str) -> String {
@@ -15254,6 +15309,10 @@ impl Torii {
                 .route(
                     "/v1/accounts/{account_id}/identifiers/claim-receipt",
                     post(handler_identifier_claim_receipt),
+                )
+                .route(
+                    "/v1/identifiers/receipts/{receipt_hash}",
+                    get(handler_identifier_receipt_lookup),
                 )
                 .route("/v1/identifiers/resolve", post(handler_identifier_resolve))
                 // Repo agreements listing
@@ -22020,8 +22079,8 @@ mod tests {
     use http_body_util::BodyExt as _;
     use iroha_config::parameters::actual;
     use iroha_crypto::{
-        BfvParameters, Hash, KeyPair, SignatureOf, bfv_affine_policy_commitment,
-        derive_identifier_key_material_from_seed, encrypt_identifier_from_seed,
+        BfvIdentifierPublicParameters, BfvParameters, BfvPublicKey, Hash, KeyPair, SignatureOf,
+        bfv_affine_policy_commitment, derive_identifier_key_material_from_seed,
     };
     use iroha_data_model::{
         ChainId, Registrable, ValidationFail,
@@ -22113,6 +22172,63 @@ mod tests {
             plaintext_modulus: 256,
             decomposition_base_log: 12,
         }
+    }
+
+    fn shared_sdk_identifier_bfv_public_parameters(
+        policy_id: &IdentifierPolicyId,
+    ) -> BfvIdentifierPublicParameters {
+        let parameters = BfvParameters {
+            polynomial_degree: 8,
+            ciphertext_modulus: 16_777_216,
+            plaintext_modulus: 256,
+            decomposition_base_log: 12,
+        };
+        let expected = BfvIdentifierPublicParameters {
+            parameters,
+            public_key: BfvPublicKey {
+                a: vec![
+                    3_503_246, 2_379_264, 12_091_019, 30_169, 15_804_162, 8_155_629, 2_418_997,
+                    3_003_107,
+                ],
+                b: vec![
+                    11_472_226, 15_791_131, 10_301_391, 6_321_610, 502_045, 1_948_157, 5_332_249,
+                    12_641_494,
+                ],
+            },
+            max_input_bytes: 3,
+        };
+        let (derived, _, _) = derive_identifier_key_material_from_seed(
+            &expected.parameters,
+            expected.max_input_bytes,
+            b"resolver-secret",
+            &policy_id.to_string().into_bytes(),
+        )
+        .expect("derive shared SDK BFV public parameters");
+        assert_eq!(
+            derived, expected,
+            "shared SDK BFV fixture drifted from the Rust key-derivation path"
+        );
+        expected
+    }
+
+    fn sample_identifier_policy_with_public_parameters(
+        owner: &AccountId,
+        signer: &KeyPair,
+        policy_id: &IdentifierPolicyId,
+        normalization: IdentifierNormalization,
+        public_parameters: &BfvIdentifierPublicParameters,
+    ) -> IdentifierPolicy {
+        IdentifierPolicy::new(
+            policy_id.clone(),
+            owner.clone(),
+            normalization,
+            bfv_affine_policy_commitment(
+                b"resolver-secret",
+                norito::to_bytes(public_parameters).expect("encode BFV parameters"),
+            )
+            .expect("policy commitment"),
+            signer.public_key().clone(),
+        )
     }
 
     fn seed_proof_record_at_height(
@@ -22722,6 +22838,7 @@ mod tests {
             norito::json::from_slice(&body).expect("json decode");
         assert_eq!(dto.policy_id, policy_id.to_string());
         assert_eq!(dto.opaque_id, draft.opaque_id.to_string());
+        assert_eq!(dto.receipt_hash, draft.receipt_hash.to_string());
         assert_eq!(dto.uaid, uaid.to_string());
         assert_eq!(dto.account_id, authority.to_string());
         assert_eq!(dto.backend, "bfv-affine-sha3-256-v1");
@@ -22729,6 +22846,18 @@ mod tests {
             !dto.signature.is_empty(),
             "resolve responses should carry a signed receipt"
         );
+        assert!(
+            !dto.signature_payload_hex.is_empty(),
+            "resolve responses should expose the signed payload bytes"
+        );
+        assert_eq!(dto.signature_payload.policy_id.to_string(), dto.policy_id);
+        assert_eq!(dto.signature_payload.opaque_id.to_string(), dto.opaque_id);
+        assert_eq!(
+            dto.signature_payload.receipt_hash.to_string(),
+            dto.receipt_hash
+        );
+        assert_eq!(dto.signature_payload.uaid.to_string(), dto.uaid);
+        assert_eq!(dto.signature_payload.account_id.to_string(), dto.account_id);
     }
 
     #[cfg(feature = "app_api")]
@@ -22743,9 +22872,16 @@ mod tests {
         let world = World::with([Domain::new(domain_id).build(&authority)], [account], []);
         let mut app = mk_app_state_for_tests_with_world(world);
 
-        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
+        let policy_id: IdentifierPolicyId = "string#retail".parse().expect("policy id");
         let signer = KeyPair::random();
-        let policy = sample_identifier_policy(&authority, &signer, &policy_id);
+        let public_parameters = shared_sdk_identifier_bfv_public_parameters(&policy_id);
+        let policy = sample_identifier_policy_with_public_parameters(
+            &authority,
+            &signer,
+            &policy_id,
+            IdentifierNormalization::Exact,
+            &public_parameters,
+        );
         let resolver = Arc::new(identifier_resolution::IdentifierResolutionService::new());
         resolver.register_policy_runtime(
             policy_id.clone(),
@@ -22757,7 +22893,7 @@ mod tests {
             .expect("unique app")
             .identifier_resolver = Some(resolver.clone());
 
-        let input = "+15551234567";
+        let input = "ab";
         let draft = resolver.derive(&policy, input).expect("derive opaque id");
         let receipt = resolver
             .issue_claim_receipt(&policy, &draft, uaid, authority.clone())
@@ -22784,17 +22920,41 @@ mod tests {
         tx.apply();
         block.commit().expect("commit block");
 
-        let public_parameters =
-            identifier_resolution::decode_bfv_public_parameters(&policy).expect("decode params");
-        let encrypted_input = encrypt_identifier_from_seed(
-            &public_parameters,
-            b"+15551234567",
-            b"identifier-resolve-encrypted-request",
+        let encrypted_input = concat!(
+            "4e525430000035a9bf76d68dbb0c35a9bf76d68dbb0c00b0040000000000007f6fd892e2754925",
+            "00a804000000000000040000000000000020010000000000008800000000000000080000000000",
+            "000008000000000000002bab6f00000000000800000000000000440e930000000000080000000000",
+            "00005b2502000000000008000000000000004a671400000000000800000000000000bc3e26000000",
+            "00000800000000000000413d86000000000008000000000000005619f80000000000080000000000",
+            "0000bd73fa0000000000880000000000000008000000000000000800000000000000ee8843000000",
+            "00000800000000000000dd21b100000000000800000000000000fe7c520000000000080000000000",
+            "00001639a5000000000008000000000000006a979d00000000000800000000000000ddd443000000",
+            "0000080000000000000051086700000000000800000000000000ef13ae0000000000200100000000",
+            "0000880000000000000008000000000000000800000000000000776dc80000000000080000000000",
+            "000093060d0000000000080000000000000033077500000000000800000000000000ddc419000000",
+            "0000080000000000000062ea230000000000080000000000000056ef0b0000000000080000000000",
+            "0000ab52d500000000000800000000000000e9457c00000000008800000000000000080000000000",
+            "00000800000000000000f2214200000000000800000000000000c9edcf0000000000080000000000",
+            "00001dfb5a00000000000800000000000000d16e640000000000080000000000000016ec0f000000",
+            "000008000000000000003dee83000000000008000000000000006e7efa0000000000080000000000",
+            "0000c1fbbc0000000000200100000000000088000000000000000800000000000000080000000000",
+            "000066c74d00000000000800000000000000c9c04900000000000800000000000000f01e87000000",
+            "00000800000000000000aed22c000000000008000000000000006121980000000000080000000000",
+            "000036ac8d00000000000800000000000000d143930000000000080000000000000089206d000000",
+            "0000880000000000000008000000000000000800000000000000417ded0000000000080000000000",
+            "0000d79c33000000000008000000000000009f332d0000000000080000000000000091fe57000000",
+            "00000800000000000000533de8000000000008000000000000005db9df0000000000080000000000",
+            "0000a8c213000000000008000000000000006e03c200000000002001000000000000880000000000",
+            "00000800000000000000080000000000000003d656000000000008000000000000005d8745000000",
+            "00000800000000000000567ab30000000000080000000000000007272f0000000000080000000000",
+            "0000ff6d0a00000000000800000000000000077467000000000008000000000000006d1c1a000000",
+            "00000800000000000000704fc1000000000088000000000000000800000000000000080000000000",
+            "00002f884f0000000000080000000000000041b0a000000000000800000000000000cbf92a000000",
+            "00000800000000000000574872000000000008000000000000006090920000000000080000000000",
+            "0000f5f5dc00000000000800000000000000445a3a00000000000800000000000000999f68000000",
+            "0000"
         )
-        .expect("encrypt identifier");
-        let encrypted_input = hex::encode_upper(
-            norito::to_bytes(&encrypted_input).expect("encode encrypted identifier"),
-        );
+        .to_owned();
 
         let response = handler_identifier_resolve(
             State(app),
@@ -22818,8 +22978,14 @@ mod tests {
             norito::json::from_slice(&body).expect("json decode");
         assert_eq!(dto.policy_id, policy_id.to_string());
         assert_eq!(dto.opaque_id, draft.opaque_id.to_string());
+        assert_eq!(dto.receipt_hash, draft.receipt_hash.to_string());
         assert_eq!(dto.uaid, uaid.to_string());
         assert_eq!(dto.account_id, authority.to_string());
+        assert_eq!(dto.signature_payload.opaque_id.to_string(), dto.opaque_id);
+        assert_eq!(
+            dto.signature_payload.receipt_hash.to_string(),
+            dto.receipt_hash
+        );
     }
 
     #[cfg(feature = "app_api")]
@@ -22918,8 +23084,86 @@ mod tests {
             .derive(&policy, "+15551234567")
             .expect("normalized derive");
         assert_eq!(dto.opaque_id, expected_draft.opaque_id.to_string());
+        assert_eq!(dto.receipt_hash, expected_draft.receipt_hash.to_string());
         assert_eq!(dto.account_id, authority.to_string());
         assert_eq!(dto.uaid, uaid.to_string());
+        assert_eq!(dto.signature_payload.uaid.to_string(), dto.uaid);
+        assert_eq!(dto.signature_payload.account_id.to_string(), dto.account_id);
+    }
+
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn identifier_receipt_lookup_returns_persisted_claim() {
+        let authority = AccountId::new(KeyPair::random().public_key().clone());
+        let domain_id: DomainId = "directory".parse().expect("domain id");
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid-directory-receipt-lookup"));
+        let account = Account::new(authority.clone().to_account_id(domain_id.clone()))
+            .with_uaid(Some(uaid))
+            .build(&authority);
+        let world = World::with([Domain::new(domain_id).build(&authority)], [account], []);
+        let mut app = mk_app_state_for_tests_with_world(world);
+
+        let policy_id: IdentifierPolicyId = "phone#retail".parse().expect("policy id");
+        let signer = KeyPair::random();
+        let policy = sample_identifier_policy(&authority, &signer, &policy_id);
+        let resolver = Arc::new(identifier_resolution::IdentifierResolutionService::new());
+        resolver.register_policy_runtime(
+            policy_id.clone(),
+            b"resolver-secret".to_vec(),
+            signer,
+            Some(30_000),
+        );
+        Arc::get_mut(&mut app)
+            .expect("unique app")
+            .identifier_resolver = Some(resolver.clone());
+
+        let draft = resolver
+            .derive(&policy, "+15551234567")
+            .expect("derive opaque id");
+        let receipt = resolver
+            .issue_claim_receipt(&policy, &draft, uaid, authority.clone())
+            .expect("claim receipt");
+        let receipt_hash = receipt.receipt_hash.to_string();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, receipt.resolved_at_ms, 0);
+        let mut block = app.state.block(header);
+        let mut tx = block.transaction();
+        RegisterIdentifierPolicy {
+            policy: policy.clone(),
+        }
+        .execute(&authority, &mut tx)
+        .expect("register policy");
+        ActivateIdentifierPolicy {
+            policy_id: policy_id.clone(),
+        }
+        .execute(&authority, &mut tx)
+        .expect("activate policy");
+        ClaimIdentifier {
+            account: authority.clone(),
+            receipt,
+        }
+        .execute(&authority, &mut tx)
+        .expect("claim identifier");
+        tx.apply();
+        block.commit().expect("commit block");
+
+        let response =
+            handler_identifier_receipt_lookup(State(app), HeaderMap::new(), AxPath(receipt_hash))
+                .await
+                .expect("handler should succeed")
+                .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let dto: routing::IdentifierClaimLookupResponseDto =
+            norito::json::from_slice(&body).expect("json decode");
+        assert_eq!(dto.policy_id, policy_id.to_string());
+        assert_eq!(dto.opaque_id, draft.opaque_id.to_string());
+        assert_eq!(dto.receipt_hash, draft.receipt_hash.to_string());
+        assert_eq!(dto.uaid, uaid.to_string());
+        assert_eq!(dto.account_id, authority.to_string());
     }
 
     #[cfg(feature = "app_api")]
