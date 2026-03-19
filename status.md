@@ -1,6 +1,49 @@
 # Status
 
-Last updated: 2026-03-17
+Last updated: 2026-03-18
+
+## 2026-03-18 Follow-up: multilane Kura merge logs are per-lane again and RBC persistence/READY metrics match in-flight recovery
+- Updated [`crates/iroha_config/src/parameters/actual.rs`](/Users/takemiyamakoto/soramitsudev/iroha/crates/iroha_config/src/parameters/actual.rs):
+  - `LaneConfigEntry::merge_log_path()` now derives a per-lane merge log under `merge_ledger/{merge_segment}.log` instead of collapsing every lane onto `merge_ledger/universal.log`.
+  - Extended the lane-geometry unit assertions to pin the per-lane merge-log paths.
+- Updated [`crates/iroha_core/src/sumeragi/main_loop.rs`](/Users/takemiyamakoto/soramitsudev/iroha/crates/iroha_core/src/sumeragi/main_loop.rs) and [`crates/iroha_core/src/sumeragi/main_loop/rbc.rs`](/Users/takemiyamakoto/soramitsudev/iroha/crates/iroha_core/src/sumeragi/main_loop/rbc.rs):
+  - `sumeragi_rbc_ready_broadcasts_total` now increments when the node actually emits its local `READY`, instead of when it later accepts an incoming `READY`.
+  - RBC disk persistence no longer waits for a full payload before writing a snapshot. Once the roster is authoritative and at least one chunk is present, the actor persists the in-flight session and re-persists when the session advances to a complete payload.
+  - Persist-worker bookkeeping now tracks whether the written snapshot was partial or complete so `persisted_full_sessions` is only used for complete payload snapshots.
+- Updated [`crates/iroha_core/src/sumeragi/rbc_status.rs`](/Users/takemiyamakoto/soramitsudev/iroha/crates/iroha_core/src/sumeragi/rbc_status.rs):
+  - read-side fallback no longer renames `sessions.norito.tmp`, avoiding cross-process races where status readers could steal the writer’s temp file and cause `No such file or directory` persistence failures;
+  - removed summaries now linger briefly in-memory for operator visibility even when they never reached a recovered-on-disk state, while disk persistence still remains limited to recovered or chunk-bearing sessions;
+  - recovered summaries now linger longer after in-memory removal, and the global operator endpoint falls back to recovered disk entries when the live in-memory map has already drained.
+- Updated [`integration_tests/tests/sumeragi_da.rs`](/Users/takemiyamakoto/soramitsudev/iroha/integration_tests/tests/sumeragi_da.rs):
+  - `sumeragi_rbc_recovers_after_peer_restart` now waits for any persisted chunk-bearing session before restart instead of requiring the snapshot to still be strictly in-flight on fast hosts,
+  - the optional primary-delivery observation after restart is capped to `30s` because the test already treats that signal as best-effort.
+- Updated [`integration_tests/tests/sumeragi_adversarial.rs`](/Users/takemiyamakoto/soramitsudev/iroha/integration_tests/tests/sumeragi_adversarial.rs):
+  - the adversarial RBC scenarios now use best-effort session observation where the operator endpoint may legitimately drain before polling catches every peer, and they fall back to stronger consensus/status evidence for the actual pass/fail decision;
+  - this removes the flaky dependency on every peer retaining a visible `/v1/sumeragi/rbc/sessions` entry long enough for sequential polling after invalidation/removal paths.
+- Updated [`crates/iroha_core/src/sumeragi/main_loop/tests.rs`](/Users/takemiyamakoto/soramitsudev/iroha/crates/iroha_core/src/sumeragi/main_loop/tests.rs):
+  - replaced the old “persist only after full payload” expectation with coverage that requires in-flight persistence once the roster becomes authoritative, then re-persistence after completion,
+  - added a telemetry regression that checks local `READY` emission increments the broadcast metric.
+- Validation:
+  - `cargo fmt --all` (pass)
+  - `cargo test -p iroha_config lane_config_derives_storage_geometry -- --nocapture` (pass)
+  - `cargo test -p iroha_core --lib rbc_session_persists_inflight_once_roster_is_authoritative -- --nocapture` (pass)
+  - `cargo test -p iroha_core --lib maybe_emit_rbc_ready_increments_local_ready_broadcast_metric --features telemetry -- --nocapture` (pass)
+  - `cargo test -p iroha_core --lib persisted_snapshot_reads_temp_file_without_promotion -- --nocapture` (pass)
+  - `cargo test -p iroha_core --lib recovered_summary_grace_expires -- --nocapture` (pass)
+  - `cargo test -p iroha_core --lib remove_keeps_chunk_bearing_summary_on_disk -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p iroha_core --lib remove_lingers_recovered_summary_briefly -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p iroha_core --lib remove_lingers_non_chunk_bearing_summary_briefly -- --nocapture` (pass)
+  - `cargo test -p integration_tests --test mod kura_prepares_multilane_storage_layout -- --nocapture` (pass)
+  - fresh manual verification on the rebuilt restart path:
+    - restarted peer `/v1/sumeragi/rbc/sessions` now returns the recovered session with `recovered: true` and `sessions_active: 1` after restart (`CARGO_TARGET_DIR=target/alt_validate` run)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_da sumeragi_rbc_recovers_after_peer_restart -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_da sumeragi_rbc_recovers_after_restart_with_roster_change -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_da sumeragi_da_commit_certificate_history_four_peers -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_da sumeragi_rbc_background_queue_synchronous -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_da sumeragi_rbc_da_large_payload_four_peers -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_da sumeragi_rbc_da_large_payload_six_peers -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test -p integration_tests --test sumeragi_adversarial -- --nocapture` (pass)
+  - `CARGO_TARGET_DIR=target/alt_validate cargo test --workspace` is now running on the warmed cache; no new failure has surfaced in the initial scheduling/compile portion yet.
 
 ## 2026-03-17 Follow-up: Android transfer encoder now validates Norito AssetId payloads and normalizes COMPACT_LEN inputs
 - Updated `java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/TransferWirePayloadEncoder.java`:

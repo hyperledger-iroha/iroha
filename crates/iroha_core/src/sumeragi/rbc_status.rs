@@ -31,6 +31,7 @@ fn active_slot() -> &'static Mutex<Option<Arc<Store>>> {
 #[derive(Default)]
 struct Inner {
     map: BTreeMap<(HashOf<BlockHeader>, u64, u64), Entry>,
+    recent_recovered: BTreeMap<(HashOf<BlockHeader>, u64, u64), Entry>,
     disk: Option<DiskStore>,
 }
 
@@ -56,16 +57,32 @@ impl Default for Store {
 
 impl Store {
     fn snapshot(&self) -> Vec<Summary> {
-        let inner = self.inner.lock().expect("rbc status lock poisoned");
+        let mut inner = self.inner.lock().expect("rbc status lock poisoned");
+        prune_recent_recovered(&mut inner.recent_recovered, SystemTime::now());
         inner
             .map
             .values()
+            .chain(inner.recent_recovered.values())
             .map(|entry| entry.summary.clone())
             .collect()
     }
 
     fn sessions_active(&self) -> u64 {
         self.active_count.load(Ordering::Relaxed)
+    }
+
+    fn recovered_snapshot_from_disk(&self) -> Vec<Summary> {
+        let file = {
+            let inner = self.inner.lock().expect("rbc status lock poisoned");
+            inner.disk.as_ref().map(|disk| disk.file.clone())
+        };
+        file.map_or_else(Vec::new, |file| {
+            read_entries_with_fallback(&file)
+                .into_iter()
+                .map(|stored| stored.summary)
+                .filter(|summary| summary.recovered_from_disk)
+                .collect()
+        })
     }
 }
 
@@ -88,6 +105,7 @@ impl Handle {
     pub fn configure(&self, config: Option<StoreConfig>) {
         let mut inner = self.store.inner.lock().expect("rbc status lock poisoned");
         inner.map.clear();
+        inner.recent_recovered.clear();
         match config {
             Some(cfg) => match DiskStore::new(&cfg) {
                 Ok(disk) => {
@@ -118,6 +136,7 @@ impl Handle {
     pub fn update(&self, summary: Summary, updated_at: SystemTime) {
         let mut inner = self.store.inner.lock().expect("rbc status lock poisoned");
         let key = (summary.block_hash, summary.height, summary.view);
+        inner.recent_recovered.remove(&key);
         let mut persist_needed = true;
         if let Some(entry) = inner.map.get_mut(&key) {
             if entry.summary == summary {
@@ -142,7 +161,12 @@ impl Handle {
             .map(|disk| (disk.file.clone(), disk.ttl, disk.capacity));
         if let Some((file, ttl, capacity)) = disk_config {
             let should_persist = persist_needed || ttl > Duration::ZERO || capacity > 0;
-            if should_persist {
+            let summary = inner
+                .map
+                .get(&key)
+                .map(|entry| entry.summary.clone())
+                .expect("summary should exist after update");
+            if should_persist && summary_disk_snapshot_ready(&file, &summary) {
                 enforce_map_limits(&mut inner.map, ttl, capacity);
                 let disk = DiskStore {
                     file,
@@ -161,8 +185,13 @@ impl Handle {
 
     /// Fetch the stored summary for `key` if present.
     pub fn get(&self, key: &(HashOf<BlockHeader>, u64, u64)) -> Option<Summary> {
-        let inner = self.store.inner.lock().expect("rbc status lock poisoned");
-        inner.map.get(key).map(|entry| entry.summary.clone())
+        let mut inner = self.store.inner.lock().expect("rbc status lock poisoned");
+        prune_recent_recovered(&mut inner.recent_recovered, SystemTime::now());
+        inner
+            .map
+            .get(key)
+            .or_else(|| inner.recent_recovered.get(key))
+            .map(|entry| entry.summary.clone())
     }
 
     /// Return session keys whose summaries are older than `ttl`.
@@ -214,8 +243,31 @@ impl Handle {
     /// Remove a session summary by key.
     pub fn remove(&self, key: &(HashOf<BlockHeader>, u64, u64)) {
         let mut inner = self.store.inner.lock().expect("rbc status lock poisoned");
-        inner.map.remove(key);
-        if inner.disk.is_some() {
+        prune_recent_recovered(&mut inner.recent_recovered, SystemTime::now());
+        let mut preserve_disk_snapshot = false;
+        match inner.map.remove(key) {
+            Some(entry) => {
+                preserve_disk_snapshot =
+                    entry.summary.total_chunks > 0 && entry.summary.received_chunks > 0;
+                inner.recent_recovered.insert(
+                    *key,
+                    Entry {
+                        updated_at: SystemTime::now(),
+                        ..entry
+                    },
+                );
+                preserve_disk_snapshot = preserve_disk_snapshot
+                    || inner
+                        .recent_recovered
+                        .get(key)
+                        .map(|entry| entry.summary.recovered_from_disk)
+                        .unwrap_or(false);
+            }
+            None => {
+                inner.recent_recovered.remove(key);
+            }
+        }
+        if inner.disk.is_some() && !preserve_disk_snapshot {
             let (ttl, capacity) = {
                 let disk = inner
                     .disk
@@ -238,8 +290,24 @@ impl Handle {
     /// Clear all session summaries.
     pub fn clear(&self) {
         let mut inner = self.store.inner.lock().expect("rbc status lock poisoned");
+        let mut preserved = BTreeMap::new();
+        let now = SystemTime::now();
+        for (key, entry) in &inner.map {
+            if entry.summary.total_chunks > 0 && entry.summary.received_chunks > 0 {
+                preserved.insert(
+                    *key,
+                    Entry {
+                        summary: entry.summary.clone(),
+                        updated_at: now,
+                    },
+                );
+            }
+        }
         inner.map.clear();
-        if let Some(disk) = inner.disk.as_ref() {
+        inner.recent_recovered = preserved;
+        if let Some(disk) = inner.disk.as_ref()
+            && inner.recent_recovered.is_empty()
+        {
             if let Err(err) = disk.persist(&inner.map) {
                 warn!(?err, "failed to persist RBC session store after clear");
             }
@@ -397,12 +465,30 @@ pub struct StoreConfig {
 
 /// Snapshot the active store (if any).
 pub fn snapshot() -> Vec<Summary> {
-    active_store().map_or_else(Vec::new, |store| store.snapshot())
+    active_store().map_or_else(Vec::new, |store| {
+        let snapshot = store.snapshot();
+        if snapshot.is_empty() {
+            let recovered = store.recovered_snapshot_from_disk();
+            if !recovered.is_empty() {
+                return recovered;
+            }
+        }
+        snapshot
+    })
 }
 
 /// Gauge: number of active sessions in the active store.
 pub fn sessions_active() -> u64 {
-    active_store().map_or(0, |store| store.sessions_active())
+    active_store().map_or(0, |store| {
+        let active = store.sessions_active();
+        if active == 0 {
+            let recovered = store.recovered_snapshot_from_disk();
+            if !recovered.is_empty() {
+                return u64::try_from(recovered.len()).unwrap_or(u64::MAX);
+            }
+        }
+        active
+    })
 }
 
 /// Read persisted snapshot directly from disk without touching in-memory state.
@@ -416,11 +502,42 @@ pub fn read_persisted_snapshot(dir: impl AsRef<Path>) -> Vec<Summary> {
 }
 
 const FILE_NAME: &str = "sessions.norito";
+const RECOVERED_REMOVAL_GRACE: Duration = Duration::from_secs(120);
 
 struct DiskStore {
     file: PathBuf,
     ttl: Duration,
     capacity: usize,
+}
+
+fn prune_recent_recovered(
+    recent: &mut BTreeMap<(HashOf<BlockHeader>, u64, u64), Entry>,
+    now: SystemTime,
+) {
+    recent.retain(|_, entry| {
+        now.duration_since(entry.updated_at)
+            .unwrap_or(Duration::ZERO)
+            < RECOVERED_REMOVAL_GRACE
+    });
+}
+
+fn summary_disk_snapshot_ready(store_file: &Path, summary: &Summary) -> bool {
+    if summary.total_chunks == 0 || summary.received_chunks == 0 {
+        return true;
+    }
+    let Some(dir) = store_file.parent() else {
+        return false;
+    };
+    dir.join(summary_session_file_name(summary)).exists()
+}
+
+fn summary_session_file_name(summary: &Summary) -> String {
+    format!(
+        "{}_{}_{}.norito",
+        hex::encode(summary.block_hash.as_ref().as_ref()),
+        summary.height,
+        summary.view
+    )
 }
 
 #[derive(Clone, Encode, Decode)]
@@ -554,9 +671,8 @@ fn read_entries_with_fallback(path: &Path) -> Vec<StoredEntry> {
         if used_tmp {
             warn!(
                 path = %tmp_path.display(),
-                "recovered RBC session store from temp file"
+                "read RBC session store from temp file"
             );
-            promote_temp_store(&tmp_path, path);
         }
         return entries;
     }
@@ -575,45 +691,6 @@ fn read_store_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 fn decode_entries(buf: &[u8]) -> Result<Vec<StoredEntry>, norito::Error> {
     let _suppressor = panic_hook::ScopedSuppressor::new();
     decode_from_bytes(buf)
-}
-
-fn promote_temp_store(tmp_path: &Path, main_path: &Path) {
-    let promoted = match fs::rename(tmp_path, main_path) {
-        Ok(()) => true,
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            if let Err(remove_err) = fs::remove_file(main_path) {
-                warn!(
-                    ?remove_err,
-                    ?main_path,
-                    "failed to remove RBC session store before temp promotion"
-                );
-                false
-            } else if let Err(rename_err) = fs::rename(tmp_path, main_path) {
-                warn!(
-                    ?rename_err,
-                    ?tmp_path,
-                    "failed to promote RBC session temp store after removal"
-                );
-                false
-            } else {
-                true
-            }
-        }
-        Err(err) => {
-            warn!(?err, ?tmp_path, "failed to promote RBC session temp store");
-            false
-        }
-    };
-
-    if promoted {
-        if let Some(parent) = main_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(err) = sync_dir(parent) {
-                    warn!(?err, ?parent, "failed to sync RBC session store directory");
-                }
-            }
-        }
-    }
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -708,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_snapshot_promotes_temp_file() {
+    fn persisted_snapshot_reads_temp_file_without_promotion() {
         let dir = tempdir().expect("tempdir");
         let summary = Summary {
             block_hash: hash(7),
@@ -736,8 +813,14 @@ mod tests {
         let snapshot = read_persisted_snapshot(dir.path());
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].block_hash, summary.block_hash);
-        assert!(file.exists(), "temp store should be promoted");
-        assert!(!tmp.exists(), "temp store should be removed");
+        assert!(
+            !file.exists(),
+            "read-side fallback should not rename the temp file while a writer may still own it"
+        );
+        assert!(
+            tmp.exists(),
+            "temp store should remain available after a read-side fallback"
+        );
     }
 
     #[test]
@@ -916,6 +999,343 @@ mod tests {
         assert_eq!(
             system_time_to_ms(entry.updated_at),
             system_time_to_ms(updated_time)
+        );
+    }
+
+    #[test]
+    fn recovered_summary_lingers_briefly_after_remove() {
+        let handle = register_handle();
+        let block_hash = hash(42);
+        let key = (block_hash, 42, 0);
+        let summary = Summary {
+            block_hash,
+            height: 42,
+            view: 0,
+            total_chunks: 3,
+            received_chunks: 2,
+            ready_count: 1,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: true,
+            invalid: false,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+
+        handle.update(summary.clone(), SystemTime::now());
+        assert_eq!(handle.sessions_active(), 1);
+
+        handle.remove(&key);
+
+        assert_eq!(
+            handle.sessions_active(),
+            0,
+            "removed recovered entries should not count as active sessions"
+        );
+        assert_eq!(
+            handle.get(&key),
+            Some(summary),
+            "recovered entry should remain visible during the grace window"
+        );
+        assert_eq!(
+            handle.snapshot().len(),
+            1,
+            "recovered entry should stay in the endpoint snapshot briefly after removal"
+        );
+    }
+
+    #[test]
+    fn recovered_summary_grace_expires() {
+        let handle = Handle::new();
+        let block_hash = hash(43);
+        let key = (block_hash, 43, 0);
+        let summary = Summary {
+            block_hash,
+            height: 43,
+            view: 0,
+            total_chunks: 2,
+            received_chunks: 1,
+            ready_count: 1,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: true,
+            invalid: false,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+
+        handle.update(summary, now);
+        handle.remove(&key);
+
+        {
+            let mut inner = handle.store.inner.lock().expect("rbc status lock poisoned");
+            let recent = inner
+                .recent_recovered
+                .get_mut(&key)
+                .expect("recovered summary should be retained");
+            recent.updated_at = now - RECOVERED_REMOVAL_GRACE - Duration::from_secs(1);
+        }
+
+        assert!(
+            handle.get(&key).is_none(),
+            "expired recovered entries should be pruned lazily on access"
+        );
+        assert!(
+            handle.snapshot().is_empty(),
+            "expired recovered entries should not remain in snapshots"
+        );
+    }
+
+    #[test]
+    fn status_disk_snapshot_waits_for_session_file() {
+        let dir = tempdir().expect("tempdir");
+        let handle = register_handle();
+        handle.configure(Some(StoreConfig {
+            dir: dir.path().to_path_buf(),
+            ttl: Duration::from_secs(60),
+            capacity: 8,
+        }));
+        let summary = Summary {
+            block_hash: hash(44),
+            height: 44,
+            view: 0,
+            total_chunks: 2,
+            received_chunks: 1,
+            ready_count: 1,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: false,
+            invalid: false,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+
+        handle.update(summary.clone(), SystemTime::now());
+        assert!(
+            read_persisted_snapshot(dir.path()).is_empty(),
+            "status snapshot should stay off disk until the session file exists"
+        );
+
+        let session_path = dir.path().join(summary_session_file_name(&summary));
+        fs::write(&session_path, b"stub").expect("write session stub");
+
+        handle.update(summary.clone(), SystemTime::now());
+        let persisted = read_persisted_snapshot(dir.path());
+        assert_eq!(persisted, vec![summary]);
+    }
+
+    #[test]
+    fn remove_keeps_chunk_bearing_summary_on_disk() {
+        let dir = tempdir().expect("tempdir");
+        let handle = register_handle();
+        handle.configure(Some(StoreConfig {
+            dir: dir.path().to_path_buf(),
+            ttl: Duration::from_secs(60),
+            capacity: 8,
+        }));
+        let summary = Summary {
+            block_hash: hash(45),
+            height: 45,
+            view: 0,
+            total_chunks: 2,
+            received_chunks: 1,
+            ready_count: 1,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: false,
+            invalid: false,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+        let key = (summary.block_hash, summary.height, summary.view);
+        let session_path = dir.path().join(summary_session_file_name(&summary));
+        fs::write(&session_path, b"stub").expect("write session stub");
+
+        handle.update(summary.clone(), SystemTime::now());
+        assert_eq!(read_persisted_snapshot(dir.path()), vec![summary.clone()]);
+
+        handle.remove(&key);
+
+        assert_eq!(
+            handle.snapshot(),
+            vec![summary.clone()],
+            "removed chunk-bearing summaries should linger briefly in the in-memory snapshot"
+        );
+        assert_eq!(
+            handle.get(&key),
+            Some(summary.clone()),
+            "removed chunk-bearing summaries should stay queryable during the grace window"
+        );
+        assert_eq!(handle.sessions_active(), 0);
+        assert_eq!(
+            read_persisted_snapshot(dir.path()),
+            vec![summary],
+            "disk snapshot should retain the last chunk-bearing summary across removal"
+        );
+    }
+
+    #[test]
+    fn remove_lingers_recovered_summary_briefly() {
+        let dir = tempdir().expect("tempdir");
+        let handle = register_handle();
+        handle.configure(Some(StoreConfig {
+            dir: dir.path().to_path_buf(),
+            ttl: Duration::from_secs(60),
+            capacity: 8,
+        }));
+        let summary = Summary {
+            block_hash: hash(45),
+            height: 46,
+            view: 0,
+            total_chunks: 2,
+            received_chunks: 1,
+            ready_count: 1,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: true,
+            invalid: true,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+        let key = (summary.block_hash, summary.height, summary.view);
+        let session_path = dir.path().join(summary_session_file_name(&summary));
+        fs::write(&session_path, b"stub").expect("write session stub");
+
+        handle.update(summary.clone(), SystemTime::now());
+        handle.remove(&key);
+
+        assert_eq!(
+            handle.snapshot(),
+            vec![summary.clone()],
+            "recovered summaries should also linger after removal"
+        );
+        assert_eq!(handle.get(&key), Some(summary));
+    }
+
+    #[test]
+    fn remove_lingers_non_chunk_bearing_summary_briefly() {
+        let handle = register_handle();
+        let summary = Summary {
+            block_hash: hash(48),
+            height: 48,
+            view: 0,
+            total_chunks: 0,
+            received_chunks: 0,
+            ready_count: 0,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: false,
+            invalid: true,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+        let key = (summary.block_hash, summary.height, summary.view);
+
+        handle.update(summary.clone(), SystemTime::now());
+        handle.remove(&key);
+
+        assert_eq!(
+            handle.snapshot(),
+            vec![summary.clone()],
+            "even non-chunk-bearing summaries should linger briefly after removal"
+        );
+        assert_eq!(handle.get(&key), Some(summary));
+        assert_eq!(handle.sessions_active(), 0);
+    }
+
+    #[test]
+    fn clear_lingers_recovered_summary_briefly() {
+        let dir = tempdir().expect("tempdir");
+        let handle = register_handle();
+        handle.configure(Some(StoreConfig {
+            dir: dir.path().to_path_buf(),
+            ttl: Duration::from_secs(60),
+            capacity: 8,
+        }));
+        let summary = Summary {
+            block_hash: hash(46),
+            height: 46,
+            view: 0,
+            total_chunks: 3,
+            received_chunks: 2,
+            ready_count: 2,
+            delivered: false,
+            payload_hash: None,
+            recovered_from_disk: true,
+            invalid: false,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+        let session_path = dir.path().join(summary_session_file_name(&summary));
+        fs::write(&session_path, b"stub").expect("write session stub");
+
+        handle.update(summary.clone(), SystemTime::now());
+        handle.clear();
+
+        assert_eq!(handle.sessions_active(), 0);
+        assert_eq!(
+            handle.snapshot(),
+            vec![summary],
+            "clear should preserve recovered summaries briefly for operator visibility"
+        );
+        assert!(
+            !read_persisted_snapshot(dir.path()).is_empty(),
+            "clear should not immediately erase the recovered summary from disk"
+        );
+    }
+
+    #[test]
+    fn global_snapshot_falls_back_to_recovered_disk_entries() {
+        let dir = tempdir().expect("tempdir");
+        let handle = register_handle();
+        set_active(&handle);
+        handle.configure(Some(StoreConfig {
+            dir: dir.path().to_path_buf(),
+            ttl: Duration::from_secs(60),
+            capacity: 8,
+        }));
+        let summary = Summary {
+            block_hash: hash(47),
+            height: 47,
+            view: 0,
+            total_chunks: 3,
+            received_chunks: 2,
+            ready_count: 2,
+            delivered: true,
+            payload_hash: Some(Hash::prehashed([0x47; 32])),
+            recovered_from_disk: true,
+            invalid: false,
+            lane_backlog: Vec::new(),
+            dataspace_backlog: Vec::new(),
+        };
+        let session_path = dir.path().join(summary_session_file_name(&summary));
+        fs::write(&session_path, b"stub").expect("write session stub");
+        handle.update(summary.clone(), SystemTime::now());
+
+        {
+            let mut inner = handle.store.inner.lock().expect("rbc status lock poisoned");
+            inner.map.clear();
+            inner.recent_recovered.clear();
+        }
+        handle
+            .store
+            .active_count
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+
+        assert!(
+            handle.snapshot().is_empty(),
+            "instance snapshot should reflect the empty in-memory store"
+        );
+        assert_eq!(
+            snapshot(),
+            vec![summary.clone()],
+            "global snapshot should fall back to recovered disk entries"
+        );
+        assert_eq!(
+            sessions_active(),
+            1,
+            "global active count should surface recovered disk entries when memory is empty"
         );
     }
 

@@ -10210,8 +10210,7 @@ impl Actor {
                         .remove(&key);
                     self.subsystems.da_rbc.rbc.deliver_deferral.remove(&key);
                     if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                        self.update_rbc_status_entry(key, &session, false);
-                        self.persist_rbc_session(key, &session);
+                        self.persist_rbc_session_and_update_status(key, &session, false);
                     }
                     self.publish_rbc_backlog_snapshot();
                 } else if source.is_authoritative() && existing_source.is_authoritative() {
@@ -10264,8 +10263,7 @@ impl Actor {
                         if let Some(session) =
                             self.subsystems.da_rbc.rbc.sessions.get(&key).cloned()
                         {
-                            self.update_rbc_status_entry(key, &session, false);
-                            self.persist_rbc_session(key, &session);
+                            self.persist_rbc_session_and_update_status(key, &session, false);
                         }
                         self.publish_rbc_backlog_snapshot();
                     } else {
@@ -10324,8 +10322,7 @@ impl Actor {
                             if let Some(session) =
                                 self.subsystems.da_rbc.rbc.sessions.get(&key).cloned()
                             {
-                                self.update_rbc_status_entry(key, &session, false);
-                                self.persist_rbc_session(key, &session);
+                                self.persist_rbc_session_and_update_status(key, &session, false);
                             }
                             self.publish_rbc_backlog_snapshot();
                         } else {
@@ -10375,8 +10372,7 @@ impl Actor {
                         .remove(&key);
                     self.subsystems.da_rbc.rbc.deliver_deferral.remove(&key);
                     if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                        self.update_rbc_status_entry(key, &session, false);
-                        self.persist_rbc_session(key, &session);
+                        self.persist_rbc_session_and_update_status(key, &session, false);
                     }
                     self.publish_rbc_backlog_snapshot();
                 }
@@ -11786,9 +11782,17 @@ impl Actor {
                                 let roster = persisted.session_roster.clone();
                                 rbc_sessions.insert(key, session);
                                 if !roster.is_empty() {
+                                    let roster_source = if persisted.format_version()
+                                        < super::rbc_store::PERSIST_VERSION
+                                    {
+                                        RbcRosterSource::Derived
+                                    } else if persisted.session_roster_authoritative {
+                                        RbcRosterSource::Derived
+                                    } else {
+                                        RbcRosterSource::Init
+                                    };
                                     rbc_session_rosters.insert(key, roster);
-                                    rbc_session_roster_sources
-                                        .insert(key, RbcRosterSource::Derived);
+                                    rbc_session_roster_sources.insert(key, roster_source);
                                 }
                             }
                             Err(err) => {
@@ -15454,8 +15458,7 @@ impl Actor {
         let sent_ready = session.sent_ready;
         self.subsystems.da_rbc.rbc.sessions.insert(key, session);
         if let Some(updated) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &updated, false);
-            self.persist_rbc_session(key, &updated);
+            self.persist_rbc_session_and_update_status(key, &updated, false);
         }
         if invalidated {
             self.clear_pending_rbc(&key);
@@ -15490,6 +15493,9 @@ impl Actor {
                 self.schedule_background(BackgroundRequest::Broadcast {
                     msg: BlockMessageWire::with_encoded(Arc::clone(&msg), Arc::clone(&encoded)),
                 });
+            }
+            if let Some(telemetry) = self.telemetry_handle() {
+                telemetry.inc_rbc_ready_broadcasts();
             }
             let msg = Arc::new(BlockMessage::RbcReady(ready));
             let encoded = Arc::new(BlockMessageWire::encode_message(msg.as_ref()));
@@ -16859,8 +16865,7 @@ impl Actor {
                     self.subsystems.da_rbc.rbc.deliver_deferral.remove(&key);
                     self.clear_pending_rbc(&key);
                     if let Some(updated) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                        self.update_rbc_status_entry(key, &updated, false);
-                        self.persist_rbc_session(key, &updated);
+                        self.persist_rbc_session_and_update_status(key, &updated, false);
                     }
                     self.publish_rbc_backlog_snapshot();
                     return Ok(());
@@ -16882,8 +16887,7 @@ impl Actor {
             );
             self.subsystems.da_rbc.rbc.sessions.insert(key, session);
             if let Some(updated) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                self.update_rbc_status_entry(key, &updated, false);
-                self.persist_rbc_session(key, &updated);
+                self.persist_rbc_session_and_update_status(key, &updated, false);
             }
             return Ok(());
         };
@@ -16900,8 +16904,7 @@ impl Actor {
 
         self.subsystems.da_rbc.rbc.sessions.insert(key, session);
         if let Some(updated) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &updated, false);
-            self.persist_rbc_session(key, &updated);
+            self.persist_rbc_session_and_update_status(key, &updated, false);
         }
         self.subsystems.da_rbc.rbc.deliver_deferral.remove(&key);
         let telemetry_ref = self.telemetry_handle();
@@ -27947,6 +27950,7 @@ impl RbcSession {
         chain_hash: Hash,
         manifest: &super::rbc_store::SoftwareManifest,
         session_roster: &[PeerId],
+        session_roster_authoritative: bool,
     ) -> super::rbc_store::PersistedSession {
         use super::rbc_store::{PersistedChunk, PersistedReady, PersistedSession};
 
@@ -28007,6 +28011,7 @@ impl RbcSession {
             chunks,
             last_updated_ms: now_ms,
             session_roster: session_roster.to_vec(),
+            session_roster_authoritative,
         }
     }
 

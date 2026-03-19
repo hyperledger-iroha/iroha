@@ -3896,7 +3896,7 @@ async fn realign_locked_qc_preserves_frontier_shared_window_gate() {
 }
 
 #[tokio::test]
-async fn rbc_session_persists_only_after_full_payload_arrives() {
+async fn rbc_session_persists_inflight_once_roster_is_known() {
     let rbc_dir = tempfile::tempdir().expect("tempdir");
     let cfg = crate::sumeragi::RbcStoreConfig {
         dir: rbc_dir.path().to_path_buf(),
@@ -3931,9 +3931,45 @@ async fn rbc_session_persists_only_after_full_payload_arrives() {
     .expect("load session");
     assert!(
         persisted.is_none(),
-        "incomplete session should not be persisted"
+        "session should not persist until the roster is known"
     );
 
+    harness
+        .actor
+        .record_rbc_session_roster(key, roster.clone(), super::RbcRosterSource::Init);
+    harness.actor.persist_rbc_session(key, &session);
+    let persisted = crate::sumeragi::rbc_store::load_session_from_dir(
+        rbc_dir.path(),
+        &key,
+        &harness.actor.chain_hash,
+        &harness.actor.subsystems.da_rbc.rbc.manifest,
+    )
+    .expect("load session");
+    let persisted = persisted.expect("in-flight session should persist once the roster is known");
+    assert_eq!(persisted.session_roster, roster);
+    assert!(
+        !persisted.session_roster_authoritative,
+        "unverified INIT rosters should stay marked non-authoritative on disk"
+    );
+    assert_eq!(
+        persisted.chunks.len(),
+        1,
+        "partial chunk set should be retained"
+    );
+    assert!(
+        !harness
+            .actor
+            .subsystems
+            .da_rbc
+            .rbc
+            .persisted_full_sessions
+            .contains(&key),
+        "in-flight persistence must not suppress later updates"
+    );
+
+    harness
+        .actor
+        .record_rbc_session_roster(key, roster.clone(), super::RbcRosterSource::Derived);
     session.test_note_chunk(1, vec![0xBB; 16], 0);
     harness.actor.persist_rbc_session(key, &session);
     let persisted = crate::sumeragi::rbc_store::load_session_from_dir(
@@ -3943,24 +3979,17 @@ async fn rbc_session_persists_only_after_full_payload_arrives() {
         &harness.actor.subsystems.da_rbc.rbc.manifest,
     )
     .expect("load session");
-    assert!(
-        persisted.is_none(),
-        "full session should not persist until roster is authoritative"
-    );
-
-    harness
-        .actor
-        .record_rbc_session_roster(key, roster.clone(), super::RbcRosterSource::Derived);
-    harness.actor.persist_rbc_session(key, &session);
-    let persisted = crate::sumeragi::rbc_store::load_session_from_dir(
-        rbc_dir.path(),
-        &key,
-        &harness.actor.chain_hash,
-        &harness.actor.subsystems.da_rbc.rbc.manifest,
-    )
-    .expect("load session");
-    let persisted = persisted.expect("full session should be persisted once");
+    let persisted = persisted.expect("full session should be re-persisted");
     assert_eq!(persisted.session_roster, roster);
+    assert!(
+        persisted.session_roster_authoritative,
+        "authoritative roster refresh should be reflected in the persisted session"
+    );
+    assert_eq!(
+        persisted.chunks.len(),
+        2,
+        "full chunk set should replace the partial snapshot"
+    );
     assert!(
         harness
             .actor
@@ -3985,6 +4014,60 @@ async fn rbc_session_persists_only_after_full_payload_arrives() {
     );
 
     harness.shutdown.send();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rbc_recovery_preserves_non_authoritative_init_roster() {
+    let rbc_dir = tempfile::tempdir().expect("tempdir");
+    let cfg = crate::sumeragi::RbcStoreConfig {
+        dir: rbc_dir.path().to_path_buf(),
+        max_sessions: 16,
+        soft_sessions: 8,
+        max_bytes: 1 << 20,
+        soft_bytes: 1 << 20,
+        ttl: Duration::from_secs(60),
+    };
+    let key: SessionKey = (
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x17; 32])),
+        8,
+        0,
+    );
+
+    let mut harness = test_actor_harness_with_rbc_store(1, Some(cfg.clone())).await;
+    let mut session = RbcSession::test_new(2, None, None, 0);
+    session.test_note_chunk(0, vec![0xCD; 16], 0);
+    let roster = harness.actor.effective_commit_topology();
+    assert!(!roster.is_empty(), "commit roster required for test");
+    harness
+        .actor
+        .record_rbc_session_roster(key, roster.clone(), super::RbcRosterSource::Init);
+    harness.actor.persist_rbc_session(key, &session);
+    harness.shutdown.send();
+    drop(harness);
+
+    let recovered = test_actor_harness_with_rbc_store(1, Some(cfg)).await;
+    assert!(
+        recovered
+            .actor
+            .subsystems
+            .da_rbc
+            .rbc
+            .sessions
+            .contains_key(&key),
+        "recovered actor should load the persisted in-flight session"
+    );
+    assert_eq!(
+        recovered.actor.rbc_session_roster(key),
+        roster,
+        "recovered actor should restore the persisted session roster"
+    );
+    assert_eq!(
+        recovered.actor.rbc_session_roster_source(key),
+        Some(super::RbcRosterSource::Init),
+        "recovered actor should keep INIT rosters non-authoritative"
+    );
+
+    recovered.shutdown.send();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -4064,6 +4147,162 @@ async fn rbc_persist_worker_persists_full_session() {
     )
     .expect("load session");
     assert!(persisted.is_some(), "worker should persist full session");
+
+    harness.shutdown.send();
+    drop(harness);
+    if let Err(err) = worker_join.join() {
+        panic!("persist worker panicked: {err:?}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rbc_inflight_session_persists_synchronously_even_with_worker() {
+    let rbc_dir = tempfile::tempdir().expect("tempdir");
+    let cfg = crate::sumeragi::RbcStoreConfig {
+        dir: rbc_dir.path().to_path_buf(),
+        max_sessions: 16,
+        soft_sessions: 8,
+        max_bytes: 1 << 20,
+        soft_bytes: 1 << 20,
+        ttl: Duration::from_secs(60),
+    };
+    let mut harness = test_actor_harness_with_rbc_store(1, Some(cfg)).await;
+    let worker_join = harness
+        .actor
+        .attach_rbc_persist_worker()
+        .expect("persist worker");
+
+    let key: SessionKey = (
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x15; 32])),
+        6,
+        1,
+    );
+    let mut session = RbcSession::test_new(2, None, None, 0);
+    session.test_note_chunk(0, vec![0xAB; 16], 0);
+    let roster = harness.actor.effective_commit_topology();
+    assert!(!roster.is_empty(), "roster should not be empty");
+    harness
+        .actor
+        .record_rbc_session_roster(key, roster, super::RbcRosterSource::Derived);
+    harness
+        .actor
+        .subsystems
+        .da_rbc
+        .rbc
+        .sessions
+        .insert(key, session.clone());
+
+    harness.actor.persist_rbc_session(key, &session);
+
+    assert!(
+        !harness
+            .actor
+            .subsystems
+            .da_rbc
+            .rbc
+            .persist_inflight
+            .contains(&key),
+        "partial session should bypass the async persist queue"
+    );
+    let persisted = crate::sumeragi::rbc_store::load_session_from_dir(
+        rbc_dir.path(),
+        &key,
+        &harness.actor.chain_hash,
+        &harness.actor.subsystems.da_rbc.rbc.manifest,
+    )
+    .expect("load session");
+    let persisted = persisted.expect("partial session should persist synchronously");
+    assert_eq!(persisted.chunks.len(), 1);
+    assert_eq!(persisted.total_chunks, 2);
+
+    harness.shutdown.send();
+    drop(harness);
+    if let Err(err) = worker_join.join() {
+        panic!("persist worker panicked: {err:?}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rbc_status_snapshot_persists_after_session_file() {
+    let rbc_dir = tempfile::tempdir().expect("tempdir");
+    let cfg = crate::sumeragi::RbcStoreConfig {
+        dir: rbc_dir.path().to_path_buf(),
+        max_sessions: 16,
+        soft_sessions: 8,
+        max_bytes: 1 << 20,
+        soft_bytes: 1 << 20,
+        ttl: Duration::from_secs(60),
+    };
+    let mut harness = test_actor_harness_with_rbc_store(1, Some(cfg)).await;
+    let worker_join = harness
+        .actor
+        .attach_rbc_persist_worker()
+        .expect("persist worker");
+
+    let key: SessionKey = (
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x16; 32])),
+        7,
+        1,
+    );
+    let mut session = RbcSession::test_new(2, None, None, 0);
+    session.test_note_chunk(0, vec![0xBC; 16], 0);
+    let roster = harness.actor.effective_commit_topology();
+    assert!(!roster.is_empty(), "roster should not be empty");
+    harness
+        .actor
+        .record_rbc_session_roster(key, roster, super::RbcRosterSource::Derived);
+
+    harness
+        .actor
+        .persist_rbc_session_and_update_status(key, &session, false);
+
+    let session_path = rbc_dir.path().join(format!(
+        "{}_{}_{}.norito",
+        hex::encode(key.0.as_ref().as_ref()),
+        key.1,
+        key.2
+    ));
+    let status_path = rbc_dir.path().join("sessions.norito");
+    assert!(
+        session_path.exists(),
+        "session file should exist before restart"
+    );
+    assert!(
+        status_path.exists(),
+        "status snapshot should exist after persisting the session"
+    );
+
+    let snapshot = crate::sumeragi::rbc_status::read_persisted_snapshot(rbc_dir.path());
+    assert!(
+        snapshot
+            .iter()
+            .any(|summary| summary.block_hash == key.0 && summary.height == key.1),
+        "status snapshot should include the persisted in-flight session"
+    );
+    let persisted = crate::sumeragi::rbc_store::load_session_from_dir(
+        rbc_dir.path(),
+        &key,
+        &harness.actor.chain_hash,
+        &harness.actor.subsystems.da_rbc.rbc.manifest,
+    )
+    .expect("load session");
+    assert!(
+        persisted.is_some(),
+        "chunk-store snapshot should be readable once the status snapshot is visible"
+    );
+
+    let session_modified = std::fs::metadata(&session_path)
+        .expect("session metadata")
+        .modified()
+        .expect("session mtime");
+    let status_modified = std::fs::metadata(&status_path)
+        .expect("status metadata")
+        .modified()
+        .expect("status mtime");
+    assert!(
+        status_modified >= session_modified,
+        "status snapshot must not be persisted before the session file"
+    );
 
     harness.shutdown.send();
     drop(harness);
@@ -22848,6 +23087,59 @@ async fn maybe_emit_rbc_ready_allows_init_roster_when_derived_missing_permission
         })
         .count();
     assert!(ready_posts > 0, "READY should be broadcast to peers");
+
+    harness.shutdown.send();
+}
+
+#[cfg(feature = "telemetry")]
+#[tokio::test(flavor = "current_thread")]
+async fn maybe_emit_rbc_ready_increments_local_ready_broadcast_metric() {
+    let mut harness = test_actor_harness(4).await;
+
+    let key: SessionKey = (
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xE6; Hash::LENGTH])),
+        harness.actor.state.view().height() as u64 + 1,
+        0,
+    );
+    let epoch = harness.actor.epoch_for_height(key.1);
+    let payload = b"payload".to_vec();
+    let payload_hash = Hash::new(&payload);
+    let session = Actor::build_rbc_session_from_payload(&payload, payload_hash, 1024, epoch)
+        .expect("session");
+    harness
+        .actor
+        .subsystems
+        .da_rbc
+        .rbc
+        .sessions
+        .insert(key, session);
+
+    let roster = harness.actor.effective_commit_topology();
+    assert!(!roster.is_empty(), "commit roster required for test");
+    harness
+        .actor
+        .record_rbc_session_roster(key, roster, super::RbcRosterSource::Derived);
+
+    let before = harness
+        .actor
+        .telemetry
+        .metrics()
+        .await
+        .sumeragi_rbc_ready_broadcasts_total
+        .get();
+    harness
+        .actor
+        .maybe_emit_rbc_ready(key)
+        .expect("ready emission");
+    let after = harness
+        .actor
+        .telemetry
+        .metrics()
+        .await
+        .sumeragi_rbc_ready_broadcasts_total
+        .get();
+
+    assert_eq!(after, before + 1);
 
     harness.shutdown.send();
 }
@@ -88468,7 +88760,7 @@ fn rbc_session_persist_roundtrip() {
     let manifest = SoftwareManifest::current();
     let key = session_key();
     let roster = vec![PeerId::new(KeyPair::random().public_key().clone())];
-    let persisted = session.to_persisted(key, Hash::new(b"chain"), &manifest, &roster);
+    let persisted = session.to_persisted(key, Hash::new(b"chain"), &manifest, &roster, true);
     assert_eq!(persisted.session_roster, roster);
     let rebuilt = RbcSession::from_persisted_unchecked(&persisted).expect("rebuild session");
     assert_eq!(rebuilt.total_chunks(), 1);
@@ -88513,7 +88805,7 @@ fn rbc_session_from_persisted_drops_mismatched_chunks() {
     digest_arr.copy_from_slice(&digest);
     session.expected_chunk_digests = Some(vec![digest_arr, [0x22; 32]]);
 
-    let mut persisted = session.to_persisted(key, chain_hash, &manifest, &roster);
+    let mut persisted = session.to_persisted(key, chain_hash, &manifest, &roster, true);
     persisted.chunks[0].bytes = vec![0xFF; 4];
 
     let rebuilt = RbcSession::from_persisted_unchecked(&persisted).expect("rebuild session");

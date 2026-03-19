@@ -79,6 +79,33 @@ pub(super) fn rbc_roster_hash(roster: &[PeerId]) -> Hash {
     Hash::new(roster.to_vec().encode())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RbcPersistMarker {
+    pub(super) total_chunks: u32,
+    pub(super) received_chunks: u32,
+    pub(super) ready_count: u64,
+    pub(super) delivered: bool,
+    pub(super) sent_ready: bool,
+    pub(super) invalid: bool,
+}
+
+impl RbcPersistMarker {
+    fn from_session(session: &RbcSession) -> Self {
+        Self {
+            total_chunks: session.total_chunks(),
+            received_chunks: session.received_chunks(),
+            ready_count: u64::try_from(session.ready_signatures.len()).unwrap_or(u64::MAX),
+            delivered: session.delivered,
+            sent_ready: session.sent_ready,
+            invalid: session.is_invalid(),
+        }
+    }
+
+    fn is_complete(self) -> bool {
+        self.total_chunks != 0 && self.received_chunks >= self.total_chunks
+    }
+}
+
 fn roster_has_duplicates(roster: &[PeerId]) -> bool {
     let mut seen = BTreeSet::new();
     for peer in roster {
@@ -99,11 +126,13 @@ fn normalize_rbc_block_header(mut header: BlockHeader) -> BlockHeader {
 pub(super) struct RbcPersistWork {
     pub(super) key: SessionKey,
     pub(super) persisted: PersistedSession,
+    pub(super) marker: RbcPersistMarker,
 }
 
 #[derive(Debug)]
 pub(super) struct RbcPersistResult {
     pub(super) key: SessionKey,
+    pub(super) marker: RbcPersistMarker,
     pub(super) outcome: io::Result<PersistOutcome>,
 }
 
@@ -212,8 +241,16 @@ fn spawn_rbc_persist_worker(
         crate::sumeragi::sumeragi_thread_builder("sumeragi-rbc-persist").spawn(move || {
             while let Ok(work) = work_rx.recv() {
                 let key = work.key;
+                let marker = work.marker;
                 let outcome = store.persist_snapshot(&work.persisted);
-                if result_tx.send(RbcPersistResult { key, outcome }).is_err() {
+                if result_tx
+                    .send(RbcPersistResult {
+                        key,
+                        marker,
+                        outcome,
+                    })
+                    .is_err()
+                {
                     break;
                 }
                 if let Some(wake) = wake_tx.as_ref() {
@@ -1472,9 +1509,8 @@ impl Actor {
                 "overwriting existing RBC session entry"
             );
         }
-        self.update_rbc_status_entry(key, &plan.session, false);
         self.record_rbc_session_roster(key, plan.roster.clone(), RbcRosterSource::Derived);
-        self.persist_rbc_session(key, &plan.session);
+        self.persist_rbc_session_and_update_status(key, &plan.session, false);
         Ok(())
     }
 
@@ -1634,8 +1670,7 @@ impl Actor {
         }
         self.flush_pending_rbc(key)?;
         if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &session, false);
-            self.persist_rbc_session(key, &session);
+            self.persist_rbc_session_and_update_status(key, &session, false);
         }
         self.publish_rbc_backlog_snapshot();
         self.maybe_emit_rbc_ready(key)?;
@@ -1971,8 +2006,7 @@ impl Actor {
             || outcome.layout_mismatch
             || invalidated;
         if should_update_status {
-            self.update_rbc_status_entry(key, &session, false);
-            self.persist_rbc_session(key, &session);
+            self.persist_rbc_session_and_update_status(key, &session, false);
         }
         if invalidated {
             self.clear_pending_rbc(&key);
@@ -2049,8 +2083,7 @@ impl Actor {
                 );
                 self.clear_pending_rbc(&key);
                 if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                    self.update_rbc_status_entry(key, &session, false);
-                    self.persist_rbc_session(key, &session);
+                    self.persist_rbc_session_and_update_status(key, &session, false);
                 }
                 self.publish_rbc_backlog_snapshot();
             }
@@ -3125,8 +3158,7 @@ impl Actor {
             self.flush_pending_rbc(key)?;
             self.maybe_emit_rbc_ready(key)?;
             if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                self.update_rbc_status_entry(key, &session, false);
-                self.persist_rbc_session(key, &session);
+                self.persist_rbc_session_and_update_status(key, &session, false);
             }
             self.publish_rbc_backlog_snapshot();
             self.request_commit_pipeline();
@@ -3179,8 +3211,7 @@ impl Actor {
         self.flush_pending_rbc(key)?;
         self.maybe_emit_rbc_ready(key)?;
         if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &session, false);
-            self.persist_rbc_session(key, &session);
+            self.persist_rbc_session_and_update_status(key, &session, false);
         }
         self.publish_rbc_backlog_snapshot();
         self.request_commit_pipeline();
@@ -3475,8 +3506,7 @@ impl Actor {
         }
         self.maybe_emit_rbc_ready(key)?;
         if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &session, false);
-            self.persist_rbc_session(key, &session);
+            self.persist_rbc_session_and_update_status(key, &session, false);
             if session.total_chunks() != 0
                 && session.received_chunks() == session.total_chunks()
                 && self.subsystems.da_rbc.rbc.pending.contains_key(&key)
@@ -4100,8 +4130,7 @@ impl Actor {
             );
         }
         if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &session, false);
-            self.persist_rbc_session(key, &session);
+            self.persist_rbc_session_and_update_status(key, &session, false);
         }
         if self.subsystems.da_rbc.rbc.pending.contains_key(&key) {
             self.flush_pending_rbc(key)?;
@@ -4133,12 +4162,8 @@ impl Actor {
                 true,
             );
         }
-        let telemetry_ref = self.telemetry_handle();
         self.publish_rbc_backlog_snapshot();
         if recorded_ready {
-            if let Some(telemetry) = telemetry_ref {
-                telemetry.inc_rbc_ready_broadcasts();
-            }
             iroha_logger::info!(
                 height = key.1,
                 view = key.2,
@@ -5199,8 +5224,7 @@ impl Actor {
             self.clear_pending_rbc(&key);
         }
         if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-            self.update_rbc_status_entry(key, &session, false);
-            self.persist_rbc_session(key, &session);
+            self.persist_rbc_session_and_update_status(key, &session, false);
         }
         if self
             .subsystems
@@ -5299,9 +5323,6 @@ impl Actor {
                         let roster_source = self
                             .rbc_session_roster_source(session_key)
                             .unwrap_or(RbcRosterSource::Init);
-                        if !roster_source.is_authoritative() {
-                            continue;
-                        }
                         let session_roster = self.rbc_session_roster(session_key);
                         if session_roster.is_empty() {
                             continue;
@@ -5316,6 +5337,7 @@ impl Actor {
                             &self.chain_hash,
                             &self.subsystems.da_rbc.rbc.manifest,
                             session_roster.as_slice(),
+                            roster_source.is_authoritative(),
                         ) {
                             Ok(outcome) => {
                                 if !outcome.removed.is_empty() {
@@ -5424,22 +5446,42 @@ impl Actor {
                 .rbc
                 .persist_inflight
                 .remove(&result.key);
+            let current_session = self
+                .subsystems
+                .da_rbc
+                .rbc
+                .sessions
+                .get(&result.key)
+                .cloned();
             match result.outcome {
                 Ok(outcome) => {
                     self.handle_rbc_store_evictions(&outcome.removed);
                     self.update_rbc_store_pressure(outcome.pressure);
-                    if self
-                        .subsystems
-                        .da_rbc
-                        .rbc
-                        .sessions
-                        .contains_key(&result.key)
-                    {
+                    if result.marker.is_complete() && current_session.is_some() {
                         self.subsystems
                             .da_rbc
                             .rbc
                             .persisted_full_sessions
                             .insert(result.key);
+                    } else {
+                        self.subsystems
+                            .da_rbc
+                            .rbc
+                            .persisted_full_sessions
+                            .remove(&result.key);
+                    }
+                    if let Some(session) = current_session.as_ref() {
+                        self.update_rbc_status_entry(result.key, session, false);
+                    }
+                    if let Some(session) = current_session
+                        && RbcPersistMarker::from_session(&session) != result.marker
+                    {
+                        self.subsystems
+                            .da_rbc
+                            .rbc
+                            .persisted_full_sessions
+                            .remove(&result.key);
+                        self.persist_rbc_session(result.key, &session);
                     }
                 }
                 Err(err) => {
@@ -5613,8 +5655,7 @@ impl Actor {
                     }
 
                     if let Some(session) = self.subsystems.da_rbc.rbc.sessions.get(&key).cloned() {
-                        self.update_rbc_status_entry(key, &session, false);
-                        self.persist_rbc_session(key, &session);
+                        self.persist_rbc_session_and_update_status(key, &session, false);
                     }
                     self.publish_rbc_backlog_snapshot();
                     if let Err(err) = self.maybe_emit_rbc_ready(key) {
@@ -5652,15 +5693,14 @@ impl Actor {
         if total_chunks == 0 {
             return;
         }
-        if session.received_chunks() < total_chunks {
+        let marker = RbcPersistMarker::from_session(session);
+        if marker.received_chunks == 0 {
             return;
         }
+        let session_complete = marker.is_complete();
         let roster_source = self
             .rbc_session_roster_source(key)
             .unwrap_or(RbcRosterSource::Init);
-        if !roster_source.is_authoritative() {
-            return;
-        }
         let session_roster = self.rbc_session_roster(key);
         if session_roster.is_empty() {
             return;
@@ -5671,21 +5711,31 @@ impl Actor {
             .rbc
             .persisted_full_sessions
             .contains(&key)
+            && session_complete
         {
             return;
         }
         if self.subsystems.da_rbc.rbc.persist_inflight.contains(&key) {
             return;
         }
-        if self.subsystems.da_rbc.rbc.persist_tx.is_some() {
+        // Restart recovery depends on the first in-flight snapshot being durable
+        // before tests or operators act on the persisted status snapshot.
+        // Completed sessions can still use the async worker.
+        let persist_synchronously = !session_complete;
+        if !persist_synchronously && self.subsystems.da_rbc.rbc.persist_tx.is_some() {
             let persisted = session.to_persisted(
                 key,
                 self.chain_hash,
                 &self.subsystems.da_rbc.rbc.manifest,
                 session_roster.as_slice(),
+                roster_source.is_authoritative(),
             );
             if let Some(tx) = self.subsystems.da_rbc.rbc.persist_tx.as_ref() {
-                match tx.try_send(RbcPersistWork { key, persisted }) {
+                match tx.try_send(RbcPersistWork {
+                    key,
+                    persisted,
+                    marker,
+                }) {
                     Ok(()) => {
                         self.subsystems.da_rbc.rbc.persist_inflight.insert(key);
                     }
@@ -5734,20 +5784,39 @@ impl Actor {
             &self.chain_hash,
             &self.subsystems.da_rbc.rbc.manifest,
             session_roster.as_slice(),
+            roster_source.is_authoritative(),
         ) {
             Ok(outcome) => {
                 self.handle_rbc_store_evictions(&outcome.removed);
                 self.update_rbc_store_pressure(outcome.pressure);
-                self.subsystems
-                    .da_rbc
-                    .rbc
-                    .persisted_full_sessions
-                    .insert(key);
+                if session_complete {
+                    self.subsystems
+                        .da_rbc
+                        .rbc
+                        .persisted_full_sessions
+                        .insert(key);
+                } else {
+                    self.subsystems
+                        .da_rbc
+                        .rbc
+                        .persisted_full_sessions
+                        .remove(&key);
+                }
             }
             Err(err) => {
                 warn!(?err, "failed to persist RBC session snapshot");
             }
         }
+    }
+
+    pub(super) fn persist_rbc_session_and_update_status(
+        &mut self,
+        key: SessionKey,
+        session: &RbcSession,
+        recovered: bool,
+    ) {
+        self.persist_rbc_session(key, session);
+        self.update_rbc_status_entry(key, session, recovered);
     }
 
     pub(super) fn handle_rbc_store_evictions(&mut self, removed: &[SessionKey]) {

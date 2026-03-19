@@ -142,10 +142,11 @@ pub(super) struct PersistOutcome {
     pub(super) pressure: StorePressure,
 }
 
-pub(super) const PERSIST_VERSION: u8 = 5;
+const LEGACY_PERSIST_VERSION: u8 = 5;
+pub(super) const PERSIST_VERSION: u8 = 6;
 
 fn persist_version_supported(version: u8) -> bool {
-    version == PERSIST_VERSION
+    version == LEGACY_PERSIST_VERSION || version == PERSIST_VERSION
 }
 
 /// Disk-backed store for RBC sessions.
@@ -221,6 +222,7 @@ impl ChunkStore {
         chain_hash: &Hash,
         manifest: &SoftwareManifest,
         session_roster: &[PeerId],
+        session_roster_authoritative: bool,
     ) -> io::Result<PersistOutcome> {
         let _suppressor = panic_hook::ScopedSuppressor::new();
         if self.max_sessions == 0 || self.max_bytes == 0 {
@@ -234,7 +236,13 @@ impl ChunkStore {
                 },
             });
         }
-        let persisted = session.to_persisted(key, *chain_hash, manifest, session_roster);
+        let persisted = session.to_persisted(
+            key,
+            *chain_hash,
+            manifest,
+            session_roster,
+            session_roster_authoritative,
+        );
         self.write_session(&persisted)?;
         let entries = self.scan_entries(Some(chain_hash), Some(manifest))?;
         let outcome = self.enforce_limits(entries)?;
@@ -795,6 +803,9 @@ pub(super) struct PersistedSession {
     /// Commit topology snapshot captured when this RBC session started.
     #[norito(default)]
     pub(crate) session_roster: Vec<PeerId>,
+    /// Whether the persisted roster snapshot was locally derived and authoritative.
+    #[norito(default)]
+    pub(crate) session_roster_authoritative: bool,
 }
 
 impl PersistedSession {
@@ -1016,6 +1027,7 @@ mod tests {
             chunks: Vec::new(),
             last_updated_ms: 0,
             session_roster: Vec::new(),
+            session_roster_authoritative: true,
         }
     }
 
@@ -1111,6 +1123,7 @@ mod tests {
             chunks: Vec::new(),
             last_updated_ms: 0,
             session_roster: Vec::new(),
+            session_roster_authoritative: true,
         };
         let mut encoded = to_bytes(&persisted).expect("encode persisted session");
         assert!(encoded.len() > 8);
@@ -1316,7 +1329,7 @@ mod tests {
         let manifest = test_manifest();
         let roster = vec![test_peer_id(1), test_peer_id(2)];
         let outcome = store
-            .persist_session(key, &session, &chain_hash, &manifest, &roster)
+            .persist_session(key, &session, &chain_hash, &manifest, &roster, true)
             .expect("persist session");
         assert!(outcome.removed.is_empty());
         assert!(matches!(
@@ -1367,7 +1380,7 @@ mod tests {
         let manifest = test_manifest();
 
         let outcome = store
-            .persist_session(key, &session, &chain_hash, &manifest, &[])
+            .persist_session(key, &session, &chain_hash, &manifest, &[], false)
             .expect("persist session");
         assert!(outcome.removed.is_empty());
 
@@ -1409,12 +1422,12 @@ mod tests {
         session.test_note_chunk(1, vec![4u8, 5, 6], 0);
         let computed_root = session.chunk_root().expect("chunk root");
 
-        let persisted = session.to_persisted(key, chain_hash, &manifest, &roster);
+        let persisted = session.to_persisted(key, chain_hash, &manifest, &roster, true);
         assert!(persisted.expected_chunk_root.is_none());
         assert_eq!(persisted.computed_chunk_root, Some(computed_root));
 
         let rebuilt = RbcSession::from_persisted_unchecked(&persisted).expect("rebuild session");
-        let roundtrip = rebuilt.to_persisted(key, chain_hash, &manifest, &roster);
+        let roundtrip = rebuilt.to_persisted(key, chain_hash, &manifest, &roster, true);
         assert_eq!(roundtrip.expected_chunk_root, Some(computed_root));
     }
 
@@ -1430,7 +1443,7 @@ mod tests {
         session.record_ready(1, vec![0xBB]);
         assert!(session.is_invalid());
 
-        let persisted = session.to_persisted(key, chain_hash, &manifest, &roster);
+        let persisted = session.to_persisted(key, chain_hash, &manifest, &roster, true);
         let rebuilt = RbcSession::from_persisted_unchecked(&persisted).expect("rebuild session");
         assert!(rebuilt.is_invalid());
         assert!(rebuilt.recovered_from_disk());
@@ -1464,7 +1477,7 @@ mod tests {
         let chain_hash = test_chain_hash();
         let manifest = test_manifest();
         let roster = vec![test_peer_id(1)];
-        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &roster);
+        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &roster, true);
         persisted.expected_chunk_root = Some(Hash::prehashed([0xEE; 32]));
 
         let path = ChunkStore::make_session_path(dir.path(), &key);
@@ -1503,7 +1516,7 @@ mod tests {
         let manifest = test_manifest();
 
         let outcome = store
-            .persist_session(key, &session, &chain_hash, &manifest, &[])
+            .persist_session(key, &session, &chain_hash, &manifest, &[], false)
             .expect("persist session");
         match outcome.pressure {
             StorePressure::SoftLimit { sessions, bytes } => {
@@ -1551,7 +1564,7 @@ mod tests {
         let chain_hash = test_chain_hash();
         let manifest = test_manifest();
         let outcome = store
-            .persist_session(key, &session, &chain_hash, &manifest, &[])
+            .persist_session(key, &session, &chain_hash, &manifest, &[], false)
             .expect("persist session");
         assert!(matches!(
             outcome.pressure,
@@ -1566,7 +1579,7 @@ mod tests {
         let chain_hash = test_chain_hash();
         let manifest = test_manifest();
         let key = session_key(4);
-        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &[]);
+        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &[], false);
         persisted.chunks.push(PersistedChunk {
             idx: 0,
             bytes: vec![9, 9, 9],
@@ -1585,7 +1598,7 @@ mod tests {
         let chain_hash = test_chain_hash();
         let manifest = test_manifest();
         let key = session_key(5);
-        let persisted = session.to_persisted(key, chain_hash, &manifest, &[]);
+        let persisted = session.to_persisted(key, chain_hash, &manifest, &[], false);
         let rebuilt = RbcSession::from_persisted_unchecked(&persisted).expect("rebuild session");
         assert_eq!(rebuilt.total_chunks(), 2);
         assert_eq!(rebuilt.received_chunks(), 1);
@@ -1601,7 +1614,7 @@ mod tests {
         let chain_hash = test_chain_hash();
         let manifest = test_manifest();
         let key = session_key(8);
-        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &[]);
+        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &[], false);
         persisted.chunks.clear();
         persisted.delivered = true;
         let rebuilt = RbcSession::from_persisted_unchecked(&persisted).expect("rebuild session");
@@ -1616,7 +1629,7 @@ mod tests {
         let chain_hash = test_chain_hash();
         let manifest = test_manifest();
         let key = session_key(6);
-        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &[]);
+        let mut persisted = session.to_persisted(key, chain_hash, &manifest, &[], false);
         persisted.payload_hash = Some(Hash::prehashed([0xAA; 32]));
         let err = RbcSession::from_persisted_unchecked(&persisted);
         assert!(matches!(

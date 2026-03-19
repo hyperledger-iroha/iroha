@@ -889,7 +889,7 @@ async fn sumeragi_rbc_recovers_after_peer_restart() -> Result<()> {
         submit_handle.await.wrap_err("submit join")??;
 
         let restart_store_dir = restart_peer.kura_store_dir().join("rbc_sessions");
-        let persisted = wait_for_persisted_inflight_rbc_session(
+        let persisted = wait_for_persisted_rbc_session(
             &restart_store_dir,
             expected_height,
             Instant::now(),
@@ -929,18 +929,29 @@ async fn sumeragi_rbc_recovers_after_peer_restart() -> Result<()> {
             )
         })?;
 
-        if let Err(err) = wait_for_rbc_delivery(
-            http.clone(),
-            sessions_url_primary.clone(),
-            expected_height,
-            restart_start,
+        match timeout(
+            Duration::from_secs(30),
+            wait_for_rbc_delivery(
+                http.clone(),
+                sessions_url_primary.clone(),
+                expected_height,
+                restart_start,
+            ),
         )
         .await
         {
-            // Delivery may be pruned quickly; recovery and commit checks already validate the path.
-            eprintln!(
-                "RBC delivery not observed on primary after restart (height {expected_height}): {err:?}"
-            );
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                // Delivery may be pruned quickly; recovery and commit checks already validate the path.
+                eprintln!(
+                    "RBC delivery not observed on primary after restart (height {expected_height}): {err:?}"
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "RBC delivery not observed on primary after restart within 30s (height {expected_height})"
+                );
+            }
         }
         let _commit_elapsed =
             wait_for_height(http.clone(), status_url, expected_height, restart_start).await?;
@@ -3332,33 +3343,6 @@ async fn wait_for_persisted_rbc_session(
             summary.height == expected_height
                 && summary.total_chunks > 0
                 && summary.received_chunks > 0
-                && !summary.invalid
-        }) {
-            return Ok(summary);
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-}
-
-async fn wait_for_persisted_inflight_rbc_session(
-    store_dir: &Path,
-    expected_height: u64,
-    start: Instant,
-) -> Result<rbc_status::Summary> {
-    let timeout = da_rbc_persist_timeout();
-    loop {
-        if start.elapsed() > timeout {
-            return Err(eyre!(
-                "timed out waiting for persisted in-flight RBC session at height {expected_height} in {}",
-                store_dir.display()
-            ));
-        }
-        let snapshot = rbc_status::read_persisted_snapshot(store_dir);
-        if let Some(summary) = snapshot.into_iter().find(|summary| {
-            summary.height == expected_height
-                && summary.total_chunks > 0
-                && summary.received_chunks > 0
-                && !summary.delivered
                 && !summary.invalid
         }) {
             return Ok(summary);

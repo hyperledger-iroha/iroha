@@ -213,7 +213,7 @@ mod tests {
         )
         .expect("chunk store init");
         store
-            .persist_session(key, &session, &chain_hash, &manifest, &[])
+            .persist_session(key, &session, &chain_hash, &manifest, &[], false)
             .expect("persist session");
 
         let sampled = sample_from_store(dir.path(), key, &chain_hash, &manifest, 1, None)
@@ -273,7 +273,7 @@ mod tests {
         )
         .expect("chunk store init");
         store
-            .persist_session(key, &session, &chain_hash, &manifest, &[])
+            .persist_session(key, &session, &chain_hash, &manifest, &[], false)
             .expect("persist session");
 
         let err = sample_from_store(dir.path(), key, &chain_hash, &manifest, 3, None)
