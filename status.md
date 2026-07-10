@@ -8086,9 +8086,13 @@ Last updated: 2026-07-10
   requests, verified-fold record bundle assembly,
   confidential-transfer-v2 verifier-record archives, local zk-asset Merkle
   paths, and Torii-backed zk-asset Merkle paths.
-- Kept Norito wire compatibility aligned with the top-up fixtures: packed
-  fixed32 fields are encoded as raw 32-byte values in the compact payloads and
-  verifier-record `status` is a 32-bit field.
+- Kept Norito wire compatibility aligned with the Rust derives and top-up
+  fixtures: direct fixed32 struct fields are packed as raw 32-byte values,
+  generic `Vec<[u8; 32]>` elements and `Option<[u8; 32]>` payloads retain
+  ConstVec's length-delimited per-byte framing, public-input schema and proof
+  envelope hashes carry the Iroha marker bit, and verifier-record `status`
+  remains a four-byte `u32` discriminant despite `ConfidentialStatus` using
+  `repr(u8)` in Rust.
 - Hardened the Swift Torii Merkle response path so duplicate JSON keys,
   noncanonical integer fields, non-lowercase fixed32 hex, path depth/count
   drift, root drift, direction-bit drift, reordered responses, and

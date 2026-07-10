@@ -239,6 +239,18 @@ path plus `lineageVerifierRecords` / raw `lineage_verifier_records` for
 additional Reserved-lineage verifier records. Use the plural field for
 multi-profile record-backed lineage witnesses, or place every Reserved-lineage
 verifier record there for vector-only callers.
+`KagemushaRecursiveSpendRequestCodecs` also exposes
+`encodeConfidentialTransferV2VerifierRecordArchive(verifierKeyBytes)` and
+`encodeConfidentialUnshieldV3VerifierRecordArchive(verifierKeyBytes)`. They
+produce canonical, active `offline_kagemusha` Halo2/IPA/Pallas verifier records
+with the governed circuit version, marked Iroha public-input schema hash,
+domain-separated verifier-key commitment, `halo2_default` gas schedule, 192 KiB
+proof cap, and inline key bytes. `buildRedeemProofAttachment(...)` returns the
+Norito archive, while `buildRedeemProofAttachmentValue(...)` returns the typed
+`ProofAttachment` accepted by `UnshieldInstruction.Builder.setProof`. Both
+overloads accept an optional `blockHeight`, enforce verifier lifecycle bounds,
+and call the native unshield verifier; mismatched or unsuccessful verification
+results fail closed before an attachment is returned.
 `normalizeAppendOutputCircuitId` and `isSupportedAppendOutputCircuitId` expose
 that explicit-selector rule for wallet-side preflight.
 `RECURSIVE_PREVIOUS_PROOF_OPEN_ENVELOPES_REQUIRED_COUNT_V1` and
