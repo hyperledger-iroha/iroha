@@ -1472,7 +1472,7 @@ function decodeInstructionEnvelope(bytes) {
   const inner = decodeNoritoFrame(
     innerBytes,
     "instruction.inner",
-    INNER_SCHEMA_HASH_BY_WIRE_ID[wireId] ?? null,
+    INNER_SCHEMA_HASH_BY_WIRE_ID[wireId] ?? undefined,
   );
   return { wireId, payload: inner.payload, innerFlags: inner.flags, innerFrame: innerBytes };
 }

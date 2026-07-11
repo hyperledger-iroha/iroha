@@ -1172,6 +1172,21 @@ test("native multisig proposal DTO preserves native instruction frames without J
   assert.ok(body.length > 32);
 });
 
+baseTest("multisig proposal DTO preserves pre-encoded instruction frames without JS schema entries", () => {
+  const unregisterDomainFrameBase64 =
+    "TlJUMAAAhip9dwddTSP/bBJh2wJ4EQBbAAAAAAAAALTmP5TEkWk3AhEQaXJvaGEudW5yZWdpc3RlckhAAAAAAAAAAE5SVDAAAELGg536OcCsghingYINbq4AGAAAAAAAAAB1Y/3aMx4tEQIBAAAAExILCndvbmRlcmxhbmQFBHNvcmE=";
+  const body = Buffer.from(
+    noritoEncodeMultisigProposeRequest({
+      multisig_account_alias: "cbdc@hbl.sbp",
+      signer_account_id: ACCOUNT_ID,
+      instructions: [unregisterDomainFrameBase64],
+    }),
+  );
+
+  assert.ok(body.length > 32);
+  assert.notEqual(body.indexOf(Buffer.from("iroha.unregister", "utf8")), -1);
+});
+
 baseTest("native multisig DTO encoders reject noncanonical signature_b64 text", () => {
   const canonicalSignature = canonicalSignatureBase64Fixture();
   const invalidSignatures = [
