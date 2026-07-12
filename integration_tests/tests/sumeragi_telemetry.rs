@@ -65,8 +65,6 @@ async fn npos_telemetry_soak_matches_metrics_under_adversarial_collectors() -> R
     init_instruction_registry();
 
     let npos_params = SumeragiNposParameters {
-        k_aggregators: COLLECTORS_K,
-        redundant_send_r: REDUNDANT_SEND_R,
         epoch_length_blocks: EPOCH_LENGTH_BLOCKS,
         ..SumeragiNposParameters::default()
     };
@@ -115,19 +113,7 @@ async fn npos_telemetry_soak_matches_metrics_under_adversarial_collectors() -> R
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(COLLECTORS_K),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(REDUNDANT_SEND_R),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(900),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(900),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos_params.into_custom_parameter(),

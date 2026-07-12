@@ -8529,7 +8529,6 @@ fn consensus_entry_caps(
         iroha_core::sumeragi::consensus::consensus_genesis_params_from_parameters(
             chain_id,
             &mode_tag,
-            entry.bls_domain.clone(),
             params,
             sumeragi,
         );
@@ -8711,7 +8710,6 @@ fn verify_genesis_metadata(
         iroha_core::sumeragi::consensus::consensus_genesis_params_from_parameters(
             &config.common.chain,
             mode_tag,
-            matched_meta.bls_domain.clone(),
             &params,
             &config.sumeragi,
         );
@@ -9838,16 +9836,6 @@ mod tests {
 
             let config = sample_config();
             let world = World::new();
-            {
-                let mut block = world.block();
-                // Retired mode-staging parameters may still exist in archived
-                // world state. They cannot select the live v2 mode.
-                let params = block.parameters.get_mut();
-                params.sumeragi.next_mode =
-                    Some(iroha_data_model::parameter::system::SumeragiConsensusMode::Npos);
-                params.sumeragi.mode_activation_height = Some(0);
-                block.commit();
-            }
             let kura = Kura::blank_kura_for_testing();
             let query = LiveQueryStore::start_test();
             let state = State::new_for_testing(world, kura, query);

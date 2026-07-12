@@ -6621,7 +6621,8 @@ pub(crate) mod valid {
             }
 
             let params = state.world().parameters();
-            let max_clock_drift = params.sumeragi().max_clock_drift();
+            let max_clock_drift =
+                iroha_data_model::parameter::system::LOCAL_WALL_CLOCK_TOLERANCE;
             let tx_params = params.transaction();
 
             if validation_profile.enforce_local_wall_clock() {
@@ -9794,7 +9795,8 @@ pub(crate) mod valid {
             };
 
             let params_snapshot = state_block.world.parameters();
-            let max_clock_drift = params_snapshot.sumeragi().max_clock_drift();
+            let max_clock_drift =
+                iroha_data_model::parameter::system::LOCAL_WALL_CLOCK_TOLERANCE;
             let tx_params = params_snapshot.transaction();
             let crypto_cfg = Arc::clone(&state_block.crypto);
             let chain_id = state_block.chain_id.clone();
@@ -18835,8 +18837,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -18912,8 +18913,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -19005,8 +19005,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -19091,8 +19090,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -19184,8 +19182,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -19258,8 +19255,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -19332,8 +19328,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -19567,8 +19562,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let committed_intent = DaPinIntent::new(
                 LaneId::new(0),
@@ -19758,8 +19752,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             let _prev_hash =
@@ -20500,8 +20493,7 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let mut params = Parameters::default();
-            params.sumeragi.da_enabled = true;
+            let params = Parameters::default();
             world.parameters = Cell::new(params);
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
 
@@ -21683,12 +21675,8 @@ pub(crate) mod valid {
             let genesis_account = AccountId::new(genesis_keypair.public_key().clone());
 
             let manifest = GenesisBuilder::new_without_executor(chain_id.clone(), ".")
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(100)))
                 .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(100)))
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(100)))
                 .next_transaction()
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)))
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(100)))
                 .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)))
                 .build_raw();
 

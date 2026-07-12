@@ -7231,28 +7231,6 @@ export class ToriiClient {
   }
 
   /**
-   * Fetch the collector plan snapshot (`GET /v1/sumeragi/collectors`).
-   * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<ToriiSumeragiCollectorsPlan>}
-   */
-  async getSumeragiCollectors(options = {}) {
-    const { signal } = normalizeSignalOnlyOption(
-      options,
-      "getSumeragiCollectors",
-    );
-    const response = await this._request("GET", "/v1/sumeragi/collectors", {
-      headers: JSON_ACCEPT_HEADERS,
-      signal,
-    });
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      throw new Error("sumeragi collectors endpoint returned no payload");
-    }
-    return normalizeSumeragiCollectorsPlan(payload);
-  }
-
-  /**
    * Fetch the on-chain Sumeragi parameter snapshot (`GET /v1/sumeragi/params`).
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<ToriiSumeragiParamsSnapshot>}
@@ -7304,189 +7282,6 @@ export class ToriiClient {
   async getSumeragiTelemetryTyped(options = {}) {
     const payload = await this.getSumeragiTelemetry(options);
     return normalizeSumeragiTelemetrySnapshot(payload, "sumeragi telemetry");
-  }
-
-  /**
-   * Fetch RBC throughput metrics (`GET /v1/sumeragi/rbc`).
-   * Returns null when telemetry is disabled or forbidden.
-   * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<any | null>}
-   */
-  async getSumeragiRbc(options = {}) {
-    const { signal } = normalizeSignalOnlyOption(options, "getSumeragiRbc");
-    const response = await this._request("GET", "/v1/sumeragi/rbc", {
-      headers: JSON_ACCEPT_HEADERS,
-      signal,
-    });
-    if (response.status === 403 || response.status === 503) {
-      return null;
-    }
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      throw new Error("sumeragi rbc response missing JSON body");
-    }
-    return normalizeSumeragiRbcSnapshot(
-      payload,
-      "sumeragi rbc response",
-    );
-  }
-
-  /**
-   * Fetch active RBC sessions (`GET /v1/sumeragi/rbc/sessions`).
-   * Returns null when telemetry outputs are disabled.
-   * @returns {Promise<any | null>}
-   */
-  async getSumeragiRbcSessions(options = {}) {
-    const { signal } = normalizeSignalOnlyOption(
-      options,
-      "getSumeragiRbcSessions",
-    );
-    const response = await this._request("GET", "/v1/sumeragi/rbc/sessions", {
-      headers: JSON_ACCEPT_HEADERS,
-      signal,
-    });
-    if (response.status === 403 || response.status === 503) {
-      return null;
-    }
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      throw new Error("sumeragi rbc sessions response missing JSON body");
-    }
-    return normalizeSumeragiRbcSessionsSnapshot(
-      payload,
-      "sumeragi rbc sessions response",
-    );
-  }
-
-  /**
-   * Fetch delivery status for a specific RBC session.
-   * Returns null when the session has not been observed.
-   * @param {number | string | bigint} height
-   * @param {number | string | bigint} view
-   * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<any | null>}
-   */
-  async getSumeragiRbcDelivered(height, view, options = {}) {
-    const { signal } = normalizeSignalOnlyOption(
-      options,
-      "getSumeragiRbcDelivered",
-    );
-    const normalizedHeight = ToriiClient._normalizeUnsignedInteger(height, "height", {
-      allowZero: true,
-    });
-    const normalizedView = ToriiClient._normalizeUnsignedInteger(view, "view", {
-      allowZero: true,
-    });
-    const response = await this._request(
-      "GET",
-      `/v1/sumeragi/rbc/delivered/${normalizedHeight}/${normalizedView}`,
-      { headers: JSON_ACCEPT_HEADERS, signal },
-    );
-    if (response.status === 404) {
-      return null;
-    }
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      throw new Error("sumeragi rbc delivered response missing JSON body");
-    }
-    return normalizeSumeragiRbcDeliveryStatus(
-      payload,
-      "sumeragi rbc delivered response",
-    );
-  }
-
-  /**
-   * Attempt to auto-detect a delivered RBC session for sampling.
-   * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<SumeragiRbcSession | null>}
-   */
-  async findRbcSamplingCandidate(options = {}) {
-    const { signal } = normalizeSignalOnlyOption(
-      options,
-      "findRbcSamplingCandidate",
-    );
-    const snapshot = await this.getSumeragiRbcSessions({ signal });
-    if (!snapshot || !Array.isArray(snapshot.items)) {
-      return null;
-    }
-    const candidate = snapshot.items.find(
-      (session) =>
-        session &&
-        session.delivered &&
-        typeof session.blockHash === "string" &&
-        session.blockHash.length > 0,
-    );
-    return candidate ?? null;
-  }
-
-  /**
-   * Request RBC chunk samples (`POST /v1/sumeragi/rbc/sample`).
-   * Returns null when the session payload is unavailable.
-   * @param {{
-   *   blockHash: string;
-   *   height: number | string | bigint;
-   *   view: number | string | bigint;
-   *   count?: number | string | bigint;
-   *   seed?: number | string | bigint;
-   *   apiToken?: string;
-   *   signal?: AbortSignal;
-   * }} options
-   * @returns {Promise<any | null>}
-   */
-  async sampleRbcChunks(options = {}) {
-    const record = requirePlainObjectOption(options, "sampleRbcChunks options");
-    assertSupportedOptionKeys(
-      record,
-      new Set(["blockHash", "height", "view", "count", "seed", "apiToken", "signal"]),
-      "sampleRbcChunks options",
-    );
-    const { signal } = normalizeSignalOption(record, "sampleRbcChunks");
-    const payload = {
-      block_hash: requireHexString(record.blockHash, "blockHash"),
-      height: ToriiClient._normalizeUnsignedInteger(record.height, "height", {
-        allowZero: true,
-      }),
-      view: ToriiClient._normalizeUnsignedInteger(record.view, "view", {
-        allowZero: true,
-      }),
-    };
-    if (record.count !== undefined && record.count !== null) {
-      payload.count = ToriiClient._normalizeUnsignedInteger(record.count, "count", {
-        allowZero: false,
-      });
-    }
-    if (record.seed !== undefined && record.seed !== null) {
-      payload.seed = ToriiClient._normalizeUnsignedInteger(record.seed, "seed", {
-        allowZero: true,
-      });
-    }
-    const headers = {
-      "Content-Type": APPLICATION_JSON,
-      Accept: APPLICATION_JSON,
-    };
-    if (record.apiToken) {
-      headers["X-API-Token"] = String(record.apiToken);
-    }
-    const response = await this._request("POST", "/v1/sumeragi/rbc/sample", {
-      headers,
-      body: JSON.stringify(payload),
-      signal,
-    });
-    if (response.status === 404) {
-      return null;
-    }
-    if (response.status === 401) {
-      throw new Error("RBC sampling requires a valid X-API-Token");
-    }
-    await this._expectStatus(response, [200]);
-    const sample = await this._maybeJson(response);
-    if (!sample) {
-      throw new Error("sumeragi rbc sample response missing JSON body");
-    }
-    return normalizeRbcSample(sample, "sumeragi rbc sample response");
   }
 
   /**
@@ -8350,14 +8145,6 @@ export class ToriiClient {
       baseUrl,
       options,
       "ToriiClient.buildConnectWebSocketUrl",
-    );
-  }
-
-  static buildRbcSampleRequest(session, overrides = {}) {
-    return buildRbcSampleRequestInternal(
-      session,
-      overrides,
-      "ToriiClient.buildRbcSampleRequest",
     );
   }
 
@@ -14067,186 +13854,6 @@ function parseLanePrivacyCommitment(entry, context) {
   return { id, scheme, merkle, snark };
 }
 
-function parseLaneSettlementCommitments(payload) {
-  if (payload == null) {
-    return [];
-  }
-  if (!Array.isArray(payload)) {
-    throw new TypeError("status.lane_settlement_commitments must be an array");
-  }
-  return payload.map((entry, index) => {
-    const record = ensureRecord(entry, `status.lane_settlement_commitments[${index}]`);
-    const swapMetadataRecord = record.swap_metadata;
-    let swapMetadata = null;
-    if (swapMetadataRecord != null) {
-      const metadata = ensureRecord(
-        swapMetadataRecord,
-        `status.lane_settlement_commitments[${index}].swap_metadata`,
-      );
-      swapMetadata = {
-        epsilon_bps: coerceNestedInt(
-          metadata,
-          "epsilon_bps",
-          `status.lane_settlement_commitments[${index}].swap_metadata`,
-        ),
-        twap_window_seconds: coerceNestedInt(
-          metadata,
-          "twap_window_seconds",
-          `status.lane_settlement_commitments[${index}].swap_metadata`,
-        ),
-        liquidity_profile:
-          metadata.liquidity_profile === undefined || metadata.liquidity_profile === null
-            ? ""
-            : String(metadata.liquidity_profile),
-        twap_local_per_xor:
-          metadata.twap_local_per_xor === undefined || metadata.twap_local_per_xor === null
-            ? ""
-            : String(metadata.twap_local_per_xor),
-        volatility_class:
-          metadata.volatility_class === undefined || metadata.volatility_class === null
-            ? ""
-            : String(metadata.volatility_class),
-      };
-    }
-    const receiptsRecord = record.receipts;
-    if (!Array.isArray(receiptsRecord)) {
-      throw new TypeError(
-        `status.lane_settlement_commitments[${index}].receipts must be an array`,
-      );
-    }
-    const receipts = receiptsRecord.map((receipt, receiptIndex) => {
-      const receiptRecord = ensureRecord(
-        receipt,
-        `status.lane_settlement_commitments[${index}].receipts[${receiptIndex}]`,
-      );
-      return {
-        source_id:
-          receiptRecord.source_id === undefined || receiptRecord.source_id === null
-            ? ""
-            : String(receiptRecord.source_id),
-        local_amount_micro: coerceNestedInt(
-          receiptRecord,
-          "local_amount_micro",
-          `status.lane_settlement_commitments[${index}].receipts[${receiptIndex}]`,
-        ),
-        xor_due_micro: coerceNestedInt(
-          receiptRecord,
-          "xor_due_micro",
-          `status.lane_settlement_commitments[${index}].receipts[${receiptIndex}]`,
-        ),
-        xor_after_haircut_micro: coerceNestedInt(
-          receiptRecord,
-          "xor_after_haircut_micro",
-          `status.lane_settlement_commitments[${index}].receipts[${receiptIndex}]`,
-        ),
-        xor_variance_micro: coerceNestedInt(
-          receiptRecord,
-          "xor_variance_micro",
-          `status.lane_settlement_commitments[${index}].receipts[${receiptIndex}]`,
-        ),
-        timestamp_ms: coerceNestedInt(
-          receiptRecord,
-          "timestamp_ms",
-          `status.lane_settlement_commitments[${index}].receipts[${receiptIndex}]`,
-        ),
-      };
-    });
-    return {
-      block_height: coerceNestedInt(
-        record,
-        "block_height",
-        `status.lane_settlement_commitments[${index}]`,
-      ),
-      lane_id: coerceNestedInt(record, "lane_id", `status.lane_settlement_commitments[${index}]`),
-      dataspace_id: coerceNestedInt(
-        record,
-        "dataspace_id",
-        `status.lane_settlement_commitments[${index}]`,
-      ),
-      tx_count: coerceNestedInt(record, "tx_count", `status.lane_settlement_commitments[${index}]`),
-      total_local_micro: coerceNestedInt(
-        record,
-        "total_local_micro",
-        `status.lane_settlement_commitments[${index}]`,
-      ),
-      total_xor_due_micro: coerceNestedInt(
-        record,
-        "total_xor_due_micro",
-        `status.lane_settlement_commitments[${index}]`,
-      ),
-      total_xor_after_haircut_micro: coerceNestedInt(
-        record,
-        "total_xor_after_haircut_micro",
-        `status.lane_settlement_commitments[${index}]`,
-      ),
-      total_xor_variance_micro: coerceNestedInt(
-        record,
-        "total_xor_variance_micro",
-        `status.lane_settlement_commitments[${index}]`,
-      ),
-      swap_metadata: swapMetadata,
-      receipts,
-    };
-  });
-}
-
-function parseLaneRelayEnvelopes(payload) {
-  if (payload == null) {
-    return [];
-  }
-  if (!Array.isArray(payload)) {
-    throw new TypeError("status.lane_relay_envelopes must be an array");
-  }
-  return payload.map((entry, index) => {
-    const context = `status.lane_relay_envelopes[${index}]`;
-    const record = ensureRecord(entry, context);
-    const blockHeader = ensureRecord(record.block_header, `${context}.block_header`);
-    const qc =
-      record.qc === undefined || record.qc === null ? null : ensureRecord(record.qc, `${context}.qc`);
-    const settlementCommitments = parseLaneSettlementCommitments([
-      record.settlement_commitment,
-    ]);
-    if (settlementCommitments.length !== 1) {
-      throw new TypeError(`${context}.settlement_commitment must be an object`);
-    }
-    const settlementHash = requireNonEmptyString(
-      record.settlement_hash,
-      `${context}.settlement_hash`,
-    );
-    const manifestRoot =
-      record.manifest_root === undefined || record.manifest_root === null
-        ? null
-        : requireNonEmptyString(record.manifest_root, `${context}.manifest_root`);
-    let fastpqProof = null;
-    if (record.fastpq_proof !== undefined && record.fastpq_proof !== null) {
-      const proof = ensureRecord(record.fastpq_proof, `${context}.fastpq_proof`);
-      fastpqProof = {
-        proof_digest: requireNonEmptyString(proof.proof_digest, `${context}.fastpq_proof.proof_digest`),
-        verified_at_height:
-          proof.verified_at_height === undefined || proof.verified_at_height === null
-            ? null
-            : coerceNestedInt(proof, "verified_at_height", `${context}.fastpq_proof`),
-      };
-    }
-    return {
-      lane_id: coerceNestedInt(record, "lane_id", context),
-      dataspace_id: coerceNestedInt(record, "dataspace_id", context),
-      block_height: coerceNestedInt(record, "block_height", context),
-      block_header: blockHeader,
-      qc,
-      da_commitment_hash:
-        record.da_commitment_hash === undefined || record.da_commitment_hash === null
-          ? null
-          : String(record.da_commitment_hash),
-      settlement_commitment: settlementCommitments[0],
-      settlement_hash: settlementHash,
-      rbc_bytes_total: coerceNestedInt(record, "rbc_bytes_total", context),
-      manifest_root: manifestRoot,
-      fastpq_proof: fastpqProof,
-    };
-  });
-}
-
 function parseLaneGovernance(payload) {
   if (payload == null) {
     return [];
@@ -14357,8 +13964,6 @@ function parseSumeragiStatusPayload(payload) {
       "pending_persistence_id",
       "last_committed_height",
       "last_committed_subject",
-      "lane_settlement_commitments",
-      "lane_relay_envelopes",
     ]),
     "sumeragi",
   );
@@ -14374,6 +13979,11 @@ function parseSumeragiStatusPayload(payload) {
   }
 
   const height = requireNonNegativeIntegerLike(record.height, "sumeragi.height");
+  const view = requireNonNegativeIntegerLike(record.view, "sumeragi.view");
+  const heightContextId = parseSumeragiV2HeightContextId(
+    record.height_context_id,
+    "sumeragi.height_context_id",
+  );
   const lastCommittedHeight = requireNonNegativeIntegerLike(
     record.last_committed_height,
     "sumeragi.last_committed_height",
@@ -14408,6 +14018,81 @@ function parseSumeragiStatusPayload(payload) {
     throw new RangeError("sumeragi.pending_persistence_id must be positive when present");
   }
 
+  const parsePrepareRef = (name) => {
+    if (record[name] == null) {
+      return null;
+    }
+    const reference = parseSumeragiV2QuorumCertificateRef(
+      record[name],
+      `sumeragi.${name}`,
+    );
+    if (reference.phase.phase !== "prepare") {
+      throw new TypeError(`sumeragi.${name} must reference a PrepareQC`);
+    }
+    assertSumeragiV2RoundBinding(
+      reference.round,
+      heightContextId,
+      height,
+      `sumeragi.${name}`,
+    );
+    if (reference.round.view > view) {
+      throw new RangeError(`sumeragi.${name} comes from a future view`);
+    }
+    return reference;
+  };
+
+  const lockedPrepareQc = parsePrepareRef("locked_prepare_qc");
+  const highestPrepareQc = parsePrepareRef("highest_prepare_qc");
+  if (
+    lockedPrepareQc !== null &&
+    highestPrepareQc !== null &&
+    lockedPrepareQc.round.view > highestPrepareQc.round.view
+  ) {
+    throw new RangeError(
+      "sumeragi.locked_prepare_qc must not be newer than sumeragi.highest_prepare_qc",
+    );
+  }
+
+  const lastTimeoutCertificate =
+    record.last_timeout_certificate == null
+      ? null
+      : parseSumeragiV2TimeoutCertificateRef(
+          record.last_timeout_certificate,
+          "sumeragi.last_timeout_certificate",
+        );
+  if (lastTimeoutCertificate !== null) {
+    assertSumeragiV2RoundBinding(
+      lastTimeoutCertificate.round,
+      heightContextId,
+      height,
+      "sumeragi.last_timeout_certificate",
+    );
+    if (lastTimeoutCertificate.round.view >= view) {
+      throw new RangeError(
+        "sumeragi.last_timeout_certificate must certify a preceding view",
+      );
+    }
+    const timeoutHighest = lastTimeoutCertificate.highest_prepare_qc;
+    if (timeoutHighest !== null) {
+      if (timeoutHighest.phase.phase !== "prepare") {
+        throw new TypeError(
+          "sumeragi.last_timeout_certificate.highest_prepare_qc must reference a PrepareQC",
+        );
+      }
+      assertSumeragiV2RoundBinding(
+        timeoutHighest.round,
+        heightContextId,
+        height,
+        "sumeragi.last_timeout_certificate.highest_prepare_qc",
+      );
+      if (timeoutHighest.round.view > lastTimeoutCertificate.round.view) {
+        throw new RangeError(
+          "sumeragi.last_timeout_certificate.highest_prepare_qc comes from a later view than the timeout certificate",
+        );
+      }
+    }
+  }
+
   return Object.freeze({
     protocol_version: protocolVersion,
     node_fingerprint: requireNonEmptyString(
@@ -14422,68 +14107,49 @@ function parseSumeragiStatusPayload(payload) {
       record.config_fingerprint,
       "sumeragi.config_fingerprint",
     ),
-    height_context_id: parseSumeragiV2HeightContextId(
-      record.height_context_id,
-      "sumeragi.height_context_id",
-    ),
+    height_context_id: heightContextId,
     height,
-    view: requireNonNegativeIntegerLike(record.view, "sumeragi.view"),
+    view,
     phase: parseSumeragiV2TaggedUnit(
       record.phase,
       "phase",
       new Set([
-        "AwaitingProposal",
-        "ReconstructingPayload",
-        "ValidatingPayload",
-        "Prepare",
-        "Commit",
-        "PendingApply",
+        "awaiting_proposal",
+        "reconstructing_payload",
+        "validating_payload",
+        "prepare",
+        "commit",
+        "pending_apply",
       ]),
       "sumeragi.phase",
     ),
     leader: parseSumeragiV2ValidatorIndex(record.leader, "sumeragi.leader"),
-    locked_prepare_qc:
-      record.locked_prepare_qc == null
-        ? null
-        : parseSumeragiV2QuorumCertificateRef(
-            record.locked_prepare_qc,
-            "sumeragi.locked_prepare_qc",
-          ),
-    highest_prepare_qc:
-      record.highest_prepare_qc == null
-        ? null
-        : parseSumeragiV2QuorumCertificateRef(
-            record.highest_prepare_qc,
-            "sumeragi.highest_prepare_qc",
-          ),
-    last_timeout_certificate:
-      record.last_timeout_certificate == null
-        ? null
-        : parseSumeragiV2TimeoutCertificateRef(
-            record.last_timeout_certificate,
-            "sumeragi.last_timeout_certificate",
-          ),
+    locked_prepare_qc: lockedPrepareQc,
+    highest_prepare_qc: highestPrepareQc,
+    last_timeout_certificate: lastTimeoutCertificate,
     body_state: parseSumeragiV2TaggedUnit(
       record.body_state,
       "state",
       new Set([
-        "Missing",
-        "Reconstructing",
-        "Stored",
-        "Validated",
-        "PendingApply",
-        "Applied",
+        "missing",
+        "reconstructing",
+        "stored",
+        "validated",
+        "pending_apply",
+        "applied",
       ]),
       "sumeragi.body_state",
     ),
     pending_persistence_id: pendingPersistenceId,
     last_committed_height: lastCommittedHeight,
     last_committed_subject: lastCommittedSubject,
-    lane_settlement_commitments: parseLaneSettlementCommitments(
-      record.lane_settlement_commitments,
-    ),
-    lane_relay_envelopes: parseLaneRelayEnvelopes(record.lane_relay_envelopes),
   });
+}
+
+function assertSumeragiV2RoundBinding(round, contextId, height, context) {
+  if (round.height !== height || round.context_id[0] !== contextId[0]) {
+    throw new TypeError(`${context} is not bound to the reported height context`);
+  }
 }
 
 function assertSumeragiV2Fields(record, allowed, context) {
@@ -14546,10 +14212,13 @@ function parseSumeragiV2BlockSubject(value, context) {
     context,
   );
   return Object.freeze({
-    parent_block_hash: requireNonEmptyString(
-      record.parent_block_hash,
-      `${context}.parent_block_hash`,
-    ),
+    parent_block_hash:
+      record.parent_block_hash == null
+        ? null
+        : requireNonEmptyString(
+            record.parent_block_hash,
+            `${context}.parent_block_hash`,
+          ),
     block_hash: requireNonEmptyString(record.block_hash, `${context}.block_hash`),
     payload_hash: requireNonEmptyString(
       record.payload_hash,
@@ -14558,18 +14227,76 @@ function parseSumeragiV2BlockSubject(value, context) {
   });
 }
 
+function parseSumeragiV2ExecutionCommitment(value, context) {
+  const record = ensureRecord(value, context);
+  assertSumeragiV2Fields(
+    record,
+    new Set([
+      "parent_state_root",
+      "post_state_root",
+      "ordinary_writes_root",
+      "topup_anchor_root",
+      "topup_anchor_count",
+    ]),
+    context,
+  );
+  const topupAnchorCount = parseSumeragiV2ValidatorIndex(
+    record.topup_anchor_count,
+    `${context}.topup_anchor_count`,
+  );
+  if (topupAnchorCount > 16) {
+    throw new RangeError(`${context}.topup_anchor_count exceeds the protocol maximum of 16`);
+  }
+  const topupAnchorRoot =
+    record.topup_anchor_root == null
+      ? null
+      : requireNonEmptyString(
+          record.topup_anchor_root,
+          `${context}.topup_anchor_root`,
+        );
+  if ((topupAnchorCount === 0) !== (topupAnchorRoot === null)) {
+    throw new TypeError(
+      `${context}.topup_anchor_root presence must match topup_anchor_count`,
+    );
+  }
+  return Object.freeze({
+    parent_state_root: requireNonEmptyString(
+      record.parent_state_root,
+      `${context}.parent_state_root`,
+    ),
+    post_state_root: requireNonEmptyString(
+      record.post_state_root,
+      `${context}.post_state_root`,
+    ),
+    ordinary_writes_root: requireNonEmptyString(
+      record.ordinary_writes_root,
+      `${context}.ordinary_writes_root`,
+    ),
+    topup_anchor_root: topupAnchorRoot,
+    topup_anchor_count: topupAnchorCount,
+  });
+}
+
 function parseSumeragiV2QuorumCertificateRef(value, context) {
   const record = ensureRecord(value, context);
-  assertSumeragiV2Fields(record, new Set(["round", "phase", "subject"]), context);
+  assertSumeragiV2Fields(
+    record,
+    new Set(["round", "phase", "subject", "execution_commitment"]),
+    context,
+  );
   return Object.freeze({
     round: parseSumeragiV2ConsensusRound(record.round, `${context}.round`),
     phase: parseSumeragiV2TaggedUnit(
       record.phase,
       "phase",
-      new Set(["Prepare", "Commit"]),
+      new Set(["prepare", "commit"]),
       `${context}.phase`,
     ),
     subject: parseSumeragiV2BlockSubject(record.subject, `${context}.subject`),
+    execution_commitment: parseSumeragiV2ExecutionCommitment(
+      record.execution_commitment,
+      `${context}.execution_commitment`,
+    ),
   });
 }
 
@@ -14592,42 +14319,6 @@ function parseSumeragiV2TimeoutCertificateRef(value, context) {
     certificate_hash: requireNonEmptyString(
       record.certificate_hash,
       `${context}.certificate_hash`,
-    ),
-  });
-}
-
-function parseConsensusCaps(value) {
-  const record = ensureRecord(value, "sumeragi.consensus_caps");
-  return Object.freeze({
-    collectors_k: coerceInteger(record.collectors_k, "sumeragi.consensus_caps.collectors_k"),
-    redundant_send_r: coerceInteger(
-      record.redundant_send_r,
-      "sumeragi.consensus_caps.redundant_send_r",
-    ),
-    da_enabled: coerceBoolean(record.da_enabled, "sumeragi.consensus_caps.da_enabled"),
-    rbc_chunk_max_bytes: coerceInteger(
-      record.rbc_chunk_max_bytes,
-      "sumeragi.consensus_caps.rbc_chunk_max_bytes",
-    ),
-    rbc_session_ttl_ms: coerceInteger(
-      record.rbc_session_ttl_ms,
-      "sumeragi.consensus_caps.rbc_session_ttl_ms",
-    ),
-    rbc_store_max_sessions: coerceInteger(
-      record.rbc_store_max_sessions,
-      "sumeragi.consensus_caps.rbc_store_max_sessions",
-    ),
-    rbc_store_soft_sessions: coerceInteger(
-      record.rbc_store_soft_sessions,
-      "sumeragi.consensus_caps.rbc_store_soft_sessions",
-    ),
-    rbc_store_max_bytes: coerceInteger(
-      record.rbc_store_max_bytes,
-      "sumeragi.consensus_caps.rbc_store_max_bytes",
-    ),
-    rbc_store_soft_bytes: coerceInteger(
-      record.rbc_store_soft_bytes,
-      "sumeragi.consensus_caps.rbc_store_soft_bytes",
     ),
   });
 }
@@ -14905,73 +14596,10 @@ function normalizeSumeragiPrfContext(payload, context) {
   };
 }
 
-function normalizeSumeragiCollectorsPlan(payload) {
-  const record = ensureRecord(payload, "sumeragi collectors response");
-  return {
-    consensus_mode: requireNonEmptyString(
-      record.consensus_mode,
-      "sumeragi collectors.consensus_mode",
-    ),
-    mode: requireNonEmptyString(record.mode, "sumeragi collectors.mode"),
-    topology_len: coerceInteger(record.topology_len, "sumeragi collectors.topology_len"),
-    min_votes_for_commit: coerceInteger(
-      record.min_votes_for_commit,
-      "sumeragi collectors.min_votes_for_commit",
-    ),
-    proxy_tail_index: coerceInteger(record.proxy_tail_index, "sumeragi collectors.proxy_tail_index"),
-    height: coerceInteger(record.height, "sumeragi collectors.height"),
-    view: coerceInteger(record.view, "sumeragi collectors.view"),
-    collectors_k: coerceInteger(record.collectors_k, "sumeragi collectors.collectors_k"),
-    redundant_send_r: coerceInteger(record.redundant_send_r, "sumeragi collectors.redundant_send_r"),
-    epoch_seed:
-      record.epoch_seed == null
-        ? null
-        : requireNonEmptyString(record.epoch_seed, "sumeragi collectors.epoch_seed"),
-    collectors: normalizeSumeragiCollectorList(record.collectors, "sumeragi collectors.collectors"),
-    prf: normalizeSumeragiPrfContext(record.prf, "sumeragi collectors.prf"),
-  };
-}
-
-function normalizeSumeragiCollectorEntry(payload, context) {
-  const record = ensureRecord(payload, context);
-  return {
-    index: coerceInteger(record.index, `${context}.index`),
-    peer_id: requireNonEmptyString(record.peer_id, `${context}.peer_id`),
-  };
-}
-
-function normalizeSumeragiCollectorList(payload, context) {
-  if (!Array.isArray(payload)) {
-    throw new TypeError(`${context} must be an array`);
-  }
-  return payload.map((entry, index) =>
-    normalizeSumeragiCollectorEntry(entry, `${context}[${index}]`),
-  );
-}
-
 function normalizeSumeragiParamsSnapshot(payload) {
   const record = ensureRecord(payload, "sumeragi params response");
   return {
     block_time_ms: coerceInteger(record.block_time_ms, "sumeragi params.block_time_ms"),
-    commit_time_ms: coerceInteger(record.commit_time_ms, "sumeragi params.commit_time_ms"),
-    max_clock_drift_ms: coerceInteger(
-      record.max_clock_drift_ms,
-      "sumeragi params.max_clock_drift_ms",
-    ),
-    collectors_k: coerceInteger(record.collectors_k, "sumeragi params.collectors_k"),
-    redundant_send_r: coerceInteger(record.redundant_send_r, "sumeragi params.redundant_send_r"),
-    da_enabled: coerceBoolean(record.da_enabled, "sumeragi params.da_enabled"),
-    next_mode:
-      record.next_mode == null
-        ? null
-        : requireNonEmptyString(record.next_mode, "sumeragi params.next_mode"),
-    mode_activation_height:
-      record.mode_activation_height == null
-        ? null
-        : coerceInteger(
-            record.mode_activation_height,
-            "sumeragi params.mode_activation_height",
-          ),
     chain_height: coerceInteger(record.chain_height, "sumeragi params.chain_height"),
   };
 }
@@ -27035,7 +26663,7 @@ function normalizePipelinePreflight(payload, context = "pipeline preflight respo
     chain_height: coerceNestedInt(record, "chain_height", context),
     sumeragi: {
       block_time_ms: coerceNestedInt(sumeragi, "block_time_ms", `${context}.sumeragi`),
-      commit_time_ms: coerceNestedInt(sumeragi, "commit_time_ms", `${context}.sumeragi`),
+      round_timeout_ms: coerceNestedInt(sumeragi, "round_timeout_ms", `${context}.sumeragi`),
       stall_threshold_ms: coerceNestedInt(
         sumeragi,
         "stall_threshold_ms",
@@ -32925,203 +32553,6 @@ function isLikelyBrowserWebSocket(impl) {
   return impl === browserWebSocket;
 }
 
-function normalizeSumeragiRbcSnapshot(payload, context) {
-  const record = ensureRecord(payload, context);
-  return {
-    sessionsActive: coerceStatusInt(
-      record.sessions_active,
-      `${context}.sessions_active`,
-    ),
-    sessionsPrunedTotal: coerceStatusInt(
-      record.sessions_pruned_total,
-      `${context}.sessions_pruned_total`,
-    ),
-    readyBroadcastsTotal: coerceStatusInt(
-      record.ready_broadcasts_total,
-      `${context}.ready_broadcasts_total`,
-    ),
-    deliverBroadcastsTotal: coerceStatusInt(
-      record.deliver_broadcasts_total,
-      `${context}.deliver_broadcasts_total`,
-    ),
-    payloadBytesDeliveredTotal: coerceStatusInt(
-      record.payload_bytes_delivered_total,
-      `${context}.payload_bytes_delivered_total`,
-    ),
-  };
-}
-
-function normalizeSumeragiRbcSessionsSnapshot(payload, context) {
-  const record = ensureRecord(payload, context);
-  const rawItems = Array.isArray(record.items) ? record.items : [];
-  const items = rawItems.map((entry, index) =>
-    normalizeSumeragiRbcSession(entry, `${context}.items[${index}]`),
-  );
-  return {
-    sessionsActive: coerceStatusInt(
-      record.sessions_active,
-      `${context}.sessions_active`,
-    ),
-    items,
-  };
-}
-
-function normalizeSumeragiRbcSession(payload, context) {
-  const record = ensureRecord(payload, context);
-  return {
-    blockHash: optionalString(record.block_hash, `${context}.block_hash`),
-    height: coerceStatusInt(record.height, `${context}.height`),
-    view: coerceStatusInt(record.view, `${context}.view`),
-    totalChunks: coerceStatusInt(record.total_chunks, `${context}.total_chunks`),
-    receivedChunks: coerceStatusInt(
-      record.received_chunks,
-      `${context}.received_chunks`,
-    ),
-    readyCount: coerceStatusInt(record.ready_count, `${context}.ready_count`),
-    delivered: requireBooleanLike(record.delivered, `${context}.delivered`),
-    invalid: requireBooleanLike(record.invalid, `${context}.invalid`),
-    payloadHash: optionalString(
-      record.payload_hash,
-      `${context}.payload_hash`,
-    ),
-    recovered: requireBooleanLike(record.recovered, `${context}.recovered`),
-  };
-}
-
-function normalizeSumeragiRbcDeliveryStatus(payload, context) {
-  const record = ensureRecord(payload, context);
-  return {
-    height: coerceStatusInt(record.height, `${context}.height`),
-    view: coerceStatusInt(record.view, `${context}.view`),
-    delivered: requireBooleanLike(record.delivered, `${context}.delivered`),
-    present: requireBooleanLike(record.present, `${context}.present`),
-    blockHash: optionalString(record.block_hash, `${context}.block_hash`),
-    readyCount: coerceStatusInt(record.ready_count, `${context}.ready_count`),
-    receivedChunks: coerceStatusInt(
-      record.received_chunks,
-      `${context}.received_chunks`,
-    ),
-    totalChunks: coerceStatusInt(record.total_chunks, `${context}.total_chunks`),
-  };
-}
-
-function normalizeRbcSample(payload, context) {
-  const record = ensureRecord(payload, context);
-  const blockHash = requireHexString(record.block_hash, `${context}.block_hash`);
-  const chunkRoot = requireHexString(record.chunk_root, `${context}.chunk_root`);
-  const samplesRaw = Array.isArray(record.samples) ? record.samples : [];
-  const samples = samplesRaw.map((entry, index) =>
-    normalizeRbcChunkProof(entry, `${context}.samples[${index}]`),
-  );
-  let payloadHash = null;
-  if (record.payload_hash != null) {
-    payloadHash = requireHexString(record.payload_hash, `${context}.payload_hash`);
-  }
-  return {
-    blockHash,
-    height: coerceStatusInt(record.height, `${context}.height`),
-    view: coerceStatusInt(record.view, `${context}.view`),
-    totalChunks: coerceStatusInt(record.total_chunks, `${context}.total_chunks`),
-    chunkRoot,
-    payloadHash,
-    samples,
-  };
-}
-
-function normalizeRbcChunkProof(payload, context) {
-  const record = ensureRecord(payload, context);
-  return {
-    index: ToriiClient._normalizeUnsignedInteger(
-      record.index,
-      `${context}.index`,
-      { allowZero: true },
-    ),
-    chunkHex: requireHexString(record.chunk_hex, `${context}.chunk_hex`),
-    digestHex: requireHexString(record.digest_hex, `${context}.digest_hex`),
-    proof: normalizeRbcMerkleProof(record.proof, `${context}.proof`),
-  };
-}
-
-function normalizeRbcMerkleProof(payload, context) {
-  const record = ensureRecord(payload, context);
-  const auditPathRaw = Array.isArray(record.audit_path) ? record.audit_path : [];
-  const auditPath = auditPathRaw.map((entry, index) => {
-    if (entry === null || entry === undefined) {
-      return null;
-    }
-    return requireHexString(entry, `${context}.audit_path[${index}]`);
-  });
-  let depth = null;
-  if (record.depth !== undefined && record.depth !== null) {
-    depth = ToriiClient._normalizeUnsignedInteger(
-      record.depth,
-      `${context}.depth`,
-      { allowZero: true },
-    );
-  }
-  return {
-    leafIndex: ToriiClient._normalizeUnsignedInteger(
-      record.leaf_index,
-      `${context}.leaf_index`,
-      { allowZero: true },
-    ),
-    depth,
-    auditPath,
-  };
-}
-
-function buildRbcSampleRequestInternal(session, overrides, context) {
-  if (!session || typeof session !== "object") {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      `${context}: session must be an object`,
-      `${context}.session`,
-    );
-  }
-  if (overrides === null || (overrides !== undefined && typeof overrides !== "object")) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      `${context}: overrides must be an object`,
-      `${context}.overrides`,
-    );
-  }
-  const opts = overrides ?? {};
-  const blockHash = requireHexString(session.blockHash, `${context}.blockHash`);
-  const height = ToriiClient._normalizeUnsignedInteger(
-    session.height,
-    `${context}.height`,
-    { allowZero: true },
-  );
-  const view = ToriiClient._normalizeUnsignedInteger(
-    session.view,
-    `${context}.view`,
-    { allowZero: true },
-  );
-  const request = {
-    blockHash,
-    height,
-    view,
-  };
-  if (opts.count !== undefined && opts.count !== null) {
-    request.count = ToriiClient._normalizeUnsignedInteger(
-      opts.count,
-      `${context}.count`,
-      { allowZero: false },
-    );
-  }
-  if (opts.seed !== undefined && opts.seed !== null) {
-    request.seed = ToriiClient._normalizeUnsignedInteger(
-      opts.seed,
-      `${context}.seed`,
-      { allowZero: true },
-    );
-  }
-  if (opts.apiToken !== undefined && opts.apiToken !== null) {
-    request.apiToken = String(opts.apiToken);
-  }
-  return request;
-}
-
 function decodeVarintBuffer(buffer, startIndex, context) {
   let value = 0n;
   let shift = 0n;
@@ -33788,14 +33219,6 @@ export function verifyIdentifierResolutionReceipt(receipt, policySummary) {
         `verifyIdentifierResolutionReceipt: unsupported algorithm ${verifyingKey.algorithm}`,
       );
   }
-}
-
-export function buildRbcSampleRequest(session, overrides = {}) {
-  return buildRbcSampleRequestInternal(
-    session,
-    overrides,
-    "buildRbcSampleRequest",
-  );
 }
 
 export function buildConnectWebSocketUrl(baseUrl, options = {}) {

@@ -221,15 +221,8 @@ async fn wait_for_submit_connectivity(
     }
 }
 
-fn npos_custom_parameter(collectors_k: u16, redundant_send_r: u8) -> Parameter {
-    Parameter::Custom(
-        SumeragiNposParameters {
-            k_aggregators: collectors_k,
-            redundant_send_r,
-            ..SumeragiNposParameters::default()
-        }
-        .into_custom_parameter(),
-    )
+fn npos_custom_parameter() -> Parameter {
+    Parameter::Custom(SumeragiNposParameters::default().into_custom_parameter())
 }
 
 fn i64_to_f64(value: i64) -> f64 {
@@ -364,11 +357,7 @@ impl Stats {
 async fn npos_baseline_1s_k3_captures_metrics() -> Result<()> {
     init_instruction_registry();
 
-    let npos_params = SumeragiNposParameters {
-        k_aggregators: COLLECTORS_K,
-        redundant_send_r: REDUNDANT_SEND_R,
-        ..SumeragiNposParameters::default()
-    };
+    let npos_params = SumeragiNposParameters::default();
 
     let builder = NetworkBuilder::new()
         .with_peers(6)
@@ -386,19 +375,10 @@ async fn npos_baseline_1s_k3_captures_metrics() -> Result<()> {
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(BLOCK_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(BLOCK_TIME_MS),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Block(
             BlockParameter::MaxTransactions(nonzero!(1_u64)),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(COLLECTORS_K),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(REDUNDANT_SEND_R),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos_params.into_custom_parameter(),
@@ -765,21 +745,9 @@ async fn npos_queue_backpressure_triggers_metrics() -> Result<()> {
                 .write(["queue", "capacity_per_user"], QUEUE_CAPACITY_PER_USER);
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(1_500),
         )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(collectors_k),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(redundant_send_r),
-        )))
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter(
-            collectors_k,
-            redundant_send_r,
-        )));
+        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -1002,21 +970,9 @@ async fn npos_pacemaker_jitter_within_band() -> Result<()> {
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(1_500),
         )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(collectors_k),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(redundant_send_r),
-        )))
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter(
-            collectors_k,
-            redundant_send_r,
-        )));
+        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -1201,24 +1157,9 @@ async fn npos_rbc_store_backpressure_records_metrics() -> Result<()> {
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(collectors_k),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(redundant_send_r),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(1_500),
         )))
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter(
-            collectors_k,
-            redundant_send_r,
-        )));
+        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -1387,24 +1328,9 @@ async fn npos_redundant_send_retries_update_metrics() -> Result<()> {
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(collectors_k),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(redundant_send_r),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(1_500),
         )))
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter(
-            collectors_k,
-            redundant_send_r,
-        )));
+        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -1531,24 +1457,9 @@ async fn npos_rbc_chunk_loss_fault_reports_backlog() -> Result<()> {
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(collectors_k),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(redundant_send_r),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(1_500),
         )))
-        .with_genesis_instruction(SetParameter::new(npos_custom_parameter(
-            collectors_k,
-            redundant_send_r,
-        )));
+        .with_genesis_instruction(SetParameter::new(npos_custom_parameter()));
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,

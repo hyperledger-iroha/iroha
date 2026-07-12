@@ -99,13 +99,6 @@
       "parameters": {
         "sumeragi": {
           "block_time_ms": 100,
-          "commit_time_ms": 100,
-          "min_finality_ms": 100,
-          "pacing_factor_bps": 10000,
-          "max_clock_drift_ms": 1000,
-          "collectors_k": 1,
-          "collectors_redundant_send_r": 1,
-          "da_enabled": true,
           "key_activation_lead_blocks": 1,
           "key_overlap_grace_blocks": 8,
           "key_expiry_grace_blocks": 0,
@@ -155,13 +148,11 @@
               "epoch_seed": "4D5FC075E21E35B005F84FB9A3810B339776C77DC1027BEA6A14CB2D300C9AC9",
               "evidence_horizon_blocks": 7200,
               "finality_margin_blocks": 8,
-              "k_aggregators": 3,
               "max_entity_correlation_pct": 25,
               "max_nominator_concentration_pct": 25,
               "max_validators": 128,
               "min_nomination_bond": 1,
               "min_self_bond": 1000,
-              "redundant_send_r": 3,
               "seat_band_pct": 5,
               "slashing_delay_blocks": 259200,
               "vrf_commit_window_blocks": 100,
@@ -281,7 +272,7 @@
   "sumeragi_v2": {
     "da_layout": {
       "encoding": {
-        "encoding": "ReedSolomon16",
+        "encoding": "reed_solomon16",
         "details": null
       },
       "chunk_size_bytes": 262144,

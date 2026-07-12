@@ -1230,7 +1230,6 @@ impl UnstableNetwork {
         let mut builder = NetworkBuilder::new()
             .with_auto_populated_trusted_peers()
             .with_peers(self.n_peers)
-            .with_data_availability_enabled(true)
             .with_default_pipeline_time()
             // Slow gossip slightly so the relay toggles mirror the higher RTT budget of
             // the default consensus pipeline.
@@ -1255,13 +1254,7 @@ impl UnstableNetwork {
                             ["sumeragi", "collectors", "redundant_send_r"],
                             i64::from(redundant_send_r),
                         );
-                })
-                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::CollectorsK(collectors_k),
-                )))
-                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::RedundantSendR(redundant_send_r),
-                )));
+                });
         }
 
         builder.build()

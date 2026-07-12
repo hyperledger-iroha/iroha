@@ -36,11 +36,7 @@ const LATENCY_SYNC_TIMEOUT: Duration = Duration::from_secs(600);
 async fn npos_pacemaker_targets_one_second_under_250ms_links() -> Result<()> {
     init_instruction_registry();
 
-    let npos_params = SumeragiNposParameters {
-        k_aggregators: COLLECTORS_K,
-        redundant_send_r: REDUNDANT_SEND_R,
-        ..SumeragiNposParameters::default()
-    };
+    let npos_params = SumeragiNposParameters::default();
 
     let builder = NetworkBuilder::new()
         .with_peers(4)
@@ -59,19 +55,10 @@ async fn npos_pacemaker_targets_one_second_under_250ms_links() -> Result<()> {
                     i64::from(REDUNDANT_SEND_R),
                 );
         })
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(COMMIT_TIME_MS),
-        )))
         // The localnet builder injects a short default pipeline first, so commit_time must be
         // raised before block_time to keep the intermediate state valid.
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(BLOCK_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(COLLECTORS_K),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(REDUNDANT_SEND_R),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Block(
             BlockParameter::MaxTransactions(nonzero!(1_u64)),

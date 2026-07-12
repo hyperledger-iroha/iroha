@@ -175,6 +175,81 @@ final class SumeragiV2WireFixtureTests: XCTestCase {
         XCTAssertNotNil(decoded.lastCommittedSubject)
     }
 
+    func testRustCanonicalStatusJSONParsesWithTheToriiModel() throws {
+        let data = try Data(
+            contentsOf: repositoryFixtureURL("fixtures/sumeragi_v2/status_v2.json")
+        )
+        let decoded = try JSONDecoder().decode(ToriiSumeragiStatusSnapshot.self, from: data)
+
+        XCTAssertEqual(decoded.protocolVersion, 2)
+        XCTAssertEqual(decoded.height, 1)
+        XCTAssertEqual(decoded.view, 3)
+        XCTAssertEqual(decoded.phase, .prepare)
+        XCTAssertEqual(decoded.bodyState, .validated)
+        XCTAssertEqual(decoded.lockedPrepareQC?.phase, .prepare)
+    }
+
+    func testToriiStatusJSONFailsClosedOnSemanticAndSchemaDrift() throws {
+        let data = try Data(
+            contentsOf: repositoryFixtureURL("fixtures/sumeragi_v2/status_v2.json")
+        )
+        let base = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        func assertRejected(
+            _ name: String,
+            mutate: (inout [String: Any]) -> Void
+        ) throws {
+            var payload = base
+            mutate(&payload)
+            let encoded = try JSONSerialization.data(withJSONObject: payload)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(ToriiSumeragiStatusSnapshot.self, from: encoded),
+                name
+            )
+        }
+
+        try assertRejected("PascalCase phase") { payload in
+            payload["phase"] = ["phase": "Prepare", "details": NSNull()]
+        }
+        try assertRejected("retired lane extension") { payload in
+            payload["lane_relay_envelopes"] = []
+        }
+        try assertRejected("CommitQC lock") { payload in
+            var lock = payload["locked_prepare_qc"] as! [String: Any]
+            lock["phase"] = ["phase": "commit", "details": NSNull()]
+            payload["locked_prepare_qc"] = lock
+        }
+        try assertRejected("future lock") { payload in
+            var lock = payload["locked_prepare_qc"] as! [String: Any]
+            var round = lock["round"] as! [String: Any]
+            round["view"] = 4
+            lock["round"] = round
+            payload["locked_prepare_qc"] = lock
+        }
+        try assertRejected("noncanonical top-up projection") { payload in
+            var lock = payload["locked_prepare_qc"] as! [String: Any]
+            var commitment = lock["execution_commitment"] as! [String: Any]
+            commitment["topup_anchor_count"] = 1
+            lock["execution_commitment"] = commitment
+            payload["locked_prepare_qc"] = lock
+        }
+        try assertRejected("current-view timeout") { payload in
+            var certificate = payload["last_timeout_certificate"] as! [String: Any]
+            var round = certificate["round"] as! [String: Any]
+            round["view"] = 3
+            certificate["round"] = round
+            payload["last_timeout_certificate"] = certificate
+        }
+        try assertRejected("unknown nested round field") { payload in
+            var lock = payload["locked_prepare_qc"] as! [String: Any]
+            var round = lock["round"] as! [String: Any]
+            round["legacy_view"] = 7
+            lock["round"] = round
+            payload["locked_prepare_qc"] = lock
+        }
+    }
+
     func testExecutionCommitmentRejectsNoncanonicalTopUpProjection() throws {
         let row = try XCTUnwrap(
             fixtureRows().first {
@@ -269,7 +344,10 @@ final class SumeragiV2WireFixtureTests: XCTestCase {
     }
 
     private func fixtureRows() throws -> [FixtureRow] {
-        let contents = try String(contentsOf: fixtureURL(), encoding: .utf8)
+        let contents = try String(
+            contentsOf: repositoryFixtureURL(fixtureRelativePath),
+            encoding: .utf8
+        )
         return try contents.split(whereSeparator: \.isNewline).compactMap { rawLine in
             if rawLine.isEmpty || rawLine.first == "#" { return nil }
             let columns = rawLine.split(separator: "\t", omittingEmptySubsequences: false)
@@ -285,14 +363,14 @@ final class SumeragiV2WireFixtureTests: XCTestCase {
         }
     }
 
-    private func fixtureURL() throws -> URL {
+    private func repositoryFixtureURL(_ relativePath: String) throws -> URL {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         while directory.path != "/" {
-            let candidate = directory.appendingPathComponent(fixtureRelativePath)
+            let candidate = directory.appendingPathComponent(relativePath)
             if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
             directory.deleteLastPathComponent()
         }
-        throw SumeragiV2WireError.invalid("unable to locate \(fixtureRelativePath)")
+        throw SumeragiV2WireError.invalid("unable to locate \(relativePath)")
     }
 
     private let fixtureRelativePath = "fixtures/sumeragi_v2/wire_v2.tsv"

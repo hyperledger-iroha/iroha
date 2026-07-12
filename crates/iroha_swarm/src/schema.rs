@@ -73,18 +73,6 @@ fn genesis_env_to_value(env: &GenesisEnv<'_>) -> norito::json::Value {
                 Value::String(mode.to_owned()),
             );
         }
-        if let Some(mode) = env.next_consensus_mode {
-            map.insert(
-                "GENESIS_NEXT_CONSENSUS_MODE".into(),
-                Value::String(mode.to_owned()),
-            );
-        }
-        if let Some(height) = env.mode_activation_height {
-            map.insert(
-                "GENESIS_MODE_ACTIVATION_HEIGHT".into(),
-                Value::String(height.to_string()),
-            );
-        }
         if !env.peer_pops.is_empty() {
             map.insert(
                 "GENESIS_PEER_POPS".into(),
@@ -272,8 +260,6 @@ mod json_value_tests {
             &topology,
             trusted_pops.clone(),
             None,
-            None,
-            None,
             Vec::new(),
         );
 
@@ -310,8 +296,6 @@ mod json_value_tests {
             &topology,
             trusted_pops.clone(),
             Some("npos"),
-            Some("npos"),
-            Some(42),
             vec!["pk=00".to_string()],
         );
 
@@ -321,14 +305,6 @@ mod json_value_tests {
         assert_eq!(
             map.get("GENESIS_CONSENSUS_MODE"),
             Some(&Value::String("npos".to_owned()))
-        );
-        assert_eq!(
-            map.get("GENESIS_NEXT_CONSENSUS_MODE"),
-            Some(&Value::String("npos".to_owned()))
-        );
-        assert_eq!(
-            map.get("GENESIS_MODE_ACTIVATION_HEIGHT"),
-            Some(&Value::String("42".to_owned()))
         );
         assert_eq!(
             map.get("GENESIS_PEER_POPS"),
@@ -598,8 +574,6 @@ struct GenesisEnv<'a> {
     genesis: ContainerFile<'a>,
     topology: std::collections::BTreeSet<&'a iroha_data_model::peer::PeerId>,
     consensus_mode: Option<&'a str>,
-    next_consensus_mode: Option<&'a str>,
-    mode_activation_height: Option<u64>,
     peer_pops: Vec<String>,
 }
 
@@ -613,8 +587,6 @@ impl<'a> GenesisEnv<'a> {
         topology: &'a std::collections::BTreeSet<iroha_data_model::peer::Peer>,
         trusted_peers_pop: std::collections::BTreeMap<iroha_crypto::PublicKey, Vec<u8>>,
         consensus_mode: Option<&'a str>,
-        next_consensus_mode: Option<&'a str>,
-        mode_activation_height: Option<u64>,
         peer_pops: Vec<String>,
     ) -> Self {
         Self {
@@ -633,8 +605,6 @@ impl<'a> GenesisEnv<'a> {
                 .map(iroha_data_model::prelude::Peer::id)
                 .collect(),
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             peer_pops,
         }
     }
@@ -839,8 +809,6 @@ const SIGN_AND_SUBMIT_GENESIS: &str = r#"/bin/sh -c "
         --public-key $$GENESIS_PUBLIC_KEY \\
         --private-key $$GENESIS_PRIVATE_KEY \\
         ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-        ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-        ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
         --topology \"$$TOPOLOGY\" \\
         ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
         --out-file $$GENESIS \\
@@ -917,8 +885,6 @@ impl<'a> BuildOrPull<'a> {
         network: &'a std::collections::BTreeMap<u16, peer::PeerInfo>,
         topology: &'a std::collections::BTreeSet<iroha_data_model::peer::Peer>,
         consensus_mode: Option<&'a str>,
-        next_consensus_mode: Option<&'a str>,
-        mode_activation_height: Option<u64>,
         peer_pops: Vec<String>,
     ) -> Self {
         let trusted_peers_pop = trusted_peers_pop_map(network);
@@ -933,8 +899,6 @@ impl<'a> BuildOrPull<'a> {
                 topology,
                 trusted_peers_pop.clone(),
                 consensus_mode,
-                next_consensus_mode,
-                mode_activation_height,
                 peer_pops,
             ),
             irohads: Self::irohads(
@@ -960,8 +924,6 @@ impl<'a> BuildOrPull<'a> {
         network: &'a std::collections::BTreeMap<u16, peer::PeerInfo>,
         topology: &'a std::collections::BTreeSet<iroha_data_model::peer::Peer>,
         consensus_mode: Option<&'a str>,
-        next_consensus_mode: Option<&'a str>,
-        mode_activation_height: Option<u64>,
         peer_pops: Vec<String>,
     ) -> Self {
         let trusted_peers_pop = trusted_peers_pop_map(network);
@@ -976,8 +938,6 @@ impl<'a> BuildOrPull<'a> {
                 topology,
                 trusted_peers_pop.clone(),
                 consensus_mode,
-                next_consensus_mode,
-                mode_activation_height,
                 peer_pops,
             ),
             irohads: Self::irohads(
@@ -1004,8 +964,6 @@ impl<'a> BuildOrPull<'a> {
         topology: &'a std::collections::BTreeSet<iroha_data_model::peer::Peer>,
         trusted_peers_pop: std::collections::BTreeMap<iroha_crypto::PublicKey, Vec<u8>>,
         consensus_mode: Option<&'a str>,
-        next_consensus_mode: Option<&'a str>,
-        mode_activation_height: Option<u64>,
         peer_pops: Vec<String>,
     ) -> Irohad0<'a, Image> {
         let (_, ports, key_pair, _) = network.get(&0).expect("irohad0 must be present");
@@ -1019,8 +977,6 @@ impl<'a> BuildOrPull<'a> {
                 topology,
                 trusted_peers_pop,
                 consensus_mode,
-                next_consensus_mode,
-                mode_activation_height,
                 peer_pops,
             ),
             *ports,
@@ -1119,8 +1075,6 @@ impl<'a> DockerCompose<'a> {
             network,
             topology,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
         }: &'a PeerSettings,
     ) -> Self {
         let image = ImageId(name);
@@ -1150,8 +1104,6 @@ impl<'a> DockerCompose<'a> {
                         network,
                         topology,
                         consensus_mode.as_deref(),
-                        next_consensus_mode.as_deref(),
-                        *mode_activation_height,
                         peer_pops,
                     )
                 },
@@ -1165,8 +1117,6 @@ impl<'a> DockerCompose<'a> {
                         network,
                         topology,
                         consensus_mode.as_deref(),
-                        next_consensus_mode.as_deref(),
-                        *mode_activation_height,
                         peer_pops_for_build,
                     )
                 },
@@ -1279,8 +1229,6 @@ mod tests {
             &topology,
             trusted_pops,
             None,
-            None,
-            None,
             Vec::new(),
         );
         let mock_env = iroha_config::base::env::MockEnv::from(env);
@@ -1316,8 +1264,6 @@ mod tests {
             &topology,
             trusted_pops,
             Some("npos"),
-            Some("npos"),
-            Some(7),
             Vec::new(),
         );
         let mock_env = iroha_config::base::env::MockEnv::from(env);
@@ -1331,8 +1277,6 @@ mod tests {
             unvisited,
             [
                 "GENESIS_CONSENSUS_MODE",
-                "GENESIS_MODE_ACTIVATION_HEIGHT",
-                "GENESIS_NEXT_CONSENSUS_MODE",
                 "GENESIS_PRIVATE_KEY",
                 "TOPOLOGY"
             ]

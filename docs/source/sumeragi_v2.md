@@ -237,7 +237,9 @@ that a delayed decisive CommitQC can still require.
 
 The Sumeragi safety WAL is append-only and hash chained. It is bound to the chain, protocol version,
 and consensus key. Each successful append includes `flush` and `sync_data`; only that success is a
-durability acknowledgement to the reducer. Replay happens before consensus ingress opens.
+durability acknowledgement to the reducer. On reopen, the node forces `sync_data` over every
+complete recovered prefix before replay may re-sign it; this stabilizes a complete frame that was
+visible after an earlier failed acknowledgement. Replay happens before consensus ingress opens.
 
 The WAL records Prepare intent, observed PrepareQC/high QC, atomic lock plus Commit intent, timeout
 intent, installed TC, and decision. An incomplete final frame is an unacknowledged crash tail and is

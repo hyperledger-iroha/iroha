@@ -74,9 +74,7 @@ mod tests {
     #[test]
     fn rejects_manifest_without_npos_parameters() {
         let manifest = roundtrip_manifest(&manifest_with_params(
-            Parameter::Sumeragi(SumeragiParameter::NextMode(
-                SumeragiConsensusMode::Permissioned,
-            )),
+            Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(1_000)),
             SumeragiConsensusMode::Permissioned,
         ));
         assert!(!has_npos_parameters(&manifest));

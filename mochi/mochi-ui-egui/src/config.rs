@@ -648,9 +648,6 @@ fn parse_bundle_config(path: &Path, contents: &str) -> Result<BundleConfig, Conf
                 path.display()
             )));
         };
-        if let Some(da_enabled) = sumeragi.get("da_enabled") {
-            let _ = parse_bool(path, "sumeragi.da_enabled", da_enabled)?;
-        }
         config.sumeragi = Some(sumeragi.clone());
     }
 
@@ -1191,7 +1188,7 @@ alias = "core"
 dataspace = "universal"
 
 [sumeragi]
-da_enabled = true
+round_timeout_ms = 10000
 
 [torii]
   [torii.da_ingest]
@@ -1207,8 +1204,8 @@ da_enabled = true
         assert_eq!(nexus.get("lane_count").and_then(Value::as_integer), Some(2));
         let sumeragi = config.sumeragi.expect("sumeragi config");
         assert!(matches!(
-            sumeragi.get("da_enabled"),
-            Some(Value::Boolean(true))
+            sumeragi.get("round_timeout_ms"),
+            Some(Value::Integer(10_000))
         ));
         let torii = config.torii.expect("torii config");
         let da_ingest = torii
@@ -1224,22 +1221,6 @@ da_enabled = true
         assert_eq!(
             da_ingest.get("manifest_store_dir").and_then(Value::as_str),
             Some("./da/manifests")
-        );
-    }
-
-    #[test]
-    fn parse_bundle_config_rejects_invalid_sumeragi_da_enabled() {
-        let (_dir, path) = temp_file(
-            r#"
-[sumeragi]
-da_enabled = "nope"
-"#,
-        );
-        let err = parse_bundle_config(&path, &fs::read_to_string(&path).unwrap())
-            .expect_err("invalid sumeragi config should fail");
-        assert!(
-            err.to_string().contains("sumeragi.da_enabled"),
-            "unexpected error: {err}"
         );
     }
 
@@ -1343,8 +1324,7 @@ data_root = "./env-data"
         );
         config.nexus = Some(nexus);
         let mut sumeragi = Map::new();
-        sumeragi.insert("da_enabled".into(), Value::Boolean(true));
-        sumeragi.insert("msg_channel_cap_votes".into(), Value::Integer(16));
+        sumeragi.insert("round_timeout_ms".into(), Value::Integer(10_000));
         config.sumeragi = Some(sumeragi);
         let mut torii = Map::new();
         let mut da_ingest = Map::new();
@@ -1524,7 +1504,7 @@ lane_count = 2
 extra_lane = "keep"
 
 [sumeragi]
-da_enabled = true
+round_timeout_ms = 10000
 extra_setting = "keep"
 "#,
                 data_root = data_root.display(),

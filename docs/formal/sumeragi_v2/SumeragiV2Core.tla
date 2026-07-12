@@ -411,6 +411,10 @@ TimeoutHighsConflictFree(votes) ==
     (left.highRank = right.highRank /\ left.highRank # NoRank)
       => left.highSubject = right.highSubject
 
+TimeoutMaximumExists(votes) ==
+  \E candidate \in votes:
+    \A other \in votes: candidate.highRank >= other.highRank
+
 HighestTimeoutVote(votes) ==
   CHOOSE candidate \in votes:
     \A other \in votes: candidate.highRank >= other.highRank
@@ -429,6 +433,7 @@ TCValid(tc) ==
        /\ vote.highRank <= tc.view
   /\ TimeoutVotesDisjoint(tc.votes)
   /\ TimeoutHighsConflictFree(tc.votes)
+  /\ TimeoutMaximumExists(tc.votes)
   /\ DualQuorum(CurrentEpoch, TimeoutSignerSet(tc.votes))
 
 TcHighRank(tc) == HighestTimeoutVote(tc.votes).highRank

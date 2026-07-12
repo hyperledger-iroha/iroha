@@ -28,7 +28,7 @@ arm64 release:
 ```text
 $ scripts/verify_sumeragi_v2.sh  # official pinned release already in PATH
 verification results:: 1690 verified, 0 errors  # pinned vstd dependency
-verification results:: 72 verified, 0 errors    # iroha_sumeragi_core root obligations
+verification results:: 80 verified, 0 errors    # iroha_sumeragi_core root obligations
 ```
 
 Evidence for the source-link edit itself:
@@ -36,13 +36,13 @@ Evidence for the source-link edit itself:
 ```text
 CARGO_TARGET_DIR=/tmp/codex-wal-exact-target \
   cargo test -p iroha_sumeragi_core -- --nocapture
-  58 unit tests, 7 model-trace replays, and 6 deterministic network simulations passed
+  63 unit tests, 7 model-trace replays, and 7 deterministic network simulations passed
 CARGO_TARGET_DIR=/tmp/codex-wal-exact-target \
   cargo clippy -p iroha_sumeragi_core --lib -- -D warnings
   passed
 PATH=<pinned-verus> CARGO_TARGET_DIR=/tmp/codex-wal-exact-verus-target \
   scripts/verify_sumeragi_v2.sh
-  1690 dependency obligations and 72 root obligations verified, 0 errors
+  1690 dependency obligations and 80 root obligations verified, 0 errors
 ```
 
 The successful run discharges the abstract reducer/WAL obligations, the
@@ -151,7 +151,10 @@ production) and the three ordered I/O operations. The core implementation:
 
 The Verus projection covers exact header identity, complete-prefix extension,
 incomplete-tail stuttering, complete-corruption fail closure, append receipt
-ordering, and retirement prerequisites. The byte loop, supplied hash function,
+ordering, and retirement prerequisites. The live append additionally traverses
+the shared four-state `Planned -> Written -> Flushed -> Synced` typestate; the
+verified transition has no skip, repeat, or reorder path that can reach the
+receipt state. The byte loop, supplied hash function,
 and adapter filesystem implementation remain outside Verus; the uncompleted
 production call-site mapping is stated precisely in gap 5 below. Header and
 complete-frame acceptance, append acknowledgement, and retirement authority
@@ -170,29 +173,44 @@ The WAL projection enumerates all seven production `WalRecord` variants:
 | `InstallTimeout` | valid TC, non-regressing certified view, no counter overflow, compatible selected PrepareQC, monotone lock, and entry into exactly `tc_view + 1` |
 | `Decision` | valid CommitQC and an absent or identical durable decision |
 
-`PrepareIntent` no longer crosses the abstract WAL boundary with a
-caller-supplied `local_vote_valid` boolean. Its projection carries the vote's
-context, height, phase, signer, view, and subject, while the replay projection
-carries the frozen roster size and local-validator index. Admissibility derives
-the same context/height/Prepare-phase/local-signer/roster checks performed by
-`DurableState::validate_local_vote`. The proof
-`prepare_intent_guard_is_derived_from_vote_and_frozen_context` makes those
+No WAL record crosses the abstract boundary with a caller-supplied protocol
+validity bit. `ProposalIntent` carries the exact context, height, proposer,
+subject, frozen roster/powers, hash-derived leader start, parent reference or
+full grouped TC, and durable lock. Its guard derives deterministic leadership,
+parent/TC justification, and safe lock release. `PrepareIntent` and the Commit
+vote inside `LockAndCommit` carry vote context, height, phase, signer, view,
+and subject. Admissibility derives the same
+context/height/phase/local-signer/roster checks performed by
+`DurableState::validate_local_vote`. The proofs
+`proposal_intent_guard_is_derived_from_frozen_context`,
+`prepare_intent_guard_is_derived_from_vote_and_frozen_context` and
+`lock_and_commit_guard_is_derived_from_vote_and_frozen_context` make those
 primitive consequences explicit.
+
+Every projected QC now carries the exact canonical sequence of signer
+identities and opaque-signature evidence identities. Count and voting power
+are derived from that sequence and the exact frozen ordered roster; they are
+not projected totals. Every TC carries the exact strictly reference-ordered
+sequence of nonempty groups, each group's full high PrepareQC and signature
+sequence, and derives cross-group signer disjointness, the union count/power
+quorums, nested-QC validity, and the deterministic selected high QC. The
+ObservePrepare, LockAndCommit, InstallTimeout, and Decision guard proofs expose
+these derived checks directly.
 
 `TimeoutIntent` likewise no longer carries either `local_vote_valid` or
 `high_reference_matches` across the abstract WAL boundary. Its projection
 carries context, height, view, signer, and the optional full PrepareQC. The
 guard derives context/height/current-view/local-signer/roster membership and
-compares both the semantic certificate reference and a fixed evidence identity
-for its signer/signature bytes. `timeout_intent_guard_is_derived_from_vote_and_frozen_context`
+compares both the semantic certificate reference and the complete ordered
+signer/signature evidence. `timeout_intent_guard_is_derived_from_vote_and_frozen_context`
 makes those consequences explicit. The executable replay path now performs the
 same frozen-roster membership check. Missing high QCs and same-reference QCs
 with different signer evidence are rejected transactionally by the Rust test.
 
-Proposal, observed-QC, Commit-intent, TC, and decision predicate compression
-remains part of the projection-extraction gap listed below. The proof-level
-certificate evidence identity is still extracted by ordinary Rust and is not a
-proof of the cryptographic bytes or their hash function.
+Extraction of real Rust IDs, signature bytes, rosters, QCs, and TC groups into
+these exact mathematical sequences is still ordinary Rust and remains in the
+source-level boundary listed below. Cryptographic verification of the opaque
+signature bytes remains a trusted adapter contract.
 
 The public `DurableState::apply` clone-and-swap behavior is represented by an
 accepted path and a rejected path. The rejected path preserves every projected
@@ -242,26 +260,34 @@ in production and Verus, including a separately checked validation-completion
 effect predicate. This keeps the solver query modular without changing the
 runtime decision or raising its resource limit.
 
-Each side of the transition also carries fixed-width cardinalities for the
-candidate/body work, pending and known PrepareQCs, current-view vote and
-timeout pools, locally formed certificates, retained outbound controls,
-signature FIFO/in-flight slot, and replay-resume flag. The gate enforces:
+Each side of the transition carries fixed-width cardinalities for candidate
+and body work, the single actionable PrepareQC, current-view vote and timeout
+pools, locally formed certificates, retained outbound controls, signature
+FIFO/in-flight slot, and replay-resume flag. In addition, the production gate
+iterates every exact volatile key/value/class relation: candidate/manifests,
+body-work keys, actionable QC references, vote-pool round/phase/signer keys,
+timeout high QCs, formed-certificate rounds, retained control discriminants,
+and their durable authorization. Any mismatch increments a distinct violation
+class and fails the candidate transition closed. The unused `known_prepare`
+cache was removed instead of proving a duplicate state structure. The gate
+enforces:
 
 - at most two current-view vote pools and `2 * validator_count` entries;
 - at most one timeout pool and `validator_count` timeout entries;
 - at most two locally formed QCs, one locally formed TC, and seven retained
   outbound control classes;
-- every pending PrepareQC is known, with at most the durable highest/lock pair
-  additionally known;
+- at most one current-view PrepareQC is actionable;
 - body work is bounded by pending certified bodies plus candidate/decision
   identities; and
 - the signature FIFO plus its sole in-flight item cannot exceed the durable
   signable-intent bound.
 
 Acknowledging `InstallTimeout` additionally requires the exact production
-reset: candidate/body/pending/vote/timeout/formed pools are empty, at most two
-durable PrepareQCs remain known, and at most the three permitted post-TC
-control classes remain retained.
+reset: candidate/pending/vote/timeout/formed pools are empty, at most one
+body-work entry may be reacquired from the selected lock, and at most the
+three permitted post-TC control classes remain retained. A Commit vote whose
+old lock was superseded is removed rather than retransmitted without durable
+authorization.
 
 ## Encoded proof obligations
 
@@ -271,16 +297,22 @@ The module contains transition-by-transition proof functions for:
 - exact physical-WAL header identity;
 - complete-frame sequence/hash-chain extension and fail-closed corruption;
 - incomplete final-frame recovery as an unacknowledged state-preserving tail;
-- write/flush/sync ordering before append receipt and hash-state advance;
+- the exact write/flush/sync typestate before append receipt and hash-state
+  advance, including rejection of every skipped, repeated, or reordered stage;
 - exact Kura block-and-certificate evidence before WAL retirement;
 - accepted-WAL invariant preservation;
 - transactional rejection of malformed, non-contiguous, overflowed, or
   otherwise inadmissible WAL frames;
-- derivation of every local `PrepareIntent` authenticity check from the vote
-  primitives and frozen replay context, without a validity-bit premise;
+- derivation of every local Prepare and Commit intent authenticity check from
+  vote primitives and frozen replay context, without a validity-bit premise;
 - derivation of every local `TimeoutIntent` context, height, current-view,
   signer/roster, and exact full-high-QC-evidence check from primitives, without
   validity or high-QC-match bit premises;
+- deterministic proposal leadership and parent/TC safe-value checks from the
+  full frozen context and exact grouped TC;
+- exact QC signer ordering, roster membership, count quorum, and power quorum,
+  plus TC group ordering, nonempty groups, disjoint signer contents, nested-QC
+  validity, and union count/power quorum;
 - immutable proposal, Prepare, Commit, and timeout intents;
 - the postcondition of every individual WAL record variant;
 - atomic `LockAndCommit` installation;
@@ -291,7 +323,8 @@ The module contains transition-by-transition proof functions for:
   effect fences;
 - reducer-level vote uniqueness, lock monotonicity, and decision uniqueness;
 - bounded volatile-evidence summaries on both sides of every committed step
-  and the exact persisted-TC reset;
+  together with runtime validation of every exact volatile key/value/class and
+  the exact persisted-TC reset;
 - consistency of reducer action/WAL/signature discriminants; and
 - an explicit production macro-step map to named `SumeragiV2Core.tla`
   ingress, formation, begin/persist, body, signature, replay-resume, and apply
@@ -310,7 +343,7 @@ The module contains transition-by-transition proof functions for:
 | Exact one-shot state/effect relation | Encoded in the production gate | `ACTION_RESUME_AFTER_REPLAY` checks false-to-true, unchanged durable state, and the exact Sign/Fetch/empty effect class |
 | Abstract reducer refinement | Encoded | `ReducerPathProjection::ResumeAfterReplay` preserves WAL, application, and effect fences |
 | Named TLA+ action map | Encoded and spelling-gated | Proposal/vote/timeout resumption maps to the existing `ResumeProposal`, `ResumeVote`, and `ResumeTimeout` actions; decided replay maps to `FetchBody` |
-| Pinned Verus discharge of the changed obligations | **Verified** | Official pinned workflow reports 1690 dependency and 72 root obligations verified with zero errors |
+| Pinned Verus discharge of the changed obligations | **Verified** | Official pinned workflow reports 1690 dependency and 80 root obligations verified with zero errors |
 
 ## Exact production commit gate
 
@@ -360,9 +393,9 @@ counts, and requested/granted boundary keys. The verified relation proves:
 
 The same gate rejects an action/WAL mismatch (for example, an InstallTC
 continuation attached to a Decision record), an invented successful-signature
-class, an over-capacity volatile summary, or any stale/busy transition that
-changes a projected volatile cardinality. These are production checks, not
-debug assertions.
+class, an over-capacity or internally inconsistent volatile collection, or any
+stale/busy transition that changes the exact reducer state. These are
+production checks, not debug assertions.
 
 The concrete grant reconstruction checks exact pending WAL entries and
 continuations, re-applies an acknowledged frame to a cloned `DurableState`,
@@ -375,11 +408,13 @@ ordinary Rust collection lookups that produce those concrete primitives are
 not themselves verified, which remains gap 1 below, but no authorization or
 action-exactness boolean crosses the verified kernel boundary.
 
-The pinned verifier discharged all 72 root obligations with zero errors on a
+The pinned verifier discharged all 80 root obligations with zero errors on a
 clean target. The verification script rejects `assume`,
 `admit`, unreviewed trusted bodies, and external function specifications in
 this crate. It also rejects reintroduction of compressed `TimeoutIntent`
-validity/high-QC-match predicates and requires the primitive-guard proof. It
+validity/high-QC-match predicates, compressed proposal/QC/TC/decision validity
+fields, loss of exact signer/group sequences, or removal/reordering of the
+production WAL typestate, and requires each primitive-guard proof. It
 checks that every mapped TLA+ action name still exists in
 both `SumeragiV2Core.tla` and the Verus mapping; this prevents name drift but
 does not prove the independently parsed operator bodies equivalent.
@@ -392,8 +427,9 @@ the core contract instead of carrying a second parser and append state machine:
 - file creation uses `encode_wal_file_header` with production BLAKE3, followed
   by file and parent-directory synchronization;
 - startup calls `recover_wal_file`, maps its typed integrity failures, truncates
-  only the returned incomplete-tail boundary, synchronizes that truncation, and
-  derives `WalAppendState` from the verified complete prefix;
+  only the returned incomplete-tail boundary, and unconditionally synchronizes
+  the recovered complete prefix before replay can re-sign it; it then derives
+  `WalAppendState` from that stabilized prefix;
 - every live append implements `WalAppendIo` on the single open file and calls
   `WalAppendState::append`, so the adapter receives a receipt only after the
   shared write/flush/sync predicate succeeds and cannot retry a poisoned
@@ -407,10 +443,12 @@ the core contract instead of carrying a second parser and append state machine:
 The real-file tests retain canonical-layout, reopen/replay, incomplete-tail,
 complete-corruption, hash-chain, and identity-mismatch coverage and add an
 injected read-only-handle failure proving that no append acknowledgement or
-retry escapes the failed-closed state. Canonical Norito payload decoding stays
-the adapter-to-`WalEntry` mapping. BLAKE3 collision resistance and truthful OS
-file/directory synchronization remain explicit trusted contracts rather than
-Verus claims.
+retry escapes the failed-closed state. A recovery-I/O ordering test proves that
+even a complete, previously unacknowledged final frame crosses `sync_data`
+before replay, while an incomplete tail is truncated before the same barrier.
+Canonical Norito payload decoding stays the adapter-to-`WalEntry` mapping.
+BLAKE3 collision resistance and truthful OS file/directory synchronization
+remain explicit trusted contracts rather than Verus claims.
 
 ## Remaining work before a production correctness claim
 
@@ -428,12 +466,13 @@ production reducer can be described as deductively verified:
    pinned Verus toolchain cannot verify the current `std` collection-heavy
    reducer body directly. A correlated extraction defect that constructs the
    same wrong requested and granted key is therefore not excluded deductively.
-   The abstract `PrepareIntent` and `TimeoutIntent` guards now consume
-   decomposed vote/context primitives instead of admissibility booleans. The
-   timeout guard additionally compares a full-certificate evidence identity,
-   rather than trusting a high-QC-match bit. Rust extraction of validator
-   identities into the frozen-roster index and of the exact QC evidence bytes
-   into that identity remains in this gap.
+   Every abstract WAL guard now consumes decomposed proposal/vote/context,
+   exact frozen-roster/power, exact ordered QC signer/signature, and exact
+   ordered TC-group primitives instead of admissibility booleans. The
+   production runtime also iterates every volatile key/value/class relation
+   before commit. Rust extraction of real 32-byte identities and opaque
+   signature bytes into those mathematical sequences, and the handler code
+   that mutates the `std` collections, remain in this gap.
    Closing this residual source-level gap requires Verus-compatible reducer
    collections or verified projection functions over reviewed external type
    specifications; neither is claimed here.
@@ -443,17 +482,19 @@ production reducer can be described as deductively verified:
    artifacts. Those jobs must succeed before their output is release evidence.
    Any syntax or solver failure must be fixed without weakening a guard or
    invariant.
-3. **Volatile reducer contents.** Cardinalities, fixed protocol bounds, exact
-   full-state stale/busy stuttering, durable-signature capacity, and the
-   persisted-TC reset are now in the executable/verified gate. Exact key/value correspondence for
-   candidate selection, body-work states, vote signatures, known/pending QCs,
-   retained retransmission payloads, and signature FIFO order is still
-   ordinary Rust and is not deductively verified. Replay resumption no longer
+3. **Volatile reducer contents.** Fixed protocol bounds, exact full-state
+   stale/busy stuttering, durable-signature capacity, the persisted-TC reset,
+   and exact runtime key/value/class checks for candidate selection, body work,
+   actionable QCs, vote and timeout pools, formed evidence, and retained
+   retransmission payloads are now in the production gate. The redundant
+   `known_prepare` collection was deleted. The exact order and contents of the
+   signature FIFO are checked for durable authorization but are still mutated
+   by ordinary Rust and are not deductively linked to a Verus `Seq`. Replay resumption no longer
    bypasses `Reducer::step`: its one-shot flag change, complete effect-vector
    class, stale-tag behavior, and durable effect authorization traverse the
    exact executable/Verus gate and map to `ResumeProposal`, `ResumeVote`,
-   `ResumeTimeout`, or decided-body `FetchBody`. The extraction of exact queued
-   message contents remains part of gap 1, and replay liveness remains outside
+   `ResumeTimeout`, or decided-body `FetchBody`. Deductive extraction of exact
+   collection and queued-message contents remains part of gap 1, and replay liveness remains outside
    this safety proof.
 4. **Adapter token construction.** Authenticated-event, validated-certificate,
    durable-body, deterministic-validation, and Kura-receipt constructors need

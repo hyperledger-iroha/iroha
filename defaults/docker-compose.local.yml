@@ -19,9 +19,6 @@ services:
           kagami genesis sign /tmp/genesis.json \\
               --public-key $$GENESIS_PUBLIC_KEY \\
               --private-key $$GENESIS_PRIVATE_KEY \\
-              ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-              ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-              ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
               --topology \"$$TOPOLOGY\" \\
               ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
               --out-file $$GENESIS \\

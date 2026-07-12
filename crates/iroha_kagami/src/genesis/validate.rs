@@ -11,7 +11,7 @@ use iroha_genesis::{ManifestCrypto, RawGenesisTransaction, genesis_instructions_
 
 use crate::{
     Outcome, RunArgs,
-    genesis::{ConsensusPolicy, build_line_from_env, validate_consensus_mode_for_line},
+    genesis::{ConsensusPolicy, validate_consensus_mode},
     tui,
 };
 
@@ -40,7 +40,7 @@ impl<T: Write> RunArgs<T> for Args {
         }
         let manifest = RawGenesisTransaction::from_path(&self.genesis_file)
             .wrap_err("genesis manifest failed structural validation")?;
-        validate_consensus_manifest(&manifest, build_line_from_env())?;
+        validate_consensus_manifest(&manifest)?;
 
         let offenses = collect_offenses_from_value(&json, Some(manifest.chain_discriminant()));
 
@@ -61,30 +61,14 @@ impl<T: Write> RunArgs<T> for Args {
     }
 }
 
-fn validate_consensus_manifest(
-    manifest: &RawGenesisTransaction,
-    build_line: iroha_version::BuildLine,
-) -> color_eyre::Result<()> {
+fn validate_consensus_manifest(manifest: &RawGenesisTransaction) -> color_eyre::Result<()> {
     super::require_v2_wire_protocol_only(manifest)?;
     let consensus_mode = manifest.consensus_mode().ok_or_else(|| {
         eyre!(
             "genesis manifest missing consensus_mode; regenerate with `kagami genesis generate --consensus-mode <mode>`"
         )
     })?;
-    let params = manifest.effective_parameters();
-    let next_mode = params.sumeragi().next_mode();
-    let mode_activation_height = params.sumeragi().mode_activation_height();
-    validate_consensus_mode_for_line(build_line, consensus_mode, next_mode, ConsensusPolicy::Any)?;
-    if next_mode.is_some() ^ mode_activation_height.is_some() {
-        return Err(eyre!(
-            "genesis manifest must set both `next_mode` and `mode_activation_height`, or neither"
-        ));
-    }
-    if let Some(height) = mode_activation_height
-        && height == 0
-    {
-        return Err(eyre!("`mode_activation_height` must be greater than zero"));
-    }
+    validate_consensus_mode(consensus_mode, ConsensusPolicy::Any)?;
     Ok(())
 }
 
@@ -186,13 +170,7 @@ fn validate_instructions_array(
 mod tests {
     use std::{io::BufWriter, path::PathBuf};
 
-    use iroha_data_model::{
-        ChainId,
-        parameter::{
-            Parameter,
-            system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter},
-        },
-    };
+    use iroha_data_model::{ChainId, parameter::system::SumeragiConsensusMode};
     use iroha_genesis::GenesisBuilder;
     use tempfile::NamedTempFile;
 
@@ -333,42 +311,5 @@ mod tests {
         let mut sink = BufWriter::new(Vec::<u8>::new());
         args.run(&mut sink)
             .expect("permissioned consensus should be allowed on Iroha3");
-    }
-
-    #[test]
-    fn run_rejects_staged_cutover_on_iroha3() {
-        let manifest = GenesisBuilder::new_without_executor(
-            ChainId::from("stage-validate"),
-            PathBuf::from("."),
-        )
-        .append_parameter(Parameter::Custom(
-            SumeragiNposParameters::default().into_custom_parameter(),
-        ))
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::NextMode(
-            SumeragiConsensusMode::Npos,
-        )))
-        .append_parameter(Parameter::Sumeragi(
-            SumeragiParameter::ModeActivationHeight(5),
-        ))
-        .build_raw()
-        .with_consensus_mode(SumeragiConsensusMode::Npos)
-        .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize manifest");
-
-        let temp = NamedTempFile::new().expect("create temp file");
-        fs::write(temp.path(), json).expect("write manifest");
-
-        let args = Args {
-            genesis_file: temp.path().to_path_buf(),
-        };
-
-        let mut sink = BufWriter::new(Vec::<u8>::new());
-        let err = args
-            .run(&mut sink)
-            .expect_err("staged cutover should be rejected on Iroha3");
-        assert!(
-            err.to_string().contains("staged consensus cutovers"),
-            "unexpected error: {err}"
-        );
     }
 }

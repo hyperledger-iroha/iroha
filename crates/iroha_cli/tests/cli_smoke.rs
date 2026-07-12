@@ -4747,14 +4747,6 @@ fn sumeragi_summary_commands_against_torii_mock() {
         &["ops", "sumeragi", "telemetry"],
         "availability_votes=123 collectors=3 rbc_pending_sessions=4 vrf_epoch=5 vrf_finalized=true reveals=6 late_reveals=7 committed_no_reveal=8 no_participation=9",
     );
-    assert_summary(
-        &["ops", "sumeragi", "rbc", "status"],
-        "active=3 pruned=2 ready=5 deliver=7 bytes=99 skip_payload=0 skip_ready=0",
-    );
-    assert_summary(
-        &["ops", "sumeragi", "rbc", "sessions"],
-        "active=2 first=[hash:feedface h:42 v:8 chunks=9/10 ready=3 delivered=true invalid=false] items=2",
-    );
 }
 
 #[test]

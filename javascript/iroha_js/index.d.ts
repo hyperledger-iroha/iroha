@@ -3473,59 +3473,6 @@ export interface IdentifierClaimLookupResponse {
   expires_at_ms: number | null;
 }
 
-export interface RbcSampleRequestOptions {
-  blockHash: string;
-  height: number | string | bigint;
-  view: number | string | bigint;
-  count?: number | string | bigint;
-  seed?: number | string | bigint;
-  apiToken?: string;
-  signal?: AbortSignal;
-}
-
-export interface RbcSampleRequestOverrides {
-  count?: number | string | bigint;
-  seed?: number | string | bigint;
-  apiToken?: string;
-}
-
-export interface SumeragiRbcSnapshot {
-  sessionsActive: number;
-  sessionsPrunedTotal: number;
-  readyBroadcastsTotal: number;
-  deliverBroadcastsTotal: number;
-  payloadBytesDeliveredTotal: number;
-}
-
-export interface SumeragiRbcSession {
-  blockHash: string | null;
-  height: number;
-  view: number;
-  totalChunks: number;
-  receivedChunks: number;
-  readyCount: number;
-  delivered: boolean;
-  invalid: boolean;
-  payloadHash: string | null;
-  recovered: boolean;
-}
-
-export interface SumeragiRbcSessionsSnapshot {
-  sessionsActive: number;
-  items: ReadonlyArray<SumeragiRbcSession>;
-}
-
-export interface SumeragiRbcDeliveryStatus {
-  height: number;
-  view: number;
-  delivered: boolean;
-  present: boolean;
-  blockHash: string | null;
-  readyCount: number;
-  receivedChunks: number;
-  totalChunks: number;
-}
-
 export interface SumeragiTelemetryAvailabilityCollector {
   collector_idx: number;
   peer_id: string;
@@ -3596,29 +3543,6 @@ export interface SumeragiTelemetryReplaySnapshot {
   capturedAtUnixMs: number;
   capturedAtIso: string;
   telemetry: SumeragiTelemetrySnapshot;
-}
-
-export interface RbcMerkleProof {
-  leafIndex: number;
-  depth: number | null;
-  auditPath: ReadonlyArray<string | null>;
-}
-
-export interface RbcChunkProof {
-  index: number;
-  chunkHex: string;
-  digestHex: string;
-  proof: RbcMerkleProof;
-}
-
-export interface RbcSampleResponse {
-  blockHash: string;
-  height: number;
-  view: number;
-  totalChunks: number;
-  chunkRoot: string;
-  payloadHash: string | null;
-  samples: ReadonlyArray<RbcChunkProof>;
 }
 
 export interface ToriiAccountListItem {
@@ -5277,7 +5201,6 @@ type ToriiRuntimeNamespaceExport =
   | "TransactionTimeoutError"
   | "buildConnectWebSocketUrl"
   | "buildIdentifierRequestForPolicy"
-  | "buildRbcSampleRequest"
   | "buildSorafsOrderbookEventsWebSocketUrl"
   | "decodePdpCommitmentHeader"
   | "encodeIdentifierResolutionReceiptAttestation"
@@ -5990,47 +5913,6 @@ export interface ToriiDataspaceCommitmentSnapshot {
   block_hash: string;
 }
 
-export interface ToriiLaneSettlementReceipt {
-  source_id: string;
-  local_amount_micro: number;
-  xor_due_micro: number;
-  xor_after_haircut_micro: number;
-  xor_variance_micro: number;
-  timestamp_ms: number;
-}
-
-export interface ToriiLaneSettlementCommitment {
-  block_height: number;
-  lane_id: number;
-  dataspace_id: number;
-  tx_count: number;
-  total_local_micro: number;
-  total_xor_due_micro: number;
-  total_xor_after_haircut_micro: number;
-  total_xor_variance_micro: number;
-  swap_metadata: Record<string, unknown> | null;
-  receipts: ReadonlyArray<ToriiLaneSettlementReceipt>;
-}
-
-export interface ToriiLaneFastpqProofMaterial {
-  proof_digest: string;
-  verified_at_height: number | null;
-}
-
-export interface ToriiLaneRelayEnvelope {
-  lane_id: number;
-  dataspace_id: number;
-  block_height: number;
-  block_header: Record<string, unknown>;
-  qc: Record<string, unknown> | null;
-  da_commitment_hash: string | null;
-  settlement_commitment: ToriiLaneSettlementCommitment;
-  settlement_hash: string;
-  rbc_bytes_total: number;
-  manifest_root: string | null;
-  fastpq_proof: ToriiLaneFastpqProofMaterial | null;
-}
-
 export interface ToriiLaneRuntimeUpgradeHookSnapshot {
   allow: boolean;
   require_metadata: boolean;
@@ -6616,7 +6498,7 @@ export interface ToriiPipelinePreflight {
   chain_height: number;
   sumeragi: {
     block_time_ms: number;
-    commit_time_ms: number;
+    round_timeout_ms: number;
     stall_threshold_ms: number;
   };
   admission: {
@@ -6938,8 +6820,6 @@ export interface ToriiSumeragiStatus {
   pending_persistence_id: number | null;
   last_committed_height: number;
   last_committed_subject: ToriiSumeragiV2BlockSubject | null;
-  lane_settlement_commitments: ReadonlyArray<ToriiLaneSettlementCommitment>;
-  lane_relay_envelopes: ReadonlyArray<ToriiLaneRelayEnvelope>;
 }
 
 export type ToriiSumeragiV2HeightContextId = readonly [string];
@@ -6951,35 +6831,43 @@ export interface ToriiSumeragiV2ConsensusRound {
 }
 
 export interface ToriiSumeragiV2BlockSubject {
-  parent_block_hash: string;
+  parent_block_hash: string | null;
   block_hash: string;
   payload_hash: string;
 }
 
+export interface ToriiSumeragiV2ExecutionCommitment {
+  parent_state_root: string;
+  post_state_root: string;
+  ordinary_writes_root: string;
+  topup_anchor_root: string | null;
+  topup_anchor_count: number;
+}
+
 export type ToriiSumeragiV2GlobalPhase = Readonly<{
-  phase: "Prepare" | "Commit";
+  phase: "prepare" | "commit";
   details: null;
 }>;
 
 export type ToriiSumeragiV2StatusPhase = Readonly<{
   phase:
-    | "AwaitingProposal"
-    | "ReconstructingPayload"
-    | "ValidatingPayload"
-    | "Prepare"
-    | "Commit"
-    | "PendingApply";
+    | "awaiting_proposal"
+    | "reconstructing_payload"
+    | "validating_payload"
+    | "prepare"
+    | "commit"
+    | "pending_apply";
   details: null;
 }>;
 
 export type ToriiSumeragiV2BodyState = Readonly<{
   state:
-    | "Missing"
-    | "Reconstructing"
-    | "Stored"
-    | "Validated"
-    | "PendingApply"
-    | "Applied";
+    | "missing"
+    | "reconstructing"
+    | "stored"
+    | "validated"
+    | "pending_apply"
+    | "applied";
   details: null;
 }>;
 
@@ -6987,24 +6875,13 @@ export interface ToriiSumeragiV2QuorumCertificateRef {
   round: ToriiSumeragiV2ConsensusRound;
   phase: ToriiSumeragiV2GlobalPhase;
   subject: ToriiSumeragiV2BlockSubject;
+  execution_commitment: ToriiSumeragiV2ExecutionCommitment;
 }
 
 export interface ToriiSumeragiV2TimeoutCertificateRef {
   round: ToriiSumeragiV2ConsensusRound;
   highest_prepare_qc: ToriiSumeragiV2QuorumCertificateRef | null;
   certificate_hash: string;
-}
-
-export interface ToriiConsensusCaps {
-  collectors_k: number;
-  redundant_send_r: number;
-  da_enabled: boolean;
-  rbc_chunk_max_bytes: number;
-  rbc_session_ttl_ms: number;
-  rbc_store_max_sessions: number;
-  rbc_store_soft_sessions: number;
-  rbc_store_max_bytes: number;
-  rbc_store_soft_bytes: number;
 }
 
 export interface ToriiSumeragiCommitQcSummary {
@@ -7108,35 +6985,8 @@ export interface ToriiSumeragiLeaderSnapshot {
   prf: ToriiSumeragiPrfContext;
 }
 
-export interface ToriiSumeragiCollectorEntry {
-  index: number;
-  peer_id: string;
-}
-
-export interface ToriiSumeragiCollectorsPlan {
-  consensus_mode: string;
-  mode: string;
-  topology_len: number;
-  min_votes_for_commit: number;
-  proxy_tail_index: number;
-  height: number;
-  view: number;
-  collectors_k: number;
-  redundant_send_r: number;
-  epoch_seed?: string | null;
-  collectors: ReadonlyArray<ToriiSumeragiCollectorEntry>;
-  prf: ToriiSumeragiPrfContext;
-}
-
 export interface ToriiSumeragiParamsSnapshot {
   block_time_ms: number;
-  commit_time_ms: number;
-  max_clock_drift_ms: number;
-  collectors_k: number;
-  redundant_send_r: number;
-  da_enabled: boolean;
-  next_mode?: string | null;
-  mode_activation_height?: number | null;
   chain_height: number;
 }
 
@@ -10927,10 +10777,6 @@ export declare function buildSorafsOrderbookEventsWebSocketUrl(
   options?: SorafsOrderbookEventsWebSocketParams,
 ): string;
 
-export declare function buildRbcSampleRequest(
-  session: SumeragiRbcSession,
-  overrides?: RbcSampleRequestOverrides,
-): RbcSampleRequestOptions;
 export declare function openConnectWebSocket<T = unknown>(
   options: ConnectWebSocketDialOptions<T>,
 ): T;
@@ -11964,9 +11810,6 @@ export declare class ToriiClient {
   getSumeragiLeader(options?: {
     signal?: AbortSignal;
   }): Promise<ToriiSumeragiLeaderSnapshot>;
-  getSumeragiCollectors(options?: {
-    signal?: AbortSignal;
-  }): Promise<ToriiSumeragiCollectorsPlan>;
   getSumeragiParams(options?: {
     signal?: AbortSignal;
   }): Promise<ToriiSumeragiParamsSnapshot>;
@@ -11976,23 +11819,6 @@ export declare class ToriiClient {
   getSumeragiTelemetryTyped(options?: {
     signal?: AbortSignal;
   }): Promise<SumeragiTelemetrySnapshot>;
-  getSumeragiRbc(options?: {
-    signal?: AbortSignal;
-  }): Promise<SumeragiRbcSnapshot | null>;
-  getSumeragiRbcSessions(options?: {
-    signal?: AbortSignal;
-  }): Promise<SumeragiRbcSessionsSnapshot | null>;
-  findRbcSamplingCandidate(options?: {
-    signal?: AbortSignal;
-  }): Promise<SumeragiRbcSession | null>;
-  getSumeragiRbcDelivered(
-    height: number | string | bigint,
-    view: number | string | bigint,
-    options?: { signal?: AbortSignal },
-  ): Promise<SumeragiRbcDeliveryStatus | null>;
-  sampleRbcChunks(
-    options: RbcSampleRequestOptions,
-  ): Promise<RbcSampleResponse | null>;
   listSumeragiEvidence(
     options?: SumeragiEvidenceListOptions,
   ): Promise<SumeragiEvidenceListResponse>;
@@ -12167,10 +11993,6 @@ export declare class ToriiClient {
     baseUrl: string,
     options: ConnectWebSocketParams,
   ): string;
-  static buildRbcSampleRequest(
-    session: SumeragiRbcSession,
-    overrides?: RbcSampleRequestOverrides,
-  ): RbcSampleRequestOptions;
   registerContractCode(
     request: RegisterContractCodeRequest,
   ): Promise<unknown | null>;

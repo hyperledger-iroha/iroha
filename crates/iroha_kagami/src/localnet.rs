@@ -53,7 +53,7 @@ use crate::{
     Outcome, RunArgs,
     genesis::{
         ConsensusPolicy, generate_default, profile::known_chain_discriminant_for_chain_id,
-        validate_consensus_mode_for_line,
+        validate_consensus_mode,
     },
     tui,
 };
@@ -401,7 +401,7 @@ const LOCALNET_PERF_QUEUE_CAPACITY: usize = 4_096;
 /// Runtime proposal cap used by perf-profile localnets.
 ///
 /// The on-chain block parameter remains 10k for throughput targets, but local
-/// development nodes should not assemble thousand-transaction DA/RBC proposals
+/// development nodes should not assemble thousand-transaction availability payloads
 /// while the queue is saturated.
 const LOCALNET_PERF_RUNTIME_BLOCK_MAX_TRANSACTIONS: usize = 256;
 /// Default transaction TTL in the queue for localnet (ms).
@@ -636,9 +636,8 @@ pub struct Args {
     /// Optional UTF-8 seed for deterministic keys.
     #[arg(long, short)]
     seed: Option<String>,
-    /// Select the build line (`iroha2` or `iroha3`) for DA/RBC defaults.
-    /// Defaults to `iroha3`; consensus still defaults to `permissioned` unless a profile or
-    /// perf preset requires `npos`.
+    /// Select the application build line (`iroha2` or `iroha3`).
+    /// Both lines use the same first-release Sumeragi v2 protocol and mandatory DA rules.
     #[arg(long, value_enum, value_name = "LINE", default_value_t = BuildLineArg::Iroha3)]
     build_line: BuildLineArg,
     /// Enable Sora profile defaults; `nexus` enforces public dataspace rules (NPoS).
@@ -675,9 +674,8 @@ pub struct Args {
     /// to the generated client signer for each requested asset definition.
     #[arg(long, value_name = "ASSET_DEFINITION_ID")]
     asset_definition_id: Vec<String>,
-    /// Override the consensus block time (milliseconds) in generated manifests/configs.
-    /// Leave unset to use the fast localnet pipeline defaults. If only one of
-    /// `--block-time-ms`/`--commit-time-ms` is supplied, Kagami mirrors it to the other.
+    /// Override the signed block cadence (milliseconds).
+    /// Leave unset to use the one-second Sumeragi v2 profile.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_time_ms: Option<u64>,
     /// Consensus mode to emit in genesis/configs.
@@ -827,7 +825,7 @@ fn validate_localnet_options(opts: &LocalnetOptions) -> Result<ResolvedHosts> {
     let consensus_policy = opts
         .sora_profile
         .map_or(ConsensusPolicy::Any, SoraProfile::consensus_policy);
-    validate_consensus_mode_for_line(opts.build_line, opts.consensus_mode, None, consensus_policy)?;
+    validate_consensus_mode(opts.consensus_mode, consensus_policy)?;
 
     let bind = CanonicalHost::parse(&opts.bind_host, "--bind-host")?;
     let public = CanonicalHost::parse(&opts.public_host, "--public-host")?;
@@ -953,12 +951,7 @@ fn generate_localnet_with_line<T: Write>(
     } else {
         None
     };
-    let mut genesis = generate_raw_genesis(
-        &genesis_public_key,
-        opts.consensus_mode,
-        &chain_id,
-        build_line,
-    )?;
+    let mut genesis = generate_raw_genesis(&genesis_public_key, opts.consensus_mode, &chain_id)?;
     if opts.extra_accounts > 0 || !assets.is_empty() {
         genesis = extend_genesis(
             genesis,
@@ -2272,7 +2265,6 @@ fn generate_raw_genesis(
     genesis_public_key: &iroha_crypto::PublicKey,
     consensus_mode: SumeragiConsensusMode,
     chain_id: &str,
-    build_line: BuildLine,
 ) -> Result<RawGenesisTransaction> {
     let builder = GenesisBuilder::new_without_executor(
         ChainId::from(chain_id.to_owned()),
@@ -2285,9 +2277,6 @@ fn generate_raw_genesis(
         consensus_mode,
         None,
         None,
-        None,
-        None,
-        build_line,
     )
 }
 
@@ -2427,57 +2416,8 @@ fn localnet_npos_stake_amount(parameters: &Parameters, requested: Option<u64>) -
     requested.max(min_self_bond).max(1)
 }
 
-fn is_localnet_timing_parameter(parameter: &Parameter) -> bool {
-    matches!(
-        parameter,
-        Parameter::Sumeragi(
-            SumeragiParameter::MinFinalityMs(_)
-                | SumeragiParameter::BlockTimeMs(_)
-                | SumeragiParameter::CommitTimeMs(_)
-        )
-    )
-}
-
-fn ordered_localnet_parameters(previous: &Parameters, updated: &Parameters) -> Vec<Parameter> {
-    let previous_sumeragi = previous.sumeragi();
-    let updated_sumeragi = updated.sumeragi();
-    let min_finality = Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(
-        updated_sumeragi.min_finality_ms(),
-    ));
-    let block_time = Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(
-        updated_sumeragi.block_time_ms(),
-    ));
-    let commit_time = Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(
-        updated_sumeragi.commit_time_ms(),
-    ));
-
-    let mut ordered = Vec::new();
-
-    // These three parameters are validated incrementally during genesis parsing,
-    // so emit them in an order that preserves min_finality <= block_time <= commit_time
-    // throughout the transition from the previous snapshot to the updated one.
-    if updated_sumeragi.commit_time_ms() >= previous_sumeragi.commit_time_ms() {
-        ordered.push(commit_time.clone());
-    }
-    if updated_sumeragi.min_finality_ms() <= previous_sumeragi.min_finality_ms() {
-        ordered.push(min_finality.clone());
-    }
-
-    ordered.push(block_time);
-    ordered.extend(
-        updated
-            .parameters()
-            .filter(|parameter| !is_localnet_timing_parameter(parameter)),
-    );
-
-    if updated_sumeragi.min_finality_ms() > previous_sumeragi.min_finality_ms() {
-        ordered.push(min_finality);
-    }
-    if updated_sumeragi.commit_time_ms() < previous_sumeragi.commit_time_ms() {
-        ordered.push(commit_time);
-    }
-
-    ordered
+fn live_localnet_parameters(updated: &Parameters) -> Vec<Parameter> {
+    updated.parameters().collect()
 }
 
 fn apply_parameter_overrides(
@@ -2487,8 +2427,7 @@ fn apply_parameter_overrides(
     consensus_mode: SumeragiConsensusMode,
 ) -> RawGenesisTransaction {
     let include_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos);
-    let previous_parameters = genesis.effective_parameters();
-    let mut parameters = previous_parameters.clone();
+    let mut parameters = genesis.effective_parameters();
     let fee_asset_id = localnet_fee_asset_literal();
     let gas_limit_param_id = localnet_custom_parameter_id("ivm_gas_limit_per_block");
     let block_max_transactions =
@@ -2513,7 +2452,6 @@ fn apply_parameter_overrides(
     };
     let should_update = block_time_ms.is_some()
         || include_npos
-        || !parameters.sumeragi.da_enabled()
         || parameters
             .custom()
             .get(&gas_limit_param_id)
@@ -2526,17 +2464,8 @@ fn apply_parameter_overrides(
     }
 
     parameters.block.max_transactions = block_max_transactions;
-    // DA is a signed genesis/height-context invariant in Sumeragi v2. It is
-    // intentionally absent from the node-local configuration.
-    parameters.sumeragi.da_enabled = true;
     if let Some(block_time_ms) = block_time_ms {
-        // TODO: Remove the mirrored legacy timing fields when the first-release
-        // genesis parameter surface exposes `block_cadence_ms` directly. The v2
-        // height context consumes this as one cadence; no runtime phase timeout
-        // is generated from it.
-        parameters.sumeragi.min_finality_ms = block_time_ms;
         parameters.sumeragi.block_time_ms = block_time_ms;
-        parameters.sumeragi.commit_time_ms = block_time_ms;
     }
     if include_npos {
         apply_localnet_npos_overrides(&mut parameters);
@@ -2547,7 +2476,7 @@ fn apply_parameter_overrides(
     }
 
     let mut builder = genesis.into_builder();
-    let pending_parameters = ordered_localnet_parameters(&previous_parameters, &parameters);
+    let pending_parameters = live_localnet_parameters(&parameters);
     if !pending_parameters.is_empty() {
         builder = builder.next_transaction();
         for parameter in pending_parameters {
@@ -4793,11 +4722,11 @@ mod tests {
         generate_localnet(&opts, &mut BufWriter::new(Vec::new())).expect("generate localnet");
 
         let manifest = localnet_genesis_for_opts(&opts);
-        let params = manifest.effective_parameters();
-        assert!(
-            params.sumeragi().da_enabled(),
-            "localnet should keep mandatory DA in signed genesis"
-        );
+        manifest
+            .sumeragi_v2_context_parameters()
+            .expect("signed v2 context")
+            .validate()
+            .expect("localnet must carry a valid mandatory DA layout");
     }
 
     #[test]
@@ -6037,12 +5966,16 @@ mod tests {
             );
         }
 
-        let manifest = genesis_json_from_path(&temp.path().join("genesis.json"));
-        let params = genesis_parameters(&manifest);
-        assert!(
-            params.sumeragi().da_enabled(),
-            "DA must be mandatory in the signed genesis height context"
-        );
+        let genesis_path = temp.path().join("genesis.json");
+        let manifest =
+            RawGenesisTransaction::from_path(&genesis_path).expect("generated genesis must parse");
+        manifest
+            .sumeragi_v2_context_parameters()
+            .expect("signed v2 context")
+            .validate()
+            .expect("DA must be mandatory in the signed genesis height context");
+        let raw = fs::read_to_string(genesis_path).expect("read generated genesis");
+        assert!(!raw.contains("\"da_enabled\""));
     }
 
     #[test]

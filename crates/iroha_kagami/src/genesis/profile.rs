@@ -2,7 +2,6 @@
 
 use clap::ValueEnum;
 use color_eyre::eyre::{Result, eyre};
-use iroha_core::sumeragi::network_topology::redundant_send_r_from_len;
 use iroha_crypto::Hash;
 use iroha_data_model::{asset::AssetDefinitionId, prelude::ChainId};
 
@@ -16,7 +15,8 @@ pub const TAIRA_XOR_ASSET_DEFINITION_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 pub const PUBLIC_XOR_ALIAS: &str = "xor#universal";
 /// Public XOR domain registered in public-profile genesis manifests.
 pub const PUBLIC_XOR_DOMAIN: &str = "universal.universal";
-const PUBLIC_TAIRA_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
+/// Fresh Sumeragi v2 chain identifier for the public Taira testnet.
+pub const TAIRA_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 const ARCHIVED_TAIRA_CHAIN_ID: &str = "809574f5-fee7-5e69-bfcf-52451e42d50f";
 const PUBLIC_NEXUS_CHAIN_ID: &str = "00000000-0000-0000-0000-000000000753";
 const PK2_NEXUS_CHAIN_ID: &str = "cbdc16";
@@ -42,10 +42,6 @@ pub struct ProfileDefaults {
     pub chain_discriminant: Option<u16>,
     /// Genesis-selected target block cadence in milliseconds.
     pub block_cadence_ms: u64,
-    /// Collector quorum size.
-    pub collectors_k: u16,
-    /// Redundant send fanout.
-    pub collectors_redundant_send_r: u8,
     /// Minimum number of unique peers (topology entries) required.
     pub min_peers: usize,
     /// How VRF seeds should be resolved for the profile.
@@ -68,37 +64,34 @@ pub fn profile_defaults(profile: GenesisProfile) -> ProfileDefaults {
         GenesisProfile::Iroha3Dev => ProfileDefaults {
             chain_id: ChainId::from("iroha3-dev.local"),
             chain_discriminant: None,
-            block_cadence_ms: 100,
-            collectors_k: 1,
+            block_cadence_ms: 1_000,
             min_peers: 1,
-            collectors_redundant_send_r: redundant_send_r_from_len(1),
             seed_policy: SeedPolicy::DerivedFromChain,
         },
         GenesisProfile::Iroha3Taira => ProfileDefaults {
-            chain_id: ChainId::from("iroha3-taira"),
+            chain_id: ChainId::from(TAIRA_CHAIN_ID),
             chain_discriminant: Some(TAIRA_CHAIN_DISCRIMINANT),
             block_cadence_ms: 1_000,
-            collectors_k: 3,
             min_peers: 4,
-            collectors_redundant_send_r: redundant_send_r_from_len(4),
             seed_policy: SeedPolicy::RequireExplicit,
         },
         GenesisProfile::Iroha3Nexus => ProfileDefaults {
             chain_id: ChainId::from("iroha3-nexus"),
             chain_discriminant: Some(NEXUS_CHAIN_DISCRIMINANT),
-            block_cadence_ms: 100,
-            collectors_k: 5,
+            block_cadence_ms: 1_000,
             min_peers: 4,
-            collectors_redundant_send_r: redundant_send_r_from_len(4),
             seed_policy: SeedPolicy::RequireExplicit,
         },
     }
 }
 
-/// Whether the profile targets the public Sora Nexus dataspace (NPoS-only).
+/// Whether the profile targets a public Sora network (NPoS-only).
 #[must_use]
 pub fn profile_requires_npos(profile: GenesisProfile) -> bool {
-    matches!(profile, GenesisProfile::Iroha3Nexus)
+    matches!(
+        profile,
+        GenesisProfile::Iroha3Taira | GenesisProfile::Iroha3Nexus
+    )
 }
 
 /// Whether the profile represents a public network whose XOR must be canonical.
@@ -114,7 +107,7 @@ pub fn profile_uses_public_xor(profile: GenesisProfile) -> bool {
 #[must_use]
 pub fn public_xor_profile_for_chain_id(chain_id: &str) -> Option<GenesisProfile> {
     match chain_id {
-        "iroha3-taira" | PUBLIC_TAIRA_CHAIN_ID => Some(GenesisProfile::Iroha3Taira),
+        TAIRA_CHAIN_ID => Some(GenesisProfile::Iroha3Taira),
         "iroha3-nexus" | PUBLIC_NEXUS_CHAIN_ID | PK2_NEXUS_CHAIN_ID => {
             Some(GenesisProfile::Iroha3Nexus)
         }
@@ -205,9 +198,7 @@ pub fn known_chain_discriminant_for_chain_id(chain_id: &str) -> Option<u16> {
         // Keep the archived UUID readable with its historical I105 prefix. It is
         // deliberately excluded from `public_xor_profile_for_chain_id`, so new
         // public-profile genesis bundles cannot select the retired network.
-        "iroha3-taira" | PUBLIC_TAIRA_CHAIN_ID | ARCHIVED_TAIRA_CHAIN_ID => {
-            Some(TAIRA_CHAIN_DISCRIMINANT)
-        }
+        TAIRA_CHAIN_ID | ARCHIVED_TAIRA_CHAIN_ID => Some(TAIRA_CHAIN_DISCRIMINANT),
         "iroha3-nexus" | PUBLIC_NEXUS_CHAIN_ID | PK2_NEXUS_CHAIN_ID => {
             Some(NEXUS_CHAIN_DISCRIMINANT)
         }
@@ -263,25 +254,19 @@ mod tests {
         let dev = profile_defaults(GenesisProfile::Iroha3Dev);
         assert_eq!(dev.chain_id, ChainId::from("iroha3-dev.local"));
         assert_eq!(dev.chain_discriminant, None);
-        assert_eq!(dev.block_cadence_ms, 100);
-        assert_eq!(dev.collectors_k, 1);
-        assert_eq!(dev.collectors_redundant_send_r, 1);
+        assert_eq!(dev.block_cadence_ms, 1_000);
         assert_eq!(dev.min_peers, 1);
 
         let taira = profile_defaults(GenesisProfile::Iroha3Taira);
-        assert_eq!(taira.chain_id, ChainId::from("iroha3-taira"));
+        assert_eq!(taira.chain_id, ChainId::from(TAIRA_CHAIN_ID));
         assert_eq!(taira.chain_discriminant, Some(TAIRA_CHAIN_DISCRIMINANT));
         assert_eq!(taira.block_cadence_ms, 1_000);
-        assert_eq!(taira.collectors_k, 3);
-        assert_eq!(taira.collectors_redundant_send_r, 3);
         assert_eq!(taira.min_peers, 4);
 
         let nexus = profile_defaults(GenesisProfile::Iroha3Nexus);
         assert_eq!(nexus.chain_id, ChainId::from("iroha3-nexus"));
         assert_eq!(nexus.chain_discriminant, Some(NEXUS_CHAIN_DISCRIMINANT));
-        assert_eq!(nexus.block_cadence_ms, 100);
-        assert_eq!(nexus.collectors_k, 5);
-        assert_eq!(nexus.collectors_redundant_send_r, 3);
+        assert_eq!(nexus.block_cadence_ms, 1_000);
         assert_eq!(nexus.min_peers, 4);
     }
 
@@ -319,9 +304,9 @@ mod tests {
     }
 
     #[test]
-    fn profile_requires_npos_only_for_nexus() {
+    fn public_profiles_require_npos() {
         assert!(!profile_requires_npos(GenesisProfile::Iroha3Dev));
-        assert!(!profile_requires_npos(GenesisProfile::Iroha3Taira));
+        assert!(profile_requires_npos(GenesisProfile::Iroha3Taira));
         assert!(profile_requires_npos(GenesisProfile::Iroha3Nexus));
     }
 
@@ -331,9 +316,10 @@ mod tests {
         assert!(profile_uses_public_xor(GenesisProfile::Iroha3Taira));
         assert!(profile_uses_public_xor(GenesisProfile::Iroha3Nexus));
         assert_eq!(
-            public_xor_profile_for_chain_id("iroha3-taira"),
+            public_xor_profile_for_chain_id(TAIRA_CHAIN_ID),
             Some(GenesisProfile::Iroha3Taira)
         );
+        assert_eq!(public_xor_profile_for_chain_id("iroha3-taira"), None);
     }
 
     #[test]
@@ -371,17 +357,14 @@ mod tests {
     #[test]
     fn known_chain_discriminant_maps_taira_and_nexus() {
         assert_eq!(
-            known_chain_discriminant_for_chain_id("fc56984b-2be7-431d-840e-21514d1883f0"),
+            known_chain_discriminant_for_chain_id(TAIRA_CHAIN_ID),
             Some(TAIRA_CHAIN_DISCRIMINANT)
         );
         assert_eq!(
             known_chain_discriminant_for_chain_id(ARCHIVED_TAIRA_CHAIN_ID),
             Some(TAIRA_CHAIN_DISCRIMINANT)
         );
-        assert_eq!(
-            known_chain_discriminant_for_chain_id("iroha3-taira"),
-            Some(TAIRA_CHAIN_DISCRIMINANT)
-        );
+        assert_eq!(known_chain_discriminant_for_chain_id("iroha3-taira"), None);
         assert_eq!(
             known_chain_discriminant_for_chain_id("00000000-0000-0000-0000-000000000753"),
             Some(NEXUS_CHAIN_DISCRIMINANT)

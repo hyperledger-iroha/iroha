@@ -124,6 +124,45 @@ pub const BOUNDARY_COMPLETE_APPLICATION: u8 = 3;
 /// Capability to consume the one recovery-resumption transition.
 pub const BOUNDARY_RESUME_AFTER_REPLAY: u8 = 4;
 
+/// Planned append before any adapter I/O succeeds.
+pub(crate) const WAL_APPEND_STAGE_PLANNED: u8 = 0;
+
+/// Append-stage operation code for `write_all`.
+pub(crate) const WAL_APPEND_OPERATION_WRITE: u8 = 1;
+/// Append-stage operation code for `flush`.
+pub(crate) const WAL_APPEND_OPERATION_FLUSH: u8 = 2;
+/// Append-stage operation code for `sync_data`.
+pub(crate) const WAL_APPEND_OPERATION_SYNC: u8 = 3;
+
+// The exact append typestate is shared by production and Verus.  There is no
+// transition that skips or repeats write/flush/sync; `u8::MAX` is the sole
+// rejected transition and can never authorize a receipt.
+macro_rules! wal_append_stage_next_body {
+    ($stage:expr, $operation:expr $(,)?) => {{
+        match ($stage, $operation) {
+            (0u8, 1u8) => 1u8,
+            (1u8, 2u8) => 2u8,
+            (2u8, 3u8) => 3u8,
+            _ => u8::MAX,
+        }
+    }};
+}
+
+macro_rules! wal_append_stage_acknowledged_body {
+    ($stage:expr $(,)?) => {{ $stage == 3u8 }};
+}
+
+/// Advance the exact production append typestate after one successful I/O.
+pub(crate) fn advance_wal_append_stage(stage: u8, operation: u8) -> Option<u8> {
+    let next = wal_append_stage_next_body!(stage, operation);
+    (next != u8::MAX).then_some(next)
+}
+
+/// Return whether the full ordered write/flush/sync typestate completed.
+pub(crate) const fn wal_append_stage_acknowledged(stage: u8) -> bool {
+    wal_append_stage_acknowledged_body!(stage)
+}
+
 // Keep the durability acknowledgement predicate shared between the ordinary
 // Rust WAL lifecycle and its Verus proof.  An append receipt is minted only
 // after all three adapter completions have happened in this order; the
@@ -270,6 +309,8 @@ pub struct SafetyProjection {
     pub(crate) invalid_pending_append: u64,
     pub(crate) unauthorized_signables: u64,
     pub(crate) invalid_application: u64,
+    /// Exact key/value/class violations in volatile protocol collections.
+    pub(crate) invalid_volatile_evidence: u64,
 }
 
 /// Safety identity of one pending WAL append and its continuation.
@@ -402,7 +443,6 @@ pub struct VolatileSummary {
     pub(crate) candidate_present: bool,
     pub(crate) body_work: u64,
     pub(crate) pending_prepare: u64,
-    pub(crate) known_prepare: u64,
     pub(crate) vote_pools: u64,
     pub(crate) vote_entries: u64,
     pub(crate) timeout_vote_pools: u64,
@@ -832,10 +872,8 @@ macro_rules! volatile_summary_well_formed_body {
             && $summary.formed_timeouts <= 1u64
             // `OutboundControlClass` has seven exhaustive variants.
             && $summary.outbound_control <= 7u64
-            // Every pending PrepareQC is also known.  Recovery and a view
-            // reset may additionally retain highest and locked (at most two).
-            && $summary.pending_prepare <= $summary.known_prepare
-            && $summary.known_prepare - $summary.pending_prepare <= 2u64
+            // At most one current-view PrepareQC can be actionable.
+            && $summary.pending_prepare <= 1u64
             // Body work is sourced by a candidate, a pending certified body,
             // or the sole durable decision.  Two spare identities cover the
             // candidate/decision cases without trusting subject equality.
@@ -854,7 +892,6 @@ macro_rules! volatile_summaries_equal_body {
         $before.candidate_present == $after.candidate_present
             && $before.body_work == $after.body_work
             && $before.pending_prepare == $after.pending_prepare
-            && $before.known_prepare == $after.known_prepare
             && $before.vote_pools == $after.vote_pools
             && $before.vote_entries == $after.vote_entries
             && $before.timeout_vote_pools == $after.timeout_vote_pools
@@ -880,6 +917,7 @@ macro_rules! safety_projection_accepts_body {
             && $safety.invalid_pending_append == 0u64
             && $safety.unauthorized_signables == 0u64
             && $safety.invalid_application == 0u64
+            && $safety.invalid_volatile_evidence == 0u64
     }};
 }
 
@@ -1010,7 +1048,6 @@ macro_rules! volatile_replay_unchanged_body {
     ($before:expr, $after:expr) => {{
         $before.candidate_present == $after.candidate_present
             && $before.pending_prepare == $after.pending_prepare
-            && $before.known_prepare == $after.known_prepare
             && $before.vote_pools == $after.vote_pools
             && $before.vote_entries == $after.vote_entries
             && $before.timeout_vote_pools == $after.timeout_vote_pools
@@ -1290,7 +1327,6 @@ macro_rules! transition_branch_constraints_body {
                             && $facts.volatile_after.timeout_vote_entries == 0u64
                             && $facts.volatile_after.formed_certificates == 0u64
                             && $facts.volatile_after.formed_timeouts == 0u64
-                            && $facts.volatile_after.known_prepare <= 2u64
                             && $facts.volatile_after.outbound_control <= 3u64
                     }
                     3 => {
@@ -1657,6 +1693,11 @@ mod tests {
         invented_signature.volatile_after.durable_signable_limit = 0;
         assert!(!accepts_facts(invented_signature));
 
+        let mut unbounded_prepare_evidence = base_facts();
+        unbounded_prepare_evidence.volatile_before.pending_prepare = 2;
+        unbounded_prepare_evidence.volatile_after.pending_prepare = 2;
+        assert!(!accepts_facts(unbounded_prepare_evidence));
+
         let mut bad_ack = base_facts();
         bad_ack.action_kind = ACTION_ACKNOWLEDGE_WAL;
         bad_ack.wal_record_kind = WAL_RECORD_DECISION;
@@ -1765,5 +1806,30 @@ mod tests {
         decision_fetch.volatile_after.body_work = 1;
         assert!(push_authorized(&mut decision_fetch.effects, EFFECT_FETCH));
         assert!(accepts_facts(decision_fetch));
+    }
+
+    #[test]
+    fn wal_append_typestate_has_one_ordered_receipt_path() {
+        let written =
+            advance_wal_append_stage(WAL_APPEND_STAGE_PLANNED, WAL_APPEND_OPERATION_WRITE)
+                .expect("write follows planned");
+        let flushed = advance_wal_append_stage(written, WAL_APPEND_OPERATION_FLUSH)
+            .expect("flush follows write");
+        let synced = advance_wal_append_stage(flushed, WAL_APPEND_OPERATION_SYNC)
+            .expect("sync follows flush");
+        assert!(wal_append_stage_acknowledged(synced));
+
+        for stage in 0_u8..=3 {
+            for operation in 1_u8..=3 {
+                let allowed = matches!((stage, operation), (0, 1) | (1, 2) | (2, 3));
+                assert_eq!(
+                    advance_wal_append_stage(stage, operation).is_some(),
+                    allowed,
+                    "stage {stage}, operation {operation}"
+                );
+            }
+        }
+        assert!(!wal_append_stage_acknowledged(written));
+        assert!(!wal_append_stage_acknowledged(flushed));
     }
 }

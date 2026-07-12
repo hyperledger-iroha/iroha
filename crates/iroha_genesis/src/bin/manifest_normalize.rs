@@ -63,19 +63,9 @@ fn print_batch(stage: &str, batch_idx: usize, batch: &[iroha_data_model::isi::In
             continue;
         };
         match set_parameter.inner() {
-            Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(value)) => {
-                println!(
-                    "stage={stage} batch={batch_idx} instr={instr_idx} set_parameter=sumeragi.min_finality_ms value={value}"
-                );
-            }
             Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(value)) => {
                 println!(
                     "stage={stage} batch={batch_idx} instr={instr_idx} set_parameter=sumeragi.block_time_ms value={value}"
-                );
-            }
-            Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(value)) => {
-                println!(
-                    "stage={stage} batch={batch_idx} instr={instr_idx} set_parameter=sumeragi.commit_time_ms value={value}"
                 );
             }
             other => {

@@ -54,8 +54,6 @@ struct PeerSettings {
     network: std::collections::BTreeMap<u16, peer::PeerInfo>,
     topology: std::collections::BTreeSet<iroha_data_model::peer::Peer>,
     consensus_mode: Option<String>,
-    next_consensus_mode: Option<String>,
-    mode_activation_height: Option<u64>,
 }
 
 impl PeerSettings {
@@ -68,8 +66,6 @@ impl PeerSettings {
         config_dir: &std::path::Path,
         target_dir: &path::AbsolutePath,
         consensus_mode: Option<String>,
-        next_consensus_mode: Option<String>,
-        mode_activation_height: Option<u64>,
     ) -> Result<Self, Error> {
         let network = if let Some(overrides) = overrides {
             let expected = count.get();
@@ -120,8 +116,6 @@ impl PeerSettings {
             network,
             topology,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
         })
     }
 }
@@ -169,8 +163,6 @@ impl<'a> Swarm<'a> {
         target_path: &'a std::path::Path,
         peer_overrides: Option<Vec<peer::PeerOverride>>,
         consensus_mode: Option<String>,
-        next_consensus_mode: Option<String>,
-        mode_activation_height: Option<u64>,
     ) -> Result<Self, Error> {
         if target_path.is_dir() {
             return Err(Error::TargetFileIsADirectory);
@@ -186,8 +178,6 @@ impl<'a> Swarm<'a> {
                 config_dir,
                 &target_dir,
                 consensus_mode,
-                next_consensus_mode,
-                mode_activation_height,
             )?,
             image: ImageSettings::new(image, build_dir, ignore_cache, &target_dir)?,
             target_path,
@@ -257,8 +247,6 @@ mod tests {
         target_path: &'a std::path::Path,
         peer_overrides: Option<Vec<PeerOverride>>,
         consensus_mode: Option<&'a str>,
-        next_consensus_mode: Option<&'a str>,
-        mode_activation_height: Option<u64>,
     }
 
     fn build_with_paths(
@@ -274,8 +262,6 @@ mod tests {
             target_path,
             peer_overrides,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
         } = paths;
         let mut buffer = Vec::new();
         Swarm::new(
@@ -289,8 +275,6 @@ mod tests {
             target_path,
             peer_overrides,
             consensus_mode.map(str::to_owned),
-            next_consensus_mode.map(str::to_owned),
-            mode_activation_height,
         )
         .unwrap()
         .build()
@@ -317,8 +301,6 @@ mod tests {
                 target_path: TARGET_PATH.as_ref(),
                 peer_overrides: None,
                 consensus_mode: None,
-                next_consensus_mode: None,
-                mode_activation_height: None,
             },
         )
     }
@@ -346,8 +328,6 @@ mod tests {
                           --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
                           ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
                           ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
                           --out-file $$GENESIS \\
@@ -409,8 +389,6 @@ mod tests {
                           --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
                           ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
                           ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
                           --out-file $$GENESIS \\
@@ -471,8 +449,6 @@ mod tests {
                           --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
                           ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
                           ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
                           --out-file $$GENESIS \\
@@ -597,8 +573,6 @@ mod tests {
                           --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
                           ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
                           ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
                           --out-file $$GENESIS \\
@@ -662,8 +636,6 @@ mod tests {
                           --public-key $$GENESIS_PUBLIC_KEY \\
                           --private-key $$GENESIS_PRIVATE_KEY \\
                           ${GENESIS_CONSENSUS_MODE:+--consensus-mode $$GENESIS_CONSENSUS_MODE} \\
-                          ${GENESIS_NEXT_CONSENSUS_MODE:+--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE} \\
-                          ${GENESIS_MODE_ACTIVATION_HEIGHT:+--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT} \\
                           --topology \"$$TOPOLOGY\" \\
                           ${GENESIS_PEER_POPS:+$$GENESIS_PEER_POPS} \\
                           --out-file $$GENESIS \\
@@ -803,8 +775,6 @@ mod tests {
                 target_path: &target_path,
                 peer_overrides: None,
                 consensus_mode: Some("npos"),
-                next_consensus_mode: Some("npos"),
-                mode_activation_height: Some(7),
             },
         );
 
@@ -813,24 +783,8 @@ mod tests {
             "genesis signing environment should carry consensus mode"
         );
         assert!(
-            output.contains("GENESIS_NEXT_CONSENSUS_MODE: npos"),
-            "genesis signing environment should carry next consensus mode"
-        );
-        assert!(
-            output.contains("GENESIS_MODE_ACTIVATION_HEIGHT: 7"),
-            "genesis signing environment should carry activation height"
-        );
-        assert!(
             output.contains("--consensus-mode $$GENESIS_CONSENSUS_MODE"),
             "signing command must forward consensus mode override"
-        );
-        assert!(
-            output.contains("--next-consensus-mode $$GENESIS_NEXT_CONSENSUS_MODE"),
-            "signing command must forward next consensus mode override"
-        );
-        assert!(
-            output.contains("--mode-activation-height $$GENESIS_MODE_ACTIVATION_HEIGHT"),
-            "signing command must forward activation height override"
         );
     }
 
@@ -851,8 +805,6 @@ mod tests {
                 target_path: &target_path,
                 peer_overrides: None,
                 consensus_mode: None,
-                next_consensus_mode: None,
-                mode_activation_height: None,
             },
         );
 
@@ -896,8 +848,6 @@ mod tests {
                 target_path: &target_path,
                 peer_overrides: Some(overrides),
                 consensus_mode: None,
-                next_consensus_mode: None,
-                mode_activation_height: None,
             },
         );
 

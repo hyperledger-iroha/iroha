@@ -12,6 +12,7 @@ internal object ToriiRequestBuilder {
     private const val SUBMIT_PATH = "/v1/pipeline/transactions"
     private const val SUBMIT_ENTRYPOINT_PATH = "/v1/pipeline/transaction-entrypoints"
     private const val STATUS_PATH = "/v1/pipeline/transactions/status"
+    private val CANONICAL_TRANSACTION_HASH = Regex("[0-9a-f]{64}")
 
     @JvmStatic
     fun buildSubmitRequest(
@@ -120,9 +121,10 @@ internal object ToriiRequestBuilder {
         timeout: Duration?,
         extraHeaders: Map<String, String>?
     ): TransportRequest {
-        val normalizedHash = hashHex.trim()
-        require(normalizedHash.isNotEmpty()) { "hashHex must not be blank" }
-        val target = resolve(baseUri, "$STATUS_PATH?hash=$normalizedHash")
+        require(hashHex.matches(CANONICAL_TRANSACTION_HASH)) {
+            "hashHex must be a canonical lowercase 32-byte transaction hash"
+        }
+        val target = resolve(baseUri, "$STATUS_PATH?hash=$hashHex&scope=auto")
         TransportSecurity.requireHttpRequestAllowed(
             "HttpClientTransport",
             baseUri,

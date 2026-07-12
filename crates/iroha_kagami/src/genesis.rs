@@ -12,17 +12,16 @@ mod normalize;
 mod npos;
 mod pop;
 pub mod profile;
+mod refresh;
 mod sign;
 mod validate;
 
-pub use generate::{
-    ConsensusPolicy, build_line_from_env, generate_default, validate_consensus_mode_for_line,
-};
+pub use generate::{ConsensusPolicy, generate_default, validate_consensus_mode};
 pub use npos::ensure_npos_parameters;
 pub use profile::{
-    GenesisProfile, PUBLIC_XOR_ALIAS, ProfileDefaults, TAIRA_XOR_ASSET_DEFINITION_ID,
-    parse_vrf_seed_hex, profile_defaults, profile_requires_npos, profile_uses_public_xor,
-    public_xor_profile_for_chain_id, resolve_vrf_seed,
+    GenesisProfile, PUBLIC_XOR_ALIAS, ProfileDefaults, TAIRA_CHAIN_ID,
+    TAIRA_XOR_ASSET_DEFINITION_ID, parse_vrf_seed_hex, profile_defaults, profile_requires_npos,
+    profile_uses_public_xor, public_xor_profile_for_chain_id, resolve_vrf_seed,
 };
 
 fn require_v2_wire_protocol_only(manifest: &RawGenesisTransaction) -> color_eyre::Result<()> {
@@ -49,6 +48,8 @@ pub enum Args {
     EmbedPop(embed_pop::Args),
     /// Expand a genesis manifest and show the final ordered transactions
     Normalize(normalize::Args),
+    /// Recompute generated v2 metadata and write canonical raw-manifest JSON
+    Refresh(refresh::Args),
 }
 
 impl<T: Write> RunArgs<T> for Args {
@@ -60,6 +61,7 @@ impl<T: Write> RunArgs<T> for Args {
             Args::Pop(args) => args.run(writer),
             Args::EmbedPop(args) => args.run(writer),
             Args::Normalize(args) => args.run(writer),
+            Args::Refresh(args) => args.run(writer),
         }
     }
 }

@@ -19,6 +19,7 @@ use iroha_data_model::{
 use norito::codec::{DecodeAll, Encode};
 
 const FIXTURES: &str = include_str!("../../../fixtures/sumeragi_v2/wire_v2.tsv");
+const STATUS_JSON_FIXTURE: &str = include_str!("../../../fixtures/sumeragi_v2/status_v2.json");
 
 fn peer(seed: u8) -> PeerId {
     let key_pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -296,6 +297,25 @@ fn shared_sdk_accept_fixtures_are_exact_current_rust_encodings() {
         )),
         Some(&hex::encode(commit_response.signature_preimage()))
     );
+}
+
+#[test]
+fn shared_sdk_status_json_is_the_exact_canonical_status_value() {
+    let decoded: SumeragiV2Status =
+        norito::json::from_json(STATUS_JSON_FIXTURE).expect("decode canonical status JSON fixture");
+    let rows = fixture_rows();
+
+    assert_eq!(decoded.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(decoded.phase, SumeragiV2StatusPhase::Prepare);
+    assert_eq!(decoded.body_state, SumeragiV2BodyState::Validated);
+    assert_eq!(
+        rows.get(&("status".to_owned(), "compact".to_owned())),
+        Some(&hex::encode(decoded.encode())),
+        "JSON and compact Norito fixtures must describe the same status value"
+    );
+    let mut rendered = norito::json::to_string_pretty(&decoded).expect("render canonical status");
+    rendered.push('\n');
+    assert_eq!(rendered, STATUS_JSON_FIXTURE);
 }
 
 #[test]

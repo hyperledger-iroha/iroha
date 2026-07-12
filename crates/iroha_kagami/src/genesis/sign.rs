@@ -19,18 +19,14 @@ use iroha_core::{
 };
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey};
 use iroha_data_model::{
-    asset::AssetDefinitionAlias,
-    da::commitment::DaProofPolicyBundle,
-    isi::RegisterPublicLaneValidator,
-    parameter::{SumeragiParameter, system::SumeragiConsensusMode},
-    prelude::*,
+    asset::AssetDefinitionAlias, da::commitment::DaProofPolicyBundle,
+    isi::RegisterPublicLaneValidator, parameter::system::SumeragiConsensusMode, prelude::*,
 };
 use iroha_genesis::{GenesisBuilder, GenesisTopologyEntry, RawGenesisTransaction};
 use iroha_primitives::time::TimeSource;
 
 use super::{
-    ConsensusPolicy, build_line_from_env, ensure_npos_parameters, generate::ConsensusModeArg,
-    require_v2_wire_protocol_only, validate_consensus_mode_for_line,
+    ConsensusPolicy, ensure_npos_parameters, require_v2_wire_protocol_only, validate_consensus_mode,
 };
 use crate::{
     Outcome, RunArgs,
@@ -66,15 +62,6 @@ pub struct Args {
     /// Optional peer config TOML used to derive the DA proof-policy bundle embedded into genesis.
     #[clap(long, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// Select the consensus mode to stamp into the manifest (optional override).
-    #[clap(long, value_enum, value_name = "MODE")]
-    consensus_mode: Option<ConsensusModeArg>,
-    /// Optional future consensus mode to stage behind `--mode-activation-height`.
-    #[clap(long, value_enum, value_name = "MODE")]
-    next_consensus_mode: Option<ConsensusModeArg>,
-    /// Optional: set the block height at which `next_mode` should activate (requires `--next-consensus-mode`).
-    #[clap(long, value_name = "HEIGHT")]
-    mode_activation_height: Option<u64>,
 }
 
 const DEFAULT_NPOS_BOOTSTRAP_DOMAIN: &str = "nexus.universal";
@@ -506,30 +493,6 @@ impl<T: Write> RunArgs<T> for Args {
         if let Some(path) = self.out_file.as_deref() {
             reject_legacy_scale_out_file(path)?;
         }
-        let build_line = build_line_from_env();
-        match (self.next_consensus_mode, self.mode_activation_height) {
-            (Some(_), None) => {
-                return Err(eyre!(
-                    "`--next-consensus-mode` requires `--mode-activation-height` to stage a cutover"
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(eyre!(
-                    "`--mode-activation-height` requires `--next-consensus-mode` to stage a cutover"
-                ));
-            }
-            _ => {}
-        }
-        if let Some(height) = self.mode_activation_height
-            && height == 0
-        {
-            return Err(eyre!(
-                "`--mode-activation-height` must be greater than zero"
-            ));
-        }
-        let consensus_mode_override = self.consensus_mode.map(SumeragiConsensusMode::from);
-        let next_consensus_mode = self.next_consensus_mode.map(SumeragiConsensusMode::from);
-
         let mut genesis = RawGenesisTransaction::from_path(&self.genesis_file)?;
         let manifest_consensus_mode = genesis.consensus_mode().ok_or_else(|| {
             eyre!(
@@ -537,29 +500,12 @@ impl<T: Write> RunArgs<T> for Args {
             )
         })?;
         require_v2_wire_protocol_only(&genesis)?;
-        let consensus_mode = consensus_mode_override.unwrap_or(manifest_consensus_mode);
-        let params = genesis.effective_parameters();
-        let staged_next_mode = params.sumeragi().next_mode();
-        let staged_activation_height = params.sumeragi().mode_activation_height();
-        if build_line.is_iroha3() {
-            validate_consensus_mode_for_line(
-                build_line,
-                consensus_mode,
-                next_consensus_mode,
-                ConsensusPolicy::Any,
-            )?;
-            if staged_next_mode.is_some() || staged_activation_height.is_some() {
-                return Err(eyre!(
-                    "Iroha3 does not support staged consensus cutovers; remove `next_mode` and `mode_activation_height` from genesis"
-                ));
-            }
-        }
+        let consensus_mode = manifest_consensus_mode;
+        validate_consensus_mode(consensus_mode, ConsensusPolicy::Any)?;
         if self.topology.is_some() {
             genesis = genesis.clear_topology();
         }
-        if matches!(consensus_mode, SumeragiConsensusMode::Npos)
-            || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos))
-        {
+        if matches!(consensus_mode, SumeragiConsensusMode::Npos) {
             ensure_npos_parameters(&genesis)?;
         }
         let topology_override = if let Some(raw) = self.topology.as_deref() {
@@ -567,8 +513,7 @@ impl<T: Write> RunArgs<T> for Args {
         } else {
             None
         };
-        let uses_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos)
-            || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
+        let uses_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos);
         let auto_bootstrap_npos = should_auto_bootstrap_npos_validators(self.config.as_deref())?;
         let topology_peers = if uses_npos {
             topology_override
@@ -608,10 +553,7 @@ impl<T: Write> RunArgs<T> for Args {
         let da_proof_policies = resolve_da_proof_policies(self.config.as_deref())?;
         let confidential_policy_hash = resolve_confidential_policy_hash(self.config.as_deref())?;
         let peer_config = self.config.as_deref().map(load_peer_config).transpose()?;
-        let direct_sign_safe = topology_override.is_none()
-            && next_consensus_mode.is_none()
-            && self.mode_activation_height.is_none()
-            && !needs_npos_bootstrap;
+        let direct_sign_safe = topology_override.is_none() && !needs_npos_bootstrap;
         let prepared_genesis = if direct_sign_safe {
             genesis.with_consensus_mode(consensus_mode)
         } else {
@@ -622,16 +564,6 @@ impl<T: Write> RunArgs<T> for Args {
                 // from other genesis instructions.
                 let entries = build_topology_entries(topology, &self.peer_pops)?;
                 builder = builder.next_transaction().set_topology(entries);
-            }
-            if let Some(mode) = next_consensus_mode {
-                builder = builder
-                    .append_parameter(Parameter::Sumeragi(SumeragiParameter::NextMode(mode)));
-            }
-            if let (Some(height), Some(_)) = (self.mode_activation_height, self.next_consensus_mode)
-            {
-                builder = builder.append_parameter(Parameter::Sumeragi(
-                    SumeragiParameter::ModeActivationHeight(height),
-                ));
             }
             if needs_npos_bootstrap {
                 let ivm_domain =
@@ -950,9 +882,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: Some(root.join(config_path)),
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
         let mut writer = BufWriter::new(Vec::new());
         args.run(&mut writer)
@@ -1167,9 +1096,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 seed: None,
                 algorithm: Algorithm::Ed25519,
                 config: None,
-                consensus_mode: None,
-                next_consensus_mode: None,
-                mode_activation_height: None,
             };
             let error = args
                 .run(&mut BufWriter::new(Vec::new()))
@@ -1210,9 +1136,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut sink = BufWriter::new(Vec::new());
@@ -1240,9 +1163,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut sink = BufWriter::new(Vec::new());
@@ -1289,9 +1209,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut sink = BufWriter::new(Vec::new());
@@ -1327,9 +1244,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1349,9 +1263,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1370,35 +1281,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("missing consensus_mode should be rejected");
-        assert!(
-            err.to_string().contains("consensus_mode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn sign_rejects_missing_consensus_mode_even_with_override() {
-        let args = Args {
-            genesis_file: legacy_genesis_file_missing_consensus_mode(),
-            out_file: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: Some(ConsensusModeArg::Permissioned),
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1432,9 +1314,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1481,9 +1360,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1523,15 +1399,11 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             ChainId::from("sign-direct-manifest-regression"),
             ".",
         )
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(100)))
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(100)))
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(100)))
+        .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)))
         .append_parameter(Parameter::Block(BlockParameter::MaxTransactions(
             NonZeroU64::new(512).expect("non-zero"),
         )))
         .next_transaction()
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)))
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)))
         .build_raw()
         .with_consensus_mode(SumeragiConsensusMode::Permissioned)
         .with_consensus_meta();
@@ -1560,9 +1432,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: Some(seed.to_owned()),
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1613,9 +1482,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1718,9 +1584,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: Some(nexus_profile_with_stake_asset_id("xor#universal")),
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1778,9 +1641,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1835,9 +1695,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1869,9 +1726,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             config: Some(nexus_profile_with_stake_asset_id(
                 "61CtjvNd9T3THAR65GsMVHr82Bjc",
             )),
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1902,9 +1756,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1937,9 +1788,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 "admin_managed",
                 "admin_managed",
             )),
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -1984,9 +1832,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -2020,61 +1865,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
     }
 
     #[test]
-    fn mode_activation_requires_next_mode_flag() {
-        let args = Args {
-            genesis_file: npos_genesis_file(),
-            out_file: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: Some(5),
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("activation without mode should fail");
-        assert!(
-            err.to_string().contains("next-consensus-mode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn next_consensus_mode_rejected_on_iroha3() {
-        let args = Args {
-            genesis_file: minimal_genesis_file(),
-            out_file: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-            next_consensus_mode: Some(ConsensusModeArg::Npos),
-            mode_activation_height: Some(10),
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("Iroha3 should reject staged consensus cutovers");
-        assert!(
-            err.to_string().contains("staged consensus cutovers"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn npos_consensus_mode_requires_npos_parameters() {
         let args = Args {
-            genesis_file: minimal_genesis_file(),
+            genesis_file: npos_genesis_file_without_parameters(),
             out_file: None,
             topology: None,
             peer_pops: Vec::new(),
@@ -2082,9 +1875,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: Some(ConsensusModeArg::Npos),
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -2108,9 +1898,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -2137,9 +1924,6 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: Some(nexus_profile_config_path()),
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
@@ -2170,40 +1954,11 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             seed: None,
             algorithm: Algorithm::Ed25519,
             config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
         };
 
         let mut writer = BufWriter::new(Vec::new());
         args.run(&mut writer)
             .expect("permissioned genesis should be allowed on Iroha3");
-    }
-
-    #[test]
-    fn sign_rejects_staged_cutover_on_iroha3() {
-        let args = Args {
-            genesis_file: staged_npos_genesis_file(),
-            out_file: None,
-            topology: None,
-            peer_pops: Vec::new(),
-            private_key: Some(test_private_key_hex()),
-            seed: None,
-            algorithm: Algorithm::Ed25519,
-            config: None,
-            consensus_mode: None,
-            next_consensus_mode: None,
-            mode_activation_height: None,
-        };
-
-        let mut writer = BufWriter::new(Vec::new());
-        let err = args
-            .run(&mut writer)
-            .expect_err("staged cutover should be rejected on Iroha3");
-        assert!(
-            err.to_string().contains("staged consensus cutovers"),
-            "unexpected error: {err}"
-        );
     }
 
     fn minimal_genesis_file() -> PathBuf {
@@ -2260,6 +2015,22 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         path
     }
 
+    fn npos_genesis_file_without_parameters() -> PathBuf {
+        let genesis_file = tempfile::Builder::new()
+            .prefix("kagami-npos-genesis-no-parameters-")
+            .tempfile()
+            .expect("create temp genesis file");
+        let manifest =
+            GenesisBuilder::new_without_executor(ChainId::from("npos-sign"), PathBuf::from("."))
+                .build_raw()
+                .with_consensus_mode(SumeragiConsensusMode::Npos)
+                .with_consensus_meta();
+        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
+        fs::write(genesis_file.path(), json).expect("write genesis json");
+        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
+        path
+    }
+
     fn alias_backed_npos_genesis_file() -> PathBuf {
         let genesis_file = tempfile::Builder::new()
             .prefix("kagami-npos-alias-genesis-")
@@ -2306,25 +2077,27 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let alias: AssetDefinitionAlias = crate::genesis::PUBLIC_XOR_ALIAS
             .parse()
             .expect("valid alias");
-        let manifest =
-            GenesisBuilder::new_without_executor(ChainId::from("iroha3-taira"), PathBuf::from("."))
-                .append_instruction(Register::asset_definition(
-                    AssetDefinition::new(asset_definition_id.clone(), NumericSpec::default())
-                        .with_name("xor".to_owned())
-                        .with_metadata(Metadata::default()),
-                ))
-                .append_instruction(SetAssetDefinitionAlias::bind(
-                    asset_definition_id,
-                    alias,
-                    None,
-                ))
-                .append_parameter(Parameter::Custom(
-                    SumeragiNposParameters::default().into_custom_parameter(),
-                ))
-                .build_raw()
-                .with_consensus_mode(SumeragiConsensusMode::Npos)
-                .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT)
-                .with_consensus_meta();
+        let manifest = GenesisBuilder::new_without_executor(
+            ChainId::from(crate::genesis::TAIRA_CHAIN_ID),
+            PathBuf::from("."),
+        )
+        .append_instruction(Register::asset_definition(
+            AssetDefinition::new(asset_definition_id.clone(), NumericSpec::default())
+                .with_name("xor".to_owned())
+                .with_metadata(Metadata::default()),
+        ))
+        .append_instruction(SetAssetDefinitionAlias::bind(
+            asset_definition_id,
+            alias,
+            None,
+        ))
+        .append_parameter(Parameter::Custom(
+            SumeragiNposParameters::default().into_custom_parameter(),
+        ))
+        .build_raw()
+        .with_consensus_mode(SumeragiConsensusMode::Npos)
+        .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT)
+        .with_consensus_meta();
         let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
         fs::write(genesis_file.path(), json).expect("write genesis json");
         let (_file, path) = genesis_file.keep().expect("persist temp genesis");
@@ -2365,56 +2138,33 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let alias: AssetDefinitionAlias = crate::genesis::PUBLIC_XOR_ALIAS
             .parse()
             .expect("valid alias");
-        let manifest =
-            GenesisBuilder::new_without_executor(ChainId::from("iroha3-taira"), PathBuf::from("."))
-                .append_instruction(Register::asset_definition(
-                    AssetDefinition::new(canonical_xor.clone(), NumericSpec::default())
-                        .with_name("xor".to_owned())
-                        .with_metadata(Metadata::default()),
-                ))
-                .append_instruction(Register::asset_definition(
-                    AssetDefinition::new(wrong_xor.clone(), NumericSpec::default())
-                        .with_name("xor-shadow".to_owned())
-                        .with_metadata(Metadata::default()),
-                ))
-                .append_instruction(SetAssetDefinitionAlias::bind(
-                    canonical_xor,
-                    alias.clone(),
-                    None,
-                ))
-                .append_instruction(SetAssetDefinitionAlias::bind(wrong_xor, alias, None))
-                .append_parameter(Parameter::Custom(
-                    SumeragiNposParameters::default().into_custom_parameter(),
-                ))
-                .build_raw()
-                .with_consensus_mode(SumeragiConsensusMode::Npos)
-                .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT)
-                .with_consensus_meta();
-        let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
-        fs::write(genesis_file.path(), json).expect("write genesis json");
-        let (_file, path) = genesis_file.keep().expect("persist temp genesis");
-        path
-    }
-
-    fn staged_npos_genesis_file() -> PathBuf {
-        let genesis_file = tempfile::Builder::new()
-            .prefix("kagami-npos-staged-")
-            .tempfile()
-            .expect("create temp genesis file");
-        let manifest =
-            GenesisBuilder::new_without_executor(ChainId::from("npos-staged"), PathBuf::from("."))
-                .append_parameter(Parameter::Custom(
-                    SumeragiNposParameters::default().into_custom_parameter(),
-                ))
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::NextMode(
-                    SumeragiConsensusMode::Npos,
-                )))
-                .append_parameter(Parameter::Sumeragi(
-                    SumeragiParameter::ModeActivationHeight(5),
-                ))
-                .build_raw()
-                .with_consensus_mode(SumeragiConsensusMode::Npos)
-                .with_consensus_meta();
+        let manifest = GenesisBuilder::new_without_executor(
+            ChainId::from(crate::genesis::TAIRA_CHAIN_ID),
+            PathBuf::from("."),
+        )
+        .append_instruction(Register::asset_definition(
+            AssetDefinition::new(canonical_xor.clone(), NumericSpec::default())
+                .with_name("xor".to_owned())
+                .with_metadata(Metadata::default()),
+        ))
+        .append_instruction(Register::asset_definition(
+            AssetDefinition::new(wrong_xor.clone(), NumericSpec::default())
+                .with_name("xor-shadow".to_owned())
+                .with_metadata(Metadata::default()),
+        ))
+        .append_instruction(SetAssetDefinitionAlias::bind(
+            canonical_xor,
+            alias.clone(),
+            None,
+        ))
+        .append_instruction(SetAssetDefinitionAlias::bind(wrong_xor, alias, None))
+        .append_parameter(Parameter::Custom(
+            SumeragiNposParameters::default().into_custom_parameter(),
+        ))
+        .build_raw()
+        .with_consensus_mode(SumeragiConsensusMode::Npos)
+        .with_chain_discriminant(crate::genesis::profile::TAIRA_CHAIN_DISCRIMINANT)
+        .with_consensus_meta();
         let json = norito::json::to_json_pretty(&manifest).expect("serialize genesis manifest");
         fs::write(genesis_file.path(), json).expect("write genesis json");
         let (_file, path) = genesis_file.keep().expect("persist temp genesis");

@@ -99,9 +99,6 @@ async fn run_chunk_drop_scenario() -> Result<()> {
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_config_layer(|layer| {
             layer
                 .write("telemetry_enabled", true)
@@ -223,9 +220,6 @@ async fn run_chunk_reorder_scenario() -> Result<()> {
             let builder = NetworkBuilder::new()
                 .with_peers(4)
                 .with_auto_populated_trusted_peers()
-                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::DaEnabled(true),
-                )))
                 .with_config_layer(|layer| {
                     layer
                         .write("telemetry_enabled", true)
@@ -356,9 +350,6 @@ async fn run_witness_corruption_scenario() -> Result<()> {
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_config_layer(|layer| {
             layer
                 .write("telemetry_enabled", true)
@@ -439,9 +430,6 @@ async fn run_duplicate_inits_scenario() -> Result<()> {
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_config_layer(|layer| {
             layer
                 .write("telemetry_enabled", true)

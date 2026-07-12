@@ -121,9 +121,6 @@ visibility = "restricted"
 [[nexus.dataspace_catalog]]
 alias = "universal"
 id = 0
-
-[sumeragi]
-da_enabled = true
 ```
 
 Alternatively, store the `[nexus]` block above in a standalone TOML file and
@@ -140,7 +137,7 @@ manifest_store_dir = "/path/to/da_manifests"
 
 ## Lane maintenance and status
 
-The Settings dialog exposes lane catalogs, DA toggles, and DA spool roots, plus
+The Settings dialog exposes lane catalogs and mandatory-DA spool roots, plus
 a per-lane Kura/merge-log path preview (the generated peer configs include the
 same paths in their header). Use the Maintenance bar to reset a single lane:
 MOCHI wipes the lane storage, re-applies the lane catalog via Torii, and restarts

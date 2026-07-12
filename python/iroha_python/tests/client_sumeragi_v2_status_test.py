@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +13,7 @@ from iroha_python.client import (
     SumeragiV2BodyState,
     SumeragiV2GlobalPhase,
     SumeragiV2StatusPhase,
+    ToriiClient,
 )
 
 
@@ -29,8 +32,14 @@ def _prepare_qc(view: int = 3) -> dict[str, object]:
             "height": 15,
             "view": view,
         },
-        "phase": {"phase": "Prepare", "details": None},
+        "phase": {"phase": "prepare", "details": None},
         "subject": _subject(),
+        "execution_commitment": {
+            "parent_state_root": "hash:PARENT_STATE#0001",
+            "post_state_root": "hash:POST_STATE#0001",
+            "ordinary_writes_root": "hash:WRITES#0001",
+            "topup_anchor_count": 0,
+        },
     }
 
 
@@ -44,7 +53,7 @@ def _healthy_status() -> dict[str, object]:
         "height_context_id": ["hash:CONTEXT#0001"],
         "height": 15,
         "view": 4,
-        "phase": {"phase": "Prepare", "details": None},
+        "phase": {"phase": "prepare", "details": None},
         "leader": 1,
         "locked_prepare_qc": copy.deepcopy(prepare_qc),
         "highest_prepare_qc": copy.deepcopy(prepare_qc),
@@ -57,12 +66,10 @@ def _healthy_status() -> dict[str, object]:
             "highest_prepare_qc": copy.deepcopy(prepare_qc),
             "certificate_hash": "hash:TC#0001",
         },
-        "body_state": {"state": "Validated", "details": None},
+        "body_state": {"state": "validated", "details": None},
         "pending_persistence_id": 17,
         "last_committed_height": 14,
         "last_committed_subject": _subject("COMMITTED"),
-        "lane_settlement_commitments": [],
-        "lane_relay_envelopes": [],
     }
 
 
@@ -85,14 +92,30 @@ def test_status_parses_authoritative_reducer_state() -> None:
     assert status.last_committed_subject.block_hash == "hash:COMMITTED#0001"
 
 
+def test_status_parses_rust_generated_canonical_json_fixture() -> None:
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "fixtures"
+        / "sumeragi_v2"
+        / "status_v2.json"
+    )
+    payload = json.loads(fixture.read_text(encoding="utf-8"))
+
+    status = SumeragiStatusSnapshot.from_payload(payload)
+
+    assert status.protocol_version == 2
+    assert status.phase is SumeragiV2StatusPhase.PREPARE
+    assert status.body_state is SumeragiV2BodyState.VALIDATED
+
+
 def test_status_allows_genesis_without_optional_certificates() -> None:
     payload = _healthy_status()
     payload.update(
         {
             "height": 0,
             "view": 0,
-            "phase": {"phase": "AwaitingProposal", "details": None},
-            "body_state": {"state": "Missing", "details": None},
+            "phase": {"phase": "awaiting_proposal", "details": None},
+            "body_state": {"state": "missing", "details": None},
             "last_committed_height": 0,
             "last_committed_subject": None,
             "pending_persistence_id": None,
@@ -118,8 +141,18 @@ def test_status_allows_genesis_without_optional_certificates() -> None:
             "unsupported fields: pending_rbc",
         ),
         (
+            lambda payload: payload.update(lane_relay_envelopes=[]),
+            "unsupported fields: lane_relay_envelopes",
+        ),
+        (
             lambda payload: payload.update(
-                phase={"phase": "Prepare", "details": {}}
+                phase={"phase": "Prepare", "details": None}
+            ),
+            "unknown variant",
+        ),
+        (
+            lambda payload: payload.update(
+                phase={"phase": "prepare", "details": {}}
             ),
             "null `details`",
         ),
@@ -133,17 +166,33 @@ def test_status_allows_genesis_without_optional_certificates() -> None:
         ),
         (
             lambda payload: payload["locked_prepare_qc"].update(
-                phase={"phase": "Commit", "details": None}
+                phase={"phase": "commit", "details": None}
             ),
             "must reference a PrepareQC",
+        ),
+        (
+            lambda payload: payload["locked_prepare_qc"][
+                "execution_commitment"
+            ].update(topup_anchor_count=1),
+            "presence must match",
         ),
         (
             lambda payload: payload["highest_prepare_qc"]["round"].update(view=5),
             "comes from a future view",
         ),
         (
+            lambda payload: payload["locked_prepare_qc"]["round"].update(view=4),
+            "must not be newer than",
+        ),
+        (
             lambda payload: payload["last_timeout_certificate"]["round"].update(view=4),
             "must certify a preceding view",
+        ),
+        (
+            lambda payload: payload["last_timeout_certificate"][
+                "highest_prepare_qc"
+            ]["round"].update(view=4),
+            "later view than the timeout certificate",
         ),
         (
             lambda payload: payload.update(last_committed_subject=None),
@@ -157,3 +206,21 @@ def test_status_rejects_malformed_or_legacy_state(mutate, error: str) -> None:
 
     with pytest.raises((TypeError, ValueError), match=error):
         SumeragiStatusSnapshot.from_payload(payload)
+
+
+def test_first_release_client_omits_retired_global_rbc_and_collector_routes() -> None:
+    for method in (
+        "get_sumeragi_collectors",
+        "get_sumeragi_collectors_typed",
+        "get_sumeragi_rbc",
+        "get_sumeragi_rbc_typed",
+        "get_sumeragi_rbc_sessions",
+        "get_sumeragi_rbc_sessions_typed",
+        "get_sumeragi_rbc_delivered",
+        "get_sumeragi_rbc_delivered_typed",
+        "find_sumeragi_rbc_sampling_candidate",
+        "find_sumeragi_rbc_sampling_candidate_typed",
+        "request_sumeragi_rbc_sample",
+        "request_sumeragi_rbc_sample_typed",
+    ):
+        assert not hasattr(ToriiClient, method), method

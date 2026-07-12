@@ -41,8 +41,6 @@ struct ProfileSpec {
     chain_discriminant: Option<u16>,
     min_peers: usize,
     requires_seed: bool,
-    collectors_k: u16,
-    collectors_r: u8,
 }
 
 impl ProfileSpec {
@@ -559,7 +557,6 @@ trusted_peers_pop = [
 ]
 
 [sumeragi]
-protocol_version = 2
 round_timeout_ms = 10000
 role = "validator"
 
@@ -567,12 +564,6 @@ role = "validator"
 max_transactions = {max_transactions}
 max_payload_bytes = {max_payload_bytes}
 proposal_queue_scan_multiplier = 4
-
-[sumeragi.da]
-enabled = true
-
-[sumeragi.npos]
-use_stake_snapshot_roster = true
 
 [network]
 address = "{network_address}"
@@ -686,7 +677,7 @@ fn render_readme(
         r#"# {slug} sample bundle
 
 - chain id: {chain}
-{chain_discriminant_line}- collectors: k={k} r={r}
+{chain_discriminant_line}- Sumeragi: protocol v2, 1 s cadence, one 10 s round timeout, mandatory DA
 - {vrf_line}
 - genesis public key: {genesis_pk}
 - peers:
@@ -704,8 +695,6 @@ Regenerate:
         slug = spec.slug,
         chain = spec.chain_id,
         chain_discriminant_line = chain_discriminant_line,
-        k = spec.collectors_k,
-        r = spec.collectors_r,
         vrf_line = vrf_line,
         genesis_pk = genesis_public_key,
         peer_rows = peer_rows,
@@ -819,18 +808,14 @@ const PROFILES: &[ProfileSpec] = &[
         chain_discriminant: None,
         min_peers: 1,
         requires_seed: false,
-        collectors_k: 1,
-        collectors_r: 1,
     },
     ProfileSpec {
         slug: "iroha3-taira",
         profile_flag: "iroha3-taira",
-        chain_id: "iroha3-taira",
+        chain_id: "fc56984b-2be7-431d-840e-21514d1883f0",
         chain_discriminant: Some(369),
         min_peers: 7,
         requires_seed: true,
-        collectors_k: 3,
-        collectors_r: 2,
     },
     ProfileSpec {
         slug: "iroha3-nexus",
@@ -839,8 +824,6 @@ const PROFILES: &[ProfileSpec] = &[
         chain_discriminant: Some(753),
         min_peers: 4,
         requires_seed: true,
-        collectors_k: 5,
-        collectors_r: 2,
     },
 ];
 
@@ -934,6 +917,19 @@ mod tests {
         assert!(rendered.contains(&genesis_key.public_key().to_string()));
         assert!(rendered.contains(STREAM_ID_PUBLIC));
         assert!(rendered.contains(STREAM_ID_PRIVATE));
+        for retired in [
+            "protocol_version",
+            "[sumeragi.da]",
+            "use_stake_snapshot_roster",
+            "collectors",
+            "next_consensus_mode",
+            "mode_activation_height",
+        ] {
+            assert!(
+                !rendered.contains(retired),
+                "retired Sumeragi v1 field leaked into profile config: {retired}"
+            );
+        }
     }
 
     #[test]
@@ -953,6 +949,9 @@ mod tests {
             .expect("derive deterministic genesis key");
         let readme = render_readme(&PROFILES[1], &peers, genesis_key.public_key(), Some("ABCD"));
         assert!(readme.contains("- chain discriminant: 369"));
+        assert!(readme.contains("fc56984b-2be7-431d-840e-21514d1883f0"));
+        assert!(readme.contains("one 10 s round timeout, mandatory DA"));
+        assert!(!readme.contains("collectors"));
     }
 
     #[test]

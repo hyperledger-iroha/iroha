@@ -3,7 +3,8 @@
 //! The log stores opaque, Norito-encoded records behind a small framed envelope.  A frame is
 //! acknowledged only after the file has been flushed and synchronised, which lets the consensus
 //! reducer order signing and view-change effects after durable state transitions.  The envelope is
-//! hash chained so corruption before the final, incomplete crash tail fails closed.
+//! hash chained so corruption before the final, incomplete crash tail fails closed. Reopen forces
+//! a durability barrier over every complete recovered prefix before replay may re-sign it.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -188,14 +189,17 @@ impl SafetyWal {
             })?;
         let recovery = recover_wal_file(&bytes, identity, &frame_hash)
             .map_err(|error| map_codec_error(&path, error))?;
-        if recovery.has_incomplete_tail() {
-            file.set_len(u64::try_from(recovery.valid_prefix_len()).unwrap_or(u64::MAX))
-                .and_then(|()| file.sync_data())
-                .map_err(|source| SafetyWalError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-        }
+        let valid_prefix_len = u64::try_from(recovery.valid_prefix_len()).map_err(|_| {
+            SafetyWalError::InvalidHeader {
+                path: path.clone(),
+                reason: "valid prefix length exceeds the filesystem offset range",
+            }
+        })?;
+        stabilize_recovered_prefix(&mut file, valid_prefix_len, recovery.has_incomplete_tail())
+            .map_err(|source| SafetyWalError::Io {
+                path: path.clone(),
+                source,
+            })?;
         file.seek(SeekFrom::End(0))
             .map_err(|source| SafetyWalError::Io {
                 path: path.clone(),
@@ -283,6 +287,36 @@ struct FileAppendIo<'a> {
     file: &'a mut File,
 }
 
+trait RecoveryIo {
+    fn set_len(&mut self, len: u64) -> io::Result<()>;
+    fn sync_data(&mut self) -> io::Result<()>;
+}
+
+impl RecoveryIo for File {
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        File::sync_data(self)
+    }
+}
+
+fn stabilize_recovered_prefix(
+    file: &mut impl RecoveryIo,
+    valid_prefix_len: u64,
+    has_incomplete_tail: bool,
+) -> io::Result<()> {
+    if has_incomplete_tail {
+        file.set_len(valid_prefix_len)?;
+    }
+    // A complete final frame may be visible after a prior process observed a
+    // failed durability acknowledgement. Replay can re-sign that intent, so
+    // first make the entire recovered prefix durable even when no truncation
+    // was required.
+    file.sync_data()
+}
+
 impl WalAppendIo for FileAppendIo<'_> {
     type Error = io::Error;
 
@@ -367,6 +401,29 @@ mod tests {
     const CHAIN: [u8; HASH_LEN] = [0x11; HASH_LEN];
     const KEY: [u8; HASH_LEN] = [0x22; HASH_LEN];
 
+    #[derive(Default)]
+    struct RecordingRecoveryIo {
+        calls: Vec<RecoveryIoCall>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RecoveryIoCall {
+        SetLen(u64),
+        SyncData,
+    }
+
+    impl RecoveryIo for RecordingRecoveryIo {
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.calls.push(RecoveryIoCall::SetLen(len));
+            Ok(())
+        }
+
+        fn sync_data(&mut self) -> io::Result<()> {
+            self.calls.push(RecoveryIoCall::SyncData);
+            Ok(())
+        }
+    }
+
     fn read_test_u16(bytes: &[u8]) -> u16 {
         u16::from_le_bytes(bytes.try_into().expect("two-byte fixture field"))
     }
@@ -390,6 +447,22 @@ mod tests {
         assert_eq!(
             &header[FILE_HEADER_PREFIX_LEN..],
             &frame_hash(&header[..FILE_HEADER_PREFIX_LEN])
+        );
+    }
+
+    #[test]
+    fn recovery_syncs_every_complete_prefix_before_replay() {
+        let mut complete = RecordingRecoveryIo::default();
+        stabilize_recovered_prefix(&mut complete, 91, false)
+            .expect("stabilize complete recovered prefix");
+        assert_eq!(complete.calls, [RecoveryIoCall::SyncData]);
+
+        let mut truncated = RecordingRecoveryIo::default();
+        stabilize_recovered_prefix(&mut truncated, 73, true)
+            .expect("truncate and stabilize recovered prefix");
+        assert_eq!(
+            truncated.calls,
+            [RecoveryIoCall::SetLen(73), RecoveryIoCall::SyncData]
         );
     }
 

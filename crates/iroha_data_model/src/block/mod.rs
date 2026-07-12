@@ -2194,12 +2194,6 @@ mod tests {
 
         let ordered = vec![
             crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::CommitTimeMs(667),
-            ))),
-            crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::MinFinalityMs(100),
-            ))),
-            crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
                 SumeragiParameter::BlockTimeMs(333),
             ))),
             crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Block(

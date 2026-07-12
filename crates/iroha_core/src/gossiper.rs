@@ -1510,7 +1510,10 @@ impl TransactionGossiper {
         let (max_clock_drift, tx_limits) = {
             let world_view = self.state.world_view();
             let params = &world_view.parameters;
-            (params.sumeragi().max_clock_drift(), params.transaction())
+            (
+                iroha_data_model::parameter::system::LOCAL_WALL_CLOCK_TOLERANCE,
+                params.transaction(),
+            )
         };
         let crypto_cfg = self.state.crypto();
         let mut batch_seen_hashes = HashSet::with_capacity(batch_txs);
@@ -2157,7 +2160,10 @@ impl TransactionGossiper {
         let (max_clock_drift, tx_limits) = {
             let world_view = self.state.world_view();
             let params = &world_view.parameters;
-            (params.sumeragi().max_clock_drift(), params.transaction())
+            (
+                iroha_data_model::parameter::system::LOCAL_WALL_CLOCK_TOLERANCE,
+                params.transaction(),
+            )
         };
         let crypto_cfg = self.state.crypto();
         let mut batch_seen_hashes = HashSet::with_capacity(batch_txs);
@@ -3869,8 +3875,6 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_PER_SEC,
             consensus_ingress_critical_bytes_burst:
                 iroha_config::parameters::defaults::network::CONSENSUS_INGRESS_CRITICAL_BYTES_BURST,
-            consensus_ingress_rbc_session_limit:
-                defaults::network::CONSENSUS_INGRESS_RBC_SESSION_LIMIT,
             consensus_ingress_penalty_threshold:
                 defaults::network::CONSENSUS_INGRESS_PENALTY_THRESHOLD,
             consensus_ingress_penalty_window: Duration::from_millis(

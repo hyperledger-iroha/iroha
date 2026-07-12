@@ -2909,7 +2909,7 @@ def test_get_pipeline_preflight_parses_payload_and_liveness_helper() -> None:
                 "chain_height": 42,
                 "sumeragi": {
                     "block_time_ms": 1_000,
-                    "commit_time_ms": 2_000,
+                    "round_timeout_ms": 2_000,
                     "stall_threshold_ms": 6_000,
                 },
                 "admission": {
@@ -2966,6 +2966,7 @@ def test_get_pipeline_preflight_parses_payload_and_liveness_helper() -> None:
 
     assert preflight.schema_version == 1
     assert preflight.chain_height == 42
+    assert preflight.sumeragi.round_timeout_ms == 2_000
     assert preflight.sumeragi.stall_threshold_ms == 6_000
     assert preflight.admission.max_tx_bytes == 1_048_576
     assert preflight.pipeline.signature_batch_max_ed25519 == 64
@@ -3188,48 +3189,23 @@ def test_get_sumeragi_leader_parses_prf() -> None:
     assert session.calls[0]["url"].endswith("/v1/sumeragi/leader")
 
 
-def test_get_sumeragi_collectors_parses_entries() -> None:
-    session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "consensus_mode": "Permissioned",
-                "mode": "Permissioned",
-                "topology_len": 7,
-                "min_votes_for_commit": 5,
-                "proxy_tail_index": 2,
-                "height": 11,
-                "view": 3,
-                "collectors_k": 4,
-                "redundant_send_r": 1,
-                "epoch_seed": "abcd",
-                "collectors": [{"index": 0, "peer_id": "peer#0"}, {"index": 1, "peer_id": "peer#1"}],
-                "prf": {"height": 11, "view": 3, "epoch_seed": None},
-            }
-        )
-    )
-    client = ToriiClient("http://node.test", session=session)
-
-    collectors = client.get_sumeragi_collectors()
-
-    assert collectors.collectors_k == 4
-    assert collectors.collectors[1].peer_id == "peer#1"
-    assert session.calls[0]["url"].endswith("/v1/sumeragi/collectors")
+def test_first_release_client_omits_retired_global_rbc_and_collector_routes() -> None:
+    for method in (
+        "get_sumeragi_collectors",
+        "get_sumeragi_rbc",
+        "get_sumeragi_rbc_sessions",
+        "get_sumeragi_rbc_delivered",
+        "sample_rbc_chunks",
+    ):
+        assert not hasattr(ToriiClient, method), method
 
 
-def test_get_sumeragi_params_parses_flags() -> None:
+def test_get_sumeragi_params_parses_v2_fields() -> None:
     session = RecordingSession()
     session.queue(
         StubResponse(
             payload={
                 "block_time_ms": 2000,
-                "commit_time_ms": 500,
-                "max_clock_drift_ms": 20,
-                "collectors_k": 3,
-                "redundant_send_r": 1,
-                "da_enabled": True,
-                "next_mode": None,
-                "mode_activation_height": 1200,
                 "chain_height": 777,
             }
         )
@@ -3238,8 +3214,8 @@ def test_get_sumeragi_params_parses_flags() -> None:
 
     params = client.get_sumeragi_params()
 
-    assert params.da_enabled is True
-    assert params.mode_activation_height == 1200
+    assert params.block_time_ms == 2000
+    assert params.chain_height == 777
     assert session.calls[0]["url"].endswith("/v1/sumeragi/params")
 
 
@@ -3437,159 +3413,6 @@ def test_get_time_status_parses_diagnostics() -> None:
     assert status.rtt_buckets[1].upper_bound_ms == 50
     assert status.rtt_sum_ms == 28
     assert status.note == "NTS running"
-
-
-def test_get_sumeragi_rbc_snapshot() -> None:
-    session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "sessions_active": 2,
-                "sessions_pruned_total": 7,
-                "ready_broadcasts_total": 11,
-                "deliver_broadcasts_total": 13,
-                "payload_bytes_delivered_total": 1024,
-            }
-        )
-    )
-    client = ToriiClient("http://node.test", session=session)
-
-    snapshot = client.get_sumeragi_rbc()
-
-    assert snapshot.sessions_active == 2
-    assert snapshot.payload_bytes_delivered_total == 1024
-    call = session.calls[0]
-    assert call["method"] == "GET"
-    assert call["url"].endswith("/v1/sumeragi/rbc")
-
-
-def test_get_sumeragi_rbc_sessions_snapshot() -> None:
-    session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "sessions_active": 1,
-                "items": [
-                    {
-                        "block_hash": "AA55",
-                        "height": 42,
-                        "view": 3,
-                        "total_chunks": 8,
-                        "received_chunks": 4,
-                        "ready_count": 2,
-                        "delivered": True,
-                        "invalid": False,
-                        "payload_hash": "FF",
-                        "recovered": False,
-                    }
-                ],
-            }
-        )
-    )
-    client = ToriiClient("http://node.test", session=session)
-
-    sessions = client.get_sumeragi_rbc_sessions()
-
-    assert sessions.sessions_active == 1
-    assert len(sessions.items) == 1
-    assert sessions.items[0].block_hash == "AA55"
-    assert sessions.items[0].delivered is True
-    assert session.calls[0]["url"].endswith("/v1/sumeragi/rbc/sessions")
-
-
-def test_get_sumeragi_rbc_delivered_flow() -> None:
-    session = RecordingSession()
-    session.queue(StubResponse(status_code=404))
-    session.queue(
-        StubResponse(
-            payload={
-                "height": 5,
-                "view": 1,
-                "delivered": True,
-                "present": True,
-                "block_hash": "DEADBEEF",
-                "ready_count": 7,
-                "received_chunks": 8,
-                "total_chunks": 10,
-            }
-        )
-    )
-    client = ToriiClient("http://node.test", session=session)
-
-    assert client.get_sumeragi_rbc_delivered(5, 1) is None
-    status = client.get_sumeragi_rbc_delivered(height="5", view="1")
-
-    assert status is not None
-    assert status.block_hash == "DEADBEEF"
-    assert status.ready_count == 7
-    assert session.calls[1]["url"].endswith("/v1/sumeragi/rbc/delivered/5/1")
-
-
-def test_sample_rbc_chunks_posts_payload() -> None:
-    session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "block_hash": "AA",
-                "height": 9,
-                "view": 0,
-                "total_chunks": 16,
-                "chunk_root": "BB",
-                "payload_hash": None,
-                "samples": [
-                    {
-                        "index": 0,
-                        "chunk_hex": "CC",
-                        "digest_hex": "DD",
-                        "proof": {
-                            "leaf_index": 0,
-                            "depth": 2,
-                            "audit_path": ["11", None],
-                        },
-                    }
-                ],
-            }
-        )
-    )
-    client = ToriiClient("http://node.test", session=session)
-
-    sample = client.sample_rbc_chunks(
-        block_hash="AA",
-        height=9,
-        view=0,
-        count=2,
-        seed="10",
-        api_token="secret-token",
-    )
-
-    assert sample is not None
-    assert sample.block_hash == "AA"
-    assert sample.samples[0].proof.audit_path[0] == "11"
-
-    call = session.calls[0]
-    assert call["method"] == "POST"
-    assert call["url"].endswith("/v1/sumeragi/rbc/sample")
-    assert call["headers"]["X-API-Token"] == "secret-token"
-    assert json.loads(call["data"]) == {
-        "block_hash": "AA",
-        "height": 9,
-        "view": 0,
-        "count": 2,
-        "seed": 10,
-    }
-
-
-def test_sample_rbc_chunks_requires_token() -> None:
-    session = RecordingSession()
-    session.queue(StubResponse(status_code=401))
-    client = ToriiClient("http://node.test", session=session)
-
-    try:
-        client.sample_rbc_chunks(block_hash="AA", height=1, view=0)
-    except RuntimeError as exc:
-        assert "requires a valid X-API-Token" in str(exc)
-    else:
-        raise AssertionError("expected RuntimeError for missing RBC token")
 
 
 def test_list_kaigi_relays_parses_summary() -> None:

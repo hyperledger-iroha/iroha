@@ -497,7 +497,6 @@ pub struct Reducer {
     candidate: Option<Proposal>,
     body_work: BTreeMap<(Round, Subject), BodyWork>,
     pending_prepare: BTreeMap<CertificateRef, QuorumCertificate>,
-    known_prepare: BTreeMap<CertificateRef, QuorumCertificate>,
     votes: BTreeMap<(Round, Phase), BTreeMap<ValidatorId, SignedVote>>,
     timeout_votes: BTreeMap<Round, BTreeMap<ValidatorId, SignedTimeoutVote>>,
     formed_certificates: BTreeSet<CertificateRef>,
@@ -559,13 +558,6 @@ impl Reducer {
         if local_validator.is_some_and(|id| context.validator(&id).is_none()) {
             return Err(ReducerError::LocalValidatorNotInRoster);
         }
-        let mut known_prepare = BTreeMap::new();
-        if let Some(certificate) = durable.highest_prepare() {
-            known_prepare.insert(certificate.reference(), certificate.clone());
-        }
-        if let Some(certificate) = durable.locked() {
-            known_prepare.insert(certificate.reference(), certificate.clone());
-        }
         let mut outbound_control = BTreeMap::new();
         if let Some(certificate) = durable.highest_prepare() {
             outbound_control.insert(
@@ -593,7 +585,6 @@ impl Reducer {
             candidate: None,
             body_work: BTreeMap::new(),
             pending_prepare: BTreeMap::new(),
-            known_prepare,
             votes: BTreeMap::new(),
             timeout_votes: BTreeMap::new(),
             formed_certificates: BTreeSet::new(),
@@ -628,6 +619,24 @@ impl Reducer {
             self.formed_certificates.len(),
             self.formed_timeouts.len(),
         )
+    }
+
+    /// Return the cardinalities of actionable and retransmission-retained
+    /// `PrepareQC` evidence.
+    #[cfg(test)]
+    pub(crate) fn volatile_prepare_evidence_counts(&self) -> (usize, usize) {
+        let retained = self
+            .outbound_control
+            .values()
+            .filter(|message| {
+                matches!(
+                    message,
+                    ConsensusMessageV2::QuorumCertificate(certificate)
+                        if certificate.phase() == Phase::Prepare
+                )
+            })
+            .count();
+        (self.pending_prepare.len(), retained)
     }
 
     /// Returns the state reconstructed from acknowledged WAL frames.
@@ -942,6 +951,7 @@ impl Reducer {
                     || self.body_state(decision.round(), subject) != BodyState::Validated
             })
         });
+        let invalid_volatile_evidence = self.volatile_evidence_violations();
         SafetyProjection {
             durable_identity_mismatches: u64::from(
                 durable_context_id != expected_context_id || durable_height != expected_height,
@@ -958,6 +968,176 @@ impl Reducer {
                 awaiting_unauthorized.saturating_add(queued_unauthorized),
             ),
             invalid_application: u64::from(invalid_application),
+            invalid_volatile_evidence: Self::cardinality(invalid_volatile_evidence),
+        }
+    }
+
+    /// Count exact key/value/class violations in every volatile protocol
+    /// collection. `BTreeMap`/`BTreeSet` supply canonical order and uniqueness;
+    /// this check binds each key and retained class back to the full protocol
+    /// object and frozen height context before the refinement gate can commit.
+    fn volatile_evidence_violations(&self) -> usize {
+        let current_round = Round::new(self.context.height(), self.durable.current_view());
+        let invalid_candidate = usize::from(self.candidate.as_ref().is_some_and(|proposal| {
+            self.validate_proposal(proposal).is_err()
+                || self
+                    .body_work
+                    .get(&(proposal.round(), proposal.manifest().subject()))
+                    .is_none_or(|work| work.manifest != Some(*proposal.manifest()))
+        }));
+        let invalid_body_work = self
+            .body_work
+            .iter()
+            .filter(|((round, subject), work)| {
+                round.height() != self.context.height()
+                    || work
+                        .manifest
+                        .is_some_and(|manifest| manifest.subject() != *subject)
+            })
+            .count();
+        let invalid_pending_prepare = self
+            .pending_prepare
+            .iter()
+            .filter(|(reference, certificate)| {
+                **reference != certificate.reference()
+                    || certificate.phase() != Phase::Prepare
+                    || certificate.round().view() != self.durable.current_view()
+                    || certificate.validate(&self.context).is_err()
+                    || !self
+                        .body_work
+                        .contains_key(&(certificate.round(), certificate.subject()))
+            })
+            .count();
+        let invalid_votes = self
+            .votes
+            .iter()
+            .map(|((round, phase), pool)| {
+                usize::from(*round != current_round).saturating_add(
+                    pool.iter()
+                        .filter(|(signer, signed)| {
+                            let vote = signed.vote();
+                            **signer != vote.signer()
+                                || vote.round() != *round
+                                || vote.phase() != *phase
+                                || self.validate_vote(vote).is_err()
+                        })
+                        .count(),
+                )
+            })
+            .fold(0usize, usize::saturating_add);
+        let invalid_timeout_votes = self
+            .timeout_votes
+            .iter()
+            .map(|(round, pool)| {
+                usize::from(*round != current_round).saturating_add(
+                    pool.iter()
+                        .filter(|(signer, signed)| {
+                            let vote = signed.vote();
+                            **signer != vote.signer()
+                                || vote.round() != *round
+                                || vote.context_id() != self.context.id()
+                                || self.context.validator(&vote.signer()).is_none()
+                                || vote.highest_prepare().is_some_and(|certificate| {
+                                    certificate.phase() != Phase::Prepare
+                                        || certificate.round().view() > round.view()
+                                        || certificate.validate(&self.context).is_err()
+                                })
+                        })
+                        .count(),
+                )
+            })
+            .fold(0usize, usize::saturating_add);
+        let invalid_formed_certificates = self
+            .formed_certificates
+            .iter()
+            .filter(|reference| {
+                reference.context_id() != self.context.id() || reference.round() != current_round
+            })
+            .count();
+        let invalid_formed_timeouts = self
+            .formed_timeouts
+            .iter()
+            .filter(|round| **round != current_round)
+            .count();
+        let invalid_controls = self
+            .outbound_control
+            .iter()
+            .filter(|(class, message)| !self.outbound_control_is_exact(**class, message))
+            .count();
+
+        invalid_candidate
+            .saturating_add(invalid_body_work)
+            .saturating_add(invalid_pending_prepare)
+            .saturating_add(invalid_votes)
+            .saturating_add(invalid_timeout_votes)
+            .saturating_add(invalid_formed_certificates)
+            .saturating_add(invalid_formed_timeouts)
+            .saturating_add(invalid_controls)
+    }
+
+    fn outbound_control_is_exact(
+        &self,
+        class: OutboundControlClass,
+        message: &ConsensusMessageV2,
+    ) -> bool {
+        match (class, message) {
+            (OutboundControlClass::Proposal, ConsensusMessageV2::Proposal(signed)) => {
+                let proposal = signed.proposal();
+                self.durable.proposal_intent(proposal.round()) == Some(proposal)
+                    && self.validate_proposal(proposal).is_ok()
+            }
+            (OutboundControlClass::PrepareVote, ConsensusMessageV2::Vote(signed)) => {
+                let vote = signed.vote();
+                vote.phase() == Phase::Prepare
+                    && self.signable_is_durably_authorized(&SignableMessage::Vote(vote))
+            }
+            (OutboundControlClass::CommitVote, ConsensusMessageV2::Vote(signed)) => {
+                let vote = signed.vote();
+                vote.phase() == Phase::Commit
+                    && self.signable_is_durably_authorized(&SignableMessage::Vote(vote))
+            }
+            (
+                OutboundControlClass::PrepareQc,
+                ConsensusMessageV2::QuorumCertificate(certificate),
+            ) => {
+                certificate.phase() == Phase::Prepare
+                    && certificate.round().view() <= self.durable.current_view()
+                    && certificate.validate(&self.context).is_ok()
+            }
+            (
+                OutboundControlClass::CommitQc,
+                ConsensusMessageV2::QuorumCertificate(certificate),
+            ) => {
+                certificate.phase() == Phase::Commit
+                    && certificate.validate(&self.context).is_ok()
+                    && self
+                        .durable
+                        .decision()
+                        .is_some_and(|decision| decision == certificate)
+            }
+            (OutboundControlClass::TimeoutVote, ConsensusMessageV2::TimeoutVote(signed)) => {
+                self.durable.timeout_intent(signed.vote().round()) == Some(signed.vote())
+            }
+            (
+                OutboundControlClass::TimeoutCertificate,
+                ConsensusMessageV2::TimeoutCertificate(certificate),
+            ) => {
+                certificate.validate(&self.context).is_ok()
+                    && self
+                        .durable
+                        .last_timeout()
+                        .is_some_and(|durable| durable == certificate)
+            }
+            (
+                OutboundControlClass::Proposal
+                | OutboundControlClass::PrepareVote
+                | OutboundControlClass::CommitVote
+                | OutboundControlClass::PrepareQc
+                | OutboundControlClass::CommitQc
+                | OutboundControlClass::TimeoutVote
+                | OutboundControlClass::TimeoutCertificate,
+                _,
+            ) => false,
         }
     }
 
@@ -1584,7 +1764,6 @@ impl Reducer {
             candidate_present: self.candidate.is_some(),
             body_work: Self::cardinality(self.body_work.len()),
             pending_prepare: Self::cardinality(self.pending_prepare.len()),
-            known_prepare: Self::cardinality(self.known_prepare.len()),
             vote_pools: Self::cardinality(self.votes.len()),
             vote_entries: Self::cardinality(vote_entries),
             timeout_vote_pools: Self::cardinality(self.timeout_votes.len()),
@@ -2555,15 +2734,29 @@ impl Reducer {
         if certificate.round().view() > self.durable.current_view() {
             return Ok(StepOutcome::ignored(IgnoreReason::IrrelevantView));
         }
+
+        let should_persist_high = match self.durable.highest_prepare() {
+            None => true,
+            Some(existing) => {
+                if existing.round().view() == certificate.round().view()
+                    && existing.subject() != certificate.subject()
+                {
+                    return Err(ReducerError::ConflictingPrepareCertificates);
+                }
+                certificate.round().view() > existing.round().view()
+            }
+        };
+
+        let current = certificate.round().view() == self.durable.current_view();
         let reference = certificate.reference();
-        let certificate = self
-            .pending_prepare
-            .entry(reference)
-            .or_insert_with(|| certificate.clone())
-            .clone();
-        self.known_prepare
-            .entry(reference)
-            .or_insert_with(|| certificate.clone());
+        let certificate = if current {
+            self.pending_prepare
+                .entry(reference)
+                .or_insert_with(|| certificate.clone())
+                .clone()
+        } else {
+            certificate.clone()
+        };
         self.remember_control(ConsensusMessageV2::QuorumCertificate(certificate.clone()));
         let mut effects = Vec::new();
         if formed_locally {
@@ -2572,7 +2765,6 @@ impl Reducer {
             effects.push(Effect::Broadcast(message));
         }
 
-        let current = certificate.round().view() == self.durable.current_view();
         let validated =
             self.body_state(certificate.round(), certificate.subject()) == BodyState::Validated;
         let view_closed = self.durable.timeout_intent(certificate.round()).is_some();
@@ -2588,17 +2780,6 @@ impl Reducer {
             effects.push(self.ensure_body_fetch(&certificate));
         }
 
-        let should_persist_high = match self.durable.highest_prepare() {
-            None => true,
-            Some(existing) => {
-                if existing.round().view() == certificate.round().view()
-                    && existing.subject() != certificate.subject()
-                {
-                    return Err(ReducerError::ConflictingPrepareCertificates);
-                }
-                certificate.round().view() > existing.round().view()
-            }
-        };
         if should_persist_high {
             let persist =
                 self.start_persistence(WalRecord::ObservePrepare(certificate), Continuation::None)?;
@@ -2877,6 +3058,12 @@ impl Reducer {
         if certificate.round().view() < self.durable.current_view() {
             return Ok(StepOutcome::ignored(IgnoreReason::Duplicate));
         }
+        // Installation changes the adapter generation after the TC is
+        // durable. Reject exhaustion before emitting the WAL append; otherwise
+        // a valid frame could be acknowledged but never produce EnterView.
+        self.generation
+            .next()
+            .ok_or(ReducerError::GenerationOverflow)?;
         let effect = self.start_persistence(
             WalRecord::InstallTimeout(certificate.clone()),
             Continuation::InstallTimeout {
@@ -2897,6 +3084,13 @@ impl Reducer {
         }
         let id = self.durable.next_id()?;
         let entry = WalEntry::new(id, record);
+        // Never hand storage a complete frame that this reducer would reject
+        // during acknowledgement or restart replay. The production
+        // refinement gate independently enforces the same condition; this
+        // preflight preserves the precise replay error and keeps invalid bytes
+        // out of the WAL in the first place.
+        let mut preflight = self.durable.clone();
+        preflight.apply(&self.context, self.local_validator, &entry)?;
         self.pending_persistence = Some(PendingPersistence {
             entry: entry.clone(),
             continuation,
@@ -2950,15 +3144,6 @@ impl Reducer {
                 self.timeout_votes.clear();
                 self.formed_certificates.clear();
                 self.formed_timeouts.clear();
-                self.known_prepare.clear();
-                if let Some(highest) = self.durable.highest_prepare() {
-                    self.known_prepare
-                        .insert(highest.reference(), highest.clone());
-                }
-                if let Some(locked) = self.durable.locked() {
-                    self.known_prepare
-                        .insert(locked.reference(), locked.clone());
-                }
                 self.outbound_control.retain(|class, _| {
                     matches!(
                         class,
@@ -2967,6 +3152,19 @@ impl Reducer {
                             | OutboundControlClass::TimeoutCertificate
                     )
                 });
+                // A higher TC-selected lock can make an old-view Commit vote
+                // ineligible for retransmission. Keep it only while the exact
+                // durable lock still authorizes that vote.
+                let drop_commit_vote = self
+                    .outbound_control
+                    .get(&OutboundControlClass::CommitVote)
+                    .is_some_and(|message| {
+                        !self.outbound_control_is_exact(OutboundControlClass::CommitVote, message)
+                    });
+                if drop_commit_vote {
+                    self.outbound_control
+                        .remove(&OutboundControlClass::CommitVote);
+                }
                 install_effects.push(Effect::EnterView {
                     tag: self.current_tag(),
                     certificate,
@@ -3247,7 +3445,7 @@ impl From<ReplayError> for ReducerError {
 #[cfg(test)]
 mod source_link_tests {
     use super::*;
-    use crate::{ChainId, ContextId, Digest, Validator, VotingMode, VotingPower};
+    use crate::{ChainId, ContextId, Digest, SignatureShare, Validator, VotingMode, VotingPower};
 
     fn reducer() -> Reducer {
         let validators = (1_u8..=4)
@@ -3273,6 +3471,33 @@ mod source_link_tests {
         .expect("source-link fixture context");
         Reducer::new(context, Some(ValidatorId::repeat(1)), Generation::new(7))
             .expect("source-link fixture reducer")
+    }
+
+    fn certificate(reducer: &Reducer, phase: Phase, subject: Subject) -> QuorumCertificate {
+        QuorumCertificate::new(
+            CertificateRef::new(
+                reducer.context.id(),
+                Round::new(reducer.context.height(), reducer.durable.current_view()),
+                phase,
+                subject,
+            ),
+            (1_u8..=3)
+                .map(|byte| {
+                    SignatureShare::new(ValidatorId::repeat(byte), OpaqueSignature::new(vec![byte]))
+                })
+                .collect(),
+        )
+    }
+
+    fn assert_corrupt_volatile_state_is_rejected(mut reducer: Reducer) {
+        let before = reducer.clone();
+        let error = reducer
+            .step(Event::RetransmitElapsed {
+                tag: reducer.current_tag(),
+            })
+            .expect_err("corrupt volatile evidence must fail closed");
+        assert_eq!(error, ReducerError::RefinementViolation);
+        assert_eq!(reducer, before);
     }
 
     #[test]
@@ -3335,5 +3560,72 @@ mod source_link_tests {
         projection.boundary_claimed = counterfeit;
         projection.boundary_granted = counterfeit;
         assert!(!refinement::accepts(projection));
+    }
+
+    #[test]
+    fn exact_volatile_key_value_and_class_corruption_fails_closed() {
+        let subject = Subject::repeat(0xa1);
+
+        let mut malformed_body = reducer();
+        malformed_body.body_work.insert(
+            (Round::new(2, 0), subject),
+            BodyWork {
+                manifest: Some(PayloadManifest::new(
+                    Subject::repeat(0xa2),
+                    Digest::repeat(0xa3),
+                    Digest::repeat(0xa4),
+                    1,
+                    1,
+                )),
+                state: BodyState::Missing,
+            },
+        );
+        assert_corrupt_volatile_state_is_rejected(malformed_body);
+
+        let mut malformed_prepare = reducer();
+        let prepare = certificate(&malformed_prepare, Phase::Prepare, subject);
+        malformed_prepare.pending_prepare.insert(
+            CertificateRef::new(
+                malformed_prepare.context.id(),
+                prepare.round(),
+                Phase::Prepare,
+                Subject::repeat(0xa5),
+            ),
+            prepare,
+        );
+        assert_corrupt_volatile_state_is_rejected(malformed_prepare);
+
+        let mut malformed_vote_pool = reducer();
+        let round = Round::new(2, 0);
+        let vote = Vote::new(
+            malformed_vote_pool.context.id(),
+            round,
+            Phase::Prepare,
+            subject,
+            ValidatorId::repeat(1),
+        );
+        malformed_vote_pool
+            .votes
+            .entry((round, Phase::Prepare))
+            .or_default()
+            .insert(
+                ValidatorId::repeat(2),
+                SignedVote::new(vote, OpaqueSignature::new(vec![1])),
+            );
+        assert_corrupt_volatile_state_is_rejected(malformed_vote_pool);
+
+        let mut malformed_control = reducer();
+        let vote = Vote::new(
+            malformed_control.context.id(),
+            round,
+            Phase::Prepare,
+            subject,
+            ValidatorId::repeat(1),
+        );
+        malformed_control.outbound_control.insert(
+            OutboundControlClass::PrepareQc,
+            ConsensusMessageV2::Vote(SignedVote::new(vote, OpaqueSignature::new(vec![1]))),
+        );
+        assert_corrupt_volatile_state_is_rejected(malformed_control);
     }
 }

@@ -41,7 +41,6 @@ use iroha_config::base::{
 use iroha_core::sumeragi::consensus::{
     NPOS_TAG, PERMISSIONED_TAG, PROTO_VERSION, compute_consensus_fingerprint_from_params,
 };
-use iroha_core::sumeragi::network_topology::redundant_send_r_from_len;
 use iroha_crypto::{
     Algorithm, ExposedPrivateKey, Hash as CryptoHash, KeyPair, PrivateKey, PublicKey,
 };
@@ -452,7 +451,6 @@ const MIN_PIPELINE_TIME_MS: u64 = 2;
 const GENESIS_BLOCK_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const POST_GENESIS_LIVENESS_WINDOW: Duration = Duration::from_secs(5);
 const DEFAULT_NETWORK_PEERS: usize = 4;
-const DA_ENABLED_ENV: &str = "SUMERAGI_DA_ENABLED";
 const SERIALIZE_NETWORKS_ENV: &str = "IROHA_TEST_SERIALIZE_NETWORKS";
 const NETWORK_PARALLELISM_ENV: &str = "IROHA_TEST_NETWORK_PARALLELISM";
 const NETWORK_PERMIT_DIR_ENV: &str = "IROHA_TEST_NETWORK_PERMIT_DIR";
@@ -2405,7 +2403,7 @@ impl Network {
         let handshake_fingerprint = self.consensus_profile.fingerprint();
         debug!(
             total_peers = self.peers.len(),
-            consensus_da_enabled = self.consensus_profile.params.da_enabled,
+            consensus_da_mandatory = true,
             "sumeragi configuration snapshot prior to peer bootstrap"
         );
 
@@ -2414,7 +2412,7 @@ impl Network {
             commit_time = ?self.commit_time,
             pipeline_time = ?self.pipeline_time(),
             block_sync_gossip_period = ?self.block_sync_gossip_period,
-            consensus_da_enabled = self.consensus_profile.params.da_enabled,
+            consensus_da_mandatory = true,
             handshake_mode = self.consensus_profile.mode_tag,
             handshake_bls_domain = self.consensus_profile.bls_domain,
             handshake_proto_versions = ?self.consensus_profile.wire_proto_versions,
@@ -3759,7 +3757,6 @@ pub struct NetworkBuilder {
     genesis_key_pair: KeyPair,
     block_sync_gossip_period: Duration,
     sumeragi_parameters: Vec<SumeragiParameter>,
-    sumeragi_da_enabled: Option<bool>,
     consensus_mode: ConsensusMode,
     auto_populate_trusted_peer_pops: bool,
     npos_genesis_bootstrap_stake: Option<u64>,
@@ -4227,37 +4224,6 @@ fn consensus_parameters_from_genesis(
     parameter_state
 }
 
-fn replace_da_enabled_parameter(genesis_isi: &mut Vec<Vec<InstructionBox>>, da_enabled: bool) {
-    let is_da_enabled_parameter = |instruction: &InstructionBox| {
-        instruction
-            .as_any()
-            .downcast_ref::<SetParameter>()
-            .is_some_and(|set_param| {
-                matches!(
-                    set_param.inner(),
-                    Parameter::Sumeragi(SumeragiParameter::DaEnabled(_))
-                )
-            })
-    };
-
-    for instructions in genesis_isi.iter_mut() {
-        instructions.retain(|instruction| !is_da_enabled_parameter(instruction));
-    }
-
-    let da_parameter = InstructionBox::from(SetParameter::new(Parameter::Sumeragi(
-        SumeragiParameter::DaEnabled(da_enabled),
-    )));
-
-    if genesis_isi.is_empty() {
-        genesis_isi.push(vec![da_parameter]);
-    } else {
-        genesis_isi
-            .first_mut()
-            .expect("at least one genesis transaction")
-            .insert(0, da_parameter);
-    }
-}
-
 fn genesis_instructions_contain_consensus_handshake_meta(
     genesis_isi: &[Vec<InstructionBox>],
     consensus_handshake_meta: &Parameter,
@@ -4426,18 +4392,10 @@ impl NetworkBuilder {
             genesis_key_pair: SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
             block_sync_gossip_period: DEFAULT_BLOCK_SYNC,
             sumeragi_parameters: Vec::new(),
-            sumeragi_da_enabled: None,
             consensus_mode: ConsensusMode::Permissioned,
             auto_populate_trusted_peer_pops: true,
             npos_genesis_bootstrap_stake: Some(SumeragiNposParameters::default().min_self_bond()),
         };
-        if let Some(value) = bool_env_override(DA_ENABLED_ENV) {
-            debug!(
-                env = DA_ENABLED_ENV,
-                value, "applying SUMERAGI_DA_ENABLED env override"
-            );
-            builder.sumeragi_da_enabled = Some(value);
-        }
         let mut default_layer = Table::new();
         let mut writer = TomlWriter::new(&mut default_layer);
         // Scale per-peer thread pools to avoid oversubscribing the host when many
@@ -4501,13 +4459,12 @@ impl NetworkBuilder {
         self
     }
 
-    /// Set the total consensus pipeline time (block production + commit).
+    /// Set the test network's end-to-end pipeline budget.
     ///
-    /// The value is interpreted with millisecond precision. Internally we split it into
-    /// [`SumeragiParameter::BlockTimeMs`] (roughly one third) and [`SumeragiParameter::CommitTimeMs`]
-    /// (the remaining share) so that both parts stay positive and their sum matches the requested
-    /// duration at millisecond granularity. The resulting timings are reflected by
-    /// [`Network::pipeline_time`].
+    /// The value is interpreted with millisecond precision. The harness derives a block cadence
+    /// of roughly one third and injects only [`SumeragiParameter::BlockTimeMs`] into signed
+    /// genesis. The remaining share is a test-only convergence allowance reflected by
+    /// [`Network::pipeline_time`], not a consensus phase timeout.
     ///
     /// # Panics
     /// - If `duration` is shorter than [`MIN_PIPELINE_TIME_MS`] milliseconds.
@@ -4554,28 +4511,10 @@ impl NetworkBuilder {
     }
 
     fn push_sumeragi_parameter(&mut self, parameter: SumeragiParameter) {
-        fn is_default(parameter: &SumeragiParameter) -> bool {
-            match parameter {
-                SumeragiParameter::DaEnabled(value) => !*value,
-                _ => false,
-            }
-        }
-
         let discriminant = std::mem::discriminant(&parameter);
         self.sumeragi_parameters
             .retain(|existing| std::mem::discriminant(existing) != discriminant);
-        if !is_default(&parameter) {
-            self.sumeragi_parameters.push(parameter);
-        }
-    }
-
-    /// Select data availability in the initial signed parameters.
-    ///
-    /// Iroha 3 requires DA, so a `false` request is canonicalized back to `true` while building.
-    pub fn with_data_availability_enabled(mut self, enabled: bool) -> Self {
-        self.sumeragi_da_enabled = Some(enabled);
-        self.push_sumeragi_parameter(SumeragiParameter::DaEnabled(enabled));
-        self
+        self.sumeragi_parameters.push(parameter);
     }
 
     /// Select the consensus mode committed by the signed genesis block.
@@ -4788,7 +4727,6 @@ impl NetworkBuilder {
             genesis_key_pair,
             block_sync_gossip_period,
             sumeragi_parameters,
-            sumeragi_da_enabled,
             consensus_mode,
             auto_populate_trusted_peer_pops,
             npos_genesis_bootstrap_stake,
@@ -4829,26 +4767,6 @@ impl NetworkBuilder {
             config_layers.push(nexus_accounts_layer);
         }
 
-        let mut sumeragi_parameters = sumeragi_parameters;
-        let default_da_enabled = true;
-        let mut da_enabled = sumeragi_da_enabled.unwrap_or(default_da_enabled);
-        if !da_enabled {
-            warn!(
-                builder_override = sumeragi_da_enabled,
-                "iroha3 requires data availability; forcing DA enabled"
-            );
-            da_enabled = true;
-        }
-        debug!(
-            n_peers,
-            default_da_enabled,
-            builder_override = sumeragi_da_enabled,
-            resolved_da_enabled = da_enabled,
-            "resolved DA setting for test network"
-        );
-        sumeragi_parameters.retain(|param| !matches!(param, SumeragiParameter::DaEnabled(_)));
-        sumeragi_parameters.push(SumeragiParameter::DaEnabled(da_enabled));
-
         let peers: Vec<_> = (0..n_peers)
             .map(|i| {
                 let seed = seed.as_ref().map(|x| format!("{x}-peer-{i}"));
@@ -4870,22 +4788,6 @@ impl NetworkBuilder {
         let topology_entries: Vec<GenesisTopologyEntry> = collected_entries.clone();
 
         let peer_topology: Vec<PeerId> = peer_ids.iter().cloned().collect();
-        let default_redundant_send_r = redundant_send_r_from_len(peer_ids.len());
-        let effective_redundant_send_r = sumeragi_parameters
-            .iter()
-            .find_map(|param| match param {
-                SumeragiParameter::RedundantSendR(value) => Some(*value),
-                _ => None,
-            })
-            .unwrap_or(default_redundant_send_r);
-        if !sumeragi_parameters
-            .iter()
-            .any(|param| matches!(param, SumeragiParameter::RedundantSendR(_)))
-        {
-            sumeragi_parameters.push(SumeragiParameter::RedundantSendR(
-                effective_redundant_send_r,
-            ));
-        }
         let mut config_layers_for_parse = Vec::with_capacity(config_layers.len() + 2);
         config_layers_for_parse.push(
             Table::new()
@@ -4971,12 +4873,9 @@ impl NetworkBuilder {
                 SmartContractParameter::Fuel(value),
             )))
         });
-        let pipeline_time_ms = pipeline_time.map(|_| {
-            let block_time_ms = u64::try_from(block_time.as_millis())
-                .expect("block time fits into u64 milliseconds");
-            let commit_time_ms = u64::try_from(commit_time.as_millis())
-                .expect("commit time fits into u64 milliseconds");
-            (block_time_ms, commit_time_ms)
+        let block_time_ms = pipeline_time.map(|_| {
+            u64::try_from(block_time.as_millis())
+                .expect("block time fits into u64 milliseconds")
         });
 
         let consensus_chain_id = resolved_npos_config
@@ -5018,11 +4917,7 @@ impl NetworkBuilder {
             )));
         }
 
-        if let Some((block_time_ms, commit_time_ms)) = pipeline_time_ms {
-            // Set commit_time first so the intermediate parameter state remains valid.
-            parameter_prefix.push(InstructionBox::from(SetParameter::new(
-                Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(commit_time_ms)),
-            )));
+        if let Some(block_time_ms) = block_time_ms {
             parameter_prefix.push(InstructionBox::from(SetParameter::new(
                 Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(block_time_ms)),
             )));
@@ -5031,11 +4926,10 @@ impl NetworkBuilder {
         if matches!(consensus_mode, ConsensusMode::Npos)
             && !genesis_contains_npos_parameters(&genesis_isi)
         {
-            let mut npos = resolved_npos_config
+            let npos = resolved_npos_config
                 .as_ref()
                 .map(npos_params_from_config)
                 .unwrap_or_else(SumeragiNposParameters::default);
-            npos.redundant_send_r = effective_redundant_send_r;
             parameter_prefix.push(InstructionBox::from(SetParameter::new(Parameter::Custom(
                 npos.into_custom_parameter(),
             ))));
@@ -5214,9 +5108,6 @@ impl NetworkBuilder {
             }
         }
 
-        replace_da_enabled_parameter(&mut genesis_isi, da_enabled);
-        replace_da_enabled_parameter(&mut genesis_post_topology_isi, da_enabled);
-
         // Build consensus parameters from the effective genesis instructions (base + post-topology),
         // so consensus metadata is consistent with the final submitted genesis layout.
         let da_proof_policies = resolved_npos_config
@@ -5256,7 +5147,7 @@ impl NetworkBuilder {
             consensus_mode_tag = NPOS_TAG;
             consensus_bls_domain = NPOS_BLS_DOMAIN;
         }
-        let mut consensus_params = resolved_npos_config.as_ref().map_or_else(
+        let consensus_params = resolved_npos_config.as_ref().map_or_else(
             || {
                 assert!(
                     !matches!(consensus_mode, ConsensusMode::Npos),
@@ -5264,15 +5155,8 @@ impl NetworkBuilder {
                 );
                 ConsensusGenesisParams {
                     block_time_ms: parameter_state.sumeragi().block_time_ms(),
-                    commit_time_ms: parameter_state.sumeragi().commit_time_ms(),
-                    min_finality_ms: parameter_state.sumeragi().min_finality_ms(),
-                    max_clock_drift_ms: parameter_state.sumeragi().max_clock_drift_ms(),
-                    collectors_k: parameter_state.sumeragi().collectors_k(),
-                    redundant_send_r: parameter_state.sumeragi().collectors_redundant_send_r(),
                     block_max_transactions: parameter_state.block().max_transactions().get(),
-                    da_enabled: parameter_state.sumeragi().da_enabled(),
                     epoch_length_blocks: 0,
-                    bls_domain: consensus_bls_domain.to_string(),
                     npos: None,
                     protocol_version:
                         iroha_config::parameters::defaults::sumeragi::PROTOCOL_VERSION,
@@ -5287,15 +5171,11 @@ impl NetworkBuilder {
                 iroha_core::sumeragi::consensus::consensus_genesis_params_from_parameters(
                     &consensus_chain_id,
                     consensus_mode_tag,
-                    consensus_bls_domain,
                     &parameter_state,
                     &config.sumeragi,
                 )
             },
         );
-        // Ensure the handshake caps mirror the builder-resolved flags even if the preview
-        // genesis carries defaults different from the builder request.
-        consensus_params.da_enabled = da_enabled;
 
         let consensus_profile = ConsensusBootstrapProfile {
             params: consensus_params,
@@ -5307,9 +5187,7 @@ impl NetworkBuilder {
 
         debug!(
             profile_block_time_ms = consensus_profile.params.block_time_ms,
-            profile_commit_time_ms = consensus_profile.params.commit_time_ms,
             profile_block_max_transactions = consensus_profile.params.block_max_transactions,
-            profile_da_enabled = consensus_profile.params.da_enabled,
             profile_fingerprint = %format!("0x{}", hex_lower(&consensus_profile.fingerprint())),
             "resolved consensus profile for genesis"
         );
@@ -8208,7 +8086,6 @@ mod tests {
     /// cannot leak into concurrently running cases.
     static PROGRAM_BIN_ENV_GUARD: AsyncMutex<()> = AsyncMutex::const_new(());
     /// Serializes mutations of the DA override env var so tests stay deterministic.
-    static SUMERAGI_ENV_GUARD: AsyncMutex<()> = AsyncMutex::const_new(());
     /// Serializes mutations of client timeout overrides.
     static CLIENT_ENV_GUARD: AsyncMutex<()> = AsyncMutex::const_new(());
     /// Serializes mutations of config env overrides so local parsing ignores host overrides.
@@ -9129,10 +9006,6 @@ mod tests {
                 remove_env_var(self.key);
             }
         }
-    }
-
-    fn disable_sumeragi_env_overrides() -> EnvVarGuard {
-        EnvVarGuard::cleared(DA_ENABLED_ENV)
     }
 
     #[test]
@@ -10320,15 +10193,8 @@ exit 0
         let block_params = state.block();
         ConsensusGenesisParams {
             block_time_ms: sumeragi.block_time_ms(),
-            commit_time_ms: sumeragi.commit_time_ms(),
-            min_finality_ms: sumeragi.min_finality_ms(),
-            max_clock_drift_ms: sumeragi.max_clock_drift_ms(),
-            collectors_k: sumeragi.collectors_k(),
-            redundant_send_r: sumeragi.collectors_redundant_send_r(),
             block_max_transactions: block_params.max_transactions().get(),
-            da_enabled: sumeragi.da_enabled(),
             epoch_length_blocks: 0,
-            bls_domain: PERMISSIONED_BLS_DOMAIN.to_string(),
             npos: None,
             protocol_version: iroha_config::parameters::defaults::sumeragi::PROTOCOL_VERSION,
             round_timeout_ms: iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS,
@@ -10343,12 +10209,6 @@ exit 0
         init_instruction_registry();
         let network = build_with_isolated_permit(NetworkBuilder::new().with_peers(4));
         let genesis = network.genesis();
-        let mut saw_da_enabled = None;
-        for parameter in collect_set_parameters(&genesis) {
-            if let Parameter::Sumeragi(SumeragiParameter::DaEnabled(value)) = parameter {
-                saw_da_enabled = Some(value);
-            }
-        }
         let actual = consensus_fingerprint_from_block(&genesis)
             .expect("genesis should contain consensus fingerprint metadata");
         let profile = network.consensus_bootstrap_profile();
@@ -10357,31 +10217,10 @@ exit 0
             network.chain_id(),
             "bootstrap profile should reuse the network chain id"
         );
-        assert_eq!(
-            saw_da_enabled.unwrap_or(false),
-            profile.params.da_enabled,
-            "genesis should encode DA enablement"
-        );
         let reconstructed = reconstructed_consensus_params(&genesis);
         assert_eq!(
             reconstructed.block_time_ms, profile.params.block_time_ms,
             "genesis parameters should preserve block timing"
-        );
-        assert_eq!(
-            reconstructed.commit_time_ms, profile.params.commit_time_ms,
-            "genesis parameters should preserve commit timing"
-        );
-        assert_eq!(
-            reconstructed.max_clock_drift_ms, profile.params.max_clock_drift_ms,
-            "genesis parameters should preserve max clock drift"
-        );
-        assert_eq!(
-            reconstructed.collectors_k, profile.params.collectors_k,
-            "genesis parameters should preserve collectors_k"
-        );
-        assert_eq!(
-            reconstructed.redundant_send_r, profile.params.redundant_send_r,
-            "genesis parameters should preserve redundant_send_r"
         );
         assert_eq!(
             reconstructed.block_max_transactions, profile.params.block_max_transactions,
@@ -10470,15 +10309,6 @@ exit 0
                 .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
                     SumeragiParameter::BlockTimeMs(400),
                 )))
-                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::CommitTimeMs(500),
-                )))
-                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::CollectorsK(2),
-                )))
-                .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::RedundantSendR(2),
-                )))
                 .with_npos_consensus()
                 .with_config_layer(|layer| {
                     layer
@@ -10498,7 +10328,6 @@ exit 0
             iroha_core::sumeragi::consensus::consensus_genesis_params_from_parameters(
                 &network.chain_id(),
                 profile.mode_tag,
-                profile.bls_domain,
                 &parameter_state,
                 &actual.sumeragi,
             );
@@ -10557,7 +10386,7 @@ exit 0
         let network =
             build_with_isolated_permit(NetworkBuilder::new().with_genesis_post_topology_isi(vec![
                 InstructionBox::from(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::CommitTimeMs(7_500),
+                    SumeragiParameter::BlockTimeMs(7_500),
                 ))),
             ]));
 
@@ -10579,8 +10408,8 @@ exit 0
             "post-topology consensus params should affect fingerprint"
         );
         assert_eq!(
-            reconstructed.commit_time_ms, 7_500,
-            "post-topology commit time should be visible in final genesis consensus params"
+            reconstructed.block_time_ms, 7_500,
+            "post-topology cadence should be visible in final genesis consensus params"
         );
     }
 
@@ -11016,15 +10845,8 @@ exit 0
     }
 
     #[test]
-    fn default_network_enables_da() {
-        let _guard = lock_env_guard(&SUMERAGI_ENV_GUARD);
-        let _disable_da = disable_sumeragi_env_overrides();
+    fn default_network_has_no_da_switch() {
         let network = NetworkBuilder::new().build();
-
-        assert!(
-            network.consensus_bootstrap_profile().params.da_enabled,
-            "default permissioned consensus profile should keep DA enabled"
-        );
 
         let mut layers = network.config_layers();
         let _trusted = layers.next().expect("trusted peers layer");
@@ -11069,8 +10891,6 @@ exit 0
             return;
         }
         let (first_builder, second_builder) = {
-            let _sumeragi_guard = lock_env_guard_async(&SUMERAGI_ENV_GUARD).await;
-            let _disable_da = disable_sumeragi_env_overrides();
             (
                 NetworkBuilder::new().with_peers(4),
                 NetworkBuilder::new().with_peers(4),
@@ -11123,8 +10943,6 @@ exit 0
             return;
         }
         let network = {
-            let _sumeragi_guard = lock_env_guard_async(&SUMERAGI_ENV_GUARD).await;
-            let _disable_da = disable_sumeragi_env_overrides();
             build_with_isolated_permit_async(NetworkBuilder::new()).await
         };
         let _program_guard = lock_env_guard_async(&PROGRAM_BIN_ENV_GUARD).await;
@@ -11148,8 +10966,6 @@ exit 0
             return;
         }
         let builder = {
-            let _sumeragi_guard = lock_env_guard_async(&SUMERAGI_ENV_GUARD).await;
-            let _disable_da = disable_sumeragi_env_overrides();
             // Single-peer DA startup is still stall-prone in test environments.
             // Use a quorum-representative topology while preserving fallback-genesis coverage.
             NetworkBuilder::new().with_peers(4)
@@ -11180,75 +10996,6 @@ exit 0
     #[test]
     fn ivm_fuel_config_defaults_to_unset() {
         assert!(matches!(IvmFuelConfig::default(), IvmFuelConfig::Unset));
-    }
-
-    #[test]
-    fn default_builder_injects_da_enabled_param() {
-        let _guard = lock_env_guard(&SUMERAGI_ENV_GUARD);
-        let _disable_da = disable_sumeragi_env_overrides();
-        let network = NetworkBuilder::new().build();
-        let isi = network.genesis_isi();
-        let da_enabled_values = isi
-            .iter()
-            .flatten()
-            .filter_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<SetParameter>()
-                    .and_then(|set_param| {
-                        if let Parameter::Sumeragi(SumeragiParameter::DaEnabled(value)) =
-                            set_param.inner()
-                        {
-                            Some(*value)
-                        } else {
-                            None
-                        }
-                    })
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            da_enabled_values,
-            vec![true],
-            "default builder must inject a canonical DA enablement parameter"
-        );
-    }
-
-    #[test]
-    fn builder_replaces_conflicting_da_enabled_parameter_with_resolved_value() {
-        let _guard = lock_env_guard(&SUMERAGI_ENV_GUARD);
-        let _disable_da = disable_sumeragi_env_overrides();
-        let conflict = InstructionBox::from(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )));
-        let network = build_with_isolated_permit(
-            NetworkBuilder::new()
-                .with_genesis_instruction(conflict)
-                .with_data_availability_enabled(false),
-        );
-        let isi = network.genesis_isi();
-        let da_enabled_values = isi
-            .iter()
-            .flatten()
-            .filter_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<SetParameter>()
-                    .and_then(|set_param| {
-                        if let Parameter::Sumeragi(SumeragiParameter::DaEnabled(value)) =
-                            set_param.inner()
-                        {
-                            Some(*value)
-                        } else {
-                            None
-                        }
-                    })
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            da_enabled_values,
-            vec![true],
-            "conflicting DA parameters must be canonicalized to resolved value"
-        );
     }
 
     #[test]
@@ -11624,7 +11371,6 @@ exit 0
         assert_eq!(network.pipeline_time(), LOCALNET_PIPELINE_TIME);
 
         let mut block_time_ms = None;
-        let mut commit_time_ms = None;
         let first_tx = network
             .genesis_isi()
             .first()
@@ -11634,20 +11380,15 @@ exit 0
                 && let iroha_data_model::parameter::Parameter::Sumeragi(sumeragi) =
                     set_param.inner()
             {
-                match sumeragi {
-                    SumeragiParameter::BlockTimeMs(value) => block_time_ms = Some(*value),
-                    SumeragiParameter::CommitTimeMs(value) => commit_time_ms = Some(*value),
-                    _ => {}
-                }
+                let SumeragiParameter::BlockTimeMs(value) = sumeragi;
+                block_time_ms = Some(*value);
             }
         }
 
         let total_ms = LOCALNET_PIPELINE_TIME.as_millis() as u64;
         let expected_block = total_ms / 3;
-        let expected_commit = total_ms - expected_block;
 
         assert_eq!(block_time_ms, Some(expected_block));
-        assert_eq!(commit_time_ms, Some(expected_commit));
     }
 
     #[test]
@@ -11669,7 +11410,6 @@ exit 0
         assert_eq!(network.pipeline_time(), duration);
 
         let mut block_time_ms = None;
-        let mut commit_time_ms = None;
         let first_tx = network
             .genesis_isi()
             .first()
@@ -11679,16 +11419,12 @@ exit 0
                 && let iroha_data_model::parameter::Parameter::Sumeragi(sumeragi) =
                     set_param.inner()
             {
-                match sumeragi {
-                    SumeragiParameter::BlockTimeMs(value) => block_time_ms = Some(*value),
-                    SumeragiParameter::CommitTimeMs(value) => commit_time_ms = Some(*value),
-                    _ => {}
-                }
+                let SumeragiParameter::BlockTimeMs(value) = sumeragi;
+                block_time_ms = Some(*value);
             }
         }
 
         assert_eq!(block_time_ms, Some(3_000));
-        assert_eq!(commit_time_ms, Some(6_000));
     }
 
     #[test]
@@ -11703,10 +11439,8 @@ exit 0
         assert_eq!(network.pipeline_time(), duration);
 
         let expected_block = 9_500 / 3; // integer division -> 3166
-        let expected_commit = 9_500 - expected_block;
 
         let mut block_time_ms = None;
-        let mut commit_time_ms = None;
         let first_tx = network
             .genesis_isi()
             .first()
@@ -11716,18 +11450,12 @@ exit 0
                 && let iroha_data_model::parameter::Parameter::Sumeragi(sumeragi) =
                     set_param.inner()
             {
-                match sumeragi {
-                    SumeragiParameter::BlockTimeMs(value) => block_time_ms = Some(*value),
-                    SumeragiParameter::CommitTimeMs(value) => commit_time_ms = Some(*value),
-                    _ => {}
-                }
+                let SumeragiParameter::BlockTimeMs(value) = sumeragi;
+                block_time_ms = Some(*value);
             }
         }
 
         assert_eq!(block_time_ms, Some(expected_block));
-        assert_eq!(commit_time_ms, Some(expected_commit));
-        let total_ms = duration.as_millis() as u64;
-        assert_eq!(expected_block + expected_commit, total_ms);
     }
 
     #[test]
@@ -11738,34 +11466,6 @@ exit 0
 
         let default_builder = NetworkBuilder::new().with_default_pipeline_time();
         assert_eq!(default_builder.configured_pipeline_time(), None);
-    }
-
-    #[test]
-    fn data_availability_parameter_is_injected() {
-        let network = NetworkBuilder::new()
-            .with_peers(2)
-            .with_data_availability_enabled(true)
-            .build();
-
-        let mut saw_da_enabled = None;
-        let first_tx = network
-            .genesis_isi()
-            .first()
-            .expect("genesis must contain at least one transaction");
-
-        for instruction in first_tx {
-            if let Some(set_param) = instruction.as_any().downcast_ref::<SetParameter>()
-                && let iroha_data_model::parameter::Parameter::Sumeragi(sumeragi) =
-                    set_param.inner()
-                && let SumeragiParameter::DaEnabled(value) = sumeragi
-            {
-                saw_da_enabled = Some(*value);
-            }
-        }
-
-        assert_eq!(saw_da_enabled, Some(true));
-
-        assert!(network.consensus_bootstrap_profile().params.da_enabled);
     }
 
     #[test]

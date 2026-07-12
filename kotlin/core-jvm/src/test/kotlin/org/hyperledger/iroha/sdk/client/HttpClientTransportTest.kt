@@ -2378,6 +2378,32 @@ class HttpClientTransportTest {
     }
 
     @Test
+    fun pipelineStatusRequestUsesOnlyTheCurrentToriiRoute() {
+        val hash = "ab".repeat(32)
+        val request = ToriiRequestBuilder.buildStatusRequest(
+            URI.create("https://torii.example/api"),
+            hash,
+            null,
+            null,
+        )
+
+        assertEquals("/api/v1/pipeline/transactions/status", request.uri.path)
+        assertEquals("hash=$hash&scope=auto", request.uri.rawQuery)
+        assertFalse(request.headers.keys.any { it.equals("x-iroha-api-version", ignoreCase = true) })
+        assertFalse(request.uri.path == "/v1/transactions/status")
+    }
+
+    @Test
+    fun pipelineStatusRequestRejectsNoncanonicalTransactionHashes() {
+        val baseUri = URI.create("https://torii.example")
+        for (hash in listOf("feed", "AB".repeat(32), " ${"ab".repeat(32)}")) {
+            assertFailsWith<IllegalArgumentException>(hash) {
+                ToriiRequestBuilder.buildStatusRequest(baseUri, hash, null, null)
+            }
+        }
+    }
+
+    @Test
     fun waitForTransactionStatusSaturatesOverflowingDeadline() {
         val executor = StubResponseExecutor(
             statusCode = 200,
@@ -2391,7 +2417,7 @@ class HttpClientTransportTest {
 
         val error = assertFailsWith<java.util.concurrent.CompletionException> {
             transport.waitForTransactionStatus(
-                "feed",
+                "fe".repeat(32),
                 PipelineStatusOptions(
                     intervalMillis = 0L,
                     timeoutMillis = Long.MAX_VALUE,

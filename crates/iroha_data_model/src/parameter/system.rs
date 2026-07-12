@@ -20,6 +20,12 @@ pub use self::model::*;
 use super::custom::json_helpers;
 use super::custom::{CustomParameter, CustomParameterId, CustomParameters};
 
+/// Fixed local wall-clock tolerance used by admission and sync validation.
+///
+/// This is deliberately not a mutable consensus parameter: Sumeragi v2 height
+/// contexts and fingerprints must not depend on node-local timing knobs.
+pub const LOCAL_WALL_CLOCK_TOLERANCE: Duration = Duration::from_secs(1);
+
 #[cfg(feature = "json")]
 mod json_support {
     use std::string::String;
@@ -103,14 +109,7 @@ mod json_support {
         })
     }
 
-    pub(super) fn expect_u16(value: &json::Value, field: &str) -> Result<u16, json::Error> {
-        let raw = expect_u64(value, field)?;
-        u16::try_from(raw).map_err(|_| json::Error::InvalidField {
-            field: field.to_owned(),
-            message: String::from("value out of range for u16"),
-        })
-    }
-
+    #[cfg(test)]
     pub(super) fn expect_u32(value: &json::Value, field: &str) -> Result<u32, json::Error> {
         let raw = expect_u64(value, field)?;
         u32::try_from(raw).map_err(|_| json::Error::InvalidField {
@@ -169,9 +168,7 @@ mod model {
 
     /// Limits that govern consensus operation
     #[derive(Debug, Display, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-    #[display(
-        "{block_time_ms},{commit_time_ms},{min_finality_ms},{pacing_factor_bps},{max_clock_drift_ms}_SL"
-    )]
+    #[display("{block_time_ms}_SL")]
     pub struct SumeragiParameters {
         /// Signed-genesis block cadence in milliseconds.
         ///
@@ -181,41 +178,6 @@ mod model {
         /// `NPoS` operation; post-genesis updates are rejected.
         #[norito(default = "defaults::sumeragi::block_time_ms")]
         pub block_time_ms: u64,
-        /// Retired v1 commit timeout retained for archival decoding.
-        ///
-        /// Live v2 uses one absolute `round_timeout_ms` from node configuration.
-        #[norito(default = "defaults::sumeragi::commit_time_ms")]
-        pub commit_time_ms: u64,
-        /// Retired v1 finality floor retained for archival decoding.
-        #[norito(default = "defaults::sumeragi::min_finality_ms")]
-        pub min_finality_ms: u64,
-        /// Retired adaptive v1 pacing factor retained for archival decoding.
-        #[norito(default = "defaults::sumeragi::pacing_factor_bps")]
-        pub pacing_factor_bps: u32,
-        /// Maximal allowed random deviation from the nominal rate
-        ///
-        /// # Warning
-        ///
-        /// This value should be kept as low as possible to not affect soundness of the consensus
-        #[norito(default = "defaults::sumeragi::max_clock_drift_ms")]
-        pub max_clock_drift_ms: u64,
-        /// Retired correctness-critical collector count retained for archival decoding.
-        #[norito(default = "defaults::sumeragi::collectors_k")]
-        pub collectors_k: u16,
-        /// Retired collector fanout retained for archival decoding.
-        #[norito(default = "defaults::sumeragi::redundant_send_r")]
-        pub collectors_redundant_send_r: u8,
-        /// Retired v1 global-RBC switch retained for archival decoding.
-        ///
-        /// DA is mandatory in v2 and attempts to set this field to `false` are rejected.
-        #[norito(default = "defaults::sumeragi::da_enabled")]
-        pub da_enabled: bool,
-        /// Retired runtime mode-staging field retained for archival decoding only.
-        #[norito(default)]
-        pub next_mode: Option<SumeragiConsensusMode>,
-        /// Retired runtime mode-activation field retained for archival decoding only.
-        #[norito(default)]
-        pub mode_activation_height: Option<u64>,
         /// Minimum lead time (blocks) between publishing a new consensus key and activation.
         #[norito(default = "defaults::sumeragi::key_activation_lead_blocks")]
         pub key_activation_lead_blocks: u64,
@@ -251,16 +213,12 @@ mod model {
     )]
     #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub struct SumeragiNposParameters {
-        /// Deterministic epoch seed used for PRF-based leader and collector selection.
+        /// Deterministic epoch seed used for frozen-roster election inputs.
         ///
         /// When absent in older payloads this defaults to all-zero bytes; nodes SHOULD ensure
         /// production manifests set a chain-specific, random seed to avoid correlated schedules.
         #[norito(default)]
         pub epoch_seed: [u8; 32],
-        /// Number of aggregators (K) per round.
-        pub k_aggregators: u16,
-        /// Redundant send fanout (distinct aggregators contacted over time).
-        pub redundant_send_r: u8,
         /// VRF commit window length in blocks.
         pub vrf_commit_window_blocks: u64,
         /// VRF reveal window length in blocks.
@@ -316,17 +274,6 @@ mod model {
             norito::json::from_str::<Self>(custom.payload().get()).ok()
         }
 
-        /// Number of aggregators expected per round.
-        #[must_use]
-        pub fn k_aggregators(&self) -> u16 {
-            self.k_aggregators
-        }
-
-        /// Redundant send factor for Sumeragi messages.
-        #[must_use]
-        pub fn redundant_send_r(&self) -> u8 {
-            self.redundant_send_r
-        }
 
         /// VRF commit window measured in blocks.
         #[must_use]
@@ -425,8 +372,6 @@ mod model {
             use defaults::sumeragi::npos::*;
             Self {
                 epoch_seed: [0u8; 32],
-                k_aggregators: k_aggregators(),
-                redundant_send_r: redundant_send_r(),
                 vrf_commit_window_blocks: vrf_commit_window_blocks(),
                 vrf_reveal_window_blocks: vrf_reveal_window_blocks(),
                 max_validators: max_validators(),
@@ -457,22 +402,8 @@ mod model {
         Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
     )]
     pub enum SumeragiParameter {
+        /// Signed-genesis block cadence in milliseconds.
         BlockTimeMs(u64),
-        CommitTimeMs(u64),
-        MinFinalityMs(u64),
-        /// Retired v1 pacing factor; live v2 rejects post-genesis updates.
-        PacingFactorBps(u32),
-        MaxClockDriftMs(u64),
-        /// Retired v1 collector count retained for archival decoding.
-        CollectorsK(u16),
-        /// Retired v1 collector fanout retained for archival decoding.
-        RedundantSendR(u8),
-        /// Retired v1 global-RBC switch; v2 rejects `false` because DA is mandatory.
-        DaEnabled(bool),
-        /// Retired runtime mode-staging value; live v2 rejects it.
-        NextMode(SumeragiConsensusMode),
-        /// Retired runtime mode-activation value; live v2 rejects it.
-        ModeActivationHeight(u64),
     }
 
     /// Limits that a block must obey to be accepted.
@@ -788,87 +719,6 @@ impl SumeragiParameters {
         self.block_time_ms
     }
 
-    /// Raw commit time in milliseconds.
-    #[must_use]
-    pub fn commit_time_ms(&self) -> u64 {
-        self.commit_time_ms
-    }
-
-    /// Raw minimum finality floor in milliseconds.
-    #[must_use]
-    pub fn min_finality_ms(&self) -> u64 {
-        self.min_finality_ms
-    }
-
-    /// Raw pacing factor in basis points (`10_000` = 1.0x).
-    #[must_use]
-    pub fn pacing_factor_bps(&self) -> u32 {
-        self.pacing_factor_bps
-    }
-
-    /// Raw clock drift bound in milliseconds.
-    #[must_use]
-    pub fn max_clock_drift_ms(&self) -> u64 {
-        self.max_clock_drift_ms
-    }
-
-    /// Retired v1 collector count retained for archival tooling.
-    #[must_use]
-    pub fn collectors_k(&self) -> u16 {
-        self.collectors_k
-    }
-
-    /// Retired v1 collector fanout retained for archival tooling.
-    #[must_use]
-    pub fn collectors_redundant_send_r(&self) -> u8 {
-        self.collectors_redundant_send_r
-    }
-
-    /// Retired v1 global-RBC flag; v2 requires DA regardless of this archived value.
-    #[must_use]
-    pub fn da_enabled(&self) -> bool {
-        self.da_enabled
-    }
-
-    /// Retired runtime mode request retained for archival decoding.
-    #[must_use]
-    pub fn next_mode(&self) -> Option<SumeragiConsensusMode> {
-        self.next_mode
-    }
-
-    /// Retired runtime mode activation height retained for archival decoding.
-    #[must_use]
-    pub fn mode_activation_height(&self) -> Option<u64> {
-        self.mode_activation_height
-    }
-
-    /// Effective minimum finality floor in milliseconds (clamped to at least 1ms).
-    #[must_use]
-    pub fn effective_min_finality_ms(&self) -> u64 {
-        self.min_finality_ms.max(1)
-    }
-
-    /// Effective pacing factor (basis points, clamped to >= `10_000`).
-    #[must_use]
-    pub fn effective_pacing_factor_bps(&self) -> u32 {
-        self.pacing_factor_bps.max(10_000)
-    }
-
-    /// Maximal allowed random deviation from the nominal rate
-    ///
-    /// # Warning
-    ///
-    /// This value should be kept as low as possible to not affect soundness of the consensus
-    pub fn max_clock_drift(&self) -> Duration {
-        Duration::from_millis(self.max_clock_drift_ms)
-    }
-
-    /// Effective minimum finality floor duration.
-    #[must_use]
-    pub fn min_finality(&self) -> Duration {
-        Duration::from_millis(self.effective_min_finality_ms())
-    }
-
     /// Maximal amount of time (in milliseconds) a peer will wait before forcing creation of a new block.
     ///
     /// A block is created if this limit or [`BlockParameters::max_transactions`] limit is reached,
@@ -878,83 +728,15 @@ impl SumeragiParameters {
         Duration::from_millis(self.block_time_ms)
     }
 
-    /// Effective block time duration clamped to `min_finality_ms`.
-    #[must_use]
-    pub fn effective_block_time(&self) -> Duration {
-        Duration::from_millis(self.effective_block_time_ms())
-    }
-
-    /// Time (in milliseconds) a peer will wait for a block to be committed.
-    ///
-    /// If this period expires the block will request a view change
-    pub fn commit_time(&self) -> Duration {
-        Duration::from_millis(self.commit_time_ms)
-    }
-
-    /// Effective commit time duration clamped to `block_time_ms`.
-    #[must_use]
-    pub fn effective_commit_time(&self) -> Duration {
-        Duration::from_millis(self.effective_commit_time_ms())
-    }
-
-    /// Effective block time in milliseconds (clamped to `min_finality_ms`).
-    #[must_use]
-    pub fn effective_block_time_ms(&self) -> u64 {
-        let floor = self.effective_min_finality_ms();
-        let base_ms = self.block_time_ms.max(floor);
-        let scaled = Self::apply_pacing_factor_ms(base_ms, self.effective_pacing_factor_bps());
-        scaled.max(floor)
-    }
-
-    /// Effective commit time in milliseconds (clamped to `block_time_ms`).
-    #[must_use]
-    pub fn effective_commit_time_ms(&self) -> u64 {
-        let base_ms = self.commit_time_ms.max(self.block_time_ms);
-        let scaled = Self::apply_pacing_factor_ms(base_ms, self.effective_pacing_factor_bps());
-        scaled.max(self.effective_block_time_ms())
-    }
-
-    /// Validate timing constraints for this parameter set.
+    /// Validate the signed-genesis cadence.
     ///
     /// # Errors
-    /// Returns an error string when `min_finality_ms`, `pacing_factor_bps`,
-    /// `block_time_ms`, or `commit_time_ms` violate the required ordering
-    /// and lower-bound invariants.
+    /// Returns an error string when `block_time_ms` is zero.
     pub fn validate_timing(&self) -> Result<(), &'static str> {
-        if self.min_finality_ms == 0 {
-            return Err("min_finality_ms must be greater than zero");
-        }
-        if self.pacing_factor_bps < 10_000 {
-            return Err("pacing_factor_bps must be greater than or equal to 10_000");
-        }
-        if self.block_time_ms < self.min_finality_ms {
-            return Err("block_time_ms must be greater than or equal to min_finality_ms");
-        }
-        if self.commit_time_ms < self.block_time_ms {
-            return Err("commit_time_ms must be greater than or equal to block_time_ms");
+        if self.block_time_ms == 0 {
+            return Err("block_time_ms must be greater than zero");
         }
         Ok(())
-    }
-
-    fn apply_pacing_factor_ms(base_ms: u64, factor_bps: u32) -> u64 {
-        let scaled = u128::from(base_ms)
-            .saturating_mul(u128::from(factor_bps))
-            .saturating_div(10_000);
-        u64::try_from(scaled).unwrap_or(u64::MAX)
-    }
-
-    /// Maximal amount of time it takes to commit a block
-    #[cfg(feature = "transparent_api")]
-    pub fn pipeline_time(&self, view_change_index: u64, shift: usize) -> Duration {
-        let shifted_view_change_index = view_change_index.saturating_sub(shift as u64);
-        self.block_time().saturating_add(
-            self.commit_time().saturating_mul(
-                shifted_view_change_index
-                    .saturating_add(1)
-                    .try_into()
-                    .unwrap_or(u32::MAX),
-            ),
-        )
     }
 }
 
@@ -965,51 +747,6 @@ impl JsonSerialize for SumeragiParameter {
         match self {
             SumeragiParameter::BlockTimeMs(v) => {
                 json::write_json_string("BlockTimeMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::CommitTimeMs(v) => {
-                json::write_json_string("CommitTimeMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::MinFinalityMs(v) => {
-                json::write_json_string("MinFinalityMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::PacingFactorBps(v) => {
-                json::write_json_string("PacingFactorBps", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::MaxClockDriftMs(v) => {
-                json::write_json_string("MaxClockDriftMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::CollectorsK(v) => {
-                json::write_json_string("CollectorsK", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::RedundantSendR(v) => {
-                json::write_json_string("RedundantSendR", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::DaEnabled(v) => {
-                json::write_json_string("DaEnabled", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::NextMode(v) => {
-                json::write_json_string("NextMode", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::ModeActivationHeight(v) => {
-                json::write_json_string("ModeActivationHeight", out);
                 out.push(':');
                 v.json_serialize(out);
             }
@@ -1036,41 +773,6 @@ impl JsonDeserialize for SumeragiParameter {
                 &payload,
                 "BlockTimeMs",
             )?)),
-            "CommitTimeMs" => Ok(Self::CommitTimeMs(json_support::expect_u64(
-                &payload,
-                "CommitTimeMs",
-            )?)),
-            "MinFinalityMs" => Ok(Self::MinFinalityMs(json_support::expect_u64(
-                &payload,
-                "MinFinalityMs",
-            )?)),
-            "PacingFactorBps" => Ok(Self::PacingFactorBps(json_support::expect_u32(
-                &payload,
-                "PacingFactorBps",
-            )?)),
-            "MaxClockDriftMs" => Ok(Self::MaxClockDriftMs(json_support::expect_u64(
-                &payload,
-                "MaxClockDriftMs",
-            )?)),
-            "CollectorsK" => Ok(Self::CollectorsK(json_support::expect_u16(
-                &payload,
-                "CollectorsK",
-            )?)),
-            "RedundantSendR" => Ok(Self::RedundantSendR(json_support::expect_u8(
-                &payload,
-                "RedundantSendR",
-            )?)),
-            "DaEnabled" => Ok(Self::DaEnabled(json_support::expect_bool(
-                &payload,
-                "DaEnabled",
-            )?)),
-            "NextMode" => Ok(Self::NextMode(json_support::parse_value_as::<
-                SumeragiConsensusMode,
-            >(&payload)?)),
-            "ModeActivationHeight" => Ok(Self::ModeActivationHeight(json_support::expect_u64(
-                &payload,
-                "ModeActivationHeight",
-            )?)),
             other => Err(json::Error::UnknownField {
                 field: other.to_owned(),
             }),
@@ -1084,34 +786,6 @@ impl JsonSerialize for SumeragiParameters {
         out.push('{');
         let mut first = true;
         json_support::write_field(out, &mut first, "block_time_ms", &self.block_time_ms);
-        json_support::write_field(out, &mut first, "commit_time_ms", &self.commit_time_ms);
-        json_support::write_field(out, &mut first, "min_finality_ms", &self.min_finality_ms);
-        json_support::write_field(
-            out,
-            &mut first,
-            "pacing_factor_bps",
-            &self.pacing_factor_bps,
-        );
-        json_support::write_field(
-            out,
-            &mut first,
-            "max_clock_drift_ms",
-            &self.max_clock_drift_ms,
-        );
-        json_support::write_field(out, &mut first, "collectors_k", &self.collectors_k);
-        json_support::write_field(
-            out,
-            &mut first,
-            "collectors_redundant_send_r",
-            &self.collectors_redundant_send_r,
-        );
-        json_support::write_field(out, &mut first, "da_enabled", &self.da_enabled);
-        if let Some(mode) = self.next_mode {
-            json_support::write_field(out, &mut first, "next_mode", &mode);
-        }
-        if let Some(height) = self.mode_activation_height {
-            json_support::write_field(out, &mut first, "mode_activation_height", &height);
-        }
         json_support::write_field(
             out,
             &mut first,
@@ -1159,49 +833,6 @@ impl JsonDeserialize for SumeragiParameters {
             .map(|value| json_support::expect_u64(&value, "block_time_ms"))
             .transpose()?
             .unwrap_or_else(defaults::sumeragi::block_time_ms);
-        let commit_time_ms = map
-            .remove("commit_time_ms")
-            .map(|value| json_support::expect_u64(&value, "commit_time_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::commit_time_ms);
-        let min_finality_ms = map
-            .remove("min_finality_ms")
-            .map(|value| json_support::expect_u64(&value, "min_finality_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::min_finality_ms);
-        let pacing_factor_bps = map
-            .remove("pacing_factor_bps")
-            .map(|value| json_support::expect_u32(&value, "pacing_factor_bps"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::pacing_factor_bps);
-        let max_clock_drift_ms = map
-            .remove("max_clock_drift_ms")
-            .map(|value| json_support::expect_u64(&value, "max_clock_drift_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::max_clock_drift_ms);
-        let collectors_k = map
-            .remove("collectors_k")
-            .map(|value| json_support::expect_u16(&value, "collectors_k"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::collectors_k);
-        let collectors_redundant_send_r = map
-            .remove("collectors_redundant_send_r")
-            .map(|value| json_support::expect_u8(&value, "collectors_redundant_send_r"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::redundant_send_r);
-        let da_enabled = map
-            .remove("da_enabled")
-            .map(|value| json_support::expect_bool(&value, "da_enabled"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::da_enabled);
-        let next_mode = map
-            .remove("next_mode")
-            .map(|value| json_support::parse_value_as::<SumeragiConsensusMode>(&value))
-            .transpose()?;
-        let mode_activation_height = map
-            .remove("mode_activation_height")
-            .map(|value| json_support::expect_u64(&value, "mode_activation_height"))
-            .transpose()?;
         let key_activation_lead_blocks = map
             .remove("key_activation_lead_blocks")
             .map(|value| json_support::expect_u64(&value, "key_activation_lead_blocks"))
@@ -1237,15 +868,6 @@ impl JsonDeserialize for SumeragiParameters {
 
         let params = Self {
             block_time_ms,
-            commit_time_ms,
-            min_finality_ms,
-            pacing_factor_bps,
-            max_clock_drift_ms,
-            collectors_k,
-            collectors_redundant_send_r,
-            da_enabled,
-            next_mode,
-            mode_activation_height,
             key_activation_lead_blocks,
             key_overlap_grace_blocks,
             key_expiry_grace_blocks,
@@ -1269,29 +891,8 @@ mod defaults {
     pub mod sumeragi {
         use iroha_crypto::Algorithm;
 
-        pub const fn min_finality_ms() -> u64 {
-            100
-        }
-        pub const fn pacing_factor_bps() -> u32 {
-            10_000
-        }
         pub const fn block_time_ms() -> u64 {
             100
-        }
-        pub const fn commit_time_ms() -> u64 {
-            100
-        }
-        pub const fn max_clock_drift_ms() -> u64 {
-            1_000
-        }
-        pub const fn collectors_k() -> u16 {
-            1
-        }
-        pub const fn redundant_send_r() -> u8 {
-            3
-        }
-        pub const fn da_enabled() -> bool {
-            true
         }
         pub const fn key_activation_lead_blocks() -> u64 {
             1
@@ -1313,12 +914,6 @@ mod defaults {
         }
 
         pub mod npos {
-            pub const fn k_aggregators() -> u16 {
-                3
-            }
-            pub const fn redundant_send_r() -> u8 {
-                3
-            }
             pub const fn vrf_commit_window_blocks() -> u64 {
                 100
             }
@@ -1424,15 +1019,6 @@ impl Default for SumeragiParameters {
         use defaults::sumeragi::*;
         Self {
             block_time_ms: block_time_ms(),
-            commit_time_ms: commit_time_ms(),
-            min_finality_ms: min_finality_ms(),
-            pacing_factor_bps: pacing_factor_bps(),
-            max_clock_drift_ms: max_clock_drift_ms(),
-            collectors_k: collectors_k(),
-            collectors_redundant_send_r: redundant_send_r(),
-            da_enabled: da_enabled(),
-            next_mode: None,
-            mode_activation_height: None,
             key_activation_lead_blocks: key_activation_lead_blocks(),
             key_overlap_grace_blocks: key_overlap_grace_blocks(),
             key_expiry_grace_blocks: key_expiry_grace_blocks(),
@@ -1529,13 +1115,6 @@ impl Parameters {
         macro_rules! apply_parameter {
             ($($container:ident($param:ident.$field:ident) => $single:ident::$variant:ident),* $(,)?) => {
                 match parameter {
-                    // Special scheduling fields wrap values into Option
-                    Parameter::Sumeragi(SumeragiParameter::NextMode(m)) => {
-                        self.sumeragi.next_mode = Some(m);
-                    }
-                    Parameter::Sumeragi(SumeragiParameter::ModeActivationHeight(h)) => {
-                        self.sumeragi.mode_activation_height = Some(h);
-                    }
                     $(
                     Parameter::$container($single::$variant(next)) => {
                         self.$param.$field = next;
@@ -1549,14 +1128,7 @@ impl Parameters {
         }
 
         apply_parameter!(
-            Sumeragi(sumeragi.max_clock_drift_ms) => SumeragiParameter::MaxClockDriftMs,
             Sumeragi(sumeragi.block_time_ms) => SumeragiParameter::BlockTimeMs,
-            Sumeragi(sumeragi.commit_time_ms) => SumeragiParameter::CommitTimeMs,
-            Sumeragi(sumeragi.min_finality_ms) => SumeragiParameter::MinFinalityMs,
-            Sumeragi(sumeragi.pacing_factor_bps) => SumeragiParameter::PacingFactorBps,
-            Sumeragi(sumeragi.collectors_k) => SumeragiParameter::CollectorsK,
-            Sumeragi(sumeragi.collectors_redundant_send_r) => SumeragiParameter::RedundantSendR,
-            Sumeragi(sumeragi.da_enabled) => SumeragiParameter::DaEnabled,
 
             Block(block.max_transactions) => BlockParameter::MaxTransactions,
 
@@ -1724,28 +1296,13 @@ impl JsonDeserialize for Parameters {
 
 impl SumeragiParameters {
     /// Construct [`Self`]
-    pub fn new(block_time: Duration, commit_time: Duration, max_clock_drift: Duration) -> Self {
+    pub fn new(block_time: Duration) -> Self {
         let block_time_ms = block_time
             .as_millis()
             .try_into()
             .expect("INTERNAL BUG: Time should fit into u64");
         Self {
             block_time_ms,
-            commit_time_ms: commit_time
-                .as_millis()
-                .try_into()
-                .expect("INTERNAL BUG: Time should fit into u64"),
-            min_finality_ms: block_time_ms,
-            pacing_factor_bps: defaults::sumeragi::pacing_factor_bps(),
-            max_clock_drift_ms: max_clock_drift
-                .as_millis()
-                .try_into()
-                .expect("INTERNAL BUG: Time should fit into u64"),
-            collectors_k: defaults::sumeragi::collectors_k(),
-            collectors_redundant_send_r: defaults::sumeragi::redundant_send_r(),
-            da_enabled: defaults::sumeragi::da_enabled(),
-            next_mode: None,
-            mode_activation_height: None,
             key_activation_lead_blocks: defaults::sumeragi::key_activation_lead_blocks(),
             key_overlap_grace_blocks: defaults::sumeragi::key_overlap_grace_blocks(),
             key_expiry_grace_blocks: defaults::sumeragi::key_expiry_grace_blocks(),
@@ -1759,15 +1316,6 @@ impl SumeragiParameters {
     pub fn parameters(&self) -> impl Iterator<Item = SumeragiParameter> {
         [
             SumeragiParameter::BlockTimeMs(self.block_time_ms),
-            SumeragiParameter::CommitTimeMs(self.commit_time_ms),
-            SumeragiParameter::MinFinalityMs(self.min_finality_ms),
-            SumeragiParameter::PacingFactorBps(self.pacing_factor_bps),
-            SumeragiParameter::MaxClockDriftMs(self.max_clock_drift_ms),
-            SumeragiParameter::CollectorsK(self.collectors_k),
-            SumeragiParameter::RedundantSendR(self.collectors_redundant_send_r),
-            SumeragiParameter::DaEnabled(self.da_enabled),
-            // Scheduling parameters are not emitted here because they are optional and do not
-            // reflect steady-state runtime behavior; they are set via explicit SetParameter.
         ]
         .into_iter()
     }
@@ -2273,51 +1821,16 @@ mod tests {
 
     #[test]
     fn sumeragi_parameter_norito_roundtrip() {
-        // Cover each variant for stability
-        let vals = [
-            SumeragiParameter::BlockTimeMs(2000),
-            SumeragiParameter::CommitTimeMs(4000),
-            SumeragiParameter::MinFinalityMs(100),
-            SumeragiParameter::PacingFactorBps(12_000),
-            SumeragiParameter::MaxClockDriftMs(1000),
-            SumeragiParameter::CollectorsK(2),
-            SumeragiParameter::RedundantSendR(2),
-            SumeragiParameter::DaEnabled(true),
-        ];
+        let vals = [SumeragiParameter::BlockTimeMs(2_000)];
         for v in vals {
-            // Encode as a stable (tag, value) tuple and reconstruct
             let tag_val: (u8, u64) = match v {
                 SumeragiParameter::BlockTimeMs(x) => (0, x),
-                SumeragiParameter::CommitTimeMs(x) => (1, x),
-                SumeragiParameter::MaxClockDriftMs(x) => (2, x),
-                SumeragiParameter::CollectorsK(x) => (3, u64::from(x)),
-                SumeragiParameter::RedundantSendR(x) => (4, u64::from(x)),
-                SumeragiParameter::DaEnabled(x) => (5, u64::from(x)),
-                SumeragiParameter::MinFinalityMs(x) => (6, x),
-                SumeragiParameter::PacingFactorBps(x) => (7, u64::from(x)),
-                // Scheduling parameters are intentionally excluded from this stability test
-                // since they are optional and not part of steady-state runtime behavior.
-                // These arms satisfy exhaustiveness; they won’t be reached because
-                // `vals` above does not include these variants.
-                SumeragiParameter::NextMode(_) => {
-                    unreachable!("NextMode is not exercised in this stability test")
-                }
-                SumeragiParameter::ModeActivationHeight(_) => {
-                    unreachable!("ModeActivationHeight is not exercised in this stability test")
-                }
             };
             let bytes = norito_core::to_bytes(&tag_val).expect("encode");
             let archived = norito_core::from_bytes::<(u8, u64)>(&bytes).expect("archived");
             let (tag, val) = <(u8, u64) as norito_core::NoritoDeserialize>::deserialize(archived);
             let dec = match tag {
                 0 => SumeragiParameter::BlockTimeMs(val),
-                1 => SumeragiParameter::CommitTimeMs(val),
-                2 => SumeragiParameter::MaxClockDriftMs(val),
-                3 => SumeragiParameter::CollectorsK(u16::try_from(val).expect("fits in u16")),
-                4 => SumeragiParameter::RedundantSendR(u8::try_from(val).expect("fits in u8")),
-                5 => SumeragiParameter::DaEnabled(val != 0),
-                6 => SumeragiParameter::MinFinalityMs(val),
-                7 => SumeragiParameter::PacingFactorBps(u32::try_from(val).expect("fits in u32")),
                 _ => unreachable!(),
             };
             assert_eq!(v, dec);
@@ -2346,38 +1859,22 @@ mod tests {
     }
 
     #[test]
-    fn sumeragi_parameters_effective_timing_clamps_to_min_finality() {
+    fn sumeragi_parameters_exposes_signed_genesis_cadence() {
         let params = SumeragiParameters {
-            block_time_ms: 50,
-            commit_time_ms: 40,
-            min_finality_ms: 100,
+            block_time_ms: 1_000,
             ..SumeragiParameters::default()
         };
-        assert_eq!(params.effective_min_finality_ms(), 100);
-        assert_eq!(params.effective_block_time_ms(), 100);
-        assert_eq!(params.effective_commit_time_ms(), 100);
-    }
-
-    #[test]
-    fn sumeragi_parameters_effective_timing_applies_pacing_factor() {
-        let params = SumeragiParameters {
-            block_time_ms: 200,
-            commit_time_ms: 400,
-            min_finality_ms: 100,
-            pacing_factor_bps: 12_500,
-            ..SumeragiParameters::default()
-        };
-        assert_eq!(params.effective_pacing_factor_bps(), 12_500);
-        assert_eq!(params.effective_block_time_ms(), 250);
-        assert_eq!(params.effective_commit_time_ms(), 500);
+        assert_eq!(params.block_time_ms(), 1_000);
+        assert_eq!(params.block_time(), Duration::from_secs(1));
+        assert_eq!(params.validate_timing(), Ok(()));
     }
 
     #[cfg(feature = "json")]
     #[test]
-    fn sumeragi_parameters_json_rejects_invalid_timing() {
-        let json = r#"{"block_time_ms":200,"commit_time_ms":100,"min_finality_ms":50}"#;
+    fn sumeragi_parameters_json_rejects_zero_cadence() {
+        let json = r#"{"block_time_ms":0}"#;
         let err = norito::json::from_str::<SumeragiParameters>(json)
-            .expect_err("invalid timing should fail");
+            .expect_err("zero cadence should fail");
         match err {
             norito::json::Error::InvalidField { field, .. } => {
                 assert_eq!(field, "SumeragiParameters");
@@ -2388,14 +1885,12 @@ mod tests {
 
     #[cfg(feature = "json")]
     #[test]
-    fn sumeragi_parameters_json_rejects_low_pacing_factor() {
-        let json = r#"{"block_time_ms":200,"commit_time_ms":200,"min_finality_ms":100,"pacing_factor_bps":9000}"#;
+    fn sumeragi_parameters_json_rejects_retired_v1_fields() {
+        let json = r#"{"block_time_ms":200,"commit_time_ms":200}"#;
         let err = norito::json::from_str::<SumeragiParameters>(json)
-            .expect_err("low pacing factor should fail");
+            .expect_err("retired v1 field should fail closed");
         match err {
-            norito::json::Error::InvalidField { field, .. } => {
-                assert_eq!(field, "SumeragiParameters");
-            }
+            norito::json::Error::UnknownField { field } => assert_eq!(field, "commit_time_ms"),
             other => panic!("unexpected error: {other:?}"),
         }
     }
@@ -2441,8 +1936,6 @@ mod tests {
             .as_object_mut()
             .expect("npos payload should serialize as object");
         for field in [
-            "k_aggregators",
-            "redundant_send_r",
             "vrf_commit_window_blocks",
             "vrf_reveal_window_blocks",
             "max_validators",
@@ -2535,7 +2028,7 @@ mod tests {
 
     #[test]
     fn sumeragi_npos_from_custom_parameter_accepts_real_chain_payload() {
-        let payload = r#"{"epoch_seed":"0000000000000000000000000000000000000000000000000000000000000000","k_aggregators":3,"redundant_send_r":3,"vrf_commit_window_blocks":100,"vrf_reveal_window_blocks":40,"max_validators":128,"min_self_bond":1000,"min_nomination_bond":1,"max_nominator_concentration_pct":25,"seat_band_pct":5,"max_entity_correlation_pct":25,"finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":259200,"epoch_length_blocks":3600}"#;
+        let payload = r#"{"epoch_seed":"0000000000000000000000000000000000000000000000000000000000000000","vrf_commit_window_blocks":100,"vrf_reveal_window_blocks":40,"max_validators":128,"min_self_bond":1000,"min_nomination_bond":1,"max_nominator_concentration_pct":25,"seat_band_pct":5,"max_entity_correlation_pct":25,"finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":259200,"epoch_length_blocks":3600}"#;
         let custom = CustomParameter::new(
             SumeragiNposParameters::parameter_id(),
             payload
@@ -2550,7 +2043,7 @@ mod tests {
 
     #[test]
     fn sumeragi_npos_from_custom_parameter_rejects_trailing_comma_payload() {
-        let payload = r#"{"epoch_seed":"0000000000000000000000000000000000000000000000000000000000000000","k_aggregators":3,"redundant_send_r":3,"vrf_commit_window_blocks":100,"vrf_reveal_window_blocks":40,"max_validators":128,"min_self_bond":1,"min_nomination_bond":1,"max_nominator_concentration_pct":25,"seat_band_pct":100,"max_entity_correlation_pct":25,"finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":259200,"epoch_length_blocks":3600,}"#;
+        let payload = r#"{"epoch_seed":"0000000000000000000000000000000000000000000000000000000000000000","vrf_commit_window_blocks":100,"vrf_reveal_window_blocks":40,"max_validators":128,"min_self_bond":1,"min_nomination_bond":1,"max_nominator_concentration_pct":25,"seat_band_pct":100,"max_entity_correlation_pct":25,"finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":259200,"epoch_length_blocks":3600,}"#;
         let custom = CustomParameter::new(
             SumeragiNposParameters::parameter_id(),
             Json::from_string_unchecked(payload.to_owned()),

@@ -13,10 +13,10 @@ deployment.
 - Timing profile: 1,000 ms block cadence and one absolute 10,000 ms round deadline
 - Candidate bounds: 96 transactions, 16 MiB canonical body, and a four-times bounded queue scan
 - Role/mode boundary: each validator config says `role = "validator"`; NPoS mode and DA/chunk
-  geometry come from signed genesis, not a mutable local mode or RBC selector
+  geometry come from signed genesis, not a mutable local selector
 
 The v2 chain is a fresh-genesis reset. Never point a v2 validator at the archived chain's Kura,
-queue journal, or RBC session directories, and never attempt a mixed v1/v2 rolling upgrade. Keep
+queue journal, or legacy RBC session directories, and never attempt a mixed v1/v2 rolling upgrade. Keep
 the archived chain data read-only for incident analysis.
 
 ## Public API contract
@@ -386,7 +386,7 @@ the repo rollout script passes end to end against the local cluster.
 ## Minimum viable topology
 
 Use at least 4 validator peers (plus optional observers). Single-peer setups are
-not representative for NPoS and can stall DA/RBC consensus paths.
+not representative for NPoS and can stall the mandatory DA and quorum paths.
 
 Suggested validator hostnames:
 
@@ -399,9 +399,9 @@ Suggested validator hostnames:
 
 - `trusted_peers` and `trusted_peers_pop` are bootstrap discovery inputs, not
   the validator-admission policy.
-- `config.toml` explicitly sets `sumeragi.npos.use_stake_snapshot_roster = true`
-  and `nexus.staking.public_validator_mode = "stake_elected"`, so the active
-  validator roster comes from on-chain public-lane staking state.
+- Signed genesis selects NPoS and `nexus.staking.public_validator_mode =
+  "stake_elected"`, so each epoch-frozen active validator roster comes from
+  finalized on-chain public-lane staking state.
 - The checked-in/public roster file is therefore a deploy/bootstrap artifact.
   It helps nodes find each other and agree on the bootstrap set after genesis,
   but it does not decide which operators stay active validators over time.
@@ -646,13 +646,13 @@ startup window where detailed Sumeragi-v2 reducer health is not published yet,
 submits the first post-genesis write, and then re-checks `/status` plus
 `/v1/sumeragi/status` strictly after that write lands.
 
-The rollout script now also requires `/v1/sumeragi/status` to show at least 4
-validators in the commit QC set and rejects stalled one-block-ahead finality
-states where `membership.height > commit_qc.height`, the worker is idle or
-waiting on RBC, and the node is reporting missing-QC/quorum-timeout symptoms.
-If it fails that check, rebuild the validator configs from the shared roster or
-clear volatile consensus state before debugging ingress or MCP. It also verifies
-that the same direct node serves:
+The rollout script now also requires `/v1/sumeragi/status` to expose the exact
+protocol-2 reducer schema, a common height context, and continued committed-height
+progress across every labeled validator. It rejects the captured one-height-ahead,
+view-divergence stall and any legacy RBC or missing-QC recovery status. If it fails
+that check, preserve the safety WAL and incident evidence, then rebuild every
+validator config from the shared roster before debugging ingress or MCP. It also
+verifies that the same direct node serves:
 
 - `/v1/sccp/capabilities`
 - `/v1/sccp/registry`

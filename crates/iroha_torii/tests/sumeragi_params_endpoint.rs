@@ -222,16 +222,19 @@ async fn sumeragi_params_endpoint_shape() {
     let body = collect_body(resp).await;
     let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
     // Presence checks only (defaults come from configuration and may change)
-    for k in [
-        "block_time_ms",
+    for k in ["block_time_ms", "chain_height"] {
+        assert!(v.get(k).is_some(), "missing key {k}");
+    }
+    for retired in [
         "commit_time_ms",
         "max_clock_drift_ms",
         "collectors_k",
         "redundant_send_r",
         "da_enabled",
-        "chain_height",
+        "next_mode",
+        "mode_activation_height",
     ] {
-        assert!(v.get(k).is_some(), "missing key {k}");
+        assert!(v.get(retired).is_none(), "retired key {retired} leaked");
     }
 }
 
@@ -304,7 +307,7 @@ async fn sumeragi_params_endpoint_treats_wildcard_accept_as_json() {
     assert_content_type_starts_with(&resp, "application/json");
     let body = collect_body(resp).await;
     let v: norito::json::Value = norito::json::from_slice(&body).unwrap();
-    assert!(v.get("commit_time_ms").is_some());
+    assert!(v.get("block_time_ms").is_some());
 }
 
 #[cfg(feature = "telemetry")]

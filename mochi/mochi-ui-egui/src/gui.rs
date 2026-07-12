@@ -167,7 +167,6 @@ struct CliOverrides {
     nexus_config: Option<toml::Table>,
     nexus_enabled: Option<bool>,
     nexus_lane_count: Option<u32>,
-    sumeragi_da_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,9 +227,6 @@ impl CliOverrides {
         }
         if let Some(lane_count) = self.nexus_lane_count {
             builder = builder.nexus_lane_count(lane_count);
-        }
-        if let Some(enabled) = self.sumeragi_da_enabled {
-            builder = builder.sumeragi_da_enabled(enabled);
         }
         builder
     }
@@ -393,12 +389,6 @@ where
                 let value = next_value_string(&mut iter, "--nexus-lane-count")?;
                 overrides.nexus_lane_count = Some(parse_u32_flag(&value, "--nexus-lane-count")?);
             }
-            "--enable-da" => {
-                overrides.sumeragi_da_enabled = Some(true);
-            }
-            "--disable-da" => {
-                overrides.sumeragi_da_enabled = Some(false);
-            }
             "--irohad" => {
                 let value = next_value(&mut iter, "--irohad")?;
                 overrides.binaries.irohad = Some(PathBuf::from(value));
@@ -504,7 +494,6 @@ fn merge_overrides(env: CliOverrides, cli: CliOverrides) -> CliOverrides {
         nexus_config: cli.nexus_config.or(env.nexus_config),
         nexus_enabled: cli.nexus_enabled.or(env.nexus_enabled),
         nexus_lane_count: cli.nexus_lane_count.or(env.nexus_lane_count),
-        sumeragi_da_enabled: cli.sumeragi_da_enabled.or(env.sumeragi_da_enabled),
     }
 }
 
@@ -908,8 +897,6 @@ fn print_cli_usage() {
     println!("  --enable-nexus               Enable Nexus/multi-lane features.");
     println!("  --disable-nexus              Disable Nexus/multi-lane features.");
     println!("  --nexus-lane-count <count>   Override nexus.lane_count in generated configs.");
-    println!("  --enable-da                  Enable data-availability gating.");
-    println!("  --disable-da                 Disable data-availability gating.");
     println!("  --irohad <path>              Override the irohad binary path.");
     println!("  --kagami <path>              Override the kagami binary path.");
     println!("  --iroha-cli <path>           Override the iroha_cli binary path.");
@@ -2390,7 +2377,6 @@ struct MochiApp {
     settings_nexus_lane_count_input: String,
     settings_nexus_lane_catalog_input: String,
     settings_nexus_dataspace_catalog_input: String,
-    settings_sumeragi_da_enabled: bool,
     settings_torii_da_replay_dir_input: String,
     settings_torii_da_manifest_dir_input: String,
     settings_build_binaries: bool,
@@ -2653,7 +2639,6 @@ impl MochiApp {
             settings_nexus_lane_count_input: String::new(),
             settings_nexus_lane_catalog_input: String::new(),
             settings_nexus_dataspace_catalog_input: String::new(),
-            settings_sumeragi_da_enabled: false,
             settings_torii_da_replay_dir_input: String::new(),
             settings_torii_da_manifest_dir_input: String::new(),
             settings_build_binaries: true,
@@ -2892,13 +2877,6 @@ lane_count = 2
         let parsed = parse_cli_overrides_from(args).expect("parse CLI");
         assert_eq!(parsed.overrides.nexus_enabled, Some(true));
         assert_eq!(parsed.overrides.nexus_lane_count, Some(3));
-    }
-
-    #[test]
-    fn parse_cli_da_flags_set_overrides() {
-        let parsed =
-            parse_cli_overrides_from(vec![OsString::from("--disable-da")]).expect("parse CLI");
-        assert_eq!(parsed.overrides.sumeragi_da_enabled, Some(false));
     }
 
     #[test]
@@ -5398,15 +5376,6 @@ impl MochiApp {
                     .as_ref()
                     .and_then(|cfg| cfg.config.nexus.as_ref())
             });
-        let sumeragi_table = self
-            .supervisor
-            .as_ref()
-            .and_then(|supervisor| supervisor.sumeragi_config_overrides())
-            .or_else(|| {
-                self.bundle_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.config.sumeragi.as_ref())
-            });
         let torii_table = self
             .supervisor
             .as_ref()
@@ -5462,9 +5431,6 @@ impl MochiApp {
         self.settings_nexus_dataspace_catalog_input =
             Self::format_toml_array_input(nexus_table, "dataspace_catalog");
 
-        self.settings_sumeragi_da_enabled = sumeragi_table
-            .and_then(|table| table.get("da_enabled").and_then(TomlValue::as_bool))
-            .unwrap_or(self.settings_nexus_enabled);
         self.settings_torii_da_replay_dir_input = torii_table
             .and_then(|table| table.get("da_ingest").and_then(TomlValue::as_table))
             .and_then(|ingest| {
@@ -5492,13 +5458,6 @@ impl MochiApp {
                 self.bundle_config
                     .as_ref()
                     .and_then(|cfg| cfg.config.nexus.as_ref())
-            });
-        let sumeragi_table = supervisor
-            .and_then(|runtime| runtime.sumeragi_config_overrides())
-            .or_else(|| {
-                self.bundle_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.config.sumeragi.as_ref())
             });
         let torii_table = supervisor
             .and_then(|runtime| runtime.torii_config_overrides())
@@ -5553,9 +5512,6 @@ impl MochiApp {
         self.settings_nexus_dataspace_catalog_input =
             Self::format_toml_array_input(nexus_table, "dataspace_catalog");
 
-        self.settings_sumeragi_da_enabled = sumeragi_table
-            .and_then(|table| table.get("da_enabled").and_then(TomlValue::as_bool))
-            .unwrap_or(self.settings_nexus_enabled);
         self.settings_torii_da_replay_dir_input = torii_table
             .and_then(|table| table.get("da_ingest").and_then(TomlValue::as_table))
             .and_then(|ingest| {
@@ -5752,13 +5708,6 @@ impl MochiApp {
             }
         };
 
-        if self.settings_nexus_enabled && !self.settings_sumeragi_da_enabled {
-            return Err(
-                "Nexus lanes require data-availability gating (enable DA under Sumeragi)."
-                    .to_owned(),
-            );
-        }
-
         let lane_count = Self::parse_lane_count_input(&self.settings_nexus_lane_count_input)?;
         let mut lane_catalog = Self::parse_toml_array_input(
             &self.settings_nexus_lane_catalog_input,
@@ -5887,13 +5836,6 @@ impl MochiApp {
         } else {
             resolved.config.nexus = None;
         }
-
-        let mut sumeragi_table = resolved.config.sumeragi.clone().unwrap_or_default();
-        sumeragi_table.insert(
-            "da_enabled".into(),
-            TomlValue::Boolean(self.settings_sumeragi_da_enabled),
-        );
-        resolved.config.sumeragi = Some(sumeragi_table);
 
         let torii_replay_dir = self.settings_torii_da_replay_dir_input.trim();
         let torii_manifest_dir = self.settings_torii_da_manifest_dir_input.trim();
@@ -6895,16 +6837,13 @@ impl MochiApp {
                                 );
                             });
                         ui.add_space(8.0);
-                        egui::CollapsingHeader::new("Nexus lanes and DA")
+                        egui::CollapsingHeader::new("Nexus lanes and DA storage")
                             .default_open(false)
                             .show(ui, |ui| {
                                 ui.checkbox(
                                     &mut self.settings_nexus_enabled,
                                     "Enable Nexus / multi-lane mode",
                                 );
-                                if self.settings_nexus_enabled {
-                                    self.settings_sumeragi_da_enabled = true;
-                                }
                                 ui.add_space(6.0);
                                 ui.label("Lane count (blank = default 1):");
                                 ui.add(
@@ -6929,17 +6868,6 @@ impl MochiApp {
                                     .desired_rows(4)
                                     .hint_text("[[dataspace_catalog]]\nalias = \"universal\"\nid = 0"),
                                 );
-                                ui.add_space(6.0);
-                                ui.add_enabled(
-                                    !self.settings_nexus_enabled,
-                                    egui::Checkbox::new(
-                                        &mut self.settings_sumeragi_da_enabled,
-                                        "Enable data-availability gating (RBC + availability QC)",
-                                    ),
-                                );
-                                if self.settings_nexus_enabled {
-                                    ui.small("DA gating is required for Nexus lanes.");
-                                }
                                 ui.add_space(6.0);
                                 ui.label("Torii DA replay cache dir (blank = per-peer default):");
                                 ui.add(
@@ -16108,7 +16036,6 @@ mod tests {
             "[[lane_catalog]]\nindex = 0\nalias = \"core\"\ndataspace = \"universal\"".to_owned();
         app.settings_nexus_dataspace_catalog_input =
             "[[dataspace_catalog]]\nalias = \"universal\"\nid = 0".to_owned();
-        app.settings_sumeragi_da_enabled = true;
         let replay_dir = temp.path().join("da-replay");
         let manifest_dir = temp.path().join("da-manifests");
         let replay_dir_text = replay_dir.display().to_string();
@@ -16174,11 +16101,7 @@ mod tests {
             dataspace.get("alias").and_then(TomlValue::as_str),
             Some("universal")
         );
-        let sumeragi = bundle.config.sumeragi.as_ref().expect("sumeragi config");
-        assert_eq!(
-            sumeragi.get("da_enabled").and_then(TomlValue::as_bool),
-            Some(true)
-        );
+        assert!(bundle.config.sumeragi.is_none());
         let torii = bundle.config.torii.as_ref().expect("torii config");
         let da_ingest = torii
             .get("da_ingest")
@@ -16226,13 +16149,7 @@ mod tests {
             round_trip_nexus.get("enabled").and_then(TomlValue::as_bool),
             Some(true)
         );
-        let round_trip_sumeragi = round_trip.config.sumeragi.expect("sumeragi config");
-        assert_eq!(
-            round_trip_sumeragi
-                .get("da_enabled")
-                .and_then(TomlValue::as_bool),
-            Some(true)
-        );
+        assert!(round_trip.config.sumeragi.is_none());
         let round_trip_torii = round_trip.config.torii.expect("torii config");
         let round_trip_da = round_trip_torii
             .get("da_ingest")

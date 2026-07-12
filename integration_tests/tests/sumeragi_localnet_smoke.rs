@@ -2874,15 +2874,6 @@ async fn run_realistic_30tps_localnet(
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(block_time_ms),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(commit_time_ms),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(2),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(2),
         )));
     let mut builder = consensus_mode
         .select_in_genesis(builder)
@@ -3800,9 +3791,6 @@ async fn permissioned_localnet_produces_blocks_within_bound() -> Result<()> {
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(SMOKE_BLOCK_TIME_MS),
         )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(SMOKE_COMMIT_TIME_MS),
-        )))
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
             layer
@@ -4326,9 +4314,6 @@ async fn permissioned_localnet_reaches_100_blocks() -> Result<()> {
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(SMOKE_BLOCK_TIME_MS),
         )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(SMOKE_COMMIT_TIME_MS),
-        )))
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
             layer
@@ -4616,15 +4601,6 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(soak_block_time_ms),
         )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(soak_commit_time_ms),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(1),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(1),
-        )))
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
             layer
@@ -4906,9 +4882,6 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(THROUGHPUT_BLOCK_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(THROUGHPUT_COMMIT_TIME_MS),
         )))
         .with_permissioned_consensus()
         .with_config_layer(move |layer| {
@@ -5584,11 +5557,7 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
         THROUGHPUT_CLIENT_TTL.as_millis().to_string(),
     );
 
-    let npos_params = SumeragiNposParameters {
-        k_aggregators: 3,
-        redundant_send_r: 2,
-        ..SumeragiNposParameters::default()
-    };
+    let npos_params = SumeragiNposParameters::default();
 
     let builder = NetworkBuilder::new()
         .with_peers(7)
@@ -5600,12 +5569,6 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(THROUGHPUT_BLOCK_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(THROUGHPUT_COMMIT_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos_params.into_custom_parameter(),

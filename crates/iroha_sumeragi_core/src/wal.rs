@@ -4,6 +4,10 @@ use crate::{
     CertificateRef, ContextId, FinalizedHeight, HeightContext, Phase, Proposal,
     ProposalJustification, QuorumCertificate, Round, Subject, TimeoutCertificate, TimeoutVote,
     ValidatorId, Vote,
+    refinement::{
+        WAL_APPEND_OPERATION_FLUSH, WAL_APPEND_OPERATION_SYNC, WAL_APPEND_OPERATION_WRITE,
+        WAL_APPEND_STAGE_PLANNED, advance_wal_append_stage, wal_append_stage_acknowledged,
+    },
 };
 
 /// Canonical Sumeragi-v2 safety-WAL file magic.
@@ -706,6 +710,7 @@ impl WalAppendState {
             .next_sequence
             .checked_add(1)
             .ok_or(WalAppendError::Codec(WalCodecError::SequenceOverflow))?;
+        let mut append_stage = WAL_APPEND_STAGE_PLANNED;
 
         if let Err(source) = io.write_all(frame.bytes()) {
             self.failed_closed = true;
@@ -714,6 +719,11 @@ impl WalAppendState {
                 source,
             });
         }
+        append_stage = advance_wal_append_stage(append_stage, WAL_APPEND_OPERATION_WRITE)
+            .ok_or_else(|| {
+                self.failed_closed = true;
+                WalAppendError::FailedClosed
+            })?;
         let write_complete = true;
         if let Err(source) = io.flush() {
             self.failed_closed = true;
@@ -722,6 +732,11 @@ impl WalAppendState {
                 source,
             });
         }
+        append_stage = advance_wal_append_stage(append_stage, WAL_APPEND_OPERATION_FLUSH)
+            .ok_or_else(|| {
+                self.failed_closed = true;
+                WalAppendError::FailedClosed
+            })?;
         let flush_complete = true;
         if let Err(source) = io.sync_data() {
             self.failed_closed = true;
@@ -730,8 +745,15 @@ impl WalAppendState {
                 source,
             });
         }
+        append_stage = advance_wal_append_stage(append_stage, WAL_APPEND_OPERATION_SYNC)
+            .ok_or_else(|| {
+                self.failed_closed = true;
+                WalAppendError::FailedClosed
+            })?;
         let sync_complete = true;
-        if !wal_append_acknowledged_body!(write_complete, flush_complete, sync_complete) {
+        if !wal_append_acknowledged_body!(write_complete, flush_complete, sync_complete)
+            || !wal_append_stage_acknowledged(append_stage)
+        {
             self.failed_closed = true;
             return Err(WalAppendError::FailedClosed);
         }

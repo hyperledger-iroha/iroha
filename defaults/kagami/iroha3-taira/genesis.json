@@ -1,10 +1,10 @@
 {
   "bls_domain": "bls-iroha2:npos-sumeragi:v2",
-  "chain": "iroha3-taira",
+  "chain": "fc56984b-2be7-431d-840e-21514d1883f0",
   "chain_discriminant": 369,
-  "consensus_fingerprint": "0x8942a47e7f584e232968f30e1f4065051a9ed531d41f39421b45d68b951a64d2",
+  "consensus_fingerprint": "0xf2211a1ae0a922fa6ea9e9bab44a19c91da6159c5a2c2c2152b4258663e7eb81",
   "consensus_mode": "Npos",
-  "sumeragi_v2": {"da_layout":{"encoding":{"encoding":"ReedSolomon16"},"chunk_size_bytes":262144,"data_shards":4,"parity_shards":2,"max_payload_size_bytes":16777216,"max_chunk_count":1024},"nexus_amx_context_hash":"388D0CF4F8EDD439871E967D0C0E9237C7F97C40BA1C4C3BDD1339E388D07CF1"},
+  "sumeragi_v2": {"da_layout":{"encoding":{"encoding":"reed_solomon16","details":null},"chunk_size_bytes":262144,"data_shards":4,"parity_shards":2,"max_payload_size_bytes":16777216,"max_chunk_count":1024},"nexus_amx_context_hash":"388D0CF4F8EDD439871E967D0C0E9237C7F97C40BA1C4C3BDD1339E388D07CF1"},
   "crypto": {
     "allowed_curve_ids": [
       1,
@@ -216,13 +216,11 @@
               "epoch_seed": "8BBF8F12EC79F8D85D18E2CE7A84B66C53E9CD4D4EBA357CD33CF28F0D65720B",
               "evidence_horizon_blocks": 7200,
               "finality_margin_blocks": 8,
-              "k_aggregators": 3,
               "max_entity_correlation_pct": 25,
               "max_nominator_concentration_pct": 25,
               "max_validators": 128,
               "min_nomination_bond": 1,
               "min_self_bond": 1000,
-              "redundant_send_r": 3,
               "seat_band_pct": 5,
               "slashing_delay_blocks": 259200,
               "vrf_commit_window_blocks": 100,
@@ -242,10 +240,6 @@
         },
         "sumeragi": {
           "block_time_ms": 1000,
-          "collectors_k": 3,
-          "collectors_redundant_send_r": 3,
-          "commit_time_ms": 1000,
-          "da_enabled": true,
           "key_activation_lead_blocks": 1,
           "key_allowed_algorithms": [
             "bls_normal"
@@ -257,10 +251,7 @@
           ],
           "key_expiry_grace_blocks": 0,
           "key_overlap_grace_blocks": 8,
-          "key_require_hsm": false,
-          "max_clock_drift_ms": 1000,
-          "min_finality_ms": 100,
-          "pacing_factor_bps": 10000
+          "key_require_hsm": false
         },
         "transaction": {
           "ivm_bytecode_size": 4194304,

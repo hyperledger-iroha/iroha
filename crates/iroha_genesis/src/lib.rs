@@ -56,8 +56,8 @@ use iroha_data_model::{
         Parameter,
         custom::CustomParameter,
         system::{
-            SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter,
-            confidential_metadata, consensus_metadata, crypto_metadata,
+            SumeragiConsensusMode, SumeragiNposParameters, confidential_metadata,
+            consensus_metadata, crypto_metadata,
         },
     },
     prelude::*,
@@ -2013,7 +2013,7 @@ impl norito::json::JsonSerialize for RawGenesisTx {
         });
         if let Some(parameters) = &self.parameters {
             write_field(out, &mut first, "parameters", |out| {
-                parameters.json_serialize(out);
+                genesis_parameters_json_value(parameters).json_serialize(out);
             });
         }
 
@@ -2023,6 +2023,58 @@ impl norito::json::JsonSerialize for RawGenesisTx {
 
         out.push('}');
     }
+}
+
+fn genesis_parameters_json_value(parameters: &Parameters) -> norito::json::Value {
+    const RETIRED_SUMERAGI_FIELDS: &[&str] = &[
+        "commit_time_ms",
+        "min_finality_ms",
+        "pacing_factor_bps",
+        "max_clock_drift_ms",
+        "collectors_k",
+        "collectors_redundant_send_r",
+        "da_enabled",
+        "next_mode",
+        "mode_activation_height",
+    ];
+    const RETIRED_NPOS_FIELDS: &[&str] = &[
+        "block_time_ms",
+        "k_aggregators",
+        "redundant_send_r",
+        "timeout_propose_ms",
+        "timeout_prevote_ms",
+        "timeout_precommit_ms",
+        "timeout_commit_ms",
+        "timeout_da_ms",
+        "timeout_aggregator_ms",
+    ];
+
+    let mut value =
+        norito::json::value::to_value(parameters).expect("serialize structured genesis parameters");
+    let Some(root) = value.as_object_mut() else {
+        return value;
+    };
+    if let Some(sumeragi) = root
+        .get_mut("sumeragi")
+        .and_then(norito::json::Value::as_object_mut)
+    {
+        for field in RETIRED_SUMERAGI_FIELDS {
+            sumeragi.remove(*field);
+        }
+    }
+    if let Some(npos_payload) = root
+        .get_mut("custom")
+        .and_then(norito::json::Value::as_object_mut)
+        .and_then(|custom| custom.get_mut(SumeragiNposParameters::PARAMETER_ID_STR))
+        .and_then(norito::json::Value::as_object_mut)
+        .and_then(|custom| custom.get_mut("payload"))
+        .and_then(norito::json::Value::as_object_mut)
+    {
+        for field in RETIRED_NPOS_FIELDS {
+            npos_payload.remove(*field);
+        }
+    }
+    value
 }
 
 impl RawGenesisTx {
@@ -2294,17 +2346,8 @@ fn parameter_targets_same_slot(lhs: &Parameter, rhs: &Parameter) -> bool {
     }
 }
 
-fn parameters_with_staging(parameters: &Parameters) -> Vec<Parameter> {
-    let mut collected: Vec<Parameter> = parameters.parameters().collect();
-    if let Some(next_mode) = parameters.sumeragi().next_mode() {
-        collected.push(Parameter::Sumeragi(SumeragiParameter::NextMode(next_mode)));
-    }
-    if let Some(height) = parameters.sumeragi().mode_activation_height() {
-        collected.push(Parameter::Sumeragi(
-            SumeragiParameter::ModeActivationHeight(height),
-        ));
-    }
-    collected
+fn live_genesis_parameters(parameters: &Parameters) -> Vec<Parameter> {
+    parameters.parameters().collect()
 }
 
 fn has_set_parameter(instructions: &[InstructionBox], parameter: &Parameter) -> bool {
@@ -2316,43 +2359,14 @@ fn has_set_parameter(instructions: &[InstructionBox], parameter: &Parameter) -> 
     })
 }
 
-fn parameter_generation_priority(parameter: &Parameter, current: &Parameters) -> u8 {
-    match parameter {
-        // Preserve Sumeragi timing invariants while structured parameter blocks are
-        // expanded into sequential `SetParameter` instructions.
-        Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(value)) => {
-            if *value > current.sumeragi().commit_time_ms() {
-                0
-            } else {
-                50
-            }
-        }
-        Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(value)) => {
-            if *value > current.sumeragi().min_finality_ms() {
-                40
-            } else {
-                10
-            }
-        }
-        Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(value)) => {
-            if *value > current.sumeragi().block_time_ms() {
-                20
-            } else {
-                30
-            }
-        }
-        _ => 25,
-    }
-}
-
 fn collect_parameter_instructions(
     parameters: &Parameters,
     existing: &[InstructionBox],
     manual: &[Parameter],
-    current: &Parameters,
+    _current: &Parameters,
 ) -> Vec<InstructionBox> {
     let mut generated = Vec::new();
-    for parameter in parameters_with_staging(parameters) {
+    for parameter in live_genesis_parameters(parameters) {
         match parameter {
             Parameter::Executor(_) | Parameter::Transaction(_) | Parameter::SmartContract(_) => {}
             other => {
@@ -2373,7 +2387,6 @@ fn collect_parameter_instructions(
             }
         }
     }
-    generated.sort_by_key(|parameter| parameter_generation_priority(parameter, current));
     generated
         .into_iter()
         .map(|parameter| InstructionBox::from(SetParameter::new(parameter)))
@@ -2406,10 +2419,6 @@ fn is_consensus_handshake_metadata_instruction(instruction: &InstructionBox) -> 
                 Parameter::Custom(custom) if custom.id() == &consensus_metadata::handshake_meta_id()
             )
         })
-}
-
-const fn first_release_npos_timeout_profile() -> [u64; 6] {
-    [iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS; 6]
 }
 
 fn compute_consensus_fingerprint_v2(
@@ -2477,18 +2486,77 @@ impl RawGenesisTransaction {
         })
     }
 
+    fn reject_retired_structured_consensus_fields(
+        transactions: &norito::json::Value,
+    ) -> Result<(), norito::json::Error> {
+        const RETIRED_SUMERAGI_FIELDS: &[&str] = &[
+            "commit_time_ms",
+            "min_finality_ms",
+            "pacing_factor_bps",
+            "max_clock_drift_ms",
+            "collectors_k",
+            "collectors_redundant_send_r",
+            "da_enabled",
+            "next_mode",
+            "mode_activation_height",
+        ];
+        const RETIRED_NPOS_FIELDS: &[&str] = &[
+            "block_time_ms",
+            "k_aggregators",
+            "redundant_send_r",
+            "timeout_propose_ms",
+            "timeout_prevote_ms",
+            "timeout_precommit_ms",
+            "timeout_commit_ms",
+            "timeout_da_ms",
+            "timeout_aggregator_ms",
+        ];
+
+        let Some(transactions) = transactions.as_array() else {
+            return Ok(());
+        };
+        for (tx_index, transaction) in transactions.iter().enumerate() {
+            let Some(parameters) = transaction.get("parameters") else {
+                continue;
+            };
+            if let Some(sumeragi) = parameters.get("sumeragi") {
+                for field in RETIRED_SUMERAGI_FIELDS {
+                    if sumeragi.get(*field).is_some() {
+                        return Err(norito::json::Error::Message(format!(
+                            "transaction {tx_index} contains retired Sumeragi v1 genesis field `{field}`; v2 signs block cadence and its mandatory DA context only"
+                        )));
+                    }
+                }
+            }
+            let npos_payload = parameters
+                .get("custom")
+                .and_then(|custom| custom.get(SumeragiNposParameters::PARAMETER_ID_STR))
+                .and_then(|custom| custom.get("payload"));
+            if let Some(npos_payload) = npos_payload {
+                for field in RETIRED_NPOS_FIELDS {
+                    if npos_payload.get(*field).is_some() {
+                        return Err(norito::json::Error::Message(format!(
+                            "transaction {tx_index} contains retired NPoS v1 field `{field}`; v2 uses roster election parameters plus one 10000 ms round timeout"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn reject_set_parameter_instructions(
         transactions: &[RawGenesisTx],
     ) -> Result<(), norito::json::Error> {
         for (tx_index, tx) in transactions.iter().enumerate() {
-            for (instr_index, instruction) in tx.instructions.iter().enumerate() {
+            for (instruction_index, instruction) in tx.instructions.iter().enumerate() {
                 if instruction
                     .as_any()
                     .downcast_ref::<SetParameter>()
                     .is_some()
                 {
                     return Err(norito::json::Error::Message(format!(
-                        "genesis transactions must not contain SetParameter instructions (tx {tx_index}, instruction {instr_index}); move parameters into the `parameters` block"
+                        "genesis transactions must not contain SetParameter instructions (transaction {tx_index}, instruction {instruction_index}); move parameters into the `parameters` block"
                     )));
                 }
             }
@@ -2513,6 +2581,7 @@ impl RawGenesisTransaction {
         let transactions_value = map
             .remove("transactions")
             .unwrap_or_else(|| norito::json::Value::Array(Vec::new()));
+        Self::reject_retired_structured_consensus_fields(&transactions_value)?;
         let _chain_discriminant =
             iroha_data_model::account::address::ChainDiscriminantGuard::enter(chain_discriminant);
         let transactions =
@@ -2600,11 +2669,6 @@ impl RawGenesisTransaction {
         let block: BlockParameters = params.block();
         let custom = params.custom();
         let block_time_ms = sumeragi.block_time_ms();
-        let commit_time_ms = sumeragi.commit_time_ms();
-        let min_finality_ms = sumeragi.min_finality_ms();
-        let da_enabled = sumeragi.da_enabled();
-        let collectors_k = sumeragi.collectors_k();
-        let collectors_redundant_send_r = sumeragi.collectors_redundant_send_r();
         let block_max_transactions = block.max_transactions().get();
 
         // `effective_parameters()` already applies both structured parameter sections and
@@ -2654,48 +2718,22 @@ impl RawGenesisTransaction {
 
         let dm_params = ConsensusGenesisParams {
             block_time_ms,
-            commit_time_ms,
-            min_finality_ms,
-            max_clock_drift_ms: sumeragi.max_clock_drift_ms(),
-            collectors_k,
-            redundant_send_r: collectors_redundant_send_r,
             block_max_transactions,
-            da_enabled,
             epoch_length_blocks,
-            bls_domain: bls_domain.clone(),
-            npos: resolved_npos.map(|npos| {
-                let [
-                    timeout_propose_ms,
-                    timeout_prevote_ms,
-                    timeout_precommit_ms,
-                    timeout_commit_ms,
-                    timeout_da_ms,
-                    timeout_aggregator_ms,
-                ] = first_release_npos_timeout_profile();
-                NposGenesisParams {
-                    block_time_ms,
-                    timeout_propose_ms,
-                    timeout_prevote_ms,
-                    timeout_precommit_ms,
-                    timeout_commit_ms,
-                    timeout_da_ms,
-                    timeout_aggregator_ms,
-                    k_aggregators: npos.k_aggregators(),
-                    redundant_send_r: npos.redundant_send_r(),
-                    epoch_seed: npos.epoch_seed(),
-                    vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
-                    vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
-                    max_validators: npos.max_validators(),
-                    min_self_bond: npos.min_self_bond(),
-                    min_nomination_bond: npos.min_nomination_bond(),
-                    max_nominator_concentration_pct: npos.max_nominator_concentration_pct(),
-                    seat_band_pct: npos.seat_band_pct(),
-                    max_entity_correlation_pct: npos.max_entity_correlation_pct(),
-                    finality_margin_blocks: npos.finality_margin_blocks(),
-                    evidence_horizon_blocks: npos.evidence_horizon_blocks(),
-                    activation_lag_blocks: npos.activation_lag_blocks(),
-                    slashing_delay_blocks: npos.slashing_delay_blocks(),
-                }
+            npos: resolved_npos.map(|npos| NposGenesisParams {
+                epoch_seed: npos.epoch_seed(),
+                vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
+                vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
+                max_validators: npos.max_validators(),
+                min_self_bond: npos.min_self_bond(),
+                min_nomination_bond: npos.min_nomination_bond(),
+                max_nominator_concentration_pct: npos.max_nominator_concentration_pct(),
+                seat_band_pct: npos.seat_band_pct(),
+                max_entity_correlation_pct: npos.max_entity_correlation_pct(),
+                finality_margin_blocks: npos.finality_margin_blocks(),
+                evidence_horizon_blocks: npos.evidence_horizon_blocks(),
+                activation_lag_blocks: npos.activation_lag_blocks(),
+                slashing_delay_blocks: npos.slashing_delay_blocks(),
             }),
             protocol_version: iroha_config::parameters::defaults::sumeragi::PROTOCOL_VERSION,
             round_timeout_ms: iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS,
@@ -2944,15 +2982,6 @@ mod tests2 {
     }
 
     #[test]
-    fn first_release_npos_uses_one_constant_round_timeout() {
-        let profile = first_release_npos_timeout_profile();
-        assert!(
-            profile.iter().all(|timeout| *timeout
-                == iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS)
-        );
-    }
-
-    #[test]
     fn with_consensus_meta_handles_npos_mode() {
         let chain = ChainId::from("iroha:test:nposmeta");
         let npos = SumeragiNposParameters::default();
@@ -3034,114 +3063,6 @@ mod tests2 {
     }
 
     #[test]
-    fn genesis_rejects_structured_runtime_mode_staging() {
-        let chain = ChainId::from("iroha:test:unpaired-mode");
-        let mut params = Parameters::default();
-        params.set_parameter(Parameter::Sumeragi(
-            SumeragiParameter::ModeActivationHeight(10),
-        ));
-
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx {
-                parameters: Some(params),
-                ..RawGenesisTx::default()
-            }],
-            consensus_mode: Some(SumeragiConsensusMode::Permissioned),
-            bls_domain: None,
-            wire_proto_versions: vec![],
-            consensus_fingerprint: None,
-            sumeragi_v2: Some(SumeragiV2GenesisContextParameters::recommended()),
-            crypto: ManifestCrypto::default(),
-        };
-
-        let err = manifest
-            .normalize()
-            .expect_err("retired activation parameters must fail");
-        assert!(
-            err.to_string().contains(
-                "Sumeragi v2 genesis rejects retired NextMode/ModeActivationHeight parameters"
-            ),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn genesis_rejects_mode_staging_even_with_an_explicit_mode() {
-        let chain = ChainId::from("iroha:test:staged-handshake");
-        let mut params = Parameters::default();
-        params.set_parameter(Parameter::Sumeragi(SumeragiParameter::NextMode(
-            SumeragiConsensusMode::Npos,
-        )));
-        params.set_parameter(Parameter::Sumeragi(
-            SumeragiParameter::ModeActivationHeight(7),
-        ));
-
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx {
-                parameters: Some(params),
-                ..RawGenesisTx::default()
-            }],
-            consensus_mode: Some(SumeragiConsensusMode::Permissioned),
-            bls_domain: None,
-            wire_proto_versions: vec![],
-            consensus_fingerprint: None,
-            sumeragi_v2: Some(SumeragiV2GenesisContextParameters::recommended()),
-            crypto: ManifestCrypto::default(),
-        };
-
-        let error = manifest
-            .normalize()
-            .expect_err("an explicit mode must not authorize runtime staging parameters");
-        assert!(
-            error.to_string().contains(
-                "Sumeragi v2 genesis rejects retired NextMode/ModeActivationHeight parameters"
-            ),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn genesis_rejects_manual_runtime_mode_staging_instruction() {
-        let chain = ChainId::from("iroha:test:manual-staged-handshake");
-        let manifest = RawGenesisTransaction {
-            chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
-            executor: None,
-            ivm_dir: IvmPath::default(),
-            transactions: vec![RawGenesisTx {
-                instructions: vec![InstructionBox::from(SetParameter::new(
-                    Parameter::Sumeragi(SumeragiParameter::NextMode(SumeragiConsensusMode::Npos)),
-                ))],
-                ..RawGenesisTx::default()
-            }],
-            consensus_mode: Some(SumeragiConsensusMode::Permissioned),
-            bls_domain: None,
-            wire_proto_versions: vec![],
-            consensus_fingerprint: None,
-            sumeragi_v2: Some(SumeragiV2GenesisContextParameters::recommended()),
-            crypto: ManifestCrypto::default(),
-        };
-
-        let error = manifest
-            .normalize()
-            .expect_err("manual runtime staging must be rejected");
-        assert!(
-            error.to_string().contains(
-                "Sumeragi v2 genesis rejects retired NextMode/ModeActivationHeight parameters"
-            ),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
     fn with_consensus_meta_respects_block_max_transactions_override() {
         let chain = ChainId::from("iroha:test:blockmax");
         let max_txs = NonZeroU64::new(13).expect("non-zero max transactions");
@@ -3178,19 +3099,8 @@ mod tests2 {
             &chain,
             &ConsensusGenesisParams {
                 block_time_ms: params.sumeragi().block_time_ms(),
-                commit_time_ms: params.sumeragi().commit_time_ms(),
-                min_finality_ms: params.sumeragi().min_finality_ms(),
-                max_clock_drift_ms: params.sumeragi().max_clock_drift_ms(),
-                collectors_k: params.sumeragi().collectors_k(),
-                redundant_send_r: params.sumeragi().collectors_redundant_send_r(),
                 block_max_transactions: params.block().max_transactions().get(),
-                da_enabled: params.sumeragi().da_enabled(),
                 epoch_length_blocks: 0,
-                bls_domain: manifest
-                    .bls_domain
-                    .as_deref()
-                    .expect("bls_domain set")
-                    .to_string(),
                 npos: None,
                 protocol_version: iroha_config::parameters::defaults::sumeragi::PROTOCOL_VERSION,
                 round_timeout_ms: iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS,
@@ -3298,7 +3208,7 @@ mod tests2 {
         use iroha_data_model::parameter::{Parameters, system::SumeragiParameter};
 
         let parameters = Parameters::default();
-        let manual = vec![Parameter::Sumeragi(SumeragiParameter::DaEnabled(true))];
+        let manual = vec![Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(777))];
         let generated =
             collect_parameter_instructions(&parameters, &[], &manual, &Parameters::default());
         let has_conflict = generated.iter().any(|instruction| {
@@ -3308,7 +3218,7 @@ mod tests2 {
                 .is_some_and(|set| {
                     matches!(
                         set.inner(),
-                        Parameter::Sumeragi(SumeragiParameter::DaEnabled(_))
+                        Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(_))
                     )
                 })
         });
@@ -3319,41 +3229,27 @@ mod tests2 {
     }
 
     #[test]
-    fn collect_parameter_instructions_orders_sumeragi_timing_updates_safely() {
+    fn collect_parameter_instructions_emits_only_v2_cadence() {
         use iroha_data_model::parameter::{Parameters, system::SumeragiParameter};
 
         let mut current = Parameters::default();
         current.set_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(100)));
-        current.set_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(100)));
-        current.set_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(100)));
 
         let mut target = current.clone();
         target.set_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)));
-        target.set_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)));
 
         let generated = collect_parameter_instructions(&target, &[], &[], &current);
-        let mut commit_idx = None;
-        let mut block_idx = None;
-
-        for (idx, instruction) in generated.iter().enumerate() {
+        let mut saw_cadence = false;
+        for instruction in &generated {
             let Some(set_param) = instruction.as_any().downcast_ref::<SetParameter>() else {
                 continue;
             };
             match set_param.inner() {
-                Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)) => commit_idx = Some(idx),
-                Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)) => block_idx = Some(idx),
+                Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)) => saw_cadence = true,
                 _ => {}
             }
         }
-
-        assert!(
-            commit_idx.is_some() && block_idx.is_some(),
-            "generated instructions must contain the requested Sumeragi timing overrides"
-        );
-        assert!(
-            commit_idx < block_idx,
-            "commit_time_ms must be emitted before block_time_ms when both are raised"
-        );
+        assert!(saw_cadence, "v2 block cadence must be emitted");
     }
 
     #[test]
@@ -3361,11 +3257,11 @@ mod tests2 {
         use iroha_data_model::parameter::system::SumeragiParameter;
 
         let instruction = InstructionBox::from(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
+            SumeragiParameter::BlockTimeMs(100),
         )));
         assert!(has_set_parameter(
             &[instruction],
-            &Parameter::Sumeragi(SumeragiParameter::DaEnabled(false))
+            &Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(200))
         ));
     }
 
@@ -3531,14 +3427,9 @@ mod tests2 {
 
         let chain = ChainId::from("iroha:test:paramagg-manual");
         let tx_manual = RawGenesisTx {
-            instructions: vec![
-                InstructionBox::from(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::BlockTimeMs(333),
-                ))),
-                InstructionBox::from(SetParameter::new(Parameter::Sumeragi(
-                    SumeragiParameter::CommitTimeMs(667),
-                ))),
-            ],
+            instructions: vec![InstructionBox::from(SetParameter::new(
+                Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)),
+            ))],
             ..RawGenesisTx::default()
         };
 
@@ -3570,24 +3461,20 @@ mod tests2 {
 
         let effective = manifest.effective_parameters();
         assert_eq!(effective.sumeragi().block_time_ms(), 333);
-        assert_eq!(effective.sumeragi().commit_time_ms(), 667);
     }
 
     #[test]
-    fn parse_orders_structured_sumeragi_timing_updates_across_transactions() -> Result<()> {
+    fn parse_emits_updated_v2_cadence() -> Result<()> {
         init_instruction_registry();
         use iroha_data_model::parameter::{Parameters, system::SumeragiParameter};
 
         let chain = ChainId::from("iroha:test:paramparse-order");
 
         let mut base = Parameters::default();
-        base.set_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(100)));
         base.set_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(100)));
-        base.set_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(100)));
 
         let mut updated = base.clone();
         updated.set_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)));
-        updated.set_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)));
 
         let manifest = RawGenesisTransaction {
             chain,
@@ -3614,34 +3501,22 @@ mod tests2 {
         };
 
         let batches = manifest.parse()?;
-        let (commit_idx, block_idx) = batches
-            .iter()
-            .find_map(|batch| {
-                let mut commit = None;
-                let mut block = None;
-                for (idx, instruction) in batch.iter().enumerate() {
-                    let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>()
-                    else {
-                        continue;
-                    };
-                    match set_parameter.inner() {
-                        Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)) => {
-                            commit = Some(idx);
-                        }
-                        Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)) => {
-                            block = Some(idx);
-                        }
-                        _ => {}
-                    }
-                }
-                commit.zip(block)
-            })
-            .expect("parsed batches should contain the updated Sumeragi timing instructions");
-
-        assert!(
-            commit_idx < block_idx,
-            "parse() must emit commit_time_ms before block_time_ms when a later structured section raises both"
-        );
+        let generated = batches.iter().flatten().filter_map(|instruction| {
+            instruction
+                .as_any()
+                .downcast_ref::<SetParameter>()
+                .map(SetParameter::inner)
+        });
+        let mut saw_cadence = false;
+        for parameter in generated {
+            if matches!(
+                parameter,
+                Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333))
+            ) {
+                saw_cadence = true;
+            }
+        }
+        assert!(saw_cadence, "updated v2 cadence was not emitted");
 
         Ok(())
     }
@@ -4223,53 +4098,18 @@ mod tests2 {
                 .as_ref()
                 .map_or(0, SumeragiNposParameters::epoch_length_blocks);
 
-            let (mode_tag, default_bls_domain) = match mode {
-                SumeragiConsensusMode::Permissioned => (
-                    "iroha2-consensus::permissioned-sumeragi@v2",
-                    "bls-iroha2:permissioned-sumeragi:v2",
-                ),
-                SumeragiConsensusMode::Npos => (
-                    "iroha2-consensus::npos-sumeragi@v2",
-                    "bls-iroha2:npos-sumeragi:v2",
-                ),
+            let mode_tag = match mode {
+                SumeragiConsensusMode::Permissioned => "iroha2-consensus::permissioned-sumeragi@v2",
+                SumeragiConsensusMode::Npos => "iroha2-consensus::npos-sumeragi@v2",
             };
-
-            let bls_domain = tx
-                .bls_domain
-                .clone()
-                .unwrap_or_else(|| default_bls_domain.to_string());
 
             let dm_params = iroha_data_model::block::consensus::ConsensusGenesisParams {
                 block_time_ms: sumeragi.block_time_ms(),
-                commit_time_ms: sumeragi.commit_time_ms(),
-                min_finality_ms: sumeragi.min_finality_ms(),
-                max_clock_drift_ms: sumeragi.max_clock_drift_ms(),
-                collectors_k: sumeragi.collectors_k(),
-                redundant_send_r: sumeragi.collectors_redundant_send_r(),
                 block_max_transactions: block.max_transactions().get(),
-                da_enabled: sumeragi.da_enabled(),
                 epoch_length_blocks,
-                bls_domain,
                 npos: resolved_npos.map(|npos| {
-                    let [
-                        timeout_propose_ms,
-                        timeout_prevote_ms,
-                        timeout_precommit_ms,
-                        timeout_commit_ms,
-                        timeout_da_ms,
-                        timeout_aggregator_ms,
-                    ] = first_release_npos_timeout_profile();
                     use iroha_data_model::block::consensus::NposGenesisParams;
                     NposGenesisParams {
-                        block_time_ms: sumeragi.block_time_ms(),
-                        timeout_propose_ms,
-                        timeout_prevote_ms,
-                        timeout_precommit_ms,
-                        timeout_commit_ms,
-                        timeout_da_ms,
-                        timeout_aggregator_ms,
-                        k_aggregators: npos.k_aggregators(),
-                        redundant_send_r: npos.redundant_send_r(),
                         epoch_seed: npos.epoch_seed(),
                         vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
                         vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
@@ -4295,21 +4135,9 @@ mod tests2 {
 
         fn build_manifest(chain: ChainId, seed_byte: u8) -> RawGenesisTransaction {
             let mut parameters = Parameters::default();
-            // Align the base timers with a deterministic set so the fingerprint depends on NPoS payload.
+            // Keep cadence fixed so only the NPoS election seed differs.
             parameters.set_parameter(DataModelParameter::Sumeragi(
                 SumeragiParameter::BlockTimeMs(1_000),
-            ));
-            parameters.set_parameter(DataModelParameter::Sumeragi(
-                SumeragiParameter::CommitTimeMs(2_000),
-            ));
-            parameters.set_parameter(DataModelParameter::Sumeragi(
-                SumeragiParameter::MaxClockDriftMs(250),
-            ));
-            parameters.set_parameter(DataModelParameter::Sumeragi(
-                SumeragiParameter::CollectorsK(3),
-            ));
-            parameters.set_parameter(DataModelParameter::Sumeragi(
-                SumeragiParameter::RedundantSendR(2),
             ));
             let npos = SumeragiNposParameters::default().with_epoch_seed([seed_byte; 32]);
             parameters.set_parameter(DataModelParameter::Custom(npos.into()));
@@ -4609,7 +4437,7 @@ impl RawGenesisTransaction {
             .map(|tx| GenesisTxBuilder {
                 parameters: tx
                     .parameters
-                    .map_or(Vec::new(), |p| parameters_with_staging(&p)),
+                    .map_or(Vec::new(), |p| live_genesis_parameters(&p)),
                 instructions: tx.instructions,
                 ivm_triggers: tx.ivm_triggers,
                 topology: tx.topology,
@@ -4771,38 +4599,11 @@ impl RawGenesisTransaction {
             crypto: _,
         } = manifest;
 
-        let has_retired_mode_staging = transactions.iter().any(|transaction| {
-            let structured = transaction.parameters.as_ref().is_some_and(|parameters| {
-                parameters.sumeragi().next_mode().is_some()
-                    || parameters.sumeragi().mode_activation_height().is_some()
-            });
-            structured
-                || transaction.instructions.iter().any(|instruction| {
-                    instruction
-                        .as_any()
-                        .downcast_ref::<SetParameter>()
-                        .is_some_and(|set_parameter| {
-                            matches!(
-                                set_parameter.inner(),
-                                Parameter::Sumeragi(
-                                    SumeragiParameter::NextMode(_)
-                                        | SumeragiParameter::ModeActivationHeight(_)
-                                )
-                            )
-                        })
-                })
-        });
-        if has_retired_mode_staging {
-            return Err(eyre!(
-                "Sumeragi v2 genesis rejects retired NextMode/ModeActivationHeight parameters; select one consensus_mode directly"
-            ));
-        }
-
         for tx in &mut transactions {
             tx.instructions
                 .retain(|instruction| !is_consensus_handshake_metadata_instruction(instruction));
             if let Some(parameters) = &mut tx.parameters {
-                let filtered_parameters = parameters_with_staging(parameters)
+                let filtered_parameters = live_genesis_parameters(parameters)
                     .into_iter()
                     .filter(|parameter| {
                         !matches!(
@@ -5632,7 +5433,10 @@ mod tests {
         isi::SetParameter,
         parameter::{
             Parameter,
-            system::{SumeragiConsensusMode, confidential_metadata, consensus_metadata},
+            system::{
+                SumeragiConsensusMode, SumeragiParameter, confidential_metadata,
+                consensus_metadata,
+            },
         },
         transaction::Executable,
     };
@@ -5802,6 +5606,91 @@ mod tests {
             obj.get("parameters").is_some(),
             "parameters must be present when provided"
         );
+    }
+
+    fn v2_npos_manifest_json_value() -> norito::json::Value {
+        let manifest = GenesisBuilder::new_without_executor(
+            ChainId::from("iroha:test:retired-genesis-fields"),
+            ".",
+        )
+        .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(1_000)))
+        .append_parameter(Parameter::Custom(
+            SumeragiNposParameters::default().into_custom_parameter(),
+        ))
+        .build_raw()
+        .with_consensus_mode(SumeragiConsensusMode::Npos)
+        .with_consensus_meta();
+        norito::json::value::to_value(&manifest).expect("serialize valid v2 manifest")
+    }
+
+    #[test]
+    fn json_rejects_every_retired_global_sumeragi_field() {
+        init_instruction_registry();
+        for field in [
+            "commit_time_ms",
+            "min_finality_ms",
+            "pacing_factor_bps",
+            "max_clock_drift_ms",
+            "collectors_k",
+            "collectors_redundant_send_r",
+            "da_enabled",
+            "next_mode",
+            "mode_activation_height",
+        ] {
+            let mut value = v2_npos_manifest_json_value();
+            let sumeragi = value
+                .get_mut("transactions")
+                .and_then(norito::json::Value::as_array_mut)
+                .and_then(|transactions| transactions.first_mut())
+                .and_then(|transaction| transaction.get_mut("parameters"))
+                .and_then(|parameters| parameters.get_mut("sumeragi"))
+                .and_then(norito::json::Value::as_object_mut)
+                .expect("structured Sumeragi parameters");
+            sumeragi.insert(field.to_owned(), norito::json::Value::Null);
+
+            let error = RawGenesisTransaction::from_json_value(value)
+                .expect_err("retired global Sumeragi field must fail closed");
+            assert!(
+                error.to_string().contains(field),
+                "unexpected error for {field}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_rejects_every_retired_npos_field() {
+        init_instruction_registry();
+        for field in [
+            "block_time_ms",
+            "k_aggregators",
+            "redundant_send_r",
+            "timeout_propose_ms",
+            "timeout_prevote_ms",
+            "timeout_precommit_ms",
+            "timeout_commit_ms",
+            "timeout_da_ms",
+            "timeout_aggregator_ms",
+        ] {
+            let mut value = v2_npos_manifest_json_value();
+            let payload = value
+                .get_mut("transactions")
+                .and_then(norito::json::Value::as_array_mut)
+                .and_then(|transactions| transactions.first_mut())
+                .and_then(|transaction| transaction.get_mut("parameters"))
+                .and_then(|parameters| parameters.get_mut("custom"))
+                .and_then(|custom| custom.get_mut(SumeragiNposParameters::PARAMETER_ID_STR))
+                .and_then(|custom| custom.get_mut("payload"))
+                .and_then(norito::json::Value::as_object_mut)
+                .expect("structured NPoS payload");
+            payload.insert(field.to_owned(), norito::json::Value::Null);
+
+            let error = RawGenesisTransaction::from_json_value(value)
+                .expect_err("retired NPoS field must fail closed");
+            assert!(
+                error.to_string().contains(field),
+                "unexpected error for {field}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -6840,18 +6729,16 @@ mod tests {
     }
 
     #[test]
-    fn build_raw_carries_forward_parameter_snapshots() -> Result<()> {
+    fn build_raw_carries_forward_v2_cadence_snapshots() -> Result<()> {
         use iroha_data_model::parameter::system::SumeragiParameter;
 
         let raw = GenesisBuilder::new_without_executor(
             ChainId::from("iroha:test:build-raw-cumulative"),
             ".",
         )
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(100)))
         .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(100)))
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(100)))
         .next_transaction()
-        .append_parameter(Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(667)))
+        .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(200)))
         .next_transaction()
         .append_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(333)))
         .build_raw()
@@ -6864,17 +6751,19 @@ mod tests {
             .parameters
             .as_ref()
             .expect("second transaction should carry cumulative params");
-        assert_eq!(tx1_params.sumeragi().block_time_ms(), 100);
-        assert_eq!(tx1_params.sumeragi().commit_time_ms(), 667);
+        assert_eq!(tx1_params.sumeragi().block_time_ms(), 200);
 
         let tx2_params = transactions[2]
             .parameters
             .as_ref()
             .expect("third transaction should carry cumulative params");
         assert_eq!(tx2_params.sumeragi().block_time_ms(), 333);
-        assert_eq!(tx2_params.sumeragi().commit_time_ms(), 667);
 
         let json = norito::json::to_json(&raw)?;
+        assert!(
+            !json.contains("commit_time_ms"),
+            "retired v1 timer must not be serialized"
+        );
         let decoded: RawGenesisTransaction = norito::json::from_str(&json)?;
         assert_eq!(
             decoded.transactions[2]
@@ -6882,8 +6771,8 @@ mod tests {
                 .as_ref()
                 .expect("decoded third transaction should carry params")
                 .sumeragi()
-                .commit_time_ms(),
-            667
+                .block_time_ms(),
+            333
         );
 
         Ok(())
@@ -6896,6 +6785,52 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/genesis.json");
         let result = RawGenesisTransaction::from_path(&genesis_path);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn shipped_manifests_are_canonical_sumeragi_v2() -> Result<()> {
+        init_instruction_registry();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for path in [
+            "defaults/genesis.json",
+            "defaults/nexus/genesis.json",
+            "defaults/kagami/iroha3-dev/genesis.json",
+            "defaults/kagami/iroha3-nexus/genesis.json",
+            "defaults/kagami/iroha3-taira/genesis.json",
+            "configs/soranexus/nexus/genesis.json",
+            "configs/soranexus/taira/genesis.json",
+        ] {
+            let manifest = RawGenesisTransaction::from_path(root.join(path))
+                .wrap_err_with(|| format!("parse shipped v2 manifest {path}"))?;
+            assert_eq!(manifest.wire_proto_versions(), &[2], "{path}");
+            manifest
+                .sumeragi_v2_context_parameters()
+                .ok_or_else(|| eyre!("{path} omitted signed sumeragi_v2 context"))?
+                .validate()
+                .map_err(|error| eyre!("{path} has invalid sumeragi_v2 context: {error}"))?;
+            assert_eq!(
+                manifest.consensus_fingerprint(),
+                manifest
+                    .clone()
+                    .with_consensus_meta()
+                    .consensus_fingerprint(),
+                "{path} has stale generated consensus metadata"
+            );
+        }
+
+        for path in [
+            "defaults/kagami/iroha3-taira/genesis.json",
+            "configs/soranexus/taira/genesis.json",
+        ] {
+            let manifest = RawGenesisTransaction::from_path(root.join(path))?;
+            assert_eq!(
+                manifest.chain_id().as_str(),
+                "fc56984b-2be7-431d-840e-21514d1883f0",
+                "{path} must target the fresh Taira chain"
+            );
+            assert_eq!(manifest.chain_discriminant(), 369, "{path}");
+        }
+        Ok(())
     }
 
     #[test]

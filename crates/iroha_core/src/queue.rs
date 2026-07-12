@@ -6036,7 +6036,7 @@ impl Queue {
     fn default_pressure_age_budget_ms() -> u64 {
         Self::pressure_age_budget_ms_from_block_time(
             iroha_data_model::parameter::system::SumeragiParameters::default()
-                .effective_block_time(),
+                .block_time(),
         )
     }
 

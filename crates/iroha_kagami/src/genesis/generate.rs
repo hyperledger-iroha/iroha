@@ -5,7 +5,6 @@ use std::{
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use color_eyre::eyre::WrapErr as _;
-use iroha_core::sumeragi::network_topology::redundant_send_r_from_len;
 use iroha_crypto::Algorithm;
 use iroha_data_model::{
     account::address::ChainDiscriminantGuard,
@@ -23,7 +22,6 @@ use iroha_executor_data_model::permission::{
 use iroha_genesis::{GenesisBuilder, ManifestCrypto, RawGenesisTransaction};
 use iroha_primitives::json::Json;
 use iroha_test_samples::{ALICE_ID, CARPENTER_ID, gen_account_in};
-use iroha_version::BuildLine;
 
 use crate::{
     Outcome, RunArgs,
@@ -38,7 +36,7 @@ use crate::{
 /// Generate a genesis configuration and standard-output in JSON format
 #[derive(Parser, Debug, Clone)]
 pub struct Args {
-    /// Optional profile: picks Iroha3 defaults for dev/taira/nexus (sets chain id, DA/RBC, collector knobs).
+    /// Optional profile selecting a chain id and signed Sumeragi v2 parameters.
     #[clap(long, value_enum, value_name = "PROFILE")]
     profile: Option<GenesisProfile>,
     /// Optional explicit chain id (overrides profile default).
@@ -67,18 +65,10 @@ pub struct Args {
     /// If omitted, a sensible default (1,680,000) is applied.
     #[clap(long, value_name = "U64")]
     ivm_gas_limit_per_block: Option<u64>,
-    /// Select the consensus mode snapshot to seed in the genesis parameters
-    /// (public dataspace requires NPoS; other Iroha3 dataspaces may use permissioned or NPoS;
-    /// Iroha2 defaults to permissioned).
+    /// Select the one consensus mode signed into the fresh genesis.
+    /// Public profiles require NPoS; generic networks default to permissioned.
     #[clap(long, value_enum, value_name = "MODE")]
     consensus_mode: Option<ConsensusModeArg>,
-    /// Optional future consensus mode to stage behind `--mode-activation-height`
-    /// (Iroha2 only; Iroha3 disallows staged cutovers).
-    #[clap(long, value_enum, value_name = "MODE")]
-    next_consensus_mode: Option<ConsensusModeArg>,
-    /// Optional: set the block height at which `next_mode` should activate (requires `--next-consensus-mode`).
-    #[clap(long, value_name = "HEIGHT")]
-    mode_activation_height: Option<u64>,
     /// Override cryptography snapshot fields in the generated manifest.
     #[clap(flatten)]
     crypto: CryptoArgs,
@@ -209,45 +199,14 @@ impl From<ConsensusModeArg> for SumeragiConsensusMode {
 struct ResolvedGenesisSettings {
     chain: ChainId,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     profile_vrf_seed: Option<[u8; 32]>,
     public_xor_asset_definition_id: Option<AssetDefinitionId>,
-}
-
-fn validate_consensus_cutover(
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
-) -> color_eyre::Result<()> {
-    match (next_consensus_mode, mode_activation_height) {
-        (Some(_), None) => {
-            return Err(color_eyre::eyre::eyre!(
-                "`--next-consensus-mode` requires `--mode-activation-height` to stage a cutover"
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(color_eyre::eyre::eyre!(
-                "`--mode-activation-height` requires `--next-consensus-mode` to stage a cutover"
-            ));
-        }
-        _ => {}
-    }
-
-    if let Some(height) = mode_activation_height
-        && height == 0
-    {
-        return Err(color_eyre::eyre::eyre!(
-            "`--mode-activation-height` must be greater than zero"
-        ));
-    }
-
-    Ok(())
 }
 
 fn apply_profile_overrides(
     profile: GenesisProfile,
     chain_id: Option<&ChainId>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     vrf_seed_override: Option<[u8; 32]>,
     xor_asset_definition_id: Option<&str>,
     ivm_gas_limit_per_block: Option<u64>,
@@ -268,12 +227,6 @@ fn apply_profile_overrides(
         ));
     }
 
-    if let Some(next) = next_consensus_mode {
-        return Err(color_eyre::eyre::eyre!(
-            "profile {profile:?} disallows staged cutovers; remove `--next-consensus-mode {next:?}`"
-        ));
-    }
-
     if let Some(gas_limit) = ivm_gas_limit_per_block
         && gas_limit != 1_680_000
     {
@@ -283,8 +236,7 @@ fn apply_profile_overrides(
     }
 
     let chain = defaults.chain_id.clone();
-    let wants_npos_seed = matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
+    let wants_npos_seed = matches!(consensus_mode, SumeragiConsensusMode::Npos);
     let profile_vrf_seed = if wants_npos_seed {
         Some(resolve_vrf_seed(profile, &chain, vrf_seed_override)?)
     } else {
@@ -294,7 +246,6 @@ fn apply_profile_overrides(
     Ok(ResolvedGenesisSettings {
         chain,
         consensus_mode,
-        next_consensus_mode,
         profile_vrf_seed,
         public_xor_asset_definition_id: resolve_public_xor_asset_definition_id(
             Some(profile),
@@ -309,7 +260,6 @@ fn resolve_profile_settings(
     chain_id: Option<&ChainId>,
     profile_defaults: Option<&ProfileDefaults>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     vrf_seed_override: Option<[u8; 32]>,
     xor_asset_definition_id: Option<&str>,
     ivm_gas_limit_per_block: Option<u64>,
@@ -319,7 +269,6 @@ fn resolve_profile_settings(
         .or_else(|| profile_defaults.map(|d| d.chain_id.clone()))
         .unwrap_or_else(|| ChainId::from("00000000-0000-0000-0000-000000000000"));
     let mut consensus_mode = consensus_mode;
-    let mut next_consensus_mode = next_consensus_mode;
     let mut public_xor_asset_definition_id = None;
     let profile_vrf_seed = if let Some(profile) = profile {
         let defaults = profile_defaults.expect("profile defaults available when profile is set");
@@ -327,7 +276,6 @@ fn resolve_profile_settings(
             profile,
             chain_id,
             consensus_mode,
-            next_consensus_mode,
             vrf_seed_override,
             xor_asset_definition_id,
             ivm_gas_limit_per_block,
@@ -335,7 +283,6 @@ fn resolve_profile_settings(
         )?;
         chain = overrides.chain;
         consensus_mode = overrides.consensus_mode;
-        next_consensus_mode = overrides.next_consensus_mode;
         public_xor_asset_definition_id = overrides.public_xor_asset_definition_id;
         overrides.profile_vrf_seed
     } else {
@@ -343,8 +290,7 @@ fn resolve_profile_settings(
     };
 
     if profile.is_none() {
-        let wants_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos)
-            || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
+        let wants_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos);
         public_xor_asset_definition_id =
             resolve_public_xor_asset_definition_id(profile, xor_asset_definition_id, wants_npos)?;
     }
@@ -352,24 +298,19 @@ fn resolve_profile_settings(
     Ok(ResolvedGenesisSettings {
         chain,
         consensus_mode,
-        next_consensus_mode,
         profile_vrf_seed,
         public_xor_asset_definition_id,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_genesis_for_mode(
     mode: Mode,
     builder: GenesisBuilder,
     genesis_public_key: &PublicKey,
     ivm_gas_limit_per_block: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
     profile_defaults: Option<&ProfileDefaults>,
     resolved_vrf_seed: Option<[u8; 32]>,
-    build_line: BuildLine,
 ) -> color_eyre::Result<RawGenesisTransaction> {
     let genesis = match mode {
         Mode::Default => generate_default(
@@ -377,11 +318,8 @@ fn build_genesis_for_mode(
             genesis_public_key,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             profile_defaults,
             resolved_vrf_seed,
-            build_line,
         ),
         Mode::Synthetic {
             domains,
@@ -392,31 +330,22 @@ fn build_genesis_for_mode(
             genesis_public_key,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             domains,
             accounts_per_domain,
             asset_definitions_per_domain,
             profile_defaults,
             resolved_vrf_seed,
-            build_line,
         ),
     }?;
 
-    Ok(apply_npos_crypto_overrides(
-        genesis,
-        consensus_mode,
-        next_consensus_mode,
-    ))
+    Ok(apply_npos_crypto_overrides(genesis, consensus_mode))
 }
 
 fn apply_npos_crypto_overrides(
     genesis: RawGenesisTransaction,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
 ) -> RawGenesisTransaction {
-    let npos_bootstrap = matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
+    let npos_bootstrap = matches!(consensus_mode, SumeragiConsensusMode::Npos);
     if !npos_bootstrap {
         return genesis;
     }
@@ -533,19 +462,14 @@ fn format_profile_summary(
     resolved_vrf_seed: Option<[u8; 32]>,
 ) -> String {
     let summary_fingerprint = genesis.consensus_fingerprint().unwrap_or("n/a");
-    let collectors_k = profile_defaults.map_or(0, |d| d.collectors_k);
-    let collectors_r = profile_defaults.map_or(0, |d| d.collectors_redundant_send_r);
     let vrf_seed_hex = resolved_vrf_seed.map_or_else(|| "n/a".to_string(), hex::encode_upper);
     let params = genesis.effective_parameters();
-    let sumeragi = params.sumeragi();
-    let da_enabled = sumeragi.da_enabled();
     format!(
-        "kagami profile summary: profile={:?} chain_id={} da_enabled={} collectors_k={} redundant_send_r={} vrf_seed={} consensus_fingerprint={} kagami_version={}",
+        "kagami profile summary: profile={:?} chain_id={} block_cadence_ms={} round_timeout_ms={} da=mandatory vrf_seed={} consensus_fingerprint={} kagami_version={}",
         profile,
         summary_chain,
-        da_enabled,
-        collectors_k,
-        collectors_r,
+        params.sumeragi().block_time_ms(),
+        iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS,
         vrf_seed_hex,
         summary_fingerprint,
         env!("CARGO_PKG_VERSION")
@@ -555,12 +479,8 @@ fn format_profile_summary(
 fn validate_vrf_seed_usage(
     resolved_vrf_seed: Option<[u8; 32]>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
 ) -> color_eyre::Result<()> {
-    if resolved_vrf_seed.is_some()
-        && !matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        && !matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos))
-    {
+    if resolved_vrf_seed.is_some() && !matches!(consensus_mode, SumeragiConsensusMode::Npos) {
         return Err(color_eyre::eyre::eyre!(
             "`--vrf-seed-hex` applies only to NPoS consensus manifests"
         ));
@@ -576,10 +496,8 @@ pub enum ConsensusPolicy {
     PublicDataspace,
 }
 
-pub fn validate_consensus_mode_for_line(
-    build_line: BuildLine,
+pub fn validate_consensus_mode(
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     policy: ConsensusPolicy,
 ) -> color_eyre::Result<()> {
     if matches!(policy, ConsensusPolicy::PublicDataspace)
@@ -587,11 +505,6 @@ pub fn validate_consensus_mode_for_line(
     {
         return Err(color_eyre::eyre::eyre!(
             "public dataspace requires `--consensus-mode npos` (permissioned is private-only)"
-        ));
-    }
-    if build_line.is_iroha3() && next_consensus_mode.is_some() {
-        return Err(color_eyre::eyre::eyre!(
-            "Iroha3 does not support staged consensus cutovers; drop `--next-consensus-mode`"
         ));
     }
     Ok(())
@@ -611,8 +524,6 @@ impl<T: Write> RunArgs<T> for Args {
             mode,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             crypto,
         } = self;
 
@@ -629,26 +540,10 @@ impl<T: Write> RunArgs<T> for Args {
             .transpose()
             .wrap_err("invalid --vrf-seed-hex")?;
 
-        let profile_is_some = profile.is_some();
-        let build_line = if profile_is_some {
-            BuildLine::Iroha3
-        } else {
-            build_line_from_env()
-        };
-
-        let consensus_mode = consensus_mode.map_or_else(
-            || {
-                if build_line.is_iroha3() {
-                    SumeragiConsensusMode::Npos
-                } else {
-                    SumeragiConsensusMode::Permissioned
-                }
-            },
+        let consensus_mode = consensus_mode.map_or(
+            SumeragiConsensusMode::Permissioned,
             SumeragiConsensusMode::from,
         );
-        let next_consensus_mode = next_consensus_mode.map(SumeragiConsensusMode::from);
-
-        validate_consensus_cutover(next_consensus_mode, mode_activation_height)?;
 
         let crypto = crypto.into_manifest_crypto()?;
 
@@ -657,31 +552,24 @@ impl<T: Write> RunArgs<T> for Args {
             chain_id.as_ref(),
             profile_defaults.as_ref(),
             consensus_mode,
-            next_consensus_mode,
             vrf_seed_override,
             xor_asset_definition_id.as_deref(),
             ivm_gas_limit_per_block,
         )?;
         let chain = resolved.chain;
         let consensus_mode = resolved.consensus_mode;
-        let next_consensus_mode = resolved.next_consensus_mode;
         let profile_vrf_seed = resolved.profile_vrf_seed;
         let public_xor_asset_definition_id = resolved.public_xor_asset_definition_id;
 
         let resolved_vrf_seed = profile_vrf_seed.or(vrf_seed_override);
-        validate_vrf_seed_usage(resolved_vrf_seed, consensus_mode, next_consensus_mode)?;
+        validate_vrf_seed_usage(resolved_vrf_seed, consensus_mode)?;
 
         let summary_chain = chain.clone();
         let consensus_policy = match profile {
             Some(profile) if profile_requires_npos(profile) => ConsensusPolicy::PublicDataspace,
             _ => ConsensusPolicy::Any,
         };
-        validate_consensus_mode_for_line(
-            build_line,
-            consensus_mode,
-            next_consensus_mode,
-            consensus_policy,
-        )?;
+        validate_consensus_mode(consensus_mode, consensus_policy)?;
         let builder = match executor {
             Some(path) => GenesisBuilder::new(chain, path, ivm_dir),
             None => GenesisBuilder::new_without_executor(chain, ivm_dir),
@@ -693,11 +581,8 @@ impl<T: Write> RunArgs<T> for Args {
             &genesis_public_key,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             profile_defaults.as_ref(),
             resolved_vrf_seed,
-            build_line,
         )?;
         if let Some(asset_definition_id) = public_xor_asset_definition_id.as_ref() {
             genesis = append_public_xor_binding(genesis, asset_definition_id)?;
@@ -732,11 +617,8 @@ pub fn generate_default(
     genesis_public_key: &PublicKey,
     ivm_gas_limit_per_block: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
     profile_defaults: Option<&ProfileDefaults>,
     profile_vrf_seed: Option<[u8; 32]>,
-    da_rbc_line: BuildLine,
 ) -> color_eyre::Result<RawGenesisTransaction> {
     let genesis_account_id = AccountId::new(genesis_public_key.clone());
     let meta = Metadata::default();
@@ -797,24 +679,9 @@ pub fn generate_default(
     );
 
     let mut parameters = Parameters::default();
-    if let Some(defaults) = profile_defaults {
-        parameters.sumeragi.block_time_ms = defaults.block_cadence_ms;
-        parameters.sumeragi.commit_time_ms = parameters
-            .sumeragi
-            .commit_time_ms
-            .max(defaults.block_cadence_ms);
-        parameters.sumeragi.collectors_k = defaults.collectors_k;
-        parameters.sumeragi.collectors_redundant_send_r = defaults.collectors_redundant_send_r;
-    }
-    apply_da_rbc_policy_for_line(&mut parameters, da_rbc_line);
-    let active_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos);
-    let wants_npos_defaults =
-        active_npos || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
-    if wants_npos_defaults {
-        if profile_defaults.is_none() {
-            parameters.sumeragi.collectors_k = 3;
-            parameters.sumeragi.collectors_redundant_send_r = redundant_send_r_from_len(4);
-        }
+    parameters.sumeragi.block_time_ms =
+        profile_defaults.map_or(1_000, |defaults| defaults.block_cadence_ms);
+    if matches!(consensus_mode, SumeragiConsensusMode::Npos) {
         let defaults = profile_vrf_seed.map_or_else(SumeragiNposParameters::default, |seed| {
             SumeragiNposParameters::default().with_epoch_seed(seed)
         });
@@ -830,17 +697,15 @@ pub fn generate_default(
     }
     // Persist overrides via structured parameters so manifests stay canonical.
     builder = builder.append_parameter(Parameter::Custom(gas_param));
-    if let Some(mode) = next_consensus_mode {
-        builder = builder.append_parameter(Parameter::Sumeragi(SumeragiParameter::NextMode(mode)));
-    }
-    if let (Some(height), Some(_)) = (mode_activation_height, next_consensus_mode) {
-        builder = builder.append_parameter(Parameter::Sumeragi(
-            SumeragiParameter::ModeActivationHeight(height),
-        ));
-    }
+    let (offline_note_vk_id, offline_note_vk_record) = offline_note_verifier_registration()?;
     builder = builder
         .next_transaction()
-        .append_instruction(grant_permission_to_manage_verifying_keys);
+        .append_instruction(grant_permission_to_manage_verifying_keys)
+        .next_transaction()
+        .append_instruction(verifying_keys::RegisterVerifyingKey {
+            id: offline_note_vk_id,
+            record: offline_note_vk_record,
+        });
 
     // Use transaction-oriented API: separate initial registrations from
     // subsequent state updates.
@@ -877,14 +742,11 @@ mod da_tests {
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            None,
-            None,
             0,
             0,
             0,
             None,
             None,
-            BuildLine::Iroha3,
         )
         .expect("generate synthetic genesis manifest");
 
@@ -907,33 +769,128 @@ mod da_tests {
     }
 
     #[test]
-    fn default_genesis_includes_activation_height_when_requested() {
-        let builder =
-            GenesisBuilder::new_without_executor(ChainId::from("mode-cutover"), PathBuf::from("."));
+    fn default_genesis_registers_offline_note_verifier() -> color_eyre::Result<()> {
+        let builder = GenesisBuilder::new_without_executor(
+            ChainId::from("offline-note-genesis"),
+            PathBuf::from("."),
+        );
         let manifest = generate_default(
             builder,
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            Some(SumeragiConsensusMode::Npos),
-            Some(5),
             None,
             None,
-            BuildLine::Iroha3,
-        )
-        .expect("generate default genesis manifest");
+        )?;
 
-        let params = manifest.effective_parameters();
+        let offline_vk_id = VerifyingKeyId::new(
+            iroha_core::zk::ZK_BACKEND_HALO2_IPA,
+            iroha_core::zk::OFFLINE_NOTE_RECURSIVE_CIRCUIT_ID,
+        );
+        let register = manifest
+            .instructions()
+            .filter_map(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<verifying_keys::RegisterVerifyingKey>()
+            })
+            .find(|register| register.id == offline_vk_id)
+            .expect("default genesis must register the Offline verifier");
+        assert!(register.record.is_active());
+        assert_eq!(register.record.namespace, OFFLINE_NOTE_VK_NAMESPACE);
         assert_eq!(
-            params.sumeragi().next_mode(),
-            Some(SumeragiConsensusMode::Npos),
-            "genesis should set next_mode"
+            register.record.public_inputs_schema_hash,
+            iroha_data_model::offline::offline_note_recursive_public_inputs_schema_hash()
         );
         assert_eq!(
-            params.sumeragi().mode_activation_height(),
-            Some(5),
-            "genesis should include mode_activation_height when requested"
+            register.record.key.as_ref().map(|key| key.backend.as_str()),
+            Some(iroha_core::zk::ZK_BACKEND_HALO2_IPA)
         );
+
+        let expected_vk_set_hash =
+            iroha_genesis::compute_genesis_vk_set_hash(manifest.instructions())?
+                .expect("verifier registry hash should be populated");
+        let batches = manifest.parse()?;
+        let declared_vk_set_hash = batches
+            .into_iter()
+            .flatten()
+            .find_map(|instruction| {
+                let set_parameter = instruction.as_any().downcast_ref::<SetParameter>()?;
+                let Parameter::Custom(custom) = set_parameter.inner() else {
+                    return None;
+                };
+                if custom.id()
+                    != &iroha_data_model::parameter::system::confidential_metadata::registry_root_id()
+                {
+                    return None;
+                }
+                let value: norito::json::Value =
+                    custom.payload().try_into_any_norito().ok()?;
+                let Some(norito::json::Value::String(hash)) = value.get("vk_set_hash") else {
+                    return None;
+                };
+                Some(hash.clone())
+            })
+            .expect("confidential registry root must declare the generated VK set hash");
+        assert_eq!(
+            declared_vk_set_hash,
+            format!("0x{}", hex::encode(expected_vk_set_hash))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn default_genesis_grants_verifying_key_permission_before_registration()
+    -> color_eyre::Result<()> {
+        let builder = GenesisBuilder::new_without_executor(
+            ChainId::from("offline-note-permission-order"),
+            PathBuf::from("."),
+        );
+        let manifest = generate_default(
+            builder,
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
+            None,
+            SumeragiConsensusMode::Permissioned,
+            None,
+            None,
+        )?;
+        let genesis_account_id =
+            AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
+        let batches = manifest.parse()?;
+        let grant_batch = batches
+            .iter()
+            .position(|batch| {
+                batch.iter().any(|instruction| {
+                    let Some(GrantBox::Permission(grant)) =
+                        instruction.as_any().downcast_ref::<GrantBox>()
+                    else {
+                        return false;
+                    };
+                    let permission_name: &str = grant.object().name();
+                    grant.destination() == &genesis_account_id
+                        && permission_name == "CanManageVerifyingKeys"
+                })
+            })
+            .expect("default genesis must grant verifying-key management");
+        let registration_batch = batches
+            .iter()
+            .position(|batch| {
+                batch.iter().any(|instruction| {
+                    instruction
+                        .as_any()
+                        .downcast_ref::<verifying_keys::RegisterVerifyingKey>()
+                        .is_some()
+                })
+            })
+            .expect("default genesis must register an offline-note verifier");
+
+        assert!(
+            grant_batch < registration_batch,
+            "verifying-key management grant must commit before verifier registration"
+        );
+
+        Ok(())
     }
 
     #[test]
@@ -947,11 +904,8 @@ mod da_tests {
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            None,
-            None,
             Some(&defaults),
             Some(seed),
-            BuildLine::Iroha3,
         )
         .expect("generate genesis with profile seed");
 
@@ -966,7 +920,7 @@ mod da_tests {
     }
 
     #[test]
-    fn profile_collectors_and_da_are_applied() {
+    fn profile_uses_only_v2_consensus_surface() {
         let defaults = profile_defaults(GenesisProfile::Iroha3Nexus);
         let builder =
             GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
@@ -976,21 +930,31 @@ mod da_tests {
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            None,
-            None,
             Some(&defaults),
             Some(seed),
-            BuildLine::Iroha3,
         )
         .expect("generate profile manifest");
 
         let params = manifest.effective_parameters();
-        assert_eq!(params.sumeragi().collectors_k(), defaults.collectors_k);
-        assert_eq!(
-            params.sumeragi().collectors_redundant_send_r(),
-            defaults.collectors_redundant_send_r
-        );
-        assert!(params.sumeragi().da_enabled());
+        assert_eq!(params.sumeragi().block_time_ms(), 1_000);
+        manifest
+            .sumeragi_v2_context_parameters()
+            .expect("signed v2 context")
+            .validate()
+            .expect("mandatory DA layout");
+        let json = norito::json::to_json(&manifest).expect("serialize manifest");
+        for retired in [
+            "commit_time_ms",
+            "min_finality_ms",
+            "max_clock_drift_ms",
+            "collectors_k",
+            "collectors_redundant_send_r",
+            "da_enabled",
+            "next_mode",
+            "mode_activation_height",
+        ] {
+            assert!(!json.contains(retired), "retired field leaked: {retired}");
+        }
 
         let gas_param_id = CustomParameterId::new("ivm_gas_limit_per_block".parse().unwrap());
         let gas_param = params
@@ -1014,17 +978,17 @@ mod da_tests {
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            None,
-            None,
             Some(&defaults),
             Some([7_u8; 32]),
-            BuildLine::Iroha3,
         )
         .expect("generate Taira profile");
 
         let params = manifest.effective_parameters();
         assert_eq!(params.sumeragi().block_time_ms(), 1_000);
-        assert_eq!(params.sumeragi().commit_time_ms(), 1_000);
+        assert_eq!(
+            iroha_config::parameters::defaults::sumeragi::ROUND_TIMEOUT_MS,
+            10_000
+        );
     }
 }
 
@@ -1053,8 +1017,6 @@ mod profile_cli_tests {
             mode: None,
             ivm_gas_limit_per_block: None,
             consensus_mode: Some(ConsensusModeArg::Npos),
-            next_consensus_mode: None,
-            mode_activation_height: None,
             crypto: CryptoArgs::default(),
         }
     }
@@ -1085,28 +1047,17 @@ mod profile_cli_tests {
     }
 
     #[test]
-    fn profile_rejects_permissioned_mode() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Nexus);
-        args.consensus_mode = Some(ConsensusModeArg::Permissioned);
+    fn public_profiles_reject_permissioned_mode() {
+        for profile in [GenesisProfile::Iroha3Taira, GenesisProfile::Iroha3Nexus] {
+            let mut args = base_profile_args(profile);
+            args.consensus_mode = Some(ConsensusModeArg::Permissioned);
 
-        let err = run_and_parse(args).expect_err("public dataspace should demand NPoS");
-        assert!(
-            err.to_string().contains("public dataspace"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn profile_rejects_staged_cutover() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.next_consensus_mode = Some(ConsensusModeArg::Npos);
-        args.mode_activation_height = Some(10);
-
-        let err = run_and_parse(args).expect_err("staged cutover should be rejected");
-        assert!(
-            err.to_string().contains("disallows staged cutovers"),
-            "unexpected error: {err}"
-        );
+            let err = run_and_parse(args).expect_err("public network should demand NPoS");
+            assert!(
+                err.to_string().contains("public dataspace"),
+                "unexpected error for {profile:?}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1163,14 +1114,16 @@ mod profile_cli_tests {
     }
 
     #[test]
-    fn defaults_to_npos_on_iroha3_build_line() {
+    fn generic_genesis_defaults_to_permissioned() {
         let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
         args.profile = None;
         args.consensus_mode = None;
-        args.next_consensus_mode = None;
 
         let manifest = run_and_parse(args).expect("default should build");
-        assert_eq!(manifest.consensus_mode(), Some(SumeragiConsensusMode::Npos));
+        assert_eq!(
+            manifest.consensus_mode(),
+            Some(SumeragiConsensusMode::Permissioned)
+        );
     }
 
     #[test]
@@ -1320,36 +1273,6 @@ mod helper_tests {
     use super::*;
 
     #[test]
-    fn validate_consensus_cutover_rejects_missing_pairs() {
-        let err = validate_consensus_cutover(Some(SumeragiConsensusMode::Npos), None)
-            .expect_err("cutover should require activation height");
-        assert!(
-            err.to_string().contains("`--mode-activation-height`"),
-            "unexpected error: {err}"
-        );
-
-        let err = validate_consensus_cutover(None, Some(10))
-            .expect_err("activation height should require next mode");
-        assert!(
-            err.to_string().contains("`--next-consensus-mode`"),
-            "unexpected error: {err}"
-        );
-
-        let err = validate_consensus_cutover(Some(SumeragiConsensusMode::Npos), Some(0))
-            .expect_err("activation height should reject zero");
-        assert!(
-            err.to_string().contains("must be greater than zero"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_consensus_cutover_accepts_valid_inputs() {
-        assert!(validate_consensus_cutover(None, None).is_ok());
-        assert!(validate_consensus_cutover(Some(SumeragiConsensusMode::Npos), Some(7)).is_ok());
-    }
-
-    #[test]
     fn apply_profile_overrides_rejects_chain_mismatch() {
         let profile = GenesisProfile::Iroha3Dev;
         let defaults = profile_defaults(profile);
@@ -1357,7 +1280,6 @@ mod helper_tests {
             profile,
             Some(&ChainId::from("other-chain")),
             SumeragiConsensusMode::Npos,
-            None,
             None,
             None,
             None,
@@ -1381,14 +1303,12 @@ mod helper_tests {
             None,
             None,
             None,
-            None,
             &defaults,
         )
         .expect("profile overrides should succeed");
 
         assert_eq!(overrides.chain, defaults.chain_id);
         assert_eq!(overrides.consensus_mode, SumeragiConsensusMode::Npos);
-        assert!(overrides.next_consensus_mode.is_none());
         let expected_seed =
             resolve_vrf_seed(profile, &defaults.chain_id, None).expect("resolve seed");
         assert_eq!(overrides.profile_vrf_seed, Some(expected_seed));
@@ -1402,7 +1322,6 @@ mod helper_tests {
             profile,
             None,
             SumeragiConsensusMode::Permissioned,
-            None,
             None,
             None,
             None,
@@ -1429,13 +1348,11 @@ mod helper_tests {
             None,
             None,
             None,
-            None,
         )
         .expect("settings should resolve");
 
         assert_eq!(resolved.chain, chain_id);
         assert_eq!(resolved.consensus_mode, SumeragiConsensusMode::Permissioned);
-        assert!(resolved.next_consensus_mode.is_none());
         assert!(resolved.profile_vrf_seed.is_none());
     }
 
@@ -1451,13 +1368,11 @@ mod helper_tests {
             None,
             None,
             None,
-            None,
         )
         .expect("profile settings should resolve");
 
         assert_eq!(resolved.chain, defaults.chain_id);
         assert_eq!(resolved.consensus_mode, SumeragiConsensusMode::Npos);
-        assert!(resolved.next_consensus_mode.is_none());
         assert!(resolved.profile_vrf_seed.is_some());
     }
 
@@ -1473,13 +1388,11 @@ mod helper_tests {
             None,
             None,
             None,
-            None,
         )
         .expect("permissioned profile settings should resolve");
 
         assert_eq!(resolved.chain, defaults.chain_id);
         assert_eq!(resolved.consensus_mode, SumeragiConsensusMode::Permissioned);
-        assert!(resolved.next_consensus_mode.is_none());
         assert!(resolved.profile_vrf_seed.is_none());
     }
 
@@ -1495,9 +1408,6 @@ mod helper_tests {
             SumeragiConsensusMode::Permissioned,
             None,
             None,
-            None,
-            None,
-            BuildLine::Iroha3,
         )
         .expect("default manifest should build");
         assert_eq!(
@@ -1518,9 +1428,6 @@ mod helper_tests {
             SumeragiConsensusMode::Permissioned,
             None,
             None,
-            None,
-            None,
-            BuildLine::Iroha3,
         )
         .expect("synthetic manifest should build");
         assert_eq!(
@@ -1543,9 +1450,6 @@ mod helper_tests {
             SumeragiConsensusMode::Npos,
             None,
             None,
-            None,
-            None,
-            BuildLine::Iroha3,
         )
         .expect("npos manifest should build");
 
@@ -1580,11 +1484,8 @@ mod helper_tests {
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            None,
-            None,
             Some(&defaults),
             None,
-            BuildLine::Iroha3,
         )
         .expect("manifest should build");
         let seed = [0xAB; 32];
@@ -1597,18 +1498,17 @@ mod helper_tests {
         );
         assert!(summary.contains("profile=Iroha3Dev"));
         assert!(summary.contains("chain_id=iroha3-dev.local"));
-        assert!(summary.contains("da_enabled=true"));
-        assert!(summary.contains("collectors_k=1"));
-        assert!(summary.contains("redundant_send_r=1"));
+        assert!(summary.contains("block_cadence_ms=1000"));
+        assert!(summary.contains("round_timeout_ms=10000"));
+        assert!(summary.contains("da=mandatory"));
         let seed_hex = hex::encode_upper(seed);
         assert!(summary.contains(&format!("vrf_seed={seed_hex}")));
     }
 
     #[test]
     fn validate_vrf_seed_usage_rejects_permissioned() {
-        let err =
-            validate_vrf_seed_usage(Some([1u8; 32]), SumeragiConsensusMode::Permissioned, None)
-                .expect_err("permissioned mode should reject vrf seed");
+        let err = validate_vrf_seed_usage(Some([1u8; 32]), SumeragiConsensusMode::Permissioned)
+            .expect_err("permissioned mode should reject vrf seed");
         assert!(
             err.to_string().contains("vrf-seed-hex"),
             "unexpected error: {err}"
@@ -1617,30 +1517,21 @@ mod helper_tests {
 
     #[test]
     fn validate_vrf_seed_usage_allows_npos() {
+        assert!(validate_vrf_seed_usage(Some([2u8; 32]), SumeragiConsensusMode::Npos).is_ok());
+    }
+
+    #[test]
+    fn validate_consensus_mode_allows_permissioned_without_public_policy() {
         assert!(
-            validate_vrf_seed_usage(Some([2u8; 32]), SumeragiConsensusMode::Npos, None).is_ok()
+            validate_consensus_mode(SumeragiConsensusMode::Permissioned, ConsensusPolicy::Any)
+                .is_ok()
         );
     }
 
     #[test]
-    fn validate_consensus_mode_for_line_allows_permissioned_on_iroha3_without_policy() {
-        assert!(
-            validate_consensus_mode_for_line(
-                BuildLine::Iroha3,
-                SumeragiConsensusMode::Permissioned,
-                None,
-                ConsensusPolicy::Any
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn validate_consensus_mode_for_line_requires_npos_for_public_dataspace() {
-        let err = validate_consensus_mode_for_line(
-            BuildLine::Iroha3,
+    fn validate_consensus_mode_requires_npos_for_public_dataspace() {
+        let err = validate_consensus_mode(
             SumeragiConsensusMode::Permissioned,
-            None,
             ConsensusPolicy::PublicDataspace,
         )
         .expect_err("public dataspace should require npos");
@@ -1651,27 +1542,10 @@ mod helper_tests {
     }
 
     #[test]
-    fn validate_consensus_mode_for_line_rejects_staged_cutover_on_iroha3() {
-        let err = validate_consensus_mode_for_line(
-            BuildLine::Iroha3,
-            SumeragiConsensusMode::Npos,
-            Some(SumeragiConsensusMode::Npos),
-            ConsensusPolicy::Any,
-        )
-        .expect_err("iroha3 should reject staged cutover");
+    fn validate_consensus_mode_allows_npos_for_public_dataspace() {
         assert!(
-            err.to_string().contains("staged consensus cutovers"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_consensus_mode_for_line_allows_npos_on_iroha3() {
-        assert!(
-            validate_consensus_mode_for_line(
-                BuildLine::Iroha3,
+            validate_consensus_mode(
                 SumeragiConsensusMode::Npos,
-                None,
                 ConsensusPolicy::PublicDataspace
             )
             .is_ok()
@@ -1679,20 +1553,16 @@ mod helper_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn generate_synthetic(
     builder: GenesisBuilder,
     genesis_public_key: &PublicKey,
     ivm_gas_limit_per_block: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
     domains: u64,
     accounts_per_domain: u64,
     asset_definitions_per_domain: u64,
     profile_defaults: Option<&ProfileDefaults>,
     profile_vrf_seed: Option<[u8; 32]>,
-    da_rbc_line: BuildLine,
 ) -> color_eyre::Result<RawGenesisTransaction> {
     // Synthetic genesis extends the default one with additional transactions
     // describing synthetic domains and assets.
@@ -1701,11 +1571,8 @@ fn generate_synthetic(
         genesis_public_key,
         ivm_gas_limit_per_block,
         consensus_mode,
-        next_consensus_mode,
-        mode_activation_height,
         profile_defaults,
         profile_vrf_seed,
-        da_rbc_line,
     )?;
     let mut builder = default_genesis.into_builder().next_transaction();
 
@@ -1744,26 +1611,6 @@ fn generate_synthetic(
     Ok(manifest.with_consensus_meta())
 }
 
-/// Resolve the build line from the binary name or `IROHA_BUILD_LINE` override.
-pub fn build_line_from_env() -> BuildLine {
-    const OVERRIDE_ENV: &str = "IROHA_BUILD_LINE";
-    if let Ok(val) = std::env::var(OVERRIDE_ENV) {
-        match val.to_ascii_lowercase().as_str() {
-            "iroha2" | "i2" | "2" => return BuildLine::Iroha2,
-            "iroha3" | "i3" | "3" => return BuildLine::Iroha3,
-            other => eprintln!(
-                "warning: {OVERRIDE_ENV}={other} is not a valid build line (expected iroha2/iroha3); falling back to binary name"
-            ),
-        }
-    }
-    BuildLine::from_bin_name(env!("CARGO_BIN_NAME"))
-}
-
-#[allow(dead_code)]
-fn apply_da_rbc_policy_for_line(params: &mut Parameters, line: BuildLine) {
-    params.sumeragi.da_enabled = line.is_iroha3();
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::BufWriter;
@@ -1774,39 +1621,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn da_rbc_policy_tracks_build_line() {
-        let mut params = Parameters::default();
-        apply_da_rbc_policy_for_line(&mut params, BuildLine::Iroha3);
-        assert!(params.sumeragi.da_enabled);
-
-        let mut params_i2 = Parameters::default();
-        params_i2.sumeragi.da_enabled = true;
-        apply_da_rbc_policy_for_line(&mut params_i2, BuildLine::Iroha2);
-        assert!(!params_i2.sumeragi.da_enabled);
-    }
-
-    #[test]
-    fn profile_defaults_assign_chain_and_collectors() {
+    fn profile_defaults_assign_chain_and_cadence() {
         let dev = profile_defaults(GenesisProfile::Iroha3Dev);
         assert_eq!(dev.chain_id, ChainId::from("iroha3-dev.local"));
         assert_eq!(dev.chain_discriminant, None);
-        assert_eq!(dev.block_cadence_ms, 100);
-        assert_eq!(dev.collectors_k, 1);
-        assert_eq!(dev.collectors_redundant_send_r, 1);
+        assert_eq!(dev.block_cadence_ms, 1_000);
 
         let taira = profile_defaults(GenesisProfile::Iroha3Taira);
-        assert_eq!(taira.chain_id, ChainId::from("iroha3-taira"));
+        assert_eq!(
+            taira.chain_id,
+            ChainId::from(crate::genesis::TAIRA_CHAIN_ID)
+        );
         assert_eq!(taira.chain_discriminant, Some(369));
         assert_eq!(taira.block_cadence_ms, 1_000);
-        assert_eq!(taira.collectors_k, 3);
-        assert_eq!(taira.collectors_redundant_send_r, 3);
 
         let nexus = profile_defaults(GenesisProfile::Iroha3Nexus);
         assert_eq!(nexus.chain_id, ChainId::from("iroha3-nexus"));
         assert_eq!(nexus.chain_discriminant, Some(753));
-        assert_eq!(nexus.block_cadence_ms, 100);
-        assert_eq!(nexus.collectors_k, 5);
-        assert_eq!(nexus.collectors_redundant_send_r, 3);
+        assert_eq!(nexus.block_cadence_ms, 1_000);
     }
 
     #[test]
@@ -1823,8 +1655,6 @@ mod tests {
             mode: None,
             ivm_gas_limit_per_block: None,
             consensus_mode: Some(ConsensusModeArg::Permissioned),
-            next_consensus_mode: None,
-            mode_activation_height: None,
             crypto: CryptoArgs::default(),
         }
         .run(&mut output)

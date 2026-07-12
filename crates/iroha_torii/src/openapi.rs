@@ -14555,16 +14555,21 @@ fn openapi_schemas() -> Map {
                 "chain_height": { "type": "integer", "format": "uint64", "minimum": 0 },
                 "sumeragi": {
                     "type": "object",
-                    "required": ["block_time_ms", "commit_time_ms", "stall_threshold_ms"],
+                    "required": ["block_time_ms", "round_timeout_ms", "stall_threshold_ms"],
                     "additionalProperties": false,
                     "properties": {
                         "block_time_ms": { "type": "integer", "format": "uint64", "minimum": 0 },
-                        "commit_time_ms": { "type": "integer", "format": "uint64", "minimum": 0 },
+                        "round_timeout_ms": {
+                            "type": "integer",
+                            "format": "uint64",
+                            "minimum": 1,
+                            "description": "Constant Sumeragi v2 round timeout selected by genesis."
+                        },
                         "stall_threshold_ms": {
                             "type": "integer",
                             "format": "uint64",
                             "minimum": 1,
-                            "description": "Effective Sumeragi commit-quorum timeout used before clients classify queued transactions as stalled."
+                            "description": "Sumeragi v2 round timeout used before clients classify queued transactions as stalled."
                         }
                     }
                 },

@@ -28,8 +28,6 @@ pub use iroha_data_model::block::consensus::{
     RbcInitRequest, RbcReady, RbcReadySignature, Reconfig, RoundId, ValidatorIndex, ValidatorSetId,
     View, VrfCommit, VrfReveal, default_chain_order_hash,
 };
-use norito::codec::Encode;
-
 /// Live consensus protocol revision. Legacy v1 types above are archival only.
 pub const PROTO_VERSION: u32 = iroha_data_model::block::consensus_v2::PROTOCOL_VERSION as u32;
 /// Permissioned Sumeragi v2 handshake and signing-domain tag.
@@ -162,33 +160,6 @@ pub fn consensus_domain(
     out
 }
 
-/// Deterministic computation of the consensus fingerprint required by genesis.
-/// `blake2b32(MODE_TAG || canonical_json(consensus_params) || bls_domain || proto_versions || chain_id)`
-pub fn compute_consensus_fingerprint(
-    chain_id: &ChainId,
-    consensus_params_json: &str,
-    bls_domain: &str,
-    proto_versions: &[u32],
-    mode_tag: &str,
-) -> [u8; 32] {
-    use iroha_crypto::blake2::{Blake2b512, Digest as _};
-    let mut hasher = Blake2b512::new();
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, mode_tag.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, consensus_params_json.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, bls_domain.as_bytes());
-    for v in proto_versions {
-        iroha_crypto::blake2::digest::Update::update(&mut hasher, &v.to_be_bytes());
-    }
-    iroha_crypto::blake2::digest::Update::update(
-        &mut hasher,
-        chain_id.clone().into_inner().as_bytes(),
-    );
-    let digest = iroha_crypto::blake2::Digest::finalize(hasher);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
-}
-
 /// Compute the live v2 handshake fingerprint from only frozen protocol inputs.
 ///
 /// The projection deliberately omits v1 collectors, phase-specific and
@@ -210,40 +181,10 @@ pub fn compute_consensus_fingerprint_from_params(
     iroha_data_model::block::consensus_v2::fingerprint::compute(chain_id, mode, params)
 }
 
-/// Compute the retired full-parameter fingerprint for decode/archive tooling.
-///
-/// This preserves the former preimage exactly. Live v2 peer admission must use
-/// [`compute_consensus_fingerprint_from_params`] instead.
-pub fn compute_legacy_consensus_fingerprint_from_params(
-    chain_id: &ChainId,
-    params: &ConsensusGenesisParams,
-    mode_tag: &str,
-) -> [u8; 32] {
-    use iroha_crypto::blake2::{Blake2b512, Digest as _};
-
-    let mut hasher = Blake2b512::new();
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, mode_tag.as_bytes());
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, &PROTO_VERSION.to_be_bytes());
-    iroha_crypto::blake2::digest::Update::update(
-        &mut hasher,
-        chain_id.clone().into_inner().as_bytes(),
-    );
-    iroha_crypto::blake2::digest::Update::update(&mut hasher, &params.encode());
-    let digest = iroha_crypto::blake2::Digest::finalize(hasher);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest[..32]);
-    out
-}
-
-/// Build the compatibility carrier for consensus-genesis parameters.
-///
-/// Runtime handshakes, genesis metadata generation, and startup validation all
-/// pass this carrier through the canonical v2 fingerprint projection. Retired
-/// fields remain populated only so archival v1 structures keep decoding.
+/// Build the v2-only carrier for frozen consensus-genesis parameters.
 pub fn consensus_genesis_params_from_parameters(
     chain_id: &ChainId,
     mode_tag: &str,
-    bls_domain: impl Into<String>,
     params: &iroha_data_model::parameter::Parameters,
     sumeragi_config: &SumeragiConfig,
 ) -> ConsensusGenesisParams {
@@ -257,21 +198,9 @@ pub fn consensus_genesis_params_from_parameters(
         .and_then(SumeragiNposParameters::from_custom_parameter);
 
     let (npos_params, epoch_length_blocks) = if use_npos {
-        let round_timeout_ms = u64::try_from(sumeragi_config.round_timeout.as_millis())
-            .expect("Sumeragi round timeout exceeds supported millisecond range");
-
         match npos_payload {
             Some(npos) => (
                 Some(NposGenesisParams {
-                    block_time_ms: sumeragi.block_time_ms,
-                    timeout_propose_ms: round_timeout_ms,
-                    timeout_prevote_ms: round_timeout_ms,
-                    timeout_precommit_ms: round_timeout_ms,
-                    timeout_commit_ms: round_timeout_ms,
-                    timeout_da_ms: round_timeout_ms,
-                    timeout_aggregator_ms: round_timeout_ms,
-                    k_aggregators: npos.k_aggregators(),
-                    redundant_send_r: npos.redundant_send_r(),
                     epoch_seed: npos.epoch_seed(),
                     vrf_commit_window_blocks: npos.vrf_commit_window_blocks(),
                     vrf_reveal_window_blocks: npos.vrf_reveal_window_blocks(),
@@ -292,15 +221,6 @@ pub fn consensus_genesis_params_from_parameters(
                 let npos_cfg = &sumeragi_config.npos;
                 (
                     Some(NposGenesisParams {
-                        block_time_ms: sumeragi.block_time_ms,
-                        timeout_propose_ms: round_timeout_ms,
-                        timeout_prevote_ms: round_timeout_ms,
-                        timeout_precommit_ms: round_timeout_ms,
-                        timeout_commit_ms: round_timeout_ms,
-                        timeout_da_ms: round_timeout_ms,
-                        timeout_aggregator_ms: round_timeout_ms,
-                        k_aggregators: 0,
-                        redundant_send_r: 0,
                         epoch_seed: super::chain_epoch_seed(chain_id),
                         vrf_commit_window_blocks: npos_cfg.vrf.commit_window_blocks,
                         vrf_reveal_window_blocks: npos_cfg.vrf.reveal_window_blocks,
@@ -327,15 +247,8 @@ pub fn consensus_genesis_params_from_parameters(
 
     ConsensusGenesisParams {
         block_time_ms: sumeragi.block_time_ms,
-        commit_time_ms: sumeragi.commit_time_ms,
-        min_finality_ms: sumeragi.min_finality_ms,
-        max_clock_drift_ms: sumeragi.max_clock_drift_ms,
-        collectors_k: sumeragi.collectors_k,
-        redundant_send_r: sumeragi.collectors_redundant_send_r,
         block_max_transactions: block.max_transactions().get(),
-        da_enabled: sumeragi.da_enabled,
         epoch_length_blocks,
-        bls_domain: bls_domain.into(),
         npos: npos_params,
         protocol_version: u32::from(iroha_data_model::block::consensus_v2::PROTOCOL_VERSION),
         round_timeout_ms: u64::try_from(sumeragi_config.round_timeout.as_millis())
@@ -375,7 +288,6 @@ pub fn compute_consensus_handshake_caps_from_world(
     let canon = consensus_genesis_params_from_parameters(
         &common_config.chain,
         &mode_tag,
-        bls_domain.clone(),
         s_params,
         sumeragi_config,
     );
@@ -1128,15 +1040,8 @@ mod tests {
         let chain = ChainId::from("iroha:test:cutover");
         let permissioned_params = ConsensusGenesisParams {
             block_time_ms: 1000,
-            commit_time_ms: 1000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 500,
-            collectors_k: 1,
-            redundant_send_r: 1,
             block_max_transactions: 1024,
-            da_enabled: false,
             epoch_length_blocks: 0,
-            bls_domain: "bls-iroha2:permissioned-sumeragi:v2".to_string(),
             npos: None,
             protocol_version: PROTO_VERSION,
             round_timeout_ms: 10_000,
@@ -1146,25 +1051,9 @@ mod tests {
         };
         let npos_params = ConsensusGenesisParams {
             block_time_ms: 1000,
-            commit_time_ms: 1000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 500,
-            collectors_k: 3,
-            redundant_send_r: 2,
             block_max_transactions: 1024,
-            da_enabled: true,
             epoch_length_blocks: 10,
-            bls_domain: "bls-iroha2:npos-sumeragi:v2".to_string(),
             npos: Some(NposGenesisParams {
-                block_time_ms: 1000,
-                timeout_propose_ms: 300,
-                timeout_prevote_ms: 300,
-                timeout_precommit_ms: 250,
-                timeout_commit_ms: 200,
-                timeout_da_ms: 300,
-                timeout_aggregator_ms: 120,
-                k_aggregators: 3,
-                redundant_send_r: 2,
                 epoch_seed: [0u8; 32],
                 vrf_commit_window_blocks: 100,
                 vrf_reveal_window_blocks: 40,
@@ -1229,81 +1118,12 @@ mod tests {
     }
 
     #[test]
-    fn compute_fingerprint_stable() {
-        let chain = ChainId::from("iroha:test:fp");
-        let a = compute_consensus_fingerprint(
-            &chain,
-            "{}",
-            "bls-iroha2:test",
-            &[PROTO_VERSION],
-            PERMISSIONED_TAG,
-        );
-        let b = compute_consensus_fingerprint(
-            &chain,
-            "{}",
-            "bls-iroha2:test",
-            &[PROTO_VERSION],
-            PERMISSIONED_TAG,
-        );
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn canonical_v2_fingerprint_ignores_retired_v1_fields() {
-        let chain = ChainId::from("iroha:test:fpcanon");
-        let mut p = ConsensusGenesisParams {
-            block_time_ms: 2000,
-            commit_time_ms: 4000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 1000,
-            collectors_k: 1,
-            redundant_send_r: 1,
-            block_max_transactions: 1024,
-            da_enabled: false,
-            epoch_length_blocks: 0,
-            bls_domain: "bls-iroha2:permissioned-sumeragi:v2".to_string(),
-            npos: None,
-            protocol_version: PROTO_VERSION,
-            round_timeout_ms: 10_000,
-            v2_context: Some(
-                iroha_data_model::block::consensus_v2::SumeragiV2GenesisContextParameters::recommended(),
-            ),
-        };
-        let a = compute_consensus_fingerprint_from_params(&chain, &p, PERMISSIONED_TAG);
-        p.commit_time_ms += 1;
-        p.min_finality_ms += 1;
-        p.max_clock_drift_ms += 1;
-        p.collectors_k = 2;
-        p.redundant_send_r = 2;
-        p.da_enabled = true;
-        p.bls_domain = "retired-arbitrary-domain".to_owned();
-        let b = compute_consensus_fingerprint_from_params(&chain, &p, PERMISSIONED_TAG);
-        assert_eq!(a, b);
-
-        let legacy = compute_legacy_consensus_fingerprint_from_params(&chain, &p, PERMISSIONED_TAG);
-        let mut original = p;
-        original.collectors_k = 1;
-        assert_ne!(
-            legacy,
-            compute_legacy_consensus_fingerprint_from_params(&chain, &original, PERMISSIONED_TAG,),
-            "archive-only full projection must retain the old field set",
-        );
-    }
-
-    #[test]
     fn canonical_fingerprint_binds_v2_protocol_and_round_timeout() {
         let chain = ChainId::from("iroha:test:fpcanon-v2-timeout");
         let params = ConsensusGenesisParams {
             block_time_ms: 1_000,
-            commit_time_ms: 1_000,
-            min_finality_ms: 1_000,
-            max_clock_drift_ms: 1_000,
-            collectors_k: 1,
-            redundant_send_r: 1,
             block_max_transactions: 1_024,
-            da_enabled: true,
             epoch_length_blocks: 0,
-            bls_domain: iroha_data_model::block::consensus_v2::PERMISSIONED_BLS_DOMAIN.to_owned(),
             npos: None,
             protocol_version: PROTO_VERSION,
             round_timeout_ms: 10_000,
@@ -1334,29 +1154,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_v2_npos_fingerprint_ignores_phase_timeouts_but_binds_election_seed() {
+    fn canonical_v2_npos_fingerprint_binds_election_inputs() {
         let chain = ChainId::from("iroha:test:fpcanon-npos");
         let mut p = ConsensusGenesisParams {
             block_time_ms: 2000,
-            commit_time_ms: 4000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 1000,
-            collectors_k: 3,
-            redundant_send_r: 2,
             block_max_transactions: 1024,
-            da_enabled: true,
             epoch_length_blocks: 3600,
-            bls_domain: "bls-iroha2:npos-sumeragi:v2".to_string(),
             npos: Some(NposGenesisParams {
-                block_time_ms: 1_000,
-                timeout_propose_ms: 250,
-                timeout_prevote_ms: 250,
-                timeout_precommit_ms: 250,
-                timeout_commit_ms: 250,
-                timeout_da_ms: 300,
-                timeout_aggregator_ms: 150,
-                k_aggregators: 3,
-                redundant_send_r: 2,
                 epoch_seed: [0u8; 32],
                 vrf_commit_window_blocks: 100,
                 vrf_reveal_window_blocks: 40,
@@ -1378,23 +1182,13 @@ mod tests {
             ),
         };
         let a = compute_consensus_fingerprint_from_params(&chain, &p, NPOS_TAG);
-        let npos = p.npos.as_mut().expect("NPoS parameters");
-        npos.block_time_ms += 1;
-        npos.timeout_propose_ms += 1;
-        npos.timeout_prevote_ms += 1;
-        npos.timeout_precommit_ms += 1;
-        npos.timeout_commit_ms += 1;
-        npos.timeout_da_ms += 1;
-        npos.timeout_aggregator_ms += 1;
-        npos.k_aggregators += 1;
-        npos.redundant_send_r += 1;
-        let retired_fields_changed =
-            compute_consensus_fingerprint_from_params(&chain, &p, NPOS_TAG);
-        assert_eq!(a, retired_fields_changed);
-
         p.npos.as_mut().expect("NPoS parameters").epoch_seed[0] = 1;
         let election_seed_changed = compute_consensus_fingerprint_from_params(&chain, &p, NPOS_TAG);
         assert_ne!(a, election_seed_changed);
+
+        p.npos.as_mut().expect("NPoS parameters").max_validators += 1;
+        let election_bound_changed = compute_consensus_fingerprint_from_params(&chain, &p, NPOS_TAG);
+        assert_ne!(election_seed_changed, election_bound_changed);
     }
 
     #[test]
@@ -1402,15 +1196,8 @@ mod tests {
         let chain = ChainId::from("iroha:test:hshake");
         let p1 = ConsensusGenesisParams {
             block_time_ms: 2000,
-            commit_time_ms: 4000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 1000,
-            collectors_k: 1,
-            redundant_send_r: 1,
             block_max_transactions: 1024,
-            da_enabled: false,
             epoch_length_blocks: 0,
-            bls_domain: "bls-iroha2:permissioned-sumeragi:v2".to_string(),
             npos: None,
             protocol_version: PROTO_VERSION,
             round_timeout_ms: 10_000,
@@ -1429,28 +1216,6 @@ mod tests {
         assert!(
             gate.validate_peer(&chain, PERMISSIONED_TAG, PROTO_VERSION, &f1)
                 .is_ok()
-        );
-
-        let retired_only = ConsensusGenesisParams {
-            commit_time_ms: p1.commit_time_ms + 1,
-            min_finality_ms: p1.min_finality_ms + 1,
-            collectors_k: p1.collectors_k + 1,
-            redundant_send_r: p1.redundant_send_r + 1,
-            da_enabled: !p1.da_enabled,
-            ..p1.clone()
-        };
-        let retired_only_fingerprint =
-            compute_consensus_fingerprint_from_params(&chain, &retired_only, PERMISSIONED_TAG);
-        assert_eq!(f1, retired_only_fingerprint);
-        assert!(
-            gate.validate_peer(
-                &chain,
-                PERMISSIONED_TAG,
-                PROTO_VERSION,
-                &retired_only_fingerprint,
-            )
-            .is_ok(),
-            "retired fields must not partition live v2 admission",
         );
 
         let err = gate

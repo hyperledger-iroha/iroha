@@ -107,15 +107,8 @@ mod tests {
     fn permissioned_params() -> ConsensusGenesisParams {
         ConsensusGenesisParams {
             block_time_ms: 1_000,
-            commit_time_ms: 3_000,
-            min_finality_ms: 100,
-            max_clock_drift_ms: 500,
-            collectors_k: 3,
-            redundant_send_r: 2,
             block_max_transactions: 512,
-            da_enabled: true,
             epoch_length_blocks: 0,
-            bls_domain: super::super::PERMISSIONED_BLS_DOMAIN.to_owned(),
             npos: None,
             protocol_version: u32::from(super::super::PROTOCOL_VERSION),
             round_timeout_ms: 10_000,
@@ -124,19 +117,13 @@ mod tests {
     }
 
     #[test]
-    fn retired_fields_are_not_representable_in_live_fingerprint() {
-        let chain = ChainId::from("fingerprint-retired-fields");
+    fn every_live_carrier_field_is_represented_in_the_fingerprint() {
+        let chain = ChainId::from("fingerprint-live-fields");
         let baseline = permissioned_params();
         let mut changed = baseline.clone();
-        changed.commit_time_ms += 1;
-        changed.min_finality_ms += 1;
-        changed.max_clock_drift_ms += 1;
-        changed.collectors_k += 1;
-        changed.redundant_send_r += 1;
-        changed.da_enabled = !changed.da_enabled;
-        changed.bls_domain = "legacy-arbitrary-domain".to_owned();
+        changed.block_max_transactions += 1;
 
-        assert_eq!(
+        assert_ne!(
             compute(&chain, ConsensusMode::Permissioned, &baseline),
             compute(&chain, ConsensusMode::Permissioned, &changed),
         );

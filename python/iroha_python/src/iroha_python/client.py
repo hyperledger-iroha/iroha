@@ -8410,30 +8410,30 @@ class SumeragiLaneGovernanceSnapshot:
 class SumeragiV2StatusPhase(str, Enum):
     """High-level state of the authoritative Sumeragi v2 reducer."""
 
-    AWAITING_PROPOSAL = "AwaitingProposal"
-    RECONSTRUCTING_PAYLOAD = "ReconstructingPayload"
-    VALIDATING_PAYLOAD = "ValidatingPayload"
-    PREPARE = "Prepare"
-    COMMIT = "Commit"
-    PENDING_APPLY = "PendingApply"
+    AWAITING_PROPOSAL = "awaiting_proposal"
+    RECONSTRUCTING_PAYLOAD = "reconstructing_payload"
+    VALIDATING_PAYLOAD = "validating_payload"
+    PREPARE = "prepare"
+    COMMIT = "commit"
+    PENDING_APPLY = "pending_apply"
 
 
 class SumeragiV2BodyState(str, Enum):
     """Local state of the proposal body reported by Sumeragi v2."""
 
-    MISSING = "Missing"
-    RECONSTRUCTING = "Reconstructing"
-    STORED = "Stored"
-    VALIDATED = "Validated"
-    PENDING_APPLY = "PendingApply"
-    APPLIED = "Applied"
+    MISSING = "missing"
+    RECONSTRUCTING = "reconstructing"
+    STORED = "stored"
+    VALIDATED = "validated"
+    PENDING_APPLY = "pending_apply"
+    APPLIED = "applied"
 
 
 class SumeragiV2GlobalPhase(str, Enum):
     """Global two-phase consensus phase."""
 
-    PREPARE = "Prepare"
-    COMMIT = "Commit"
+    PREPARE = "prepare"
+    COMMIT = "commit"
 
 
 def _sumeragi_v2_exact_fields(
@@ -8514,7 +8514,7 @@ class SumeragiV2ConsensusRound:
 class SumeragiV2BlockSubject:
     """Exact block and payload hashes certified by consensus."""
 
-    parent_block_hash: str
+    parent_block_hash: Optional[str]
     block_hash: str
     payload_hash: str
 
@@ -8525,9 +8525,14 @@ class SumeragiV2BlockSubject:
         _sumeragi_v2_exact_fields(
             payload, ("parent_block_hash", "block_hash", "payload_hash"), context
         )
+        parent_payload = payload.get("parent_block_hash")
         return cls(
-            parent_block_hash=_sumeragi_v2_string(
-                payload.get("parent_block_hash"), f"{context}.parent_block_hash"
+            parent_block_hash=(
+                None
+                if parent_payload is None
+                else _sumeragi_v2_string(
+                    parent_payload, f"{context}.parent_block_hash"
+                )
             ),
             block_hash=_sumeragi_v2_string(
                 payload.get("block_hash"), f"{context}.block_hash"
@@ -8539,18 +8544,81 @@ class SumeragiV2BlockSubject:
 
 
 @dataclass(frozen=True)
+class SumeragiV2ExecutionCommitment:
+    """Deterministic state-transition commitment authenticated by every vote."""
+
+    parent_state_root: str
+    post_state_root: str
+    ordinary_writes_root: str
+    topup_anchor_root: Optional[str]
+    topup_anchor_count: int
+
+    @classmethod
+    def from_payload(
+        cls, payload: Any, context: str
+    ) -> "SumeragiV2ExecutionCommitment":
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"{context} must be an object")
+        _sumeragi_v2_exact_fields(
+            payload,
+            (
+                "parent_state_root",
+                "post_state_root",
+                "ordinary_writes_root",
+                "topup_anchor_root",
+                "topup_anchor_count",
+            ),
+            context,
+        )
+        count = _sumeragi_v2_uint(
+            payload.get("topup_anchor_count"),
+            f"{context}.topup_anchor_count",
+            (1 << 32) - 1,
+        )
+        if count > 16:
+            raise ValueError(f"{context}.topup_anchor_count exceeds the protocol maximum of 16")
+        root_payload = payload.get("topup_anchor_root")
+        root = (
+            None
+            if root_payload is None
+            else _sumeragi_v2_string(root_payload, f"{context}.topup_anchor_root")
+        )
+        if (count == 0) != (root is None):
+            raise ValueError(
+                f"{context}.topup_anchor_root presence must match topup_anchor_count"
+            )
+        return cls(
+            parent_state_root=_sumeragi_v2_string(
+                payload.get("parent_state_root"), f"{context}.parent_state_root"
+            ),
+            post_state_root=_sumeragi_v2_string(
+                payload.get("post_state_root"), f"{context}.post_state_root"
+            ),
+            ordinary_writes_root=_sumeragi_v2_string(
+                payload.get("ordinary_writes_root"),
+                f"{context}.ordinary_writes_root",
+            ),
+            topup_anchor_root=root,
+            topup_anchor_count=count,
+        )
+
+
+@dataclass(frozen=True)
 class SumeragiV2QuorumCertificateRef:
     """Stable reference to a PrepareQC or CommitQC."""
 
     round: SumeragiV2ConsensusRound
     phase: SumeragiV2GlobalPhase
     subject: SumeragiV2BlockSubject
+    execution_commitment: SumeragiV2ExecutionCommitment
 
     @classmethod
     def from_payload(cls, payload: Any, context: str) -> "SumeragiV2QuorumCertificateRef":
         if not isinstance(payload, Mapping):
             raise TypeError(f"{context} must be an object")
-        _sumeragi_v2_exact_fields(payload, ("round", "phase", "subject"), context)
+        _sumeragi_v2_exact_fields(
+            payload, ("round", "phase", "subject", "execution_commitment"), context
+        )
         phase = _sumeragi_v2_tagged_unit(
             payload.get("phase"),
             "phase",
@@ -8564,6 +8632,10 @@ class SumeragiV2QuorumCertificateRef:
             phase=SumeragiV2GlobalPhase(phase),
             subject=SumeragiV2BlockSubject.from_payload(
                 payload.get("subject"), f"{context}.subject"
+            ),
+            execution_commitment=SumeragiV2ExecutionCommitment.from_payload(
+                payload.get("execution_commitment"),
+                f"{context}.execution_commitment",
             ),
         )
 
@@ -8626,8 +8698,6 @@ class SumeragiStatusSnapshot:
     pending_persistence_id: Optional[int]
     last_committed_height: int
     last_committed_subject: Optional[SumeragiV2BlockSubject]
-    lane_settlement_commitments: List[SumeragiLaneSettlementCommitment]
-    lane_relay_envelopes: List[SumeragiLaneRelayEnvelope]
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiStatusSnapshot":
@@ -8652,8 +8722,6 @@ class SumeragiStatusSnapshot:
                 "pending_persistence_id",
                 "last_committed_height",
                 "last_committed_subject",
-                "lane_settlement_commitments",
-                "lane_relay_envelopes",
             ),
             "sumeragi status payload",
         )
@@ -8722,6 +8790,30 @@ class SumeragiStatusSnapshot:
                 raise ValueError(
                     "sumeragi.last_timeout_certificate must certify a preceding view"
                 )
+            timeout_highest = last_timeout_certificate.highest_prepare_qc
+            if timeout_highest is not None:
+                if (
+                    timeout_highest.round.context_id != height_context_id
+                    or timeout_highest.round.height != height
+                ):
+                    raise ValueError(
+                        "sumeragi.last_timeout_certificate.highest_prepare_qc is not bound "
+                        "to the reported height context"
+                    )
+                if timeout_highest.round.view > timeout_round.view:
+                    raise ValueError(
+                        "sumeragi.last_timeout_certificate.highest_prepare_qc comes from "
+                        "a later view than the timeout certificate"
+                    )
+
+        if (
+            locked_prepare_qc is not None
+            and highest_prepare_qc is not None
+            and locked_prepare_qc.round.view > highest_prepare_qc.round.view
+        ):
+            raise ValueError(
+                "sumeragi.locked_prepare_qc must not be newer than sumeragi.highest_prepare_qc"
+            )
 
         pending_value = payload.get("pending_persistence_id")
         pending_persistence_id = (
@@ -8750,13 +8842,6 @@ class SumeragiStatusSnapshot:
                 "sumeragi.last_committed_subject is required after the first commit"
             )
 
-        settlement_payload = payload.get("lane_settlement_commitments", [])
-        if not isinstance(settlement_payload, list):
-            raise TypeError("sumeragi.lane_settlement_commitments must be a list")
-        relay_payload = payload.get("lane_relay_envelopes", [])
-        if not isinstance(relay_payload, list):
-            raise TypeError("sumeragi.lane_relay_envelopes must be a list")
-
         return cls(
             protocol_version=protocol_version,
             node_fingerprint=_sumeragi_v2_string(
@@ -8782,13 +8867,6 @@ class SumeragiStatusSnapshot:
             pending_persistence_id=pending_persistence_id,
             last_committed_height=last_committed_height,
             last_committed_subject=last_committed_subject,
-            lane_settlement_commitments=[
-                SumeragiLaneSettlementCommitment.from_payload(entry)
-                for entry in settlement_payload
-            ],
-            lane_relay_envelopes=[
-                SumeragiLaneRelayEnvelope.from_payload(entry) for entry in relay_payload
-            ],
         )
 
 
@@ -8853,294 +8931,23 @@ class SumeragiNewViewSnapshot:
 
 
 @dataclass(frozen=True)
-class SumeragiRbcSnapshot:
-    """Aggregate RBC metrics from `/v1/sumeragi/rbc`."""
-
-    sessions_active: int
-    sessions_pruned_total: int
-    ready_broadcasts_total: int
-    deliver_broadcasts_total: int
-    payload_bytes_delivered_total: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiRbcSnapshot":
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc snapshot payload must be an object")
-        try:
-            sessions_active = int(payload.get("sessions_active", 0))
-            sessions_pruned_total = int(payload.get("sessions_pruned_total", 0))
-            ready_broadcasts_total = int(payload.get("ready_broadcasts_total", 0))
-            deliver_broadcasts_total = int(payload.get("deliver_broadcasts_total", 0))
-            payload_bytes_delivered_total = int(payload.get("payload_bytes_delivered_total", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("rbc snapshot counters must be numeric") from exc
-        return cls(
-            sessions_active=sessions_active,
-            sessions_pruned_total=sessions_pruned_total,
-            ready_broadcasts_total=ready_broadcasts_total,
-            deliver_broadcasts_total=deliver_broadcasts_total,
-            payload_bytes_delivered_total=payload_bytes_delivered_total,
-        )
-
-
-@dataclass(frozen=True)
-class SumeragiRbcSession:
-    """Per-session RBC state from `/v1/sumeragi/rbc/sessions`."""
-
-    block_hash: Optional[str]
-    height: int
-    view: int
-    total_chunks: int
-    received_chunks: int
-    ready_count: int
-    delivered: bool
-    invalid: bool
-    payload_hash: Optional[str]
-    recovered: bool
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiRbcSession":
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc session entry must be an object")
-        block_hash = payload.get("block_hash")
-        if block_hash is not None and not isinstance(block_hash, str):
-            raise TypeError("rbc session `block_hash` must be a string when present")
-        payload_hash = payload.get("payload_hash")
-        if payload_hash is not None and not isinstance(payload_hash, str):
-            raise TypeError("rbc session `payload_hash` must be a string when present")
-        try:
-            height = int(payload.get("height", 0))
-            view = int(payload.get("view", 0))
-            total_chunks = int(payload.get("total_chunks", 0))
-            received_chunks = int(payload.get("received_chunks", 0))
-            ready_count = int(payload.get("ready_count", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("rbc session counters must be numeric") from exc
-        delivered = payload.get("delivered")
-        if not isinstance(delivered, bool):
-            raise TypeError("rbc session `delivered` field must be boolean")
-        invalid = payload.get("invalid")
-        if not isinstance(invalid, bool):
-            raise TypeError("rbc session `invalid` field must be boolean")
-        recovered = payload.get("recovered")
-        if not isinstance(recovered, bool):
-            raise TypeError("rbc session `recovered` field must be boolean")
-        return cls(
-            block_hash=block_hash,
-            height=height,
-            view=view,
-            total_chunks=total_chunks,
-            received_chunks=received_chunks,
-            ready_count=ready_count,
-            delivered=delivered,
-            invalid=invalid,
-            payload_hash=payload_hash,
-            recovered=recovered,
-        )
-
-
-@dataclass(frozen=True)
-class SumeragiRbcSessionsSnapshot:
-    """Snapshot of all active RBC sessions."""
-
-    sessions_active: int
-    items: List[SumeragiRbcSession]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiRbcSessionsSnapshot":
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc sessions payload must be an object")
-        try:
-            sessions_active = int(payload.get("sessions_active", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("rbc sessions `sessions_active` must be numeric") from exc
-        raw_items = payload.get("items", [])
-        if raw_items is None:
-            items_payload: List[Any] = []
-        elif isinstance(raw_items, list):
-            items_payload = raw_items
-        else:
-            raise TypeError("rbc sessions `items` must be a list when present")
-        items = [SumeragiRbcSession.from_payload(entry) for entry in items_payload]
-        return cls(sessions_active=sessions_active, items=items)
-
-
-@dataclass(frozen=True)
-class SumeragiRbcDeliveryStatus:
-    """Delivery status for a specific RBC session (`/v1/sumeragi/rbc/delivered/{height}/{view}`)."""
-
-    height: int
-    view: int
-    delivered: bool
-    present: bool
-    block_hash: Optional[str]
-    ready_count: int
-    received_chunks: int
-    total_chunks: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiRbcDeliveryStatus":
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc delivered payload must be an object")
-        block_hash = payload.get("block_hash")
-        if block_hash is not None and not isinstance(block_hash, str):
-            raise TypeError("rbc delivered `block_hash` must be a string when present")
-        try:
-            height = int(payload.get("height", 0))
-            view = int(payload.get("view", 0))
-            ready_count = int(payload.get("ready_count", 0))
-            received_chunks = int(payload.get("received_chunks", 0))
-            total_chunks = int(payload.get("total_chunks", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("rbc delivered counters must be numeric") from exc
-        delivered = payload.get("delivered")
-        present = payload.get("present")
-        if not isinstance(delivered, bool) or not isinstance(present, bool):
-            raise TypeError("rbc delivered flags must be boolean")
-        return cls(
-            height=height,
-            view=view,
-            delivered=delivered,
-            present=present,
-            block_hash=block_hash,
-            ready_count=ready_count,
-            received_chunks=received_chunks,
-            total_chunks=total_chunks,
-        )
-
-
-@dataclass(frozen=True)
-class SumeragiCollectorEntry:
-    """Collector index/peer pair used in deterministic collector plans."""
-
-    index: int
-    peer_id: str
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiCollectorEntry":
-        if not isinstance(payload, Mapping):
-            raise TypeError("collector entry must be an object")
-        peer_id = payload.get("peer_id")
-        if not isinstance(peer_id, str):
-            raise TypeError("collector entry missing string `peer_id` field")
-        try:
-            index = int(payload.get("index", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("collector entry `index` must be numeric") from exc
-        return cls(index=index, peer_id=peer_id)
-
-
-@dataclass(frozen=True)
-class SumeragiCollectorPlan:
-    """Deterministic collector plan exposed by `/v1/sumeragi/collectors`."""
-
-    consensus_mode: str
-    mode: str
-    topology_len: int
-    min_votes_for_commit: int
-    proxy_tail_index: int
-    height: int
-    view: int
-    collectors_k: int
-    redundant_send_r: int
-    epoch_seed: Optional[str]
-    collectors: List[SumeragiCollectorEntry]
-    prf: SumeragiPrfStatus
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiCollectorPlan":
-        if not isinstance(payload, Mapping):
-            raise TypeError("collector plan payload must be an object")
-        consensus_mode = payload.get("consensus_mode")
-        mode = payload.get("mode")
-        if not isinstance(consensus_mode, str) or not isinstance(mode, str):
-            raise TypeError("collector plan `consensus_mode` and `mode` must be strings")
-        epoch_seed_value = payload.get("epoch_seed")
-        if epoch_seed_value is not None and not isinstance(epoch_seed_value, str):
-            raise TypeError("collector plan `epoch_seed` must be a string when present")
-        collectors_raw = payload.get("collectors", [])
-        if collectors_raw is None:
-            collectors_payload: List[Any] = []
-        elif isinstance(collectors_raw, list):
-            collectors_payload = collectors_raw
-        else:
-            raise TypeError("collector plan `collectors` must be a list when present")
-        prf_payload = payload.get("prf")
-        if not isinstance(prf_payload, Mapping):
-            raise TypeError("collector plan missing object `prf` field")
-        try:
-            topology_len = int(payload.get("topology_len", 0))
-            min_votes_for_commit = int(payload.get("min_votes_for_commit", 0))
-            proxy_tail_index = int(payload.get("proxy_tail_index", 0))
-            height = int(payload.get("height", 0))
-            view = int(payload.get("view", 0))
-            collectors_k = int(payload.get("collectors_k", 0))
-            redundant_send_r = int(payload.get("redundant_send_r", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("collector plan counters must be numeric") from exc
-        collectors = [SumeragiCollectorEntry.from_payload(entry) for entry in collectors_payload]
-        return cls(
-            consensus_mode=consensus_mode,
-            mode=mode,
-            topology_len=topology_len,
-            min_votes_for_commit=min_votes_for_commit,
-            proxy_tail_index=proxy_tail_index,
-            height=height,
-            view=view,
-            collectors_k=collectors_k,
-            redundant_send_r=redundant_send_r,
-            epoch_seed=epoch_seed_value,
-            collectors=collectors,
-            prf=SumeragiPrfStatus.from_payload(prf_payload),
-        )
-
-
-@dataclass(frozen=True)
 class SumeragiParamsSnapshot:
     """On-chain Sumeragi parameter snapshot from `/v1/sumeragi/params`."""
 
     block_time_ms: int
-    commit_time_ms: int
-    max_clock_drift_ms: int
-    collectors_k: int
-    redundant_send_r: int
-    da_enabled: bool
-    next_mode: Optional[str]
-    mode_activation_height: Optional[int]
     chain_height: int
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "SumeragiParamsSnapshot":
         if not isinstance(payload, Mapping):
             raise TypeError("sumeragi params payload must be an object")
-        next_mode_value = payload.get("next_mode")
-        if next_mode_value is not None and not isinstance(next_mode_value, str):
-            raise TypeError("sumeragi params `next_mode` must be a string when present")
-        mode_activation_value = payload.get("mode_activation_height")
         try:
             block_time_ms = int(payload.get("block_time_ms", 0))
-            commit_time_ms = int(payload.get("commit_time_ms", 0))
-            max_clock_drift_ms = int(payload.get("max_clock_drift_ms", 0))
-            collectors_k = int(payload.get("collectors_k", 0))
-            redundant_send_r = int(payload.get("redundant_send_r", 0))
             chain_height = int(payload.get("chain_height", 0))
-            mode_activation_height = (
-                None if mode_activation_value is None else int(mode_activation_value)
-            )
         except (TypeError, ValueError) as exc:
             raise TypeError("sumeragi params numeric fields must be integers") from exc
-        da_enabled = payload.get("da_enabled")
-        if not isinstance(da_enabled, bool):
-            raise TypeError("sumeragi params `da_enabled` must be a boolean")
         return cls(
             block_time_ms=block_time_ms,
-            commit_time_ms=commit_time_ms,
-            max_clock_drift_ms=max_clock_drift_ms,
-            collectors_k=collectors_k,
-            redundant_send_r=redundant_send_r,
-            da_enabled=da_enabled,
-            next_mode=next_mode_value,
-            mode_activation_height=mode_activation_height,
             chain_height=chain_height,
         )
 
@@ -9329,110 +9136,6 @@ class SumeragiEvidenceCount:
         except (TypeError, ValueError) as exc:
             raise TypeError("evidence count must be numeric") from exc
         return cls(count=count)
-
-
-@dataclass(frozen=True)
-class RbcMerkleProof:
-    """Merkle proof for an RBC chunk sample."""
-
-    leaf_index: int
-    depth: Optional[int]
-    audit_path: List[Optional[str]]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "RbcMerkleProof":
-        if not isinstance(payload, Mapping):
-            raise TypeError("RBC merkle proof must be an object")
-        try:
-            leaf_index = int(payload.get("leaf_index", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("RBC merkle proof `leaf_index` must be numeric") from exc
-        depth_value = payload.get("depth")
-        depth = None if depth_value is None else int(depth_value)
-        path_value = payload.get("audit_path", [])
-        if not isinstance(path_value, list):
-            raise TypeError("RBC merkle proof `audit_path` must be a list")
-        audit_path: List[Optional[str]] = []
-        for item in path_value:
-            if item is None:
-                audit_path.append(None)
-            elif isinstance(item, str):
-                audit_path.append(item)
-            else:
-                raise TypeError("RBC merkle proof `audit_path` entries must be string or null")
-        return cls(leaf_index=leaf_index, depth=depth, audit_path=audit_path)
-
-
-@dataclass(frozen=True)
-class RbcChunkProof:
-    """Proof object for a sampled RBC chunk."""
-
-    index: int
-    chunk_hex: str
-    digest_hex: str
-    proof: RbcMerkleProof
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "RbcChunkProof":
-        if not isinstance(payload, Mapping):
-            raise TypeError("RBC chunk proof must be an object")
-        try:
-            index = int(payload.get("index", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("RBC chunk proof `index` must be numeric") from exc
-        chunk_hex = payload.get("chunk_hex")
-        digest_hex = payload.get("digest_hex")
-        if not isinstance(chunk_hex, str) or not isinstance(digest_hex, str):
-            raise TypeError("RBC chunk proof `chunk_hex` and `digest_hex` must be strings")
-        proof_payload = payload.get("proof")
-        if not isinstance(proof_payload, Mapping):
-            raise TypeError("RBC chunk proof missing `proof` object")
-        proof = RbcMerkleProof.from_payload(proof_payload)
-        return cls(index=index, chunk_hex=chunk_hex, digest_hex=digest_hex, proof=proof)
-
-
-@dataclass(frozen=True)
-class RbcSample:
-    """Structured response returned by `/v1/sumeragi/rbc/sample`."""
-
-    block_hash: str
-    height: int
-    view: int
-    total_chunks: int
-    chunk_root: str
-    payload_hash: Optional[str]
-    samples: List[RbcChunkProof]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "RbcSample":
-        if not isinstance(payload, Mapping):
-            raise TypeError("RBC sample payload must be an object")
-        block_hash = payload.get("block_hash")
-        chunk_root = payload.get("chunk_root")
-        if not isinstance(block_hash, str) or not isinstance(chunk_root, str):
-            raise TypeError("RBC sample requires string `block_hash` and `chunk_root`")
-        try:
-            height = int(payload.get("height", 0))
-            view = int(payload.get("view", 0))
-            total_chunks = int(payload.get("total_chunks", 0))
-        except (TypeError, ValueError) as exc:
-            raise TypeError("RBC sample numeric fields must be integers") from exc
-        payload_hash_value = payload.get("payload_hash")
-        if payload_hash_value is not None and not isinstance(payload_hash_value, str):
-            raise TypeError("RBC sample `payload_hash` must be a string when provided")
-        sample_payload = payload.get("samples", [])
-        if not isinstance(sample_payload, list):
-            raise TypeError("RBC sample `samples` must be a list")
-        samples = [RbcChunkProof.from_payload(item) for item in sample_payload]
-        return cls(
-            block_hash=block_hash,
-            height=height,
-            view=view,
-            total_chunks=total_chunks,
-            chunk_root=chunk_root,
-            payload_hash=payload_hash_value,
-            samples=samples,
-        )
 
 
 @dataclass(frozen=True)
@@ -11051,6 +10754,7 @@ __all__ = [
     "SumeragiV2HeightContextId",
     "SumeragiV2ConsensusRound",
     "SumeragiV2BlockSubject",
+    "SumeragiV2ExecutionCommitment",
     "SumeragiV2QuorumCertificateRef",
     "SumeragiV2TimeoutCertificateRef",
     "SumeragiLaneSettlementReceipt",
@@ -11066,12 +10770,6 @@ __all__ = [
     "SumeragiNativeAmxReceipt",
     "SumeragiNewViewReceipt",
     "SumeragiNewViewSnapshot",
-    "SumeragiRbcSnapshot",
-    "SumeragiRbcSession",
-    "SumeragiRbcSessionsSnapshot",
-    "SumeragiRbcDeliveryStatus",
-    "SumeragiCollectorEntry",
-    "SumeragiCollectorPlan",
     "SumeragiParamsSnapshot",
     "SumeragiPacemakerSnapshot",
     "SumeragiPhasesEmaSnapshot",
@@ -11084,9 +10782,6 @@ __all__ = [
     "PipelineDagSnapshot",
     "PipelineTxSnapshot",
     "PipelineRecoverySidecar",
-    "RbcSample",
-    "RbcChunkProof",
-    "RbcMerkleProof",
     "RuntimeUpgradeCounters",
     "RuntimeMetrics",
     "RuntimeAbiActive",
@@ -17874,134 +17569,6 @@ class ToriiClient(_BaseToriiClient):
             raise TypeError("new_view response must be a JSON object")
         return SumeragiNewViewSnapshot.from_payload(payload)
 
-    def get_sumeragi_rbc(self) -> Optional[Any]:
-        """Fetch RBC throughput metrics (`GET /v1/sumeragi/rbc`)."""
-
-        return self.request_json("GET", "/v1/sumeragi/rbc", expected_status=(200,))
-
-    def get_sumeragi_rbc_typed(self) -> SumeragiRbcSnapshot:
-        """Typed wrapper for :meth:`get_sumeragi_rbc`."""
-
-        payload = self.request_json("GET", "/v1/sumeragi/rbc", expected_status=(200,))
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc snapshot response must be a JSON object")
-        return SumeragiRbcSnapshot.from_payload(payload)
-
-    def get_sumeragi_rbc_sessions(self) -> Optional[Any]:
-        """Fetch active RBC sessions (`GET /v1/sumeragi/rbc/sessions`)."""
-
-        return self.request_json("GET", "/v1/sumeragi/rbc/sessions", expected_status=(200,))
-
-    def get_sumeragi_rbc_sessions_typed(self) -> SumeragiRbcSessionsSnapshot:
-        """Typed wrapper for :meth:`get_sumeragi_rbc_sessions`."""
-
-        payload = self.request_json("GET", "/v1/sumeragi/rbc/sessions", expected_status=(200,))
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc sessions response must be a JSON object")
-        return SumeragiRbcSessionsSnapshot.from_payload(payload)
-
-    def find_sumeragi_rbc_sampling_candidate(self) -> Optional[Any]:
-        """Return the first delivered RBC session with a block hash, or ``None``."""
-
-        candidate = self.find_sumeragi_rbc_sampling_candidate_typed()
-        if candidate is None:
-            return None
-        return asdict(candidate)
-
-    def find_sumeragi_rbc_sampling_candidate_typed(self) -> Optional[SumeragiRbcSession]:
-        """Typed helper mirroring :meth:`find_sumeragi_rbc_sampling_candidate`."""
-
-        snapshot = self.get_sumeragi_rbc_sessions_typed()
-        for session in snapshot.items:
-            if session.delivered and session.block_hash:
-                return session
-        return None
-
-    def get_sumeragi_rbc_delivered(self, height: int, view: int) -> Optional[Any]:
-        """Fetch delivery status for a specific RBC session."""
-
-        return self.request_json(
-            "GET",
-            f"/v1/sumeragi/rbc/delivered/{int(height)}/{int(view)}",
-            expected_status=(200,),
-        )
-
-    def get_sumeragi_rbc_delivered_typed(self, height: int, view: int) -> SumeragiRbcDeliveryStatus:
-        """Typed wrapper for :meth:`get_sumeragi_rbc_delivered`."""
-
-        payload = self.get_sumeragi_rbc_delivered(height, view)
-        if not isinstance(payload, Mapping):
-            raise TypeError("rbc delivered response must be a JSON object")
-        return SumeragiRbcDeliveryStatus.from_payload(payload)
-
-    def request_sumeragi_rbc_sample(
-        self,
-        block_hash: str,
-        height: int,
-        view: int,
-        *,
-        count: Optional[int] = None,
-        seed: Optional[int] = None,
-        api_token: Optional[str] = None,
-    ) -> Optional[Any]:
-        """Request RBC chunk samples (`POST /v1/sumeragi/rbc/sample`)."""
-
-        payload: Dict[str, Any] = {
-            "block_hash": block_hash,
-            "height": int(height),
-            "view": int(view),
-        }
-        if count is not None:
-            payload["count"] = int(count)
-        if seed is not None:
-            payload["seed"] = int(seed)
-
-        headers: Dict[str, str] = {}
-        token = api_token or self._api_token
-        if token:
-            headers["X-API-Token"] = token
-
-        response = self._request(
-            "POST",
-            "/v1/sumeragi/rbc/sample",
-            headers=headers or None,
-            json_body=payload,
-            allow_retry=False,
-        )
-        self._expect_status(response, {200, 404})
-        if response.status_code == 404:
-            return None
-        payload_json = self._maybe_json(response)
-        if not isinstance(payload_json, Mapping):
-            raise RuntimeError("unexpected RBC sample response")
-        return payload_json
-
-    def request_sumeragi_rbc_sample_typed(
-        self,
-        block_hash: str,
-        height: int,
-        view: int,
-        *,
-        count: Optional[int] = None,
-        seed: Optional[int] = None,
-        api_token: Optional[str] = None,
-    ) -> Optional[RbcSample]:
-        """Typed wrapper for :meth:`request_sumeragi_rbc_sample`."""
-
-        raw = self.request_sumeragi_rbc_sample(
-            block_hash,
-            height,
-            view,
-            count=count,
-            seed=seed,
-            api_token=api_token,
-        )
-        if raw is None:
-            return None
-        if not isinstance(raw, Mapping):
-            raise TypeError("RBC sample response must be an object")
-        return RbcSample.from_payload(raw)
-
     def get_sumeragi_pacemaker(self) -> Optional[Any]:
         """Fetch pacemaker configuration (`GET /v1/sumeragi/pacemaker`)."""
 
@@ -18142,19 +17709,6 @@ class ToriiClient(_BaseToriiClient):
         if not isinstance(payload, Mapping):
             raise TypeError("phases response must be a JSON object")
         return SumeragiPhasesSnapshot.from_payload(payload)
-
-    def get_sumeragi_collectors(self) -> Optional[Any]:
-        """Fetch collector plan snapshot (`GET /v1/sumeragi/collectors`)."""
-
-        return self.request_json("GET", "/v1/sumeragi/collectors", expected_status=(200,))
-
-    def get_sumeragi_collectors_typed(self) -> SumeragiCollectorPlan:
-        """Typed wrapper for :meth:`get_sumeragi_collectors`."""
-
-        payload = self.request_json("GET", "/v1/sumeragi/collectors", expected_status=(200,))
-        if not isinstance(payload, Mapping):
-            raise TypeError("collector plan response must be a JSON object")
-        return SumeragiCollectorPlan.from_payload(payload)
 
     def get_sumeragi_params(self) -> Optional[Any]:
         """Fetch on-chain Sumeragi parameters (`GET /v1/sumeragi/params`)."""

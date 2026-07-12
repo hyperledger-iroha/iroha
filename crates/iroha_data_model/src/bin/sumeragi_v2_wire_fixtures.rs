@@ -1,8 +1,9 @@
 //! Regenerate the shared Sumeragi v2 wire fixtures.
 //!
 //! Run `cargo run -p iroha_data_model --bin sumeragi_v2_wire_fixtures` to
-//! refresh `fixtures/sumeragi_v2/wire_v2.tsv`. Pass `--check` to verify that
-//! the checked-in fixtures are exactly the current canonical Rust encodings.
+//! refresh `fixtures/sumeragi_v2/wire_v2.tsv` and
+//! `fixtures/sumeragi_v2/status_v2.json`. Pass `--check` to verify that the
+//! checked-in fixtures are exactly the current canonical Rust encodings.
 
 use std::{collections::BTreeSet, env, error::Error, fs, path::Path};
 
@@ -25,6 +26,10 @@ use norito::codec::{DecodeAll, Encode};
 const FIXTURE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../fixtures/sumeragi_v2/wire_v2.tsv"
+);
+const STATUS_JSON_FIXTURE_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/sumeragi_v2/status_v2.json"
 );
 const HEADER: &str = "# Accept rows were generated from iroha_data_model::block::consensus_v2 using Encode::encode.\n\
 # Reject rows are Rust-encoded invalid values or deliberate corruptions of those payloads.\n\
@@ -794,21 +799,21 @@ fn render(rows: &[FixtureRow]) -> String {
     rendered
 }
 
-fn write_fixture(rendered: &str, check_only: bool) -> Result<(), Box<dyn Error>> {
+fn write_fixture(path: &str, rendered: &str, check_only: bool) -> Result<(), Box<dyn Error>> {
     if check_only {
-        let existing = fs::read_to_string(FIXTURE_PATH)?;
+        let existing = fs::read_to_string(path)?;
         if existing != rendered {
             return Err(format!(
-                "fixture {FIXTURE_PATH} is stale; run cargo run -p iroha_data_model --bin sumeragi_v2_wire_fixtures"
+                "fixture {path} is stale; run cargo run -p iroha_data_model --bin sumeragi_v2_wire_fixtures"
             )
             .into());
         }
         return Ok(());
     }
-    if let Some(parent) = Path::new(FIXTURE_PATH).parent() {
+    if let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(FIXTURE_PATH, rendered)?;
+    fs::write(path, rendered)?;
     Ok(())
 }
 
@@ -831,5 +836,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let values = build_values()?;
     let rows = build_rows(&values)?;
     validate_rows(&rows, &values)?;
-    write_fixture(&render(&rows), check_only)
+    write_fixture(FIXTURE_PATH, &render(&rows), check_only)?;
+    let mut status_json = norito::json::to_string_pretty(&values.status)?;
+    status_json.push('\n');
+    write_fixture(STATUS_JSON_FIXTURE_PATH, &status_json, check_only)
 }

@@ -1,8 +1,8 @@
 # iroha3-taira sample bundle
 
-- chain id: iroha3-taira
+- chain id: fc56984b-2be7-431d-840e-21514d1883f0
 - chain discriminant: 369
-- collectors: k=3 r=2
+- Sumeragi: protocol v2, 1 s cadence, one 10 s round timeout, mandatory DA
 - VRF seed (hex): 8BBF8F12EC79F8D85D18E2CE7A84B66C53E9CD4D4EBA357CD33CF28F0D65720B
 - genesis public key: ed0120CFBB23652880ABCAEEE2FA6F512A1657E5D7EDBC7B45589721FD86C2FEC9F559
 - peers:

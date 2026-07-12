@@ -37,14 +37,6 @@ macro_rules! same_certificate_body {
     }};
 }
 
-#[allow(unused_macros)]
-macro_rules! same_certificate_evidence_body {
-    ($left:expr, $right:expr) => {{
-        same_certificate_body!($left, $right)
-            && (!$left.present || $left.evidence == $right.evidence)
-    }};
-}
-
 verus! {
 
 /// Largest value representable by every production height/view/generation/WAL
@@ -56,6 +48,22 @@ pub open spec fn machine_u64_max() -> int {
 // ---------------------------------------------------------------------------
 // Common certificate and quorum facts
 // ---------------------------------------------------------------------------
+
+/// One validator entry in the exact frozen voting roster.
+pub struct ValidatorEvidenceProjection {
+    /// Canonical validator identity.
+    pub id: int,
+    /// Frozen positive voting power.
+    pub power: int,
+}
+
+/// One exact signer/signature entry carried by a QC or TC group.
+pub struct SignatureEvidenceProjection {
+    /// Canonical validator identity.
+    pub signer: int,
+    /// Identity of the complete opaque signature bytes.
+    pub evidence: int,
+}
 
 /// Safety projection of a quorum certificate.
 pub struct CertificateProjection {
@@ -71,14 +79,8 @@ pub struct CertificateProjection {
     pub view: int,
     /// Certified subject identity.
     pub subject: int,
-    /// Number of canonical distinct voting-validator signers.
-    pub signer_count: int,
-    /// Voting power represented by those signers.
-    pub signer_power: int,
-    /// Identity of the complete certificate evidence (signer set and
-    /// aggregate/signature bytes), distinct from its stable decision
-    /// reference.
-    pub evidence: int,
+    /// Exact canonical signer order and signature-byte identities.
+    pub signatures: Seq<SignatureEvidenceProjection>,
 }
 
 /// The absent certificate value.  Its remaining fields are canonicalized.
@@ -90,9 +92,7 @@ pub open spec fn absent_certificate() -> CertificateProjection {
         prepare: true,
         view: 0,
         subject: 0,
-        signer_count: 0,
-        signer_power: 0,
-        evidence: 0,
+        signatures: Seq::empty(),
     }
 }
 
@@ -111,13 +111,7 @@ pub open spec fn same_certificate_evidence(
     left: CertificateProjection,
     right: CertificateProjection,
 ) -> bool {
-    same_certificate_evidence_body!(left, right)
-}
-
-/// Canonical fixed-width identity stored for one timeout intent's optional
-/// full high QC.  Absence has no hidden evidence bytes.
-pub open spec fn certificate_evidence_identity(certificate: CertificateProjection) -> int {
-    if certificate.present { certificate.evidence } else { 0 }
+    left == right
 }
 
 /// A well-formed projected PrepareQC.
@@ -126,6 +120,7 @@ pub open spec fn valid_prepare(certificate: CertificateProjection) -> bool {
         && certificate.prepare
         && 0 <= certificate.height <= machine_u64_max()
         && 0 <= certificate.view <= machine_u64_max()
+        && certificate.signatures.len() > 0
 }
 
 /// A well-formed projected CommitQC.
@@ -134,6 +129,113 @@ pub open spec fn valid_commit(certificate: CertificateProjection) -> bool {
         && !certificate.prepare
         && 0 <= certificate.height <= machine_u64_max()
         && 0 <= certificate.view <= machine_u64_max()
+        && certificate.signatures.len() > 0
+}
+
+/// Exact frozen-roster shape accepted by `HeightContext::new`.
+pub open spec fn roster_is_canonical(
+    roster: Seq<ValidatorEvidenceProjection>,
+    total_power: int,
+) -> bool {
+    roster.len() > 0
+        && total_power
+            == roster.fold_left(
+                0int,
+                |sum: int, validator: ValidatorEvidenceProjection| sum + validator.power,
+            )
+        && 0 < total_power <= machine_u64_max()
+        && forall |index: int|
+            0 <= index < roster.len()
+                ==> roster[index].id >= 0 && roster[index].power > 0
+        && forall |left: int, right: int|
+            0 <= left < right < roster.len()
+                ==> roster[left].id < roster[right].id
+}
+
+/// A validator identity occurs in the exact frozen roster.
+pub open spec fn roster_contains(
+    roster: Seq<ValidatorEvidenceProjection>,
+    validator: int,
+) -> bool {
+    exists |index: int|
+        0 <= index < roster.len() && roster[index].id == validator
+}
+
+/// Voting power of one roster member.  Callers establish membership first,
+/// making the selected index unique because the roster is strictly ordered.
+pub open spec fn roster_power_of(
+    roster: Seq<ValidatorEvidenceProjection>,
+    validator: int,
+) -> int
+    recommends
+        roster_contains(roster, validator),
+{
+    let index = choose |index: int|
+        0 <= index < roster.len() && roster[index].id == validator;
+    roster[index].power
+}
+
+/// Exact signer ordering, membership, and signature-byte presence checked by
+/// `Quorum::calculate` after cryptographic verification has produced the
+/// authenticated signature evidence.
+pub open spec fn signature_evidence_is_canonical(
+    signatures: Seq<SignatureEvidenceProjection>,
+    roster: Seq<ValidatorEvidenceProjection>,
+) -> bool {
+    signatures.len() > 0
+        && forall |index: int|
+            0 <= index < signatures.len()
+                ==> signatures[index].evidence >= 0
+                    && roster_contains(roster, signatures[index].signer)
+        && forall |left: int, right: int|
+            0 <= left < right < signatures.len()
+                ==> signatures[left].signer < signatures[right].signer
+}
+
+/// Exact voting power represented by the canonical signer sequence.
+pub open spec fn signature_evidence_power(
+    signatures: Seq<SignatureEvidenceProjection>,
+    roster: Seq<ValidatorEvidenceProjection>,
+) -> int {
+    signatures.fold_left(
+        0int,
+        |sum: int, signature: SignatureEvidenceProjection|
+            sum + roster_power_of(roster, signature.signer),
+    )
+}
+
+/// Both production quorum thresholds derived from exact signer contents.
+pub open spec fn signature_evidence_has_dual_quorum(
+    signatures: Seq<SignatureEvidenceProjection>,
+    roster: Seq<ValidatorEvidenceProjection>,
+    total_power: int,
+) -> bool {
+    signature_evidence_is_canonical(signatures, roster)
+        && signatures.len() * 3 > roster.len() * 2
+        && signature_evidence_power(signatures, roster) * 3 > total_power * 2
+}
+
+/// Full QC admission against one frozen height context.  No caller-provided
+/// `certificate_valid` bit participates in this predicate.
+pub open spec fn certificate_valid_for_frozen_context(
+    certificate: CertificateProjection,
+    context: int,
+    height: int,
+    roster: Seq<ValidatorEvidenceProjection>,
+    total_power: int,
+    prepare: bool,
+) -> bool {
+    certificate.present
+        && certificate.context == context
+        && certificate.height == height
+        && certificate.prepare == prepare
+        && 0 <= certificate.view <= machine_u64_max()
+        && roster_is_canonical(roster, total_power)
+        && signature_evidence_has_dual_quorum(
+            certificate.signatures,
+            roster,
+            total_power,
+        )
 }
 
 /// Equal-view certificates do not conflict and a higher one may replace one.
@@ -548,6 +650,104 @@ pub struct WalAppendLifecycleProjection {
     pub failed_closed: bool,
 }
 
+/// Exact four-state append typestate shared with `WalAppendState::append`.
+pub struct WalAppendTypestateProjection {
+    /// Initial stage before I/O.
+    pub initial: u8,
+    /// Operation applied after successful `write_all`.
+    pub write_operation: u8,
+    /// Stage following the write operation.
+    pub after_write: u8,
+    /// Operation applied after successful `flush`.
+    pub flush_operation: u8,
+    /// Stage following the flush operation.
+    pub after_flush: u8,
+    /// Operation applied after successful `sync_data`.
+    pub sync_operation: u8,
+    /// Final stage following durable synchronization.
+    pub after_sync: u8,
+    /// Whether production may mint the append receipt.
+    pub receipt_minted: bool,
+}
+
+/// Exact stage transition shared textually with production.
+pub open spec fn production_wal_append_stage_next(stage: u8, operation: u8) -> u8 {
+    wal_append_stage_next_body!(stage, operation)
+}
+
+/// Exact receipt stage shared textually with production.
+pub open spec fn production_wal_append_stage_acknowledged(stage: u8) -> bool {
+    wal_append_stage_acknowledged_body!(stage)
+}
+
+/// Full typestate corridor executed by the production append function.
+pub open spec fn production_wal_append_typestate_valid(
+    transition: WalAppendTypestateProjection,
+) -> bool {
+    transition.initial == 0
+        && transition.after_write
+            == production_wal_append_stage_next(
+                transition.initial,
+                transition.write_operation,
+            )
+        && transition.after_flush
+            == production_wal_append_stage_next(
+                transition.after_write,
+                transition.flush_operation,
+            )
+        && transition.after_sync
+            == production_wal_append_stage_next(
+                transition.after_flush,
+                transition.sync_operation,
+            )
+        && transition.receipt_minted
+            == production_wal_append_stage_acknowledged(transition.after_sync)
+}
+
+/// Verus executable instance of the exact production stage transition.
+pub fn verified_wal_append_stage_next(stage: u8, operation: u8) -> (next: u8)
+    ensures
+        next == production_wal_append_stage_next(stage, operation),
+{
+    wal_append_stage_next_body!(stage, operation)
+}
+
+/// Reaching the receipt stage uniquely proves write, then flush, then sync.
+pub proof fn wal_append_typestate_receipt_has_unique_order(
+    transition: WalAppendTypestateProjection,
+)
+    requires
+        production_wal_append_typestate_valid(transition),
+        transition.receipt_minted,
+    ensures
+        transition.initial == 0,
+        transition.write_operation == 1,
+        transition.after_write == 1,
+        transition.flush_operation == 2,
+        transition.after_flush == 2,
+        transition.sync_operation == 3,
+        transition.after_sync == 3,
+{
+}
+
+/// A skipped, repeated, or reordered append operation reaches only the
+/// rejected sentinel and can never authorize a receipt.
+pub proof fn wal_append_typestate_rejects_out_of_order(
+    stage: u8,
+    operation: u8,
+)
+    requires
+        !((stage == 0 && operation == 1)
+            || (stage == 1 && operation == 2)
+            || (stage == 2 && operation == 3)),
+    ensures
+        production_wal_append_stage_next(stage, operation) == u8::MAX,
+        !production_wal_append_stage_acknowledged(
+            production_wal_append_stage_next(stage, operation),
+        ),
+{
+}
+
 /// Exact append lifecycle implemented by `WalAppendState::append`.
 pub open spec fn wal_append_lifecycle_valid(step: WalAppendLifecycleProjection) -> bool {
     (!step.write_complete || 0 < step.write_order)
@@ -713,18 +913,311 @@ pub proof fn incomplete_kura_durability_cannot_authorize_wal_retirement(
 // Exact WAL safety projection
 // ---------------------------------------------------------------------------
 
+/// One exact timeout-signature group and the full high PrepareQC its members
+/// signed, or the canonical absent certificate.
+pub struct TimeoutGroupProjection {
+    /// Full high PrepareQC evidence carried by this group.
+    pub highest_prepare: CertificateProjection,
+    /// Canonically ordered signer/signature evidence for this group.
+    pub signatures: Seq<SignatureEvidenceProjection>,
+}
+
+/// Exact grouped timeout certificate carried by `InstallTimeout` and proposal
+/// justifications.
+pub struct TimeoutCertificateProjection {
+    /// Frozen height-context identity.
+    pub context: int,
+    /// Frozen block height.
+    pub height: int,
+    /// Timed-out view.
+    pub view: int,
+    /// Strictly reference-ordered, signer-disjoint groups.
+    pub groups: Seq<TimeoutGroupProjection>,
+}
+
+/// Stable certificate reference used by the frozen parent-CommitQC input.
+/// Signature evidence belongs to the preceding height and is intentionally
+/// outside the active-height reducer.
+pub struct CertificateReferenceProjection {
+    /// Whether a parent reference is present.
+    pub present: bool,
+    /// Parent height-context identity.
+    pub context: int,
+    /// Parent block height.
+    pub height: int,
+    /// Prepare when true and Commit when false.
+    pub prepare: bool,
+    /// View in which the parent certificate formed.
+    pub view: int,
+    /// Finalized parent subject.
+    pub subject: int,
+}
+
+/// Proposal justification carried by the exact durable proposal intent.
+pub enum ProposalJustificationProjection {
+    /// View zero is linked to the frozen parent decision reference.
+    ParentCommit { parent: CertificateReferenceProjection },
+    /// A later view is linked to the immediately preceding full TC.
+    Timeout { certificate: TimeoutCertificateProjection },
+}
+
+/// Semantic parent-decision equality used by production: the view and signer
+/// evidence may differ, while context, height, Commit phase, and subject must
+/// match exactly.
+pub open spec fn same_commit_reference(
+    left: CertificateReferenceProjection,
+    right: CertificateReferenceProjection,
+) -> bool {
+    left.present == right.present
+        && (!left.present
+            || (!left.prepare
+                && !right.prepare
+                && left.context == right.context
+                && left.height == right.height
+                && left.subject == right.subject))
+}
+
+/// Deterministic roster-rotation leader from the frozen hash-derived start.
+pub open spec fn projected_leader(
+    roster: Seq<ValidatorEvidenceProjection>,
+    leader_start: int,
+    view: int,
+) -> int
+    recommends
+        roster.len() > 0,
+        0 <= leader_start < roster.len(),
+        0 <= view,
+{
+    roster[(leader_start + view % (roster.len() as int)) % (roster.len() as int)].id
+}
+
+/// Membership in one exact signature sequence.
+pub open spec fn signature_sequence_contains(
+    signatures: Seq<SignatureEvidenceProjection>,
+    signer: int,
+) -> bool {
+    exists |index: int|
+        0 <= index < signatures.len() && signatures[index].signer == signer
+}
+
+/// Stable-reference ordering used by production `Option<CertificateRef>`
+/// group keys.  Valid TC groups all carry PrepareQCs for the same context and
+/// height, but spelling the complete order keeps the projection exact.
+pub open spec fn certificate_reference_strictly_less(
+    left: CertificateProjection,
+    right: CertificateProjection,
+) -> bool {
+    (!left.present && right.present)
+        || (left.present
+            && right.present
+            && (left.context < right.context
+                || (left.context == right.context
+                    && (left.height < right.height
+                        || (left.height == right.height
+                            && ((left.prepare && !right.prepare)
+                                || (left.prepare == right.prepare
+                                    && (left.view < right.view
+                                        || (left.view == right.view
+                                            && left.subject < right.subject)))))))))
+}
+
+/// Highest PrepareQC selected by production's deterministic group scan.
+pub open spec fn timeout_selected_prepare(
+    certificate: TimeoutCertificateProjection,
+) -> CertificateProjection {
+    certificate.groups.fold_left(
+        absent_certificate(),
+        |selected: CertificateProjection, group: TimeoutGroupProjection|
+            if group.highest_prepare.present
+                && (!selected.present
+                    || group.highest_prepare.view > selected.view
+                    || (group.highest_prepare.view == selected.view
+                        && group.highest_prepare.subject >= selected.subject))
+            {
+                group.highest_prepare
+            } else {
+                selected
+            },
+    )
+}
+
+/// Exact signer count in all disjoint timeout groups.
+pub open spec fn timeout_signer_count(
+    certificate: TimeoutCertificateProjection,
+) -> int {
+    certificate.groups.fold_left(
+        0int,
+        |count: int, group: TimeoutGroupProjection| count + group.signatures.len(),
+    )
+}
+
+/// Exact voting power in all disjoint timeout groups.
+pub open spec fn timeout_signer_power(
+    certificate: TimeoutCertificateProjection,
+    roster: Seq<ValidatorEvidenceProjection>,
+) -> int {
+    certificate.groups.fold_left(
+        0int,
+        |power: int, group: TimeoutGroupProjection|
+            power + signature_evidence_power(group.signatures, roster),
+    )
+}
+
+/// Full TC validation derived from exact group, signer, QC, roster, count,
+/// and power contents.  No `certificate_valid` or disjointness bit is trusted.
+pub open spec fn timeout_certificate_valid_for_frozen_context(
+    certificate: TimeoutCertificateProjection,
+    context: int,
+    height: int,
+    roster: Seq<ValidatorEvidenceProjection>,
+    total_power: int,
+) -> bool {
+    certificate.context == context
+        && certificate.height == height
+        && 0 <= certificate.view <= machine_u64_max()
+        && roster_is_canonical(roster, total_power)
+        && certificate.groups.len() > 0
+        && forall |group_index: int|
+            0 <= group_index < certificate.groups.len()
+                ==> certificate.groups[group_index].signatures.len() > 0
+                    && signature_evidence_is_canonical(
+                        certificate.groups[group_index].signatures,
+                        roster,
+                    )
+                    && (!certificate.groups[group_index].highest_prepare.present
+                        || (certificate_valid_for_frozen_context(
+                                certificate.groups[group_index].highest_prepare,
+                                context,
+                                height,
+                                roster,
+                                total_power,
+                                true,
+                            )
+                            && certificate.groups[group_index].highest_prepare.view
+                                <= certificate.view))
+        && forall |left: int, right: int|
+            0 <= left < right < certificate.groups.len()
+                ==> certificate_reference_strictly_less(
+                        certificate.groups[left].highest_prepare,
+                        certificate.groups[right].highest_prepare,
+                    )
+                    && forall |signature_index: int|
+                        0 <= signature_index
+                                < certificate.groups[left].signatures.len()
+                            ==> !signature_sequence_contains(
+                                certificate.groups[right].signatures,
+                                certificate.groups[left].signatures[signature_index].signer,
+                            )
+                    && (certificate.groups[left].highest_prepare.present
+                            && certificate.groups[right].highest_prepare.present
+                            && certificate.groups[left].highest_prepare.view
+                                == certificate.groups[right].highest_prepare.view
+                        ==> certificate.groups[left].highest_prepare.subject
+                            == certificate.groups[right].highest_prepare.subject)
+        && timeout_signer_count(certificate) * 3 > roster.len() * 2
+        && timeout_signer_power(certificate, roster) * 3 > total_power * 2
+}
+
+/// Exact parent/TC and lock-release rule used by proposal admission and WAL
+/// replay.  All facts are derived from the full justification and frozen
+/// context rather than a `justification_safe` bit.
+pub open spec fn proposal_justification_is_safe(
+    justification: ProposalJustificationProjection,
+    view: int,
+    subject: int,
+    context: int,
+    height: int,
+    roster: Seq<ValidatorEvidenceProjection>,
+    total_power: int,
+    parent_commit: CertificateReferenceProjection,
+    locked: CertificateProjection,
+) -> bool {
+    let selected = match justification {
+        ProposalJustificationProjection::ParentCommit { parent } => {
+            if view == 0 && same_commit_reference(parent, parent_commit) {
+                absent_certificate()
+            } else {
+                // A present Commit-shaped sentinel makes the final safe-value
+                // checks fail without introducing a validity boolean.
+                CertificateProjection {
+                    present: true,
+                    context: 0,
+                    height: 0,
+                    prepare: false,
+                    view: 0,
+                    subject: 0,
+                    signatures: Seq::empty(),
+                }
+            }
+        }
+        ProposalJustificationProjection::Timeout { certificate } => {
+            if view > 0
+                && certificate.view < machine_u64_max()
+                && certificate.view + 1 == view
+                && timeout_certificate_valid_for_frozen_context(
+                    certificate,
+                    context,
+                    height,
+                    roster,
+                    total_power,
+                )
+            {
+                timeout_selected_prepare(certificate)
+            } else {
+                CertificateProjection {
+                    present: true,
+                    context: 0,
+                    height: 0,
+                    prepare: false,
+                    view: 0,
+                    subject: 0,
+                    signatures: Seq::empty(),
+                }
+            }
+        }
+    };
+    (match justification {
+        ProposalJustificationProjection::ParentCommit { parent } => {
+            view == 0 && same_commit_reference(parent, parent_commit)
+        }
+        ProposalJustificationProjection::Timeout { certificate } => {
+            view > 0
+                && certificate.view < machine_u64_max()
+                && certificate.view + 1 == view
+                && timeout_certificate_valid_for_frozen_context(
+                    certificate,
+                    context,
+                    height,
+                    roster,
+                    total_power,
+                )
+                && (!selected.present || selected.subject == subject)
+        }
+    })
+        && (!locked.present
+            || locked.subject == subject
+            || (selected.present
+                && selected.prepare
+                && selected.subject == subject
+                && selected.view > locked.view))
+}
+
 /// Every production `WalRecord` variant, projected onto checked predicates.
 pub enum WalRecordProjection {
     /// `WalRecord::ProposalIntent`.
     ProposalIntent {
+        /// Frozen height-context identity carried by the proposal.
+        context: int,
+        /// Proposal height.
+        height: int,
         /// Proposal view.
         view: int,
         /// Proposal subject.
         subject: int,
-        /// Projection of the local-leader/context/round checks.
-        local_leader_valid: bool,
-        /// Projection of parent/TC justification and safe-unlock checks.
-        justification_safe: bool,
+        /// Exact proposer identity.
+        proposer: int,
+        /// Full parent-CommitQC or preceding-TC justification.
+        justification: ProposalJustificationProjection,
     },
     /// `WalRecord::PrepareIntent`.
     PrepareIntent {
@@ -745,21 +1238,23 @@ pub enum WalRecordProjection {
     ObservePrepare {
         /// Observed PrepareQC.
         certificate: CertificateProjection,
-        /// Projection of full QC validation against the frozen context.
-        certificate_valid: bool,
     },
     /// `WalRecord::LockAndCommit`.
     LockAndCommit {
         /// PrepareQC stored atomically with the Commit intent.
         prepare: CertificateProjection,
+        /// Frozen height-context identity carried by the Commit vote.
+        vote_context: int,
+        /// Commit vote height.
+        vote_height: int,
         /// Commit vote view.
         vote_view: int,
         /// Commit vote subject.
         vote_subject: int,
-        /// Projection of local Commit vote validation.
-        local_vote_valid: bool,
-        /// Projection of full PrepareQC validation.
-        certificate_valid: bool,
+        /// Frozen-roster index of the Commit signer.
+        vote_signer: int,
+        /// Commit when true and Prepare when false.
+        is_commit: bool,
     },
     /// `WalRecord::TimeoutIntent`.
     TimeoutIntent {
@@ -777,19 +1272,13 @@ pub enum WalRecordProjection {
     },
     /// `WalRecord::InstallTimeout`.
     InstallTimeout {
-        /// View certified by the TC; installation enters `tc_view + 1`.
-        tc_view: int,
-        /// Projection of grouped-signature and dual-quorum TC validation.
-        certificate_valid: bool,
-        /// Highest PrepareQC selected from all TC groups, or absent.
-        selected_prepare: CertificateProjection,
+        /// Exact grouped TC; installation enters `certificate.view + 1`.
+        timeout_certificate: TimeoutCertificateProjection,
     },
     /// `WalRecord::Decision`.
     Decision {
         /// CommitQC decision.
         certificate: CertificateProjection,
-        /// Projection of full CommitQC validation.
-        certificate_valid: bool,
     },
 }
 
@@ -809,9 +1298,15 @@ pub struct WalStateProjection {
     pub context: int,
     /// Frozen height.
     pub height: int,
-    /// Number of validators in the frozen ordered voting roster.
-    pub validator_count: int,
-    /// Frozen-roster index of the local validator, or `-1` for an observer.
+    /// Exact frozen ordered voting roster, including voting powers.
+    pub roster: Seq<ValidatorEvidenceProjection>,
+    /// Exact total voting power checked when the context was frozen.
+    pub total_power: int,
+    /// Hash-derived roster start used for deterministic leader rotation.
+    pub leader_start: int,
+    /// Frozen parent CommitQC semantic reference, absent only at height one.
+    pub parent_commit: CertificateReferenceProjection,
+    /// Local validator identity, or `-1` for an observer.
     pub local_validator: int,
     /// Persisted current view.
     pub view: int,
@@ -823,8 +1318,8 @@ pub struct WalStateProjection {
     pub prepare_intents: Map<int, int>,
     /// Unique local Commit subject per view.
     pub commit_intents: Map<int, int>,
-    /// Unique local timeout high-QC evidence identity per view.
-    pub timeout_intents: Map<int, int>,
+    /// Unique local timeout full-high-QC evidence per view.
+    pub timeout_intents: Map<int, CertificateProjection>,
     /// Highest observed PrepareQC.
     pub highest_prepare: CertificateProjection,
     /// Durable lock.
@@ -842,7 +1337,10 @@ pub open spec fn wal_states_equivalent(
 ) -> bool {
     left.context == right.context
         && left.height == right.height
-        && left.validator_count == right.validator_count
+        && left.roster =~= right.roster
+        && left.total_power == right.total_power
+        && left.leader_start == right.leader_start
+        && left.parent_commit == right.parent_commit
         && left.local_validator == right.local_validator
         && left.view == right.view
         && left.last_id == right.last_id
@@ -850,18 +1348,25 @@ pub open spec fn wal_states_equivalent(
         && left.prepare_intents =~= right.prepare_intents
         && left.commit_intents =~= right.commit_intents
         && left.timeout_intents =~= right.timeout_intents
-        && same_certificate_evidence(left.highest_prepare, right.highest_prepare)
-        && same_certificate_evidence(left.locked, right.locked)
+        && left.highest_prepare == right.highest_prepare
+        && left.locked == right.locked
         && left.last_timeout_view == right.last_timeout_view
-        && same_certificate_evidence(left.decision, right.decision)
+        && left.decision == right.decision
 }
 
 /// The invariant reconstructed from every accepted complete WAL prefix.
 pub open spec fn wal_invariant(state: WalStateProjection) -> bool {
     0 <= state.height <= machine_u64_max()
         && 0 <= state.view <= machine_u64_max()
-        && 0 < state.validator_count
-        && -1 <= state.local_validator < state.validator_count
+        && roster_is_canonical(state.roster, state.total_power)
+        && 0 <= state.leader_start < state.roster.len()
+        && ((state.height == 1 && !state.parent_commit.present)
+            || (state.height > 1
+                && state.parent_commit.present
+                && !state.parent_commit.prepare
+                && state.parent_commit.height + 1 == state.height))
+        && (state.local_validator == -1
+            || roster_contains(state.roster, state.local_validator))
         && state.last_id <= machine_u64_max()
         && state.last_timeout_view < state.view
         && (!state.highest_prepare.present
@@ -874,7 +1379,8 @@ pub open spec fn wal_invariant(state: WalStateProjection) -> bool {
                 && state.highest_prepare.view >= state.locked.view
                 && (state.highest_prepare.view != state.locked.view
                     || state.highest_prepare.subject == state.locked.subject)))
-        && (!state.decision.present || valid_commit(state.decision))
+        && (!state.decision.present
+            || valid_commit(state.decision))
 }
 
 /// A map insertion is permitted only when it does not change an existing
@@ -898,14 +1404,31 @@ pub open spec fn wal_frame_admissible(
         && frame.context == before.context
         && match frame.record {
             WalRecordProjection::ProposalIntent {
+                context,
+                height,
                 view,
                 subject,
-                local_leader_valid,
-                justification_safe,
+                proposer,
+                justification,
             } => {
-                local_leader_valid
-                    && justification_safe
+                context == before.context
+                    && height == before.height
                     && view == before.view
+                    && proposer == before.local_validator
+                    && roster_contains(before.roster, proposer)
+                    && proposer
+                        == projected_leader(before.roster, before.leader_start, view)
+                    && proposal_justification_is_safe(
+                        justification,
+                        view,
+                        subject,
+                        before.context,
+                        before.height,
+                        before.roster,
+                        before.total_power,
+                        before.parent_commit,
+                        before.locked,
+                    )
                     && !before.timeout_intents.dom().contains(view)
                     && unique_insert_allowed(before.proposal_intents, view, subject)
             }
@@ -921,31 +1444,45 @@ pub open spec fn wal_frame_admissible(
                     && height == before.height
                     && is_prepare
                     && signer == before.local_validator
-                    && 0 <= signer
-                    && signer < before.validator_count
+                    && roster_contains(before.roster, signer)
                     && view == before.view
                     && !before.timeout_intents.dom().contains(view)
                     && unique_insert_allowed(before.prepare_intents, view, subject)
             }
-            WalRecordProjection::ObservePrepare {
-                certificate,
-                certificate_valid,
-            } => {
-                certificate_valid
-                    && valid_prepare(certificate)
+            WalRecordProjection::ObservePrepare { certificate } => {
+                certificate_valid_for_frozen_context(
+                    certificate,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                    true,
+                )
                     && certificate.view <= before.view
                     && compatible_highest_update(before.highest_prepare, certificate)
             }
             WalRecordProjection::LockAndCommit {
                 prepare,
+                vote_context,
+                vote_height,
                 vote_view,
                 vote_subject,
-                local_vote_valid,
-                certificate_valid,
+                vote_signer,
+                is_commit,
             } => {
-                local_vote_valid
-                    && certificate_valid
-                    && valid_prepare(prepare)
+                certificate_valid_for_frozen_context(
+                    prepare,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                    true,
+                )
+                    && vote_context == before.context
+                    && vote_height == before.height
+                    && is_commit
+                    && vote_signer == before.local_validator
+                    && roster_contains(before.roster, vote_signer)
                     && vote_view == before.view
                     && vote_view == prepare.view
                     && vote_subject == prepare.subject
@@ -968,25 +1505,28 @@ pub open spec fn wal_frame_admissible(
                     && height == before.height
                     && view == before.view
                     && signer == before.local_validator
-                    && 0 <= signer
-                    && signer < before.validator_count
+                    && roster_contains(before.roster, signer)
                     && same_certificate_evidence(highest_prepare, before.highest_prepare)
-                    && unique_insert_allowed(
-                        before.timeout_intents,
-                        view,
-                        certificate_evidence_identity(highest_prepare),
-                    )
+                    && (!before.timeout_intents.dom().contains(view)
+                        || same_certificate_evidence(
+                            before.timeout_intents[view],
+                            highest_prepare,
+                        ))
             }
-            WalRecordProjection::InstallTimeout {
-                tc_view,
-                certificate_valid,
-                selected_prepare,
-            } => {
-                certificate_valid
-                    && tc_view >= before.view
-                    && 0 <= tc_view < machine_u64_max()
+            WalRecordProjection::InstallTimeout { timeout_certificate } => {
+                let selected_prepare = timeout_selected_prepare(timeout_certificate);
+                timeout_certificate_valid_for_frozen_context(
+                    timeout_certificate,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                )
+                    && timeout_certificate.view >= before.view
+                    && 0 <= timeout_certificate.view < machine_u64_max()
                     && (!selected_prepare.present || valid_prepare(selected_prepare))
-                    && (!selected_prepare.present || selected_prepare.view <= tc_view)
+                    && (!selected_prepare.present
+                        || selected_prepare.view <= timeout_certificate.view)
                     && (!selected_prepare.present
                         || compatible_highest_update(before.highest_prepare, selected_prepare))
                     && (!selected_prepare.present
@@ -994,12 +1534,15 @@ pub open spec fn wal_frame_admissible(
                         || selected_prepare.view != before.locked.view
                         || selected_prepare.subject == before.locked.subject)
             }
-            WalRecordProjection::Decision {
-                certificate,
-                certificate_valid,
-            } => {
-                certificate_valid
-                    && valid_commit(certificate)
+            WalRecordProjection::Decision { certificate } => {
+                certificate_valid_for_frozen_context(
+                    certificate,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                    false,
+                )
                     && (!before.decision.present
                         || same_certificate(before.decision, certificate))
             }
@@ -1013,7 +1556,10 @@ pub open spec fn same_wal_identity_and_intents(
 ) -> bool {
     after.context == before.context
         && after.height == before.height
-        && after.validator_count == before.validator_count
+        && after.roster =~= before.roster
+        && after.total_power == before.total_power
+        && after.leader_start == before.leader_start
+        && after.parent_commit == before.parent_commit
         && after.local_validator == before.local_validator
 }
 
@@ -1034,13 +1580,10 @@ pub open spec fn wal_apply(
                     && after.prepare_intents =~= before.prepare_intents
                     && after.commit_intents =~= before.commit_intents
                     && after.timeout_intents =~= before.timeout_intents
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        before.highest_prepare,
-                    )
-                    && same_certificate_evidence(after.locked, before.locked)
+                    && after.highest_prepare == before.highest_prepare
+                    && after.locked == before.locked
                     && after.last_timeout_view == before.last_timeout_view
-                    && same_certificate_evidence(after.decision, before.decision)
+                    && after.decision == before.decision
             }
             WalRecordProjection::PrepareIntent { view, subject, .. } => {
                 after.view == before.view
@@ -1048,13 +1591,10 @@ pub open spec fn wal_apply(
                     && after.prepare_intents =~= before.prepare_intents.insert(view, subject)
                     && after.commit_intents =~= before.commit_intents
                     && after.timeout_intents =~= before.timeout_intents
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        before.highest_prepare,
-                    )
-                    && same_certificate_evidence(after.locked, before.locked)
+                    && after.highest_prepare == before.highest_prepare
+                    && after.locked == before.locked
                     && after.last_timeout_view == before.last_timeout_view
-                    && same_certificate_evidence(after.decision, before.decision)
+                    && after.decision == before.decision
             }
             WalRecordProjection::ObservePrepare { certificate, .. } => {
                 after.view == before.view
@@ -1062,13 +1602,11 @@ pub open spec fn wal_apply(
                     && after.prepare_intents =~= before.prepare_intents
                     && after.commit_intents =~= before.commit_intents
                     && after.timeout_intents =~= before.timeout_intents
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        highest_after_update(before.highest_prepare, certificate),
-                    )
-                    && same_certificate_evidence(after.locked, before.locked)
+                    && after.highest_prepare
+                        == highest_after_update(before.highest_prepare, certificate)
+                    && after.locked == before.locked
                     && after.last_timeout_view == before.last_timeout_view
-                    && same_certificate_evidence(after.decision, before.decision)
+                    && after.decision == before.decision
             }
             WalRecordProjection::LockAndCommit {
                 prepare,
@@ -1082,13 +1620,11 @@ pub open spec fn wal_apply(
                     && after.commit_intents
                         =~= before.commit_intents.insert(vote_view, vote_subject)
                     && after.timeout_intents =~= before.timeout_intents
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        highest_after_update(before.highest_prepare, prepare),
-                    )
-                    && same_certificate_evidence(after.locked, prepare)
+                    && after.highest_prepare
+                        == highest_after_update(before.highest_prepare, prepare)
+                    && after.locked == prepare
                     && after.last_timeout_view == before.last_timeout_view
-                    && same_certificate_evidence(after.decision, before.decision)
+                    && after.decision == before.decision
             }
             WalRecordProjection::TimeoutIntent {
                 view,
@@ -1100,42 +1636,29 @@ pub open spec fn wal_apply(
                     && after.prepare_intents =~= before.prepare_intents
                     && after.commit_intents =~= before.commit_intents
                     && after.timeout_intents
-                        =~= before.timeout_intents.insert(
-                            view,
-                            certificate_evidence_identity(highest_prepare),
-                        )
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        before.highest_prepare,
-                    )
-                    && same_certificate_evidence(after.locked, before.locked)
+                        =~= before.timeout_intents.insert(view, highest_prepare)
+                    && after.highest_prepare == before.highest_prepare
+                    && after.locked == before.locked
                     && after.last_timeout_view == before.last_timeout_view
-                    && same_certificate_evidence(after.decision, before.decision)
+                    && after.decision == before.decision
             }
-            WalRecordProjection::InstallTimeout {
-                tc_view,
-                selected_prepare,
-                ..
-            } => {
-                after.view == tc_view + 1
+            WalRecordProjection::InstallTimeout { timeout_certificate } => {
+                let selected_prepare = timeout_selected_prepare(timeout_certificate);
+                after.view == timeout_certificate.view + 1
                     && after.proposal_intents =~= before.proposal_intents
                     && after.prepare_intents =~= before.prepare_intents
                     && after.commit_intents =~= before.commit_intents
                     && after.timeout_intents =~= before.timeout_intents
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        if selected_prepare.present {
+                    && after.highest_prepare
+                        == if selected_prepare.present {
                             highest_after_update(before.highest_prepare, selected_prepare)
                         } else {
                             before.highest_prepare
-                        },
-                    )
-                    && same_certificate_evidence(
-                        after.locked,
-                        lock_after_timeout(before.locked, selected_prepare),
-                    )
-                    && after.last_timeout_view == tc_view
-                    && same_certificate_evidence(after.decision, before.decision)
+                        }
+                    && after.locked
+                        == lock_after_timeout(before.locked, selected_prepare)
+                    && after.last_timeout_view == timeout_certificate.view
+                    && after.decision == before.decision
             }
             WalRecordProjection::Decision { certificate, .. } => {
                 after.view == before.view
@@ -1143,16 +1666,11 @@ pub open spec fn wal_apply(
                     && after.prepare_intents =~= before.prepare_intents
                     && after.commit_intents =~= before.commit_intents
                     && after.timeout_intents =~= before.timeout_intents
-                    && same_certificate_evidence(
-                        after.highest_prepare,
-                        before.highest_prepare,
-                    )
-                    && same_certificate_evidence(after.locked, before.locked)
+                    && after.highest_prepare == before.highest_prepare
+                    && after.locked == before.locked
                     && after.last_timeout_view == before.last_timeout_view
-                    && same_certificate_evidence(
-                        after.decision,
-                        decision_after_update(before.decision, certificate),
-                    )
+                    && after.decision
+                        == decision_after_update(before.decision, certificate)
             }
         }
 }
@@ -1250,7 +1768,10 @@ pub proof fn wal_apply_preserves_all_existing_intents(
             #![trigger before.timeout_intents[view], after.timeout_intents[view]]
             before.timeout_intents.dom().contains(view)
             ==> after.timeout_intents.dom().contains(view)
-                && after.timeout_intents[view] == before.timeout_intents[view],
+                && same_certificate_evidence(
+                    after.timeout_intents[view],
+                    before.timeout_intents[view],
+                ),
 {
     match frame.record {
         WalRecordProjection::ProposalIntent { view, subject, .. } => {
@@ -1306,13 +1827,14 @@ pub proof fn wal_apply_preserves_all_existing_intents(
                 #![trigger before.timeout_intents[old_view], after.timeout_intents[old_view]]
                 before.timeout_intents.dom().contains(old_view)
                 implies after.timeout_intents.dom().contains(old_view)
-                    && after.timeout_intents[old_view]
-                        == before.timeout_intents[old_view] by {
+                    && same_certificate_evidence(
+                        after.timeout_intents[old_view],
+                        before.timeout_intents[old_view],
+                    ) by {
                 if old_view == view {
-                    assert(unique_insert_allowed(
-                        before.timeout_intents,
-                        view,
-                        certificate_evidence_identity(highest_prepare),
+                    assert(same_certificate_evidence(
+                        before.timeout_intents[view],
+                        highest_prepare,
                     ));
                 }
             }
@@ -1390,6 +1912,53 @@ pub proof fn wal_apply_preserves_decision_uniqueness(
     }
 }
 
+/// ProposalIntent admission is derived from the full proposal, frozen roster,
+/// deterministic rotation, parent/TC justification, and durable lock.  No
+/// local-leader or justification-validity bit crosses the proof boundary.
+pub proof fn proposal_intent_guard_is_derived_from_frozen_context(
+    before: WalStateProjection,
+    frame: WalFrameProjection,
+)
+    requires
+        wal_frame_admissible(before, frame),
+    ensures
+        match frame.record {
+            WalRecordProjection::ProposalIntent {
+                context,
+                height,
+                view,
+                subject,
+                proposer,
+                justification,
+            } => {
+                context == before.context
+                    && height == before.height
+                    && view == before.view
+                    && proposer == before.local_validator
+                    && roster_contains(before.roster, proposer)
+                    && proposer
+                        == projected_leader(before.roster, before.leader_start, view)
+                    && proposal_justification_is_safe(
+                        justification,
+                        view,
+                        subject,
+                        before.context,
+                        before.height,
+                        before.roster,
+                        before.total_power,
+                        before.parent_commit,
+                        before.locked,
+                    )
+            }
+            _ => true,
+        },
+{
+    match frame.record {
+        WalRecordProjection::ProposalIntent { .. } => {},
+        _ => {},
+    }
+}
+
 /// ProposalIntent installs exactly one proposal subject at its projected view.
 pub proof fn proposal_intent_branch_postcondition(
     before: WalStateProjection,
@@ -1435,8 +2004,7 @@ pub proof fn prepare_intent_guard_is_derived_from_vote_and_frozen_context(
                     && height == before.height
                     && is_prepare
                     && signer == before.local_validator
-                    && 0 <= signer
-                    && signer < before.validator_count
+                    && roster_contains(before.roster, signer)
             }
             _ => true,
         },
@@ -1473,6 +2041,35 @@ pub proof fn prepare_intent_branch_postcondition(
 
 /// ObservePrepare changes only the highest-PrepareQC projection and cannot
 /// select a lower certificate.
+pub proof fn observe_prepare_guard_derives_exact_qc_validation(
+    before: WalStateProjection,
+    frame: WalFrameProjection,
+)
+    requires
+        wal_frame_admissible(before, frame),
+    ensures
+        match frame.record {
+            WalRecordProjection::ObservePrepare { certificate } => {
+                certificate_valid_for_frozen_context(
+                    certificate,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                    true,
+                )
+            }
+            _ => true,
+        },
+{
+    match frame.record {
+        WalRecordProjection::ObservePrepare { .. } => {},
+        _ => {},
+    }
+}
+
+/// ObservePrepare changes only the highest-PrepareQC projection and cannot
+/// select a lower certificate.
 pub proof fn observe_prepare_branch_postcondition(
     before: WalStateProjection,
     frame: WalFrameProjection,
@@ -1495,6 +2092,106 @@ pub proof fn observe_prepare_branch_postcondition(
 {
     match frame.record {
         WalRecordProjection::ObservePrepare { .. } => {},
+        _ => {},
+    }
+}
+
+/// LockAndCommit admissibility derives the local Commit-vote checks from the
+/// vote fields and frozen replay inputs; no caller-supplied validity bit can
+/// authorize the Commit intent.
+pub proof fn lock_and_commit_guard_is_derived_from_vote_and_frozen_context(
+    before: WalStateProjection,
+    frame: WalFrameProjection,
+)
+    requires
+        wal_frame_admissible(before, frame),
+    ensures
+        match frame.record {
+            WalRecordProjection::LockAndCommit {
+                prepare,
+                vote_context,
+                vote_height,
+                vote_signer,
+                is_commit,
+                ..
+            } => {
+                vote_context == before.context
+                    && vote_height == before.height
+                    && is_commit
+                    && vote_signer == before.local_validator
+                    && roster_contains(before.roster, vote_signer)
+                    && certificate_valid_for_frozen_context(
+                        prepare,
+                        before.context,
+                        before.height,
+                        before.roster,
+                        before.total_power,
+                        true,
+                    )
+            }
+            _ => true,
+        },
+{
+    match frame.record {
+        WalRecordProjection::LockAndCommit { .. } => {},
+        _ => {},
+    }
+}
+
+/// InstallTimeout admission derives nested-QC checks, strict group ordering,
+/// signer disjointness, and both union quorum thresholds from the exact TC.
+pub proof fn install_timeout_guard_derives_exact_grouped_tc_validation(
+    before: WalStateProjection,
+    frame: WalFrameProjection,
+)
+    requires
+        wal_frame_admissible(before, frame),
+    ensures
+        match frame.record {
+            WalRecordProjection::InstallTimeout { timeout_certificate } => {
+                timeout_certificate_valid_for_frozen_context(
+                    timeout_certificate,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                )
+                    && timeout_certificate.view < machine_u64_max()
+            }
+            _ => true,
+        },
+{
+    match frame.record {
+        WalRecordProjection::InstallTimeout { .. } => {},
+        _ => {},
+    }
+}
+
+/// Decision admission derives the CommitQC context, height, canonical signer
+/// order, and both quorum thresholds from exact certificate evidence.
+pub proof fn decision_guard_derives_exact_commit_qc_validation(
+    before: WalStateProjection,
+    frame: WalFrameProjection,
+)
+    requires
+        wal_frame_admissible(before, frame),
+    ensures
+        match frame.record {
+            WalRecordProjection::Decision { certificate } => {
+                certificate_valid_for_frozen_context(
+                    certificate,
+                    before.context,
+                    before.height,
+                    before.roster,
+                    before.total_power,
+                    false,
+                )
+            }
+            _ => true,
+        },
+{
+    match frame.record {
+        WalRecordProjection::Decision { .. } => {},
         _ => {},
     }
 }
@@ -1554,8 +2251,7 @@ pub proof fn timeout_intent_guard_is_derived_from_vote_and_frozen_context(
                     && height == before.height
                     && view == before.view
                     && signer == before.local_validator
-                    && 0 <= signer
-                    && signer < before.validator_count
+                    && roster_contains(before.roster, signer)
                     && same_certificate_evidence(highest_prepare, before.highest_prepare)
             }
             _ => true,
@@ -1585,8 +2281,10 @@ pub proof fn timeout_intent_branch_postcondition(
             } => {
                 view == before.view
                     && after.timeout_intents.dom().contains(view)
-                    && after.timeout_intents[view]
-                        == certificate_evidence_identity(highest_prepare)
+                    && same_certificate_evidence(
+                        after.timeout_intents[view],
+                        highest_prepare,
+                    )
                     && same_certificate_evidence(
                         highest_prepare,
                         before.highest_prepare,
@@ -1613,9 +2311,9 @@ pub proof fn install_timeout_branch_postcondition(
         wal_apply(before, frame, after),
     ensures
         match frame.record {
-            WalRecordProjection::InstallTimeout { tc_view, .. } => {
-                after.last_timeout_view == tc_view
-                    && after.view == tc_view + 1
+            WalRecordProjection::InstallTimeout { timeout_certificate } => {
+                after.last_timeout_view == timeout_certificate.view
+                    && after.view == timeout_certificate.view + 1
                     && after.view > before.view
                     && lock_extends(before.locked, after.locked)
             }
@@ -1636,6 +2334,7 @@ pub proof fn decision_branch_postcondition(
     after: WalStateProjection,
 )
     requires
+        wal_invariant(before),
         wal_apply(before, frame, after),
     ensures
         match frame.record {
@@ -1848,9 +2547,9 @@ pub open spec fn continuation_matches(
             ContinuationProjection::SignTimeout { view: cv },
         ) => rv == cv,
         (
-            WalRecordProjection::InstallTimeout { tc_view: rv, .. },
+            WalRecordProjection::InstallTimeout { timeout_certificate },
             ContinuationProjection::InstallTimeout { tc_view: cv },
-        ) => rv == cv,
+        ) => timeout_certificate.view == cv,
         (
             WalRecordProjection::Decision { certificate, .. },
             ContinuationProjection::Decide { view, subject },
@@ -1906,12 +2605,12 @@ pub open spec fn event_may_start_record(
         ) => certificate.view == ev && certificate.subject == es,
         (
             EventProjection::TimeoutVoteReceived { view: ev },
-            WalRecordProjection::InstallTimeout { tc_view: rv, .. },
-        ) => ev == rv,
+            WalRecordProjection::InstallTimeout { timeout_certificate },
+        ) => ev == timeout_certificate.view,
         (
             EventProjection::TimeoutCertificateReceived { view: ev },
-            WalRecordProjection::InstallTimeout { tc_view: rv, .. },
-        ) => ev == rv,
+            WalRecordProjection::InstallTimeout { timeout_certificate },
+        ) => ev == timeout_certificate.view,
         (
             EventProjection::Signed { kind: SignKindProjection::Proposal, view: ev, subject: es },
             WalRecordProjection::PrepareIntent { view: rv, subject: rs, .. },
@@ -1930,8 +2629,8 @@ pub open spec fn event_may_start_record(
         ) => certificate.view == ev && certificate.subject == es,
         (
             EventProjection::Signed { kind: SignKindProjection::Timeout, view: ev, .. },
-            WalRecordProjection::InstallTimeout { tc_view: rv, .. },
-        ) => ev == rv,
+            WalRecordProjection::InstallTimeout { timeout_certificate },
+        ) => ev == timeout_certificate.view,
         _ => false,
     }
 }
@@ -2598,7 +3297,6 @@ pub struct ProductionVolatileSummaryProjection {
     pub candidate_present: bool,
     pub body_work: u64,
     pub pending_prepare: u64,
-    pub known_prepare: u64,
     pub vote_pools: u64,
     pub vote_entries: u64,
     pub timeout_vote_pools: u64,
@@ -2638,6 +3336,7 @@ pub struct ProductionSafetyProjection {
     pub invalid_pending_append: u64,
     pub unauthorized_signables: u64,
     pub invalid_application: u64,
+    pub invalid_volatile_evidence: u64,
 }
 
 /// Verus-side safety identity of one pending WAL append.
@@ -3272,8 +3971,7 @@ pub proof fn production_action_preserves_volatile_bounds(
         facts.volatile_after.formed_certificates <= 2,
         facts.volatile_after.formed_timeouts <= 1,
         facts.volatile_after.outbound_control <= 7,
-        facts.volatile_after.pending_prepare <= facts.volatile_after.known_prepare,
-        facts.volatile_after.known_prepare - facts.volatile_after.pending_prepare <= 2,
+        facts.volatile_after.pending_prepare <= 1,
         facts.volatile_after.signature_queue
             <= facts.volatile_after.durable_signable_limit,
         facts.volatile_after.awaiting_signature
@@ -3289,7 +3987,6 @@ pub proof fn production_action_preserves_volatile_bounds(
                 && facts.volatile_after.timeout_vote_entries == 0
                 && facts.volatile_after.formed_certificates == 0
                 && facts.volatile_after.formed_timeouts == 0
-                && facts.volatile_after.known_prepare <= 2
                 && facts.volatile_after.outbound_control <= 3,
 {
     reveal(production_transition_action_relation);
@@ -3666,7 +4363,8 @@ pub proof fn production_kernel_rejects_invalid_before_state(
             || projection.safety_before.invalid_decision > 0
             || projection.safety_before.invalid_pending_append > 0
             || projection.safety_before.unauthorized_signables > 0
-            || projection.safety_before.invalid_application > 0,
+            || projection.safety_before.invalid_application > 0
+            || projection.safety_before.invalid_volatile_evidence > 0,
     ensures
         !production_kernel_relation(projection),
 {

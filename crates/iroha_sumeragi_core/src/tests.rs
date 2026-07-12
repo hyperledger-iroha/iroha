@@ -883,6 +883,64 @@ fn stale_timeout_traffic_cannot_occupy_the_current_view_wal_slot() {
 }
 
 #[test]
+fn replay_invalid_timeout_certificates_never_reach_the_wal_boundary() {
+    let context = context();
+
+    let mut exhausted =
+        Reducer::new(context.clone(), Some(id(1)), Generation::new(u64::MAX)).unwrap();
+    let before_exhausted = exhausted.clone();
+    assert_eq!(
+        exhausted.step(Event::TimeoutCertificateReceived {
+            tag: exhausted.current_tag(),
+            certificate: tc_without_high(&context, 0, &[1, 2, 3]),
+        }),
+        Err(ReducerError::GenerationOverflow)
+    );
+    assert_eq!(exhausted, before_exhausted);
+
+    let mut overflow = Reducer::new(context.clone(), Some(id(1)), Generation::new(40)).unwrap();
+    let before_overflow = overflow.clone();
+    let maximum_view = TimeoutCertificate::new(
+        context.id(),
+        Round::new(context.height(), u64::MAX),
+        vec![TimeoutSignatureGroup::new(None, shares(&[1, 2, 3]))],
+    );
+    assert_eq!(
+        overflow.step(Event::TimeoutCertificateReceived {
+            tag: overflow.current_tag(),
+            certificate: maximum_view,
+        }),
+        Err(ReducerError::Replay(ReplayError::ViewOverflow))
+    );
+    assert_eq!(overflow, before_overflow);
+
+    let subject_a = Subject::repeat(0xa1);
+    let subject_b = Subject::repeat(0xb2);
+    let high_a = qc(&context, 0, Phase::Prepare, subject_a, &[1, 2, 3]);
+    let mut conflict = Reducer::recover(
+        context.clone(),
+        Some(id(1)),
+        Generation::new(41),
+        [WalEntry::new(
+            PersistenceId::new(1),
+            WalRecord::ObservePrepare(high_a),
+        )],
+    )
+    .expect("recover durable highest PrepareQC");
+    assert!(resume_after_replay(&mut conflict).effects().is_empty());
+    let before_conflict = conflict.clone();
+    let conflicting_high = qc(&context, 0, Phase::Prepare, subject_b, &[1, 2, 3]);
+    assert_eq!(
+        conflict.step(Event::TimeoutCertificateReceived {
+            tag: conflict.current_tag(),
+            certificate: tc_with_high(&context, 0, conflicting_high, &[1, 2, 3]),
+        }),
+        Err(ReducerError::Replay(ReplayError::ConflictingHighestPrepare))
+    );
+    assert_eq!(conflict, before_conflict);
+}
+
+#[test]
 fn persisted_timeout_prunes_old_vote_pools_and_rejects_late_individual_votes() {
     let context = context();
     let mut reducer = Reducer::new(context.clone(), Some(id(1)), Generation::new(42)).unwrap();
@@ -1821,6 +1879,28 @@ fn grouped_timeout_certificate_uses_union_for_dual_quorum() {
         overlap.validate(&context),
         Err(QuorumError::OverlappingTimeoutSigner(value)) if value == id(2)
     ));
+
+    let empty_group = TimeoutCertificate::new(
+        context.id(),
+        Round::new(context.height(), 1),
+        vec![
+            TimeoutSignatureGroup::new(None, Vec::new()),
+            TimeoutSignatureGroup::new(
+                Some(qc(
+                    &context,
+                    0,
+                    Phase::Prepare,
+                    Subject::repeat(0x7a),
+                    &[1, 2, 3],
+                )),
+                shares(&[1, 2, 3]),
+            ),
+        ],
+    );
+    assert_eq!(
+        empty_group.validate(&context),
+        Err(QuorumError::EmptyTimeoutGroup)
+    );
 }
 
 #[test]
@@ -1984,6 +2064,7 @@ fn delayed_lower_prepare_qc_cannot_downgrade_retransmitted_progress() {
             .expect("observe high PrepareQC"),
     );
     acknowledge(&mut reducer, &persist_high);
+    assert_eq!(reducer.volatile_prepare_evidence_counts(), (0, 1));
 
     let older = qc(&context, 0, Phase::Prepare, old_subject, &[1, 2, 3]);
     reducer
@@ -1992,6 +2073,7 @@ fn delayed_lower_prepare_qc_cannot_downgrade_retransmitted_progress() {
             certificate: older,
         })
         .expect("an old PrepareQC is valid but cannot regress progress");
+    assert_eq!(reducer.volatile_prepare_evidence_counts(), (0, 1));
 
     let retry = reducer
         .step(Event::RetransmitElapsed {
@@ -2011,6 +2093,131 @@ fn delayed_lower_prepare_qc_cannot_downgrade_retransmitted_progress() {
         })
         .collect::<Vec<_>>();
     assert_eq!(retained_prepare_qcs, vec![&higher]);
+}
+
+#[test]
+fn delayed_prepare_qcs_from_many_old_views_have_constant_memory() {
+    const CURRENT_VIEW: u64 = 64;
+
+    let context = context();
+    let timeout_entries = (0..CURRENT_VIEW).map(|view| {
+        WalEntry::new(
+            PersistenceId::new(view + 1),
+            WalRecord::InstallTimeout(tc_without_high(&context, view, &[1, 2, 3])),
+        )
+    });
+    let mut reducer = Reducer::recover(
+        context.clone(),
+        Some(id(4)),
+        Generation::new(64),
+        timeout_entries,
+    )
+    .expect("recover a node with many certified prior views");
+    assert!(resume_after_replay(&mut reducer).effects().is_empty());
+    assert_eq!(reducer.current_tag().view(), CURRENT_VIEW);
+
+    for view in 0..CURRENT_VIEW {
+        let subject = Subject::repeat(u8::try_from(view + 1).expect("bounded fixture view"));
+        let observed = only_persist(
+            reducer
+                .step(Event::QuorumCertificateReceived {
+                    tag: reducer.current_tag(),
+                    certificate: qc(&context, view, Phase::Prepare, subject, &[1, 2, 3]),
+                })
+                .expect("a delayed higher PrepareQC remains safety-relevant"),
+        );
+        acknowledge(&mut reducer, &observed);
+        assert_eq!(
+            reducer.volatile_prepare_evidence_counts(),
+            (0, 1),
+            "old view {view} must replace, not accumulate, retained evidence"
+        );
+    }
+}
+
+#[test]
+fn higher_tc_lock_prunes_an_obsolete_retained_commit_vote() {
+    let context = context();
+    let old_subject = Subject::repeat(0x80);
+    let new_subject = Subject::repeat(0x81);
+    let old_round = Round::new(context.height(), 0);
+    let old_prepare = qc(&context, 0, Phase::Prepare, old_subject, &[1, 2, 3]);
+    let old_commit = Vote::new(context.id(), old_round, Phase::Commit, old_subject, id(4));
+    let mut reducer = Reducer::recover(
+        context.clone(),
+        Some(id(4)),
+        Generation::new(70),
+        [WalEntry::new(
+            PersistenceId::new(1),
+            WalRecord::LockAndCommit {
+                prepare: old_prepare,
+                vote: old_commit,
+            },
+        )],
+    )
+    .expect("recover the durable old Commit intent");
+    let resume = resume_after_replay(&mut reducer);
+    assert!(matches!(
+        resume.effects(),
+        [Effect::Sign {
+            message: SignableMessage::Vote(vote),
+            ..
+        }] if *vote == old_commit
+    ));
+    reducer
+        .step(Event::Signed {
+            tag: reducer.current_tag(),
+            signature: signature(4),
+        })
+        .expect("broadcast old Commit vote");
+
+    let install_view_one = only_persist(
+        reducer
+            .step(Event::TimeoutCertificateReceived {
+                tag: reducer.current_tag(),
+                certificate: tc_without_high(&context, 0, &[1, 2, 3]),
+            })
+            .expect("install view-one TC"),
+    );
+    acknowledge(&mut reducer, &install_view_one);
+    let before_upgrade = reducer
+        .step(Event::RetransmitElapsed {
+            tag: reducer.current_tag(),
+        })
+        .expect("retransmit old still-authorized Commit vote");
+    assert!(before_upgrade.effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Broadcast(ConsensusMessageV2::Vote(signed))
+            if signed.vote() == old_commit
+    )));
+
+    let higher_prepare = qc(&context, 1, Phase::Prepare, new_subject, &[1, 2, 3]);
+    let install_view_two = only_persist(
+        reducer
+            .step(Event::TimeoutCertificateReceived {
+                tag: reducer.current_tag(),
+                certificate: tc_with_high(&context, 1, higher_prepare, &[1, 2, 3]),
+            })
+            .expect("install higher lock TC"),
+    );
+    acknowledge(&mut reducer, &install_view_two);
+    assert_eq!(
+        reducer
+            .durable_state()
+            .locked()
+            .map(QuorumCertificate::subject),
+        Some(new_subject)
+    );
+    let after_upgrade = reducer
+        .step(Event::RetransmitElapsed {
+            tag: reducer.current_tag(),
+        })
+        .expect("retransmit after lock upgrade");
+    assert!(!after_upgrade.effects().iter().any(|effect| matches!(
+        effect,
+        Effect::Broadcast(ConsensusMessageV2::Vote(signed))
+            if signed.vote() == old_commit
+    )));
 }
 
 #[test]

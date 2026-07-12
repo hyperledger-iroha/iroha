@@ -235,15 +235,8 @@ fn rng_consensus_genesis_params(rng: &mut DeterministicRng) -> ConsensusGenesisP
     };
     ConsensusGenesisParams {
         block_time_ms: rng.next_u64(),
-        commit_time_ms: rng.next_u64(),
-        min_finality_ms: rng.next_u64(),
-        max_clock_drift_ms: rng.next_u64(),
-        collectors_k: rng.next_u16(),
-        redundant_send_r: rng.next_u8(),
         block_max_transactions: rng.next_u64(),
-        da_enabled: rng.next_bool(),
         epoch_length_blocks: rng.next_u64(),
-        bls_domain: rng_ascii_string(rng, 24),
         npos,
         protocol_version: rng.next_u32(),
         round_timeout_ms: rng.next_u64(),
@@ -260,15 +253,6 @@ fn rng_npos_genesis_params(rng: &mut DeterministicRng) -> NposGenesisParams {
         chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
     }
     NposGenesisParams {
-        block_time_ms: rng.next_u64(),
-        timeout_propose_ms: rng.next_u64(),
-        timeout_prevote_ms: rng.next_u64(),
-        timeout_precommit_ms: rng.next_u64(),
-        timeout_commit_ms: rng.next_u64(),
-        timeout_da_ms: rng.next_u64(),
-        timeout_aggregator_ms: rng.next_u64(),
-        k_aggregators: rng.next_u16(),
-        redundant_send_r: rng.next_u8(),
         epoch_seed,
         vrf_commit_window_blocks: rng.next_u64(),
         vrf_reveal_window_blocks: rng.next_u64(),
@@ -1932,15 +1916,6 @@ fn sumeragi_wire_status_roundtrip() {
 #[test]
 fn consensus_genesis_norito_roundtrip() {
     let npos = NposGenesisParams {
-        block_time_ms: 1_000,
-        timeout_propose_ms: 300,
-        timeout_prevote_ms: 300,
-        timeout_precommit_ms: 250,
-        timeout_commit_ms: 150,
-        timeout_da_ms: 320,
-        timeout_aggregator_ms: 120,
-        k_aggregators: 3,
-        redundant_send_r: 2,
         epoch_seed: [0x11; 32],
         vrf_commit_window_blocks: 8,
         vrf_reveal_window_blocks: 5,
@@ -1957,15 +1932,8 @@ fn consensus_genesis_norito_roundtrip() {
     };
     let with_npos = ConsensusGenesisParams {
         block_time_ms: 750,
-        commit_time_ms: 1_500,
-        min_finality_ms: 100,
-        max_clock_drift_ms: 250,
-        collectors_k: 4,
-        redundant_send_r: 2,
         block_max_transactions: 512,
-        da_enabled: true,
         epoch_length_blocks: 120,
-        bls_domain: "bls-iroha2:npos-sumeragi:v2".to_owned(),
         npos: Some(npos),
         protocol_version: 2,
         round_timeout_ms: 10_000,

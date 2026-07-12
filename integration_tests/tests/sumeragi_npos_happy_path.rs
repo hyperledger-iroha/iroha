@@ -119,16 +119,7 @@ async fn npos_happy_path_enforces_da_and_metrics_bounds() -> eyre::Result<()> {
                     ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
                     64_i64 * 1024,
                 );
-        })
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(2),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(1),
-        )));
+        });
 
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
@@ -245,20 +236,11 @@ async fn npos_rbc_persists_payload_across_restart() -> eyre::Result<()> {
                     RBC_PERSISTENCE_OBSERVATION_TTL_MS,
                 );
         })
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(recovery_tx_limit),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxDecompressedBytes(recovery_tx_limit),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(2),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(1),
         )));
 
     let Some(network) = sandbox::start_network_async_or_skip(
@@ -555,20 +537,11 @@ fn large_payload_npos_builder() -> NetworkBuilder {
                     RBC_PERSISTENCE_OBSERVATION_TTL_MS,
                 );
         })
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(large_payload_tx_limit),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxDecompressedBytes(large_payload_tx_limit),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(2),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(1),
         )))
 }
 

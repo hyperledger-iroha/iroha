@@ -67,7 +67,7 @@ private func canonicalKagemushaVerifierRecordArchive(
     )
 }
 
-private func nativeAmxStatusPayload(
+private func nativeAmxSettlementPayload(
     preparePhase: String = "prepare",
     signature: String = String(repeating: "9a", count: 96),
     duplicateLeg: Bool = false,
@@ -175,33 +175,7 @@ private func nativeAmxStatusPayload(
         ]],
         "native_amx_receipts": [nativeReceipt],
     ]
-    let relay: [String: Any] = [
-        "lane_id": 7,
-        "lane_incarnation": nativeAmxTestHash(0x89),
-        "dataspace_id": 11,
-        "block_height": 42,
-        "block_hash": nativeAmxTestHash(0x91),
-        "commit_qc": NSNull(),
-        "da_commitment_hash": NSNull(),
-        "settlement_commitment": commitment,
-        "settlement_hash": nativeAmxTestHash(0x95),
-        "rbc_bytes_total": 2048,
-    ]
-    return try JSONSerialization.data(withJSONObject: [
-        "protocol_version": 2,
-        "node_fingerprint": nativeAmxTestHash(0xA1),
-        "build_fingerprint": nativeAmxTestHash(0xA3),
-        "config_fingerprint": nativeAmxTestHash(0xA5),
-        "height_context_id": [nativeAmxTestHash(0xA7)],
-        "height": 42,
-        "view": 6,
-        "phase": ["phase": "Prepare", "details": NSNull()],
-        "leader": 0,
-        "body_state": ["state": "Validated", "details": NSNull()],
-        "last_committed_height": 41,
-        "lane_settlement_commitments": [commitment],
-        "lane_relay_envelopes": [relay],
-    ])
+    return try JSONSerialization.data(withJSONObject: commitment)
 }
 
 @available(iOS 15.0, macOS 12.0, *)
@@ -10049,7 +10023,7 @@ final class ToriiClientTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetPipelinePreflightAsync() async throws {
         let payload = """
-        {"schema_version":1,"chain_height":42,"sumeragi":{"block_time_ms":1000,"commit_time_ms":2000,"stall_threshold_ms":6000},"admission":{"max_signatures":32,"max_instructions":4096,"max_tx_bytes":1048576,"max_decompressed_bytes":1048576,"max_metadata_depth":16},"block":{"max_transactions":512},"pipeline":{"signature_batch_max":0,"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_decoded_instructions":1048576},"queue":{"size":2,"queued":1,"inflight":1},"fees":{"fee_asset_id":"xor#sora","fee_sink_account_id":"fees@system","base_fee":"0","per_byte_fee":"0","per_instruction_fee":"0","per_gas_unit_fee":"0","sponsorship_enabled":false,"sponsor_max_fee":"0","sponsor_verified_balance_safety_floor":"0","canonical_sponsor_account_id":null,"fee_receipts_activation_height":7,"external_settlement_enabled":false,"burn_from_unix_timestamp_ms":0,"settlement_mode":"direct","successful_claim_fee_exempt_authorities":["authority@system"]}}
+        {"schema_version":1,"chain_height":42,"sumeragi":{"block_time_ms":1000,"round_timeout_ms":2000,"stall_threshold_ms":6000},"admission":{"max_signatures":32,"max_instructions":4096,"max_tx_bytes":1048576,"max_decompressed_bytes":1048576,"max_metadata_depth":16},"block":{"max_transactions":512},"pipeline":{"signature_batch_max":0,"signature_batch_max_ed25519":64,"signature_batch_max_secp256k1":16,"signature_batch_max_pqc":8,"signature_batch_max_bls":16,"overlay_max_instructions":0,"ivm_max_decoded_instructions":1048576},"queue":{"size":2,"queued":1,"inflight":1},"fees":{"fee_asset_id":"xor#sora","fee_sink_account_id":"fees@system","base_fee":"0","per_byte_fee":"0","per_instruction_fee":"0","per_gas_unit_fee":"0","sponsorship_enabled":false,"sponsor_max_fee":"0","sponsor_verified_balance_safety_floor":"0","canonical_sponsor_account_id":null,"fee_receipts_activation_height":7,"external_settlement_enabled":false,"burn_from_unix_timestamp_ms":0,"settlement_mode":"direct","successful_claim_fee_exempt_authorities":["authority@system"]}}
         """.data(using: .utf8)!
 
         StubURLProtocol.handler = { request in
@@ -10070,6 +10044,7 @@ final class ToriiClientTests: XCTestCase {
         ])
         XCTAssertEqual(preflight.schemaVersion, 1)
         XCTAssertEqual(preflight.chainHeight, 42)
+        XCTAssertEqual(preflight.sumeragi.roundTimeoutMs, 2000)
         XCTAssertEqual(preflight.sumeragi.stallThresholdMs, 6000)
         XCTAssertEqual(preflight.admission.maxTxBytes, 1048576)
         XCTAssertEqual(preflight.pipeline.signatureBatchMaxEd25519, 64)
@@ -14939,7 +14914,7 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
             "height_context_id": ["hash:CONTEXT#0001"],
             "height": 15,
             "view": 4,
-            "phase": {"phase": "Prepare", "details": null},
+            "phase": {"phase": "prepare", "details": null},
             "leader": 1,
             "locked_prepare_qc": {
                 "round": {
@@ -14947,11 +14922,17 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
                     "height": 15,
                     "view": 3
                 },
-                "phase": {"phase": "Prepare", "details": null},
+                "phase": {"phase": "prepare", "details": null},
                 "subject": {
                     "parent_block_hash": "hash:PARENT#0001",
                     "block_hash": "hash:BLOCK#0001",
                     "payload_hash": "hash:PAYLOAD#0001"
+                },
+                "execution_commitment": {
+                    "parent_state_root": "hash:PARENT_STATE#0001",
+                    "post_state_root": "hash:POST_STATE#0001",
+                    "ordinary_writes_root": "hash:WRITES#0001",
+                    "topup_anchor_count": 0
                 }
             },
             "highest_prepare_qc": {
@@ -14960,11 +14941,17 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
                     "height": 15,
                     "view": 3
                 },
-                "phase": {"phase": "Prepare", "details": null},
+                "phase": {"phase": "prepare", "details": null},
                 "subject": {
                     "parent_block_hash": "hash:PARENT#0001",
                     "block_hash": "hash:BLOCK#0001",
                     "payload_hash": "hash:PAYLOAD#0001"
+                },
+                "execution_commitment": {
+                    "parent_state_root": "hash:PARENT_STATE#0001",
+                    "post_state_root": "hash:POST_STATE#0001",
+                    "ordinary_writes_root": "hash:WRITES#0001",
+                    "topup_anchor_count": 0
                 }
             },
             "last_timeout_certificate": {
@@ -14979,16 +14966,22 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
                         "height": 15,
                         "view": 3
                     },
-                    "phase": {"phase": "Prepare", "details": null},
+                    "phase": {"phase": "prepare", "details": null},
                     "subject": {
                         "parent_block_hash": "hash:PARENT#0001",
                         "block_hash": "hash:BLOCK#0001",
                         "payload_hash": "hash:PAYLOAD#0001"
+                    },
+                    "execution_commitment": {
+                        "parent_state_root": "hash:PARENT_STATE#0001",
+                        "post_state_root": "hash:POST_STATE#0001",
+                        "ordinary_writes_root": "hash:WRITES#0001",
+                        "topup_anchor_count": 0
                     }
                 },
                 "certificate_hash": "hash:TC#0001"
             },
-            "body_state": {"state": "Validated", "details": null},
+            "body_state": {"state": "validated", "details": null},
             "pending_persistence_id": 17,
             "last_committed_height": 14,
             "last_committed_subject": {
@@ -15033,13 +15026,12 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
         XCTAssertEqual(snapshot.lastCommittedSubject?.payloadHash, "hash:PAYLOAD#0001")
     }
 
-    func testSumeragiStatusPreservesNativeAmxAndNexusFeeReceipts() throws {
-        let snapshot = try JSONDecoder().decode(
-            ToriiSumeragiStatusSnapshot.self,
-            from: nativeAmxStatusPayload()
+    func testLaneSettlementPreservesNativeAmxAndNexusFeeReceipts() throws {
+        let commitment = try JSONDecoder().decode(
+            ToriiLaneSettlementCommitment.self,
+            from: nativeAmxSettlementPayload()
         )
 
-        let commitment = try XCTUnwrap(snapshot.laneSettlementCommitments.first)
         XCTAssertEqual(commitment.totalLocalMicro, "170141183460469231731687303715884105851")
         XCTAssertEqual(commitment.nexusFeeReceipts.first?.feeAmount, "123.4500")
         XCTAssertEqual(commitment.nativeAmxReceipts.first?.legs.count, 2)
@@ -15055,64 +15047,60 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
         XCTAssertEqual(commitment.nativeAmxReceipts.first?.legs.first?.prepareQc.body.phase, .prepare)
         XCTAssertEqual(commitment.nativeAmxReceipts.first?.legs.first?.commitQc.body.phase, .commit)
         XCTAssertEqual(commitment.nativeAmxReceipts.first?.legs.first?.prepareQc.signersBitmap, [7])
-        XCTAssertEqual(
-            snapshot.laneRelayEnvelopes.first?.settlementCommitment.nativeAmxReceipts,
-            commitment.nativeAmxReceipts
-        )
     }
 
-    func testSumeragiStatusRejectsWrongNativeAmxPhase() throws {
+    func testLaneSettlementRejectsWrongNativeAmxPhase() throws {
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(preparePhase: "commit")
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(preparePhase: "commit")
             )
         )
     }
 
-    func testSumeragiStatusRejectsDuplicateNativeAmxLegs() throws {
+    func testLaneSettlementRejectsDuplicateNativeAmxLegs() throws {
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(duplicateLeg: true)
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(duplicateLeg: true)
             )
         )
     }
 
-    func testSumeragiStatusRejectsMalformedNativeAmxSignatureAndEntrypointDrift() throws {
+    func testLaneSettlementRejectsMalformedNativeAmxSignatureAndEntrypointDrift() throws {
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(signature: String(repeating: "00", count: 96))
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(signature: String(repeating: "00", count: 96))
             )
         )
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(secondEntrypointHash: nativeAmxTestHash(0x33))
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(secondEntrypointHash: nativeAmxTestHash(0x33))
             )
         )
     }
 
-    func testSumeragiStatusRejectsNativeAmxAbaAndSessionTampering() throws {
+    func testLaneSettlementRejectsNativeAmxAbaAndSessionTampering() throws {
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(
                     receiptLaneIncarnation: nativeAmxTestHash(0x99)
                 )
             )
         )
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(authorityContextHeight: 0)
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(authorityContextHeight: 0)
             )
         )
         XCTAssertThrowsError(
             try JSONDecoder().decode(
-                ToriiSumeragiStatusSnapshot.self,
-                from: nativeAmxStatusPayload(
+                ToriiLaneSettlementCommitment.self,
+                from: nativeAmxSettlementPayload(
                     receiptProposalHash: nativeAmxTestHash(0x57)
                 )
             )
@@ -15193,9 +15181,9 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
             "height_context_id": ["context"],
             "height": 1,
             "view": 0,
-            "phase": {"phase": "AwaitingProposal", "details": null},
+            "phase": {"phase": "awaiting_proposal", "details": null},
             "leader": 0,
-            "body_state": {"state": "Missing", "details": null},
+            "body_state": {"state": "missing", "details": null},
             "last_committed_height": 0
         }
         """.data(using: .utf8)!
@@ -15214,7 +15202,7 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
             "view": 0,
             "phase": {"phase": "LegacyRbcReady", "details": null},
             "leader": 0,
-            "body_state": {"state": "Missing", "details": null},
+            "body_state": {"state": "missing", "details": null},
             "last_committed_height": 0
         }
         """.data(using: .utf8)!
@@ -15231,15 +15219,38 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
             "height_context_id": ["context"],
             "height": 1,
             "view": 0,
-            "phase": {"phase": "AwaitingProposal", "details": null},
+            "phase": {"phase": "awaiting_proposal", "details": null},
             "leader": 0,
-            "body_state": {"state": "Missing", "details": null},
+            "body_state": {"state": "missing", "details": null},
             "last_committed_height": 0,
             "rbc_status": "delivered"
         }
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSumeragiStatusSnapshot.self, from: retiredRBCField)
+        )
+
+        let retiredPayloadText = String(decoding: retiredRBCField, as: UTF8.self)
+        let retiredLaneExtension = retiredPayloadText
+            .replacingOccurrences(of: "\"rbc_status\": \"delivered\"", with: "\"lane_relay_envelopes\": []")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ToriiSumeragiStatusSnapshot.self,
+                from: Data(retiredLaneExtension.utf8)
+            )
+        )
+
+        let pascalCaseTag = retiredPayloadText
+            .replacingOccurrences(of: "\"phase\": \"awaiting_proposal\"", with: "\"phase\": \"Prepare\"")
+            .replacingOccurrences(
+                of: "\"rbc_status\": \"delivered\"",
+                with: "\"pending_persistence_id\": null"
+            )
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ToriiSumeragiStatusSnapshot.self,
+                from: Data(pascalCaseTag.utf8)
+            )
         )
 
         let malformedDetails = """
@@ -15251,9 +15262,9 @@ data: {"event":"Transaction","hash":"\(Self.pipelineHash)","status":"Applied","b
             "height_context_id": ["context"],
             "height": 1,
             "view": 0,
-            "phase": {"phase": "AwaitingProposal", "details": "legacy"},
+            "phase": {"phase": "awaiting_proposal", "details": "legacy"},
             "leader": 0,
-            "body_state": {"state": "Missing", "details": null},
+            "body_state": {"state": "missing", "details": null},
             "last_committed_height": 0
         }
         """.data(using: .utf8)!

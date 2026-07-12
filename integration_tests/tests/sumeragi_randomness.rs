@@ -441,9 +441,6 @@ fn zero_participation_network_builder() -> NetworkBuilder {
         .with_config_layer(|layer| {
             layer.write(["sumeragi", "collectors", "k"], 2_i64);
         })
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(2),
-        )))
 }
 
 fn randomness_network_builder_with_params(params: SumeragiNposParameters) -> NetworkBuilder {
@@ -472,19 +469,7 @@ fn randomness_network_builder_with_params(params: SumeragiNposParameters) -> Net
                 );
         })
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CollectorsK(1),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(1),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(BLOCK_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(BLOCK_TIME_MS),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
         )))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             params.into_custom_parameter(),

@@ -864,10 +864,6 @@ async fn sumeragi_da_kura_eviction_rehydrates_from_da_store() -> Result<()> {
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_permissioned_consensus()
-        .with_data_availability_enabled(true)
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))
@@ -1069,9 +1065,6 @@ async fn sumeragi_rbc_recovers_after_peer_restart() -> Result<()> {
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxDecompressedBytes(tx_limit_nz),
         )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_config_layer(|layer| {
             layer
                 .write("telemetry_enabled", true)
@@ -1264,9 +1257,6 @@ async fn sumeragi_rbc_recovers_after_restart_with_roster_change() -> Result<()> 
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))
@@ -1564,9 +1554,6 @@ async fn sumeragi_da_payload_loss_does_not_block_commit() -> Result<()> {
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))
@@ -1789,9 +1776,6 @@ async fn sumeragi_rbc_unverified_roster_stash_requests_missing_block() -> Result
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))
@@ -2103,13 +2087,7 @@ async fn sumeragi_idle_view_change_recovers_after_leader_shutdown() -> Result<()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_000),
         )))
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
@@ -2297,7 +2275,6 @@ async fn sumeragi_rbc_session_recovers_after_cold_restart() -> Result<()> {
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_data_availability_enabled(true)
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))
@@ -2838,7 +2815,6 @@ where
         .with_npos_genesis_bootstrap(stake_amount)
         // Enable DA (RBC + availability QC gating) in the base config so runtime parameters and
         // handshake agree.
-        .with_data_availability_enabled(true)
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))
@@ -5218,10 +5194,6 @@ async fn sumeragi_da_eviction_rehydrates_block_bodies() -> Result<()> {
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_permissioned_consensus()
-        .with_data_availability_enabled(true)
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Transaction(
             TransactionParameter::MaxTxBytes(tx_limit_nz),
         )))

@@ -133,7 +133,6 @@ async fn connected_peers_with_f(context: &'static str, faults: usize) -> Result<
 
     let mut builder = NetworkBuilder::new()
         .with_peers(n_peers)
-        .with_data_availability_enabled(true)
         .with_pipeline_time(std::time::Duration::from_secs(2));
     if n_peers > 4 {
         const COLLECTORS_K: u16 = 3;
@@ -147,13 +146,7 @@ async fn connected_peers_with_f(context: &'static str, faults: usize) -> Result<
                         ["sumeragi", "collectors", "redundant_send_r"],
                         i64::from(REDUNDANT_SEND_R),
                     );
-            })
-            .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::CollectorsK(COLLECTORS_K),
-            )))
-            .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::RedundantSendR(REDUNDANT_SEND_R),
-            )));
+            });
     }
     let Some(network) = sandbox::start_network_async_or_skip(builder, context).await? else {
         return Ok(());

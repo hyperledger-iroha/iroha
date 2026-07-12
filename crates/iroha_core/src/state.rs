@@ -13527,21 +13527,15 @@ mod sumeragi_timing_tests {
     use super::*;
 
     #[test]
-    fn v2_block_cadence_ignores_retired_adaptive_pacing() {
+    fn v2_block_cadence_uses_signed_genesis_value() {
         let kura = crate::kura::Kura::blank_kura_for_testing();
         let query = crate::query::store::LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query);
         let mut parameters = state.world.parameters.block();
         parameters.sumeragi.block_time_ms = 1_000;
-        parameters.sumeragi.pacing_factor_bps = 20_000;
         parameters.commit();
 
         assert_eq!(state.sumeragi_block_cadence(), Duration::from_secs(1));
-        assert_eq!(
-            state.sumeragi_effective_block_time(),
-            Duration::from_secs(2),
-            "the fixture must prove the retired adaptive value differs"
-        );
     }
 }
 
@@ -26993,7 +26987,7 @@ impl State {
     /// Return the transaction admission limits used by ingress validation.
     ///
     /// This avoids acquiring a full [`WorldView`] when transaction admission only
-    /// needs current Sumeragi clock drift and transaction limit parameters.
+    /// needs the fixed local wall-clock tolerance and transaction limit parameters.
     #[track_caller]
     #[must_use]
     pub fn transaction_admission_limits(
@@ -27003,7 +26997,10 @@ impl State {
         iroha_data_model::parameter::system::TransactionParameters,
     ) {
         let params = self.world.parameters.view();
-        (params.sumeragi().max_clock_drift(), params.transaction())
+        (
+            iroha_data_model::parameter::system::LOCAL_WALL_CLOCK_TOLERANCE,
+            params.transaction(),
+        )
     }
 
     /// Warm the block stateless-validation cache after Torii locally admits a prechecked tx.
@@ -27063,24 +27060,7 @@ impl State {
         }
     }
 
-    /// Effective block time from current Sumeragi parameters.
-    ///
-    /// This avoids acquiring a full [`StateView`] when queue pressure bookkeeping
-    /// only needs the current age budget input.
-    #[track_caller]
-    #[must_use]
-    pub fn sumeragi_effective_block_time(&self) -> Duration {
-        self.world
-            .parameters
-            .view()
-            .sumeragi()
-            .effective_block_time()
-    }
-
     /// Nominal block cadence frozen into the Sumeragi v2 height profile.
-    ///
-    /// Unlike the legacy effective timing helper, this deliberately ignores
-    /// the retired adaptive pacing factor.
     #[track_caller]
     #[must_use]
     pub fn sumeragi_block_cadence(&self) -> Duration {
@@ -30501,12 +30481,7 @@ impl State {
         local_now_ms: u64,
     ) -> bool {
         let max_clock_drift_ms = u64::try_from(
-            self.world
-                .parameters
-                .view()
-                .sumeragi()
-                .max_clock_drift()
-                .as_millis(),
+            iroha_data_model::parameter::system::LOCAL_WALL_CLOCK_TOLERANCE.as_millis(),
         )
         .unwrap_or(u64::MAX);
         application_time_ms <= local_now_ms.saturating_add(max_clock_drift_ms)
@@ -92586,9 +92561,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let keypair = crate::state::checked_keypair();
         let new_block = BlockBuilder::new(vec![dummy_accepted_transaction()])
@@ -92610,9 +92582,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let keypair = crate::state::checked_keypair();
         let genesis_block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()])
@@ -92639,9 +92608,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let keypair = crate::state::checked_keypair();
         let new_block = BlockBuilder::new(vec![dummy_accepted_transaction()])
@@ -92685,9 +92651,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
         state
             .set_nexus(iroha_config::parameters::actual::Nexus {
                 enabled: true,
@@ -92742,9 +92705,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let catalog =
             LaneCatalog::new(nonzero!(1_u32), vec![LaneConfig::default()]).expect("catalog");
@@ -92832,9 +92792,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let catalog =
             LaneCatalog::new(nonzero!(1_u32), vec![LaneConfig::default()]).expect("catalog");
@@ -92921,9 +92878,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let catalog =
             LaneCatalog::new(nonzero!(1_u32), vec![LaneConfig::default()]).expect("catalog");
@@ -93007,9 +92961,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let lane0 = LaneConfig::default();
         let lane1 = LaneConfig {
@@ -94005,9 +93956,6 @@ mod tests {
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
         let mut state = State::new_for_testing(World::default(), Arc::clone(&kura), query_handle);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let lane0 = LaneConfig::default();
         let lane1 = LaneConfig {
@@ -97176,9 +97124,6 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let telemetry = StateTelemetry::new(metrics.clone(), true);
         let mut state = State::with_telemetry(World::default(), kura, query_handle, telemetry);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let lane_count = nonzero!(1_u32);
         let catalog =
@@ -97241,9 +97186,6 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let telemetry = StateTelemetry::new(metrics.clone(), true);
         let mut state = State::with_telemetry(World::default(), kura, query_handle, telemetry);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let lane_count = nonzero!(1_u32);
         let catalog =
@@ -97309,9 +97251,6 @@ mod tests {
         let telemetry = StateTelemetry::new(metrics.clone(), true);
         let mut state =
             State::with_telemetry(World::default(), Arc::clone(&kura), query_handle, telemetry);
-        let mut sumeragi = state.world.parameters.view().get().sumeragi().clone();
-        sumeragi.da_enabled = true;
-        state.set_sumeragi_parameters(&sumeragi);
 
         let lane_count = nonzero!(1_u32);
         let catalog =
@@ -111841,7 +111780,7 @@ seiyaku IdentitylessRawCallback {
     }
 
     #[test]
-    fn delta_merge_set_sumeragi_min_finality_emits_configuration_event() {
+    fn delta_merge_set_sumeragi_block_time_emits_configuration_event() {
         use iroha_data_model::{
             events::data::prelude::ConfigurationEvent,
             parameter::{Parameter, SumeragiParameter},
@@ -111855,17 +111794,17 @@ seiyaku IdentitylessRawCallback {
         let mut state_block = state.block(block.as_ref().header());
 
         let mut delta = DetachedStateTransactionDelta::default();
-        let new_min_finality = 50_u64;
-        delta.set_parameter(Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(
-            new_min_finality,
+        let new_block_time = 50_u64;
+        delta.set_parameter(Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(
+            new_block_time,
         )));
 
         let _ = delta
             .merge_into(&mut state_block, &ALICE_ID)
             .expect("merge ok");
 
-        let updated = state_block.world.parameters().sumeragi().min_finality_ms();
-        assert_eq!(updated, new_min_finality);
+        let updated = state_block.world.parameters().sumeragi().block_time_ms();
+        assert_eq!(updated, new_block_time);
 
         let events = state_block.world.take_external_events();
         assert!(

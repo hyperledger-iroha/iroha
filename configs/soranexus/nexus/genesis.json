@@ -120,22 +120,13 @@
             "id": "sumeragi_npos_parameters",
             "payload": {
               "activation_lag_blocks": 1,
-              "block_time_ms": 100,
               "epoch_length_blocks": 3600,
               "evidence_horizon_blocks": 7200,
-              "k_aggregators": 3,
               "max_entity_correlation_pct": 25,
               "max_nominator_concentration_pct": 25,
               "min_self_bond": 1000,
-              "redundant_send_r": 2,
               "seat_band_pct": 5,
               "slashing_delay_blocks": 259200,
-              "timeout_aggregator_ms": 120,
-              "timeout_commit_ms": 150,
-              "timeout_da_ms": 300,
-              "timeout_precommit_ms": 250,
-              "timeout_prevote_ms": 300,
-              "timeout_propose_ms": 300,
               "vrf_commit_window_blocks": 100,
               "vrf_reveal_window_blocks": 40
             }
@@ -152,13 +143,7 @@
           "memory": 55000000
         },
         "sumeragi": {
-          "block_time_ms": 100,
-          "collectors_k": 3,
-          "collectors_redundant_send_r": 2,
-          "commit_time_ms": 100,
-          "da_enabled": true,
-          "max_clock_drift_ms": 1000,
-          "min_finality_ms": 100
+          "block_time_ms": 100
         },
         "transaction": {
           "ivm_bytecode_size": 4194304,
@@ -234,9 +219,7 @@
           }
         },
         "sumeragi": {
-          "block_time_ms": 100,
-          "commit_time_ms": 100,
-          "min_finality_ms": 100
+          "block_time_ms": 100
         }
       },
       "topology": []

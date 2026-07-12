@@ -1,0 +1,109 @@
+{
+  "protocol_version": 2,
+  "node_fingerprint": "hash:0D53621009237A098C1D0C09BF2281252AD34514394338DE78794A84D63F7B61#7742",
+  "build_fingerprint": "hash:A767ABD5771C0D1D0791E13FBA539D5126B31F853886C08B3274BB995EF42035#8AA8",
+  "config_fingerprint": "hash:7071474438B622DE882472ABC92F9D7E1FD3456E19B46F0117FE607B9D819679#B8F6",
+  "height_context_id": [
+    "hash:D8AB99B6F32800057ABA26E0DA4147CE6E9D1D84B4006B5D61CD0BCB6D35562B#DF75"
+  ],
+  "height": 1,
+  "view": 3,
+  "phase": {
+    "phase": "prepare",
+    "details": null
+  },
+  "leader": 2,
+  "locked_prepare_qc": {
+    "round": {
+      "context_id": [
+        "hash:D8AB99B6F32800057ABA26E0DA4147CE6E9D1D84B4006B5D61CD0BCB6D35562B#DF75"
+      ],
+      "height": 1,
+      "view": 1
+    },
+    "phase": {
+      "phase": "prepare",
+      "details": null
+    },
+    "subject": {
+      "parent_block_hash": "hash:C6E4E28EA3EB2D09B1914A3F626BEA215E8E58C9CDD4BC6125BB94CFB75FB227#0634",
+      "block_hash": "hash:50A2C0D145539C1FB32F60E0D8425B1C03F6120C40171971B8DE9C0017A4BFB3#6B40",
+      "payload_hash": "hash:A1FF197E558B39DF283B3C56348520D8BCE2685DEA0A8082A69BB9FCE513C305#9A96"
+    },
+    "execution_commitment": {
+      "parent_state_root": "hash:61CC18669595C4748B348A352203CD756FCC08B1B4FA4F776F2296E9A21CBDA9#7C8A",
+      "post_state_root": "hash:C7A49B39CE5EBBCF9A14FE477466B45E728FE5C8BD55FF808FC7E321FA8BF851#BC29",
+      "ordinary_writes_root": "hash:2CE0F46F56071049108E96D7E375E0EB77EDE70754BA8D95BD08BC11A0913C17#0C7F",
+      "topup_anchor_count": 0
+    }
+  },
+  "highest_prepare_qc": {
+    "round": {
+      "context_id": [
+        "hash:D8AB99B6F32800057ABA26E0DA4147CE6E9D1D84B4006B5D61CD0BCB6D35562B#DF75"
+      ],
+      "height": 1,
+      "view": 1
+    },
+    "phase": {
+      "phase": "prepare",
+      "details": null
+    },
+    "subject": {
+      "parent_block_hash": "hash:C6E4E28EA3EB2D09B1914A3F626BEA215E8E58C9CDD4BC6125BB94CFB75FB227#0634",
+      "block_hash": "hash:50A2C0D145539C1FB32F60E0D8425B1C03F6120C40171971B8DE9C0017A4BFB3#6B40",
+      "payload_hash": "hash:A1FF197E558B39DF283B3C56348520D8BCE2685DEA0A8082A69BB9FCE513C305#9A96"
+    },
+    "execution_commitment": {
+      "parent_state_root": "hash:61CC18669595C4748B348A352203CD756FCC08B1B4FA4F776F2296E9A21CBDA9#7C8A",
+      "post_state_root": "hash:C7A49B39CE5EBBCF9A14FE477466B45E728FE5C8BD55FF808FC7E321FA8BF851#BC29",
+      "ordinary_writes_root": "hash:2CE0F46F56071049108E96D7E375E0EB77EDE70754BA8D95BD08BC11A0913C17#0C7F",
+      "topup_anchor_count": 0
+    }
+  },
+  "last_timeout_certificate": {
+    "round": {
+      "context_id": [
+        "hash:D8AB99B6F32800057ABA26E0DA4147CE6E9D1D84B4006B5D61CD0BCB6D35562B#DF75"
+      ],
+      "height": 1,
+      "view": 2
+    },
+    "highest_prepare_qc": {
+      "round": {
+        "context_id": [
+          "hash:D8AB99B6F32800057ABA26E0DA4147CE6E9D1D84B4006B5D61CD0BCB6D35562B#DF75"
+        ],
+        "height": 1,
+        "view": 1
+      },
+      "phase": {
+        "phase": "prepare",
+        "details": null
+      },
+      "subject": {
+        "parent_block_hash": "hash:C6E4E28EA3EB2D09B1914A3F626BEA215E8E58C9CDD4BC6125BB94CFB75FB227#0634",
+        "block_hash": "hash:50A2C0D145539C1FB32F60E0D8425B1C03F6120C40171971B8DE9C0017A4BFB3#6B40",
+        "payload_hash": "hash:A1FF197E558B39DF283B3C56348520D8BCE2685DEA0A8082A69BB9FCE513C305#9A96"
+      },
+      "execution_commitment": {
+        "parent_state_root": "hash:61CC18669595C4748B348A352203CD756FCC08B1B4FA4F776F2296E9A21CBDA9#7C8A",
+        "post_state_root": "hash:C7A49B39CE5EBBCF9A14FE477466B45E728FE5C8BD55FF808FC7E321FA8BF851#BC29",
+        "ordinary_writes_root": "hash:2CE0F46F56071049108E96D7E375E0EB77EDE70754BA8D95BD08BC11A0913C17#0C7F",
+        "topup_anchor_count": 0
+      }
+    },
+    "certificate_hash": "hash:2A0609C32E6FD405084887E1D0532A3A5E5C513EF4382871407BA0959FE1BCB5#6218"
+  },
+  "body_state": {
+    "state": "validated",
+    "details": null
+  },
+  "pending_persistence_id": 17,
+  "last_committed_height": 0,
+  "last_committed_subject": {
+    "parent_block_hash": "hash:C6E4E28EA3EB2D09B1914A3F626BEA215E8E58C9CDD4BC6125BB94CFB75FB227#0634",
+    "block_hash": "hash:50A2C0D145539C1FB32F60E0D8425B1C03F6120C40171971B8DE9C0017A4BFB3#6B40",
+    "payload_hash": "hash:A1FF197E558B39DF283B3C56348520D8BCE2685DEA0A8082A69BB9FCE513C305#9A96"
+  }
+}

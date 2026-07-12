@@ -58,6 +58,13 @@ THEOREM FunctionalUpdatePreservesType ==
       => [mapping EXCEPT ![key] = value] \in [domain -> codomain]
 BY Isa
 
+THEOREM FunctionalUpdateAtOtherKey ==
+  ASSUME NEW mapping, NEW key, NEW value, NEW other,
+         other \in DOMAIN mapping,
+         other # key
+  PROVE [mapping EXCEPT ![key] = value][other] = mapping[other]
+BY Isa
+
 THEOREM InitEstablishesTypeInvariant == Init => TypeInvariant
 PROOF
   <1>1. ASSUME Init
@@ -1010,6 +1017,12 @@ THEOREM DistinctUniqueRequestsHaveDistinctNodes ==
       /\ left # right
       => left.node # right.node
 BY SMT DEF RequestsUniqueByNode
+
+THEOREM PersistenceRequestKindsAreDistinct ==
+  /\ \A request \in PrepareWalSet: request.kind = "Prepare"
+  /\ \A request \in LockCommitWalSet: request.kind = "LockCommit"
+  /\ \A request \in TimeoutWalSet: request.kind = "Timeout"
+BY DEF PrepareWalSet, LockCommitWalSet, TimeoutWalSet
 
 THEOREM SafeProposalCarriesCommitLineage ==
   \A node, proposal:
@@ -4414,12 +4427,16 @@ PROOF
                   /\ durableBodies' = durableBodies
                   /\ lockRank' = lockRank
                   /\ lockSubject' = lockSubject
+                  /\ timeoutIntents' = timeoutIntents
+                  /\ prepareQCs' = prepareQCs
                   /\ commitIntents' = commitIntents
               BY <1>1 DEF BeginLockCommit
             <6> QED BY <6>1, <6>2
+               DEF NodeTimedOut
           <5>3. CASE pending = Request
-            BY <1>1, <2>3, <5>3, Isa DEF BeginLockCommit
-          <5> QED BY <5>1, <5>2, <5>3
+            BY <1>1, <2>3, <5>3, Isa
+               DEF BeginLockCommit, NodeTimedOut
+          <5> QED BY <5>1, <5>2, <5>3, SMT
         <4> QED BY <4>1
       <3>4. /\ \A pending \in pendingPrepare':
                      /\ pending.node \in Honest
@@ -4739,20 +4756,341 @@ PROOF
       <3> QED BY <2>3, <2>4, <2>5, <3>2, <3>3, <3>4, <3>5
          DEF Safety
     <2>7. ReducerProvenanceInvariant'
-      BY <1>1, <2>1, <2>2, IsaT(240)
-         DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
-             PersistLockCommit, HonestVoteUnique, HonestTimeoutUnique,
-             IntentPhasesCorrect, PendingVoteWritesAuthorized,
-             PendingCertificateWritesAuthorized,
-             HonestVoteTransportBacked, QcTransportBacked,
-             HonestTimeoutTransportBacked, TcTransportBacked,
-             CertificatesBackedByIntents, HonestDurableIntentsSound,
-             HonestIntentSound, FormedTimeoutCertificatesSound,
-             DurableTimeoutsProtectCommits, HighestAndLockAreCertified,
-             TimeoutIntentProtectsCommits, TimeoutVoteProtectsCommitSet,
-             CurrentIntentViewsBound, NodeTimedOut, VoteIntentFor,
-             PrepareCarriesHigherSafeQc, RequestsUniqueByNode,
-             AllPendingRequests
+      <3>1. /\ HonestVoteUnique(prepareIntents)'
+            /\ HonestVoteUnique(commitIntents)'
+            /\ HonestTimeoutUnique(timeoutIntents)'
+            /\ IntentPhasesCorrect'
+        BY <1>1, <2>1, <2>2, Isa
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               PersistLockCommit, HonestVoteUnique, HonestTimeoutUnique,
+               IntentPhasesCorrect
+      <3>2. PendingVoteWritesAuthorized'
+        <4>1. /\ PendingVoteWritesAuthorized
+              /\ RequestsUniqueByNode(AllPendingRequests)
+          BY <1>1
+             DEF StrongInductiveInvariant, Safety,
+                 OnePendingPersistencePerNode,
+                 ReducerProvenanceInvariant
+        <4>2. \A pending \in pendingPrepare':
+                 /\ pending.node \in Honest
+                 /\ pending.vote.phase = "Prepare"
+                 /\ pending.vote.signer = pending.node
+                 /\ pending.vote.context = context'
+                 /\ pending.vote.view = nodeView'[pending.node]
+                 /\ pending.vote.subject \in ValidSubjects
+                 /\ BodyHeldBy(durableBodies', pending.node,
+                               pending.vote.context,
+                               pending.vote.subject)
+                 /\ CanAppendVote(prepareIntents', pending.vote)
+                 /\ PrepareCarriesHigherSafeQc(pending.vote)'
+          <5>1. ASSUME NEW pending \in pendingPrepare'
+                 PROVE /\ pending.node \in Honest
+                       /\ pending.vote.phase = "Prepare"
+                       /\ pending.vote.signer = pending.node
+                       /\ pending.vote.context = context'
+                       /\ pending.vote.view = nodeView'[pending.node]
+                       /\ pending.vote.subject \in ValidSubjects
+                       /\ BodyHeldBy(durableBodies', pending.node,
+                                     pending.vote.context,
+                                     pending.vote.subject)
+                       /\ CanAppendVote(prepareIntents', pending.vote)
+                       /\ PrepareCarriesHigherSafeQc(pending.vote)'
+            <6>1. pending \in pendingPrepare
+              BY <1>1, <5>1 DEF PersistLockCommit
+            <6>2. /\ pending \in PrepareWalSet
+                  /\ request \in LockCommitWalSet
+              BY <1>1, <2>1, <6>1, Isa
+                 DEF StrongInductiveInvariant, Safety, TypeInvariant
+            <6>3. /\ pending.kind = "Prepare"
+                  /\ request.kind = "LockCommit"
+              BY <6>2, PersistenceRequestKindsAreDistinct
+            <6>4. /\ pending \in AllPendingRequests
+                  /\ request \in AllPendingRequests
+                  /\ pending # request
+              BY <2>1, <6>1, <6>3 DEF AllPendingRequests
+            <6>5. pending.node # request.node
+              BY <4>1, <6>4, DistinctUniqueRequestsHaveDistinctNodes
+            <6>6. /\ pending.node \in Honest
+                  /\ pending.vote.phase = "Prepare"
+                  /\ pending.vote.signer = pending.node
+                  /\ pending.vote.context = context'
+                  /\ pending.vote.view = nodeView'[pending.node]
+                  /\ pending.vote.subject \in ValidSubjects
+                  /\ BodyHeldBy(durableBodies', pending.node,
+                                pending.vote.context,
+                                pending.vote.subject)
+                  /\ CanAppendVote(prepareIntents', pending.vote)
+              BY <1>1, <4>1, <5>1, <6>1, Isa
+                 DEF PersistLockCommit, PendingVoteWritesAuthorized
+            <6>7. PrepareCarriesHigherSafeQc(pending.vote)'
+              <7>1. PrepareCarriesHigherSafeQc(pending.vote)
+                BY <4>1, <6>1 DEF PendingVoteWritesAuthorized
+              <7>2. ASSUME NEW commitVote \in commitIntents'
+                     PROVE
+                       (/\ pending.vote.signer \in Honest
+                        /\ commitVote.signer = pending.vote.signer
+                        /\ commitVote.context = pending.vote.context
+                        /\ commitVote.phase = "Commit"
+                        /\ commitVote.view < pending.vote.view
+                        /\ commitVote.subject # pending.vote.subject)
+                       => \E qc \in prepareQCs':
+                            /\ qc.context = pending.vote.context
+                            /\ qc.phase = "Prepare"
+                            /\ commitVote.view < qc.view
+                            /\ qc.view < pending.vote.view
+                            /\ qc.subject = pending.vote.subject
+                <8>1. CASE commitVote \in commitIntents
+                  BY <1>1, <7>1, <7>2, <8>1, Isa
+                     DEF PersistLockCommit, PrepareCarriesHigherSafeQc
+                <8>2. CASE commitVote = request.vote
+                  <9>1. pending.vote.signer # commitVote.signer
+                    BY <2>1, <4>1, <6>1, <6>5, <7>2, <8>2, Isa
+                       DEF PendingVoteWritesAuthorized
+                  <9> QED BY <9>1
+                <8> QED BY <1>1, <7>2, <8>1, <8>2, Isa
+                   DEF PersistLockCommit
+              <7> QED BY <7>2 DEF PrepareCarriesHigherSafeQc
+            <6> QED BY <6>6, <6>7
+          <5> QED BY <5>1
+        <4>3. \A pending \in pendingLockCommit':
+                 /\ pending.node \in Honest
+                 /\ pending.vote.phase = "Commit"
+                 /\ pending.vote.signer = pending.node
+                 /\ pending.vote.context = context'
+                 /\ pending.vote.context = pending.qc.context
+                 /\ pending.vote.view = pending.qc.view
+                 /\ pending.vote.subject = pending.qc.subject
+                 /\ pending.qc.phase = "Prepare"
+                 /\ pending.qc \in prepareQCs'
+                 /\ pending.vote.view = nodeView'[pending.node]
+                 /\ ~NodeTimedOut(pending.node, pending.vote.view)'
+                 /\ pending.vote.subject \in ValidSubjects
+                 /\ BodyHeldBy(durableBodies', pending.node,
+                               pending.vote.context,
+                               pending.vote.subject)
+                 /\ pending.qc.view >= lockRank'[pending.node]
+                 /\ (pending.qc.view = lockRank'[pending.node]
+                       => pending.qc.subject = lockSubject'[pending.node])
+                 /\ CanAppendVote(commitIntents', pending.vote)
+          <5>1. ASSUME NEW pending \in pendingLockCommit'
+                 PROVE /\ pending.node \in Honest
+                       /\ pending.vote.phase = "Commit"
+                       /\ pending.vote.signer = pending.node
+                       /\ pending.vote.context = context'
+                       /\ pending.vote.context = pending.qc.context
+                       /\ pending.vote.view = pending.qc.view
+                       /\ pending.vote.subject = pending.qc.subject
+                       /\ pending.qc.phase = "Prepare"
+                       /\ pending.qc \in prepareQCs'
+                       /\ pending.vote.view = nodeView'[pending.node]
+                       /\ ~NodeTimedOut(pending.node,
+                                        pending.vote.view)'
+                       /\ pending.vote.subject \in ValidSubjects
+                       /\ BodyHeldBy(durableBodies', pending.node,
+                                     pending.vote.context,
+                                     pending.vote.subject)
+                       /\ pending.qc.view >= lockRank'[pending.node]
+                       /\ (pending.qc.view = lockRank'[pending.node]
+                             => pending.qc.subject
+                                  = lockSubject'[pending.node])
+                       /\ CanAppendVote(commitIntents', pending.vote)
+            <6>1. /\ pending \in pendingLockCommit
+                  /\ pending \in AllPendingRequests
+                  /\ request \in AllPendingRequests
+                  /\ pending # request
+              BY <1>1, <2>1, <5>1
+                 DEF PersistLockCommit, AllPendingRequests
+            <6>2. pending.node # request.node
+              BY <4>1, <6>1, DistinctUniqueRequestsHaveDistinctNodes
+            <6>3. /\ lockRank'[pending.node] = lockRank[pending.node]
+                  /\ lockSubject'[pending.node]
+                       = lockSubject[pending.node]
+              <7>1. /\ pending \in LockCommitWalSet
+                    /\ request \in LockCommitWalSet
+                BY <1>1, <2>1, <6>1, Isa
+                   DEF StrongInductiveInvariant, Safety, TypeInvariant
+              <7>2. /\ pending.node \in ValidatorIds
+                    /\ request.node \in ValidatorIds
+                BY <7>1 DEF LockCommitWalSet
+              <7>3. /\ lockRank \in [ValidatorIds -> Ranks]
+                    /\ lockSubject \in [ValidatorIds -> SubjectOrNone]
+                BY <1>1
+                   DEF StrongInductiveInvariant, Safety, TypeInvariant
+              <7>4. /\ lockRank' =
+                          [lockRank EXCEPT
+                             ![request.node] = request.qc.view]
+                    /\ lockSubject' =
+                          [lockSubject EXCEPT
+                             ![request.node] = request.qc.subject]
+                BY <1>1 DEF PersistLockCommit
+              <7> QED BY <6>2, <7>2, <7>3, <7>4,
+                           FunctionalUpdateAtOtherKey, Isa
+            <6>4. CanAppendVote(commitIntents', pending.vote)
+              <7>1. /\ CanAppendVote(commitIntents, pending.vote)
+                    /\ request.vote.signer # pending.vote.signer
+                BY <2>1, <4>1, <6>1, <6>2
+                   DEF PendingVoteWritesAuthorized
+              <7> QED BY <1>1, <7>1,
+                           DistinctSignerAppendPreservesCanAppendVote
+                 DEF PersistLockCommit
+            <6>5. /\ pending.node \in Honest
+                  /\ pending.vote.phase = "Commit"
+                  /\ pending.vote.signer = pending.node
+                  /\ pending.vote.context = context'
+                  /\ pending.vote.context = pending.qc.context
+                  /\ pending.vote.view = pending.qc.view
+                  /\ pending.vote.subject = pending.qc.subject
+                  /\ pending.qc.phase = "Prepare"
+                  /\ pending.qc \in prepareQCs'
+                  /\ pending.vote.view = nodeView'[pending.node]
+                  /\ pending.vote.subject \in ValidSubjects
+                  /\ BodyHeldBy(durableBodies', pending.node,
+                                pending.vote.context,
+                                pending.vote.subject)
+              BY <1>1, <4>1, <6>1, Isa
+                 DEF PersistLockCommit, PendingVoteWritesAuthorized
+            <6>6. ~NodeTimedOut(pending.node, pending.vote.view)'
+              <7>1. ~NodeTimedOut(pending.node, pending.vote.view)
+                BY <4>1, <6>1 DEF PendingVoteWritesAuthorized
+              <7>2. /\ timeoutIntents' = timeoutIntents
+                    /\ context' = context
+                BY <1>1 DEF PersistLockCommit
+              <7> QED BY <7>1, <7>2 DEF NodeTimedOut
+            <6>7. /\ pending.qc.view >= lockRank'[pending.node]
+                  /\ (pending.qc.view = lockRank'[pending.node]
+                        => pending.qc.subject
+                             = lockSubject'[pending.node])
+              BY <4>1, <6>1, <6>3, Isa
+                 DEF PendingVoteWritesAuthorized
+            <6> QED BY <6>4, <6>5, <6>6, <6>7
+          <5> QED BY <5>1
+        <4>4. \A pending \in pendingTimeout':
+                 /\ pending.node \in Honest
+                 /\ pending.vote.signer = pending.node
+                 /\ pending.vote.context = context'
+                 /\ pending.vote.view = nodeView'[pending.node]
+                 /\ CanAppendTimeout(timeoutIntents', pending.vote)
+                 /\ TimeoutVoteProtectsCommitSet(pending.vote,
+                                                   commitIntents')
+          <5>1. ASSUME NEW pending \in pendingTimeout'
+                 PROVE /\ pending.node \in Honest
+                       /\ pending.vote.signer = pending.node
+                       /\ pending.vote.context = context'
+                       /\ pending.vote.view = nodeView'[pending.node]
+                       /\ CanAppendTimeout(timeoutIntents', pending.vote)
+                       /\ TimeoutVoteProtectsCommitSet(
+                            pending.vote, commitIntents')
+            <6>1. pending \in pendingTimeout
+              BY <1>1, <5>1 DEF PersistLockCommit
+            <6>2. /\ pending \in TimeoutWalSet
+                  /\ request \in LockCommitWalSet
+              BY <1>1, <2>1, <6>1, Isa
+                 DEF StrongInductiveInvariant, Safety, TypeInvariant
+            <6>3. /\ pending.kind = "Timeout"
+                  /\ request.kind = "LockCommit"
+              BY <6>2, PersistenceRequestKindsAreDistinct
+            <6>4. /\ pending \in AllPendingRequests
+                  /\ request \in AllPendingRequests
+                  /\ pending # request
+              BY <2>1, <6>1, <6>3 DEF AllPendingRequests
+            <6>5. pending.node # request.node
+              BY <4>1, <6>4, DistinctUniqueRequestsHaveDistinctNodes
+            <6>6. /\ pending.node \in Honest
+                  /\ pending.vote.signer = pending.node
+                  /\ pending.vote.context = context
+                  /\ pending.vote.view = nodeView[pending.node]
+                  /\ CanAppendTimeout(timeoutIntents, pending.vote)
+                  /\ TimeoutVoteProtectsCommitSet(pending.vote,
+                                                    commitIntents)
+              BY <4>1, <6>1 DEF PendingVoteWritesAuthorized
+            <6>7. pending.vote.signer # request.vote.signer
+              BY <2>1, <6>5, <6>6
+            <6>8. /\ pending.node \in Honest
+                  /\ pending.vote.signer = pending.node
+                  /\ pending.vote.context = context'
+                  /\ pending.vote.view = nodeView'[pending.node]
+                  /\ CanAppendTimeout(timeoutIntents', pending.vote)
+              BY <1>1, <6>6 DEF PersistLockCommit, CanAppendTimeout
+            <6>9. \A commitVote \in commitIntents':
+                    (/\ pending.vote.signer \in Honest
+                     /\ commitVote.signer = pending.vote.signer
+                     /\ commitVote.context = pending.vote.context
+                     /\ commitVote.phase = "Commit"
+                     /\ commitVote.view <= pending.vote.view)
+                    => /\ pending.vote.highRank >= commitVote.view
+                       /\ (pending.vote.highRank = commitVote.view
+                             => pending.vote.highSubject
+                                  = commitVote.subject)
+              <7>1. ASSUME NEW commitVote \in commitIntents'
+                     PROVE
+                       (/\ pending.vote.signer \in Honest
+                        /\ commitVote.signer = pending.vote.signer
+                        /\ commitVote.context = pending.vote.context
+                        /\ commitVote.phase = "Commit"
+                        /\ commitVote.view <= pending.vote.view)
+                       => /\ pending.vote.highRank >= commitVote.view
+                          /\ (pending.vote.highRank = commitVote.view
+                                => pending.vote.highSubject
+                                     = commitVote.subject)
+                <8>1. commitVote \in commitIntents
+                         \/ commitVote = request.vote
+                  BY <1>1, <7>1 DEF PersistLockCommit
+                <8>2. CASE commitVote \in commitIntents
+                  BY <6>6, <7>1, <8>2
+                     DEF TimeoutVoteProtectsCommitSet
+                <8>3. CASE commitVote = request.vote
+                  BY <6>7, <7>1, <8>3
+                <8> QED BY <8>1, <8>2, <8>3
+              <7> QED BY <7>1
+            <6>10. TimeoutVoteProtectsCommitSet(pending.vote,
+                                                 commitIntents')
+              BY <6>9 DEF TimeoutVoteProtectsCommitSet
+            <6> QED BY <6>8, <6>10
+          <5> QED BY <5>1
+        <4> QED BY <4>2, <4>3, <4>4
+           DEF PendingVoteWritesAuthorized
+      <3>3. PendingCertificateWritesAuthorized'
+        BY <1>1, <2>1, <2>3, IsaT(120)
+           DEF StrongInductiveInvariant, Safety,
+               OnePendingPersistencePerNode, RequestsUniqueByNode,
+               AllPendingRequests, ReducerProvenanceInvariant,
+               PendingCertificateWritesAuthorized, PersistLockCommit
+      <3>4. /\ HonestVoteTransportBacked'
+            /\ QcTransportBacked'
+            /\ HonestTimeoutTransportBacked'
+            /\ TcTransportBacked'
+        BY <1>1, Isa
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               PersistLockCommit, HonestVoteTransportBacked,
+               QcTransportBacked, HonestTimeoutTransportBacked,
+               TcTransportBacked, VoteIntentFor, TCValid, HighRefValid,
+               CurrentEpoch, CurrentVoters
+      <3>5. CertificatesBackedByIntents'
+        BY <1>1, CertificateBackingIsMonotone, Isa
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               PersistLockCommit, CertificatesBackedByIntents
+      <3>6. HonestDurableIntentsSound'
+        BY <1>1, <2>1, HonestIntentSoundAppend
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               PersistLockCommit, HonestDurableIntentsSound
+      <3>7. FormedTimeoutCertificatesSound'
+        BY <1>1, Isa
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               PersistLockCommit, FormedTimeoutCertificatesSound
+      <3>8. DurableTimeoutsProtectCommits'
+        BY <1>1, <2>1, IsaT(120)
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               LineageInvariant, DurableTimeoutsProtectCommits,
+               TimeoutIntentProtectsCommits,
+               TimeoutVoteProtectsCommitSet, PersistLockCommit,
+               CurrentIntentViewsBound, NodeTimedOut
+      <3>9. HighestAndLockAreCertified'
+        BY <1>1, <2>1, IsaT(120)
+           DEF StrongInductiveInvariant, ReducerProvenanceInvariant,
+               HighestAndLockAreCertified, PersistLockCommit
+      <3> QED BY <3>1, <3>2, <3>3, <3>4, <3>5, <3>6, <3>7,
+                   <3>8, <3>9
+         DEF ReducerProvenanceInvariant
     <2>8. LineageInvariant'
       BY <1>1, <2>1, IsaT(240)
          DEF StrongInductiveInvariant, LineageInvariant,
@@ -4944,9 +5282,53 @@ PROOF
 THEOREM ValidTimeoutCertificateSelectsReportedMaximum ==
   \A tc:
     TCValid(tc) => TCMaximumProtectsReports(tc)
-BY Isa
-   DEF TCValid, TCMaximumProtectsReports, TcHighRank, TcHighSubject,
-       HighestTimeoutVote, TimeoutHighsConflictFree, HighRefValid
+PROOF
+  <1>1. ASSUME NEW tc, TCValid(tc)
+         PROVE TCMaximumProtectsReports(tc)
+    <2>1. PICK witness \in tc.votes:
+             \A other \in tc.votes:
+               witness.highRank >= other.highRank
+      BY <1>1 DEF TCValid, TimeoutMaximumExists
+    <2>2. /\ HighestTimeoutVote(tc.votes) \in tc.votes
+          /\ \A other \in tc.votes:
+               HighestTimeoutVote(tc.votes).highRank >= other.highRank
+      BY <2>1 DEF HighestTimeoutVote
+    <2>3. ASSUME NEW timeoutVote \in tc.votes
+           PROVE /\ HighestTimeoutVote(tc.votes).highRank
+                       >= timeoutVote.highRank
+                 /\ (HighestTimeoutVote(tc.votes).highRank
+                       = timeoutVote.highRank
+                       => HighestTimeoutVote(tc.votes).highSubject
+                            = timeoutVote.highSubject)
+      <3>1. HighestTimeoutVote(tc.votes).highRank
+               >= timeoutVote.highRank
+        BY <2>2, <2>3
+      <3>2. ASSUME HighestTimeoutVote(tc.votes).highRank
+                        = timeoutVote.highRank
+             PROVE HighestTimeoutVote(tc.votes).highSubject
+                     = timeoutVote.highSubject
+        <4>1. CASE timeoutVote.highRank = NoRank
+          <5>1. /\ HighRefValid(
+                        HighestTimeoutVote(tc.votes).highRank,
+                        HighestTimeoutVote(tc.votes).highSubject)
+                /\ HighRefValid(timeoutVote.highRank,
+                                timeoutVote.highSubject)
+            BY <1>1, <2>2, <2>3 DEF TCValid
+          <5>2. HighestTimeoutVote(tc.votes).highRank = NoRank
+            BY <3>2, <4>1
+          <5>3. HighestTimeoutVote(tc.votes).highSubject = NoSubject
+            BY <5>1, <5>2, ViewIsNotNoRank, Isa DEF HighRefValid
+          <5>4. timeoutVote.highSubject = NoSubject
+            BY <4>1, <5>1, ViewIsNotNoRank, Isa DEF HighRefValid
+          <5> QED BY <5>3, <5>4
+        <4>2. CASE timeoutVote.highRank # NoRank
+          BY <1>1, <2>2, <2>3, <3>2, <4>2
+             DEF TCValid, TimeoutHighsConflictFree
+        <4> QED BY <4>1, <4>2
+      <3> QED BY <3>1, <3>2
+    <2> QED BY <2>3
+       DEF TCMaximumProtectsReports, TcHighRank, TcHighSubject
+  <1> QED BY <1>1
 
 THEOREM FormTCPreservesStrongInvariant ==
   \A node, roundView:

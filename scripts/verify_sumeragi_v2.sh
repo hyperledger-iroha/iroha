@@ -94,6 +94,72 @@ if ! rg -q 'pub proof fn timeout_intent_guard_is_derived_from_vote_and_frozen_co
   exit 1
 fi
 
+# Local Prepare and Commit intents are constructed by the reducer and must be
+# checked from their vote fields, not from a projection-supplied validity bit.
+if rg -U -n '(?s)(PrepareIntent|LockAndCommit)\s*\{[^}]*\blocal_vote_valid\b' \
+  "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+  echo "Prepare/Commit WAL guard contains a caller-supplied validity predicate" >&2
+  exit 1
+fi
+for proof in \
+  prepare_intent_guard_is_derived_from_vote_and_frozen_context \
+  lock_and_commit_guard_is_derived_from_vote_and_frozen_context; do
+  if ! rg -q "pub proof fn ${proof}" \
+    "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+    echo "Prepare/Commit primitive-guard proof ${proof} is missing" >&2
+    exit 1
+  fi
+done
+
+# Proposal, QC, TC, and decision admissibility must be derived from exact
+# protocol-object contents.  Compressed validity, leader, justification,
+# disjointness, or quorum booleans would let projection extraction authorize a
+# transition without exposing the evidence that Verus is meant to check.
+if rg -U -n '(?s)WalRecordProjection\s*\{.*\b(local_leader_valid|justification_safe|certificate_valid|signers_disjoint|quorum_valid)\b' \
+  "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+  echo "WAL projection contains a compressed protocol-validity predicate" >&2
+  exit 1
+fi
+for proof in \
+  proposal_intent_guard_is_derived_from_frozen_context \
+  observe_prepare_guard_derives_exact_qc_validation \
+  lock_and_commit_guard_is_derived_from_vote_and_frozen_context \
+  install_timeout_guard_derives_exact_grouped_tc_validation \
+  decision_guard_derives_exact_commit_qc_validation; do
+  if ! rg -q "pub proof fn ${proof}" \
+    "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+    echo "primitive protocol guard proof ${proof} is missing" >&2
+    exit 1
+  fi
+done
+if ! rg -U -q '(?s)CertificateProjection\s*\{[^}]*signatures:\s*Seq<SignatureEvidenceProjection>' \
+  "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+  echo "QC projection must expose exact ordered signer/signature evidence" >&2
+  exit 1
+fi
+if ! rg -U -q '(?s)TimeoutCertificateProjection\s*\{[^}]*groups:\s*Seq<TimeoutGroupProjection>' \
+  "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+  echo "TC projection must expose exact ordered signature groups" >&2
+  exit 1
+fi
+
+# The live WAL append uses the same verified typestate and must keep the exact
+# write -> flush -> sync transition sequence before acknowledgement.
+for proof in \
+  wal_append_typestate_receipt_has_unique_order \
+  wal_append_typestate_rejects_out_of_order; do
+  if ! rg -q "pub proof fn ${proof}" \
+    "$REPO_ROOT/crates/iroha_sumeragi_core/src/verus_proofs.rs"; then
+    echo "WAL append typestate proof ${proof} is missing" >&2
+    exit 1
+  fi
+done
+if ! rg -U -q '(?s)let mut append_stage = WAL_APPEND_STAGE_PLANNED;.*io\.write_all\(.*advance_wal_append_stage\(append_stage, WAL_APPEND_OPERATION_WRITE\).*io\.flush\(\).*advance_wal_append_stage\(append_stage, WAL_APPEND_OPERATION_FLUSH\).*io\.sync_data\(\).*advance_wal_append_stage\(append_stage, WAL_APPEND_OPERATION_SYNC\).*wal_append_stage_acknowledged\(append_stage\)' \
+  "$REPO_ROOT/crates/iroha_sumeragi_core/src/wal.rs"; then
+  echo "production WAL append no longer follows the verified write/flush/sync typestate" >&2
+  exit 1
+fi
+
 # Keep the explicit Verus-to-TLA action-name table from silently drifting.
 # This is a spelling/existence guard, not a claim that two independently
 # parsed action bodies are already proved equivalent.
@@ -120,6 +186,26 @@ done
 cd "$REPO_ROOT"
 mkdir -p "$(dirname -- "$VERUS_LOG")"
 
+# Repository policy keeps Cargo.lock out of this first-release workspace. Local
+# agents and CI runners with nightly Cargo can route resolver state to an
+# external path without weakening the pinned Verus/Rust toolchain used for the
+# actual proof compilation.
+cargo_verus=(cargo)
+if [[ -n "${SUMERAGI_VERUS_LOCKFILE_PATH:-}" ]]; then
+  case "$SUMERAGI_VERUS_LOCKFILE_PATH" in
+    /*) ;;
+    *)
+      echo "SUMERAGI_VERUS_LOCKFILE_PATH must be absolute" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$(dirname -- "$SUMERAGI_VERUS_LOCKFILE_PATH")"
+  cargo_verus=(
+    cargo +nightly -Z lockfile-path
+    --config "resolver.lockfile-path=\"${SUMERAGI_VERUS_LOCKFILE_PATH}\""
+  )
+fi
+
 # A clean target is intentional.  Pinned vstd uses reviewed trusted
 # specifications, so root-only forwarding is required: `--no-cheating` applies
 # to this crate while dependencies are still verified under their upstream
@@ -131,7 +217,7 @@ if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
   export CARGO_TARGET_DIR
 fi
 
-cargo verus verify -p iroha_sumeragi_core --features verus \
+"${cargo_verus[@]}" verus verify -p iroha_sumeragi_core --features verus \
   --fwd-verus-args-to roots -- \
   --rlimit 60 \
   --expand-errors \

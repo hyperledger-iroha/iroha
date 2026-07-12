@@ -261,28 +261,14 @@ pub struct PayloadResponse {
 ///
 /// These parameters are encoded with Norito (binary) in a fixed order to
 /// guarantee determinism across peers and platforms.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
 pub struct ConsensusGenesisParams {
-    /// Maximal amount of time a leader waits before proposing (ms).
+    /// Signed block cadence in milliseconds.
     pub block_time_ms: u64,
-    /// Maximal amount of time to reach commit (ms).
-    pub commit_time_ms: u64,
-    /// Minimum finality floor enforced for timing (ms).
-    pub min_finality_ms: u64,
-    /// Allowed clock drift (ms) for transaction admission.
-    pub max_clock_drift_ms: u64,
-    /// Number of aggregators (collectors) targeted per block.
-    pub collectors_k: u16,
-    /// Redundant send fanout per validator (distinct collectors).
-    pub redundant_send_r: u8,
     /// Block sizing: max transactions per block.
     pub block_max_transactions: u64,
-    /// Data availability enabled (RBC transport; consensus does not gate on DA).
-    pub da_enabled: bool,
     /// Epoch length in blocks (`NPoS` mode; 0 in permissioned).
     pub epoch_length_blocks: u64,
-    /// BLS domain separation string used for QC-vote signatures.
-    pub bls_domain: String,
     /// Optional NPoS-specific configuration captured at genesis.
     #[norito(default)]
     pub npos: Option<NposGenesisParams>,
@@ -303,25 +289,7 @@ pub struct ConsensusGenesisParams {
 /// `NPoS`-specific consensus parameters hashed into the genesis fingerprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
 pub struct NposGenesisParams {
-    /// Target block time for `NPoS` mode (ms).
-    pub block_time_ms: u64,
-    /// Proposal timeout window (ms).
-    pub timeout_propose_ms: u64,
-    /// Prevote aggregation timeout (ms).
-    pub timeout_prevote_ms: u64,
-    /// Precommit aggregation timeout (ms).
-    pub timeout_precommit_ms: u64,
-    /// Commit finalization timeout (ms).
-    pub timeout_commit_ms: u64,
-    /// Data-availability timeout (ms).
-    pub timeout_da_ms: u64,
-    /// Aggregator fallback timeout (ms).
-    pub timeout_aggregator_ms: u64,
-    /// Number of aggregators (K) per round.
-    pub k_aggregators: u16,
-    /// Redundant send fanout (distinct aggregators contacted over time).
-    pub redundant_send_r: u8,
-    /// Deterministic epoch seed for PRF-based leader and collector selection.
+    /// Deterministic epoch seed for frozen-roster election inputs.
     pub epoch_seed: [u8; 32],
     /// VRF commit window length in blocks.
     pub vrf_commit_window_blocks: u64,

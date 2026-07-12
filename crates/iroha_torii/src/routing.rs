@@ -396,14 +396,6 @@ pub struct SumeragiV2QcResponse {
 #[derive(Debug, crate::json_macros::JsonSerialize, norito::derive::NoritoSerialize)]
 struct SumeragiParamsResponse {
     block_time_ms: u64,
-    commit_time_ms: u64,
-    max_clock_drift_ms: u64,
-    collectors_k: u64,
-    redundant_send_r: u64,
-    da_enabled: bool,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    next_mode: Option<&'static str>,
-    mode_activation_height: Option<u64>,
     chain_height: u64,
 }
 
@@ -417,7 +409,7 @@ struct SumeragiParamsResponse {
 )]
 pub(crate) struct PipelinePreflightSumeragi {
     pub block_time_ms: u64,
-    pub commit_time_ms: u64,
+    pub round_timeout_ms: u64,
     pub stall_threshold_ms: u64,
 }
 
@@ -8740,18 +8732,6 @@ pub async fn handle_v1_sumeragi_params(
     let sp = world.parameters().sumeragi();
     let payload = SumeragiParamsResponse {
         block_time_ms: sp.block_time_ms,
-        commit_time_ms: sp.commit_time_ms,
-        max_clock_drift_ms: sp.max_clock_drift_ms,
-        collectors_k: u64::from(sp.collectors_k),
-        redundant_send_r: u64::from(sp.collectors_redundant_send_r),
-        da_enabled: sp.da_enabled,
-        next_mode: sp.next_mode.map(|m| match m {
-            iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned => {
-                "Permissioned"
-            }
-            iroha_data_model::parameter::system::SumeragiConsensusMode::Npos => "Npos",
-        }),
-        mode_activation_height: sp.mode_activation_height,
         chain_height: state.committed_height() as u64,
     };
     let format = match crate::utils::negotiate_response_format(accept.as_ref()) {
@@ -8782,14 +8762,15 @@ pub(crate) fn build_pipeline_preflight_response(
     let nexus = state.nexus_snapshot();
     let queued = usize_to_u64(queue.queued_len());
     let size = usize_to_u64(queue.active_len());
+    let round_timeout_ms = duration_ms_u64(state.sumeragi_commit_quorum_timeout());
 
     PipelinePreflightResponse {
         schema_version: 1,
         chain_height: usize_to_u64(state.committed_height()),
         sumeragi: PipelinePreflightSumeragi {
             block_time_ms: sumeragi_params.block_time_ms,
-            commit_time_ms: sumeragi_params.commit_time_ms,
-            stall_threshold_ms: duration_ms_u64(state.sumeragi_commit_quorum_timeout()),
+            round_timeout_ms,
+            stall_threshold_ms: round_timeout_ms,
         },
         admission: PipelinePreflightAdmission {
             max_signatures: transaction_params.max_signatures().get(),

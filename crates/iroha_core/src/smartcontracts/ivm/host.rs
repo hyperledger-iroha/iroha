@@ -7767,27 +7767,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<QS> {
             "sumeragi.block_time_ms" => Parameter::Sumeragi(SumeragiParameter::BlockTimeMs(
                 params.sumeragi().block_time_ms(),
             )),
-            "sumeragi.commit_time_ms" => Parameter::Sumeragi(SumeragiParameter::CommitTimeMs(
-                params.sumeragi().commit_time_ms(),
-            )),
-            "sumeragi.min_finality_ms" => Parameter::Sumeragi(SumeragiParameter::MinFinalityMs(
-                params.sumeragi().min_finality_ms(),
-            )),
-            "sumeragi.pacing_factor_bps" => Parameter::Sumeragi(
-                SumeragiParameter::PacingFactorBps(params.sumeragi().pacing_factor_bps()),
-            ),
-            "sumeragi.max_clock_drift_ms" => Parameter::Sumeragi(
-                SumeragiParameter::MaxClockDriftMs(params.sumeragi().max_clock_drift_ms()),
-            ),
-            "sumeragi.collectors_k" => Parameter::Sumeragi(SumeragiParameter::CollectorsK(
-                params.sumeragi().collectors_k(),
-            )),
-            "sumeragi.collectors_redundant_send_r" => Parameter::Sumeragi(
-                SumeragiParameter::RedundantSendR(params.sumeragi().collectors_redundant_send_r()),
-            ),
-            "sumeragi.da_enabled" => {
-                Parameter::Sumeragi(SumeragiParameter::DaEnabled(params.sumeragi().da_enabled()))
-            }
             "block.max_transactions" => Parameter::Block(BlockParameter::MaxTransactions(
                 params.block().max_transactions(),
             )),

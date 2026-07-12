@@ -15,7 +15,6 @@ import {
   TransactionTimeoutError,
   TransactionBatchAdmissionAmbiguousError,
   IsoMessageTimeoutError,
-  buildRbcSampleRequest,
   buildSorafsOrderbookEventsWebSocketUrl,
   statusLivenessElapsedMs,
   isStatusQueueStalled,
@@ -58,6 +57,12 @@ const toriiFixtures = JSON.parse(
 );
 const validationFixtures = JSON.parse(
   readFileSync(new URL("./fixtures/validation_errors.json", import.meta.url), "utf8"),
+);
+const sumeragiV2StatusFixture = JSON.parse(
+  readFileSync(
+    new URL("../../../fixtures/sumeragi_v2/status_v2.json", import.meta.url),
+    "utf8",
+  ),
 );
 const txStatusErrorMessageContract = JSON.parse(
   readFileSync(
@@ -550,22 +555,6 @@ const SAMPLE_SNS_GOV_CASE_RESPONSE = Object.freeze({
     publication_state: "public",
   },
 });
-
-function sampleRbcSession(overrides = {}) {
-  return {
-    blockHash: "ab".repeat(32),
-    height: 12,
-    view: 3,
-    totalChunks: 8,
-    receivedChunks: 4,
-    readyCount: 2,
-    delivered: false,
-    invalid: false,
-    payloadHash: null,
-    recovered: false,
-    ...overrides,
-  };
-}
 
 function accountPath(accountId, suffix) {
   const normalized = normalizeAccountId(accountId, "accountId");
@@ -9718,7 +9707,7 @@ test("getPipelinePreflight fetches diagnostics and classifies queue stalls", asy
     chain_height: 42,
     sumeragi: {
       block_time_ms: 1_000,
-      commit_time_ms: 2_000,
+      round_timeout_ms: 2_000,
       stall_threshold_ms: 6_000,
     },
     admission: {
@@ -9778,6 +9767,7 @@ test("getPipelinePreflight fetches diagnostics and classifies queue stalls", asy
 
   assert.equal(capturedUrl, `${BASE_URL}/v1/pipeline/preflight`);
   assert.equal(result.schema_version, 1);
+  assert.equal(result.sumeragi.round_timeout_ms, 2_000);
   assert.equal(result.sumeragi.stall_threshold_ms, 6_000);
   assert.equal(result.admission.max_tx_bytes, 1_048_576);
   assert.equal(result.pipeline.signature_batch_max_ed25519, 64);
@@ -10455,279 +10445,38 @@ test("getSumeragiStatus validates options", async () => {
   );
 });
 
-test("getSumeragiStatus fetches consensus metrics", async () => {
+test("ToriiClient omits retired global RBC and collector routes", () => {
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => {
+      throw new Error("fetch should not run");
+    },
+  });
+  for (const method of [
+    "getSumeragiCollectors",
+    "getSumeragiRbc",
+    "getSumeragiRbcSessions",
+    "getSumeragiRbcDelivered",
+    "findRbcSamplingCandidate",
+    "sampleRbcChunks",
+  ]) {
+    assert.equal(method in client, false, `${method} must not be part of the first-release API`);
+  }
+  assert.equal("buildRbcSampleRequest" in ToriiClient, false);
+});
+
+test("getSumeragiStatus fetches the authoritative v2 payload unchanged", async () => {
   const fetchImpl = async (url, init) => {
     assert.equal(url, `${BASE_URL}/v1/sumeragi/status`);
     assert.equal(init.headers.Accept, "application/json");
     return createResponse({
       status: 200,
-      jsonData: {
-        leader_index: 1,
-        membership: { height: 11, view: 3, epoch: 2, view_hash: "deadbeef" },
-        lane_commitments: [
-          {
-            block_height: 11,
-            lane_id: 2,
-            tx_count: 3,
-            total_chunks: 4,
-            rbc_bytes_total: 512,
-            teu_total: 120,
-            block_hash: "cafebabe",
-          },
-        ],
-        dataspace_commitments: [
-          {
-            block_height: 11,
-            lane_id: 2,
-            dataspace_id: 7,
-            tx_count: 1,
-            total_chunks: 2,
-            rbc_bytes_total: 128,
-            teu_total: 32,
-            block_hash: "cafedead",
-          },
-        ],
-        lane_governance: [
-          {
-            lane_id: 2,
-            alias: "alpha-lane",
-            dataspace_id: 7,
-            visibility: "public",
-            storage_profile: "full_replica",
-            governance: "parliament",
-            manifest_required: true,
-            manifest_ready: true,
-            manifest_path: "/etc/iroha/lanes/alpha.json",
-            validator_ids: ["alice@test", "bob@test"],
-            quorum: 2,
-            protected_namespaces: ["finance"],
-        runtime_upgrade: {
-          allow: true,
-          require_metadata: true,
-          metadata_key: "upgrade_id",
-          allowed_ids: ["alpha-upgrade"],
-        },
-        privacy_commitments: [
-          {
-            id: 7,
-            scheme: "merkle",
-            merkle: { root: "0xaaaabbbb", max_depth: 16 },
-            snark: null,
-          },
-          {
-            id: 9,
-            scheme: "snark",
-            merkle: null,
-            snark: {
-              circuit_id: 5,
-              verifying_key_digest: "0x11112222",
-              statement_hash: "0x33334444",
-              proof_hash: "0x55556666",
-            },
-          },
-        ],
-      },
-    ],
-        lane_settlement_commitments: [
-          {
-            block_height: 11,
-            lane_id: 2,
-            dataspace_id: 7,
-            tx_count: 1,
-            total_local_micro: 10,
-            total_xor_due_micro: 5,
-            total_xor_after_haircut_micro: 4,
-            total_xor_variance_micro: 1,
-            swap_metadata: {
-              epsilon_bps: 12,
-              twap_window_seconds: 30,
-              liquidity_profile: "tier2",
-              twap_local_per_xor: "1.0",
-              volatility_class: "elevated",
-            },
-            receipts: [
-              {
-                source_id: "0xabc",
-                local_amount_micro: 10,
-                xor_due_micro: 5,
-                xor_after_haircut_micro: 4,
-                xor_variance_micro: 1,
-                timestamp_ms: 1700,
-              },
-            ],
-          },
-        ],
-        lane_relay_envelopes: [
-          {
-            lane_id: 2,
-            dataspace_id: 7,
-            block_height: 11,
-            block_header: { height: 11, view: 3 },
-            qc: { subject_block_hash: "feedface" },
-            da_commitment_hash: "0xcafe",
-            settlement_commitment: {
-              block_height: 11,
-              lane_id: 2,
-              dataspace_id: 7,
-              tx_count: 1,
-              total_local_micro: 10,
-              total_xor_due_micro: 5,
-              total_xor_after_haircut_micro: 4,
-              total_xor_variance_micro: 1,
-              swap_metadata: null,
-              receipts: [
-                {
-                  source_id: "0xdef",
-                  local_amount_micro: 10,
-                  xor_due_micro: 5,
-                  xor_after_haircut_micro: 4,
-                  xor_variance_micro: 1,
-                  timestamp_ms: 1701,
-                },
-              ],
-            },
-            settlement_hash: "0x1234",
-            rbc_bytes_total: 256,
-          },
-        ],
-        da_reschedule_total: 3,
-      },
+      jsonData: sumeragiV2StatusFixture,
       headers: { "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const payload = await client.getSumeragiStatus();
-  assert.deepEqual(payload, {
-    leader_index: 1,
-    membership: { height: 11, view: 3, epoch: 2, view_hash: "deadbeef" },
-    lane_commitments: [
-      {
-        block_height: 11,
-        lane_id: 2,
-        tx_count: 3,
-        total_chunks: 4,
-        rbc_bytes_total: 512,
-        teu_total: 120,
-        block_hash: "cafebabe",
-      },
-    ],
-    dataspace_commitments: [
-      {
-        block_height: 11,
-        lane_id: 2,
-        dataspace_id: 7,
-        tx_count: 1,
-        total_chunks: 2,
-        rbc_bytes_total: 128,
-        teu_total: 32,
-        block_hash: "cafedead",
-      },
-    ],
-    lane_governance: [
-      {
-        lane_id: 2,
-        alias: "alpha-lane",
-        dataspace_id: 7,
-        visibility: "public",
-        storage_profile: "full_replica",
-        governance: "parliament",
-        manifest_required: true,
-        manifest_ready: true,
-        manifest_path: "/etc/iroha/lanes/alpha.json",
-        validator_ids: ["alice@test", "bob@test"],
-        quorum: 2,
-        protected_namespaces: ["finance"],
-        runtime_upgrade: {
-          allow: true,
-          require_metadata: true,
-          metadata_key: "upgrade_id",
-          allowed_ids: ["alpha-upgrade"],
-        },
-        privacy_commitments: [
-          {
-            id: 7,
-            scheme: "merkle",
-            merkle: { root: "0xaaaabbbb", max_depth: 16 },
-            snark: null,
-          },
-          {
-            id: 9,
-            scheme: "snark",
-            merkle: null,
-            snark: {
-              circuit_id: 5,
-              verifying_key_digest: "0x11112222",
-              statement_hash: "0x33334444",
-              proof_hash: "0x55556666",
-            },
-          },
-        ],
-      },
-    ],
-    lane_settlement_commitments: [
-      {
-        block_height: 11,
-        lane_id: 2,
-        dataspace_id: 7,
-        tx_count: 1,
-        total_local_micro: 10,
-        total_xor_due_micro: 5,
-        total_xor_after_haircut_micro: 4,
-        total_xor_variance_micro: 1,
-        swap_metadata: {
-          epsilon_bps: 12,
-          twap_window_seconds: 30,
-          liquidity_profile: "tier2",
-          twap_local_per_xor: "1.0",
-          volatility_class: "elevated",
-        },
-        receipts: [
-          {
-            source_id: "0xabc",
-            local_amount_micro: 10,
-            xor_due_micro: 5,
-            xor_after_haircut_micro: 4,
-            xor_variance_micro: 1,
-            timestamp_ms: 1700,
-          },
-        ],
-      },
-    ],
-    lane_relay_envelopes: [
-      {
-        lane_id: 2,
-        dataspace_id: 7,
-        block_height: 11,
-        block_header: { height: 11, view: 3 },
-        qc: { subject_block_hash: "feedface" },
-        da_commitment_hash: "0xcafe",
-        settlement_commitment: {
-          block_height: 11,
-          lane_id: 2,
-          dataspace_id: 7,
-          tx_count: 1,
-          total_local_micro: 10,
-          total_xor_due_micro: 5,
-          total_xor_after_haircut_micro: 4,
-          total_xor_variance_micro: 1,
-          swap_metadata: null,
-          receipts: [
-            {
-              source_id: "0xdef",
-              local_amount_micro: 10,
-              xor_due_micro: 5,
-              xor_after_haircut_micro: 4,
-              xor_variance_micro: 1,
-              timestamp_ms: 1701,
-            },
-          ],
-        },
-        settlement_hash: "0x1234",
-        rbc_bytes_total: 256,
-      },
-    ],
-    da_reschedule_total: 3,
-  });
+
+  assert.deepEqual(await client.getSumeragiStatus(), sumeragiV2StatusFixture);
 });
 
 function sumeragiV2Status(overrides = {}) {
@@ -10739,9 +10488,9 @@ function sumeragiV2Status(overrides = {}) {
     height_context_id: ["hash:CONTEXT#0001"],
     height: 15,
     view: 4,
-    phase: { phase: "Prepare", details: null },
+    phase: { phase: "prepare", details: null },
     leader: 1,
-    body_state: { state: "Validated", details: null },
+    body_state: { state: "validated", details: null },
     pending_persistence_id: null,
     last_committed_height: 14,
     last_committed_subject: {
@@ -10752,6 +10501,48 @@ function sumeragiV2Status(overrides = {}) {
     ...overrides,
   };
 }
+
+function sumeragiV2PrepareRef(overrides = {}) {
+  return {
+    round: {
+      context_id: ["hash:CONTEXT#0001"],
+      height: 15,
+      view: 3,
+    },
+    phase: { phase: "prepare", details: null },
+    subject: {
+      parent_block_hash: "hash:PARENT#0001",
+      block_hash: "hash:BLOCK#0001",
+      payload_hash: "hash:PAYLOAD#0001",
+    },
+    execution_commitment: {
+      parent_state_root: "hash:PARENT_STATE#0001",
+      post_state_root: "hash:POST_STATE#0001",
+      ordinary_writes_root: "hash:WRITES#0001",
+      topup_anchor_count: 0,
+    },
+    ...overrides,
+  };
+}
+
+test("getSumeragiStatusTyped parses the Rust-generated canonical JSON fixture", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () =>
+      createResponse({
+        status: 200,
+        jsonData: sumeragiV2StatusFixture,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+
+  const status = await client.getSumeragiStatusTyped();
+
+  assert.equal(status.protocol_version, 2);
+  assert.equal(status.height, 1);
+  assert.equal(status.view, 3);
+  assert.deepEqual(status.phase, { phase: "prepare", details: null });
+  assert.deepEqual(status.body_state, { state: "validated", details: null });
+});
 
 test("getSumeragiStatusTyped parses the authoritative v2 reducer status", async () => {
   const fetchImpl = async (url, init) => {
@@ -10767,11 +10558,17 @@ test("getSumeragiStatusTyped parses the authoritative v2 reducer status", async 
             height: 15,
             view: 3,
           },
-          phase: { phase: "Prepare", details: null },
+          phase: { phase: "prepare", details: null },
           subject: {
             parent_block_hash: "hash:PARENT#0001",
             block_hash: "hash:BLOCK#0001",
             payload_hash: "hash:PAYLOAD#0001",
+          },
+          execution_commitment: {
+            parent_state_root: "hash:PARENT_STATE#0001",
+            post_state_root: "hash:POST_STATE#0001",
+            ordinary_writes_root: "hash:WRITES#0001",
+            topup_anchor_count: 0,
           },
         },
         last_timeout_certificate: {
@@ -10793,10 +10590,10 @@ test("getSumeragiStatusTyped parses the authoritative v2 reducer status", async 
   assert.deepEqual(payload.height_context_id, ["hash:CONTEXT#0001"]);
   assert.equal(payload.height, 15);
   assert.equal(payload.view, 4);
-  assert.deepEqual(payload.phase, { phase: "Prepare", details: null });
+  assert.deepEqual(payload.phase, { phase: "prepare", details: null });
   assert.equal(payload.locked_prepare_qc.round.view, 3);
   assert.equal(payload.last_timeout_certificate.certificate_hash, "hash:TC#0001");
-  assert.deepEqual(payload.body_state, { state: "Validated", details: null });
+  assert.deepEqual(payload.body_state, { state: "validated", details: null });
   assert.equal(payload.pending_persistence_id, 17);
   assert.equal(payload.last_committed_height, 14);
   assert.equal(payload.last_committed_subject.payload_hash, "hash:PAYLOAD#0001");
@@ -10831,8 +10628,13 @@ test("getSumeragiStatusTyped fails closed on malformed v2 reducer state", async 
     ],
     [
       "tag payload",
-      sumeragiV2Status({ phase: { phase: "Prepare", details: {} } }),
+      sumeragiV2Status({ phase: { phase: "prepare", details: {} } }),
       /sumeragi\.phase\.details must be null/,
+    ],
+    [
+      "noncanonical PascalCase tag",
+      sumeragiV2Status({ phase: { phase: "Prepare", details: null } }),
+      /unknown variant Prepare/,
     ],
     [
       "future commit",
@@ -10849,6 +10651,61 @@ test("getSumeragiStatusTyped fails closed on malformed v2 reducer state", async 
       sumeragiV2Status({ pending_rbc: { sessions: 0 } }),
       /unsupported fields: pending_rbc/,
     ],
+    [
+      "retired lane extension",
+      sumeragiV2Status({ lane_relay_envelopes: [] }),
+      /unsupported fields: lane_relay_envelopes/,
+    ],
+    [
+      "commit-phase lock",
+      sumeragiV2Status({
+        locked_prepare_qc: sumeragiV2PrepareRef({
+          phase: { phase: "commit", details: null },
+        }),
+      }),
+      /must reference a PrepareQC/,
+    ],
+    [
+      "future lock",
+      sumeragiV2Status({
+        locked_prepare_qc: sumeragiV2PrepareRef({
+          round: {
+            context_id: ["hash:CONTEXT#0001"],
+            height: 15,
+            view: 5,
+          },
+        }),
+      }),
+      /comes from a future view/,
+    ],
+    [
+      "context-mismatched lock",
+      sumeragiV2Status({
+        locked_prepare_qc: sumeragiV2PrepareRef({
+          round: {
+            context_id: ["hash:OTHER#0001"],
+            height: 15,
+            view: 3,
+          },
+        }),
+      }),
+      /not bound to the reported height context/,
+    ],
+    [
+      "current-view timeout",
+      sumeragiV2Status({
+        last_timeout_certificate: {
+          round: {
+            context_id: ["hash:CONTEXT#0001"],
+            height: 15,
+            view: 4,
+          },
+          highest_prepare_qc: null,
+          certificate_hash: "hash:TC#0001",
+        },
+      }),
+      /must certify a preceding view/,
+    ],
   ];
 
   for (const [label, jsonData, expected] of cases) {
@@ -10863,157 +10720,6 @@ test("getSumeragiStatusTyped fails closed on malformed v2 reducer state", async 
     // eslint-disable-next-line no-await-in-loop
     await assert.rejects(() => client.getSumeragiStatusTyped(), expected, label);
   }
-});
-
-test("getSumeragiStatusTyped parses settlement and relay envelopes", async () => {
-  const fetchImpl = async () =>
-    createResponse({
-      status: 200,
-      jsonData: sumeragiV2Status({
-        lane_settlement_commitments: [
-          {
-            block_height: "21",
-            lane_id: "4",
-            dataspace_id: "9",
-            tx_count: 2,
-            total_local_micro: 42,
-            total_xor_due_micro: 21,
-            total_xor_after_haircut_micro: 20,
-            total_xor_variance_micro: 1,
-            swap_metadata: {
-              epsilon_bps: "5",
-              twap_window_seconds: 60,
-              liquidity_profile: "tier1",
-              twap_local_per_xor: "2.5",
-              volatility_class: "stable",
-            },
-            receipts: [
-              {
-                source_id: "0xaaaa",
-                local_amount_micro: 42,
-                xor_due_micro: 21,
-                xor_after_haircut_micro: 20,
-                xor_variance_micro: 1,
-                timestamp_ms: 1700,
-              },
-            ],
-          },
-        ],
-        lane_relay_envelopes: [
-          {
-            lane_id: 4,
-            dataspace_id: 9,
-            block_height: 21,
-            block_header: { height: 21 },
-            qc: { subject_block_hash: "abcd" },
-            da_commitment_hash: null,
-            settlement_commitment: {
-              block_height: 21,
-              lane_id: 4,
-              dataspace_id: 9,
-              tx_count: 2,
-              total_local_micro: 42,
-              total_xor_due_micro: 21,
-              total_xor_after_haircut_micro: 20,
-              total_xor_variance_micro: 1,
-              receipts: [
-                {
-                  source_id: "0xbbbb",
-                  local_amount_micro: 10,
-                  xor_due_micro: 5,
-                  xor_after_haircut_micro: 4,
-                  xor_variance_micro: 1,
-                  timestamp_ms: 1701,
-                },
-              ],
-            },
-            settlement_hash: "0xfeed",
-            rbc_bytes_total: "64",
-            manifest_root: "0xcafe",
-            fastpq_proof: {
-              proof_digest: "0xdeadbeef",
-              verified_at_height: "22",
-            },
-          },
-        ],
-      }),
-      headers: { "content-type": "application/json" },
-    });
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const status = await client.getSumeragiStatusTyped();
-  assert.equal(status.lane_settlement_commitments[0].total_local_micro, 42);
-  assert.equal(status.lane_relay_envelopes[0].settlement_hash, "0xfeed");
-  assert.equal(status.lane_relay_envelopes[0].rbc_bytes_total, 64);
-  assert.equal(status.lane_relay_envelopes[0].manifest_root, "0xcafe");
-  assert.equal(status.lane_relay_envelopes[0].fastpq_proof.proof_digest, "0xdeadbeef");
-  assert.equal(status.lane_relay_envelopes[0].fastpq_proof.verified_at_height, 22);
-});
-
-test("getSumeragiStatusTyped rejects invalid relay settlement hash", async () => {
-  const fetchImpl = async () =>
-    createResponse({
-      status: 200,
-      jsonData: sumeragiV2Status({
-        lane_relay_envelopes: [
-          {
-            lane_id: 1,
-            dataspace_id: 1,
-            block_height: 1,
-            block_header: { height: 1 },
-            settlement_commitment: {
-              block_height: 1,
-              lane_id: 1,
-              dataspace_id: 1,
-              tx_count: 0,
-              total_local_micro: 0,
-              total_xor_due_micro: 0,
-              total_xor_after_haircut_micro: 0,
-              total_xor_variance_micro: 0,
-              receipts: [],
-            },
-            settlement_hash: 42,
-            rbc_bytes_total: 0,
-          },
-        ],
-      }),
-      headers: { "content-type": "application/json" },
-    });
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await assert.rejects(() => client.getSumeragiStatusTyped(), /settlement_hash/);
-});
-
-test("getSumeragiStatusTyped rejects invalid relay fastpq_proof digest", async () => {
-  const fetchImpl = async () =>
-    createResponse({
-      status: 200,
-      jsonData: sumeragiV2Status({
-        lane_relay_envelopes: [
-          {
-            lane_id: 1,
-            dataspace_id: 1,
-            block_height: 1,
-            block_header: { height: 1 },
-            settlement_commitment: {
-              block_height: 1,
-              lane_id: 1,
-              dataspace_id: 1,
-              tx_count: 0,
-              total_local_micro: 0,
-              total_xor_due_micro: 0,
-              total_xor_after_haircut_micro: 0,
-              total_xor_variance_micro: 0,
-              receipts: [],
-            },
-            settlement_hash: "0x00",
-            rbc_bytes_total: 0,
-            fastpq_proof: { proof_digest: 42 },
-          },
-        ],
-      }),
-      headers: { "content-type": "application/json" },
-    });
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await assert.rejects(() => client.getSumeragiStatusTyped(), /fastpq_proof.proof_digest/);
 });
 
 test("getSumeragiPacemaker returns null when gated and decodes payload otherwise", async () => {
@@ -11110,11 +10816,6 @@ test("Sumeragi snapshot endpoints reject unsupported option fields", async () =>
       "getSumeragiLeader",
       () => client.getSumeragiLeader({ invalid: true }),
       "invalid",
-    ],
-    [
-      "getSumeragiCollectors",
-      () => client.getSumeragiCollectors({ debug: "flag" }),
-      "debug",
     ],
   ];
   for (const [label, invoke, field] of cases) {
@@ -11274,38 +10975,6 @@ test("getSumeragiLeader fetches leader and PRF context", async () => {
   assert.equal(leader.prf.epoch_seed, "seed");
 });
 
-test("getSumeragiCollectors fetches collector plan", async () => {
-  const fetchImpl = async (url, init) => {
-    assert.equal(url, `${BASE_URL}/v1/sumeragi/collectors`);
-    assert.equal(init.headers.Accept, "application/json");
-    return createResponse({
-      status: 200,
-      jsonData: {
-        consensus_mode: "Permissioned",
-        mode: "Permissioned",
-        topology_len: "5",
-        min_votes_for_commit: "4",
-        proxy_tail_index: "2",
-        height: "11",
-        view: "3",
-        collectors_k: "2",
-        redundant_send_r: "1",
-        epoch_seed: "cafebabe",
-        collectors: [
-          { index: "0", peer_id: "alice@test" },
-          { index: "2", peer_id: "bob@test" },
-        ],
-        prf: { height: "11", view: "3", epoch_seed: "cafebabe" },
-      },
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const plan = await client.getSumeragiCollectors();
-  assert.equal(plan.collectors.length, 2);
-  assert.equal(plan.collectors_k, 2);
-});
-
 test("getSumeragiParams fetches on-chain parameters", async () => {
   const fetchImpl = async (url, init) => {
     assert.equal(url, `${BASE_URL}/v1/sumeragi/params`);
@@ -11314,13 +10983,6 @@ test("getSumeragiParams fetches on-chain parameters", async () => {
       status: 200,
       jsonData: {
         block_time_ms: "1000",
-        commit_time_ms: "400",
-        max_clock_drift_ms: "50",
-        collectors_k: "3",
-        redundant_send_r: "1",
-        da_enabled: "false",
-        next_mode: "Npos",
-        mode_activation_height: "5000",
         chain_height: "4200",
       },
       headers: { "content-type": "application/json" },
@@ -11329,8 +10991,7 @@ test("getSumeragiParams fetches on-chain parameters", async () => {
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const params = await client.getSumeragiParams();
   assert.equal(params.block_time_ms, 1000);
-  assert.equal(params.next_mode, "Npos");
-  assert.equal(params.da_enabled, false);
+  assert.equal(params.chain_height, 4200);
 });
 
 test("Sumeragi params/telemetry reject unsupported options", async () => {
@@ -13983,517 +13644,6 @@ test("getProtectedNamespaces normalizes payload", async () => {
   });
   const result = await client.getProtectedNamespaces();
   assert.deepEqual(result, { found: true, namespaces: ["apps", "system"] });
-});
-
-test("getSumeragiRbc returns null when telemetry disabled", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 503 }),
-  });
-  const payload = await client.getSumeragiRbc();
-  assert.equal(payload, null);
-});
-
-test("getSumeragiRbc normalizes telemetry snapshot", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          sessions_active: 2,
-          sessions_pruned_total: 1,
-          ready_broadcasts_total: 5,
-          deliver_broadcasts_total: 7,
-          payload_bytes_delivered_total: 42,
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  const snapshot = await client.getSumeragiRbc();
-  assert.deepEqual(snapshot, {
-    sessionsActive: 2,
-    sessionsPrunedTotal: 1,
-    readyBroadcastsTotal: 5,
-    deliverBroadcastsTotal: 7,
-    payloadBytesDeliveredTotal: 42,
-  });
-});
-
-test("getSumeragiRbc enforces options object", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 503 }),
-  });
-  await assert.rejects(
-    () => client.getSumeragiRbc(42),
-    /getSumeragiRbc options must be an object/,
-  );
-});
-
-test("getSumeragiRbc threads AbortSignal to fetch request", async () => {
-  const controller = new AbortController();
-  let capturedSignal;
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async (_url, init = {}) => {
-      capturedSignal = init.signal;
-      return createResponse({
-        status: 200,
-        jsonData: {
-          sessions_active: 0,
-          sessions_pruned_total: 0,
-          ready_broadcasts_total: 0,
-          deliver_broadcasts_total: 0,
-          payload_bytes_delivered_total: 0,
-        },
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  await client.getSumeragiRbc({ signal: controller.signal });
-  assert.equal(capturedSignal, controller.signal);
-});
-
-test("getSumeragiRbcSessions normalizes payload", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          sessions_active: 1,
-          items: [
-            {
-              block_hash: "abc",
-              height: 10,
-              view: 1,
-              total_chunks: 4,
-              received_chunks: 2,
-              ready_count: 3,
-              delivered: false,
-              invalid: false,
-              payload_hash: null,
-              recovered: true,
-            },
-          ],
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  const sessions = await client.getSumeragiRbcSessions();
-  assert.equal(sessions?.sessionsActive, 1);
-  assert.equal(sessions?.items.length, 1);
-  assert.deepEqual(sessions?.items[0], {
-    blockHash: "abc",
-    height: 10,
-    view: 1,
-    totalChunks: 4,
-    receivedChunks: 2,
-    readyCount: 3,
-    delivered: false,
-    invalid: false,
-    payloadHash: null,
-    recovered: true,
-  });
-});
-
-test("getSumeragiRbcSessions enforces options object", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 503 }),
-  });
-  await assert.rejects(
-    () => client.getSumeragiRbcSessions(42),
-    /getSumeragiRbcSessions options must be an object/,
-  );
-});
-
-test("findRbcSamplingCandidate returns null when telemetry disabled", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 503 }),
-  });
-  const candidate = await client.findRbcSamplingCandidate();
-  assert.equal(candidate, null);
-});
-
-test("findRbcSamplingCandidate returns delivered session", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          sessions_active: 2,
-          items: [
-            {
-              block_hash: null,
-              height: 15,
-              view: 0,
-              total_chunks: 2,
-              received_chunks: 1,
-              ready_count: 1,
-              delivered: true,
-              invalid: false,
-              payload_hash: null,
-              recovered: true,
-            },
-            {
-              block_hash: "deadbeef",
-              height: 16,
-              view: 1,
-              total_chunks: 4,
-              received_chunks: 3,
-              ready_count: 4,
-              delivered: true,
-              invalid: false,
-              payload_hash: "cafebabe",
-              recovered: false,
-            },
-          ],
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  const candidate = await client.findRbcSamplingCandidate();
-  assert.deepEqual(candidate, {
-    blockHash: "deadbeef",
-    height: 16,
-    view: 1,
-    totalChunks: 4,
-    receivedChunks: 3,
-    readyCount: 4,
-    delivered: true,
-    invalid: false,
-    payloadHash: "cafebabe",
-    recovered: false,
-  });
-});
-
-test("findRbcSamplingCandidate enforces AbortSignal option", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 503 }),
-  });
-  await assert.rejects(
-    () => client.findRbcSamplingCandidate({ signal: {} }),
-    /findRbcSamplingCandidate options\.signal must be an AbortSignal/,
-  );
-});
-
-test("findRbcSamplingCandidate threads AbortSignal to snapshot request", async () => {
-  const controller = new AbortController();
-  let capturedSignal;
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async (_url, init = {}) => {
-      capturedSignal = init.signal;
-      return createResponse({
-        status: 200,
-        jsonData: { sessions_active: 0, items: [] },
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  await client.findRbcSamplingCandidate({ signal: controller.signal });
-  assert.equal(capturedSignal, controller.signal);
-});
-
-test("getSumeragiRbcDelivered normalizes payload", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          height: 11,
-          view: 3,
-          delivered: true,
-          present: true,
-          block_hash: "deadbeef",
-          ready_count: 5,
-          received_chunks: 4,
-          total_chunks: 6,
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  const delivered = await client.getSumeragiRbcDelivered(11, 3);
-  assert.deepEqual(delivered, {
-    height: 11,
-    view: 3,
-    delivered: true,
-    present: true,
-    blockHash: "deadbeef",
-    readyCount: 5,
-    receivedChunks: 4,
-    totalChunks: 6,
-  });
-});
-
-test("getSumeragiRbcSessions rejects unsupported options", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 200, jsonData: { items: [] } }),
-  });
-  await assert.rejects(
-    () =>
-      client.getSumeragiRbcSessions({
-        signal: new AbortController().signal,
-        extra: "nope",
-      }),
-    /getSumeragiRbcSessions options contains unsupported fields: extra/,
-  );
-});
-
-test("getSumeragiRbcDelivered enforces options object", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 404 }),
-  });
-  await assert.rejects(
-    () => client.getSumeragiRbcDelivered(1, 0, 42),
-    /getSumeragiRbcDelivered options must be an object/,
-  );
-});
-
-test("getSumeragiRbcDelivered rejects unsupported options", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 404 }),
-  });
-  await assert.rejects(
-    () =>
-      client.getSumeragiRbcDelivered(1, 0, {
-        signal: new AbortController().signal,
-        extra: true,
-      }),
-    /getSumeragiRbcDelivered options contains unsupported fields: extra/,
-  );
-});
-
-test("getSumeragiRbcDelivered threads AbortSignal to fetch request", async () => {
-  const controller = new AbortController();
-  let capturedSignal;
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async (_url, init = {}) => {
-      capturedSignal = init.signal;
-      return createResponse({
-        status: 404,
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  await client.getSumeragiRbcDelivered(1, 0, { signal: controller.signal });
-  assert.equal(capturedSignal, controller.signal);
-});
-
-test("findRbcSamplingCandidate rejects unsupported options", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: { items: [] },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  await assert.rejects(
-    () =>
-      client.findRbcSamplingCandidate({
-        signal: new AbortController().signal,
-        unexpected: true,
-      }),
-    /findRbcSamplingCandidate options contains unsupported fields: unexpected/,
-  );
-});
-
-test("sampleRbcChunks posts payload and handles 404", async () => {
-  let captured;
-  const fetchImpl = async (url, init) => {
-    captured = { url, init };
-    return createResponse({ status: 404 });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl, allowInsecure: true });
-  const result = await client.sampleRbcChunks({
-    blockHash: "abcd1234",
-    height: 42,
-    view: 0,
-    count: 2,
-    seed: 7,
-    apiToken: "token",
-  });
-  assert.equal(result, null);
-  assert.equal(captured.url, `${BASE_URL}/v1/sumeragi/rbc/sample`);
-  const parsed = JSON.parse(captured.init.body);
-  assert.equal(parsed.block_hash, "abcd1234");
-  assert.equal(parsed.count, 2);
-  assert.equal(parsed.seed, 7);
-  assert.equal(captured.init.headers["X-API-Token"], "token");
-});
-
-test("sampleRbcChunks normalizes sample payload", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          block_hash: "cafebabe",
-          height: 12,
-          view: 0,
-          total_chunks: 8,
-          chunk_root: "deadbeef00",
-          payload_hash: null,
-          samples: [
-            {
-              index: 1,
-              chunk_hex: "aa",
-              digest_hex: "bb",
-              proof: {
-                leaf_index: 1,
-                depth: 2,
-                audit_path: ["ff", null],
-              },
-            },
-          ],
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  const sample = await client.sampleRbcChunks({
-    blockHash: "cafebabe",
-    height: 12,
-    view: 0,
-  });
-  assert.equal(sample?.blockHash, "cafebabe");
-  assert.equal(sample?.samples.length, 1);
-  assert.deepEqual(sample?.samples[0].proof.auditPath, ["ff", null]);
-});
-
-test("sampleRbcChunks rejects malformed hex fields", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          block_hash: "0xz-not-hex",
-          height: 1,
-          view: 0,
-          total_chunks: 1,
-          chunk_root: "deadbeef00",
-          payload_hash: null,
-          samples: [],
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  await assert.rejects(
-    () =>
-      client.sampleRbcChunks({
-        blockHash: "deadbeef",
-        height: 1,
-        view: 0,
-      }),
-    /sumeragi rbc sample response\.block_hash/,
-  );
-});
-
-test("sampleRbcChunks rejects unsupported option fields", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 404 }),
-  });
-  await assert.rejects(
-    () =>
-      client.sampleRbcChunks({
-        blockHash: "abcd",
-        height: 1,
-        view: 0,
-        note: "extra",
-      }),
-    /sampleRbcChunks options contains unsupported fields: note/,
-  );
-});
-
-test("sampleRbcChunks forwards AbortSignal option", async () => {
-  let observedSignal;
-  const controller = new AbortController();
-  const fetchImpl = async (_url, init) => {
-    observedSignal = init.signal;
-    return createResponse({ status: 404 });
-  };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  await client.sampleRbcChunks({
-    blockHash: "cafebabe",
-    height: 1,
-    view: 0,
-    signal: controller.signal,
-  });
-  assert.equal(observedSignal, controller.signal);
-});
-
-test("sampleRbcChunks reuses client apiToken header", async () => {
-  let captured;
-  const fetchImpl = async (_url, init) => {
-    captured = init;
-    return createResponse({ status: 404 });
-  };
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl,
-    apiToken: "client-token",
-    allowInsecure: true,
-  });
-  await client.sampleRbcChunks({
-    blockHash: "abcd",
-    height: 1,
-    view: 0,
-  });
-  assert.equal(captured.headers["X-API-Token"], "client-token");
-  assert.equal(captured.headers["X-Iroha-API-Token"], undefined);
-});
-
-test("buildRbcSampleRequest derives payload from session", () => {
-  const session = sampleRbcSession({ blockHash: "deadbeef" });
-  const request = buildRbcSampleRequest(session, {
-    count: 2,
-    seed: 0,
-    apiToken: "token-123",
-  });
-  assert.deepEqual(request, {
-    blockHash: "deadbeef",
-    height: 12,
-    view: 3,
-    count: 2,
-    seed: 0,
-    apiToken: "token-123",
-  });
-});
-
-test("buildRbcSampleRequest rejects sessions without block hash", () => {
-  const session = sampleRbcSession({ blockHash: null });
-  assert.throws(() => buildRbcSampleRequest(session), /blockHash must be a hex string/);
-});
-
-test("buildRbcSampleRequest enforces override objects", () => {
-  const session = sampleRbcSession();
-  assert.throws(() => buildRbcSampleRequest(session, null), /overrides must be an object/);
-});
-
-test("buildRbcSampleRequest emits structured validation errors", () => {
-  assert.throws(
-    () => buildRbcSampleRequest(null),
-    (error) => {
-      assert(error instanceof ValidationError);
-      assert.equal(error.code, ValidationErrorCode.INVALID_OBJECT);
-      assert.equal(error.path, "buildRbcSampleRequest.session");
-      assert.match(error.message, /session must be an object/);
-      return true;
-    },
-  );
-  const session = sampleRbcSession();
-  assert.throws(
-    () => buildRbcSampleRequest(session, null),
-    (error) => {
-      assert(error instanceof ValidationError);
-      assert.equal(error.code, ValidationErrorCode.INVALID_OBJECT);
-      assert.equal(error.path, "buildRbcSampleRequest.overrides");
-      assert.match(error.message, /overrides must be an object/);
-      return true;
-    },
-  );
-});
-
-test("getSumeragiRbcDelivered returns null on 404", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => createResponse({ status: 404 }),
-  });
-  const delivered = await client.getSumeragiRbcDelivered(10, 1);
-  assert.equal(delivered, null);
 });
 
 test("listSumeragiEvidence encodes query parameters", async () => {

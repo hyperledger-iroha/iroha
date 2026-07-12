@@ -15,7 +15,7 @@ use iroha::{
         isi::{Log, SetParameter},
         parameter::{
             Parameter,
-            system::{SumeragiNposParameters, SumeragiParameter},
+            system::SumeragiNposParameters,
         },
         prelude::TransactionBuilder,
     },
@@ -545,37 +545,6 @@ fn posting_evidence_with_missing_signature_is_rejected() -> Result<()> {
         err.to_string().contains("invalid consensus evidence"),
         "expected invalid evidence error, got {err:?}"
     );
-    Ok(())
-}
-
-#[test]
-fn runtime_consensus_mode_staging_is_rejected() -> Result<()> {
-    init_instruction_registry();
-
-    let Some((network, _runtime)) =
-        start_network(stringify!(runtime_consensus_mode_staging_is_rejected))?
-    else {
-        return Ok(());
-    };
-    let client = network.client();
-
-    for parameter in [
-        SumeragiParameter::NextMode(
-            iroha_data_model::parameter::system::SumeragiConsensusMode::Npos,
-        ),
-        SumeragiParameter::ModeActivationHeight(5),
-    ] {
-        let error = client
-            .submit_blocking(SetParameter::new(Parameter::Sumeragi(parameter)))
-            .expect_err("first-release v2 must reject runtime mode staging");
-        ensure!(
-            error
-                .to_string()
-                .contains("does not support runtime consensus-mode staging"),
-            "unexpected runtime staging error: {error:?}"
-        );
-    }
-
     Ok(())
 }
 

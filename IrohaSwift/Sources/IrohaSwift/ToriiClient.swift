@@ -17040,12 +17040,12 @@ public struct ToriiStatusSnapshot: Sendable, Equatable {
 
 public struct ToriiPipelinePreflightSumeragi: Decodable, Sendable, Equatable {
     public let blockTimeMs: Int
-    public let commitTimeMs: Int
+    public let roundTimeoutMs: Int
     public let stallThresholdMs: Int
 
     private enum CodingKeys: String, CodingKey {
         case blockTimeMs = "block_time_ms"
-        case commitTimeMs = "commit_time_ms"
+        case roundTimeoutMs = "round_timeout_ms"
         case stallThresholdMs = "stall_threshold_ms"
     }
 }
@@ -19447,115 +19447,6 @@ public struct ToriiLaneSnarkCommitmentSnapshot: Decodable, Sendable, Equatable {
     }
 }
 
-/// Consensus handshake caps exposed by `/v1/sumeragi/status`.
-public struct ToriiConsensusCaps: Decodable, Sendable {
-    public let collectorsK: UInt64
-    public let redundantSendR: UInt64
-    public let daEnabled: Bool
-    public let rbcChunkMaxBytes: UInt64
-    public let rbcSessionTtlMs: UInt64
-    public let rbcStoreMaxSessions: UInt64
-    public let rbcStoreSoftSessions: UInt64
-    public let rbcStoreMaxBytes: UInt64
-    public let rbcStoreSoftBytes: UInt64
-
-    private enum CodingKeys: String, CodingKey {
-        case collectorsK = "collectors_k"
-        case redundantSendR = "redundant_send_r"
-        case daEnabled = "da_enabled"
-        case rbcChunkMaxBytes = "rbc_chunk_max_bytes"
-        case rbcSessionTtlMs = "rbc_session_ttl_ms"
-        case rbcStoreMaxSessions = "rbc_store_max_sessions"
-        case rbcStoreSoftSessions = "rbc_store_soft_sessions"
-        case rbcStoreMaxBytes = "rbc_store_max_bytes"
-        case rbcStoreSoftBytes = "rbc_store_soft_bytes"
-    }
-}
-
-/// Snapshot returned by `/v1/sumeragi/status`, preserving unknown fields while decoding known ones.
-public struct ToriiSumeragiTelemetrySnapshot: Decodable, Sendable {
-    /// Runtime consensus mode tag (permissioned or npos).
-    public let modeTag: String?
-    /// Staged consensus mode if activation is pending.
-    public let stagedModeTag: String?
-    /// Activation height for the staged mode (if any).
-    public let stagedModeActivationHeight: UInt64?
-    /// Blocks elapsed after the activation height without applying the staged mode.
-    public let modeActivationLagBlocks: UInt64?
-    /// Consensus handshake caps derived from runtime configuration.
-    public let consensusCaps: ToriiConsensusCaps?
-    /// Structured membership digest if the node exposes it.
-    public let membership: ToriiSumeragiMembershipSnapshot?
-    /// Latest Nexus lane commitments accounted in the status.
-    public let laneCommitments: [ToriiLaneCommitmentSnapshot]
-    /// Latest Nexus dataspace commitments accounted in the status.
-    public let dataspaceCommitments: [ToriiDataspaceCommitmentSnapshot]
-    /// Exact per-lane settlement commitments, including Nexus fee and native AMX receipts.
-    public let laneSettlementCommitments: [ToriiLaneSettlementCommitment]
-    /// Relay envelopes preserving the exact settlement commitments sent to merge consumers.
-    public let laneRelayEnvelopes: [ToriiLaneRelayEnvelope]
-    /// Governance manifest coverage per lane.
-    public let laneGovernance: [ToriiLaneGovernanceSnapshot]
-    /// Original payload keyed by field name for diagnostics.
-    public let fields: [String: ToriiJSONValue]
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = try container.decode([String: ToriiJSONValue].self)
-        self.fields = raw
-        self.modeTag = raw["mode_tag"]?.normalizedString
-        self.stagedModeTag = raw["staged_mode_tag"]?.normalizedString
-        self.stagedModeActivationHeight = raw["staged_mode_activation_height"]?.normalizedUInt64
-        self.modeActivationLagBlocks = raw["mode_activation_lag_blocks"]?.normalizedUInt64
-        self.consensusCaps = try Self.decodeValue(raw["consensus_caps"], field: "consensus_caps")
-        self.membership = try Self.decodeValue(raw["membership"], field: "membership")
-        self.laneCommitments = try Self.decodeArray(raw["lane_commitments"], field: "lane_commitments")
-        self.dataspaceCommitments = try Self.decodeArray(raw["dataspace_commitments"], field: "dataspace_commitments")
-        self.laneSettlementCommitments = try Self.decodeArray(
-            raw["lane_settlement_commitments"],
-            field: "lane_settlement_commitments"
-        )
-        self.laneRelayEnvelopes = try Self.decodeArray(
-            raw["lane_relay_envelopes"],
-            field: "lane_relay_envelopes"
-        )
-        self.laneGovernance = try Self.decodeArray(raw["lane_governance"], field: "lane_governance")
-    }
-
-    /// Access an arbitrary raw field by name.
-    public subscript(field name: String) -> ToriiJSONValue? {
-        fields[name]
-    }
-
-    private static func decodeValue<T: Decodable>(_ value: ToriiJSONValue?, field: String) throws -> T? {
-        guard let value else { return nil }
-        if case .null = value {
-            return nil
-        }
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(value)
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw ToriiClientError.invalidPayload("failed to decode \(field): \(error.localizedDescription)")
-        }
-    }
-
-    private static func decodeArray<T: Decodable>(_ value: ToriiJSONValue?, field: String) throws -> [T] {
-        guard let value else { return [] }
-        if case .null = value {
-            return []
-        }
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(value)
-        do {
-            return try JSONDecoder().decode([T].self, from: data)
-        } catch {
-            throw ToriiClientError.invalidPayload("failed to decode \(field): \(error.localizedDescription)")
-        }
-    }
-}
-
 /// A frozen Sumeragi v2 height-context identifier in Torii's canonical JSON shape.
 public struct ToriiSumeragiV2HeightContextID: Decodable, Sendable, Equatable {
     public let hash: String
@@ -19569,6 +19460,13 @@ public struct ToriiSumeragiV2HeightContextID: Decodable, Sendable, Equatable {
                 debugDescription: "height_context_id must contain exactly one hash"
             )
         }
+        guard !hash.isEmpty,
+              hash == hash.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "height_context_id hash must be non-empty without surrounding whitespace"
+            )
+        }
     }
 }
 
@@ -19578,24 +19476,41 @@ public struct ToriiSumeragiV2ConsensusRound: Decodable, Sendable, Equatable {
     public let height: UInt64
     public let view: UInt64
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case contextID = "context_id"
         case height
         case view
+    }
+
+    public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "consensus round"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.contextID = try container.decode(ToriiSumeragiV2HeightContextID.self, forKey: .contextID)
+        self.height = try container.decode(UInt64.self, forKey: .height)
+        self.view = try container.decode(UInt64.self, forKey: .view)
     }
 }
 
 /// The only global Sumeragi v2 quorum-certificate phases.
 public enum ToriiSumeragiV2GlobalPhase: String, Decodable, Sendable {
-    case prepare = "Prepare"
-    case commit = "Commit"
+    case prepare = "prepare"
+    case commit = "commit"
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case phase
         case details
     }
 
     public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "global phase"
+        )
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let raw = try container.decode(String.self, forKey: .phase)
         guard container.contains(.details), try container.decodeNil(forKey: .details) else {
@@ -19622,10 +19537,87 @@ public struct ToriiSumeragiV2BlockSubject: Decodable, Sendable, Equatable {
     public let blockHash: String
     public let payloadHash: String
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case parentBlockHash = "parent_block_hash"
         case blockHash = "block_hash"
         case payloadHash = "payload_hash"
+    }
+
+    public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "block subject"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.parentBlockHash = try container.decodeIfPresent(String.self, forKey: .parentBlockHash)
+        self.blockHash = try container.decode(String.self, forKey: .blockHash)
+        self.payloadHash = try container.decode(String.self, forKey: .payloadHash)
+        for value in [parentBlockHash, blockHash, payloadHash].compactMap({ $0 })
+        where value.isEmpty || value != value.trimmingCharacters(in: .whitespacesAndNewlines) {
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "block subject hashes must be non-empty without surrounding whitespace"
+                )
+            )
+        }
+    }
+}
+
+/// Deterministic state-transition commitment authenticated by Sumeragi v2 votes.
+public struct ToriiSumeragiV2ExecutionCommitment: Decodable, Sendable, Equatable {
+    public let parentStateRoot: String
+    public let postStateRoot: String
+    public let ordinaryWritesRoot: String
+    public let topUpAnchorRoot: String?
+    public let topUpAnchorCount: UInt32
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case parentStateRoot = "parent_state_root"
+        case postStateRoot = "post_state_root"
+        case ordinaryWritesRoot = "ordinary_writes_root"
+        case topUpAnchorRoot = "topup_anchor_root"
+        case topUpAnchorCount = "topup_anchor_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "execution commitment"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.parentStateRoot = try container.decode(String.self, forKey: .parentStateRoot)
+        self.postStateRoot = try container.decode(String.self, forKey: .postStateRoot)
+        self.ordinaryWritesRoot = try container.decode(String.self, forKey: .ordinaryWritesRoot)
+        self.topUpAnchorRoot = try container.decodeIfPresent(String.self, forKey: .topUpAnchorRoot)
+        self.topUpAnchorCount = try container.decode(UInt32.self, forKey: .topUpAnchorCount)
+        for value in [parentStateRoot, postStateRoot, ordinaryWritesRoot, topUpAnchorRoot]
+            .compactMap({ $0 })
+        where value.isEmpty || value != value.trimmingCharacters(in: .whitespacesAndNewlines) {
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "execution commitment hashes must be non-empty without surrounding whitespace"
+                )
+            )
+        }
+        guard topUpAnchorCount <= 16 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .topUpAnchorCount,
+                in: container,
+                debugDescription: "topup_anchor_count exceeds the protocol maximum of 16"
+            )
+        }
+        guard (topUpAnchorCount == 0) == (topUpAnchorRoot == nil) else {
+            throw DecodingError.dataCorrupted(
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "topup_anchor_root presence must match topup_anchor_count"
+                )
+            )
+        }
     }
 }
 
@@ -19634,6 +19626,30 @@ public struct ToriiSumeragiV2QuorumCertificateRef: Decodable, Sendable, Equatabl
     public let round: ToriiSumeragiV2ConsensusRound
     public let phase: ToriiSumeragiV2GlobalPhase
     public let subject: ToriiSumeragiV2BlockSubject
+    public let executionCommitment: ToriiSumeragiV2ExecutionCommitment
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case round
+        case phase
+        case subject
+        case executionCommitment = "execution_commitment"
+    }
+
+    public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "quorum certificate reference"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.round = try container.decode(ToriiSumeragiV2ConsensusRound.self, forKey: .round)
+        self.phase = try container.decode(ToriiSumeragiV2GlobalPhase.self, forKey: .phase)
+        self.subject = try container.decode(ToriiSumeragiV2BlockSubject.self, forKey: .subject)
+        self.executionCommitment = try container.decode(
+            ToriiSumeragiV2ExecutionCommitment.self,
+            forKey: .executionCommitment
+        )
+    }
 }
 
 /// A stable reference to the most recently installed timeout certificate.
@@ -19642,28 +19658,56 @@ public struct ToriiSumeragiV2TimeoutCertificateRef: Decodable, Sendable, Equatab
     public let highestPrepareQC: ToriiSumeragiV2QuorumCertificateRef?
     public let certificateHash: String
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case round
         case highestPrepareQC = "highest_prepare_qc"
         case certificateHash = "certificate_hash"
+    }
+
+    public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "timeout certificate reference"
+        )
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.round = try container.decode(ToriiSumeragiV2ConsensusRound.self, forKey: .round)
+        self.highestPrepareQC = try container.decodeIfPresent(
+            ToriiSumeragiV2QuorumCertificateRef.self,
+            forKey: .highestPrepareQC
+        )
+        self.certificateHash = try container.decode(String.self, forKey: .certificateHash)
+        guard !certificateHash.isEmpty,
+              certificateHash == certificateHash.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .certificateHash,
+                in: container,
+                debugDescription: "certificate_hash must be non-empty without surrounding whitespace"
+            )
+        }
     }
 }
 
 /// High-level phase of the single authoritative Sumeragi v2 reducer.
 public enum ToriiSumeragiV2StatusPhase: String, Decodable, Sendable {
-    case awaitingProposal = "AwaitingProposal"
-    case reconstructingPayload = "ReconstructingPayload"
-    case validatingPayload = "ValidatingPayload"
-    case prepare = "Prepare"
-    case commit = "Commit"
-    case pendingApply = "PendingApply"
+    case awaitingProposal = "awaiting_proposal"
+    case reconstructingPayload = "reconstructing_payload"
+    case validatingPayload = "validating_payload"
+    case prepare = "prepare"
+    case commit = "commit"
+    case pendingApply = "pending_apply"
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case phase
         case details
     }
 
     public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "status phase"
+        )
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let raw = try container.decode(String.self, forKey: .phase)
         guard container.contains(.details), try container.decodeNil(forKey: .details) else {
@@ -19686,19 +19730,24 @@ public enum ToriiSumeragiV2StatusPhase: String, Decodable, Sendable {
 
 /// Local body availability/application state of the Sumeragi v2 reducer.
 public enum ToriiSumeragiV2BodyState: String, Decodable, Sendable {
-    case missing = "Missing"
-    case reconstructing = "Reconstructing"
-    case stored = "Stored"
-    case validated = "Validated"
-    case pendingApply = "PendingApply"
-    case applied = "Applied"
+    case missing = "missing"
+    case reconstructing = "reconstructing"
+    case stored = "stored"
+    case validated = "validated"
+    case pendingApply = "pending_apply"
+    case applied = "applied"
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case state
         case details
     }
 
     public init(from decoder: Decoder) throws {
+        try rejectUnknownSumeragiV2Fields(
+            decoder,
+            allowed: Set(CodingKeys.allCases.map(\.rawValue)),
+            context: "body state"
+        )
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let raw = try container.decode(String.self, forKey: .state)
         guard container.contains(.details), try container.decodeNil(forKey: .details) else {
@@ -19737,10 +19786,6 @@ public struct ToriiSumeragiStatusSnapshot: Decodable, Sendable, Equatable {
     public let pendingPersistenceID: UInt64?
     public let lastCommittedHeight: UInt64
     public let lastCommittedSubject: ToriiSumeragiV2BlockSubject?
-    /// Exact per-lane settlement commitments included in the protocol-v2 status.
-    public let laneSettlementCommitments: [ToriiLaneSettlementCommitment]
-    /// Relay envelopes carrying the exact settlement commitments consumed by Nexus merge.
-    public let laneRelayEnvelopes: [ToriiLaneRelayEnvelope]
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case protocolVersion = "protocol_version"
@@ -19759,8 +19804,6 @@ public struct ToriiSumeragiStatusSnapshot: Decodable, Sendable, Equatable {
         case pendingPersistenceID = "pending_persistence_id"
         case lastCommittedHeight = "last_committed_height"
         case lastCommittedSubject = "last_committed_subject"
-        case laneSettlementCommitments = "lane_settlement_commitments"
-        case laneRelayEnvelopes = "lane_relay_envelopes"
     }
 
     public init(from decoder: Decoder) throws {
@@ -19819,14 +19862,90 @@ public struct ToriiSumeragiStatusSnapshot: Decodable, Sendable, Equatable {
             ToriiSumeragiV2BlockSubject.self,
             forKey: .lastCommittedSubject
         )
-        self.laneSettlementCommitments = try container.decodeIfPresent(
-            [ToriiLaneSettlementCommitment].self,
-            forKey: .laneSettlementCommitments
-        ) ?? []
-        self.laneRelayEnvelopes = try container.decodeIfPresent(
-            [ToriiLaneRelayEnvelope].self,
-            forKey: .laneRelayEnvelopes
-        ) ?? []
+
+        func invalid(_ description: String) -> DecodingError {
+            DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: description)
+            )
+        }
+        for (name, fingerprint) in [
+            ("node_fingerprint", nodeFingerprint),
+            ("build_fingerprint", buildFingerprint),
+            ("config_fingerprint", configFingerprint),
+        ] where fingerprint.isEmpty || fingerprint != fingerprint.trimmingCharacters(in: .whitespacesAndNewlines) {
+            throw invalid("\(name) must be a non-empty string without surrounding whitespace")
+        }
+        func validatePrepareReference(
+            _ reference: ToriiSumeragiV2QuorumCertificateRef?,
+            field: String
+        ) throws {
+            guard let reference else { return }
+            guard reference.phase == .prepare else {
+                throw invalid("\(field) must reference a PrepareQC")
+            }
+            guard reference.round.contextID == heightContextID,
+                  reference.round.height == height else {
+                throw invalid("\(field) is not bound to the reported height context")
+            }
+            guard reference.round.view <= view else {
+                throw invalid("\(field) comes from a future view")
+            }
+        }
+        try validatePrepareReference(lockedPrepareQC, field: "locked_prepare_qc")
+        try validatePrepareReference(highestPrepareQC, field: "highest_prepare_qc")
+        if let lockedPrepareQC, let highestPrepareQC,
+           lockedPrepareQC.round.view > highestPrepareQC.round.view {
+            throw invalid("locked_prepare_qc must not be newer than highest_prepare_qc")
+        }
+        if let lastTimeoutCertificate {
+            guard lastTimeoutCertificate.round.contextID == heightContextID,
+                  lastTimeoutCertificate.round.height == height else {
+                throw invalid("last_timeout_certificate is not bound to the reported height context")
+            }
+            guard lastTimeoutCertificate.round.view < view else {
+                throw invalid("last_timeout_certificate must certify a preceding view")
+            }
+            if let timeoutHighest = lastTimeoutCertificate.highestPrepareQC {
+                guard timeoutHighest.phase == .prepare else {
+                    throw invalid("last_timeout_certificate.highest_prepare_qc must reference a PrepareQC")
+                }
+                guard timeoutHighest.round.contextID == heightContextID,
+                      timeoutHighest.round.height == height else {
+                    throw invalid(
+                        "last_timeout_certificate.highest_prepare_qc is not bound to the reported height context"
+                    )
+                }
+                guard timeoutHighest.round.view <= lastTimeoutCertificate.round.view else {
+                    throw invalid(
+                        "last_timeout_certificate.highest_prepare_qc comes from a later view than the timeout certificate"
+                    )
+                }
+            }
+        }
+        if let pendingPersistenceID, pendingPersistenceID == 0 {
+            throw invalid("pending_persistence_id must be positive when present")
+        }
+        guard lastCommittedHeight <= height else {
+            throw invalid("last_committed_height must not exceed height")
+        }
+        if lastCommittedHeight > 0, lastCommittedSubject == nil {
+            throw invalid("last_committed_subject is required after the first commit")
+        }
+    }
+}
+
+private func rejectUnknownSumeragiV2Fields(
+    _ decoder: Decoder,
+    allowed: Set<String>,
+    context: String
+) throws {
+    let dynamic = try decoder.container(keyedBy: ToriiSumeragiV2DynamicCodingKey.self)
+    if let unknown = dynamic.allKeys.first(where: { !allowed.contains($0.stringValue) }) {
+        throw DecodingError.dataCorruptedError(
+            forKey: unknown,
+            in: dynamic,
+            debugDescription: "unknown Sumeragi v2 \(context) field \(unknown.stringValue)"
+        )
     }
 }
 

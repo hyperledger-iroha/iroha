@@ -30,13 +30,7 @@ async fn sumeragi_view_change_lock_convergence() -> Result<()> {
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::DaEnabled(true),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::BlockTimeMs(500),
-        )))
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::CommitTimeMs(1_000),
         )))
         .with_permissioned_consensus()
         .with_config_layer(|layer| {

@@ -301,9 +301,6 @@ fn quiet_network_builder_base() -> NetworkBuilder {
         .with_config_table(layer)
         // Keep on-chain parameters aligned with the overrides we pass via config layers so
         // consensus fingerprints and vote validation agree across peers.
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(3),
-        )))
         .with_ivm_fuel(IvmFuelConfig::Unset)
 }
 
