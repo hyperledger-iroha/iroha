@@ -3129,7 +3129,7 @@ mod model {
 
     /// Offline-verifiable proof that a finalized Commit QC authenticated one
     /// exact `(operation_id, anchor_digest)` write.
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+    #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
     #[cfg_attr(
         feature = "json",
         derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
