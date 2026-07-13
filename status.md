@@ -2,6 +2,22 @@
 
 Last updated: 2026-07-13
 
+## 2026-07-13 `irohad` handshake and fee-relay compile repair
+
+- Reconciled daemon startup and tests with the current typed consensus metadata,
+  two-field P2P consensus capabilities, block consensus namespace, and `eyre`
+  result surface. Authenticated snapshot startup now reconstructs the required
+  Sumeragi v2 context parameters from the snapshot trust root instead of
+  treating the absent local genesis context as an error or panic path.
+- Updated the Nexus fee-relay balance fixture to import `NumericSpec` and
+  `Registrable` from their current homes and query balances through a read-only
+  world view.
+- `cargo check -p irohad --tests`, the focused `irohad` test-binary build,
+  formatting, diff checks, the fee-relay missing-balance regression, and the
+  retired-VRF ingress regression pass. Three handshake fixture executions remain
+  blocked before the changed code by the already-recorded invalid default
+  SoraNet VPN escrow account key.
+
 ## 2026-07-13 Kotodama test-host default caller repair
 
 - Replaced the stale invalid `koto test` fallback caller literal with the
@@ -323,10 +339,12 @@ Last updated: 2026-07-13
   `missing_block_fetch.total` had reached `482033`. `/status` reported build
   `039af2d65e10b773be5031ab8fc07cf27b40e30d`, three remote peers, and two
   queued transactions.
-- This is pre-cutover incident evidence only. The public edge must remain
-  closed to a v2 rollout claim until a fresh-genesis validator set reports the
-  compact protocol-2 status schema and passes the all-validator fingerprint,
-  common-hash, repeated-height-advance, and signed-canary gates.
+- This is pre-cutover incident evidence only. At capture time, the public edge
+  remained closed to a Sumeragi-v2 rollout claim until a fresh-genesis
+  validator set reported the then-current compact protocol-2 status schema and
+  passed the all-validator fingerprint, common-hash, repeated-height-advance,
+  and signed-canary gates. That protocol-2 gate is historical; the current
+  fresh-genesis rollout gate requires wire revision 3.
 
 ## 2026-07-12 Kotodama aggregate-state and test-artifact closure
 
@@ -968,7 +986,7 @@ and must not be read as current language, compiler, or operator guidance.
   `369` (`0x0171`); the archived pre-v2 Taira chain, generic/default identities,
   and custom address discriminants are not accepted as Taira authorities or
   recipients.
-- Live consensus now admits only protocol 2 and dispatches directly to the
+- Live consensus now admits only Sumeragi-v2 wire revision 3 and dispatches directly to the
   serialized Sumeragi-v2 height runner. Context/WAL replay, exact-body storage,
   deterministic validation, certified fetch, application, and successor
   rollover are owned by that runner before ingress opens; the legacy actor is
@@ -1040,7 +1058,7 @@ and must not be read as current language, compiler, or operator guidance.
   `82315c500d019c3dbcd730b73a5b9812ec0fb842b6ad012311e8103ec8a4c6ea`.
   The canonical compiler-lock digest is
   `4e47b010e2c6475a3711d79f22ba58355534a5b519c99609094bf9b97d968c99`.
-  The Taira rollout parity probe now requires protocol-2 reducer status, the
+  The Taira rollout parity probe now requires wire-revision-3 reducer status, the
   typed `/v1/sccp/registry` route, the exact public Taira UUID/discriminant, and
   preserves an explicitly supplied runtime signing config rather than
   overwriting it; its full mock shell matrix is green. The consolidated
@@ -1049,13 +1067,16 @@ and must not be read as current language, compiler, or operator guidance.
   require regeneration before they can be release evidence; no
   production-readiness claim is made by this entry.
 - Review-finding validation now has the complete `iroha_sccp` library suite
-  green (`91/91`), including exact protocol-2 finality-artifact, dual-quorum,
+  green (`91/91`), including the then-current exact protocol-2 finality-artifact, dual-quorum,
   policy-role, eleven-signal, and route-hash adversaries. The pinned Solidity
   0.7.4 EVM/Ethereum/BSC/TRON compile/runtime smoke and all 52 corridor artifact
   tests pass; focused Swift SCCP (`17/17`), Python SCCP (`114/114`), and
   JavaScript exact SCCP (`124/124`) reruns pass, as does the retired-codec guard.
   Core authorization, IVM argument-record, OpenAPI regeneration, and resealed
   release-fixture validation remain in the active integrated-validation lane.
+  That signed protocol-2 fixture run is retained as historical evidence only;
+  the fixture must be re-anchored and resealed by both release roles before it
+  can serve as wire-revision-3 release evidence.
 
 All older SCCP status entries are implementation history. References there to
 Solana or TON launch lanes, route manifests, generic proof jobs/artifacts,
