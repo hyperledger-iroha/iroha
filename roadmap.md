@@ -14,9 +14,10 @@ surfaces are selector-free.
 `KAGEMUSHA_RECURSIVE_SPEND_PROOF_BACKEND_AVAILABLE = false` is the
 authoritative release state: Core top-up execution and every proof-gated
 init/append/verify/redeem path remain unavailable. Branch paths retain depth 64,
-while peer spends permit at most eight hops and each transition consumes at most
-two recursive inputs. Redemption-change extends proof lineage without adding a
-peer hop. These are protocol bounds, not availability signals.
+peer spends permit at most 64 hops, each transition consumes exactly one
+recursive input, and a lineage contains at most 65 proof steps. Redemption
+change extends proof lineage without adding a peer hop. These are protocol
+bounds, not availability signals.
 The remaining release work is the ABI-19 two-layer Pasta IPA/Poseidon backend:
 an EqAffine/Vesta transition proof and EpAffine/Pallas state wrapper must
 authenticate the previous recursive proof and current transition proof under
@@ -18283,9 +18284,10 @@ digest-bound pending-XSD source probe summaries for reviewed
   packaging, capability, and documentation surfaces expose no product/version
   discriminator or compatibility branch. The real EqAffine/Vesta transition
   proof and EpAffine/Pallas recursive state wrapper must bind amount
-  conservation, at most two inputs, lineage/nullifier uniqueness, chain, asset,
-  scale, finality, boundary continuity, and the maximum-hop limit under fixed
-  verifier keys with terminal IPA verification. Init, append, verify, top-up,
+  conservation for exactly one transition input, lineage/nullifier uniqueness,
+  chain, asset, scale, finality, boundary continuity, the 64-hop limit, and the
+  65-step proof ceiling under fixed verifier keys with terminal IPA
+  verification. Init, append, verify, top-up,
   redeem, and change remain unavailable while the authoritative proof-backend
   capability is false. No artifact, benchmark, simulator, or partial native
   surface may change that state; release requires authenticated production
