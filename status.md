@@ -94,6 +94,16 @@ Last updated: 2026-07-13
   native JavaScript binding, four-peer integration, and strict Clippy evidence
   are still running and remain release gates.
 
+## 2026-07-12 STARK IVM public-input compile repair
+
+- Restored the feature-gated little-endian `u64` to zero-extended 32-byte
+  instance conversion helper that a merge dropped while retaining its
+  `zk-stark` caller. Added a unit regression for the byte order and padding.
+- `cargo check -p iroha_core --features zk-stark` now passes. The focused unit
+  harness remains blocked by an unrelated missing `Sha256` import in the
+  Kagemusha V2 tests, while the grouped STARK admission test reaches execution
+  but is blocked by the existing invalid default SoraNet VPN escrow account key.
+
 ## 2026-07-12 Kotodama exact-numeric ABI V1 closure (release evidence pending)
 
 - Finalized one consistent type-first numeric surface: signed 512-bit `int`,

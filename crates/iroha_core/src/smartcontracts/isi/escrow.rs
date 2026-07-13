@@ -2069,11 +2069,11 @@ mod tests {
             seller,
             buyer,
             asset_definition,
-            amount: Quantity::from(1_u32),
+            amount: Quantity::one(),
             custody: fixture_account("asset-escrow-custody"),
             status,
             kind: AssetEscrowKind::Marketplace,
-            remaining_amount: Quantity::from(1_u32),
+            remaining_amount: Quantity::one(),
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: Vec::new(),
@@ -3397,7 +3397,7 @@ mod tests {
         }
         .execute(&source, &mut tx)
         .expect("open marketplace escrow");
-        let err = DrawdownAssetLock::new(marketplace_id, Quantity::from(1_u32))
+        let err = DrawdownAssetLock::new(marketplace_id, Quantity::one())
             .execute(&destination, &mut tx)
             .expect_err("marketplace escrow cannot be drawn down as a lock");
         assert!(
@@ -3406,7 +3406,7 @@ mod tests {
         );
 
         let missing_id = fixture_escrow_id("lock-drawdown-missing");
-        let err = DrawdownAssetLock::new(missing_id, Quantity::from(1_u32))
+        let err = DrawdownAssetLock::new(missing_id, Quantity::one())
             .execute(&destination, &mut tx)
             .expect_err("missing lock cannot be drawn down");
         assert!(
@@ -3445,7 +3445,7 @@ mod tests {
             err.to_string().contains("exceeds remaining"),
             "unexpected error: {err}"
         );
-        let err = DrawdownAssetLock::new(lock_id, Quantity::from(1_u32))
+        let err = DrawdownAssetLock::new(lock_id, Quantity::one())
             .execute(&observer, &mut tx)
             .expect_err("observer cannot draw down destination-controlled lock");
         assert!(
@@ -3478,7 +3478,7 @@ mod tests {
             AssetEscrowStatus::DrawnDown
         );
         assert!(
-            DrawdownAssetLock::new(lock_id, Quantity::from(1_u32))
+            DrawdownAssetLock::new(lock_id, Quantity::one())
                 .execute(&destination, &mut tx)
                 .is_err(),
             "closed lock cannot be drawn down again"
@@ -3668,7 +3668,7 @@ mod tests {
             .expect("source cancels remaining funds");
 
         assert!(
-            DrawdownAssetLock::new(escrow_id, Quantity::from(1_u32))
+            DrawdownAssetLock::new(escrow_id, Quantity::one())
                 .execute(&destination, &mut tx)
                 .is_err(),
             "closed lock must reject drawdown"

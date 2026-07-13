@@ -52407,6 +52407,20 @@ mod app_api_integration_tests {
     }
 
     #[test]
+    fn explorer_circulating_quantity_clamps_inconsistent_locked_supply() {
+        use iroha_primitives::numeric::Quantity;
+
+        assert_eq!(
+            explorer_circulating_quantity(&Quantity::from(100_u32), &Quantity::from(40_u32)),
+            Quantity::from(60_u32)
+        );
+        assert_eq!(
+            explorer_circulating_quantity(&Quantity::from(100_u32), &Quantity::from(101_u32)),
+            Quantity::zero()
+        );
+    }
+
+    #[test]
     fn asset_holder_filter_account_candidates_extracts_safe_exact_constraints() {
         let alice_id =
             checked_app_api_account_id(0x78, "derive asset holder candidate Alice fixture key");
@@ -65835,7 +65849,7 @@ fn push_account_asset_projection(
         scope: asset_balance_scope_literal(asset_id.scope()),
         asset_name,
         asset_alias,
-        quantity: asset_value.clone().into_inner(),
+        quantity: asset_value.clone().into_inner().into_numeric(),
         primary_alias: primary_alias.clone(),
     });
 }
@@ -73290,6 +73304,16 @@ pub async fn handle_v1_explorer_domains(
 }
 
 #[cfg(feature = "app_api")]
+fn explorer_circulating_quantity(
+    total: &iroha_primitives::numeric::Quantity,
+    locked: &iroha_primitives::numeric::Quantity,
+) -> iroha_primitives::numeric::Quantity {
+    total
+        .checked_sub(locked)
+        .unwrap_or_else(|_| iroha_primitives::numeric::Quantity::zero())
+}
+
+#[cfg(feature = "app_api")]
 pub async fn handle_v1_explorer_asset_definitions(
     state: Arc<CoreState>,
     pagination: crate::explorer::ExplorerPaginationQuery,
@@ -73327,10 +73351,7 @@ pub async fn handle_v1_explorer_asset_definitions(
             .map(|def| def.total_quantity().clone())
             .unwrap_or_else(|_| Quantity::zero());
 
-        let circulating = total
-            .clone()
-            .checked_sub(&locked)
-            .unwrap_or_else(|_| Quantity::zero());
+        let circulating = explorer_circulating_quantity(&total, &locked);
 
         for item in &mut page.items {
             if item.id == voting_asset_id_str {
@@ -74742,11 +74763,7 @@ pub async fn handle_v1_explorer_asset_definition_detail(
             Err(_) => Quantity::zero(),
         };
 
-        let circulating = definition
-            .total_quantity()
-            .clone()
-            .checked_sub(&locked)
-            .unwrap_or_else(|_| Quantity::zero());
+        let circulating = explorer_circulating_quantity(definition.total_quantity(), &locked);
 
         dto.locked_quantity = Some(locked.to_string());
         dto.circulating_quantity = Some(circulating.to_string());
@@ -83003,7 +83020,7 @@ pub async fn handle_v1_asset_holders(
             accumulate_asset_holder_quantity(
                 &mut map,
                 asset.id(),
-                asset.value(),
+                asset.value().as_ref(),
                 scope_filter.as_ref(),
             )?;
         }
@@ -83240,7 +83257,7 @@ pub(crate) async fn handle_v1_asset_holders_query_with_app(
         }
     } else {
         for asset in world.asset_entries_by_definition_iter(&def_id) {
-            accumulate_asset_holder_quantity(&mut map, asset.id(), asset.value(), None)?;
+            accumulate_asset_holder_quantity(&mut map, asset.id(), asset.value().as_ref(), None)?;
         }
     }
     let catalog = state.nexus_snapshot().dataspace_catalog;
@@ -84278,7 +84295,7 @@ async fn handle_v1_asset_holders_query_aggregate(
         iroha_primitives::numeric::Quantity,
     > = BTreeMap::new();
     for asset in world.asset_entries_by_definition_iter(&def_id) {
-        accumulate_asset_holder_quantity(&mut map, asset.id(), asset.value(), None)?;
+        accumulate_asset_holder_quantity(&mut map, asset.id(), asset.value().as_ref(), None)?;
     }
     let alias_cache: BTreeMap<_, _> = map
         .keys()
