@@ -13382,9 +13382,7 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_execution_skips_required_gas_asset_metadata() {
-        use std::time::Duration;
-
+    fn empty_transaction_does_not_bypass_required_gas_asset_metadata() {
         let chain: ChainId = "heartbeat-gas-admission".parse().unwrap();
         let world = World::new();
         let kura = Kura::blank_kura_for_testing();
@@ -13392,17 +13390,9 @@ mod tests {
         let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
         state.pipeline.gas.accepted_assets = vec!["xor#universal".to_owned()];
 
-        let tx_params = state.view().world().parameters().transaction();
         let signer = checked_keypair_with_algorithm(Algorithm::Ed25519);
-        let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-        let tx = crate::tx::build_heartbeat_transaction_with_time_source(
-            chain,
-            &signer,
-            &tx_params,
-            1,
-            &time_source,
-        );
-        let authority = tx.authority().clone();
+        let authority = AccountId::new(signer.public_key().clone());
+        let tx = TransactionBuilder::new(chain, authority.clone()).sign(signer.private_key());
 
         let executor = super::Executor::default();
         let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
@@ -13410,9 +13400,13 @@ mod tests {
         let mut stx = block.transaction();
         let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
 
-        executor
+        let error = executor
             .execute_transaction(&mut stx, &authority, tx, &mut ivm_cache)
-            .expect("heartbeat should not require gas_asset_id metadata");
+            .expect_err("an empty signed transaction must not bypass gas-asset admission");
+        assert!(
+            matches!(&error, ValidationFail::NotPermitted(reason) if reason.contains("missing gas_asset_id")),
+            "unexpected empty-transaction admission error: {error:?}"
+        );
         assert_eq!(stx.last_tx_gas_used, 0);
     }
 

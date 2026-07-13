@@ -5695,8 +5695,9 @@ mod tests {
 
         let envelope: iroha_data_model::zk::OpenVerifyEnvelope =
             norito::decode_from_bytes(&result.proof.bytes).expect("outer proof envelope");
-        let (transcript, columns) = crate::zk::zkparse::proof_and_instances(&envelope.proof_bytes)
-            .expect("inner proof and instances");
+        let (transcript, columns) =
+            crate::zk::zkparse::strict_proof_and_instances(&envelope.proof_bytes)
+                .expect("inner proof and instances");
         assert_eq!(columns.len(), 11);
         let spend_scalar =
             super::hash_to_scalar(b"iroha.confidential.v2.spend_scalar", &[&spend_key]);

@@ -14243,15 +14243,13 @@ pub mod tests {
         if let Some(balance) = authority_balance {
             assets.push(Asset::new(
                 AssetId::of(fee_asset_id.clone(), authority_id.clone()),
-                Quantity::try_from_numeric(balance)
-                    .expect("authority fee fixture balance must be non-negative"),
+                balance,
             ));
         }
         if let Some(balance) = sponsor_balance {
             assets.push(Asset::new(
                 AssetId::of(fee_asset_id.clone(), sponsor_id.clone()),
-                Quantity::try_from_numeric(balance)
-                    .expect("sponsor fee fixture balance must be non-negative"),
+                balance,
             ));
         }
         let world = World::with_assets(
