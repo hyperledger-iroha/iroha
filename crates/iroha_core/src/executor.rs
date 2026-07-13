@@ -11711,12 +11711,14 @@ mod tests {
     fn kagemusha_fee_test_recursive_redeem_v2(
         asset: AssetDefinitionId,
         recipient: AccountId,
-        signer: &KeyPair,
+        _signer: &KeyPair,
     ) -> iroha_data_model::isi::offline::RedeemKagemushaRecursiveV2 {
         use iroha_data_model::{
             offline::{
-                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3,
-                KagemushaRecursiveSpendArtifactBindingV3, KagemushaRecursiveSpendBranchClaimV2,
+                KAGEMUSHA_RECURSIVE_SPEND_PASTA_CYCLE_BACKEND_V3,
+                KAGEMUSHA_VERIFIER_ROLE_STEP_EQ_V3, KagemushaDevicePublicKeyV2,
+                KagemushaDeviceSignatureV2, KagemushaRecursiveSpendArtifactBindingV3,
+                KagemushaRecursiveSpendBranchClaimV2, KagemushaRecursiveSpendBranchV2,
                 KagemushaRecursiveSpendBundleV2, KagemushaRecursiveSpendProofV2,
                 KagemushaRecursiveSpendPublicStatementV2, KagemushaRecursiveSpendRedeemRequestV2,
                 KagemushaRecursiveSpendRedemptionIntentBuildRequestV2,
@@ -11726,6 +11728,7 @@ mod tests {
             },
             proof::{ProofBox, VerifyingKeyId},
         };
+        use p256::ecdsa::{Signature as P256Signature, SigningKey, signature::Signer as _};
 
         let chain_id = ChainId::from("fee-policy-chain");
         let amount = KagemushaScaledAmountV2 {
@@ -11776,18 +11779,19 @@ mod tests {
                 .expect("canonical fee-policy V2 lineage root");
         let branch_claim = KagemushaRecursiveSpendBranchClaimV2::root(lineage_root)
             .expect("canonical fee-policy V2 root claim");
-        let verifier_key_id =
-            VerifyingKeyId::new("halo2/ipa", KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3);
+        let verifier_key_id = VerifyingKeyId::new("halo2/ipa", KAGEMUSHA_VERIFIER_ROLE_STEP_EQ_V3);
+        let output_root =
+            crate::zk::confidential_v2::compute_confidential_root_v2(&[note.note_commitment])
+                .expect("canonical fee-policy Kagemusha output root");
         let statement = KagemushaRecursiveSpendPublicStatementV2 {
             chain_id: chain_id.clone(),
             asset: asset.clone(),
             asset_scale: amount.scale,
-            final_root: topup_anchor.finalized_root,
+            input_root: topup_anchor.finalized_root,
+            final_root: output_root,
             topup_anchor_refs: vec![topup_anchor_ref],
             proof_step_count: 1,
             peer_hop_count: 0,
-            current_note: note.clone(),
-            branch_claims: vec![branch_claim],
             transition: None,
             artifact_binding,
             verifier_key_id: verifier_key_id.clone(),
@@ -11800,8 +11804,16 @@ mod tests {
             recursive_proof: KagemushaRecursiveSpendProofV2 {
                 verifier_key_id: verifier_key_id.clone(),
                 public_statement_digest,
-                proof: ProofBox::new("halo2/ipa".parse().expect("backend ident"), vec![0x49; 32]),
+                proof: ProofBox::new(
+                    KAGEMUSHA_RECURSIVE_SPEND_PASTA_CYCLE_BACKEND_V3
+                        .parse()
+                        .expect("backend ident"),
+                    vec![0x49; 32],
+                ),
             },
+            branch: KagemushaRecursiveSpendBranchV2::Recipient,
+            current_note: note.clone(),
+            branch_claims: vec![branch_claim],
         };
         let operation_id = [0x4A; 32];
         let unshield_public_inputs = KagemushaUnshieldPublicInputsBindingV2 {
@@ -11831,22 +11843,39 @@ mod tests {
         }
         .into_intent()
         .expect("canonical fee-policy V2 redemption intent");
-        let authorization = KagemushaRequestAuthorizationV2 {
+        let device_signing_key =
+            SigningKey::from_bytes((&[0x55; 32]).into()).expect("P-256 device fixture key");
+        let device_public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(
+            device_signing_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        )
+        .expect("P-256 device fixture public key");
+        let mut placeholder_raw = [0_u8; 64];
+        placeholder_raw[31] = 1;
+        placeholder_raw[63] = 1;
+        let mut authorization = KagemushaRequestAuthorizationV2 {
             authority: recipient.clone(),
             device_id: "fee-policy-v2-device".to_owned(),
+            registration_id: [0x50; 32],
+            device_public_key,
             operation_id,
             issued_at_ms: 1,
             expires_at_ms: 2,
             nonce: [0x51; 32],
             payload_digest: [0x52; 32],
-            app_attest_evidence_sha256: None,
-            app_attest_evidence: None,
-            signature: iroha_crypto::Signature::try_new(
-                signer.private_key(),
-                b"fee-policy-v2-unsupported",
-            )
-            .expect("fixture signature"),
+            signature: KagemushaDeviceSignatureV2::from_raw_bytes(&placeholder_raw)
+                .expect("structural signature placeholder"),
         };
+        let signing_bytes = authorization
+            .signing_bytes()
+            .expect("authorization signing bytes");
+        let signature: P256Signature = device_signing_key.sign(&signing_bytes);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        authorization.signature =
+            KagemushaDeviceSignatureV2::from_raw_bytes(signature.to_bytes().as_slice())
+                .expect("canonical P-256 fixture signature");
         let request = KagemushaRecursiveSpendRedeemRequestV2 {
             bundle,
             recipient,

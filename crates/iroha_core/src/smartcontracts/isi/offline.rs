@@ -1887,7 +1887,8 @@ pub mod isi {
     fn kagemusha_v2_device_lineage_key(
         account: &AccountId,
         device_id: &str,
-        evidence_sha256: &[u8; 32],
+        registration_id: &[u8; 32],
+        device_public_key: &iroha_data_model::offline::KagemushaDevicePublicKeyV2,
         asset: Option<&AssetDefinitionId>,
     ) -> Hash {
         let account = account.to_string();
@@ -1897,7 +1898,8 @@ pub mod isi {
             &[
                 account.as_bytes(),
                 device_id.as_bytes(),
-                evidence_sha256,
+                registration_id,
+                device_public_key.as_ref(),
                 asset.as_bytes(),
             ],
         )
@@ -1987,33 +1989,18 @@ pub mod isi {
         asset: &AssetDefinitionId,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let evidence = authorization
-            .app_attest_evidence
-            .as_deref()
-            .ok_or_else(|| {
-                labeled_invariant(
-                    "device_attestation_required",
-                    "Kagemusha V2 authorization requires registered App Attest evidence",
-                )
-            })?;
-        let evidence_sha256: [u8; 32] = Sha256::digest(evidence).into();
-        if authorization.app_attest_evidence_sha256 != Some(evidence_sha256) {
-            return Err(labeled_invariant(
-                "invalid_attestation",
-                "Kagemusha V2 authorization evidence digest does not match its evidence bytes",
-            )
-            .into());
-        }
         let scoped = kagemusha_v2_device_lineage_key(
             &authorization.authority,
             &authorization.device_id,
-            &evidence_sha256,
+            &authorization.registration_id,
+            &authorization.device_public_key,
             Some(asset),
         );
         let global = kagemusha_v2_device_lineage_key(
             &authorization.authority,
             &authorization.device_id,
-            &evidence_sha256,
+            &authorization.registration_id,
+            &authorization.device_public_key,
             None,
         );
         if state_transaction
@@ -2029,7 +2016,7 @@ pub mod isi {
         {
             return Err(labeled_invariant(
                 "device_not_registered",
-                "Kagemusha V2 authorization device/evidence lineage is not registered",
+                "Kagemusha authorization registration/device/key lineage is not registered",
             )
             .into());
         }
@@ -4243,6 +4230,12 @@ pub mod isi {
             )
             .into());
         }
+        registration.public_key.validate().map_err(|_| {
+            labeled_invariant(
+                "invalid_attestation",
+                "offline device authority must be a canonical uncompressed P-256 key",
+            )
+        })?;
         if is_zero_hash(&registration.challenge_hash)
             || is_zero_hash(&registration.attestation_report_hash)
             || is_zero_hash(&registration.evidence_hash)
@@ -4312,16 +4305,14 @@ pub mod isi {
             let report_key =
                 kagemusha_attestation_report_key(&registration.attestation_report_hash);
             let evidence_key = kagemusha_attestation_evidence_key(&registration.evidence_hash);
-            let kagemusha_v2_device_lineage_key =
-                (registration.platform == OFFLINE_ATTESTATION_PLATFORM_IOS_APP_ATTEST).then(|| {
-                    let evidence_sha256: [u8; 32] = Sha256::digest(&registration.evidence).into();
-                    kagemusha_v2_device_lineage_key(
-                        &registration.account_id,
-                        &registration.device_id,
-                        &evidence_sha256,
-                        registration.asset_definition_id.as_ref(),
-                    )
-                });
+            let registration_id: [u8; 32] = registration_hash.into();
+            let kagemusha_v2_device_lineage_key = kagemusha_v2_device_lineage_key(
+                &registration.account_id,
+                &registration.device_id,
+                &registration_id,
+                &registration.public_key,
+                registration.asset_definition_id.as_ref(),
+            );
             for key in [
                 &registration_key,
                 &challenge_key,
@@ -4358,12 +4349,10 @@ pub mod isi {
                 .world
                 .kagemusha_replay_keys
                 .insert(evidence_key, ());
-            if let Some(device_lineage_key) = kagemusha_v2_device_lineage_key {
-                state_transaction
-                    .world
-                    .kagemusha_replay_keys
-                    .insert(device_lineage_key, ());
-            }
+            state_transaction
+                .world
+                .kagemusha_replay_keys
+                .insert(kagemusha_v2_device_lineage_key, ());
             Ok(())
         }
     }
@@ -5421,6 +5410,130 @@ pub mod isi {
                 .into());
             }
             commit_plan.commit(state_transaction)
+        }
+    }
+
+    #[cfg(test)]
+    mod device_lineage_tests {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::{
+            asset::AssetDefinitionId,
+            domain::DomainId,
+            offline::{
+                KagemushaDevicePublicKeyV2, KagemushaDeviceSignatureV2,
+                KagemushaRequestAuthorizationV2,
+            },
+        };
+
+        use super::*;
+        use crate::{
+            query::store::LiveQueryStore,
+            state::{State, World},
+        };
+
+        fn device_key(seed: u8) -> KagemushaDevicePublicKeyV2 {
+            let key = p256::ecdsa::SigningKey::from_bytes((&[seed; 32]).into())
+                .expect("P-256 lineage fixture key");
+            KagemushaDevicePublicKeyV2::from_sec1_bytes(
+                key.verifying_key().to_encoded_point(false).as_bytes(),
+            )
+            .expect("canonical P-256 lineage fixture key")
+        }
+
+        fn placeholder_signature() -> KagemushaDeviceSignatureV2 {
+            let mut raw = [0_u8; 64];
+            raw[31] = 1;
+            raw[63] = 1;
+            KagemushaDeviceSignatureV2::from_raw_bytes(&raw)
+                .expect("structural lineage signature placeholder")
+        }
+
+        #[test]
+        fn registered_lineage_requires_exact_account_device_asset_registration_and_key() {
+            let account_key = KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519)
+                .expect("lineage account fixture key");
+            let account = AccountId::new(account_key.public_key().clone());
+            let other_account_key = KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)
+                .expect("other lineage account fixture key");
+            let other_account = AccountId::new(other_account_key.public_key().clone());
+            let asset = AssetDefinitionId::new(
+                DomainId::try_new("lineage", "universal").expect("lineage domain"),
+                "cash".parse().expect("lineage asset name"),
+            );
+            let other_asset = AssetDefinitionId::new(
+                DomainId::try_new("lineage", "universal").expect("lineage domain"),
+                "other".parse().expect("other lineage asset name"),
+            );
+            let registration_id = [0x73; 32];
+            let public_key = device_key(0x74);
+            let authorization = KagemushaRequestAuthorizationV2 {
+                authority: account.clone(),
+                device_id: "secure-enclave-lineage-device".to_owned(),
+                registration_id,
+                device_public_key: public_key,
+                operation_id: [0x75; 32],
+                issued_at_ms: 1,
+                expires_at_ms: 2,
+                nonce: [0x76; 32],
+                payload_digest: [0x77; 32],
+                signature: placeholder_signature(),
+            };
+
+            let world = World::default();
+            let kura = crate::kura::Kura::blank_kura_for_testing();
+            let query = LiveQueryStore::start_test();
+            let state = State::new(world, kura, query);
+            let header = iroha_data_model::block::BlockHeader::new(
+                core::num::NonZeroU64::new(1).expect("non-zero height"),
+                None,
+                None,
+                None,
+                0,
+                0,
+            );
+            let mut block = state.block(header);
+            let mut transaction = block.transaction();
+            let lineage = kagemusha_v2_device_lineage_key(
+                &account,
+                &authorization.device_id,
+                &registration_id,
+                &public_key,
+                Some(&asset),
+            );
+            transaction.world.kagemusha_replay_keys.insert(lineage, ());
+
+            ensure_registered_kagemusha_v2_device(&authorization, &asset, &transaction)
+                .expect("exact registered lineage is admitted");
+
+            let mut wrong_registration = authorization.clone();
+            wrong_registration.registration_id[0] ^= 1;
+            assert!(
+                ensure_registered_kagemusha_v2_device(&wrong_registration, &asset, &transaction,)
+                    .is_err()
+            );
+
+            let mut wrong_key = authorization.clone();
+            wrong_key.device_public_key = device_key(0x75);
+            assert!(
+                ensure_registered_kagemusha_v2_device(&wrong_key, &asset, &transaction).is_err()
+            );
+
+            let mut wrong_device = authorization.clone();
+            wrong_device.device_id.push_str("-substituted");
+            assert!(
+                ensure_registered_kagemusha_v2_device(&wrong_device, &asset, &transaction).is_err()
+            );
+
+            let mut wrong_account = authorization.clone();
+            wrong_account.authority = other_account;
+            assert!(
+                ensure_registered_kagemusha_v2_device(&wrong_account, &asset, &transaction)
+                    .is_err()
+            );
+            assert!(
+                ensure_registered_kagemusha_v2_device(&authorization, &other_asset, &transaction,)
+                    .is_err()
+            );
         }
     }
 }

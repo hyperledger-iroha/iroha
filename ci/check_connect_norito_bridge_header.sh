@@ -425,8 +425,8 @@ if [[ "${MODE}" == --self-test-* ]]; then
       ;;
     --self-test-bad-receiver-key-signature)
       replace_regex_once "${tmp_header}" \
-        '(connect_norito_kagemusha_receiver_key_reference_v2\s*\(\s*)uint8_t algorithm' \
-        '\g<1>uint32_t algorithm'
+        '(connect_norito_kagemusha_receiver_key_reference_v2\s*\(\s*)const uint8_t\*' \
+        '\g<1>uint8_t algorithm,\n    const uint8_t*'
       ;;
     --self-test-bad-verification-time-signature)
       replace_regex_once "${tmp_header}" \

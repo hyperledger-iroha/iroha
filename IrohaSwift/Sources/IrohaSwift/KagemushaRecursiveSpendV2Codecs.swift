@@ -127,7 +127,7 @@ public enum KagemushaRecursiveSpendCodecs {
         writer.writeField(try accountID(payload.recipient))
         writer.writeField(payload.recipientKeyReference)
         writer.writeField(string(payload.receiverDeviceID))
-        writer.writeField(publicKey(payload.receiverPublicKey))
+        writer.writeField(devicePublicKey(payload.receiverPublicKey))
         writer.writeField(payload.requestID)
         writer.writeField(uint64(payload.issuedAtMilliseconds))
         writer.writeField(uint64(payload.expiresAtMilliseconds))
@@ -135,6 +135,27 @@ public enum KagemushaRecursiveSpendCodecs {
         writer.writeField(bytes(payload.senderOutputProverMaterial))
         return frame(
             KagemushaRecursiveSpend.recipientRequestPayloadWireName,
+            payload: writer.data
+        )
+    }
+
+    /// Exact domain-separated Norito bytes covered by the receiver's
+    /// ECDSA-P256-SHA256 signature. This encoder is intentionally implemented
+    /// in Swift as well as Rust so a Secure Enclave signer never needs to hand
+    /// its message construction to application code.
+    static func encodeRecipientRequestSigningBytes(
+        _ payload: KagemushaRecipientPaymentRequestSigningPayload
+    ) throws -> Data {
+        let payloadArchive = try encodeRecipientRequestPayload(payload)
+        var writer = CompactNoritoWriter()
+        writer.writeField(string(KagemushaRecursiveSpend.recipientRequestSigningDomain))
+        writer.writeField(try nestedPayload(
+            payloadArchive,
+            schema: KagemushaRecursiveSpend.recipientRequestPayloadWireName,
+            field: "recipientRequestSigningPayload"
+        ))
+        return frame(
+            KagemushaRecursiveSpend.recipientRequestSigningPreimageWireName,
             payload: writer.data
         )
     }
@@ -302,7 +323,13 @@ public enum KagemushaRecursiveSpendCodecs {
         )
         var reader = KagemushaV2Reader(payloadData)
         let signedPayload = try decodeRecipientRequestPayloadFields(&reader)
-        let signature = try decodeConstVec(try reader.field(), field: "recipientRequest.signature")
+        let signature = try KagemushaDeviceSignatureV2(
+            rawBytes: packedFixed(
+                try reader.field(),
+                count: KagemushaDeviceSignatureV2.rawByteCount,
+                field: "recipientRequest.signature"
+            )
+        )
         try reader.finish("recipientRequest")
         let canonical = try encodeRecipientRequest(signedPayload, signature: signature)
         guard canonical == archive,
@@ -326,7 +353,38 @@ public enum KagemushaRecursiveSpendCodecs {
     public static func encodeAuthorizationTemplate(
         _ fields: KagemushaRequestAuthorizationFields
     ) throws -> Data {
-        try encodeAuthorization(fields, signature: Data([1]))
+        var rawSignature = Data(
+            repeating: 0,
+            count: KagemushaDeviceSignatureV2.rawByteCount
+        )
+        rawSignature[31] = 1
+        rawSignature[63] = 1
+        return try encodeAuthorization(
+            fields,
+            signature: KagemushaDeviceSignatureV2(rawBytes: rawSignature)
+        )
+    }
+
+    /// Exact canonical bytes covered by a top-up/redemption device
+    /// authorization signature. The signature field is excluded by design.
+    static func encodeAuthorizationSigningBytes(
+        _ fields: KagemushaRequestAuthorizationFields
+    ) throws -> Data {
+        var writer = CompactNoritoWriter()
+        writer.writeField(string(KagemushaRecursiveSpend.authorizationSigningDomain))
+        writer.writeField(try accountID(fields.authorityAccountId))
+        writer.writeField(string(fields.deviceId))
+        writer.writeField(fields.registrationId)
+        writer.writeField(devicePublicKey(fields.devicePublicKey))
+        writer.writeField(fields.operationId)
+        writer.writeField(uint64(fields.issuedAtMs))
+        writer.writeField(uint64(fields.expiresAtMs))
+        writer.writeField(fields.nonce)
+        writer.writeField(fields.payloadDigest)
+        return frame(
+            KagemushaRecursiveSpend.authorizationSigningPreimageWireName,
+            payload: writer.data
+        )
     }
 
     public static func encodeArtifactBinding(
@@ -1258,7 +1316,7 @@ public enum KagemushaRecursiveSpendCodecs {
         let keyReference = try packedFixed(
             reader.field(), count: 32, field: "receiverKeyReference"
         )
-        let key = try decodePublicKey(reader.field())
+        let key = try decodeDevicePublicKey(reader.field(), field: "receiverPublicKey")
         try reader.finish("acknowledgementPayload")
         let canonical = frame(
             KagemushaRecursiveSpend.acknowledgementPayloadWireName,
@@ -1289,6 +1347,76 @@ public enum KagemushaRecursiveSpendCodecs {
         )
     }
 
+    static func encodeAcknowledgementPayload(
+        operationID: Data,
+        recipientRequestDigest: Data,
+        paymentBundleDigest: Data,
+        recipientCommitment: Data,
+        acceptedAtMilliseconds: UInt64,
+        receiverDeviceID: String,
+        receiverKeyReference: Data,
+        receiverPublicKey: KagemushaDevicePublicKeyV2
+    ) -> Data {
+        frame(
+            KagemushaRecursiveSpend.acknowledgementPayloadWireName,
+            payload: acknowledgementPayload(
+                operationID: operationID,
+                requestDigest: recipientRequestDigest,
+                bundleDigest: paymentBundleDigest,
+                commitment: recipientCommitment,
+                acceptedAt: acceptedAtMilliseconds,
+                deviceID: receiverDeviceID,
+                keyReference: receiverKeyReference,
+                key: receiverPublicKey
+            )
+        )
+    }
+
+    static func encodeAcknowledgementSigningBytes(
+        _ payload: KagemushaReceiverAcknowledgementPayload
+    ) throws -> Data {
+        let canonicalPayload = encodeAcknowledgementPayload(
+            operationID: payload.operationID,
+            recipientRequestDigest: payload.recipientRequestDigest,
+            paymentBundleDigest: payload.paymentBundleDigest,
+            recipientCommitment: payload.recipientCommitment,
+            acceptedAtMilliseconds: payload.acceptedAtMilliseconds,
+            receiverDeviceID: payload.receiverDeviceID,
+            receiverKeyReference: payload.receiverKeyReference,
+            receiverPublicKey: payload.receiverPublicKey
+        )
+        guard canonicalPayload == payload.archive else {
+            throw KagemushaRecursiveSpendError.invalidArchive(
+                "acknowledgementPayload.canonical"
+            )
+        }
+        var writer = CompactNoritoWriter()
+        writer.writeField(string(KagemushaRecursiveSpend.acknowledgementSigningDomain))
+        writer.writeField(try nestedPayload(
+            canonicalPayload,
+            schema: KagemushaRecursiveSpend.acknowledgementPayloadWireName,
+            field: "acknowledgementSigningPayload"
+        ))
+        return frame(
+            KagemushaRecursiveSpend.acknowledgementSigningPreimageWireName,
+            payload: writer.data
+        )
+    }
+
+    static func encodeAcknowledgement(
+        payload: KagemushaReceiverAcknowledgementPayload,
+        signature: KagemushaDeviceSignatureV2
+    ) throws -> Data {
+        var writer = CompactNoritoWriter()
+        writer.writeField(try nestedPayload(
+            payload.archive,
+            schema: KagemushaRecursiveSpend.acknowledgementPayloadWireName,
+            field: "acknowledgement.payload"
+        ))
+        writer.writeField(signature.rawBytes)
+        return frame(KagemushaRecursiveSpend.acknowledgementWireName, payload: writer.data)
+    }
+
     public static func decodeAcknowledgement(
         _ archive: Data
     ) throws -> KagemushaReceiverAcknowledgement {
@@ -1301,13 +1429,22 @@ public enum KagemushaRecursiveSpendCodecs {
             KagemushaRecursiveSpend.acknowledgementPayloadWireName,
             payload: try reader.field()
         )
-        let signature = try decodeConstVec(try reader.field(), field: "acknowledgement.signature")
+        let signature = try KagemushaDeviceSignatureV2(
+            rawBytes: packedFixed(
+                try reader.field(),
+                count: KagemushaDeviceSignatureV2.rawByteCount,
+                field: "acknowledgement.signature"
+            )
+        )
         try reader.finish("acknowledgement")
-        guard archive.count <= KagemushaRecursiveSpend.maximumPeerArchiveBytes else {
-            throw KagemushaRecursiveSpendError.invalidArchive("acknowledgement.size")
+        let decodedPayload = try decodeAcknowledgementPayload(payloadArchive)
+        guard archive.count <= KagemushaRecursiveSpend.maximumPeerArchiveBytes,
+              try encodeAcknowledgement(payload: decodedPayload, signature: signature) == archive
+        else {
+            throw KagemushaRecursiveSpendError.invalidArchive("acknowledgement.canonical")
         }
         return try KagemushaReceiverAcknowledgement(
-            payload: decodeAcknowledgementPayload(payloadArchive),
+            payload: decodedPayload,
             signature: signature,
             archive: archive
         )
@@ -1554,9 +1691,9 @@ public enum KagemushaRecursiveSpendCodecs {
         return (requestArchive, change, changeMembershipWitness, operationID)
     }
 
-    private static func encodeRecipientRequest(
+    static func encodeRecipientRequest(
         _ payload: KagemushaRecipientPaymentRequestSigningPayload,
-        signature: Data
+        signature: KagemushaDeviceSignatureV2
     ) throws -> Data {
         let payloadArchive = try encodeRecipientRequestPayload(payload)
         var writer = CompactNoritoWriter()
@@ -1571,25 +1708,25 @@ public enum KagemushaRecursiveSpendCodecs {
         let payloadFields = try flattened.field()
         var result = CompactNoritoWriter()
         result.writeBytes(payloadFields)
-        result.writeField(constVec(signature))
+        result.writeField(signature.rawBytes)
         return frame(KagemushaRecursiveSpend.recipientRequestWireName, payload: result.data)
     }
 
-    private static func encodeAuthorization(
+    static func encodeAuthorization(
         _ fields: KagemushaRequestAuthorizationFields,
-        signature: Data
+        signature: KagemushaDeviceSignatureV2
     ) throws -> Data {
         var writer = CompactNoritoWriter()
-        writer.writeField(try accountID(fields.authority))
-        writer.writeField(string(fields.deviceID))
-        writer.writeField(fields.operationID)
-        writer.writeField(uint64(fields.issuedAtMilliseconds))
-        writer.writeField(uint64(fields.expiresAtMilliseconds))
+        writer.writeField(try accountID(fields.authorityAccountId))
+        writer.writeField(string(fields.deviceId))
+        writer.writeField(fields.registrationId)
+        writer.writeField(devicePublicKey(fields.devicePublicKey))
+        writer.writeField(fields.operationId)
+        writer.writeField(uint64(fields.issuedAtMs))
+        writer.writeField(uint64(fields.expiresAtMs))
         writer.writeField(fields.nonce)
         writer.writeField(fields.payloadDigest)
-        writer.writeField(option(fields.appAttestEvidenceSHA256.map(constVec)))
-        writer.writeField(option(fields.appAttestEvidence.map(bytes)))
-        writer.writeField(constVec(signature))
+        writer.writeField(signature.rawBytes)
         return frame(KagemushaRecursiveSpend.authorizationWireName, payload: writer.data)
     }
 
@@ -1604,7 +1741,7 @@ public enum KagemushaRecursiveSpendCodecs {
             reader.field(), count: 32, field: "recipientKeyReference"
         )
         let device = try decodeString(reader.field(), field: "receiverDeviceID")
-        let key = try decodePublicKey(reader.field())
+        let key = try decodeDevicePublicKey(reader.field(), field: "receiverPublicKey")
         let requestID = try packedFixed(reader.field(), count: 32, field: "requestID")
         let issued = try scalarUInt64(reader.field(), field: "issuedAtMilliseconds")
         let expires = try scalarUInt64(reader.field(), field: "expiresAtMilliseconds")
@@ -2145,7 +2282,7 @@ public enum KagemushaRecursiveSpendCodecs {
         acceptedAt: UInt64,
         deviceID: String,
         keyReference: Data,
-        key: KagemushaPublicKey
+        key: KagemushaDevicePublicKeyV2
     ) -> Data {
         var writer = CompactNoritoWriter()
         writer.writeField(operationID)
@@ -2155,22 +2292,28 @@ public enum KagemushaRecursiveSpendCodecs {
         writer.writeField(uint64(acceptedAt))
         writer.writeField(string(deviceID))
         writer.writeField(keyReference)
-        writer.writeField(publicKey(key))
+        writer.writeField(devicePublicKey(key))
         return writer.data
     }
 
-    private static func publicKey(_ value: KagemushaPublicKey) -> Data {
-        var compact = Data([value.algorithm])
-        compact.append(value.payload)
-        var writer = CompactNoritoWriter()
-        writer.writeUInt64LE(UInt64(compact.count))
-        for byte in compact {
-            writer.writeField(Data([byte]))
-        }
-        return writer.data
+    private static func devicePublicKey(_ value: KagemushaDevicePublicKeyV2) -> Data {
+        value.sec1Bytes
     }
 
-    private static func decodePublicKey(_ data: Data) throws -> KagemushaPublicKey {
+    private static func decodeDevicePublicKey(
+        _ data: Data,
+        field: String
+    ) throws -> KagemushaDevicePublicKeyV2 {
+        try KagemushaDevicePublicKeyV2(
+            sec1Bytes: packedFixed(
+                data,
+                count: KagemushaDevicePublicKeyV2.sec1ByteCount,
+                field: field
+            )
+        )
+    }
+
+    private static func decodeAccountPublicKey(_ data: Data) throws -> GenericPublicKey {
         var reader = KagemushaV2Reader(data)
         let count = try reader.uint64()
         guard count > 0, count <= 8_193 else {
@@ -2189,10 +2332,24 @@ public enum KagemushaRecursiveSpendCodecs {
         guard let algorithm = compact.first else {
             throw KagemushaRecursiveSpendError.invalidArchive("publicKey")
         }
-        return try KagemushaPublicKey(
+        return try GenericPublicKey(
             algorithm: algorithm,
             payload: Data(compact.dropFirst())
         )
+    }
+
+    private struct GenericPublicKey {
+        let algorithm: UInt8
+        let payload: Data
+
+        init(algorithm: UInt8, payload: Data) throws {
+            guard !payload.isEmpty, payload.count <= 8_192,
+                  algorithm != 0 || payload.count == 32 else {
+                throw KagemushaRecursiveSpendError.invalidArchive("accountID.publicKey")
+            }
+            self.algorithm = algorithm
+            self.payload = payload
+        }
     }
 
     private static func chainID(_ value: String) -> Data {
@@ -2239,7 +2396,7 @@ public enum KagemushaRecursiveSpendCodecs {
         guard tag == 0 else {
             throw KagemushaRecursiveSpendError.invalidArchive("accountID.controller")
         }
-        let key = try decodePublicKey(reader.field())
+        let key = try decodeAccountPublicKey(reader.field())
         try reader.finish("accountID")
         guard let algorithm = SigningAlgorithm(noritoDiscriminant: key.algorithm) else {
             throw KagemushaRecursiveSpendError.invalidArchive("accountID.algorithm")
@@ -2394,7 +2551,15 @@ public enum KagemushaRecursiveSpendCodecs {
     }
 
     private static func frame(_ schema: String, payload: Data) -> Data {
-        noritoEncode(typeName: schema, payload: payload, flags: flags)
+        let archive = noritoEncode(typeName: schema, payload: payload, flags: flags)
+        let padding = KagemushaRecursiveSpend.expectedArchivePadding(for: schema)
+        guard padding > 0 else { return archive }
+        var canonical = Data()
+        canonical.reserveCapacity(archive.count + padding)
+        canonical.append(archive.prefix(NoritoHeader.encodedLength))
+        canonical.append(Data(repeating: 0, count: padding))
+        canonical.append(archive.dropFirst(NoritoHeader.encodedLength))
+        return canonical
     }
 
     private static func payload(
@@ -2403,7 +2568,10 @@ public enum KagemushaRecursiveSpendCodecs {
         field: String
     ) throws -> Data {
         try KagemushaRecursiveSpend.requireArchive(archive, schema: schema, field: field)
-        guard let decoded = noritoDecodeFrame(archive), decoded.paddingLength == 0 else {
+        guard let decoded = noritoDecodeFrame(archive),
+              decoded.paddingLength == KagemushaRecursiveSpend.expectedArchivePadding(
+                  for: schema
+              ) else {
             throw KagemushaRecursiveSpendError.invalidArchive(field)
         }
         return decoded.payload

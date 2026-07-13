@@ -90,6 +90,7 @@ fi
 
 ROOT_DIR="$(cd "$ROOT_ARG" && pwd)"
 FAILURES=0
+readonly KAGEMUSHA_CAPABILITIES_SYMBOL="connect_norito_kagemusha_recursive_spend_capabilities_v3"
 
 relpath() {
   local path="$1"
@@ -328,7 +329,7 @@ check_xcframework() {
       fail "NoritoBridge release artifact must be built from a clean source tree"
     fi
     local required_kagemusha_symbols=(
-      connect_norito_kagemusha_recursive_spend_capabilities_v3
+      "$KAGEMUSHA_CAPABILITIES_SYMBOL"
       connect_norito_kagemusha_topup_finality_verify_v2
       connect_norito_kagemusha_topup_shield_build_unsigned_v2
       connect_norito_kagemusha_recursive_spend_artifact_begin_v3

@@ -1487,7 +1487,8 @@ mod tests {
 
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use halo2_proofs::halo2curves::pasta::Fq;
-    use iroha_crypto::{Algorithm, KeyPair, Signature};
+    use iroha_crypto::{Algorithm, KeyPair};
+    use p256::ecdsa::{Signature as P256Signature, SigningKey, signature::Signer as _};
     use sha2::{Digest as _, Sha256};
 
     #[derive(Clone, norito::Encode)]
@@ -1571,7 +1572,7 @@ mod tests {
 
     fn transport_request_fixture() -> (
         iroha_data_model::offline::KagemushaRecipientPaymentRequestV2,
-        KeyPair,
+        SigningKey,
     ) {
         use iroha_data_model::{
             ChainId,
@@ -1579,6 +1580,7 @@ mod tests {
             asset::AssetDefinitionId,
             domain::DomainId,
             offline::{
+                KagemushaDevicePublicKeyV2, KagemushaDeviceSignatureV2,
                 KagemushaRecipientPaymentRequestSigningPayloadV2,
                 KagemushaRecipientPaymentRequestV2, KagemushaScaledAmountV2,
                 KagemushaSpendableNoteDescriptorV2, kagemusha_receiver_key_reference_v2,
@@ -1592,6 +1594,15 @@ mod tests {
         );
         let keypair =
             KeyPair::try_from_seed(vec![0xA5; 32], Algorithm::Ed25519).expect("fixture keypair");
+        let device_signing_key =
+            SigningKey::from_bytes((&[0xA6; 32]).into()).expect("P-256 device fixture key");
+        let device_public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(
+            device_signing_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        )
+        .expect("P-256 device fixture public key");
         let amount = KagemushaScaledAmountV2::new(50_000_000, 9).expect("fixture amount");
         let recipient_output = KagemushaSpendableNoteDescriptorV2 {
             chain_id: chain_id.clone(),
@@ -1605,10 +1616,10 @@ mod tests {
             asset,
             amount,
             recipient: AccountId::new(keypair.public_key().clone()),
-            recipient_key_reference: kagemusha_receiver_key_reference_v2(keypair.public_key())
+            recipient_key_reference: kagemusha_receiver_key_reference_v2(&device_public_key)
                 .expect("receiver key reference"),
             receiver_device_id: "iphone17promax-production-secure-enclave".to_owned(),
-            receiver_public_key: keypair.public_key().clone(),
+            receiver_public_key: device_public_key,
             request_id: [0x33; 32],
             issued_at_ms: 1_700_000_000_000,
             expires_at_ms: 1_700_000_300_000,
@@ -1622,13 +1633,14 @@ mod tests {
             )
             .expect("prover material"),
         };
-        let signature = Signature::new(
-            keypair.private_key(),
-            &payload.signing_bytes().expect("request signing bytes"),
-        );
+        let signing_bytes = payload.signing_bytes().expect("request signing bytes");
+        let signature: P256Signature = device_signing_key.sign(&signing_bytes);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = KagemushaDeviceSignatureV2::from_raw_bytes(signature.to_bytes().as_slice())
+            .expect("canonical P-256 request signature");
         let request = KagemushaRecipientPaymentRequestV2::from_signed_payload(payload, signature)
             .expect("signed request");
-        (request, keypair)
+        (request, device_signing_key)
     }
 
     fn transport_payment_fixture(
@@ -2515,7 +2527,7 @@ mod tests {
             kagemusha_recursive_spend_step_verifier_role_v3,
         };
 
-        let (request, keypair) = transport_request_fixture();
+        let (request, device_signing_key) = transport_request_fixture();
         request
             .validate_public_binding()
             .expect("valid signed receive request");
@@ -2608,12 +2620,17 @@ mod tests {
             receiver_public_key: request.receiver_public_key.clone(),
         };
         let acknowledgement = KagemushaReceiverAcknowledgementV2 {
-            signature: Signature::new(
-                keypair.private_key(),
-                &acknowledgement_payload
+            signature: {
+                let signing_bytes = acknowledgement_payload
                     .signing_bytes()
-                    .expect("acknowledgement signing bytes"),
-            ),
+                    .expect("acknowledgement signing bytes");
+                let signature: P256Signature = device_signing_key.sign(&signing_bytes);
+                let signature = signature.normalize_s().unwrap_or(signature);
+                iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(
+                    signature.to_bytes().as_slice(),
+                )
+                .expect("canonical P-256 acknowledgement signature")
+            },
             payload: acknowledgement_payload,
         };
         let acknowledgement_archive = acknowledgement

@@ -83,6 +83,9 @@ ALLOWED_SWIFT_OFFLINE_SOURCE_FILES = frozenset(
 ALLOWED_SWIFT_OFFLINE_TEST_FILES = frozenset(
     (
         "KagemushaArtifactCoordinatorTests.swift",
+        "KagemushaDeviceAttestationSignedTransactionTests.swift",
+        "KagemushaDeviceAuthorityV2Tests.swift",
+        "KagemushaDeviceAuthorityWireParityTests.swift",
         "KagemushaRecursiveSpendV2Tests.swift",
         "KagemushaScaledAmountTests.swift",
         "KagemushaPeerTransportTestFixtures.swift",
@@ -101,6 +104,8 @@ ALLOWED_SWIFT_KAGEMUSHA_PUBLIC_TYPES = frozenset(
         "KagemushaDeviceAttestation",
         "KagemushaDeviceAttestationError",
         "KagemushaDeviceAttestationRegistration",
+        "KagemushaDeviceAttestationSignedTransaction",
+        "KagemushaDeviceAttestationSignedTransactionError",
         "KagemushaDeviceAttestationUnsignedTransaction",
         "KagemushaAxtErrorDetails",
         "KagemushaNFCAvailability",
@@ -142,7 +147,8 @@ ALLOWED_SWIFT_KAGEMUSHA_PUBLIC_TYPES = frozenset(
         "KagemushaPeerTextCodec",
         "KagemushaPeerTransportContract",
         "KagemushaPeerTransportError",
-        "KagemushaPublicKey",
+        "KagemushaDevicePublicKeyV2",
+        "KagemushaDeviceSignatureV2",
         "KagemushaQRDecodeResult",
         "KagemushaQRStreamCodec",
         "KagemushaQRStreamDecoder",

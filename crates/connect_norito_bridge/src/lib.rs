@@ -8696,7 +8696,6 @@ pub unsafe extern "C" fn connect_norito_kagemusha_recursive_spend_build_split_in
 /// Derive the domain-separated receiver-key reference carried by request and ACK archives.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn connect_norito_kagemusha_receiver_key_reference_v2(
-    algorithm: u8,
     public_key_ptr: *const c_uchar,
     public_key_len: c_ulong,
     out_reference_ptr: *mut *mut c_uchar,
@@ -8704,11 +8703,12 @@ pub unsafe extern "C" fn connect_norito_kagemusha_receiver_key_reference_v2(
 ) -> c_int {
     let result = (|| {
         clear_bridge_output_or_null(out_reference_ptr, out_reference_len)?;
-        let algorithm = parse_algorithm_code(algorithm)?;
         let public_key_bytes =
             unsafe { read_kagemusha_archive_bytes(public_key_ptr, public_key_len) }?;
-        let public_key = PublicKey::from_bytes(algorithm, &public_key_bytes)
-            .map_err(|_| BridgeError::KagemushaProve)?;
+        let public_key = iroha_data_model::offline::KagemushaDevicePublicKeyV2::from_sec1_bytes(
+            &public_key_bytes,
+        )
+        .map_err(|_| BridgeError::KagemushaProve)?;
         let reference = iroha_data_model::offline::kagemusha_receiver_key_reference_v2(&public_key)
             .map_err(|_| BridgeError::KagemushaProve)?;
         unsafe { write_kagemusha_archive_bridge(out_reference_ptr, out_reference_len, &reference) }
@@ -8724,7 +8724,8 @@ fn kagemusha_recipient_payment_request_create_v2(
         iroha_data_model::offline::KagemushaRecipientPaymentRequestSigningPayloadV2,
     >(payload_archive)?;
     let signature =
-        Signature::try_from_bytes(signature_bytes).map_err(|_| BridgeError::KagemushaProve)?;
+        iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(signature_bytes)
+            .map_err(|_| BridgeError::KagemushaProve)?;
     iroha_data_model::offline::KagemushaRecipientPaymentRequestV2::from_signed_payload(
         payload, signature,
     )
@@ -8784,7 +8785,7 @@ fn kagemusha_receiver_acknowledgement_payload_v2(
         accepted_at_ms,
         receiver_device_id: request.receiver_device_id.clone(),
         receiver_key_reference: request.recipient_key_reference,
-        receiver_public_key: request.receiver_public_key.clone(),
+        receiver_public_key: request.receiver_public_key,
     };
     payload
         .validate_public_binding()
@@ -8908,7 +8909,8 @@ pub unsafe extern "C" fn connect_norito_kagemusha_request_authorization_create_v
             unsafe { read_kagemusha_archive_bytes(signature_ptr, signature_len) }?;
         let mut authorization = kagemusha_request_authorization_template_v2(&template_bytes)?;
         authorization.signature =
-            Signature::try_from_bytes(&signature_bytes).map_err(|_| BridgeError::KagemushaProve)?;
+            iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(&signature_bytes)
+                .map_err(|_| BridgeError::KagemushaProve)?;
         authorization
             .validate_for_payload(authorization.payload_digest)
             .map_err(|_| BridgeError::KagemushaProve)?;
@@ -9019,8 +9021,10 @@ pub unsafe extern "C" fn connect_norito_kagemusha_receiver_acknowledgement_creat
             .map_err(|_| BridgeError::KagemushaProve)?;
         let acknowledgement = iroha_data_model::offline::KagemushaReceiverAcknowledgementV2 {
             payload,
-            signature: Signature::try_from_bytes(&signature)
-                .map_err(|_| BridgeError::KagemushaProve)?,
+            signature: iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(
+                &signature,
+            )
+            .map_err(|_| BridgeError::KagemushaProve)?,
         };
         let archive = acknowledgement
             .canonical_archive_for_payment(&request, &payment.recipient_bundle)
@@ -21905,7 +21909,6 @@ fn java_native_kagemusha_prepare_recipient_request_v2(
     scale: jni::sys::jint,
     recipient: jni::objects::JByteArray<'_>,
     receiver_device_id: jni::objects::JByteArray<'_>,
-    receiver_algorithm: jni::sys::jint,
     receiver_public_key: jni::objects::JByteArray<'_>,
     request_id: jni::objects::JByteArray<'_>,
     issued_at_ms: jni::sys::jlong,
@@ -21922,15 +21925,14 @@ fn java_native_kagemusha_prepare_recipient_request_v2(
         let recipient = parse_account_id(java_kagemusha_text(env, &recipient, "recipient")?)
             .map_err(|_| "recipient must be a canonical account address".to_owned())?;
         let receiver_device_id = java_kagemusha_text(env, &receiver_device_id, "receiverDeviceId")?;
-        let algorithm = u8::try_from(receiver_algorithm)
-            .ok()
-            .and_then(|code| parse_algorithm_code(code).ok())
-            .ok_or_else(|| "receiverAlgorithm is unsupported".to_owned())?;
         let receiver_public_key_bytes =
             read_java_byte_array(env, &receiver_public_key, "receiverPublicKey")
                 .ok_or_else(|| "receiverPublicKey must be bytes".to_owned())?;
-        let receiver_public_key = PublicKey::from_bytes(algorithm, &receiver_public_key_bytes)
-            .map_err(|_| "receiverPublicKey does not match its algorithm".to_owned())?;
+        let receiver_public_key =
+            iroha_data_model::offline::KagemushaDevicePublicKeyV2::from_sec1_bytes(
+                &receiver_public_key_bytes,
+            )
+            .map_err(|_| "receiverPublicKey must be an uncompressed P-256 point".to_owned())?;
         let request_id = java_kagemusha_fixed32(env, &request_id, "requestId")?;
         let issued_at_ms = u64::try_from(issued_at_ms)
             .ok()
@@ -22108,13 +22110,10 @@ fn java_native_kagemusha_project_recipient_request_v2(
         request
             .validate_public_binding()
             .map_err(|_| "recipient request signature or binding is invalid".to_owned())?;
-        let (algorithm, receiver_public_key) = request
+        request
             .receiver_public_key
-            .try_to_bytes()
+            .validate()
             .map_err(|_| "receiver public key is malformed".to_owned())?;
-        if algorithm != Algorithm::Ed25519 {
-            return Err("first-release receiver authority must use Ed25519".to_owned());
-        }
         let digest = request
             .digest()
             .map_err(|_| "recipient request digest is invalid".to_owned())?;
@@ -22133,7 +22132,7 @@ fn java_native_kagemusha_project_recipient_request_v2(
                 request.recipient_output.note_commitment.to_vec(),
                 request.recipient_output.spend_nullifier.to_vec(),
                 request.recipient_key_reference.to_vec(),
-                receiver_public_key.to_vec(),
+                request.receiver_public_key.as_sec1_bytes().to_vec(),
                 digest.to_vec(),
             ],
         )
@@ -22773,8 +22772,10 @@ fn java_native_kagemusha_create_acknowledgement_v2(
         >(env, &payment, "peerPayment")?;
         let acknowledgement = iroha_data_model::offline::KagemushaReceiverAcknowledgementV2 {
             payload,
-            signature: Signature::try_from_bytes(&signature)
-                .map_err(|_| "signature is malformed".to_owned())?,
+            signature: iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(
+                &signature,
+            )
+            .map_err(|_| "signature is malformed".to_owned())?,
         };
         let archive = acknowledgement
             .canonical_archive_for_payment(&request, &payment.recipient_bundle)
@@ -23321,12 +23322,13 @@ fn java_native_kagemusha_prepare_authorization_v2(
     env: &mut jni::JNIEnv<'_>,
     authority: jni::objects::JByteArray<'_>,
     device_id: jni::objects::JByteArray<'_>,
+    registration_id: jni::objects::JByteArray<'_>,
+    device_public_key: jni::objects::JByteArray<'_>,
     operation_id: jni::objects::JByteArray<'_>,
     issued_at_ms: jni::sys::jlong,
     expires_at_ms: jni::sys::jlong,
     nonce: jni::objects::JByteArray<'_>,
     payload_digest: jni::objects::JByteArray<'_>,
-    app_attest_evidence: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jobjectArray {
     java_kagemusha_archive_array_result(env, "authorization preparation", |env| {
         let authority = parse_account_id(java_kagemusha_text(env, &authority, "authority")?)
@@ -23335,6 +23337,14 @@ fn java_native_kagemusha_prepare_authorization_v2(
         if device_id.len() > 128 {
             return Err("deviceId exceeds 128 bytes".to_owned());
         }
+        let registration_id = java_kagemusha_fixed32(env, &registration_id, "registrationId")?;
+        let device_public_key = read_java_byte_array(env, &device_public_key, "devicePublicKey")
+            .ok_or_else(|| "devicePublicKey must be bytes".to_owned())?;
+        let device_public_key =
+            iroha_data_model::offline::KagemushaDevicePublicKeyV2::from_sec1_bytes(
+                &device_public_key,
+            )
+            .map_err(|_| "devicePublicKey must be an uncompressed P-256 point".to_owned())?;
         let operation_id = java_kagemusha_fixed32(env, &operation_id, "operationId")?;
         let issued_at_ms = u64::try_from(issued_at_ms)
             .ok()
@@ -23350,30 +23360,25 @@ fn java_native_kagemusha_prepare_authorization_v2(
             .ok_or_else(|| "expiresAtMilliseconds is outside the authorization TTL".to_owned())?;
         let nonce = java_kagemusha_fixed32(env, &nonce, "nonce")?;
         let payload_digest = java_kagemusha_fixed32(env, &payload_digest, "payloadDigest")?;
-        let evidence = read_java_byte_array(env, &app_attest_evidence, "appAttestEvidence")
-            .ok_or_else(|| "appAttestEvidence must be bytes".to_owned())?;
-        if evidence.len() > 16 * 1024 {
-            return Err("appAttestEvidence exceeds 16384 bytes".to_owned());
-        }
-        let (app_attest_evidence, app_attest_evidence_sha256) = if evidence.is_empty() {
-            (None, None)
-        } else {
-            let digest: [u8; 32] = Sha256::digest(&evidence).into();
-            (Some(evidence), Some(digest))
-        };
         // This marker is never admitted as a signature. The only public operation on the
         // template returns its signing bytes; creation replaces it and verifies the real key.
+        let mut placeholder_signature = [0_u8; 64];
+        placeholder_signature[31] = 1;
+        placeholder_signature[63] = 1;
         let template = iroha_data_model::offline::KagemushaRequestAuthorizationV2 {
             authority,
             device_id,
+            registration_id,
+            device_public_key,
             operation_id,
             issued_at_ms,
             expires_at_ms,
             nonce,
             payload_digest,
-            app_attest_evidence_sha256,
-            app_attest_evidence,
-            signature: Signature::from_bytes(&[1_u8; 64]),
+            signature: iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(
+                &placeholder_signature,
+            )
+            .map_err(|_| "failed to construct authorization template".to_owned())?,
         };
         let signing_bytes = template
             .signing_bytes()
@@ -23385,11 +23390,9 @@ fn java_native_kagemusha_prepare_authorization_v2(
             &[
                 template_archive,
                 signing_bytes,
+                registration_id.to_vec(),
                 operation_id.to_vec(),
                 payload_digest.to_vec(),
-                app_attest_evidence_sha256
-                    .map(|digest| digest.to_vec())
-                    .unwrap_or_default(),
             ],
         )
     })
@@ -23412,8 +23415,9 @@ fn java_native_kagemusha_create_authorization_v2(
         >(env, &template, "authorizationTemplate")?;
         let signature = read_java_byte_array(env, &signature, "signature")
             .ok_or_else(|| "signature must be bytes".to_owned())?;
-        template.signature = Signature::try_from_bytes(&signature)
-            .map_err(|_| "signature is malformed".to_owned())?;
+        template.signature =
+            iroha_data_model::offline::KagemushaDeviceSignatureV2::from_raw_bytes(&signature)
+                .map_err(|_| "signature is malformed".to_owned())?;
         template
             .validate_for_payload(template.payload_digest)
             .map_err(|_| "authorization signature or binding was rejected".to_owned())?;
@@ -25675,7 +25679,6 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_offline_KagemushaRe
     scale: jni::sys::jint,
     recipient: jni::objects::JByteArray<'_>,
     receiver_device_id: jni::objects::JByteArray<'_>,
-    receiver_algorithm: jni::sys::jint,
     receiver_public_key: jni::objects::JByteArray<'_>,
     request_id: jni::objects::JByteArray<'_>,
     issued_at_ms: jni::sys::jlong,
@@ -25692,7 +25695,6 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_offline_KagemushaRe
         scale,
         recipient,
         receiver_device_id,
-        receiver_algorithm,
         receiver_public_key,
         request_id,
         issued_at_ms,
@@ -26048,23 +26050,25 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_offline_KagemushaRe
     _class: jni::objects::JClass<'_>,
     authority: jni::objects::JByteArray<'_>,
     device_id: jni::objects::JByteArray<'_>,
+    registration_id: jni::objects::JByteArray<'_>,
+    device_public_key: jni::objects::JByteArray<'_>,
     operation_id: jni::objects::JByteArray<'_>,
     issued_at_ms: jni::sys::jlong,
     expires_at_ms: jni::sys::jlong,
     nonce: jni::objects::JByteArray<'_>,
     payload_digest: jni::objects::JByteArray<'_>,
-    app_attest_evidence: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jobjectArray {
     java_native_kagemusha_prepare_authorization_v2(
         &mut env,
         authority,
         device_id,
+        registration_id,
+        device_public_key,
         operation_id,
         issued_at_ms,
         expires_at_ms,
         nonce,
         payload_digest,
-        app_attest_evidence,
     )
 }
 
@@ -26537,7 +26541,6 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_android_offline_Kagemus
     scale: jni::sys::jint,
     recipient: jni::objects::JByteArray<'_>,
     receiver_device_id: jni::objects::JByteArray<'_>,
-    receiver_algorithm: jni::sys::jint,
     receiver_public_key: jni::objects::JByteArray<'_>,
     request_id: jni::objects::JByteArray<'_>,
     issued_at_ms: jni::sys::jlong,
@@ -26554,7 +26557,6 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_android_offline_Kagemus
         scale,
         recipient,
         receiver_device_id,
-        receiver_algorithm,
         receiver_public_key,
         request_id,
         issued_at_ms,
@@ -26910,23 +26912,25 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_android_offline_Kagemus
     _class: jni::objects::JClass<'_>,
     authority: jni::objects::JByteArray<'_>,
     device_id: jni::objects::JByteArray<'_>,
+    registration_id: jni::objects::JByteArray<'_>,
+    device_public_key: jni::objects::JByteArray<'_>,
     operation_id: jni::objects::JByteArray<'_>,
     issued_at_ms: jni::sys::jlong,
     expires_at_ms: jni::sys::jlong,
     nonce: jni::objects::JByteArray<'_>,
     payload_digest: jni::objects::JByteArray<'_>,
-    app_attest_evidence: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jobjectArray {
     java_native_kagemusha_prepare_authorization_v2(
         &mut env,
         authority,
         device_id,
+        registration_id,
+        device_public_key,
         operation_id,
         issued_at_ms,
         expires_at_ms,
         nonce,
         payload_digest,
-        app_attest_evidence,
     )
 }
 

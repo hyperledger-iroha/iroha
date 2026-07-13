@@ -1884,16 +1884,17 @@ mod tests {
         },
         nexus::{DataSpaceId, LaneId},
         offline::{
-            KAGEMUSHA_REQUEST_AUTHORIZATION_MAX_TTL_MS_V2,
-            KagemushaRecursiveSpendArtifactBindingV3, KagemushaRequestAuthorizationV2,
-            KagemushaScaledAmountV2, KagemushaSpendableNoteDescriptorV2,
-            KagemushaTopUpShieldEvidenceV2,
+            KAGEMUSHA_REQUEST_AUTHORIZATION_MAX_TTL_MS_V2, KagemushaDevicePublicKeyV2,
+            KagemushaDeviceSignatureV2, KagemushaRecursiveSpendArtifactBindingV3,
+            KagemushaRequestAuthorizationV2, KagemushaScaledAmountV2,
+            KagemushaSpendableNoteDescriptorV2, KagemushaTopUpShieldEvidenceV2,
         },
         peer::PeerId,
         proof::{ProofAttachment, ProofBox, VerifyingKeyId},
         transaction::signed::TransactionResultInner,
         trigger::DataTriggerSequence,
     };
+    use p256::ecdsa::{Signature as P256Signature, SigningKey, signature::Signer as _};
     use tempfile::TempDir;
 
     use super::*;
@@ -1937,6 +1938,18 @@ mod tests {
         };
         let operation_id = [operation_seed; 32];
         let issued_at_ms = now_ms().max(1);
+        let device_signing_key =
+            SigningKey::from_bytes((&[0x53; 32]).into()).expect("P-256 device fixture key");
+        let device_public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(
+            device_signing_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        )
+        .expect("P-256 device fixture public key");
+        let mut placeholder_raw = [0_u8; 64];
+        placeholder_raw[31] = 1;
+        placeholder_raw[63] = 1;
         let mut request = OfflineTopUpRequest {
             asset: AssetId::new(definition.clone(), authority.clone()),
             amount,
@@ -1970,26 +1983,31 @@ mod tests {
             authorization: KagemushaRequestAuthorizationV2 {
                 authority,
                 device_id: "submission-coordinator-device".to_owned(),
+                registration_id: [0x60; 32],
+                device_public_key,
                 operation_id,
                 issued_at_ms,
                 expires_at_ms: issued_at_ms
                     .saturating_add(KAGEMUSHA_REQUEST_AUTHORIZATION_MAX_TTL_MS_V2),
                 nonce: [0x63; 32],
                 payload_digest: [0x64; 32],
-                app_attest_evidence_sha256: None,
-                app_attest_evidence: None,
-                signature: Signature::new(key_pair.private_key(), b"placeholder"),
+                signature: KagemushaDeviceSignatureV2::from_raw_bytes(&placeholder_raw)
+                    .expect("structural signature placeholder"),
             },
         };
         let signing_bytes = request
             .authorization
             .signing_bytes()
             .expect("encode exact offline authorization signing bytes");
-        request.authorization.signature = Signature::new(key_pair.private_key(), &signing_bytes);
+        let signature: P256Signature = device_signing_key.sign(&signing_bytes);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        request.authorization.signature =
+            KagemushaDeviceSignatureV2::from_raw_bytes(signature.to_bytes().as_slice())
+                .expect("canonical P-256 fixture signature");
         request
             .authorization
             .signature
-            .verify(request.authorization.authority.signatory(), &signing_bytes)
+            .verify(&request.authorization.device_public_key, &signing_bytes)
             .expect("offline authorization fixture signature must bind the exact typed fields");
         request
     }

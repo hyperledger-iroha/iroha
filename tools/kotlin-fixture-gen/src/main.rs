@@ -23,7 +23,7 @@ use iroha_data_model::isi::transfer::{Transfer, TransferBox};
 use iroha_data_model::name::Name;
 use iroha_data_model::nexus::{DataSpaceId, UniversalAccountId};
 use iroha_data_model::offline::{
-    OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_ASSERTION_KEY_ALGORITHM,
+    KagemushaDevicePublicKeyV2, OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_ASSERTION_KEY_ALGORITHM,
     OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_ASSERTION_SCHEME,
     OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_PLATFORM, OfflineAndroidKeyMintChallenge,
     OfflineDeviceAttestationRegistration,
@@ -47,7 +47,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() != 2 {
         eprintln!(
-            "Usage: {} <register-account|transfer-asset|transfer-asset-scoped|claim-identifier|hidden-ram-fhe-program|offline-device-attestation>",
+            "Usage: {} <register-account|transfer-asset|transfer-asset-scoped|claim-identifier|hidden-ram-fhe-program|offline-device-attestation|kagemusha-device-authority-v2>",
             args[0]
         );
         std::process::exit(1);
@@ -59,11 +59,167 @@ fn main() {
         "claim-identifier" => emit_claim_identifier(),
         "hidden-ram-fhe-program" => emit_hidden_ram_fhe_program(),
         "offline-device-attestation" => emit_offline_device_attestation(),
+        "kagemusha-device-authority-v2" => emit_kagemusha_device_authority_v2(),
         other => {
             eprintln!("Unknown fixture: {other}");
             std::process::exit(1);
         }
     }
+}
+
+fn emit_kagemusha_device_authority_v2() {
+    use iroha_data_model::{
+        ChainId,
+        offline::{
+            KagemushaDeviceSignatureV2, KagemushaReceiverAcknowledgementPayloadV2,
+            KagemushaReceiverAcknowledgementV2, KagemushaRecipientPaymentRequestSigningPayloadV2,
+            KagemushaRecipientPaymentRequestV2, KagemushaRequestAuthorizationV2,
+            KagemushaScaledAmountV2, KagemushaSpendableNoteDescriptorV2,
+            kagemusha_receiver_key_reference_v2,
+        },
+    };
+    use p256::ecdsa::{Signature as P256Signature, SigningKey, signature::Signer};
+
+    fn sign(key: &SigningKey, message: &[u8]) -> KagemushaDeviceSignatureV2 {
+        let signature: P256Signature = key.sign(message);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        KagemushaDeviceSignatureV2::from_raw_bytes(signature.to_bytes().as_slice())
+            .expect("canonical low-S P-256 signature")
+    }
+
+    let chain_id = ChainId::from("pk-cbdc-mainnet");
+    let asset = AssetDefinitionId::new(
+        DomainId::try_new("sbp", "universal").expect("asset domain"),
+        "pkr".parse().expect("asset name"),
+    );
+    let account_id = parity_account_id();
+    let signing_key = SigningKey::from_bytes((&[0xA6; 32]).into()).expect("P-256 fixture scalar");
+    let device_public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(
+        signing_key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes(),
+    )
+    .expect("canonical P-256 fixture key");
+    let receiver_key_reference =
+        kagemusha_receiver_key_reference_v2(&device_public_key).expect("receiver key reference");
+    let amount = KagemushaScaledAmountV2::new(50_000_000, 9).expect("fixture amount");
+    let recipient_output = KagemushaSpendableNoteDescriptorV2 {
+        chain_id: chain_id.clone(),
+        asset: asset.clone(),
+        note_commitment: [0x31; 32],
+        spend_nullifier: [0x32; 32],
+        amount,
+    };
+    let request_payload = KagemushaRecipientPaymentRequestSigningPayloadV2 {
+        chain_id: chain_id.clone(),
+        asset: asset.clone(),
+        amount,
+        recipient: account_id.clone(),
+        recipient_key_reference: receiver_key_reference,
+        receiver_device_id: "iphone17promax-production-secure-enclave".to_owned(),
+        receiver_public_key: device_public_key,
+        request_id: [0x33; 32],
+        issued_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_000_300_000,
+        recipient_output,
+        sender_output_prover_material: vec![0x36, 0x37, 0x38],
+    };
+    let request_signing_bytes = request_payload
+        .signing_bytes()
+        .expect("request signing bytes");
+    let request_signature = sign(&signing_key, &request_signing_bytes);
+    let request = KagemushaRecipientPaymentRequestV2::from_signed_payload(
+        request_payload.clone(),
+        request_signature,
+    )
+    .expect("valid signed request");
+
+    let placeholder_signature = KagemushaDeviceSignatureV2::from_raw_bytes(&{
+        let mut raw = [0_u8; 64];
+        raw[31] = 1;
+        raw[63] = 1;
+        raw
+    })
+    .expect("valid placeholder signature");
+    let mut authorization = KagemushaRequestAuthorizationV2 {
+        authority: account_id.clone(),
+        device_id: "iphone17promax-production-secure-enclave".to_owned(),
+        registration_id: [0x41; 32],
+        device_public_key,
+        operation_id: [0x42; 32],
+        issued_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_000_060_000,
+        nonce: [0x43; 32],
+        payload_digest: [0x44; 32],
+        signature: placeholder_signature,
+    };
+    let authorization_signing_bytes = authorization
+        .signing_bytes()
+        .expect("authorization signing bytes");
+    authorization.signature = sign(&signing_key, &authorization_signing_bytes);
+    authorization
+        .validate_for_payload([0x44; 32])
+        .expect("valid signed authorization");
+
+    let acknowledgement_payload = KagemushaReceiverAcknowledgementPayloadV2 {
+        operation_id: [0x51; 32],
+        recipient_request_digest: [0x52; 32],
+        payment_bundle_digest: [0x53; 32],
+        recipient_commitment: [0x54; 32],
+        accepted_at_ms: 1_700_000_000_123,
+        receiver_device_id: "iphone17promax-production-secure-enclave".to_owned(),
+        receiver_key_reference,
+        receiver_public_key: device_public_key,
+    };
+    acknowledgement_payload
+        .validate_public_binding()
+        .expect("valid acknowledgement payload");
+    let acknowledgement_signing_bytes = acknowledgement_payload
+        .signing_bytes()
+        .expect("acknowledgement signing bytes");
+    let acknowledgement_signature = sign(&signing_key, &acknowledgement_signing_bytes);
+    acknowledgement_signature
+        .verify(&device_public_key, &acknowledgement_signing_bytes)
+        .expect("valid acknowledgement signature");
+    let acknowledgement = KagemushaReceiverAcknowledgementV2 {
+        payload: acknowledgement_payload.clone(),
+        signature: acknowledgement_signature,
+    };
+
+    println!("{}", hex::encode(device_public_key.as_sec1_bytes()));
+    println!("{}", hex::encode(receiver_key_reference));
+    println!(
+        "{}",
+        hex::encode(norito::to_bytes(&request_payload).expect("request payload archive"))
+    );
+    println!("{}", hex::encode(&request_signing_bytes));
+    println!("{}", hex::encode(request_signature.as_raw_bytes()));
+    println!(
+        "{}",
+        hex::encode(norito::to_bytes(&request).expect("request archive"))
+    );
+    println!("{}", hex::encode(&authorization_signing_bytes));
+    println!("{}", hex::encode(authorization.signature.as_raw_bytes()));
+    println!(
+        "{}",
+        hex::encode(norito::to_bytes(&authorization).expect("authorization archive"))
+    );
+    println!(
+        "{}",
+        hex::encode(
+            norito::to_bytes(&acknowledgement_payload).expect("acknowledgement payload archive")
+        )
+    );
+    println!("{}", hex::encode(&acknowledgement_signing_bytes));
+    println!("{}", hex::encode(acknowledgement_signature.as_raw_bytes()));
+    println!(
+        "{}",
+        hex::encode(norito::to_bytes(&acknowledgement).expect("acknowledgement archive"))
+    );
+    println!("{chain_id}");
+    println!("{asset}");
+    println!("{account_id}");
 }
 
 fn emit_offline_device_attestation() {
@@ -77,7 +233,8 @@ fn emit_offline_device_attestation() {
     let account_id = parity_account_id();
     let assertion_public_key = hex::decode(P256_GENERATOR).expect("P-256 generator hex");
     let signing_certificate_sha256 = sha256(b"abi19-unit-test-signing-certificate").to_vec();
-    let public_key = vec![0x44; 32];
+    let public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(&assertion_public_key)
+        .expect("canonical P-256 device authority");
     let recent_block_hash = Hash::new(b"abi19-unit-test-block");
     let challenge = OfflineAndroidKeyMintChallenge {
         version: 1,
@@ -89,7 +246,7 @@ fn emit_offline_device_attestation() {
         ios_environment: None,
         android_package_name: Some("org.hyperledger.iroha.abi19.fixture".to_owned()),
         android_signing_certificate_sha256: Some(signing_certificate_sha256.clone()),
-        public_key: public_key.clone(),
+        public_key,
         assertion_scheme: OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_ASSERTION_SCHEME.to_owned(),
         assertion_key_algorithm: OFFLINE_DEVICE_ATTESTATION_ANDROID_KEYMINT_ASSERTION_KEY_ALGORITHM
             .to_owned(),
@@ -135,6 +292,7 @@ fn emit_offline_device_attestation() {
         expires_at_ms: 2_000_000_000_000,
     };
     let registration_archive = norito::to_bytes(&registration).expect("encode registration");
+    let registration_id = Hash::new(&registration_archive);
     let instruction_archive =
         norito::to_bytes(&RegisterOfflineDeviceAttestation::new(registration))
             .expect("encode registration instruction");
@@ -143,6 +301,7 @@ fn emit_offline_device_attestation() {
     println!("{}", hex::encode(instruction_archive));
     println!("{}", hex::encode(challenge_hash.as_ref()));
     println!("{account_id}");
+    println!("{}", hex::encode(registration_id.as_ref()));
 }
 
 fn emit_hidden_ram_fhe_program() {

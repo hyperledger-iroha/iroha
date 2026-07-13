@@ -176,7 +176,11 @@ public enum KagemushaRecursiveSpend {
     public static let branchClaimWireName = wire("KagemushaRecursiveSpendBranchClaimV2")
     public static let recipientRequestPayloadWireName =
         wire("KagemushaRecipientPaymentRequestSigningPayloadV2")
+    public static let recipientRequestSigningPreimageWireName =
+        "iroha_data_model::offline::KagemushaRecipientPaymentRequestSigningPreimageV2"
     public static let recipientRequestWireName = wire("KagemushaRecipientPaymentRequestV2")
+    public static let authorizationSigningPreimageWireName =
+        "iroha_data_model::offline::KagemushaRequestAuthorizationSigningPreimageV2"
     public static let authorizationWireName = wire("KagemushaRequestAuthorizationV2")
     public static let artifactBindingWireName =
         wire("KagemushaRecursiveSpendArtifactBindingV3")
@@ -211,6 +215,8 @@ public enum KagemushaRecursiveSpend {
     public static let verifyResultWireName = wire("KagemushaRecursiveSpendVerifyResultV2")
     public static let acknowledgementPayloadWireName =
         wire("KagemushaReceiverAcknowledgementPayloadV2")
+    public static let acknowledgementSigningPreimageWireName =
+        "iroha_data_model::offline::KagemushaReceiverAcknowledgementSigningPreimageV2"
     public static let acknowledgementWireName = wire("KagemushaReceiverAcknowledgementV2")
     public static let acknowledgementVerifyResultWireName =
         wire("KagemushaReceiverAcknowledgementVerifyResultV2")
@@ -230,6 +236,12 @@ public enum KagemushaRecursiveSpend {
     public static let topUpShieldCircuitID =
         "halo2/pasta/ipa/kagemusha-topup-shield-merkle16-poseidon-diversified-v2"
     public static let maximumPeerTextEnvelopeBytes = 12 * 1024
+    public static let recipientRequestSigningDomain =
+        "iroha:kagemusha:v2:recipient-payment-request-signing"
+    public static let authorizationSigningDomain =
+        "iroha:kagemusha:v2:request-authorization"
+    public static let acknowledgementSigningDomain =
+        "iroha:kagemusha:v2:receiver-acknowledgement"
     /// Largest raw archive whose unpadded base64url representation plus the
     /// six-byte `PKK2?.` prefix still fits the 12 KiB transport envelope.
     public static let maximumPeerArchiveBytes = 9_211
@@ -477,9 +489,24 @@ public enum KagemushaRecursiveSpend {
               frame.header.schema == noritoSchemaHash(forTypeName: schema),
               frame.header.compression == .none,
               frame.header.flags == NoritoHeader.compactLen,
-              frame.paddingLength == 0,
+              frame.paddingLength == expectedArchivePadding(for: schema),
               !frame.payload.isEmpty else {
             throw KagemushaRecursiveSpendError.invalidArchive(field)
+        }
+    }
+
+    /// Rust aligns archived structs containing `u128` to 16 bytes. Norito's
+    /// 40-byte header therefore carries eight canonical zero-padding bytes for
+    /// the three receiver-request archives below. Keep the mapping explicit:
+    /// accepting arbitrary padding would make multiple encodings canonical.
+    static func expectedArchivePadding(for schema: String) -> Int {
+        switch schema {
+        case recipientRequestPayloadWireName,
+             recipientRequestSigningPreimageWireName,
+             recipientRequestWireName:
+            return 8
+        default:
+            return 0
         }
     }
 
@@ -600,26 +627,27 @@ public enum KagemushaRecursiveSpend {
     }
 }
 
-public struct KagemushaPublicKey: Equatable, Hashable, Sendable {
-    public let algorithm: UInt8
-    public let payload: Data
+/// Sole first-release Kagemusha device authority key.
+///
+/// The protocol accepts exactly one canonical uncompressed SEC1 NIST P-256
+/// point (`0x04 || x || y`). It intentionally has no algorithm selector.
+public struct KagemushaDevicePublicKeyV2: Equatable, Hashable, Sendable {
+    public static let sec1ByteCount = 65
+    public let sec1Bytes: Data
 
-    public init(algorithm: UInt8 = 0, payload: Data) throws {
-        guard !payload.isEmpty, payload.count <= 8_192 else {
-            throw KagemushaRecursiveSpendError.invalidField("receiverPublicKey")
+    public init(sec1Bytes: Data) throws {
+        guard sec1Bytes.count == Self.sec1ByteCount,
+              sec1Bytes.first == 0x04,
+              let key = try? P256.Signing.PublicKey(x963Representation: sec1Bytes),
+              key.x963Representation == sec1Bytes else {
+            throw KagemushaRecursiveSpendError.invalidField("devicePublicKey")
         }
-        if algorithm == 0, payload.count != 32 {
-            throw KagemushaRecursiveSpendError.invalidField("receiverPublicKey.ed25519")
-        }
-        self.algorithm = algorithm
-        self.payload = Data(payload)
+        self.sec1Bytes = Data(sec1Bytes)
     }
 
     public func receiverKeyReference() throws -> Data {
-        guard let reference = try NoritoNativeBridge.shared.kagemushaReceiverKeyReferenceV2(
-            algorithm: algorithm,
-            publicKey: payload
-        ) else {
+        guard let reference = try NoritoNativeBridge.shared
+            .kagemushaReceiverKeyReferenceV2(publicKey: sec1Bytes) else {
             throw KagemushaRecursiveSpendError.nativeBridgeUnavailable
         }
         try KagemushaRecursiveSpend.requireNonzeroFixed32(
@@ -627,6 +655,108 @@ public struct KagemushaPublicKey: Equatable, Hashable, Sendable {
             field: "recipientKeyReference"
         )
         return reference
+    }
+
+    public func isValidSignature(
+        _ signature: KagemushaDeviceSignatureV2,
+        for message: Data
+    ) -> Bool {
+        guard let key = try? P256.Signing.PublicKey(x963Representation: sec1Bytes),
+              let parsed = try? P256.Signing.ECDSASignature(
+                  rawRepresentation: signature.rawBytes
+              ) else {
+            return false
+        }
+        return key.isValidSignature(parsed, for: message)
+    }
+}
+
+/// Canonical fixed-width low-S ECDSA-P256-SHA256 device signature (`r || s`).
+public struct KagemushaDeviceSignatureV2: Equatable, Hashable, Sendable {
+    public static let rawByteCount = 64
+    private static let scalarByteCount = 32
+    private static let order = Data([
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ])
+    private static let halfOrder = Data([
+        0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00,
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42,
+        0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
+    ])
+
+    public let rawBytes: Data
+
+    /// Parse a strict ASN.1 DER ECDSA signature and return its unique low-S
+    /// fixed-width protocol representation. This is the adapter for
+    /// `SecKeyCreateSignature` / Secure Enclave signatures.
+    public init(derBytes: Data) throws {
+        guard let parsed = try? P256.Signing.ECDSASignature(
+            derRepresentation: derBytes
+        ), parsed.derRepresentation == derBytes else {
+            throw KagemushaRecursiveSpendError.invalidField("deviceSignature.der")
+        }
+        var raw = parsed.rawRepresentation
+        let s = Data(raw.suffix(Self.scalarByteCount))
+        if Self.halfOrder.lexicographicallyPrecedes(s) {
+            raw.replaceSubrange(
+                Self.scalarByteCount..<Self.rawByteCount,
+                with: Self.subtract(s, from: Self.order)
+            )
+        }
+        try self.init(rawBytes: raw)
+    }
+
+    public init(rawBytes: Data) throws {
+        guard rawBytes.count == Self.rawByteCount else {
+            throw KagemushaRecursiveSpendError.invalidField("deviceSignature")
+        }
+        let r = Data(rawBytes.prefix(Self.scalarByteCount))
+        let s = Data(rawBytes.suffix(Self.scalarByteCount))
+        guard Self.isNonzeroScalarBelowOrder(r),
+              Self.isNonzeroScalarBelowOrder(s),
+              !Self.halfOrder.lexicographicallyPrecedes(s),
+              (try? P256.Signing.ECDSASignature(rawRepresentation: rawBytes)) != nil else {
+            throw KagemushaRecursiveSpendError.invalidField("deviceSignature")
+        }
+        self.rawBytes = Data(rawBytes)
+    }
+
+    /// Return the strict canonical DER form of this low-S signature.
+    public func strictDERBytes() throws -> Data {
+        guard let signature = try? P256.Signing.ECDSASignature(
+            rawRepresentation: rawBytes
+        ) else {
+            throw KagemushaRecursiveSpendError.invalidField("deviceSignature")
+        }
+        return signature.derRepresentation
+    }
+
+    private static func isNonzeroScalarBelowOrder(_ scalar: Data) -> Bool {
+        scalar.count == scalarByteCount
+            && scalar.contains(where: { $0 != 0 })
+            && scalar.lexicographicallyPrecedes(order)
+    }
+
+    private static func subtract(_ value: Data, from minuend: Data) -> Data {
+        let lhs = [UInt8](minuend)
+        let rhs = [UInt8](value)
+        var result = [UInt8](repeating: 0, count: scalarByteCount)
+        var borrow = 0
+        for index in stride(from: scalarByteCount - 1, through: 0, by: -1) {
+            var difference = Int(lhs[index]) - Int(rhs[index]) - borrow
+            if difference < 0 {
+                difference += 256
+                borrow = 1
+            } else {
+                borrow = 0
+            }
+            result[index] = UInt8(difference)
+        }
+        return Data(result)
     }
 }
 
@@ -1131,7 +1261,7 @@ public struct KagemushaRecipientPaymentRequestSigningPayload: Equatable, Sendabl
     public let recipient: String
     public let recipientKeyReference: Data
     public let receiverDeviceID: String
-    public let receiverPublicKey: KagemushaPublicKey
+    public let receiverPublicKey: KagemushaDevicePublicKeyV2
     public let requestID: Data
     public let issuedAtMilliseconds: UInt64
     public let expiresAtMilliseconds: UInt64
@@ -1147,7 +1277,7 @@ public struct KagemushaRecipientPaymentRequestSigningPayload: Equatable, Sendabl
         recipient: String,
         recipientKeyReference: Data,
         receiverDeviceID: String,
-        receiverPublicKey: KagemushaPublicKey,
+        receiverPublicKey: KagemushaDevicePublicKeyV2,
         requestID: Data,
         issuedAtMilliseconds: UInt64,
         expiresAtMilliseconds: UInt64,
@@ -1194,22 +1324,22 @@ public struct KagemushaRecipientPaymentRequestSigningPayload: Equatable, Sendabl
     }
 
     public func signingBytes() throws -> Data {
-        let archive = try KagemushaRecursiveSpendCodecs.encodeRecipientRequestPayload(self)
-        guard let bytes = try NoritoNativeBridge.shared
-            .kagemushaRecipientPaymentRequestSigningBytesV2(payloadArchive: archive) else {
-            throw KagemushaRecursiveSpendError.nativeBridgeUnavailable
-        }
-        return bytes
+        try KagemushaRecursiveSpendCodecs.encodeRecipientRequestSigningBytes(self)
     }
 
-    public func signed(signature: Data) throws -> KagemushaRecipientPaymentRequest {
-        let payloadArchive = try KagemushaRecursiveSpendCodecs.encodeRecipientRequestPayload(self)
-        guard let requestArchive = try NoritoNativeBridge.shared
-            .kagemushaRecipientPaymentRequestCreateV2(
-                payloadArchive: payloadArchive,
-                signature: signature
-            ) else {
-            throw KagemushaRecursiveSpendError.nativeBridgeUnavailable
+    public func signed(
+        signature: KagemushaDeviceSignatureV2
+    ) throws -> KagemushaRecipientPaymentRequest {
+        let signingBytes = try signingBytes()
+        guard receiverPublicKey.isValidSignature(signature, for: signingBytes) else {
+            throw KagemushaRecursiveSpendError.invalidField("recipientRequest.signature")
+        }
+        let requestArchive = try KagemushaRecursiveSpendCodecs.encodeRecipientRequest(
+            self,
+            signature: signature
+        )
+        guard requestArchive.count <= KagemushaRecursiveSpend.maximumPeerArchiveBytes else {
+            throw KagemushaRecursiveSpendError.invalidArchive("recipientRequest.size")
         }
         return try KagemushaRecipientPaymentRequest(
             payload: self,
@@ -1221,12 +1351,12 @@ public struct KagemushaRecipientPaymentRequestSigningPayload: Equatable, Sendabl
 
 public struct KagemushaRecipientPaymentRequest: Equatable, Sendable {
     public let payload: KagemushaRecipientPaymentRequestSigningPayload
-    public let signature: Data
+    public let signature: KagemushaDeviceSignatureV2
     public let archive: Data
 
     init(
         payload: KagemushaRecipientPaymentRequestSigningPayload,
-        signature: Data,
+        signature: KagemushaDeviceSignatureV2,
         archive: Data
     ) throws {
         try KagemushaRecursiveSpend.requireArchive(
@@ -1234,11 +1364,8 @@ public struct KagemushaRecipientPaymentRequest: Equatable, Sendable {
             schema: KagemushaRecursiveSpend.recipientRequestWireName,
             field: "recipientRequest"
         )
-        guard !signature.isEmpty else {
-            throw KagemushaRecursiveSpendError.invalidField("signature")
-        }
         self.payload = payload
-        self.signature = Data(signature)
+        self.signature = signature
         self.archive = Data(archive)
     }
 
@@ -1278,80 +1405,67 @@ public struct KagemushaVerifiedRecipientPaymentRequest: Equatable, Sendable {
 /// top-up and redemption. Private key material stays with the caller-provided
 /// signing closure and never enters this model.
 public struct KagemushaRequestAuthorizationFields: Equatable, Sendable {
-    public let authority: String
-    public let deviceID: String
-    public let operationID: Data
-    public let issuedAtMilliseconds: UInt64
-    public let expiresAtMilliseconds: UInt64
+    public let authorityAccountId: String
+    public let deviceId: String
+    public let registrationId: Data
+    public let devicePublicKey: KagemushaDevicePublicKeyV2
+    public let operationId: Data
+    public let issuedAtMs: UInt64
+    public let expiresAtMs: UInt64
     public let nonce: Data
     public let payloadDigest: Data
-    public let appAttestEvidenceSHA256: Data?
-    public let appAttestEvidence: Data?
 
     public init(
-        authority: String,
-        deviceID: String,
-        operationID: Data,
-        issuedAtMilliseconds: UInt64,
-        expiresAtMilliseconds: UInt64,
+        authorityAccountId: String,
+        deviceId: String,
+        registrationId: Data,
+        devicePublicKey: KagemushaDevicePublicKeyV2,
+        operationId: Data,
+        issuedAtMs: UInt64,
+        expiresAtMs: UInt64,
         nonce: Data,
-        payloadDigest: Data,
-        appAttestEvidenceSHA256: Data? = nil,
-        appAttestEvidence: Data? = nil
+        payloadDigest: Data
     ) throws {
-        _ = try AccountAddress.parseEncoded(authority, expectedPrefix: 0x02F1)
-        try KagemushaRecursiveSpend.requirePortableText(deviceID, field: "deviceID")
-        try KagemushaRecursiveSpend.requireNonzeroFixed32(operationID, field: "operationID")
+        _ = try AccountAddress.parseEncoded(authorityAccountId, expectedPrefix: 0x02F1)
+        try KagemushaRecursiveSpend.requirePortableText(deviceId, field: "deviceId")
+        try KagemushaRecursiveSpend.requireNonzeroFixed32(
+            registrationId,
+            field: "registrationId"
+        )
+        try KagemushaRecursiveSpend.requireNonzeroFixed32(operationId, field: "operationId")
         try KagemushaRecursiveSpend.requireNonzeroFixed32(nonce, field: "nonce")
         try KagemushaRecursiveSpend.requireNonzeroFixed32(payloadDigest, field: "payloadDigest")
-        guard issuedAtMilliseconds > 0,
-              expiresAtMilliseconds > issuedAtMilliseconds,
-              expiresAtMilliseconds - issuedAtMilliseconds
+        guard issuedAtMs > 0,
+              expiresAtMs > issuedAtMs,
+              expiresAtMs - issuedAtMs
                 <= KagemushaRecursiveSpend.maximumAuthorizationTTLMilliseconds else {
             throw KagemushaRecursiveSpendError.invalidField("authorization.expiry")
         }
-        switch (appAttestEvidenceSHA256, appAttestEvidence) {
-        case (nil, nil):
-            break
-        case let (.some(digest), .some(evidence)):
-            try KagemushaRecursiveSpend.requireNonzeroFixed32(
-                digest,
-                field: "appAttestEvidenceSHA256"
-            )
-            guard !evidence.isEmpty, evidence.count <= 16 * 1024 else {
-                throw KagemushaRecursiveSpendError.invalidField("appAttestEvidence")
-            }
-        default:
-            throw KagemushaRecursiveSpendError.invalidField("appAttestEvidence")
-        }
-        self.authority = authority
-        self.deviceID = deviceID
-        self.operationID = Data(operationID)
-        self.issuedAtMilliseconds = issuedAtMilliseconds
-        self.expiresAtMilliseconds = expiresAtMilliseconds
+        self.authorityAccountId = authorityAccountId
+        self.deviceId = deviceId
+        self.registrationId = Data(registrationId)
+        self.devicePublicKey = devicePublicKey
+        self.operationId = Data(operationId)
+        self.issuedAtMs = issuedAtMs
+        self.expiresAtMs = expiresAtMs
         self.nonce = Data(nonce)
         self.payloadDigest = Data(payloadDigest)
-        self.appAttestEvidenceSHA256 = appAttestEvidenceSHA256.map { Data($0) }
-        self.appAttestEvidence = appAttestEvidence.map { Data($0) }
     }
 
     public func signingBytes() throws -> Data {
-        let template = try KagemushaRecursiveSpendCodecs.encodeAuthorizationTemplate(self)
-        guard let bytes = try NoritoNativeBridge.shared
-            .kagemushaRequestAuthorizationSigningBytesV2(templateArchive: template) else {
-            throw KagemushaRecursiveSpendError.nativeBridgeUnavailable
-        }
-        return bytes
+        try KagemushaRecursiveSpendCodecs.encodeAuthorizationSigningBytes(self)
     }
 
-    public func signed(signature: Data) throws -> KagemushaRequestAuthorization {
-        let template = try KagemushaRecursiveSpendCodecs.encodeAuthorizationTemplate(self)
-        guard let archive = try NoritoNativeBridge.shared.kagemushaRequestAuthorizationCreateV2(
-            templateArchive: template,
-            signature: signature
-        ) else {
-            throw KagemushaRecursiveSpendError.nativeBridgeUnavailable
+    public func signed(
+        signature: KagemushaDeviceSignatureV2
+    ) throws -> KagemushaRequestAuthorization {
+        guard devicePublicKey.isValidSignature(signature, for: try signingBytes()) else {
+            throw KagemushaRecursiveSpendError.invalidField("authorization.signature")
         }
+        let archive = try KagemushaRecursiveSpendCodecs.encodeAuthorization(
+            self,
+            signature: signature
+        )
         return try KagemushaRequestAuthorization(
             fields: self,
             signature: signature,
@@ -1362,20 +1476,21 @@ public struct KagemushaRequestAuthorizationFields: Equatable, Sendable {
 
 public struct KagemushaRequestAuthorization: Equatable, Sendable {
     public let fields: KagemushaRequestAuthorizationFields
-    public let signature: Data
+    public let signature: KagemushaDeviceSignatureV2
     public let archive: Data
 
-    init(fields: KagemushaRequestAuthorizationFields, signature: Data, archive: Data) throws {
+    init(
+        fields: KagemushaRequestAuthorizationFields,
+        signature: KagemushaDeviceSignatureV2,
+        archive: Data
+    ) throws {
         try KagemushaRecursiveSpend.requireArchive(
             archive,
             schema: KagemushaRecursiveSpend.authorizationWireName,
             field: "authorization"
         )
-        guard !signature.isEmpty else {
-            throw KagemushaRecursiveSpendError.invalidField("authorization.signature")
-        }
         self.fields = fields
-        self.signature = Data(signature)
+        self.signature = signature
         self.archive = Data(archive)
     }
 }
@@ -1624,7 +1739,7 @@ public struct KagemushaRecursiveSpendTopUpUnsigned: Equatable, Sendable {
         authorization: KagemushaRequestAuthorization
     ) throws -> KagemushaRecursiveSpendTopUpRequest {
         let unsignedArchive = try noritoEncoded()
-        guard authorization.fields.operationID == operationID,
+        guard authorization.fields.operationId == operationID,
               authorization.fields.payloadDigest == (try authorizationPayloadDigest()) else {
             throw KagemushaRecursiveSpendError.invalidField("authorization")
         }
@@ -2508,7 +2623,7 @@ public struct KagemushaReceiverAcknowledgementPayload: Equatable, Sendable {
     public let acceptedAtMilliseconds: UInt64
     public let receiverDeviceID: String
     public let receiverKeyReference: Data
-    public let receiverPublicKey: KagemushaPublicKey
+    public let receiverPublicKey: KagemushaDevicePublicKeyV2
     public let archive: Data
 
     init(
@@ -2519,7 +2634,7 @@ public struct KagemushaReceiverAcknowledgementPayload: Equatable, Sendable {
         acceptedAtMilliseconds: UInt64,
         receiverDeviceID: String,
         receiverKeyReference: Data,
-        receiverPublicKey: KagemushaPublicKey,
+        receiverPublicKey: KagemushaDevicePublicKeyV2,
         archive: Data
     ) throws {
         for (field, value) in [
@@ -2555,17 +2670,13 @@ public struct KagemushaReceiverAcknowledgementPayload: Equatable, Sendable {
     }
 
     public func signingBytes() throws -> Data {
-        guard let bytes = try NoritoNativeBridge.shared
-            .kagemushaReceiverAcknowledgementSigningBytesV2(payloadArchive: archive) else {
-            throw KagemushaRecursiveSpendError.nativeBridgeUnavailable
-        }
-        return bytes
+        try KagemushaRecursiveSpendCodecs.encodeAcknowledgementSigningBytes(self)
     }
 }
 
 public struct KagemushaReceiverAcknowledgement: Equatable, Sendable {
     public let payload: KagemushaReceiverAcknowledgementPayload
-    public let signature: Data
+    public let signature: KagemushaDeviceSignatureV2
     public let archive: Data
 
     public static func prepare(
@@ -2585,13 +2696,13 @@ public struct KagemushaReceiverAcknowledgement: Equatable, Sendable {
 
     public static func create(
         payload: KagemushaReceiverAcknowledgementPayload,
-        signature: Data,
+        signature: KagemushaDeviceSignatureV2,
         request: KagemushaRecipientPaymentRequest,
         payment: KagemushaRecursiveSpendPeerPayment
     ) throws -> Self {
         guard let archive = try NoritoNativeBridge.shared.kagemushaReceiverAcknowledgementCreateV2(
             payloadArchive: payload.archive,
-            signature: signature,
+            signature: signature.rawBytes,
             requestArchive: request.archive,
             peerPaymentArchive: payment.archive
         ) else {
@@ -2600,17 +2711,18 @@ public struct KagemushaReceiverAcknowledgement: Equatable, Sendable {
         return try Self(payload: payload, signature: signature, archive: archive)
     }
 
-    init(payload: KagemushaReceiverAcknowledgementPayload, signature: Data, archive: Data) throws {
-        guard !signature.isEmpty else {
-            throw KagemushaRecursiveSpendError.invalidField("acknowledgement.signature")
-        }
+    init(
+        payload: KagemushaReceiverAcknowledgementPayload,
+        signature: KagemushaDeviceSignatureV2,
+        archive: Data
+    ) throws {
         try KagemushaRecursiveSpend.requireArchive(
             archive,
             schema: KagemushaRecursiveSpend.acknowledgementWireName,
             field: "acknowledgement"
         )
         self.payload = payload
-        self.signature = Data(signature)
+        self.signature = signature
         self.archive = Data(archive)
     }
 
@@ -2914,7 +3026,7 @@ public struct KagemushaRecursiveSpendRedeemBuildResult: Equatable, Sendable {
     public func finalize(
         authorization: KagemushaRequestAuthorization
     ) throws -> KagemushaRecursiveSpendRedeemResult {
-        guard authorization.fields.operationID == operationID,
+        guard authorization.fields.operationId == operationID,
               authorization.fields.payloadDigest == authorizationDigest else {
             throw KagemushaRecursiveSpendError.invalidField("authorization")
         }

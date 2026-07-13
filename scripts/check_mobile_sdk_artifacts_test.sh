@@ -420,6 +420,16 @@ sed -i.bak \
 rm -f "$symbol_inventory_mismatch/dist/NoritoBridge.artifacts.json.bak"
 run_expect_fail "$symbol_inventory_mismatch" "required symbol inventory is missing or non-canonical"
 
+stale_kagemusha_capabilities_symbol="$TMP_DIR/stale-kagemusha-capabilities-symbol"
+make_fixture "$stale_kagemusha_capabilities_symbol"
+sed -i.bak \
+  's/connect_norito_kagemusha_recursive_spend_capabilities_v3/connect_norito_kagemusha_recursive_spend_capabilities_v1/' \
+  "$stale_kagemusha_capabilities_symbol/dist/NoritoBridge.artifacts.json"
+rm -f "$stale_kagemusha_capabilities_symbol/dist/NoritoBridge.artifacts.json.bak"
+run_expect_fail \
+  "$stale_kagemusha_capabilities_symbol" \
+  "required symbol inventory is missing or non-canonical"
+
 extra_manifest_symbol="$TMP_DIR/extra-manifest-symbol"
 make_fixture "$extra_manifest_symbol"
 sed -i.bak '/"connect_norito_kagemusha_recursive_spend_init_v2",/i\

@@ -28886,6 +28886,7 @@ mod tests {
             LaneVisibility,
         },
         offline::{
+            KagemushaDevicePublicKeyV2, KagemushaDeviceSignatureV2,
             KagemushaRecursiveSpendArtifactBindingV3, KagemushaRecursiveSpendTopUpRequestV2,
             KagemushaRequestAuthorizationV2, KagemushaScaledAmountV2,
             KagemushaSpendableNoteDescriptorV2, KagemushaTopUpShieldEvidenceV2,
@@ -29318,6 +29319,18 @@ mod tests {
         authorization_operation_id: [u8; 32],
         outer_authority: &KeyPair,
     ) -> TransactionEntrypoint {
+        let device_signing_key = p256::ecdsa::SigningKey::from_bytes((&[0x3A; 32]).into())
+            .expect("P-256 device fixture key");
+        let device_public_key = KagemushaDevicePublicKeyV2::from_sec1_bytes(
+            device_signing_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        )
+        .expect("P-256 device fixture public key");
+        let mut placeholder_raw = [0_u8; 64];
+        placeholder_raw[31] = 1;
+        placeholder_raw[63] = 1;
         let chain_id = ChainId::from("kura-offline-operation-index");
         let domain_id = DomainId::try_new("offline", "index").expect("fixture domain id");
         let definition = AssetDefinitionId::new(
@@ -29363,17 +29376,15 @@ mod tests {
             authorization: KagemushaRequestAuthorizationV2 {
                 authority: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
                 device_id: "kura-operation-index-device".to_owned(),
+                registration_id: [0x3B; 32],
+                device_public_key,
                 operation_id: authorization_operation_id,
                 issued_at_ms: 1,
                 expires_at_ms: u64::MAX,
                 nonce: [0x33; 32],
                 payload_digest: [0x34; 32],
-                app_attest_evidence_sha256: None,
-                app_attest_evidence: None,
-                signature: Signature::new(
-                    SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                    b"kura offline operation index fixture",
-                ),
+                signature: KagemushaDeviceSignatureV2::from_raw_bytes(&placeholder_raw)
+                    .expect("structural signature placeholder"),
             },
         };
         let outer_authority_id = AccountId::new(outer_authority.public_key().clone());
