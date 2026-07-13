@@ -3119,6 +3119,9 @@ pub mod governance {
     /// Default public key used for governance escrow account derivation.
     pub const BOND_ESCROW_PUBLIC_KEY: &str =
         "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
+    /// Default public key used for SoraFS public pin fee treasury derivation.
+    pub const SORAFS_PIN_FEE_TREASURY_PUBLIC_KEY: &str =
+        "ed0120D98BD476C29BD156F6836C3E3315A80340906FA7F6BEC1EF3169F6892D2ACF54";
     /// Default citizenship bond requirement (smallest units).
     pub const CITIZENSHIP_BOND_AMOUNT: u128 = 150;
 
@@ -3388,17 +3391,12 @@ pub mod governance {
 
         /// Treasury account that receives public pin fees.
         pub fn treasury_account() -> String {
-            super::super::nexus::fees::FEE_SINK_ACCOUNT_ID.to_string()
+            super::account_literal_from_account_id(&treasury_account_id())
         }
 
-        /// Treasury account parsed under the default Sora chain discriminant.
+        /// Treasury account derived from the checked default public key.
         pub fn treasury_account_id() -> AccountId {
-            let _default_chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
-                super::super::common::chain_discriminant(),
-            );
-            AccountId::parse_encoded(&treasury_account())
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("default SoraFS pin fee treasury account")
+            super::account_id_from_public_key(super::SORAFS_PIN_FEE_TREASURY_PUBLIC_KEY)
         }
     }
 
@@ -3709,9 +3707,9 @@ pub mod settlement {
 #[cfg(test)]
 mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
-    use iroha_data_model::account::AccountId;
+    use iroha_data_model::account::{AccountId, ParsedAccountId, address::ChainDiscriminantGuard};
 
-    use super::{governance, oracle, queue, torii};
+    use super::{common, governance, oracle, queue, torii};
 
     #[test]
     fn jdg_signature_schemes_includes_simple_threshold() {
@@ -3760,5 +3758,33 @@ mod tests {
             oracle::slash_receiver(),
             AccountId::new(slash_receiver_keypair.public_key().clone())
         );
+    }
+
+    #[test]
+    fn sorafs_pin_fee_treasury_default_is_canonical_for_default_chain() {
+        let expected = governance::sorafs_pin_fee::treasury_account_id();
+        let literal = {
+            let _ambient_chain =
+                ChainDiscriminantGuard::enter(common::chain_discriminant().wrapping_add(1));
+            governance::sorafs_pin_fee::treasury_account()
+        };
+
+        assert_eq!(
+            literal,
+            expected
+                .to_i105_for_discriminant(common::chain_discriminant())
+                .expect("default SoraFS treasury account must encode")
+        );
+
+        let parsed = {
+            let _default_chain = ChainDiscriminantGuard::enter(common::chain_discriminant());
+            AccountId::parse_encoded(&literal)
+                .map(ParsedAccountId::into_account_id)
+                .expect("default SoraFS treasury account must parse")
+        };
+        assert_eq!(parsed, expected);
+
+        let actual = crate::parameters::actual::Governance::default();
+        assert_eq!(actual.sorafs_pin_fee_treasury_account, expected);
     }
 }
