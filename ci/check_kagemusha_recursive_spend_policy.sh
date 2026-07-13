@@ -25,11 +25,15 @@ self_test = sys.argv[2] == "--self-test"
 JAVA_SOURCE = "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaRecursiveSpendProver.java"
 KOTLIN_SOURCE = "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/KagemushaRecursiveSpendProver.kt"
 JVM_TRANSPORT_SOURCES = {
+    "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaDevicePublicKeyV2.java",
+    "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaDeviceSignatureV2.java",
     "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaNfcProtocol.java",
     "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaNearby.java",
+    "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaP256Codec.java",
     "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaPeerTransport.java",
     "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaQrStream.java",
     "java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/KagemushaScaledAmount.java",
+    "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/KagemushaDeviceAuthority.kt",
     "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/KagemushaNearby.kt",
     "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/KagemushaNfcProtocol.kt",
     "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/KagemushaPeerTransport.kt",
