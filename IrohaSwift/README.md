@@ -722,6 +722,36 @@ apps can decide how to remediate.
 Use `getKagemushaReadiness(assetDefinitionId:)`, `submitKagemushaTopUp`,
 `submitKagemushaRedeem`, and `getKagemushaOperationStatus(operationId:)`.
 
+Use `KagemushaOperationFinalityCoordinator.resolve` to make top-up and redeem
+crash-recoverable without implementing a second transport state machine. The
+generic `State` value remains application-owned: persistence callbacks must
+durably write the attempt marker before the coordinator invokes `submit`, then
+bind every accepted or observed transaction hash to that same operation. For
+example:
+
+```swift
+let resolution = try await KagemushaOperationFinalityCoordinator.resolve(
+    operationId: operationId,
+    expectedKind: .redeem,
+    initialState: journal,
+    fetchStatus: { try await torii.getKagemushaOperationStatus(operationId: $0) },
+    revalidateBeforeSubmission: revalidateReadiness,
+    markSubmissionAttempt: journalStore.markAttempt,
+    submit: { try await torii.submitKagemushaRedeem(request) },
+    recordAcceptance: journalStore.recordAcceptance,
+    recordObservation: journalStore.recordObservation,
+    recordRejection: journalStore.recordRejection
+)
+```
+
+The coordinator permits a POST only after an authoritative status-resource 404.
+An initial transport failure or the narrow top-up finality-sidecar 503 stays on
+the bounded status-only path and can never authorize a submission. It also
+rejects operation, kind, status-URI, or transaction-hash substitution; treats
+only post-acceptance response ambiguity as pollable; and returns bounded
+`KagemushaOperationFinalityError` failures. Cancellation after attempt
+persistence leaves the caller's journal replayable without starting the POST.
+
 `KagemushaTopUpRequest` and `KagemushaRedeemRequest` accept only the corresponding
 typed Kagemusha Norito archive. They derive the lowercase idempotency key from
 the embedded nonzero operation ID; callers cannot override it. Keep a submitted
