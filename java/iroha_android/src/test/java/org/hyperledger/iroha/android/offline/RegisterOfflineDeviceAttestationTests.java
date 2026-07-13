@@ -38,12 +38,14 @@ public final class RegisterOfflineDeviceAttestationTests {
   @Test
   public void registrationAndInstructionExactlyMatchRustCurrentModel() throws Exception {
     final List<String> rust = rustFixture();
-    assertEquals(4, rust.size());
+    assertEquals(5, rust.size());
     final DeviceAttestationRegistration registration = registration(rust.get(3));
 
     assertEquals(19, DeviceAttestationRegistration.REQUIRED_NATIVE_BRIDGE_ABI_VERSION);
     assertArrayEquals(hexToBytes(rust.get(0)), registration.noritoEncoded());
     assertArrayEquals(hexToBytes(rust.get(2)), registration.challengeHash());
+    assertArrayEquals(hexToBytes(rust.get(4)), IrohaHash.prehash(registration.noritoEncoded()));
+    assertArrayEquals(hexToBytes(P256_GENERATOR), registration.publicKey().sec1Bytes());
 
     final RegisterOfflineDeviceAttestation request = request(registration);
     final InstructionBox instruction = request.instruction();
@@ -255,7 +257,7 @@ public final class RegisterOfflineDeviceAttestationTests {
         null,
         packageName,
         signingCertificate,
-        filled(32, (byte) 0x44),
+        new KagemushaDevicePublicKeyV2(assertionPublicKey),
         DeviceAttestationRegistration.ANDROID_KEYMINT_ASSERTION_SCHEME,
         DeviceAttestationRegistration.ANDROID_KEYMINT_ASSERTION_KEY_ALGORITHM,
         assertionPublicKey,
@@ -335,12 +337,6 @@ public final class RegisterOfflineDeviceAttestationTests {
 
   private static byte[] sha256(final byte[] value) throws Exception {
     return MessageDigest.getInstance("SHA-256").digest(value);
-  }
-
-  private static byte[] filled(final int length, final byte value) {
-    final byte[] out = new byte[length];
-    Arrays.fill(out, value);
-    return out;
   }
 
   private static byte[] concat(final byte[] left, final byte[] right) {

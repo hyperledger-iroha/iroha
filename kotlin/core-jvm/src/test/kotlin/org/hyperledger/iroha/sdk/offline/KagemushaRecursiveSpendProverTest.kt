@@ -133,6 +133,116 @@ class KagemushaRecursiveSpendProverTest {
     }
 
     @Test
+    fun fixedP256DeviceAuthoritySurfaceHasNoSelectorOrPerOperationEvidence() {
+        val publicMethods = KagemushaRecursiveSpendProver::class.java.declaredMethods
+            .filter { java.lang.reflect.Modifier.isPublic(it.modifiers) }
+        fun method(name: String) = publicMethods.single { it.name == name }
+
+        assertTrue(
+            method("prepareRecipientPaymentRequest").parameterTypes.contentEquals(
+                arrayOf(
+                    String::class.java,
+                    String::class.java,
+                    KagemushaScaledAmount::class.java,
+                    String::class.java,
+                    String::class.java,
+                    KagemushaDevicePublicKeyV2::class.java,
+                    ByteArray::class.java,
+                    Long::class.javaPrimitiveType,
+                    Long::class.javaPrimitiveType,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                ),
+            ),
+        )
+        assertTrue(
+            method("prepareRequestAuthorization").parameterTypes.contentEquals(
+                arrayOf(
+                    String::class.java,
+                    String::class.java,
+                    ByteArray::class.java,
+                    KagemushaDevicePublicKeyV2::class.java,
+                    ByteArray::class.java,
+                    Long::class.javaPrimitiveType,
+                    Long::class.javaPrimitiveType,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                ),
+            ),
+        )
+        for (name in listOf(
+            "signRecipientPaymentRequest",
+            "signRequestAuthorization",
+            "signAcknowledgement",
+        )) {
+            assertTrue(method(name).parameterTypes.contains(KagemushaDeviceSignatureV2::class.java))
+        }
+
+        assertTrue(
+            KagemushaRecursiveSpendProver::class.java.declaredClasses.none {
+                it.simpleName.contains("Algorithm", ignoreCase = true)
+            },
+        )
+        val preparationMethods =
+            KagemushaRecursiveSpendProver.RequestAuthorizationPreparation::class.java.declaredMethods
+                .map { it.name }
+        assertTrue("registrationId" in preparationMethods)
+        assertTrue(preparationMethods.none {
+            it.contains("attest", ignoreCase = true) || it.contains("evidence", ignoreCase = true)
+        })
+
+        val nativeRecipient = KagemushaRecursiveSpendProver::class.java.declaredMethods
+            .single { it.name == "nativePrepareRecipientRequestV2" }
+        assertEquals(13, nativeRecipient.parameterCount)
+        assertEquals(Int::class.javaPrimitiveType, nativeRecipient.parameterTypes[3])
+        assertEquals(ByteArray::class.java, nativeRecipient.parameterTypes[6])
+        assertEquals(1, nativeRecipient.parameterTypes.count { it == Int::class.javaPrimitiveType })
+        val nativeAuthorization = KagemushaRecursiveSpendProver::class.java.declaredMethods
+            .single { it.name == "nativePrepareAuthorizationV2" }
+        assertEquals(9, nativeAuthorization.parameterCount)
+        assertTrue(
+            nativeAuthorization.parameterTypes.contentEquals(
+                arrayOf(
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                    Long::class.javaPrimitiveType,
+                    Long::class.javaPrimitiveType,
+                    ByteArray::class.java,
+                    ByteArray::class.java,
+                ),
+            ),
+        )
+
+        val registrationConstructor = DeviceAttestationRegistration::class.java.constructors.single()
+        assertEquals(KagemushaDevicePublicKeyV2::class.java, registrationConstructor.parameterTypes[11])
+        assertEquals(
+            KagemushaDevicePublicKeyV2::class.java,
+            DeviceAttestationRegistration::class.java.getMethod("getPublicKey").returnType,
+        )
+        assertEquals(
+            KagemushaDevicePublicKeyV2::class.java,
+            DeviceAttestationRegistration::class.java
+                .getMethod(
+                    "androidPreKeyGenerationChallengeHash",
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    ByteArray::class.java,
+                    KagemushaDevicePublicKeyV2::class.java,
+                    Long::class.javaPrimitiveType,
+                    ByteArray::class.java,
+                    Long::class.javaPrimitiveType,
+                ).parameterTypes[6],
+        )
+    }
+
+    @Test
     fun lifecycleArchivesAreTypedDefensiveAndFailClosed() {
         val initBytes = archive("KagemushaRecursiveSpendInitRequestV2")
         val init = KagemushaRecursiveSpendProver.decodeInitRequest(initBytes)

@@ -249,23 +249,25 @@ class KagemushaRecursiveSpendProver private constructor() {
         fun prepareRequestAuthorization(
             authority: String,
             deviceId: String,
+            registrationId: ByteArray,
+            devicePublicKey: KagemushaDevicePublicKeyV2,
             operationId: ByteArray,
             issuedAtMilliseconds: Long,
             expiresAtMilliseconds: Long,
             nonce: ByteArray,
             payloadDigest: ByteArray,
-            appAttestEvidence: ByteArray? = null,
         ): RequestAuthorizationPreparation {
             requireArtifactBridge()
             val fields = nativePrepareAuthorizationV2(
                 utf8(authority, "authority"),
                 utf8(deviceId, "deviceId"),
+                requireDigest(registrationId, "registrationId"),
+                devicePublicKey.sec1Bytes(),
                 requireDigest(operationId, "operationId"),
                 issuedAtMilliseconds,
                 expiresAtMilliseconds,
                 requireDigest(nonce, "nonce"),
                 requireDigest(payloadDigest, "payloadDigest"),
-                appAttestEvidence?.copyOf() ?: ByteArray(0),
             )
             requireFieldCount(fields, 5, "authorization preparation")
             return RequestAuthorizationPreparation(
@@ -273,20 +275,20 @@ class KagemushaRecursiveSpendProver private constructor() {
                 fields[1],
                 fields[2],
                 fields[3],
-                fields[4].takeIf { it.isNotEmpty() },
+                fields[4],
             )
         }
 
         @JvmStatic
         fun signRequestAuthorization(
             preparation: RequestAuthorizationPreparation,
-            signature: ByteArray,
+            signature: KagemushaDeviceSignatureV2,
         ): RequestAuthorization {
             requireArtifactBridge()
             return RequestAuthorization(
                 nativeCreateAuthorizationV2(
                     preparation.template.noritoEncoded(),
-                    requiredBytes(signature, "signature"),
+                    signature.rawBytes(),
                 ),
             )
         }
@@ -388,8 +390,7 @@ class KagemushaRecursiveSpendProver private constructor() {
             amount: KagemushaScaledAmount,
             recipientAccountId: String,
             receiverDeviceId: String,
-            receiverKeyAlgorithm: ReceiverKeyAlgorithm,
-            receiverPublicKey: ByteArray,
+            receiverPublicKey: KagemushaDevicePublicKeyV2,
             requestId: ByteArray,
             issuedAtMilliseconds: Long,
             expiresAtMilliseconds: Long,
@@ -409,8 +410,7 @@ class KagemushaRecursiveSpendProver private constructor() {
                     amount.scale,
                     utf8(recipientAccountId, "recipientAccountId"),
                     utf8(receiverDeviceId, "receiverDeviceId"),
-                    receiverKeyAlgorithm.nativeCode,
-                    requiredBytes(receiverPublicKey, "receiverPublicKey"),
+                    receiverPublicKey.sec1Bytes(),
                     requireDigest(requestId, "requestId"),
                     issuedAtMilliseconds,
                     expiresAtMilliseconds,
@@ -457,13 +457,13 @@ class KagemushaRecursiveSpendProver private constructor() {
         @JvmStatic
         fun signRecipientPaymentRequest(
             preparation: RecipientRequestPreparation,
-            signature: ByteArray,
+            signature: KagemushaDeviceSignatureV2,
         ): RecipientPaymentRequest {
             requireArtifactBridge()
             return RecipientPaymentRequest(
                 nativeCreateRecipientRequestV2(
                     preparation.payload.noritoEncoded(),
-                    requiredBytes(signature, "signature"),
+                    signature.rawBytes(),
                 ),
             )
         }
@@ -788,14 +788,14 @@ class KagemushaRecursiveSpendProver private constructor() {
         @JvmStatic
         fun signAcknowledgement(
             preparation: AcknowledgementPreparation,
-            signature: ByteArray,
+            signature: KagemushaDeviceSignatureV2,
             request: RecipientPaymentRequest,
             payment: PeerPayment,
         ): ReceiverAcknowledgement {
             requireArtifactBridge()
             return ReceiverAcknowledgement(
                 nativeCreateAcknowledgementV2(
-                    preparation.payload.noritoEncoded(), requiredBytes(signature, "signature"),
+                    preparation.payload.noritoEncoded(), signature.rawBytes(),
                     request.noritoEncoded(), payment.noritoEncoded(),
                 ),
             )
@@ -1126,7 +1126,6 @@ class KagemushaRecursiveSpendProver private constructor() {
             scale: Int,
             recipient: ByteArray,
             receiverDeviceId: ByteArray,
-            receiverAlgorithm: Int,
             receiverPublicKey: ByteArray,
             requestId: ByteArray,
             issuedAtMilliseconds: Long,
@@ -1153,7 +1152,7 @@ class KagemushaRecursiveSpendProver private constructor() {
         @JvmStatic private external fun nativeProjectReadinessV2(readiness: ByteArray): Array<ByteArray>
         @JvmStatic private external fun nativeProjectActiveVerifierV2(verifier: ByteArray): Array<ByteArray>
         @JvmStatic private external fun nativeArtifactBindingV3(manifest: ByteArray, manifestSha256: ByteArray): ByteArray
-        @JvmStatic private external fun nativePrepareAuthorizationV2(authority: ByteArray, deviceId: ByteArray, operationId: ByteArray, issuedAtMilliseconds: Long, expiresAtMilliseconds: Long, nonce: ByteArray, payloadDigest: ByteArray, appAttestEvidence: ByteArray): Array<ByteArray>
+        @JvmStatic private external fun nativePrepareAuthorizationV2(authority: ByteArray, deviceId: ByteArray, registrationId: ByteArray, devicePublicKey: ByteArray, operationId: ByteArray, issuedAtMilliseconds: Long, expiresAtMilliseconds: Long, nonce: ByteArray, payloadDigest: ByteArray): Array<ByteArray>
         @JvmStatic private external fun nativeCreateAuthorizationV2(template: ByteArray, signature: ByteArray): ByteArray
         @JvmStatic private external fun nativeFinalizeTopUpV2(unsigned: ByteArray, authorization: ByteArray): ByteArray
         @JvmStatic private external fun nativeFinalizeRedeemV2(buildResult: ByteArray, authorization: ByteArray): Array<ByteArray>
@@ -1163,15 +1162,6 @@ class KagemushaRecursiveSpendProver private constructor() {
         @JvmStatic private external fun nativeBranchClaimsConflictV2(left: ByteArray, right: ByteArray): Boolean
         @JvmStatic private external fun nativePrepareNoteOpeningV2(spendKey: ByteArray, rho: ByteArray, diversifier: ByteArray): ByteArray
         @JvmStatic private external fun nativeProjectRecipientRequestV2(request: ByteArray): Array<ByteArray>
-    }
-
-    /** Signing algorithm carried by a receiver payment request.
-     *
-     * The first release intentionally exposes only the hardware-backed Ed25519 authority profile;
-     * callers never pass or guess the native wire discriminant.
-     */
-    enum class ReceiverKeyAlgorithm(internal val nativeCode: Int) {
-        ED25519(0),
     }
 
     /** Immutable canonical Norito archive; proof and accumulator bytes remain opaque. */
@@ -1495,24 +1485,22 @@ class KagemushaRecursiveSpendProver private constructor() {
     class RequestAuthorizationPreparation internal constructor(
         internal val template: RequestAuthorizationTemplate,
         signingBytes: ByteArray,
+        registrationId: ByteArray,
         operationId: ByteArray,
         payloadDigest: ByteArray,
-        appAttestEvidenceSha256: ByteArray?,
     ) {
         private val signingBytesValue = requiredBytes(signingBytes, "signingBytes")
+        private val registrationIdValue = requireDigest(registrationId, "registrationId")
         private val operationIdValue = requireDigest(operationId, "operationId")
         private val payloadDigestValue = requireDigest(payloadDigest, "payloadDigest")
-        private val evidenceDigestValue = appAttestEvidenceSha256?.let {
-            requireDigest(it, "appAttestEvidenceSha256")
-        }
 
         fun signingBytes(): ByteArray = signingBytesValue.copyOf()
+
+        fun registrationId(): ByteArray = registrationIdValue.copyOf()
 
         fun operationId(): ByteArray = operationIdValue.copyOf()
 
         fun payloadDigest(): ByteArray = payloadDigestValue.copyOf()
-
-        fun appAttestEvidenceSha256(): ByteArray? = evidenceDigestValue?.copyOf()
     }
 
     class TopUpPreparation internal constructor(
@@ -1581,19 +1569,18 @@ class KagemushaRecursiveSpendProver private constructor() {
         receiverPublicKey: ByteArray,
         digest: ByteArray,
     ) {
-        val receiverKeyAlgorithm: ReceiverKeyAlgorithm = ReceiverKeyAlgorithm.ED25519
         private val requestIdValue = requireDigest(requestId, "requestId")
         private val outputCommitmentValue = requireDigest(outputCommitment, "outputCommitment")
         private val outputNullifierValue = requireDigest(outputNullifier, "outputNullifier")
         private val receiverKeyReferenceValue = requireDigest(receiverKeyReference, "receiverKeyReference")
-        private val receiverPublicKeyValue = requiredBytes(receiverPublicKey, "receiverPublicKey")
+        private val receiverPublicKeyValue = KagemushaDevicePublicKeyV2(receiverPublicKey)
         private val digestValue = requireDigest(digest, "requestDigest")
 
         fun requestId(): ByteArray = requestIdValue.copyOf()
         fun outputCommitment(): ByteArray = outputCommitmentValue.copyOf()
         fun outputNullifier(): ByteArray = outputNullifierValue.copyOf()
         fun receiverKeyReference(): ByteArray = receiverKeyReferenceValue.copyOf()
-        fun receiverPublicKey(): ByteArray = receiverPublicKeyValue.copyOf()
+        fun receiverPublicKey(): KagemushaDevicePublicKeyV2 = receiverPublicKeyValue
         fun digest(): ByteArray = digestValue.copyOf()
     }
 

@@ -21,6 +21,7 @@ public final class KagemushaRecursiveSpendProverTest {
   public static void main(final String[] args) {
     exactAbiIsRequired();
     artifactContractIsFixed();
+    fixedP256DeviceAuthoritySurfaceHasNoSelectorOrPerOperationEvidence();
     canonicalPeerCodecsAreTypedAndDefensive();
     lifecycleArchivesAreTypedDefensiveAndFailClosed();
     scaledAmountsAreExactAndNeverRound();
@@ -57,6 +58,118 @@ public final class KagemushaRecursiveSpendProverTest {
             "step-ep.parameters.krv3",
             "step-ep.proving-key.krv3",
             "step-ep.verifying-key.krv3"));
+  }
+
+  private static void fixedP256DeviceAuthoritySurfaceHasNoSelectorOrPerOperationEvidence() {
+    final Method recipient = publicMethod("prepareRecipientPaymentRequest");
+    assert Arrays.equals(
+        recipient.getParameterTypes(),
+        new Class<?>[] {
+          String.class,
+          String.class,
+          KagemushaScaledAmount.class,
+          String.class,
+          String.class,
+          KagemushaDevicePublicKeyV2.class,
+          byte[].class,
+          long.class,
+          long.class,
+          byte[].class,
+          byte[].class,
+          byte[].class
+        });
+    final Method authorization = publicMethod("prepareRequestAuthorization");
+    assert Arrays.equals(
+        authorization.getParameterTypes(),
+        new Class<?>[] {
+          String.class,
+          String.class,
+          byte[].class,
+          KagemushaDevicePublicKeyV2.class,
+          byte[].class,
+          long.class,
+          long.class,
+          byte[].class,
+          byte[].class
+        });
+    for (final String name : List.of(
+        "signRecipientPaymentRequest", "signRequestAuthorization", "signAcknowledgement")) {
+      assert Arrays.asList(publicMethod(name).getParameterTypes())
+          .contains(KagemushaDeviceSignatureV2.class);
+    }
+    assert Arrays.stream(KagemushaRecursiveSpendProver.class.getDeclaredClasses())
+        .noneMatch(type -> type.getSimpleName().toLowerCase().contains("algorithm"));
+    assert Arrays.stream(
+            KagemushaRecursiveSpendProver.RequestAuthorizationPreparation.class
+                .getDeclaredMethods())
+        .anyMatch(method -> method.getName().equals("registrationId"));
+    assert Arrays.stream(
+            KagemushaRecursiveSpendProver.RequestAuthorizationPreparation.class
+                .getDeclaredMethods())
+        .noneMatch(
+            method -> {
+              final String name = method.getName().toLowerCase();
+              return name.contains("attest") || name.contains("evidence");
+            });
+
+    final Method nativeRecipient = declaredMethod("nativePrepareRecipientRequestV2");
+    assert nativeRecipient.getParameterCount() == 13;
+    assert nativeRecipient.getParameterTypes()[3] == int.class;
+    assert nativeRecipient.getParameterTypes()[6] == byte[].class;
+    assert Arrays.stream(nativeRecipient.getParameterTypes()).filter(type -> type == int.class).count()
+        == 1;
+    final Method nativeAuthorization = declaredMethod("nativePrepareAuthorizationV2");
+    assert Arrays.equals(
+        nativeAuthorization.getParameterTypes(),
+        new Class<?>[] {
+          byte[].class,
+          byte[].class,
+          byte[].class,
+          byte[].class,
+          byte[].class,
+          long.class,
+          long.class,
+          byte[].class,
+          byte[].class
+        });
+    assert DeviceAttestationRegistration.class.getConstructors().length == 1;
+    assert DeviceAttestationRegistration.class.getConstructors()[0].getParameterTypes()[11]
+        == KagemushaDevicePublicKeyV2.class;
+    try {
+      assert DeviceAttestationRegistration.class.getMethod("publicKey").getReturnType()
+          == KagemushaDevicePublicKeyV2.class;
+      assert DeviceAttestationRegistration.class
+              .getMethod(
+                  "androidPreKeyGenerationChallengeHash",
+                  int.class,
+                  String.class,
+                  String.class,
+                  String.class,
+                  String.class,
+                  byte[].class,
+                  KagemushaDevicePublicKeyV2.class,
+                  long.class,
+                  byte[].class,
+                  long.class)
+              .getParameterTypes()[6]
+          == KagemushaDevicePublicKeyV2.class;
+    } catch (final ReflectiveOperationException failure) {
+      throw new AssertionError(failure);
+    }
+  }
+
+  private static Method publicMethod(final String name) {
+    return Arrays.stream(KagemushaRecursiveSpendProver.class.getDeclaredMethods())
+        .filter(method -> Modifier.isPublic(method.getModifiers()) && method.getName().equals(name))
+        .findFirst()
+        .orElseThrow();
+  }
+
+  private static Method declaredMethod(final String name) {
+    return Arrays.stream(KagemushaRecursiveSpendProver.class.getDeclaredMethods())
+        .filter(method -> method.getName().equals(name))
+        .findFirst()
+        .orElseThrow();
   }
 
   private static void lifecycleArchivesAreTypedDefensiveAndFailClosed() {

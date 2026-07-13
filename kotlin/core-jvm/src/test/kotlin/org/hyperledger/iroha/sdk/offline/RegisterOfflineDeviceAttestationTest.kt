@@ -22,12 +22,14 @@ class RegisterOfflineDeviceAttestationTest {
     @Test
     fun `registration and instruction exactly match Rust current model`() {
         val rust = FixtureGeneratorRunner.run("offline-device-attestation")
-        assertEquals(4, rust.size)
+        assertEquals(5, rust.size)
         val registration = registration(rust[3])
 
         assertEquals(19, DeviceAttestationRegistration.REQUIRED_NATIVE_BRIDGE_ABI_VERSION)
         assertContentEquals(hexToBytes(rust[0]), registration.noritoEncoded())
         assertContentEquals(hexToBytes(rust[2]), registration.challengeHash)
+        assertContentEquals(hexToBytes(rust[4]), IrohaHash.prehash(registration.noritoEncoded()))
+        assertContentEquals(hexToBytes(P256_GENERATOR), registration.publicKey.sec1Bytes())
 
         val request = request(registration)
         val instruction = request.instruction()
@@ -226,7 +228,7 @@ class RegisterOfflineDeviceAttestationTest {
                 iosEnvironment = null,
                 androidPackageName = packageName,
                 androidSigningCertificateSha256 = signingCertificate,
-                publicKey = ByteArray(32) { 0x44 },
+                publicKey = KagemushaDevicePublicKeyV2(assertionPublicKey),
                 assertionScheme =
                     DeviceAttestationRegistration.ANDROID_KEYMINT_ASSERTION_SCHEME,
                 assertionKeyAlgorithm =

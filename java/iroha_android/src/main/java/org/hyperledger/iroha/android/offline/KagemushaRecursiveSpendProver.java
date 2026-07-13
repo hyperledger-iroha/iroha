@@ -258,34 +258,36 @@ public final class KagemushaRecursiveSpendProver {
   public static RequestAuthorizationPreparation prepareRequestAuthorization(
       final String authority,
       final String deviceId,
+      final byte[] registrationId,
+      final KagemushaDevicePublicKeyV2 devicePublicKey,
       final byte[] operationId,
       final long issuedAtMilliseconds,
       final long expiresAtMilliseconds,
       final byte[] nonce,
-      final byte[] payloadDigest,
-      final byte[] appAttestEvidence) {
+      final byte[] payloadDigest) {
     requireArtifactBridge();
     final byte[][] fields = nativePrepareAuthorizationV2(
         utf8(authority, "authority"),
         utf8(deviceId, "deviceId"),
+        requireDigest(registrationId, "registrationId"),
+        Objects.requireNonNull(devicePublicKey, "devicePublicKey").sec1Bytes(),
         requireDigest(operationId, "operationId"),
         issuedAtMilliseconds,
         expiresAtMilliseconds,
         requireDigest(nonce, "nonce"),
-        requireDigest(payloadDigest, "payloadDigest"),
-        appAttestEvidence == null ? new byte[0] : Arrays.copyOf(appAttestEvidence, appAttestEvidence.length));
+        requireDigest(payloadDigest, "payloadDigest"));
     requireFieldCount(fields, 5, "authorization preparation");
     return new RequestAuthorizationPreparation(
-        new RequestAuthorizationTemplate(fields[0]), fields[1], fields[2], fields[3],
-        fields[4].length == 0 ? null : fields[4]);
+        new RequestAuthorizationTemplate(fields[0]), fields[1], fields[2], fields[3], fields[4]);
   }
 
   public static RequestAuthorization signRequestAuthorization(
-      final RequestAuthorizationPreparation preparation, final byte[] signature) {
+      final RequestAuthorizationPreparation preparation,
+      final KagemushaDeviceSignatureV2 signature) {
     requireArtifactBridge();
     return new RequestAuthorization(nativeCreateAuthorizationV2(
         Objects.requireNonNull(preparation, "preparation").template.noritoEncoded(),
-        copyRequired(signature, "signature")));
+        Objects.requireNonNull(signature, "signature").rawBytes()));
   }
 
   public static TopUpRequest finalizeTopUp(
@@ -367,8 +369,7 @@ public final class KagemushaRecursiveSpendProver {
       final KagemushaScaledAmount amount,
       final String recipientAccountId,
       final String receiverDeviceId,
-      final ReceiverKeyAlgorithm receiverKeyAlgorithm,
-      final byte[] receiverPublicKey,
+      final KagemushaDevicePublicKeyV2 receiverPublicKey,
       final byte[] requestId,
       final long issuedAtMilliseconds,
       final long expiresAtMilliseconds,
@@ -389,8 +390,7 @@ public final class KagemushaRecursiveSpendProver {
           amount.scale(),
           utf8(recipientAccountId, "recipientAccountId"),
           utf8(receiverDeviceId, "receiverDeviceId"),
-          Objects.requireNonNull(receiverKeyAlgorithm, "receiverKeyAlgorithm").nativeCode,
-          copyRequired(receiverPublicKey, "receiverPublicKey"),
+          Objects.requireNonNull(receiverPublicKey, "receiverPublicKey").sec1Bytes(),
           requireDigest(requestId, "requestId"),
           issuedAtMilliseconds,
           expiresAtMilliseconds,
@@ -413,12 +413,14 @@ public final class KagemushaRecursiveSpendProver {
   }
 
   public static RecipientPaymentRequest signRecipientPaymentRequest(
-      final RecipientRequestPreparation preparation, final byte[] signature) {
+      final RecipientRequestPreparation preparation,
+      final KagemushaDeviceSignatureV2 signature) {
     requireArtifactBridge();
     Objects.requireNonNull(preparation, "preparation");
     return new RecipientPaymentRequest(
         nativeCreateRecipientRequestV2(
-            preparation.payload.noritoEncoded(), copyRequired(signature, "signature")));
+            preparation.payload.noritoEncoded(),
+            Objects.requireNonNull(signature, "signature").rawBytes()));
   }
 
   /** Prepare one local-only opening for sender change or partial redemption change. */
@@ -711,13 +713,13 @@ public final class KagemushaRecursiveSpendProver {
 
   public static ReceiverAcknowledgement signAcknowledgement(
       final AcknowledgementPreparation preparation,
-      final byte[] signature,
+      final KagemushaDeviceSignatureV2 signature,
       final RecipientPaymentRequest request,
       final PeerPayment payment) {
     requireArtifactBridge();
     return new ReceiverAcknowledgement(nativeCreateAcknowledgementV2(
         Objects.requireNonNull(preparation, "preparation").payload.noritoEncoded(),
-        copyRequired(signature, "signature"),
+        Objects.requireNonNull(signature, "signature").rawBytes(),
         Objects.requireNonNull(request, "request").noritoEncoded(),
         Objects.requireNonNull(payment, "payment").noritoEncoded()));
   }
@@ -1458,7 +1460,7 @@ public final class KagemushaRecursiveSpendProver {
     private final byte[] outputCommitment;
     private final byte[] outputNullifier;
     private final byte[] receiverKeyReference;
-    private final byte[] receiverPublicKey;
+    private final KagemushaDevicePublicKeyV2 receiverPublicKey;
     private final byte[] digest;
 
     private RecipientRequestProjection(
@@ -1486,7 +1488,7 @@ public final class KagemushaRecursiveSpendProver {
       this.outputCommitment = requireDigest(outputCommitment, "outputCommitment");
       this.outputNullifier = requireDigest(outputNullifier, "outputNullifier");
       this.receiverKeyReference = requireDigest(receiverKeyReference, "receiverKeyReference");
-      this.receiverPublicKey = copyRequired(receiverPublicKey, "receiverPublicKey");
+      this.receiverPublicKey = new KagemushaDevicePublicKeyV2(receiverPublicKey);
       this.digest = requireDigest(digest, "requestDigest");
     }
 
@@ -1495,7 +1497,6 @@ public final class KagemushaRecursiveSpendProver {
     public KagemushaScaledAmount amount() { return amount; }
     public String recipientAccountId() { return recipientAccountId; }
     public String receiverDeviceId() { return receiverDeviceId; }
-    public ReceiverKeyAlgorithm receiverKeyAlgorithm() { return ReceiverKeyAlgorithm.ED25519; }
     public byte[] requestId() { return Arrays.copyOf(requestId, requestId.length); }
     public long issuedAtMilliseconds() { return issuedAtMilliseconds; }
     public long expiresAtMilliseconds() { return expiresAtMilliseconds; }
@@ -1504,7 +1505,7 @@ public final class KagemushaRecursiveSpendProver {
     public byte[] receiverKeyReference() {
       return Arrays.copyOf(receiverKeyReference, receiverKeyReference.length);
     }
-    public byte[] receiverPublicKey() { return Arrays.copyOf(receiverPublicKey, receiverPublicKey.length); }
+    public KagemushaDevicePublicKeyV2 receiverPublicKey() { return receiverPublicKey; }
     public byte[] digest() { return Arrays.copyOf(digest, digest.length); }
   }
 
@@ -1513,29 +1514,25 @@ public final class KagemushaRecursiveSpendProver {
     private final byte[] signingBytes;
     private final byte[] operationId;
     private final byte[] payloadDigest;
-    private final byte[] appAttestEvidenceSha256;
+    private final byte[] registrationId;
 
     private RequestAuthorizationPreparation(
         final RequestAuthorizationTemplate template,
         final byte[] signingBytes,
+        final byte[] registrationId,
         final byte[] operationId,
-        final byte[] payloadDigest,
-        final byte[] appAttestEvidenceSha256) {
+        final byte[] payloadDigest) {
       this.template = template;
       this.signingBytes = copyRequired(signingBytes, "signingBytes");
+      this.registrationId = requireDigest(registrationId, "registrationId");
       this.operationId = requireDigest(operationId, "operationId");
       this.payloadDigest = requireDigest(payloadDigest, "payloadDigest");
-      this.appAttestEvidenceSha256 = appAttestEvidenceSha256 == null
-          ? null : requireDigest(appAttestEvidenceSha256, "appAttestEvidenceSha256");
     }
 
     public byte[] signingBytes() { return Arrays.copyOf(signingBytes, signingBytes.length); }
+    public byte[] registrationId() { return Arrays.copyOf(registrationId, registrationId.length); }
     public byte[] operationId() { return Arrays.copyOf(operationId, operationId.length); }
     public byte[] payloadDigest() { return Arrays.copyOf(payloadDigest, payloadDigest.length); }
-    public byte[] appAttestEvidenceSha256() {
-      return appAttestEvidenceSha256 == null ? null
-          : Arrays.copyOf(appAttestEvidenceSha256, appAttestEvidenceSha256.length);
-    }
   }
 
   public static final class TopUpPreparation {
@@ -1653,22 +1650,6 @@ public final class KagemushaRecursiveSpendProver {
     }
     public KagemushaScaledAmount amount() { return amount; }
     public int hopCount() { return hopCount; }
-  }
-
-  /**
-   * Signing algorithm carried by a receiver payment request.
-   *
-   * <p>The first release intentionally exposes only the hardware-backed Ed25519 authority profile;
-   * callers never pass or guess the native wire discriminant.
-   */
-  public enum ReceiverKeyAlgorithm {
-    ED25519(0);
-
-    private final int nativeCode;
-
-    ReceiverKeyAlgorithm(final int nativeCode) {
-      this.nativeCode = nativeCode;
-    }
   }
 
   public static final class SpendableBranch extends BranchProjection {
@@ -2488,7 +2469,7 @@ public final class KagemushaRecursiveSpendProver {
 
   private static native byte[][] nativePrepareRecipientRequestV2(
       byte[] chainId, byte[] asset, byte[] atomicUnits, int scale, byte[] recipient,
-      byte[] receiverDeviceId, int receiverAlgorithm, byte[] receiverPublicKey, byte[] requestId,
+      byte[] receiverDeviceId, byte[] receiverPublicKey, byte[] requestId,
       long issuedAtMilliseconds, long expiresAtMilliseconds, byte[] spendKey, byte[] rho,
       byte[] diversifier);
   private static native byte[] nativeCreateRecipientRequestV2(byte[] payload, byte[] signature);
@@ -2517,8 +2498,9 @@ public final class KagemushaRecursiveSpendProver {
   private static native byte[][] nativeProjectActiveVerifierV2(byte[] verifier);
   private static native byte[] nativeArtifactBindingV3(byte[] manifest, byte[] manifestSha256);
   private static native byte[][] nativePrepareAuthorizationV2(
-      byte[] authority, byte[] deviceId, byte[] operationId, long issuedAtMilliseconds,
-      long expiresAtMilliseconds, byte[] nonce, byte[] payloadDigest, byte[] appAttestEvidence);
+      byte[] authority, byte[] deviceId, byte[] registrationId, byte[] devicePublicKey,
+      byte[] operationId, long issuedAtMilliseconds, long expiresAtMilliseconds,
+      byte[] nonce, byte[] payloadDigest);
   private static native byte[] nativeCreateAuthorizationV2(byte[] template, byte[] signature);
   private static native byte[] nativeFinalizeTopUpV2(byte[] unsigned, byte[] authorization);
   private static native byte[][] nativeFinalizeRedeemV2(byte[] buildResult, byte[] authorization);
