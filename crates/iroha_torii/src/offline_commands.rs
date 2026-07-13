@@ -154,7 +154,7 @@ pub(crate) async fn handle_top_up(
         return Ok(response);
     }
     validate_kagemusha_v2_topup_snapshot(&app, &topup_request)?;
-    if topup_request.amount.public_numeric() > issuer.max_tx_value.clone() {
+    if topup_request.amount.public_numeric() > issuer.max_tx_value.clone().into_numeric() {
         return Err(validation(
             "offline_amount_exceeds_limit",
             "Offline top-up amount exceeds issuer policy.",
@@ -243,7 +243,7 @@ pub(crate) async fn handle_redeem(
         return Ok(response);
     }
     validate_kagemusha_v2_redeem_snapshot(&app, &redeem_request)?;
-    if redeem_request.amount.public_numeric() > issuer.max_tx_value.clone() {
+    if redeem_request.amount.public_numeric() > issuer.max_tx_value.clone().into_numeric() {
         return Err(validation(
             "offline_amount_exceeds_limit",
             "Offline redemption amount exceeds issuer policy.",

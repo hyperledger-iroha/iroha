@@ -122,7 +122,7 @@ use core::fmt;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroUsize,
     panic::AssertUnwindSafe,
     sync::OnceLock,
 };
@@ -58091,30 +58091,33 @@ pub fn handle_v1_sumeragi_status_sse(
 ) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>>> {
     let interval = Duration::from_millis(poll_ms.max(100));
     let ticker = tokio::time::interval(interval);
-    let stream = stream::unfold(ticker, move |mut ticker| async move {
-        loop {
-            ticker.tick().await;
-            let restart_required = sumeragi_handle
-                .as_ref()
-                .is_some_and(iroha_core::sumeragi::SumeragiHandle::restart_required);
-            if let Some(status) =
-                sumeragi::status::v2_status_with_restart_required(restart_required)
-            {
-                match norito::json::to_json(&status) {
-                    Ok(body) => {
-                        let event = SseEvent::default().data(body);
-                        break Some((Ok(event), ticker));
-                    }
-                    Err(error) => {
-                        iroha_logger::error!(
-                            ?error,
-                            "failed to serialize authoritative Sumeragi v2 status"
-                        );
+    let stream = stream::unfold(
+        (ticker, sumeragi_handle),
+        |(mut ticker, sumeragi_handle)| async move {
+            loop {
+                ticker.tick().await;
+                let restart_required = sumeragi_handle
+                    .as_ref()
+                    .is_some_and(iroha_core::sumeragi::SumeragiHandle::restart_required);
+                if let Some(status) =
+                    sumeragi::status::v2_status_with_restart_required(restart_required)
+                {
+                    match norito::json::to_json(&status) {
+                        Ok(body) => {
+                            let event = SseEvent::default().data(body);
+                            break Some((Ok(event), (ticker, sumeragi_handle)));
+                        }
+                        Err(error) => {
+                            iroha_logger::error!(
+                                ?error,
+                                "failed to serialize authoritative Sumeragi v2 status"
+                            );
+                        }
                     }
                 }
             }
-        }
-    });
+        },
+    );
     Sse::new(stream)
 }
 
@@ -68440,17 +68443,6 @@ fn resolve_faucet_asset_definition_id(
 }
 
 #[cfg(feature = "app_api")]
-fn configured_faucet_quantity(
-    faucet: &iroha_config::parameters::actual::ToriiFaucet,
-) -> Result<iroha_primitives::numeric::Quantity> {
-    iroha_primitives::numeric::Quantity::try_from_numeric(faucet.amount.clone()).map_err(|error| {
-        faucet_invalid_request(&format!(
-            "configured faucet amount must be a canonical non-negative quantity: {error}"
-        ))
-    })
-}
-
-#[cfg(feature = "app_api")]
 fn faucet_pow_recent_claims(
     app: &crate::SharedAppState,
     faucet: &iroha_config::parameters::actual::ToriiFaucet,
@@ -68467,7 +68459,7 @@ fn faucet_pow_recent_claims(
         resolve_faucet_asset_definition_id(app, faucet)?,
         faucet.authority.clone(),
     );
-    let faucet_amount = configured_faucet_quantity(faucet)?;
+    let faucet_amount = faucet.amount.clone();
     let start_height = anchor_height
         .saturating_sub(faucet.pow_adaptive_lookback_blocks.saturating_sub(1))
         .max(1);
@@ -69536,7 +69528,7 @@ pub async fn handle_v1_accounts_faucet(
     )?;
 
     let asset_definition_id = resolve_faucet_asset_definition_id(&app, faucet)?;
-    let faucet_amount = configured_faucet_quantity(faucet)?;
+    let faucet_amount = faucet.amount.clone();
 
     let destination_asset_id = AssetId::new(asset_definition_id.clone(), account_id.clone());
     let source_asset_id = AssetId::new(asset_definition_id.clone(), faucet.authority.clone());
@@ -74804,10 +74796,10 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
         if asset.id().definition() != &definition_id {
             continue;
         }
-        let balance = asset.value().as_ref().as_numeric().clone();
+        let balance = asset.value().as_ref().clone();
         total_supply = total_supply
             .clone()
-            .checked_add(balance.clone())
+            .checked_add(&balance)
             .map_err(|_| conversion_error("quantity overflow computing total supply".into()))?;
         holders.push((asset.id().account().clone(), balance));
     }
@@ -74976,7 +74968,8 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             (Some(a), Some(b)) => a
                 .checked_add(&b)
                 .and_then(|sum| sum.try_div_decimal_exact(&Numeric::from(2_u32)))
-                .map(|avg| avg.to_string()),
+                .map(|avg| avg.to_string())
+                .ok(),
             _ => None,
         }
     };
