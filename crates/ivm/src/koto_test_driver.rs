@@ -43,7 +43,7 @@ use ivm_abi::state_value::{
 use norito::codec::Encode;
 use norito::json::{self, Value};
 
-const DEFAULT_CALLER: &str = "sorauﾛ1PzEcｸZkfGﾊ1ﾚ9ﾐﾂRﾕDAuXﾋyﾔヰヰ3VgAｸ4ﾇｹWL6iXCEYDCW";
+const DEFAULT_CALLER: &str = "sorauﾛ1NeﾄbMnvﾙtjﾊｶRLｼxﾏｴｺ3ｽpﾔﾚ5ｹ8qgﾛ82Hﾏ4Ncﾂﾓ9JH82H";
 const ENTRYPOINT_IMPL_PREFIX: &str = "__entrypoint_impl__";
 const TEST_SYSCALL_ACTOR_ACCOUNT: u32 = crate::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT;
 const TEST_SYSCALL_ACTOR_PUBLIC_KEY: u32 = crate::syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY;
@@ -649,10 +649,11 @@ fn compile_suite(suite: &DiscoveredSuite, zk_enabled: bool) -> Result<CompiledSu
         .build_test_sources(&target, &test_modules)
         .map_err(|diagnostics| diagnostics.render_human())?;
     let test_output = outputs.suite;
+    let test_contract_interface = test_output.contract_interface().clone();
     let test_report = test_output.report;
     let suite_program = crate::contract_artifact::prepare_koto_test_contract(
         Arc::from(test_output.artifact),
-        test_output.contract_interface,
+        test_contract_interface,
     )
     .map_err(|err| format!("failed to prepare compiled Kotodama test suite: {err}"))?;
     if suite_program.code_hash() != test_report.artifact_hash {
@@ -2717,6 +2718,16 @@ mod tests {
         let mut post_compile_mutation = suite_program.to_vec();
         post_compile_mutation
             .extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let error = crate::contract_artifact::prepare_koto_test_contract(
+            Arc::from(post_compile_mutation.clone()),
+            compiled.suite.program.contract_interface().clone(),
+        )
+        .expect_err("the compiler-owned sidecar must reject post-compile executable mutation");
+        assert!(
+            error.to_string().contains("must select the terminal HALT"),
+            "unexpected mutation failure: {error}"
+        );
+
         let mut mutated_interface = compiled.suite.program.contract_interface().clone();
         let terminal_return = mutated_interface
             .entrypoints

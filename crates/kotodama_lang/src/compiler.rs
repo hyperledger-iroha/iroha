@@ -18722,11 +18722,11 @@ impl Compiler {
             &entrypoint_start_offsets,
         )?;
         if self.opts.mode == CompilerMode::Test {
-            // Test suites keep their exact compiler-owned interface beside the
-            // generic IVM 1.0 image even when the production projection has no
-            // public entrypoint. Authenticate the return target through a
-            // local-only view descriptor so artifact verification remains
-            // mandatory for execution without embedding a deployable CNTR.
+            // Generic test-suite images do not embed CNTR. Retain their exact
+            // compiler-owned interface beside the IVM image, authenticating the
+            // terminal return target through a local-only view descriptor so
+            // local preparation can validate the full interface and bytecode
+            // without making the harness deployable.
             let return_pc = code
                 .len()
                 .checked_sub(core::mem::size_of::<u32>())
@@ -19036,7 +19036,7 @@ impl Compiler {
         let abi_hash_bytes = crate::syscalls::compute_abi_hash(policy);
         if contract_interface.abi_hash != abi_hash_bytes {
             return Err(
-                "manifest parse header: contract interface abi_hash does not match the compiler ABI"
+                "manifest assembly: compiler-owned interface abi_hash does not match the compiler ABI"
                     .to_owned(),
             );
         }

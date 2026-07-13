@@ -4785,6 +4785,8 @@ pub mod query {
                 Quantity::try_from_numeric(negative).is_err(),
                 "negative signed values must not cross the nominal asset boundary"
             );
+            assert!(stx.world.assets.get(&destination_asset_id).is_none());
+
             let err = stx
                 .world
                 .decrease_asset_total_amount(&asset_definition_id, &Quantity::one())
@@ -4834,12 +4836,12 @@ pub mod query {
             let mut block = state.block(header);
             let mut stx = block.transaction();
             let asset_id = AssetId::new(definition_id.clone(), ALICE_ID.clone());
-            let fractional = Quantity::try_from_numeric(Numeric::new(1_u32, 1))
+            let fractional_quantity = Quantity::try_from_numeric(Numeric::new(1_u32, 1))
                 .expect("non-negative fractional quantity");
 
             let err = stx
                 .world
-                .asset_or_insert_exact(&asset_id, fractional.clone())
+                .asset_or_insert_exact(&asset_id, fractional_quantity.clone())
                 .expect_err("fractional default must violate integer asset spec");
             assert!(matches!(
                 err,
@@ -4849,7 +4851,7 @@ pub mod query {
             ));
             let err = stx
                 .world
-                .increase_asset_total_amount(&definition_id, &fractional)
+                .increase_asset_total_amount(&definition_id, &fractional_quantity)
                 .expect_err("fractional total delta must violate integer asset spec");
             assert!(matches!(
                 err,

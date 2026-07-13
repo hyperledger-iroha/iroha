@@ -1168,7 +1168,7 @@ pub(crate) fn validate_confidential_policy_admission_for_world(
         {
             validate_confidential_policy_for_action(
                 world,
-                &redeem.request.bundle.statement.current_note.asset,
+                &redeem.request.bundle.current_note.asset,
                 block_height,
                 ConfidentialPolicyAdmissionAction::Unshield,
             )?;
@@ -10786,6 +10786,13 @@ pub mod tests {
             aborts_on_exceeding_depth(sandbox(), "time");
             commits_on_depleting_lives(sandbox(), "time");
             commits_on_regular_success(sandbox(), "time");
+        }
+
+        /// Negative transfer amounts cannot cross the nominal quantity boundary.
+        #[test]
+        fn negative_transfer_amount_cannot_be_constructed() {
+            let negative = Numeric::try_new(-1_i128, 0).expect("negative numeric amount");
+            assert!(Quantity::try_from_numeric(negative).is_err());
         }
 
         /// Data trigger chains must roll back when a transfer uses a zero amount.

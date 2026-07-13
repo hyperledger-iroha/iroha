@@ -127,8 +127,8 @@ def test_privacy_backend_production_verify_classifier_parity() -> None:
         "halo2/ipa:ivm-execution-v1",
         "halo2/pasta/ivm-execution-v1",
         "halo2/pasta/kaigi-roster-v1",
-        "halo2/ipa-pasta-cycle-v1",
-        "halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
+        "halo2/ipa-pasta-cycle-v3",
+        "halo2/pasta/anon-transfer-2x2-merkle16-poseidon-diversified",
         "stark/fri",
         "stark/fri/sha256-goldilocks",
         "stark/fri/poseidon2-goldilocks",
@@ -2384,6 +2384,45 @@ def test_asset_lock_instruction_helpers_serialize_full_surface() -> None:
     draft_encoded = [instruction.to_json() for instruction in draft.instructions]
     assert len(draft_encoded) == 4
     assert [Instruction.from_json(payload).to_json() for payload in draft_encoded] == draft_encoded
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [
+        "0." + "0" * 27 + "1",
+        str((1 << 128) - 1),
+    ],
+    ids=["scale-28", "u128-max"],
+)
+def test_native_asset_lock_accepts_exact_quantity_boundaries(amount: str) -> None:
+    instruction = Instruction.open_asset_lock(
+        "lock-sdk-quantity-boundary",
+        "7MBRDd8cGFBZkFGdDMwV7S6FPwbw",
+        account_address(0x73),
+        amount,
+    )
+
+    encoded = instruction.to_json()
+    assert Instruction.from_json(encoded).to_json() == encoded
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [
+        "-1",
+        "0." + "0" * 28 + "1",
+        str(1 << 512),
+    ],
+    ids=["negative", "scale-29", "over-512-bits"],
+)
+def test_native_asset_lock_rejects_out_of_domain_quantities(amount: str) -> None:
+    with pytest.raises(ValueError):
+        Instruction.open_asset_lock(
+            "lock-sdk-invalid-quantity",
+            "7MBRDd8cGFBZkFGdDMwV7S6FPwbw",
+            account_address(0x73),
+            amount,
+        )
 
 
 @pytest.mark.parametrize(

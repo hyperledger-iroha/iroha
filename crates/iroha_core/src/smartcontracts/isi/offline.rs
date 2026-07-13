@@ -1475,7 +1475,7 @@ pub mod isi {
             .into());
         }
         let expected_schema_hash: [u8; 32] = Hash::new(
-            crate::zk::confidential_v2::KAGEMUSHA_TOPUP_SHIELD_V2_PUBLIC_INPUTS_SCHEMA_V1,
+            crate::zk::confidential_v2::KAGEMUSHA_TOPUP_SHIELD_V2_PUBLIC_INPUTS_SCHEMA_V2,
         )
         .into();
         if record.namespace != crate::zk::KAGEMUSHA_VERIFIER_NAMESPACE
@@ -1523,7 +1523,7 @@ pub mod isi {
             || envelope.circuit_id
                 != crate::zk::confidential_v2::KAGEMUSHA_TOPUP_SHIELD_V2_CIRCUIT_ID
             || envelope.public_inputs
-                != crate::zk::confidential_v2::KAGEMUSHA_TOPUP_SHIELD_V2_PUBLIC_INPUTS_SCHEMA_V1
+                != crate::zk::confidential_v2::KAGEMUSHA_TOPUP_SHIELD_V2_PUBLIC_INPUTS_SCHEMA_V2
             || envelope.vk_hash != binding.commitment
             || !envelope.aux.is_empty()
         {
@@ -1797,8 +1797,8 @@ pub mod isi {
         let expected_chain_tag = crate::zk::confidential_v2::derive_confidential_chain_tag_v2(
             state_transaction.chain_id().as_str(),
         );
-        if input_commitments != [statement.current_note.note_commitment, zero]
-            || proof_nullifiers != [statement.current_note.spend_nullifier, zero]
+        if input_commitments != [request.bundle.current_note.note_commitment, zero]
+            || proof_nullifiers != [request.bundle.current_note.spend_nullifier, zero]
             || proof_output != expected_change
             || proof_root != statement.final_root
             || public_amount != expected_public_amount
@@ -4557,7 +4557,7 @@ pub mod isi {
                 )
             })?;
         let step_ep_circuit_key = (
-            iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V1.to_owned(),
+            iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3.to_owned(),
             step_eq_record.version,
         );
         let step_ep_id = state_transaction
@@ -4589,13 +4589,13 @@ pub mod isi {
             bundle,
             step_eq_id,
             &step_eq_record,
-            iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEq,
+            iroha_data_model::offline::KagemushaPastaCycleParityV3::StepEq,
         )?;
         ensure_kagemusha_v2_recursive_verifier_shape(
             bundle,
             step_ep_id,
             &step_ep_record,
-            iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEp,
+            iroha_data_model::offline::KagemushaPastaCycleParityV3::StepEp,
         )?;
         if step_eq_record.status != ConfidentialStatus::Active
             || step_ep_record.status != ConfidentialStatus::Active
@@ -4628,30 +4628,30 @@ pub mod isi {
         bundle: &iroha_data_model::offline::KagemushaRecursiveSpendBundleV2,
         id: &iroha_data_model::proof::VerifyingKeyId,
         record: &VerifyingKeyRecord,
-        parity: iroha_data_model::offline::KagemushaPastaCycleParityV1,
+        parity: iroha_data_model::offline::KagemushaPastaCycleParityV3,
     ) -> Result<(), Error> {
         let (expected_circuit_id, expected_curve, expected_schema_hash) = match parity {
-            iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEq => (
-                iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V1,
+            iroha_data_model::offline::KagemushaPastaCycleParityV3::StepEq => (
+                iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V3,
                 iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_VERIFIER_CURVE_V3,
                 iroha_data_model::offline::kagemusha_recursive_spend_step_eq_public_inputs_schema_hash_v3(),
             ),
-            iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEp => (
-                iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V1,
+            iroha_data_model::offline::KagemushaPastaCycleParityV3::StepEp => (
+                iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3,
                 iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_VERIFIER_CURVE_V3,
                 iroha_data_model::offline::kagemusha_recursive_spend_step_ep_public_inputs_schema_hash_v3(),
             ),
         };
         if record.circuit_id != expected_circuit_id
             || id.name != expected_circuit_id
-            || (parity == iroha_data_model::offline::KagemushaPastaCycleParityV1::StepEq
+            || (parity == iroha_data_model::offline::KagemushaPastaCycleParityV3::StepEq
                 && id != &bundle.recursive_proof.verifier_key_id)
             || record.namespace != iroha_data_model::offline::KAGEMUSHA_VERIFIER_NAMESPACE
             || record.backend != BackendTag::Halo2IpaPasta
             || record.curve != expected_curve
             || record.public_inputs_schema_hash != expected_schema_hash
             || id.backend.as_str()
-                != iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_PASTA_CYCLE_BACKEND_V1
+                != iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_PASTA_CYCLE_BACKEND_V3
             || record.commitment == [0; 32]
             || record.max_proof_bytes == 0
             || record.max_proof_bytes
@@ -4671,7 +4671,7 @@ pub mod isi {
             )
         })?;
         if key.backend.as_str()
-            != iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_PASTA_CYCLE_BACKEND_V1
+            != iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_PASTA_CYCLE_BACKEND_V3
             || key.bytes.is_empty()
             || u32::try_from(key.bytes.len()).ok() != Some(record.vk_len)
             || crate::zk::hash_vk(key) != record.commitment
@@ -4913,8 +4913,8 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<KagemushaV2RedemptionCommitPlan, Error> {
         let statement = &request.bundle.statement;
-        let amount = request.amount.public_quantity();
-        let current_nullifier = statement.current_note.spend_nullifier;
+        let amount = request.amount.public_numeric();
+        let current_nullifier = request.bundle.current_note.spend_nullifier;
         let (redemption_binding, change_children) =
             if let Some(change) = request.offline_change.as_ref() {
                 let binding = request
@@ -4937,7 +4937,7 @@ pub mod isi {
                 definition_id: &statement.asset,
                 source_asset,
                 recipient: &request.recipient,
-                amount: amount.into_numeric(),
+                amount,
                 current_nullifier,
                 consumed_claims: &request.redemption.parent_branch_claims,
                 redemption_binding,
@@ -5088,7 +5088,7 @@ pub mod isi {
                 )
                 .into());
             }
-            let amount = request.amount.public_quantity();
+            let amount = request.amount.public_numeric();
             if amount.scale() != live_scale {
                 return Err(labeled_invariant(
                     "amount_scale_mismatch",
@@ -5096,7 +5096,7 @@ pub mod isi {
                 )
                 .into());
             }
-            assert_numeric_spec_with(amount.as_numeric(), spec)?;
+            assert_numeric_spec_with(&amount, spec)?;
             let policy_mode = crate::smartcontracts::isi::world::isi::apply_policy_if_due(
                 state_transaction,
                 request.asset.definition(),
@@ -5214,7 +5214,7 @@ pub mod isi {
                 .into());
             }
 
-            reserve_kagemusha_escrow(state_transaction, &request.asset, amount.as_numeric())?;
+            reserve_kagemusha_escrow(state_transaction, &request.asset, &amount)?;
             let finalized_root =
                 crate::smartcontracts::isi::world::isi::push_confidential_commitment_with_v2_root(
                     &mut zk_state,
@@ -5320,7 +5320,7 @@ pub mod isi {
                 statement.asset_scale,
                 live_scale,
             )?;
-            let amount = request.amount.public_quantity();
+            let amount = request.amount.public_numeric();
             if amount.scale() != live_scale {
                 return Err(labeled_invariant(
                     "amount_scale_mismatch",
@@ -5328,7 +5328,7 @@ pub mod isi {
                 )
                 .into());
             }
-            assert_numeric_spec_with(amount.as_numeric(), spec)?;
+            assert_numeric_spec_with(&amount, spec)?;
 
             let zk_state = state_transaction
                 .world
@@ -5343,7 +5343,7 @@ pub mod isi {
                 })?;
             let provenance = validate_kagemusha_v2_finalized_topup_anchors(
                 &statement.topup_anchor_refs,
-                statement.current_note.amount.atomic_units,
+                request.bundle.current_note.amount.atomic_units,
                 request.block_height,
                 &zk_state,
                 state_transaction,

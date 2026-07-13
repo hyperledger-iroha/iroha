@@ -1916,7 +1916,11 @@ mod tests {
     ) -> State {
         let domain = Domain::new(asset_definition.domain().clone()).build(seller);
         let seller_asset_id = AssetId::of(asset_definition.clone(), seller.clone());
-        let seller_asset = Asset::new(seller_asset_id, seller_balance);
+        let seller_asset = Asset::new(
+            seller_asset_id,
+            Quantity::try_from_numeric(seller_balance)
+                .expect("seller fixture balance must be non-negative"),
+        );
         let world = crate::state::World::with_assets(
             [domain],
             [
@@ -1963,12 +1967,16 @@ mod tests {
                     return None;
                 };
                 match asset_event {
-                    data_pre::AssetEvent::Removed(changed) => {
-                        Some(("removed", changed.asset().clone(), changed.amount().clone()))
-                    }
-                    data_pre::AssetEvent::Added(changed) => {
-                        Some(("added", changed.asset().clone(), changed.amount().clone()))
-                    }
+                    data_pre::AssetEvent::Removed(changed) => Some((
+                        "removed",
+                        changed.asset().clone(),
+                        changed.amount().as_numeric().clone(),
+                    )),
+                    data_pre::AssetEvent::Added(changed) => Some((
+                        "added",
+                        changed.asset().clone(),
+                        changed.amount().as_numeric().clone(),
+                    )),
                     _ => None,
                 }
             })
@@ -2265,7 +2273,10 @@ mod tests {
             ensure_resolution_split(&total, &Quantity::from(40_u32), &Quantity::from(59_u32))
                 .is_err()
         );
-        assert!(Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err());
+        assert!(
+            Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err(),
+            "negative escrow splits must fail at the nominal quantity boundary"
+        );
     }
 
     #[test]
@@ -2824,7 +2835,10 @@ mod tests {
             balance(&tx, &seller, &asset_definition),
             Quantity::from(60_u32)
         );
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
+        assert_eq!(
+            balance(&tx, &record.custody, &asset_definition),
+            amount.as_numeric().clone()
+        );
 
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
@@ -2889,7 +2903,10 @@ mod tests {
             balance(&tx, &source, &asset_definition),
             Quantity::from(60_u32)
         );
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
+        assert_eq!(
+            balance(&tx, &record.custody, &asset_definition),
+            amount.as_numeric().clone()
+        );
 
         let err = DrawdownAssetLock::new(escrow_id, Quantity::from(15_u32))
             .execute(&destination, &mut tx)
@@ -3258,7 +3275,14 @@ mod tests {
         );
         assert!(tx.world.asset_escrows.get(&zero_id).is_none());
 
-        assert!(Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err());
+        let negative_id = fixture_escrow_id("lock-open-negative");
+        let err = Quantity::try_from_numeric(Numeric::new(-1_i32, 0))
+            .expect_err("negative lock amount must not construct a quantity");
+        assert!(
+            err.to_string().contains("negative"),
+            "unexpected error: {err}"
+        );
+        assert!(tx.world.asset_escrows.get(&negative_id).is_none());
 
         let missing_destination_id = fixture_escrow_id("lock-open-missing-destination");
         let missing_destination = fixture_account("lock-open-missing-destination-account");
@@ -3408,7 +3432,12 @@ mod tests {
             err.to_string().contains("non-zero"),
             "unexpected error: {err}"
         );
-        assert!(Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err());
+        let err = Quantity::try_from_numeric(Numeric::new(-1_i32, 0))
+            .expect_err("negative drawdown must not construct a quantity");
+        assert!(
+            err.to_string().contains("negative"),
+            "unexpected error: {err}"
+        );
         let err = DrawdownAssetLock::new(lock_id, Quantity::from(31_u32))
             .execute(&destination, &mut tx)
             .expect_err("overdraw must be rejected");
@@ -3970,8 +3999,8 @@ mod tests {
         let seller_asset = AssetId::of(asset_definition.clone(), seller.clone());
         let custody_asset = AssetId::of(asset_definition.clone(), custody.clone());
         let open_events = asset_transfer_events(&tx.world.take_external_events());
-        assert_asset_transfer_event(&open_events, "removed", &seller_asset, &amount);
-        assert_asset_transfer_event(&open_events, "added", &custody_asset, &amount);
+        assert_asset_transfer_event(&open_events, "removed", &seller_asset, amount.as_numeric());
+        assert_asset_transfer_event(&open_events, "added", &custody_asset, amount.as_numeric());
 
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
@@ -3984,8 +4013,13 @@ mod tests {
             .expect("release escrow");
         let buyer_asset = AssetId::of(asset_definition.clone(), buyer.clone());
         let release_events = asset_transfer_events(&tx.world.take_external_events());
-        assert_asset_transfer_event(&release_events, "removed", &custody_asset, &amount);
-        assert_asset_transfer_event(&release_events, "added", &buyer_asset, &amount);
+        assert_asset_transfer_event(
+            &release_events,
+            "removed",
+            &custody_asset,
+            amount.as_numeric(),
+        );
+        assert_asset_transfer_event(&release_events, "added", &buyer_asset, amount.as_numeric());
 
         tx.apply();
         let transcripts = block.drain_transfer_transcripts();
@@ -4000,14 +4034,14 @@ mod tests {
             &seller,
             &custody,
             &asset_definition,
-            &amount,
+            amount.as_numeric(),
         );
         assert_transfer_delta(
             &entry[1].deltas[0],
             &custody,
             &buyer,
             &asset_definition,
-            &amount,
+            amount.as_numeric(),
         );
     }
 
@@ -4197,7 +4231,10 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Open);
-        assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
+        assert_eq!(
+            balance(&tx, &record.custody, &asset_definition),
+            amount.as_numeric().clone()
+        );
         assert_eq!(
             balance(&tx, &seller, &asset_definition),
             Quantity::from(60_u32)
@@ -4357,14 +4394,14 @@ mod tests {
             &custody,
             &buyer,
             &asset_definition,
-            &buyer_amount,
+            buyer_amount.as_numeric(),
         );
         assert_transfer_delta(
             &resolution.deltas[1],
             &custody,
             &seller,
             &asset_definition,
-            &seller_amount,
+            seller_amount.as_numeric(),
         );
     }
 

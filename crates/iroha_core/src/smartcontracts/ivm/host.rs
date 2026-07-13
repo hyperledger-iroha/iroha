@@ -25625,7 +25625,7 @@ seiyaku DurableOwner {
             commitment,
             [0x42; 32],
             "halo2/ipa",
-            "kagemusha-recursive-spend-step-ep-two-parent-exact-state-v1",
+            "kagemusha-recursive-spend-step-ep-v3",
             "core",
             Vec::new(),
         );
@@ -25633,10 +25633,7 @@ seiyaku DurableOwner {
 
         let mut map = BTreeMap::new();
         map.insert(
-            VerifyingKeyId::new(
-                "halo2/ipa",
-                "kagemusha-recursive-spend-step-ep-two-parent-exact-state-v1",
-            ),
+            VerifyingKeyId::new("halo2/ipa", "kagemusha-recursive-spend-step-ep-v3"),
             rec,
         );
 
@@ -25653,7 +25650,7 @@ seiyaku DurableOwner {
             commitment,
             [0x42; 32],
             "halo2/ipa",
-            "kagemusha-recursive-spend-step-eq-two-parent-exact-state-v1",
+            "kagemusha-recursive-spend-step-eq-v3",
             "core",
             Vec::new(),
         );
@@ -25661,10 +25658,7 @@ seiyaku DurableOwner {
 
         let mut map = BTreeMap::new();
         map.insert(
-            VerifyingKeyId::new(
-                "halo2/ipa",
-                "kagemusha-recursive-spend-step-eq-two-parent-exact-state-v1",
-            ),
+            VerifyingKeyId::new("halo2/ipa", "kagemusha-recursive-spend-step-eq-v3"),
             rec,
         );
         host.set_verifying_keys(map)

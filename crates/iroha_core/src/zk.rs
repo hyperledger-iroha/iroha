@@ -46,6 +46,9 @@ use std::{
 pub mod confidential_v2;
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
 mod halo2_backend;
+/// Fixed opposite-field Pasta instructions used by both Kagemusha step parities.
+#[cfg(feature = "zk-halo2-ipa")]
+pub(crate) mod kagemusha_cycle_loader;
 /// Offline-verifiable consensus finality for Kagemusha top-up anchors.
 pub mod kagemusha_finality;
 /// Fail-closed boundary for a future circuit-authenticated Axiom IPA recursive verifier.
@@ -807,8 +810,8 @@ fn is_native_halo2_pasta_circuit_id(circuit_id: &str) -> bool {
             | "halo2/pasta/anon-transfer-2x2-merkle2"
             | "halo2/pasta/anon-transfer-2x2-merkle8"
             | "halo2/pasta/anon-transfer-2x2-merkle16"
-    ) || circuit_id == iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V1
-        || circuit_id == iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V1
+    ) || circuit_id == iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EQ_CIRCUIT_ID_V3
+        || circuit_id == iroha_data_model::offline::KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3
         || {
             #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
             {
@@ -837,6 +840,12 @@ fn bytes_to_u64_limbs_le(bytes: &[u8; 32]) -> [u64; 4] {
         *limb = u64::from_le_bytes(bytes[start..end].try_into().expect("8-byte limb"));
     }
     limbs
+}
+
+fn limb_as_instance_bytes(limb: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&limb.to_le_bytes());
+    out
 }
 
 #[cfg(feature = "zk-stark")]
@@ -3646,7 +3655,7 @@ mod zk1 {
 }
 
 #[cfg(test)]
-/// Helpers for constructing canonical ZK1 test envelopes.
+/// Test-only helpers for constructing canonical ZK1 proof envelopes.
 pub mod zk1_test_helpers {
     use halo2_proofs::{
         halo2curves::pasta::{EqAffine as Curve, Fp},
@@ -7055,7 +7064,7 @@ mod stark_backend_tag_tests {
             ("halo2/pasta/ivm-execution-v1", BackendTag::Halo2IpaPasta),
             ("halo2/pasta/kaigi-roster-v1", BackendTag::Halo2IpaPasta),
             (
-                "halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
+                "halo2/pasta/anon-transfer-2x2-merkle16-poseidon-diversified",
                 BackendTag::Halo2IpaPasta,
             ),
             ("stark/fri", BackendTag::Stark),
@@ -14171,7 +14180,7 @@ fn verify_halo2_ipa(backend: &str, proof: &ProofBox, vk: Option<&VerifyingKeyBox
                 &params,
                 normalized.as_str(),
                 vk_box,
-                confidential_v2::secure_relation_v3::ConfidentialTransferCircuitV3::<
+                confidential_v2::ConfidentialTransferCircuitV2::<
                     { confidential_v2::CONFIDENTIAL_TREE_DEPTH_V2 },
                 >::default(),
                 |vk| {
@@ -14192,7 +14201,7 @@ fn verify_halo2_ipa(backend: &str, proof: &ProofBox, vk: Option<&VerifyingKeyBox
                 &params,
                 normalized.as_str(),
                 vk_box,
-                confidential_v2::secure_relation_v3::ConfidentialUnshieldFullCircuitV3::<
+                confidential_v2::ConfidentialUnshieldCircuitV2::<
                     { confidential_v2::CONFIDENTIAL_TREE_DEPTH_V2 },
                 >::default(),
                 |vk| {
@@ -14213,7 +14222,7 @@ fn verify_halo2_ipa(backend: &str, proof: &ProofBox, vk: Option<&VerifyingKeyBox
                 &params,
                 normalized.as_str(),
                 vk_box,
-                confidential_v2::secure_relation_v3::ConfidentialUnshieldChangeCircuitV4::<
+                confidential_v2::ConfidentialUnshieldCircuitV3::<
                     { confidential_v2::CONFIDENTIAL_TREE_DEPTH_V2 },
                 >::default(),
                 |vk| {

@@ -1637,59 +1637,75 @@ mod tests {
         Arc::from(artifact.into_boxed_slice())
     }
 
-    fn kotodama_test_interface(instructions: &[u32]) -> EmbeddedContractInterfaceV1 {
+    fn kotodama_test_sidecar(
+        public_entry_pc: u64,
+        instructions: &[u32],
+    ) -> EmbeddedContractInterfaceV1 {
         let terminal_index = instructions
             .len()
             .checked_sub(1)
             .expect("Kotodama test fixture must contain a terminal instruction");
-        let terminal_pc = u64::try_from(
+        let test_return_pc = u64::try_from(
             terminal_index
                 .checked_mul(std::mem::size_of::<u32>())
                 .expect("Kotodama test fixture PC must fit usize"),
         )
         .expect("Kotodama test fixture PC must fit u64");
+        let descriptor = |name: &str, entry_pc| EmbeddedEntrypointDescriptor {
+            name: name.to_owned(),
+            kind: EntryPointKind::View,
+            params: Vec::new(),
+            argument_schema: None,
+            return_type: None,
+            return_schema: None,
+            permission: None,
+            read_keys: Vec::new(),
+            write_keys: Vec::new(),
+            access_hints_complete: Some(true),
+            access_hints_skipped: Vec::new(),
+            triggers: Vec::new(),
+            entry_pc,
+        };
         EmbeddedContractInterfaceV1 {
             seiyaku_name: "KotoTestFixture".to_owned(),
             compiler_fingerprint: "ivm-unit-tests".to_owned(),
-            abi_hash: crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
+            abi_hash: crate::syscalls::compute_abi_hash(SyscallPolicy::AbiV1),
             features_bitmap: 0,
             access_set_hints: None,
             kotoba: Vec::new(),
-            entrypoints: vec![EmbeddedEntrypointDescriptor {
-                name: KOTO_TEST_RETURN_ENTRYPOINT.to_owned(),
-                kind: EntryPointKind::View,
-                params: Vec::new(),
-                argument_schema: None,
-                return_type: None,
-                return_schema: None,
-                permission: None,
-                read_keys: Vec::new(),
-                write_keys: Vec::new(),
-                access_hints_complete: Some(true),
-                access_hints_skipped: Vec::new(),
-                triggers: Vec::new(),
-                entry_pc: terminal_pc,
-            }],
+            entrypoints: vec![
+                descriptor("inspect", public_entry_pc),
+                descriptor(KOTO_TEST_RETURN_ENTRYPOINT, test_return_pc),
+            ],
             error_codes: Vec::new(),
-            states: Vec::new(),
+            states: vec![crate::metadata::EmbeddedStateDescriptor {
+                name: "Values".to_owned(),
+                ty: EmbeddedStateType::StateMap {
+                    key: Box::new(EmbeddedStateType::Int),
+                    value: Box::new(EmbeddedStateType::Bytes),
+                },
+            }],
         }
     }
 
     #[test]
-    fn kotodama_test_preparation_is_local_only_and_validates_the_terminal_return() {
+    fn kotodama_test_preparation_retains_and_validates_the_compiler_sidecar() {
         let halt = crate::encoding::wide::encode_halt();
         let private = crate::encoding::wide::encode_syscallx(
             crate::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT,
         );
-        let valid = kotodama_test_fixture(&[private, halt]);
-        let prepared = prepare_koto_test_contract(
-            Arc::clone(&valid),
-            kotodama_test_interface(&[private, halt]),
-        )
-        .expect("host-private helper syscall is valid for local test preparation");
+        let instructions = [halt, private, halt, halt];
+        let valid = kotodama_test_fixture(&instructions);
+        let sidecar = kotodama_test_sidecar(0, &instructions);
+        let prepared = prepare_koto_test_contract(Arc::clone(&valid), sidecar)
+            .expect("unreachable host-private helper syscall is valid in a local test harness");
         assert_eq!(prepared.metadata().version_minor, 0);
-        assert_eq!(prepared.contract_interface().entrypoints.len(), 1);
-        assert_eq!(prepared.entrypoint_pc(KOTO_TEST_RETURN_ENTRYPOINT), Some(4));
+        assert_eq!(prepared.contract_interface().entrypoints.len(), 2);
+        assert_eq!(prepared.contract_interface().states.len(), 1);
+        assert_eq!(
+            prepared.entrypoint_pc(KOTO_TEST_RETURN_ENTRYPOINT),
+            Some(12)
+        );
         let parsed = ProgramMetadata::parse(&valid).expect("parse generic test harness");
         assert!(parsed.contract_interface.is_none());
 
@@ -1701,20 +1717,18 @@ mod tests {
                 .contains("expected IVM 1.1 contract")
         );
 
-        let production_profile = kotodama_test_fixture_with_minor(&[private, halt], 1);
-        let test_profile_error = prepare_koto_test_contract(
-            production_profile,
-            kotodama_test_interface(&[private, halt]),
-        )
-        .expect_err("local test preparation must reject a production IVM profile");
+        let production_profile = kotodama_test_fixture_with_minor(&instructions, 1);
+        let test_profile_error =
+            prepare_koto_test_contract(production_profile, kotodama_test_sidecar(0, &instructions))
+                .expect_err("local test preparation must reject a production IVM profile");
         assert!(
             test_profile_error
                 .to_string()
                 .contains("expected generic IVM 1.0 Kotodama test harness")
         );
 
-        let mut wrong_return_interface = kotodama_test_interface(&[private, halt]);
-        wrong_return_interface.entrypoints[0].entry_pc = 0;
+        let mut wrong_return_interface = kotodama_test_sidecar(0, &[private, halt]);
+        wrong_return_interface.entrypoints[1].entry_pc = 0;
         let wrong_return = prepare_koto_test_contract(valid, wrong_return_interface)
             .expect_err("the compiler-owned interface must select the terminal HALT");
         assert!(
@@ -1733,44 +1747,60 @@ mod tests {
 
         let mut embedded_cntr = prepared_fixture(0).to_vec();
         embedded_cntr[5] = 0;
-        let cntr_error = prepare_koto_test_contract(
-            Arc::from(embedded_cntr),
-            kotodama_test_interface(&[private, halt]),
-        )
-        .expect_err("generic test harnesses must not embed a CNTR section");
+        let cntr_error =
+            prepare_koto_test_contract(Arc::from(embedded_cntr), kotodama_test_sidecar(0, &[halt]))
+                .expect_err("generic test harnesses must not embed a CNTR section");
         assert!(
             cntr_error
                 .to_string()
                 .contains("must not embed a CNTR section")
         );
 
-        let missing_terminal_halt = kotodama_test_fixture(&[private]);
-        let terminal_error =
-            prepare_koto_test_contract(missing_terminal_halt, kotodama_test_interface(&[private]))
-                .expect_err("test harness must end in the compiler-owned return HALT");
+        let missing_terminal_halt_instructions = [halt, private];
+        let missing_terminal_halt = kotodama_test_fixture(&missing_terminal_halt_instructions);
+        let terminal_error = prepare_koto_test_contract(
+            missing_terminal_halt,
+            kotodama_test_sidecar(0, &missing_terminal_halt_instructions),
+        )
+        .expect_err("test sidecar must select the compiler-owned terminal return HALT");
         assert!(
             terminal_error
                 .to_string()
                 .contains("must end in the compiler-owned return HALT")
         );
 
-        let adjacent =
-            kotodama_test_fixture(&[crate::encoding::wide::encode_syscallx(0x00FE_0006), halt]);
-        let adjacent_error = prepare_koto_test_contract(
-            adjacent,
-            kotodama_test_interface(&[crate::encoding::wide::encode_syscallx(0x00FE_0006), halt]),
-        )
-        .expect_err("adjacent private syscall numbers remain forbidden");
+        let adjacent_instructions = [
+            halt,
+            crate::encoding::wide::encode_syscallx(0x00FE_0006),
+            halt,
+        ];
+        let adjacent = kotodama_test_fixture(&adjacent_instructions);
+        let adjacent_error =
+            prepare_koto_test_contract(adjacent, kotodama_test_sidecar(0, &adjacent_instructions))
+                .expect_err("adjacent private syscall numbers remain forbidden");
         assert!(adjacent_error.to_string().contains("disallowed syscall"));
 
         let mut stale_abi = kotodama_test_fixture(&[halt]).to_vec();
         stale_abi[17] ^= 1;
         let stale_abi_error =
-            prepare_koto_test_contract(Arc::from(stale_abi), kotodama_test_interface(&[halt]))
+            prepare_koto_test_contract(Arc::from(stale_abi), kotodama_test_sidecar(0, &[halt]))
                 .expect_err("stale ABI hashes must fail before execution");
         assert!(stale_abi_error.to_string().contains("abi_hash"));
 
-        let mut stale_interface = kotodama_test_interface(&[halt]);
+        let reachable_private_instructions = [private, halt, halt];
+        let reachable_private = kotodama_test_fixture(&reachable_private_instructions);
+        let reachability_error = prepare_koto_test_contract(
+            reachable_private,
+            kotodama_test_sidecar(0, &reachable_private_instructions),
+        )
+        .expect_err("deployable entrypoints must not reach test-only syscalls");
+        assert!(
+            reachability_error
+                .to_string()
+                .contains("reaches a host-private Kotodama test syscall")
+        );
+
+        let mut stale_interface = kotodama_test_sidecar(0, &[halt]);
         stale_interface.abi_hash[0] ^= 1;
         let stale_interface_error =
             prepare_koto_test_contract(kotodama_test_fixture(&[halt]), stale_interface)

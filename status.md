@@ -2,6 +2,59 @@
 
 Last updated: 2026-07-13
 
+## 2026-07-13 ABI-19 JVM device-attestation registration closure
+
+- Added the standalone current `DeviceAttestationRegistration` and exact one-instruction
+  `RegisterOfflineDeviceAttestation` transaction path to both Java Android and Kotlin/JVM. The
+  implementation validates canonical KeyMint/App Attest profiles, challenge/report/evidence hashes,
+  app identity metadata, P-256 keys, sizes, lifetime, TTL/nonce, and exact Norito representation;
+  it does not restore the retired offline-note compatibility model or a protocol selector.
+- Added a Rust current-model fixture emitter plus Java and Kotlin exact registration/instruction
+  parity and adversarial tests. Both focused JVM suites pass. A Swift registration/challenge parity
+  test is checked in against the same Rust emitter; execution remains blocked before compilation by
+  the already-recorded missing `dist/NoritoBridge.xcframework` and makes no physical-device evidence
+  claim.
+
+## 2026-07-13 Kagemusha single-protocol bound convergence
+
+- Kept Kagemusha as the only offline-spend protocol at native bridge ABI 19 and
+  manifest V3. Runtime, wallet, readiness, and artifact-manifest surfaces carry
+  no product, proof-mode, or version selector; typed V2/V3 names remain internal
+  wire and artifact schemas only.
+- Converged the first-release bounds on exactly one transition input, at most 64
+  peer hops, independent branch depth 64, and at most 65 proof steps across the
+  strict model, Eq/Ep circuit domains, Torii readiness/OpenAPI source,
+  Rust/Swift/Python/Java/Kotlin clients, and the policy/parity gates. The peer
+  envelope ceiling is 9,211 raw bytes, which maps exactly to the 12 KiB text
+  transport ceiling; the validated depth-64/hop-64 fixture is 8,192 raw bytes.
+- Kept `KAGEMUSHA_RECURSIVE_SPEND_PROOF_BACKEND_AVAILABLE = false`. The exact
+  fail-closed gates remain the opposite-field Pasta-cycle loader, alternating
+  parity deferred verifier, authenticated release envelope, independent
+  cryptographic review, and physical-device performance evidence.
+- Source-seal validation remains blocked while other active writers overwrite
+  the same Torii proposal-route files; no release or deployment may use a mixed
+  `list/get` catalog with `query/resolve` routing or mounts.
+- Kept the Swift/native capability surface on its sole ABI-19 V3 spelling:
+  `connect_norito_kagemusha_recursive_spend_capabilities_v3` and
+  `KagemushaRecursiveSpendNativeCapabilitiesV3`. The SDK parity gate rejects
+  a V1 capability export or wire type instead of preserving an alias.
+- The current and versioned Torii OpenAPI JSON are byte-identical at SHA-256
+  `4a02895a66616b5ad045c9510be1690be2fb1f5c592ae7ff8d1749a31276e1ad`,
+  but their unsigned manifests and version index still describe the preceding
+  bytes. The maintained `xtask openapi --unsigned-manifest` regeneration was
+  launched but remains incomplete after the shared artifact lock and a long
+  rebuild; those provenance files stay a fail-closed release blocker until
+  that generator and the portal sync finish.
+- Production recursive-spend availability remains false. This closure does
+  not substitute for the missing fixed-key opposite-field Pasta recursion,
+  exact full-archive depth-64/hop-64 benchmark, cryptographic review, release
+  authentication, adversarial lifecycle, or physical-device evidence.
+- Validation passed the exact grouped data-model boundary regression, the
+  Kagemusha policy self-test and payload guard, five focused Python readiness
+  tests, Swift parser checks, and whitespace validation. The focused Core
+  MockProver target remains blocked before execution by the maintained dirty
+  tree's broader `Numeric`-to-`Quantity` lib-test migration errors; no backend
+  readiness claim depends on that unavailable result.
 ## 2026-07-13 Kotodama V1 security, numeric, and artifact closure
 
 - Kept the branded declaration surface as the language identity:
@@ -301741,7 +301794,7 @@ commands below record the historical implementation only.
   verifier profiles from public production allowlists across JavaScript
   source/dist, Python, Kotlin/JVM, Java Android, Swift, and C#.
 - Kept the audited confidential-transfer-v2 circuit label
-  `halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3` admitted, while
+  `halo2/pasta/anon-transfer-2x2-merkle16-poseidon-diversified` admitted, while
   hardening Rust production native Halo2/Pasta admission so normalized final
   profiles `anon-transfer-2x2`, `anon-transfer-2x2-merkle2`,
   `anon-transfer-2x2-merkle8`, and `anon-transfer-2x2-merkle16` remain
@@ -352670,7 +352723,7 @@ commands below record the historical implementation only.
   active transparent verifier: the chain instruction requires an asset-bound
   confidential transfer verifier and root hint, binds the submitted
   `OpenVerifyEnvelope` backend tag, literal
-  `halo2/pasta/ipa/confidential-transfer-2x2-merkle16-axiom-poseidon-v3` circuit id,
+  `halo2/pasta/ipa/anon-transfer-2x2-merkle16-poseidon-diversified` circuit id,
   schema, and verifier-key hash to that asset verifier, and chain-side transfer
   admission, record-backed compact-token proving, and final folded-token record
   verification all require verifier records in the canonical `offline_kagemusha`
@@ -372644,7 +372697,7 @@ commands below record the historical implementation only.
   active transparent verifier: the chain instruction requires an asset-bound
   confidential transfer verifier and root hint, binds the submitted
   `OpenVerifyEnvelope` backend tag, literal
-  `halo2/pasta/ipa/confidential-transfer-2x2-merkle16-axiom-poseidon-v3` circuit id,
+  `halo2/pasta/ipa/anon-transfer-2x2-merkle16-poseidon-diversified` circuit id,
   schema, and verifier-key hash to that asset verifier, and chain-side transfer
   admission, record-backed compact-token proving, and final folded-token record
   verification all require verifier records in the canonical `offline_kagemusha`

@@ -35528,7 +35528,7 @@ mod advert_tests {
             &expected,
             &auth.provider.account,
             iroha_primitives::numeric::Quantity::from_str("210.0")
-                .expect("drawdown amount numeric"),
+                .expect("drawdown amount quantity"),
             2,
         );
         let follow_up_key =
@@ -35769,7 +35769,7 @@ mod advert_tests {
             &expected,
             &auth.provider.account,
             iroha_primitives::numeric::Quantity::from_str("210.0")
-                .expect("drawdown amount numeric"),
+                .expect("drawdown amount quantity"),
             2,
         );
         let confirmation = appeal_finance_deposit_confirm_request(

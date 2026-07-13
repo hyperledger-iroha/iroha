@@ -1032,7 +1032,7 @@ fn redeem_funded_nexus_fee_capacity(
             }
             candidate_redeems.push((
                 redeem.request.bundle.statement.asset.clone(),
-                redeem.request.amount.public_quantity().into_numeric(),
+                redeem.request.amount.public_numeric(),
             ));
             continue;
         }
@@ -11715,7 +11715,7 @@ mod tests {
     ) -> iroha_data_model::isi::offline::RedeemKagemushaRecursiveV2 {
         use iroha_data_model::{
             offline::{
-                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V1,
+                KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3,
                 KagemushaRecursiveSpendArtifactBindingV3, KagemushaRecursiveSpendBranchClaimV2,
                 KagemushaRecursiveSpendBundleV2, KagemushaRecursiveSpendProofV2,
                 KagemushaRecursiveSpendPublicStatementV2, KagemushaRecursiveSpendRedeemRequestV2,
@@ -11777,7 +11777,7 @@ mod tests {
         let branch_claim = KagemushaRecursiveSpendBranchClaimV2::root(lineage_root)
             .expect("canonical fee-policy V2 root claim");
         let verifier_key_id =
-            VerifyingKeyId::new("halo2/ipa", KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V1);
+            VerifyingKeyId::new("halo2/ipa", KAGEMUSHA_RECURSIVE_SPEND_STEP_EP_CIRCUIT_ID_V3);
         let statement = KagemushaRecursiveSpendPublicStatementV2 {
             chain_id: chain_id.clone(),
             asset: asset.clone(),
@@ -13318,6 +13318,41 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_execution_skips_required_gas_asset_metadata() {
+        use std::time::Duration;
+
+        let chain: ChainId = "heartbeat-gas-admission".parse().unwrap();
+        let world = World::new();
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = query::store::LiveQueryStore::start_test();
+        let mut state = State::new_with_chain(world, kura, query_handle, chain.clone());
+        state.pipeline.gas.accepted_assets = vec!["xor#universal".to_owned()];
+
+        let tx_params = state.view().world().parameters().transaction();
+        let signer = checked_keypair_with_algorithm(Algorithm::Ed25519);
+        let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
+        let tx = crate::tx::build_heartbeat_transaction_with_time_source(
+            chain,
+            &signer,
+            &tx_params,
+            1,
+            &time_source,
+        );
+        let authority = tx.authority().clone();
+
+        let executor = super::Executor::default();
+        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(block_header);
+        let mut stx = block.transaction();
+        let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
+
+        executor
+            .execute_transaction(&mut stx, &authority, tx, &mut ivm_cache)
+            .expect("heartbeat should not require gas_asset_id metadata");
+        assert_eq!(stx.last_tx_gas_used, 0);
+    }
+
+    #[test]
     fn nexus_fee_lane_relay_burn_before_receipt_activation_uses_direct_fee_path() {
         let _guard = crate::sumeragi::status::nexus_fee_test_lock()
             .lock()
@@ -14712,6 +14747,80 @@ seiyaku GuardedValue {
         Grant::account_permission(entrypoint_permission, authority.clone())
             .execute(&authority, &mut state_tx)
             .expect("restore direct-call entrypoint permission");
+
+        let (rebound_program, rebound_manifest) = ivm::KotodamaCompiler::new()
+            .compile_source_with_manifest(
+                r#"
+seiyaku GuardedValueRebound {
+  kotoage fn write(int value) authorize("CanInvokeContractEntrypoint") {
+    ledger::account::set_detail(
+      account: context::authority(),
+      key: Name::parse("guarded_value"),
+      value: Json::parse("{\"authorized\":\"rebound\"}")
+    );
+  }
+}
+"#,
+            )
+            .expect("compile a fully valid rebound contract");
+        let rebound_code_hash = ivm::contract_code_hash(&rebound_program);
+        state_tx
+            .world
+            .contract_code
+            .insert(rebound_code_hash, rebound_program);
+        state_tx
+            .world
+            .contract_manifests
+            .insert(rebound_code_hash, rebound_manifest.signed(&ALICE_KEYPAIR));
+        state_tx
+            .world
+            .contract_instances
+            .insert(contract_address.clone(), rebound_code_hash);
+        ivm::reset_argument_record_decode_count();
+        let rebound = super::Executor::Initial
+            .execute_transaction(
+                &mut state_tx,
+                &authority,
+                transaction.clone(),
+                &mut ivm_cache,
+            )
+            .expect_err("a signed direct call must not cross a live code rebind");
+        assert!(
+            matches!(rebound, ValidationFail::NotPermitted(ref message)
+                if message.contains(&code_hash.to_string())
+                    && message.contains(&rebound_code_hash.to_string())),
+            "unexpected live-rebind error: {rebound}"
+        );
+        assert_eq!(
+            ivm::argument_record_decode_count(),
+            0,
+            "a live code rebind must be rejected before argument decoding"
+        );
+        assert_eq!(
+            state_tx
+                .world
+                .account(&authority)
+                .expect("authority account")
+                .metadata()
+                .get(&metadata_marker),
+            Some(&authorized_marker),
+            "a live code rebind must apply no queued contract effect"
+        );
+        state_tx
+            .world
+            .contract_instances
+            .insert(contract_address.clone(), code_hash);
+        state_tx
+            .world
+            .contract_code
+            .remove(rebound_code_hash)
+            .expect("remove rebound bytecode after restoring the original binding");
+        state_tx
+            .world
+            .contract_manifests
+            .remove(rebound_code_hash)
+            .expect("remove rebound manifest after restoring the original binding");
+
         state_tx
             .world
             .contract_instances

@@ -51,7 +51,7 @@ seiyaku ZkVoteAndUnshield {
         verify_and_submit_ballot(proof_env: env_ballot, submit: submit);
         // `context::authority()` is runtime data, so the inline builder sample uses a
         // compile-time recipient literal instead.
-        let recipient = AccountId::parse("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB", );
+        let recipient = AccountId::parse("sorauﾛ1NeﾄbMnvﾙtjﾊｶRLｼxﾏｴｺ3ｽpﾔﾚ5ｹ8qgﾛ82Hﾏ4Ncﾂﾓ9JH82H", );
         let unshield = crypto::zk::build_unshield(
             asset_definition: AssetDefinitionId::parse("6pEP9RjNoZ7beWkT3pLfKoM1dyfi"),
             destination: recipient,
