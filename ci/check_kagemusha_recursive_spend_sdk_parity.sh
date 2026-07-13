@@ -22,6 +22,7 @@ SWIFT_SOURCE_ROOT = Path("IrohaSwift/Sources/IrohaSwift")
 SWIFT_TEST_ROOT = Path("IrohaSwift/Tests/IrohaSwiftTests")
 SWIFT_PROTOCOL = SWIFT_SOURCE_ROOT / "KagemushaRecursiveSpendV2.swift"
 SWIFT_ARTIFACT_COORDINATOR = SWIFT_SOURCE_ROOT / "KagemushaArtifactCoordinator.swift"
+SWIFT_FINALITY_COORDINATOR = SWIFT_SOURCE_ROOT / "KagemushaOperationFinalityCoordinator.swift"
 SWIFT_CODECS = SWIFT_SOURCE_ROOT / "KagemushaRecursiveSpendV2Codecs.swift"
 SWIFT_NATIVE = SWIFT_SOURCE_ROOT / "KagemushaRecursiveSpendV2Native.swift"
 SWIFT_AMOUNT = SWIFT_SOURCE_ROOT / "KagemushaScaledAmount.swift"
@@ -35,6 +36,7 @@ SWIFT_TX_BUILDER = SWIFT_SOURCE_ROOT / "TxBuilder.swift"
 SWIFT_ATTESTATION = SWIFT_SOURCE_ROOT / "OfflineDeviceAttestation.swift"
 SWIFT_PROTOCOL_TESTS = SWIFT_TEST_ROOT / "KagemushaRecursiveSpendV2Tests.swift"
 SWIFT_ARTIFACT_COORDINATOR_TESTS = SWIFT_TEST_ROOT / "KagemushaArtifactCoordinatorTests.swift"
+SWIFT_FINALITY_COORDINATOR_TESTS = SWIFT_TEST_ROOT / "KagemushaOperationFinalityCoordinatorTests.swift"
 SWIFT_PACKAGE = Path("IrohaSwift/Package.swift")
 NATIVE_RUST = Path("crates/connect_norito_bridge/src/lib.rs")
 RUST_DATA_MODEL = Path("crates/iroha_data_model/src/offline/mod.rs")
@@ -44,6 +46,7 @@ NATIVE_UMBRELLA_HEADER = Path("crates/connect_norito_bridge/include/NoritoBridge
 REQUIRED_FILES = (
     SWIFT_PROTOCOL,
     SWIFT_ARTIFACT_COORDINATOR,
+    SWIFT_FINALITY_COORDINATOR,
     SWIFT_CODECS,
     SWIFT_NATIVE,
     SWIFT_AMOUNT,
@@ -57,6 +60,7 @@ REQUIRED_FILES = (
     SWIFT_ATTESTATION,
     SWIFT_PROTOCOL_TESTS,
     SWIFT_ARTIFACT_COORDINATOR_TESTS,
+    SWIFT_FINALITY_COORDINATOR_TESTS,
     SWIFT_PACKAGE,
     NATIVE_RUST,
     RUST_DATA_MODEL,
@@ -67,6 +71,7 @@ REQUIRED_FILES = (
 ALLOWED_SWIFT_OFFLINE_SOURCE_FILES = frozenset(
     (
         "KagemushaArtifactCoordinator.swift",
+        "KagemushaOperationFinalityCoordinator.swift",
         "KagemushaRecursiveSpendV2.swift",
         "KagemushaRecursiveSpendV2Codecs.swift",
         "KagemushaRecursiveSpendV2Native.swift",
@@ -83,6 +88,7 @@ ALLOWED_SWIFT_OFFLINE_SOURCE_FILES = frozenset(
 ALLOWED_SWIFT_OFFLINE_TEST_FILES = frozenset(
     (
         "KagemushaArtifactCoordinatorTests.swift",
+        "KagemushaOperationFinalityCoordinatorTests.swift",
         "KagemushaDeviceAttestationSignedTransactionTests.swift",
         "KagemushaDeviceAuthorityV2Tests.swift",
         "KagemushaDeviceAuthorityWireParityTests.swift",
@@ -136,11 +142,16 @@ ALLOWED_SWIFT_KAGEMUSHA_PUBLIC_TYPES = frozenset(
         "KagemushaOperationError",
         "KagemushaOperationErrorDetails",
         "KagemushaOperationErrorEnvelope",
+        "KagemushaOperationFinalityConfiguration",
+        "KagemushaOperationFinalityCoordinator",
+        "KagemushaOperationFinalityError",
+        "KagemushaOperationFinalityResolution",
         "KagemushaOperationKind",
         "KagemushaOperationReference",
         "KagemushaOperationResult",
         "KagemushaOperationState",
         "KagemushaOperationStatus",
+        "KagemushaOperationTerminalFailure",
         "KagemushaPeerPayload",
         "KagemushaPeerPayloadKind",
         "KagemushaPeerSendResult",
@@ -286,6 +297,7 @@ def check(texts: dict[Path, str]) -> None:
     swift_protocol = texts[SWIFT_PROTOCOL]
     swift_amount = texts[SWIFT_AMOUNT]
     swift_native = texts[SWIFT_NATIVE]
+    swift_finality = texts[SWIFT_FINALITY_COORDINATOR]
     swift_peer_transport = texts[SWIFT_PEER_TRANSPORT]
     swift_qr_stream = texts[SWIFT_QR_STREAM]
     swift_nfc = texts[SWIFT_NFC]
@@ -295,6 +307,7 @@ def check(texts: dict[Path, str]) -> None:
     swift_builder = texts[SWIFT_TX_BUILDER]
     swift_attestation = texts[SWIFT_ATTESTATION]
     swift_protocol_tests = texts[SWIFT_PROTOCOL_TESTS]
+    swift_finality_tests = texts[SWIFT_FINALITY_COORDINATOR_TESTS]
     swift_package = texts[SWIFT_PACKAGE]
     native_rust = texts[NATIVE_RUST]
     rust_data_model = texts[RUST_DATA_MODEL]
@@ -542,6 +555,30 @@ def check(texts: dict[Path, str]) -> None:
         )
     if re.search(r"base64", swift_models, re.I):
         raise CheckFailure("Swift direct Torii request models must carry canonical Norito bytes only")
+
+    for needle in (
+        "public enum KagemushaOperationFinalityCoordinator",
+        "public struct KagemushaOperationFinalityConfiguration",
+        "public struct KagemushaOperationFinalityResolution",
+        "public enum KagemushaOperationFinalityError",
+        "_ = try KagemushaToriiAPI.operationPath(operationId)",
+        "if statusResourceIsMissing(after: error)",
+        "else if statusFailureIsRetryable(error)",
+        "if maySubmit",
+        "state = try markSubmissionAttempt(state)",
+        "submissionMayHaveBeenAccepted(after: error)",
+        'rejectCode == "offline_topup_finality_proof_unavailable"',
+    ):
+        require(swift_finality, needle, "Swift status-first finality coordinator")
+    for needle in (
+        "testOnlyAuthoritative404AllowsDurableMarkerThenSubmission",
+        "testInitialTransientStatusFailureNeverAuthorizesSubmission",
+        "testAmbiguousSubmissionIsPolledWithoutSecondPost",
+        "testTransactionHashSubstitutionFailsBeforeSecondPersistence",
+        "testCancellationDuringAttemptPersistencePreventsPost",
+        "testAcceptancePersistenceErrorsAreNeverMisclassifiedAsTransportAmbiguity",
+    ):
+        require(swift_finality_tests, needle, "Swift finality adversarial regression")
 
     require(native_umbrella, '#include "connect_norito_bridge.h"', "native umbrella header")
 
