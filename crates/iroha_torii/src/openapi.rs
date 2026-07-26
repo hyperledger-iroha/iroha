@@ -3141,7 +3141,7 @@ fn contracts_paths() -> Map {
         Value::Object(json_post_operation(
             "Contracts",
             "Call a deployed contract.",
-            "Prepare or submit a contract entrypoint by canonical address or on-chain alias. Requests carry a typed fee_payment intent; retired fee_sponsor, gas_asset_id, and metadata gas_limit fields are rejected. SDK clients quote the exact prepared payload before signing.",
+            "Prepare or submit a contract entrypoint by canonical address or on-chain alias. Caller metadata is merged into and authenticated by the exact signed transaction; contract_* and validation_fee_* namespaces plus retired metadata fee controls are reserved and rejected on collision. Requests carry a typed fee_payment intent, and SDK clients quote the exact prepared payload before signing.",
             "#/components/schemas/ContractCallRequest",
             "#/components/schemas/JsonValue",
             Vec::new(),
@@ -26041,6 +26041,11 @@ fn openapi_schemas() -> Map {
                 "contract_alias": {"type": "string"},
                 "entrypoint": {"type": "string", "minLength": 1},
                 "payload": {"$ref": "#/components/schemas/JsonValue"},
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Caller metadata authenticated by the signed transaction. Keys in contract_* or validation_fee_* and retired fee metadata keys are reserved."
+                },
                 "creation_time_ms": {"type": "integer", "format": "uint64"},
                 "transaction_ttl_ms": {"type": "integer", "format": "uint64", "minimum": 1},
                 "fee_payment": {"$ref": "#/components/schemas/FeePaymentIntent"}

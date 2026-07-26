@@ -18091,6 +18091,7 @@ async fn submit_contract_call_request(
         contract_alias,
         entrypoint,
         payload,
+        metadata: caller_metadata,
         creation_time_ms,
         transaction_ttl_ms,
         fee_payment,
@@ -18138,7 +18139,7 @@ async fn submit_contract_call_request(
     let arguments = bound_signed_contract_arguments(arguments).map_err(conversion_error)?;
     let payload_digest_hex = contract_payload_digest_hex(normalized_payload.as_ref());
 
-    let metadata = build_contract_call_metadata(
+    let system_metadata = build_contract_call_metadata(
         &manifest,
         &contract_address,
         &code_hash,
@@ -18146,6 +18147,7 @@ async fn submit_contract_call_request(
         Some(resolved_entrypoint),
         normalized_payload.as_ref(),
     );
+    let metadata = merge_contract_call_metadata(caller_metadata, system_metadata)?;
 
     let creation_time_ms = creation_time_ms.unwrap_or_else(current_time_millis);
     let mut builder = dm::TransactionBuilder::new(
@@ -21238,6 +21240,48 @@ fn build_contract_call_metadata(
 }
 
 #[cfg(feature = "app_api")]
+const CONTRACT_CALL_RESERVED_METADATA_PREFIXES: &[&str] = &["contract_", "validation_fee_"];
+
+#[cfg(feature = "app_api")]
+const CONTRACT_CALL_RESERVED_METADATA_KEYS: &[&str] = &[
+    "fee_sponsor",
+    "fee_sponsor_account",
+    "gas_asset_id",
+    "gas_limit",
+];
+
+#[cfg(feature = "app_api")]
+fn is_reserved_contract_call_metadata_key(key: &str) -> bool {
+    CONTRACT_CALL_RESERVED_METADATA_KEYS.contains(&key)
+        || CONTRACT_CALL_RESERVED_METADATA_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+#[cfg(feature = "app_api")]
+fn merge_contract_call_metadata(
+    mut caller_metadata: Metadata,
+    system_metadata: Metadata,
+) -> Result<Metadata> {
+    for (key, _) in caller_metadata.iter() {
+        if is_reserved_contract_call_metadata_key(key.as_ref()) {
+            return Err(conversion_error(format!(
+                "contract call metadata key `{key}` is reserved"
+            )));
+        }
+    }
+    for (key, value) in system_metadata.iter() {
+        if caller_metadata.contains(key) {
+            return Err(conversion_error(format!(
+                "contract call metadata key `{key}` is reserved"
+            )));
+        }
+        caller_metadata.insert(key.clone(), value.clone());
+    }
+    Ok(caller_metadata)
+}
+
+#[cfg(feature = "app_api")]
 fn validate_app_api_fee_payment(
     fee_payment: &iroha_data_model::transaction::FeePaymentIntent,
     require_gas_limit: bool,
@@ -23920,6 +23964,67 @@ mod multisig_contract_call_tests {
     }
 
     #[test]
+    fn contract_call_metadata_merges_business_evidence_and_rejects_reserved_namespaces() {
+        let mut caller = Metadata::default();
+        caller.insert(
+            Name::from_str("boi_request_digest").expect("business metadata key"),
+            IrohaJson::new("ab".repeat(32)),
+        );
+        caller.insert(
+            Name::from_str("scenario_id").expect("business metadata key"),
+            IrohaJson::new("REGISTRATION-01"),
+        );
+        let mut system = Metadata::default();
+        system.insert(
+            Name::from_str("contract_address").expect("system metadata key"),
+            IrohaJson::new("canonical-address"),
+        );
+
+        let merged =
+            merge_contract_call_metadata(caller, system).expect("business metadata must merge");
+        let merged_json = metadata_to_json(&merged);
+        assert_eq!(
+            merged_json["boi_request_digest"].as_str(),
+            Some("abababababababababababababababababababababababababababababababab")
+        );
+        assert_eq!(merged_json["scenario_id"].as_str(), Some("REGISTRATION-01"));
+        assert_eq!(
+            merged_json["contract_address"].as_str(),
+            Some("canonical-address")
+        );
+
+        for reserved_key in [
+            "contract_address",
+            "contract_future_consensus_key",
+            "contract_batch_binding_v1",
+            "validation_fee_policy_hash",
+            "validation_fee_future_consensus_key",
+            "fee_sponsor",
+            "fee_sponsor_account",
+            "gas_asset_id",
+            "gas_limit",
+        ] {
+            let mut hostile = Metadata::default();
+            hostile.insert(
+                Name::from_str(reserved_key).expect("reserved metadata key"),
+                IrohaJson::new("attacker-controlled"),
+            );
+            let error = merge_contract_call_metadata(hostile, Metadata::default())
+                .expect_err("reserved metadata key must fail closed");
+            let Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                QueryExecutionFail::Conversion(message),
+            )) = error
+            else {
+                panic!("unexpected error for {reserved_key}: {error:?}");
+            };
+            assert!(
+                message.contains("is reserved"),
+                "unexpected error for {reserved_key}: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn multisig_propose_metadata_includes_normalized_memo() {
         assert_eq!(
             normalize_transaction_memo(Some("  QR invoice 42  ".to_owned())).as_deref(),
@@ -24696,6 +24801,7 @@ mod multisig_selector_tests {
         governance::CanEnactGovernance, smart_contract::CanRegisterSmartContractCode,
     };
     use iroha_primitives::const_vec::ConstVec;
+    use iroha_version::codec::DecodeVersioned;
 
     use super::*;
 
@@ -25909,6 +26015,15 @@ mod multisig_selector_tests {
             &authority_keypair,
             &contract_address,
         );
+        let mut caller_metadata = Metadata::default();
+        caller_metadata.insert(
+            Name::from_str("boi_request_digest").expect("business metadata key"),
+            IrohaJson::new("cd".repeat(32)),
+        );
+        caller_metadata.insert(
+            Name::from_str("scenario_id").expect("business metadata key"),
+            IrohaJson::new("PAYMENT-01"),
+        );
 
         let response = handle_post_contract_call(
             Arc::new("contract-call-address-target".parse().expect("chain id")),
@@ -25924,6 +26039,7 @@ mod multisig_selector_tests {
                 contract_alias: None,
                 entrypoint: "main".to_owned(),
                 payload: None,
+                metadata: caller_metadata,
                 creation_time_ms: Some(1_700_000_000_234),
                 transaction_ttl_ms: None,
                 fee_payment: iroha_data_model::transaction::FeePaymentIntent::authority(
@@ -25948,6 +26064,28 @@ mod multisig_selector_tests {
             Some(contract_address.as_ref())
         );
         assert!(payload["signing_message_b64"].as_str().is_some());
+        let scaffold_b64 = payload["transaction_scaffold_b64"]
+            .as_str()
+            .expect("versioned transaction scaffold");
+        let scaffold_bytes = base64::engine::general_purpose::STANDARD
+            .decode(scaffold_b64)
+            .expect("decode transaction scaffold");
+        let scaffold = SignedTransaction::decode_all_versioned(&scaffold_bytes)
+            .expect("decode exact versioned signed transaction");
+        let signed_metadata = metadata_to_json(scaffold.metadata());
+        assert_eq!(
+            signed_metadata["boi_request_digest"].as_str(),
+            Some("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+        );
+        assert_eq!(signed_metadata["scenario_id"].as_str(), Some("PAYMENT-01"));
+        assert_eq!(
+            signed_metadata["contract_address"].as_str(),
+            Some(contract_address.as_ref())
+        );
+        assert_eq!(
+            signed_metadata["contract_entrypoint"].as_str(),
+            Some("main")
+        );
     }
 
     #[tokio::test]
@@ -25968,6 +26106,7 @@ mod multisig_selector_tests {
                 contract_alias: None,
                 entrypoint: "main".to_owned(),
                 payload: None,
+                metadata: Metadata::default(),
                 creation_time_ms: Some(1_700_000_000_234),
                 transaction_ttl_ms: None,
                 fee_payment: iroha_data_model::transaction::FeePaymentIntent::authority(
@@ -26007,6 +26146,7 @@ mod multisig_selector_tests {
                 contract_alias: Some("boi-preauth-ret-01::is".parse().expect("contract alias")),
                 entrypoint: "main".to_owned(),
                 payload: None,
+                metadata: Metadata::default(),
                 creation_time_ms: Some(1_700_000_000_234),
                 transaction_ttl_ms: None,
                 fee_payment: iroha_data_model::transaction::FeePaymentIntent::authority(
@@ -31006,6 +31146,12 @@ pub struct ContractCallDto {
     /// Optional Norito JSON payload forwarded to the contract.
     #[norito(default)]
     pub payload: Option<IrohaJson>,
+    /// Optional caller metadata incorporated into the exact signed transaction payload.
+    ///
+    /// Contract and validation-fee namespaces, as well as retired metadata fee controls,
+    /// are consensus-owned and rejected on collision.
+    #[norito(default)]
+    pub metadata: iroha_data_model::metadata::Metadata,
     /// Optional fixed transaction creation timestamp used to keep detached-sign flows deterministic.
     #[norito(default)]
     pub creation_time_ms: Option<u64>,

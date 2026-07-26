@@ -105,6 +105,18 @@ _SCCP_MESSAGE_BUNDLE_NORITO_TYPE_NAME = "iroha_sccp::TairaSccpMessageProofV1"
 _SCCP_PROOF_REQUEST_NORITO_TYPE_NAME = (
     "iroha_sccp::SccpGroth16Bn254ProofRequestV1"
 )
+_CONTRACT_CALL_RESERVED_METADATA_PREFIXES = (
+    "contract_",
+    "validation_fee_",
+)
+_CONTRACT_CALL_RESERVED_METADATA_KEYS = frozenset(
+    {
+        "fee_sponsor",
+        "fee_sponsor_account",
+        "gas_asset_id",
+        "gas_limit",
+    }
+)
 
 
 BASE58_ALPHABET = tuple("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
@@ -14113,8 +14125,14 @@ class ToriiClient:
         contract_address: Optional[str] = None,
         contract_alias: Optional[str] = None,
         payload: Any = None,
+        metadata: Optional[Mapping[str, Any]] = None,
     ) -> ContractCallResponse:
-        """Invoke a deployed contract via ``POST /v1/contracts/call``."""
+        """Invoke a deployed contract via ``POST /v1/contracts/call``.
+
+        Caller metadata is incorporated into the exact transaction payload that
+        Torii signs. Consensus-owned contract, validation-fee, and retired
+        metadata fee controls are rejected before dispatch.
+        """
 
         request_payload: Dict[str, Any] = {
             "authority": self._require_non_empty_string(
@@ -14142,6 +14160,12 @@ class ToriiClient:
                 payload,
                 context="call_contract.payload",
             )
+        normalized_metadata = self._normalize_contract_call_metadata(
+            metadata,
+            context="call_contract.metadata",
+        )
+        if normalized_metadata is not None:
+            request_payload["metadata"] = normalized_metadata
         normalized_fee_payment = self._normalize_fee_payment_intent(
             fee_payment,
             context="call_contract.fee_payment",
@@ -17068,6 +17092,42 @@ class ToriiClient:
                 f"{context}.contract_alias",
             )
         }
+
+    @staticmethod
+    def _normalize_contract_call_metadata(
+        value: Optional[Mapping[str, Any]],
+        *,
+        context: str,
+    ) -> Optional[Dict[str, Any]]:
+        if value is None:
+            return None
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{context} must be an object")
+
+        normalized: Dict[str, Any] = {}
+        for raw_key, raw_value in value.items():
+            if not isinstance(raw_key, str):
+                raise TypeError(f"{context} keys must be strings")
+            key = raw_key
+            if (
+                not key
+                or unicodedata.normalize("NFC", key) != key
+                or any(char.isspace() for char in key)
+                or any(char in "@#$" for char in key)
+            ):
+                raise ValueError(f"{context} contains an invalid metadata key")
+            if key in _CONTRACT_CALL_RESERVED_METADATA_KEYS or key.startswith(
+                _CONTRACT_CALL_RESERVED_METADATA_PREFIXES
+            ):
+                raise ValueError(f"{context} key {key!r} is reserved")
+            try:
+                encoded = json.dumps(raw_value, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"{context}[{key!r}] must be strict JSON"
+                ) from exc
+            normalized[key] = json.loads(encoded)
+        return normalized
 
     @classmethod
     def _normalize_fee_payment_intent(
