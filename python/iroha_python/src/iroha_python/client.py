@@ -17210,6 +17210,7 @@ class ToriiClient(_BaseToriiClient):
         contract_address: Optional[str] = None,
         contract_alias: Optional[str] = None,
         payload: Any = None,
+        metadata: Optional[Mapping[str, Any]] = None,
         wait: bool = True,
         timeout_ms: Optional[int] = 120_000,
         interval: float = 1.0,
@@ -17217,7 +17218,11 @@ class ToriiClient(_BaseToriiClient):
         success_statuses: Optional[Iterable[str]] = None,
         failure_statuses: Optional[Iterable[str]] = None,
     ) -> Any:
-        """Call a contract and optionally wait for its submitted transaction."""
+        """Call a contract and optionally wait for its submitted transaction.
+
+        ``metadata`` is authenticated by the signed transaction; the transport
+        rejects consensus-owned contract and fee metadata namespaces.
+        """
 
         typed_response = self.call_contract(
             authority=authority,
@@ -17226,6 +17231,7 @@ class ToriiClient(_BaseToriiClient):
             contract_alias=contract_alias,
             entrypoint=entrypoint,
             payload=payload,
+            metadata=metadata,
             fee_payment=fee_payment,
         )
         if not wait:

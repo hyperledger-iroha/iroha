@@ -2002,6 +2002,10 @@ def test_call_contract_and_wait_posts_typed_request() -> None:
         contract_alias="contract::is",
         entrypoint="main",
         payload={"amount": 7},
+        metadata={
+            "boi_request_digest": "d" * 64,
+            "scenario_id": "PAYMENT-01",
+        },
         fee_payment=authority_fee_payment(charge_limits=[], gas_limit=5000),
         wait=True,
         timeout_ms=1000,
@@ -2011,6 +2015,10 @@ def test_call_contract_and_wait_posts_typed_request() -> None:
     assert result["terminal_kind"] == "Committed"
     call_payload = json.loads(session.calls[0]["data"].decode("utf-8"))
     assert call_payload["payload"] == {"amount": 7}
+    assert call_payload["metadata"] == {
+        "boi_request_digest": "d" * 64,
+        "scenario_id": "PAYMENT-01",
+    }
 
 
 def test_call_contract_and_wait_uses_embedded_pipeline_status_without_polling() -> None:

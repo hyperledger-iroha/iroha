@@ -2718,6 +2718,10 @@ def test_call_contract_posts_selector_payload_and_parses_response() -> None:
         contract_alias="router::universal",
         entrypoint="ping",
         payload={"value": 1, "labels": ["alpha"]},
+        metadata={
+            "boi_request_digest": "aa" * 32,
+            "scenario_id": "REGISTRATION-01",
+        },
         fee_payment=_authority_fee_payment(5000),
     )
 
@@ -2740,8 +2744,77 @@ def test_call_contract_posts_selector_payload_and_parses_response() -> None:
         "contract_alias": "router::universal",
         "entrypoint": "ping",
         "payload": {"value": 1, "labels": ["alpha"]},
+        "metadata": {
+            "boi_request_digest": "aa" * 32,
+            "scenario_id": "REGISTRATION-01",
+        },
         "fee_payment": _authority_fee_payment(5000),
     }
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    [
+        "contract_address",
+        "contract_future_consensus_key",
+        "contract_batch_binding_v1",
+        "validation_fee_policy_hash",
+        "validation_fee_future_consensus_key",
+        "fee_sponsor",
+        "fee_sponsor_account",
+        "gas_asset_id",
+        "gas_limit",
+    ],
+)
+def test_call_contract_rejects_reserved_metadata_before_dispatch(
+    reserved_key: str,
+) -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(ValueError, match="metadata.*reserved"):
+        client.call_contract(
+            authority=CANONICAL_OWNER,
+            private_key="00" * 32,
+            contract_alias="router::universal",
+            entrypoint="ping",
+            metadata={reserved_key: "attacker-controlled"},
+            fee_payment=_authority_fee_payment(1),
+        )
+
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    ("metadata", "error"),
+    [
+        ([("scenario_id", "REG-01")], TypeError),
+        ({7: "not-a-name"}, TypeError),
+        ({"bad key": "whitespace"}, ValueError),
+        ({"bad@key": "reserved-name-character"}, ValueError),
+        ({"e\u0301vidence": "non-canonical-unicode"}, ValueError),
+        ({"risk_score": float("nan")}, RuntimeError),
+        ({"evidence": object()}, RuntimeError),
+    ],
+)
+def test_call_contract_rejects_noncanonical_or_non_json_metadata_before_dispatch(
+    metadata: Any,
+    error: type[Exception],
+) -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(error):
+        client.call_contract(
+            authority=CANONICAL_OWNER,
+            private_key="00" * 32,
+            contract_alias="router::universal",
+            entrypoint="ping",
+            metadata=metadata,
+            fee_payment=_authority_fee_payment(1),
+        )
+
+    assert session.calls == []
 
 
 def test_call_contract_preserves_shared_rust_argument_record_fixture() -> None:
