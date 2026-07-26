@@ -3195,8 +3195,8 @@ fn contracts_paths() -> Map {
         Value::Object(json_get_operation(
             "Contracts",
             "Read smart contract state.",
-            "Read smart contract state by exact path, path list, or prefix.",
-            "#/components/schemas/JsonValue",
+            "Read smart contract state by exact path, path list, or prefix. Contract-scoped responses include the consensus-certified subject, active code hash, ABI hash, and sorted public entrypoints; incomplete or inconsistent identity fails closed.",
+            "#/components/schemas/ContractStateResponse",
             vec![
                 string_query_param(
                     "contract_address",
@@ -3218,6 +3218,10 @@ fn contracts_paths() -> Map {
                     "limit",
                     "Prefix query limit (default 1000, max 10_000).",
                     Some("uint64"),
+                ),
+                string_query_param(
+                    "decode",
+                    "Optional decoded output mode. Supported value: json.",
                 ),
             ],
         )),
@@ -18032,6 +18036,96 @@ fn insert_sorafs_pin_manifest_readback_schemas(schemas: &mut Map) {
     );
 }
 
+fn contract_state_schemas() -> Map {
+    let mut schemas = Map::new();
+    schemas.insert(
+        "ContractStateEntry".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["path", "found"],
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "found": { "type": "boolean" },
+                "value_b64": {
+                    "type": "string",
+                    "format": "byte",
+                    "description": "Base64-encoded persisted value when requested and present."
+                },
+                "value_len": { "type": "integer", "format": "uint64" },
+                "value_json": { "$ref": "#/components/schemas/JsonValue" }
+            }
+        }),
+    );
+    schemas.insert(
+        "ContractStateResponse".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": [
+                "contract_subject_account",
+                "code_hash_hex",
+                "abi_hash_hex",
+                "public_entrypoints",
+                "entries",
+                "offset",
+                "limit"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "contract_address": { "type": "string" },
+                "contract_alias": { "type": "string" },
+                "contract_subject_account": {
+                    "oneOf": [
+                        {
+                            "type": "string",
+                            "description": "Consensus-persisted deterministic non-signing authority for the exact contract address."
+                        },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; null only for unscoped global state reads."
+                },
+                "code_hash_hex": {
+                    "oneOf": [
+                        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; exact active bytecode hash."
+                },
+                "abi_hash_hex": {
+                    "oneOf": [
+                        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; exact ABI hash committed by the active manifest."
+                },
+                "public_entrypoints": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,127}$"
+                    },
+                    "description": "Lexicographically sorted Kotoage and View entrypoint names from the authenticated active manifest."
+                },
+                "path": { "type": "string" },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prefix": { "type": "string" },
+                "entries": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ContractStateEntry" }
+                },
+                "offset": { "type": "integer", "format": "uint64" },
+                "limit": { "type": "integer", "format": "uint64" },
+                "next_offset": { "type": "integer", "format": "uint64" }
+            }
+        }),
+    );
+    schemas
+}
+
 fn openapi_schemas() -> Map {
     let max_sumeragi_validators =
         u64::try_from(iroha_data_model::block::consensus_v2::MAX_VALIDATORS_PER_HEIGHT)
@@ -18041,6 +18135,7 @@ fn openapi_schemas() -> Map {
             .expect("Sumeragi Commit quorum-group bound must fit in an OpenAPI uint64");
     let mut schemas = Map::new();
     schemas.extend(sccp_schemas());
+    schemas.extend(contract_state_schemas());
     bridge_finality_schemas(&mut schemas);
     validation_fee_schemas(&mut schemas);
     subscription_schemas(&mut schemas);
@@ -36538,6 +36633,107 @@ mod tests {
                 "POST {path} authorization response contract"
             );
         }
+    }
+
+    #[test]
+    fn contract_state_openapi_exposes_certified_contract_identity() {
+        let paths = contracts_paths();
+        let operation = paths
+            .get("/v1/contracts/state")
+            .and_then(Value::as_object)
+            .and_then(|path| path.get("get"))
+            .and_then(Value::as_object)
+            .expect("contract state GET operation");
+        assert_eq!(
+            operation_response_schema_ref(operation, "200", "/v1/contracts/state"),
+            "#/components/schemas/ContractStateResponse"
+        );
+
+        let parameters = operation
+            .get("parameters")
+            .and_then(Value::as_array)
+            .expect("contract state query parameters");
+        assert!(
+            parameters.iter().any(|parameter| {
+                parameter
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name == "decode")
+            }),
+            "the documented query surface must include decoded state mode"
+        );
+
+        let schemas = contract_state_schemas();
+        let response = schemas
+            .get("ContractStateResponse")
+            .and_then(Value::as_object)
+            .expect("contract state response schema");
+        assert_eq!(
+            response.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        let required = response
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("required contract state response fields")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            required,
+            [
+                "contract_subject_account",
+                "code_hash_hex",
+                "abi_hash_hex",
+                "public_entrypoints",
+                "entries",
+                "offset",
+                "limit",
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        let properties = response
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("contract state response properties");
+        for field in ["contract_subject_account", "code_hash_hex", "abi_hash_hex"] {
+            let variants = properties
+                .get(field)
+                .and_then(|schema| schema.get("oneOf"))
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("{field} nullable exact-value schema"));
+            assert_eq!(variants.len(), 2, "{field} string-or-null variants");
+            assert_eq!(
+                variants[1].get("type").and_then(Value::as_str),
+                Some("null")
+            );
+        }
+        let public_entrypoints = properties
+            .get("public_entrypoints")
+            .and_then(Value::as_object)
+            .expect("public entrypoint schema");
+        assert_eq!(
+            public_entrypoints.get("uniqueItems"),
+            Some(&Value::Bool(true))
+        );
+
+        let entry = schemas
+            .get("ContractStateEntry")
+            .and_then(Value::as_object)
+            .expect("contract state entry schema");
+        assert_eq!(entry.get("additionalProperties"), Some(&Value::Bool(false)));
+        assert_eq!(
+            entry
+                .get("required")
+                .and_then(Value::as_array)
+                .expect("required contract state entry fields")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<BTreeSet<_>>(),
+            ["path", "found"].into_iter().collect()
+        );
     }
 
     #[test]
