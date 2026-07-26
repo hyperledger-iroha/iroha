@@ -9,6 +9,8 @@ pub mod asset_transfer_capability;
 pub mod block;
 /// Content lane instruction handlers.
 pub mod content;
+/// Contract-only bounded asset-transfer mandate handlers.
+pub mod contract_asset_transfer_mandate;
 /// DeFi-native instruction handlers.
 pub mod defi;
 pub mod domain;
@@ -171,6 +173,9 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::RegisterAssetTransferCapabilityV1>,
     dispatch_instruction::<iroha_data_model::isi::RevokeAssetTransferCapabilityV1>,
     dispatch_instruction::<iroha_data_model::isi::ExecuteAssetTransferCapabilityV1>,
+    dispatch_instruction::<iroha_data_model::isi::RegisterContractAssetTransferMandateV1>,
+    dispatch_instruction::<iroha_data_model::isi::RevokeContractAssetTransferMandateV1>,
+    dispatch_instruction::<iroha_data_model::isi::ExecuteContractAssetTransferMandateV1>,
     dispatch_instruction::<iroha_data_model::isi::repo::RepoInstructionBox>,
     dispatch_instruction::<iroha_data_model::isi::repo::RepoIsi>,
     dispatch_instruction::<iroha_data_model::isi::repo::ReverseRepoIsi>,

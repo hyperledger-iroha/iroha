@@ -69,6 +69,9 @@ use iroha_data_model::{
         VALIDATOR_SET_HASH_VERSION_V1, ValidatorSetCheckpoint,
     },
     content::{ContentBundleId, ContentBundleRecord, ContentChunk},
+    contract_asset_transfer_mandate::{
+        ContractAssetTransferMandateIdV1, ContractAssetTransferMandateV1,
+    },
     da::{
         commitment::{DaCommitmentKey, DaCommitmentLocation, DaCommitmentRecord},
         pin_intent::DaPinIntentWithLocation,
@@ -627,6 +630,7 @@ macro_rules! build_world_block {
             asset_transfer_capabilities_by_status: $state
                 .asset_transfer_capabilities_by_status
                 .$method(),
+            contract_asset_transfer_mandates: $state.contract_asset_transfer_mandates.$method(),
             anonymous_asset_escrows: $state.anonymous_asset_escrows.$method(),
             anonymous_asset_escrows_by_seller: $state.anonymous_asset_escrows_by_seller.$method(),
             anonymous_asset_escrows_by_buyer: $state.anonymous_asset_escrows_by_buyer.$method(),
@@ -874,6 +878,7 @@ macro_rules! build_world_transaction {
             asset_transfer_capabilities_by_status: $state
                 .asset_transfer_capabilities_by_status
                 .transaction(),
+            contract_asset_transfer_mandates: $state.contract_asset_transfer_mandates.transaction(),
             anonymous_asset_escrows: $state.anonymous_asset_escrows.transaction(),
             anonymous_asset_escrows_by_seller: $state
                 .anonymous_asset_escrows_by_seller
@@ -3797,6 +3802,9 @@ pub struct World {
     #[norito(skip)]
     pub(crate) asset_transfer_capabilities_by_status:
         Storage<AssetTransferCapabilityStatusV1, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Contract-only transfer mandates keyed by their immutable intent-derived id.
+    pub(crate) contract_asset_transfer_mandates:
+        Storage<ContractAssetTransferMandateIdV1, ContractAssetTransferMandateV1>,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows: Storage<EscrowId, AnonymousAssetEscrowRecord>,
     /// Native anonymous asset escrows grouped by seller account.
@@ -4401,6 +4409,9 @@ pub struct WorldBlock<'world> {
         AssetTransferCapabilityStatusV1,
         BTreeSet<AssetTransferCapabilityIdV1>,
     >,
+    /// Contract-only transfer mandates.
+    pub(crate) contract_asset_transfer_mandates:
+        StorageBlock<'world, ContractAssetTransferMandateIdV1, ContractAssetTransferMandateV1>,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows: StorageBlock<'world, EscrowId, AnonymousAssetEscrowRecord>,
     /// Native anonymous asset escrows grouped by seller account.
@@ -5130,6 +5141,7 @@ impl<'world> WorldBlock<'world> {
             asset_transfer_capabilities_by_delegate,
             asset_transfer_capabilities_by_source,
             asset_transfer_capabilities_by_status,
+            contract_asset_transfer_mandates,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller,
             anonymous_asset_escrows_by_buyer,
@@ -5474,6 +5486,13 @@ pub struct WorldTransaction<'block, 'world> {
         'world,
         AssetTransferCapabilityStatusV1,
         BTreeSet<AssetTransferCapabilityIdV1>,
+    >,
+    /// Contract-only transfer mandates.
+    pub(crate) contract_asset_transfer_mandates: StorageTransaction<
+        'block,
+        'world,
+        ContractAssetTransferMandateIdV1,
+        ContractAssetTransferMandateV1,
     >,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows:
@@ -7193,6 +7212,9 @@ pub struct WorldView<'world> {
     /// Capability ids grouped by lifecycle status.
     pub(crate) asset_transfer_capabilities_by_status:
         StorageView<'world, AssetTransferCapabilityStatusV1, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Contract-only transfer mandates.
+    pub(crate) contract_asset_transfer_mandates:
+        StorageView<'world, ContractAssetTransferMandateIdV1, ContractAssetTransferMandateV1>,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows: StorageView<'world, EscrowId, AnonymousAssetEscrowRecord>,
     /// Native anonymous asset escrows grouped by seller account.
@@ -18527,6 +18549,9 @@ impl World {
         world
             .rebuild_asset_transfer_capability_indexes()
             .expect("invalid asset transfer capability state in world constructor");
+        world
+            .validate_contract_asset_transfer_mandates()
+            .expect("invalid contract asset-transfer mandate state in world constructor");
         world.rebuild_repo_agreement_indexes();
         world.rebuild_proof_status_index();
         world
@@ -19140,6 +19165,67 @@ impl World {
         Ok(())
     }
 
+    fn validate_contract_asset_transfer_mandates(&self) -> Result<(), String> {
+        let accounts = self.accounts.view();
+        let definitions = self.asset_definitions.view();
+        let contract_bindings = self.contract_subject_bindings.view();
+
+        for (mandate_id, record) in self.contract_asset_transfer_mandates.view().iter() {
+            record.validate().map_err(|error| {
+                format!(
+                    "contract asset-transfer mandate {:?} is invalid: {error}",
+                    mandate_id.as_hash()
+                )
+            })?;
+            if mandate_id != &record.id {
+                return Err(format!(
+                    "contract asset-transfer mandate map key {:?} does not match record id {:?}",
+                    mandate_id.as_hash(),
+                    record.id.as_hash()
+                ));
+            }
+            if accounts.get(&record.grantor).is_none() {
+                return Err(format!(
+                    "contract asset-transfer mandate {:?} references missing grantor account {}",
+                    mandate_id.as_hash(),
+                    record.grantor
+                ));
+            }
+            for destination in &record.allowed_destinations {
+                if accounts.get(destination).is_none() {
+                    return Err(format!(
+                        "contract asset-transfer mandate {:?} references missing destination account {destination}",
+                        mandate_id.as_hash()
+                    ));
+                }
+            }
+            if definitions.get(record.source.definition()).is_none() {
+                return Err(format!(
+                    "contract asset-transfer mandate {:?} references missing definition {}",
+                    mandate_id.as_hash(),
+                    record.source.definition()
+                ));
+            }
+            let scope = &record.contract_scope;
+            let binding = contract_bindings
+                .get(&scope.contract_address)
+                .ok_or_else(|| {
+                    format!(
+                        "contract asset-transfer mandate {:?} references unknown contract address {}",
+                        mandate_id.as_hash(),
+                        scope.contract_address
+                    )
+                })?;
+            if binding.subject != scope.contract_address.subject_id() {
+                return Err(format!(
+                    "contract asset-transfer mandate {:?} contract scope has a non-canonical subject binding",
+                    mandate_id.as_hash()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn rebuild_repo_agreement_indexes(&mut self) {
         let mut by_initiator = BTreeMap::<AccountId, BTreeSet<RepoAgreementId>>::new();
         let mut by_counterparty = BTreeMap::<AccountId, BTreeSet<RepoAgreementId>>::new();
@@ -19368,6 +19454,7 @@ impl World {
             asset_transfer_capabilities_by_status: self
                 .asset_transfer_capabilities_by_status
                 .view(),
+            contract_asset_transfer_mandates: self.contract_asset_transfer_mandates.view(),
             anonymous_asset_escrows: self.anonymous_asset_escrows.view(),
             anonymous_asset_escrows_by_seller: self.anonymous_asset_escrows_by_seller.view(),
             anonymous_asset_escrows_by_buyer: self.anonymous_asset_escrows_by_buyer.view(),
@@ -19882,6 +19969,10 @@ pub trait WorldReadOnly {
     fn asset_transfer_capabilities_by_status(
         &self,
     ) -> &impl StorageReadOnly<AssetTransferCapabilityStatusV1, BTreeSet<AssetTransferCapabilityIdV1>>;
+    /// Contract-only transfer mandate records.
+    fn contract_asset_transfer_mandates(
+        &self,
+    ) -> &impl StorageReadOnly<ContractAssetTransferMandateIdV1, ContractAssetTransferMandateV1>;
     /// Native anonymous asset escrow records keyed by escrow identifier.
     fn anonymous_asset_escrows(
         &self,
@@ -21438,6 +21529,14 @@ macro_rules! impl_world_ro {
             > {
                 &self.asset_transfer_capabilities_by_status
             }
+            fn contract_asset_transfer_mandates(
+                &self,
+            ) -> &impl StorageReadOnly<
+                ContractAssetTransferMandateIdV1,
+                ContractAssetTransferMandateV1,
+            > {
+                &self.contract_asset_transfer_mandates
+            }
             fn anonymous_asset_escrows(
                 &self,
             ) -> &impl StorageReadOnly<EscrowId, AnonymousAssetEscrowRecord> {
@@ -22220,6 +22319,7 @@ impl<'world> WorldBlock<'world> {
             asset_transfer_capabilities_by_delegate,
             asset_transfer_capabilities_by_source,
             asset_transfer_capabilities_by_status,
+            contract_asset_transfer_mandates,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller,
             anonymous_asset_escrows_by_buyer,
@@ -22494,6 +22594,7 @@ impl<'world> WorldBlock<'world> {
         asset_transfer_capabilities_by_delegate.commit();
         asset_transfer_capabilities_by_source.commit();
         asset_transfer_capabilities_by_status.commit();
+        contract_asset_transfer_mandates.commit();
         anonymous_asset_escrows.commit();
         anonymous_asset_escrows_by_seller.commit();
         anonymous_asset_escrows_by_buyer.commit();
@@ -23620,6 +23721,7 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
             asset_transfer_capabilities_by_delegate,
             asset_transfer_capabilities_by_source,
             asset_transfer_capabilities_by_status,
+            contract_asset_transfer_mandates,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller,
             anonymous_asset_escrows_by_buyer,
@@ -23873,6 +23975,7 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         asset_transfer_capabilities_by_delegate.apply();
         asset_transfer_capabilities_by_source.apply();
         asset_transfer_capabilities_by_status.apply();
+        contract_asset_transfer_mandates.apply();
         anonymous_asset_escrows.apply();
         anonymous_asset_escrows_by_seller.apply();
         anonymous_asset_escrows_by_buyer.apply();
@@ -65060,6 +65163,8 @@ pub(crate) mod deserialize {
         let asset_escrows = take_optional_default(&mut map, "asset_escrows")?;
         let asset_transfer_capabilities =
             take_optional_default(&mut map, "asset_transfer_capabilities")?;
+        let contract_asset_transfer_mandates =
+            take_optional_default(&mut map, "contract_asset_transfer_mandates")?;
         let anonymous_asset_escrows = take_optional_default(&mut map, "anonymous_asset_escrows")?;
         let vpn_leases = take_optional_default(&mut map, "vpn_leases")?;
         let merge_hint_roots: Cell<Vec<Hash>> =
@@ -65137,6 +65242,7 @@ pub(crate) mod deserialize {
             asset_transfer_capabilities_by_delegate: Storage::default(),
             asset_transfer_capabilities_by_source: Storage::default(),
             asset_transfer_capabilities_by_status: Storage::default(),
+            contract_asset_transfer_mandates,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller: Storage::default(),
             anonymous_asset_escrows_by_buyer: Storage::default(),
@@ -65338,6 +65444,12 @@ pub(crate) mod deserialize {
             .rebuild_asset_transfer_capability_indexes()
             .map_err(|message| json::Error::InvalidField {
                 field: "asset_transfer_capabilities".into(),
+                message,
+            })?;
+        world
+            .validate_contract_asset_transfer_mandates()
+            .map_err(|message| json::Error::InvalidField {
+                field: "contract_asset_transfer_mandates".into(),
                 message,
             })?;
         world.rebuild_repo_agreement_indexes();

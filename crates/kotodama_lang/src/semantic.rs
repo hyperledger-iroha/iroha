@@ -8428,6 +8428,32 @@ fn analyze_surface_builtin_call(
                 ty: Type::Unit,
             })
         }
+        Builtin::ExecuteContractAssetTransferMandate => {
+            if arg_typed.len() != 8
+                || !(arg_typed[0].ty == Type::Bytes
+                    && arg_typed[1].ty == Type::AccountId
+                    && arg_typed[2].ty == Type::AssetDefinitionId
+                    && arg_typed[3].ty == Type::DataSpaceId
+                    && arg_typed[4].ty == Type::AccountId
+                    && arg_typed[5].ty == Type::Quantity
+                    && arg_typed[6].ty == Type::Bytes
+                    && arg_typed[7].ty == Type::Int)
+            {
+                return Err(SemanticError {
+                    code: "K2003",
+                    message:
+                        "ledger::asset::mandate::execute expects (bytes, AccountId, AssetDefinitionId, DataSpaceId, AccountId, quantity, bytes, int)"
+                            .into(),
+                });
+            }
+            Ok(TypedExpr {
+                expr: ExprKind::Call {
+                    name: builtin.name().to_string(),
+                    args: arg_typed,
+                },
+                ty: Type::Unit,
+            })
+        }
         Builtin::SetAssetTransferFreeze => {
             if arg_typed.len() != 3
                 || !(arg_typed[0].ty == Type::AccountId

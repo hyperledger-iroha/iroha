@@ -7566,6 +7566,128 @@ fn apply() {
     }
 
     #[test]
+    fn contract_asset_transfer_mandate_builtin_emits_exact_syscall() {
+        let compiler = test_mode_compiler();
+        let bytes = compiler
+            .compile_source(
+                r#"
+seiyaku CompilerFixture {
+kotoage fn execute(
+  bytes mandate_id,
+  AccountId source,
+  AssetDefinitionId asset_definition,
+  DataSpaceId dataspace,
+  AccountId destination,
+  quantity amount,
+  bytes evidence_digest,
+  int expected_revision
+) authorize("ExecuteMandate") {
+  ledger::asset::mandate::execute(
+    mandate_id: mandate_id,
+    source: source,
+    asset_definition: asset_definition,
+    dataspace: dataspace,
+    destination: destination,
+    amount: amount,
+    evidence_digest: evidence_digest,
+    expected_revision: expected_revision
+  );
+}
+}
+"#,
+            )
+            .expect("compile typed contract asset-transfer mandate execution");
+        let parsed = ProgramMetadata::parse(&bytes).expect("parse metadata");
+        let code = &bytes[parsed.code_offset..];
+        let syscall = ivm_abi::syscalls::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE;
+        let needle = encoding::wide::encode_sys(
+            instruction::wide::system::SCALL,
+            u8::try_from(syscall).expect("mandate syscall fits imm8"),
+        )
+        .to_le_bytes();
+        assert!(
+            code.windows(needle.len()).any(|window| window == needle),
+            "expected EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE syscall"
+        );
+        let revision_conversion =
+            encoding::wide::encode_syscallx(ivm_abi::syscalls::SYSCALL_INT_TRY_TO_U64)
+                .to_le_bytes();
+        assert!(
+            code.windows(revision_conversion.len())
+                .any(|window| window == revision_conversion),
+            "expected exact int-to-u64 conversion for revision register r17"
+        );
+    }
+
+    #[test]
+    fn contract_asset_transfer_mandate_builtin_rejects_wrong_types_and_arity() {
+        for (source, expected_error) in [
+            (
+                r#"
+seiyaku CompilerFixture {
+fn execute(
+  bytes mandate_id,
+  AccountId source,
+  AssetDefinitionId asset_definition,
+  DataSpaceId dataspace,
+  AccountId destination,
+  quantity amount,
+  bytes evidence_digest
+) {
+  ledger::asset::mandate::execute(
+    mandate_id: mandate_id,
+    source: source,
+    asset_definition: asset_definition,
+    dataspace: dataspace,
+    destination: destination,
+    amount: amount,
+    evidence_digest: evidence_digest
+  );
+}
+}
+"#,
+                "missing required argument `expected_revision`",
+            ),
+            (
+                r#"
+seiyaku CompilerFixture {
+fn execute(
+  bytes mandate_id,
+  AccountId source,
+  AssetDefinitionId asset_definition,
+  DataSpaceId dataspace,
+  AccountId destination,
+  quantity amount,
+  bytes evidence_digest
+) {
+  ledger::asset::mandate::execute(
+    mandate_id: mandate_id,
+    source: source,
+    asset_definition: asset_definition,
+    dataspace: dataspace,
+    destination: destination,
+    amount: amount,
+    evidence_digest: evidence_digest,
+    expected_revision: false
+  );
+}
+}
+"#,
+                "ledger::asset::mandate::execute expects (bytes, AccountId, AssetDefinitionId, DataSpaceId, AccountId, quantity, bytes, int)",
+            ),
+        ] {
+            let parsed = parse(source).expect("parse invalid mandate call");
+            let error =
+                analyze(&parsed).expect_err("semantic analysis must reject invalid mandate call");
+            assert!(
+                error.message.contains(expected_error),
+                "unexpected semantic error: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
     fn create_nfts_for_all_users_builtin_emits_syscall() {
         let compiler = test_mode_compiler();
         let bytes = compiler
@@ -18072,30 +18194,12 @@ impl Compiler {
                             syscall,
                             args,
                         } => {
-                            for (idx, arg) in args.iter().enumerate() {
-                                let target = 10u8.checked_add(idx as u8).ok_or_else(|| {
-                                    i18n::translate(
-                                        self.lang,
-                                        Message::SemanticError(
-                                            "direct helper syscall has too many arguments",
-                                        ),
-                                    )
-                                })?;
-                                if let Some(kind) = dataref_kind_map.get(&(func_idx, *arg)).copied()
-                                    && let Some(lit) = string_map.get(&(func_idx, *arg)).cloned()
-                                {
-                                    let key = data_key_for_pointer(kind, &lit);
-                                    emit_literal_load(&mut code, &fixups, target, key);
-                                } else {
-                                    let scratch = if target == scratch1 {
-                                        scratch2
-                                    } else {
-                                        scratch1
-                                    };
-                                    let r = src_reg(arg, scratch, &mut code)?;
-                                    push_word(&mut code, encode_addi(target, r, 0)?);
-                                }
-                            }
+                            // Treat the syscall ABI assignment as a parallel
+                            // move. Function arguments are commonly allocated
+                            // in r10+, so assigning sequentially could clobber
+                            // a later argument when the allocator permutes
+                            // those registers.
+                            emit_values_to_abi_registers(args, &mut code)?;
                             push_syscall(&mut code, *syscall);
                             let (rd, spilled, imm) = dst_reg(dest);
                             push_word(&mut code, encode_addi(rd, 10, 0)?);

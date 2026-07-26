@@ -14,6 +14,7 @@ use super::EventFilter;
 pub use crate::Registered;
 use crate::prelude::*;
 pub mod asset_transfer_capability;
+pub mod contract_asset_transfer_mandate;
 pub mod escrow;
 mod events;
 mod filters;

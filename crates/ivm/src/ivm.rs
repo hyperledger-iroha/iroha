@@ -219,12 +219,17 @@ const SYSCALL_ARGS_2: &[usize] = &[10, 11];
 const SYSCALL_ARGS_3: &[usize] = &[10, 11, 12];
 const SYSCALL_ARGS_4: &[usize] = &[10, 11, 12, 13];
 const SYSCALL_ARGS_5: &[usize] = &[10, 11, 12, 13, 14];
+#[allow(dead_code)]
+const SYSCALL_ARGS_6: &[usize] = &[10, 11, 12, 13, 14, 15];
+#[allow(dead_code)]
+const SYSCALL_ARGS_7: &[usize] = &[10, 11, 12, 13, 14, 15, 16];
+const SYSCALL_ARGS_8: &[usize] = &[10, 11, 12, 13, 14, 15, 16, 17];
 
 #[derive(Clone, Copy, Debug, Default)]
 struct SavedSyscallOutputRegisters {
-    registers: [usize; 5],
-    values: [u64; 5],
-    private: [bool; 5],
+    registers: [usize; 8],
+    values: [u64; 8],
+    private: [bool; 8],
     len: usize,
 }
 
@@ -8670,6 +8675,9 @@ mod tests {
                 3 => SYSCALL_ARGS_3,
                 4 => SYSCALL_ARGS_4,
                 5 => SYSCALL_ARGS_5,
+                6 => SYSCALL_ARGS_6,
+                7 => SYSCALL_ARGS_7,
+                8 => SYSCALL_ARGS_8,
                 _ => panic!("unsupported ABI argument count {documented}"),
             };
             assert_eq!(
@@ -8704,12 +8712,12 @@ mod tests {
             );
         }
 
-        for register in 10..=14 {
+        for register in 10..=17 {
             vm.registers.set_tag(register, true);
         }
         vm.finalize_syscall_output_privacy(0x00ff_fffe)
             .expect("unknown syscall has no declared public outputs");
-        for register in 10..=14 {
+        for register in 10..=17 {
             assert!(
                 vm.registers.tag(register),
                 "unknown syscall declassified undocumented r{register}"

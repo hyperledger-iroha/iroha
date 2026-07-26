@@ -142,6 +142,18 @@ fn visit_core_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionB
         .downcast_ref::<crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1>(
     ) {
         visitor.visit_execute_asset_transfer_capability_v1(v);
+    } else if let Some(v) = isi.as_any().downcast_ref::<
+        crate::isi::contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1,
+    >() {
+        visitor.visit_register_contract_asset_transfer_mandate_v1(v);
+    } else if let Some(v) = isi.as_any().downcast_ref::<
+        crate::isi::contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1,
+    >() {
+        visitor.visit_revoke_contract_asset_transfer_mandate_v1(v);
+    } else if let Some(v) = isi.as_any().downcast_ref::<
+        crate::isi::contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1,
+    >() {
+        visitor.visit_execute_contract_asset_transfer_mandate_v1(v);
     } else if let Some(v) = isi.as_any().downcast_ref::<UnregisterBox>() {
         visitor.visit_unregister(v);
     } else if let Some(v) = isi.as_any().downcast_ref::<Upgrade>() {
@@ -569,6 +581,15 @@ macro_rules! instruction_visitors {
             ),
             visit_execute_asset_transfer_capability_v1(
                 &$crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1
+            ),
+            visit_register_contract_asset_transfer_mandate_v1(
+                &$crate::isi::contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1
+            ),
+            visit_revoke_contract_asset_transfer_mandate_v1(
+                &$crate::isi::contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1
+            ),
+            visit_execute_contract_asset_transfer_mandate_v1(
+                &$crate::isi::contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1
             ),
             visit_transfer_nft(&Transfer<Account, NftId, Account>),
             visit_set_nft_key_value(&SetKeyValue<Nft>),

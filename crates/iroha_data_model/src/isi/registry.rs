@@ -4,9 +4,10 @@ use crate::{
     isi::{
         InstructionRegistry, account_alias_lease, account_recovery, alias_setup, asset_alias,
         asset_transfer_capability, asset_transfer_control, bridge, confidential, consensus_keys,
-        content, contract_alias, defi, domain_link, endorsement, escrow, identifier, kaigi,
-        ministry, musubi, nexus, offline, oracle, ram_lfe, repo, runtime_upgrade, rwa, settlement,
-        smart_contract_code, social, soracloud, soradns, sorafs, space_directory,
+        content, contract_alias, contract_asset_transfer_mandate, defi, domain_link, endorsement,
+        escrow, identifier, kaigi, ministry, musubi, nexus, offline, oracle, ram_lfe, repo,
+        runtime_upgrade, rwa, settlement, smart_contract_code, social, soracloud, soradns, sorafs,
+        space_directory,
         transparent::{
             AddSignatory, InvalidInstruction, RemoveAssetKeyValue, RemoveSignatory,
             SetAccountQuorum, SetAssetKeyValue,
@@ -37,6 +38,15 @@ const ALL_REGISTRARS: &[Registrar] = &[
     InstructionRegistry::register_slice::<asset_transfer_capability::RevokeAssetTransferCapabilityV1>,
     InstructionRegistry::register_slice::<
         asset_transfer_capability::ExecuteAssetTransferCapabilityV1,
+    >,
+    InstructionRegistry::register_slice::<
+        contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1,
+    >,
+    InstructionRegistry::register_slice::<
+        contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1,
+    >,
+    InstructionRegistry::register_slice::<
+        contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1,
     >,
     InstructionRegistry::register_slice::<rwa::RwaInstructionBox>,
     |registry| {
@@ -710,6 +720,21 @@ fn with_identity_stable_ids(mut registry: InstructionRegistry) -> InstructionReg
         .register_with_id_slice::<asset_transfer_capability::ExecuteAssetTransferCapabilityV1>(
             asset_transfer_capability::ExecuteAssetTransferCapabilityV1::WIRE_ID,
         );
+    registry = registry.register_with_id_slice::<
+        contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1,
+    >(
+        contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1::WIRE_ID,
+    );
+    registry = registry.register_with_id_slice::<
+        contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1,
+    >(
+        contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1::WIRE_ID,
+    );
+    registry = registry.register_with_id_slice::<
+        contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1,
+    >(
+        contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1::WIRE_ID,
+    );
     registry = registry.register_with_id_slice::<contract_alias::SetContractAlias>(
         contract_alias::SetContractAlias::WIRE_ID,
     );

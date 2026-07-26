@@ -152,6 +152,7 @@ __all__ = [
     "ed25519_public_key_account_id",
     "build_signed_transaction",
     "build_find_asset_escrow_query",
+    "build_find_contract_asset_transfer_mandate_query_v1",
     "hash_blake2b_32",
     "public_key_multihash",
     "private_key_multihash",
@@ -438,6 +439,22 @@ def build_find_asset_escrow_query(
 
     return bytes(
         _crypto.build_find_asset_escrow_query(authority, private_key, escrow_id)
+    )
+
+
+def build_find_contract_asset_transfer_mandate_query_v1(
+    authority: str,
+    private_key: bytes,
+    mandate_id_hex: str,
+) -> bytes:
+    """Build a versioned Norito signed query for one native mandate."""
+
+    return bytes(
+        _crypto.build_find_contract_asset_transfer_mandate_query_v1(
+            authority,
+            private_key,
+            mandate_id_hex,
+        )
     )
 if not TYPE_CHECKING:
     SignedTransactionEnvelope.__doc__ = """Signed transaction envelope produced by the Python SDK."""

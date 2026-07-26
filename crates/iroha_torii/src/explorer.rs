@@ -988,6 +988,9 @@ fn structured_instruction_payload(
     if let Some(payload) = propose_sccp_route_governance_payload(instruction) {
         return payload;
     }
+    if let Some(payload) = contract_asset_transfer_mandate_payload(instruction) {
+        return payload;
+    }
     match kind {
         ExplorerInstructionKind::Register => register_payload(instruction),
         ExplorerInstructionKind::Unregister => unregister_payload(instruction),
@@ -1010,6 +1013,41 @@ fn structured_instruction_payload(
         ExplorerInstructionKind::Custom => custom_payload(instruction),
     }
     .unwrap_or_else(|| fallback_structured_payload(instruction))
+}
+
+fn contract_asset_transfer_mandate_payload(instruction: &InstructionBox) -> Option<Value> {
+    use iroha_data_model::isi::{
+        ExecuteContractAssetTransferMandateV1, RegisterContractAssetTransferMandateV1,
+        RevokeContractAssetTransferMandateV1,
+    };
+
+    let (variant, value) =
+        if let Some(register) = instruction
+            .as_any()
+            .downcast_ref::<RegisterContractAssetTransferMandateV1>()
+        {
+            (
+                "RegisterContractAssetTransferMandateV1",
+                json::to_value(register).ok()?,
+            )
+        } else if let Some(revoke) = instruction
+            .as_any()
+            .downcast_ref::<RevokeContractAssetTransferMandateV1>()
+        {
+            (
+                "RevokeContractAssetTransferMandateV1",
+                json::to_value(revoke).ok()?,
+            )
+        } else {
+            let execute = instruction
+                .as_any()
+                .downcast_ref::<ExecuteContractAssetTransferMandateV1>()?;
+            (
+                "ExecuteContractAssetTransferMandateV1",
+                json::to_value(execute).ok()?,
+            )
+        };
+    Some(instruction_variant_value(variant, value))
 }
 
 fn claim_identifier_payload(instruction: &InstructionBox) -> Option<Value> {
@@ -1347,6 +1385,63 @@ fn usize_to_value(value: usize) -> Value {
     Value::Number(u64::try_from(value).unwrap_or(u64::MAX).into())
 }
 
+fn executable_batch_item_payload(
+    item: &iroha_data_model::transaction::ExecutableBatchItem,
+) -> Value {
+    use iroha_data_model::transaction::ExecutableBatchItem;
+
+    let mut map = Map::new();
+    match item {
+        ExecutableBatchItem::Instruction(instruction) => {
+            map.insert(
+                "kind".to_owned(),
+                Value::String("Instruction".to_owned()),
+            );
+            map.insert(
+                "wire_id".to_owned(),
+                Value::String(instruction_wire_id(instruction).to_owned()),
+            );
+            map.insert(
+                "encoded".to_owned(),
+                Value::String(hex::encode(instruction.dyn_encode())),
+            );
+        }
+        ExecutableBatchItem::ContractCall(invocation) => {
+            map.insert(
+                "kind".to_owned(),
+                Value::String("ContractCall".to_owned()),
+            );
+            map.insert(
+                "contract_address".to_owned(),
+                Value::String(invocation.contract_address.as_ref().to_owned()),
+            );
+            map.insert(
+                "expected_code_hash".to_owned(),
+                json::to_value(&invocation.expected_code_hash)
+                    .expect("contract code hash must have canonical JSON"),
+            );
+            map.insert(
+                "entrypoint".to_owned(),
+                Value::String(invocation.entrypoint.clone()),
+            );
+            map.insert(
+                "arguments".to_owned(),
+                invocation.arguments.as_ref().map_or(Value::Null, |arguments| {
+                    Value::Array(
+                        arguments
+                            .as_bytes()
+                            .iter()
+                            .copied()
+                            .map(|byte| Value::Number(u64::from(byte).into()))
+                            .collect(),
+                    )
+                }),
+            );
+        }
+    }
+    Value::Object(map)
+}
+
 fn executable_payload(executable: &Executable) -> Value {
     match executable {
         Executable::Instructions(instructions) => {
@@ -1418,6 +1513,10 @@ fn executable_payload(executable: &Executable) -> Value {
                         })
                         .count(),
                 ),
+            );
+            map.insert(
+                "items".to_owned(),
+                Value::Array(items.iter().map(executable_batch_item_payload).collect()),
             );
             Value::Object(map)
         }
@@ -2599,6 +2698,158 @@ mod tests {
     }
 
     #[test]
+    fn batch_executable_payload_preserves_order_and_exact_signed_items() {
+        use iroha_data_model::transaction::{
+            ExecutableBatchItem, executable::ContractArgumentRecord,
+        };
+
+        let instruction: InstructionBox = Register::domain(iroha_data_model::domain::Domain::new(
+            DomainId::try_new("batch", "universal").expect("domain id"),
+        ))
+        .into();
+        let instruction_wire_id = instruction_wire_id(&instruction).to_owned();
+        let instruction_encoded = hex::encode(instruction.dyn_encode());
+        let contract_address = ContractAddress::derive(
+            iroha_data_model::account::address::chain_discriminant(),
+            &ALICE_ID,
+            9,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address");
+        let expected_code_hash = Hash::new(b"batch-explorer-code");
+        let arguments = vec![0_u8, 127, 255];
+        let invocation = ContractInvocation {
+            contract_address: contract_address.clone(),
+            expected_code_hash,
+            entrypoint: "execute_order".to_owned(),
+            arguments: Some(
+                ContractArgumentRecord::try_new(arguments.clone()).expect("bounded arguments"),
+            ),
+        };
+        let executable = Executable::Batch(
+            vec![
+                ExecutableBatchItem::Instruction(instruction.clone()),
+                ExecutableBatchItem::ContractCall(invocation.clone()),
+            ]
+            .into(),
+        );
+        let payload = executable_payload(&executable);
+        let root = payload.as_object().expect("batch payload");
+        assert_eq!(
+            root.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "contract_call_count".to_owned(),
+                "instruction_count".to_owned(),
+                "item_count".to_owned(),
+                "items".to_owned(),
+            ])
+        );
+        assert_eq!(root.get("item_count").and_then(Value::as_u64), Some(2));
+        assert_eq!(
+            root.get("instruction_count").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            root.get("contract_call_count").and_then(Value::as_u64),
+            Some(1)
+        );
+        let items = root
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("ordered items");
+        let native = items[0].as_object().expect("instruction item");
+        assert_eq!(
+            native.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "encoded".to_owned(),
+                "kind".to_owned(),
+                "wire_id".to_owned(),
+            ])
+        );
+        assert_eq!(
+            native.get("kind").and_then(Value::as_str),
+            Some("Instruction")
+        );
+        assert_eq!(
+            native.get("wire_id").and_then(Value::as_str),
+            Some(instruction_wire_id.as_str())
+        );
+        assert_eq!(
+            native.get("encoded").and_then(Value::as_str),
+            Some(instruction_encoded.as_str())
+        );
+
+        let call = items[1].as_object().expect("contract call item");
+        assert_eq!(
+            call.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "arguments".to_owned(),
+                "contract_address".to_owned(),
+                "entrypoint".to_owned(),
+                "expected_code_hash".to_owned(),
+                "kind".to_owned(),
+            ])
+        );
+        assert_eq!(
+            call.get("kind").and_then(Value::as_str),
+            Some("ContractCall")
+        );
+        assert_eq!(
+            call.get("contract_address").and_then(Value::as_str),
+            Some(contract_address.as_ref())
+        );
+        assert_eq!(
+            call.get("expected_code_hash"),
+            Some(&json::to_value(&expected_code_hash).expect("hash json"))
+        );
+        assert_eq!(
+            call.get("entrypoint").and_then(Value::as_str),
+            Some("execute_order")
+        );
+        let actual_arguments = call
+            .get("arguments")
+            .and_then(Value::as_array)
+            .expect("public canonical argument bytes")
+            .iter()
+            .map(|value| u8::try_from(value.as_u64().expect("byte")).expect("u8"))
+            .collect::<Vec<_>>();
+        assert_eq!(actual_arguments, arguments);
+
+        let reversed = Executable::Batch(
+            vec![
+                ExecutableBatchItem::ContractCall(invocation.clone()),
+                ExecutableBatchItem::Instruction(instruction),
+            ]
+            .into(),
+        );
+        assert_ne!(
+            executable_payload(&executable),
+            executable_payload(&reversed),
+            "reordering signed batch items must change the projection"
+        );
+
+        let substituted = Executable::Batch(
+            vec![ExecutableBatchItem::ContractCall(ContractInvocation {
+                contract_address,
+                expected_code_hash: Hash::new(b"substituted-code"),
+                entrypoint: "other_entrypoint".to_owned(),
+                arguments: Some(
+                    ContractArgumentRecord::try_new(vec![255, 127, 0])
+                        .expect("bounded substituted arguments"),
+                ),
+            })]
+            .into(),
+        );
+        assert_ne!(
+            executable_payload(&Executable::Batch(
+                vec![ExecutableBatchItem::ContractCall(invocation)].into()
+            )),
+            executable_payload(&substituted),
+            "code, entrypoint, or argument substitution must change the projection"
+        );
+    }
+
+    #[test]
     fn accounts_page_filters_by_domain_and_definition() {
         let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
             DomainId::try_new("wonderland", "universal").unwrap(),
@@ -2931,6 +3182,133 @@ mod tests {
             }
             _ => panic!("instruction payload should be a structured object"),
         }
+    }
+
+    #[test]
+    fn contract_asset_transfer_mandate_payload_is_exact_and_structured() {
+        use iroha_data_model::{
+            contract_asset_transfer_mandate::ContractAssetTransferMandateIntentV1,
+            isi::{
+                ExecuteContractAssetTransferMandateV1, RegisterContractAssetTransferMandateV1,
+            },
+            smart_contract::ContractEntrypointScopeV1,
+        };
+
+        let definition = AssetDefinitionId::new(
+            DomainId::try_new("cbdc", "universal").expect("domain"),
+            "ils".parse().expect("name"),
+        );
+        let source = AssetId::new(definition, ALICE_ID.clone());
+        let contract_address = ContractAddress::derive(
+            iroha_data_model::account::address::chain_discriminant(),
+            &ALICE_ID,
+            1,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address");
+        let intent = ContractAssetTransferMandateIntentV1 {
+            grantor: ALICE_ID.clone(),
+            source: source.clone(),
+            contract_scope: ContractEntrypointScopeV1 {
+                contract_address,
+                code_hash: Hash::new(b"explorer-mandate-code"),
+                entrypoint: "execute_order".to_owned(),
+            },
+            allowed_destinations: BTreeSet::from([BOB_ID.clone()]),
+            per_use_limit: Quantity::from(6_u32),
+            aggregate_limit: Quantity::from(10_u32),
+            initial_uses: 3,
+            valid_from_ms: 50,
+            expires_at_ms: 1_000,
+            authorization_digest: Hash::new(b"explorer-owner-authorization"),
+            nonce: 17,
+        };
+        let register = RegisterContractAssetTransferMandateV1::new(intent);
+        let mandate_id = register.mandate_id;
+        let instruction: InstructionBox = register.into();
+        let kind = instruction_kind(&instruction);
+        assert_eq!(kind, ExplorerInstructionKind::Custom);
+        let dto = instruction_box_dto(&instruction, kind);
+        let root = dto.json.as_object().expect("explorer root");
+        assert_eq!(root.get("kind").and_then(Value::as_str), Some("Custom"));
+        assert_eq!(
+            root.get("wire_id").and_then(Value::as_str),
+            Some("iroha.contract_asset_transfer_mandate.register.v1")
+        );
+        let payload = root
+            .get("payload")
+            .and_then(Value::as_object)
+            .expect("typed payload");
+        assert_eq!(
+            payload.get("variant").and_then(Value::as_str),
+            Some("RegisterContractAssetTransferMandateV1")
+        );
+        let value = payload
+            .get("value")
+            .and_then(Value::as_object)
+            .expect("registration value");
+        assert_eq!(
+            value.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["intent".to_owned(), "mandate_id".to_owned()])
+        );
+        assert_eq!(
+            value.get("mandate_id"),
+            Some(&json::to_value(&mandate_id).expect("id json"))
+        );
+        let intent = value
+            .get("intent")
+            .and_then(Value::as_object)
+            .expect("intent object");
+        assert_eq!(
+            intent.get("per_use_limit").and_then(Value::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            intent.get("aggregate_limit").and_then(Value::as_str),
+            Some("10")
+        );
+        assert_eq!(
+            intent
+                .get("contract_scope")
+                .and_then(Value::as_object)
+                .and_then(|scope| scope.get("entrypoint"))
+                .and_then(Value::as_str),
+            Some("execute_order")
+        );
+
+        let evidence_digest = Hash::new(b"explorer-court-order");
+        let execute = ExecuteContractAssetTransferMandateV1::new(
+            mandate_id,
+            source,
+            BOB_ID.clone(),
+            Quantity::from(4_u32),
+            evidence_digest,
+            2,
+        );
+        let instruction: InstructionBox = execute.into();
+        let dto = instruction_box_dto(&instruction, instruction_kind(&instruction));
+        let value = dto
+            .json
+            .get("payload")
+            .and_then(|payload| payload.get("value"))
+            .and_then(Value::as_object)
+            .expect("execution value");
+        assert_eq!(
+            dto.json
+                .get("payload")
+                .and_then(|payload| payload.get("variant"))
+                .and_then(Value::as_str),
+            Some("ExecuteContractAssetTransferMandateV1")
+        );
+        assert_eq!(value.get("amount").and_then(Value::as_str), Some("4"));
+        assert_eq!(
+            value.get("expected_revision").and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            value.get("evidence_digest"),
+            Some(&json::to_value(&evidence_digest).expect("evidence json"))
+        );
     }
 
     #[test]

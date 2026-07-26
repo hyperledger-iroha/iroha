@@ -2,7 +2,7 @@
 
 use ivm::syscalls::compute_abi_hash;
 
-const ABI_V1_HASH_GOLDEN: &str = "dcbb03608ed9d87b4a8d942c0d7045d3044de8d4d8413347c87143386f56aec1";
+const ABI_V1_HASH_GOLDEN: &str = "f81267e91c388a9d3c41b9302747ed2bfa3692e8dc69893866de62d5c7854565";
 
 #[test]
 fn abi_hash_is_stable() {

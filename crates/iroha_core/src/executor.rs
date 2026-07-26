@@ -1288,6 +1288,57 @@ fn ensure_asset_transfer_capability_runtime_scope(
     Ok(())
 }
 
+fn ensure_contract_asset_transfer_mandate_runtime_scope(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+    runtime_context: Option<&ContractRuntimeExecutionContext>,
+) -> Result<(), ValidationFail> {
+    let Some(execute) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteContractAssetTransferMandateV1>(
+    ) else {
+        return Ok(());
+    };
+    let Some(record) = state_transaction
+        .world
+        .contract_asset_transfer_mandates()
+        .get(&execute.mandate_id)
+    else {
+        // The Core handler returns the canonical missing-record execution error.
+        return Ok(());
+    };
+    let Some(context) = runtime_context else {
+        return Err(ValidationFail::NotPermitted(
+            "contract asset-transfer mandate execution requires a proved deployed-contract frame"
+                .to_owned(),
+        ));
+    };
+    let scope = &record.contract_scope;
+    let subject = scope.contract_address.subject_id();
+    if authority != &subject
+        || context.contract_subject != subject
+        || context.contract_address != scope.contract_address
+        || context.entrypoint != scope.entrypoint
+        || state_transaction
+            .world
+            .contract_subject_addresses()
+            .get(&subject)
+            != Some(&scope.contract_address)
+        || state_transaction
+            .world
+            .contract_instances()
+            .get(&scope.contract_address)
+            != Some(&scope.code_hash)
+    {
+        return Err(ValidationFail::NotPermitted(
+            "contract asset-transfer mandate address, subject, code hash, or entrypoint mismatch"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn execute_contract_deployment_self_bootstrap_grant(
     authorization: &ContractDeploymentSelfBootstrapAuthorization,
     instruction_index: usize,
@@ -6923,6 +6974,12 @@ impl Executor {
             &instruction,
             contract_runtime_context,
         )?;
+        ensure_contract_asset_transfer_mandate_runtime_scope(
+            state_transaction,
+            authority,
+            &instruction,
+            contract_runtime_context,
+        )?;
         trace!("Running instruction execution");
         let instr_id = instruction.id();
 
@@ -6971,6 +7028,12 @@ impl Executor {
             contract_runtime_context,
         )?;
         ensure_asset_transfer_capability_runtime_scope(
+            state_transaction,
+            authority,
+            instruction,
+            contract_runtime_context,
+        )?;
+        ensure_contract_asset_transfer_mandate_runtime_scope(
             state_transaction,
             authority,
             instruction,
@@ -9612,6 +9675,9 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::RegisterAssetTransferCapabilityV1,
         iroha_data_model::isi::RevokeAssetTransferCapabilityV1,
         iroha_data_model::isi::ExecuteAssetTransferCapabilityV1,
+        iroha_data_model::isi::RegisterContractAssetTransferMandateV1,
+        iroha_data_model::isi::RevokeContractAssetTransferMandateV1,
+        iroha_data_model::isi::ExecuteContractAssetTransferMandateV1,
         iroha_data_model::isi::asset_alias::SetAssetDefinitionAlias,
         iroha_data_model::isi::asset_alias::SetAssetDefinitionBalancePolicy,
         iroha_data_model::isi::nexus::CreateFeeSponsorProgram,

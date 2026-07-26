@@ -306,6 +306,33 @@ impl From<crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV
         InstructionBox(Box::new(i))
     }
 }
+impl From<crate::isi::contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1>
+    for InstructionBox
+{
+    fn from(
+        i: crate::isi::contract_asset_transfer_mandate::RegisterContractAssetTransferMandateV1,
+    ) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1>
+    for InstructionBox
+{
+    fn from(
+        i: crate::isi::contract_asset_transfer_mandate::RevokeContractAssetTransferMandateV1,
+    ) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1>
+    for InstructionBox
+{
+    fn from(
+        i: crate::isi::contract_asset_transfer_mandate::ExecuteContractAssetTransferMandateV1,
+    ) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
 
 // Allow direct boxing of ZK asset and voting instructions
 impl From<crate::isi::zk::RegisterZkAsset> for InstructionBox {
@@ -3252,6 +3279,8 @@ pub mod confidential;
 pub mod content;
 /// Contract alias binding instructions.
 pub mod contract_alias;
+/// Contract-only bounded transfer mandate instructions.
+pub mod contract_asset_transfer_mandate;
 /// DeFi-native instructions.
 pub mod defi;
 /// Legacy account-alias binding compatibility.
@@ -3318,6 +3347,7 @@ pub use asset_transfer_capability::*;
 pub use asset_transfer_control::*;
 pub use confidential::*;
 pub use contract_alias::*;
+pub use contract_asset_transfer_mandate::*;
 pub use defi::*;
 pub use identifier::*;
 pub use kaigi::*;
@@ -4122,6 +4152,10 @@ pub mod prelude {
         consensus_keys::{DisableConsensusKey, RegisterConsensusKey, RotateConsensusKey},
         content::{PublishContentBundle, RetireContentBundle},
         contract_alias::SetContractAlias,
+        contract_asset_transfer_mandate::{
+            ExecuteContractAssetTransferMandateV1, RegisterContractAssetTransferMandateV1,
+            RevokeContractAssetTransferMandateV1,
+        },
         endorsement::{
             RegisterDomainCommittee, SetDomainEndorsementPolicy, SubmitDomainEndorsement,
         },

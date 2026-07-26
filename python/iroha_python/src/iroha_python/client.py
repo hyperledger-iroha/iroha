@@ -10806,6 +10806,59 @@ class ToriiClient(_BaseToriiClient):
             raise RuntimeError("native escrow query did not return an asset escrow record")
         return dict(record)
 
+    def get_contract_asset_transfer_mandate(
+        self,
+        *,
+        mandate_id_hex: str,
+        authority: str,
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+    ) -> Mapping[str, Any]:
+        """Return one complete native contract asset-transfer mandate record."""
+
+        if (private_key is None) == (private_key_hex is None):
+            raise ValueError("provide exactly one of private_key or private_key_hex")
+        if private_key_hex is not None:
+            try:
+                signing_key = bytes.fromhex(private_key_hex)
+            except ValueError as error:
+                raise ValueError("private_key_hex must be valid hexadecimal") from error
+        else:
+            signing_key = bytes(private_key or b"")
+        from .crypto import build_find_contract_asset_transfer_mandate_query_v1
+
+        request = build_find_contract_asset_transfer_mandate_query_v1(
+            self._native_transaction_account_id(authority, "authority"),
+            signing_key,
+            _require_exact_non_empty_string(mandate_id_hex, "mandate_id_hex"),
+        )
+        response = self._request(
+            "POST",
+            "/query",
+            data=request,
+            headers={
+                "Content-Type": "application/x-norito",
+                "Accept": "application/json",
+            },
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if not isinstance(payload, Mapping):
+            raise RuntimeError("unexpected native mandate query response")
+        outer = payload.get("content") if payload.get("kind") == "Singular" else None
+        if not isinstance(outer, Mapping):
+            raise RuntimeError("native mandate query did not return a singular result")
+        record = (
+            outer.get("content")
+            if outer.get("kind") == "ContractAssetTransferMandateV1"
+            else None
+        )
+        if not isinstance(record, Mapping):
+            raise RuntimeError(
+                "native mandate query did not return a contract asset-transfer mandate"
+            )
+        return dict(record)
+
     def submit_transaction_draft(
         self,
         draft: "TransactionDraft",
