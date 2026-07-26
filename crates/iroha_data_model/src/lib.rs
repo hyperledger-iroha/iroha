@@ -69,6 +69,7 @@ pub mod alias_setup;
 pub mod asset;
 /// Exact bounded native asset-transfer capabilities.
 pub mod asset_transfer_capability;
+pub mod contract_asset_transfer_mandate;
 pub use asset::{AssetDefinitionId, AssetId};
 /// Block-level data structures and helpers.
 pub mod block;
@@ -373,6 +374,7 @@ pub mod prelude {
         bridge::*,
         confidential::prelude::*,
         content::prelude::*,
+        contract_asset_transfer_mandate::prelude::*,
         domain::prelude::*,
         error::EnumTryAsError,
         escrow::prelude::*,

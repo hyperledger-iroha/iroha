@@ -3,6 +3,7 @@
 use std::{format, io::Write, str::FromStr, string::String, vec::Vec};
 
 use bech32::{Bech32m, Hrp};
+use iroha_crypto::Hash;
 use iroha_data_model_derive::model;
 use iroha_primitives::conststr::ConstString;
 use iroha_schema::IntoSchema;
@@ -174,6 +175,26 @@ const CONTRACT_ADDRESS_HASH_LEN: usize = 20;
 const CONTRACT_ADDRESS_PAYLOAD_LEN_V1: usize = 1 + 8 + CONTRACT_ADDRESS_HASH_LEN;
 
 pub use self::model::*;
+
+/// Immutable deployed-contract selector used by consensus authorization records.
+///
+/// The scope binds all identities that matter at execution time: the public
+/// contract address, its active code hash, and one exact entrypoint. Consumers
+/// must additionally verify the address-derived contract subject and the live
+/// reverse binding before accepting the scope.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+pub struct ContractEntrypointScopeV1 {
+    /// Exact active contract address.
+    pub contract_address: ContractAddress,
+    /// Exact code hash activated at registration and execution.
+    pub code_hash: Hash,
+    /// Exact entrypoint allowed to exercise the authorization.
+    pub entrypoint: String,
+}
 
 #[model]
 mod model {

@@ -64,6 +64,8 @@ mod model {
         Escrow(EscrowEventFilter),
         /// Matches exact bounded asset-transfer capability lifecycle events.
         AssetTransferCapability(AssetTransferCapabilityEventFilterV1),
+        /// Matches contract-only bounded transfer-mandate lifecycle events.
+        ContractAssetTransferMandate(ContractAssetTransferMandateEventFilterV1),
         /// Matches oracle feed lifecycle events
         Oracle(OracleEventFilter),
         /// Matches viral incentive lifecycle events
@@ -195,6 +197,25 @@ mod model {
             Option<crate::asset_transfer_capability::AssetTransferCapabilityStatusV1>,
         /// Matches only events from this set.
         pub(super) event_set: super::asset_transfer_capability::AssetTransferCapabilityEventV1Set,
+    }
+
+    /// Filter for contract-only bounded asset-transfer mandate lifecycle events.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    pub struct ContractAssetTransferMandateEventFilterV1 {
+        /// If specified, matches only this exact mandate id.
+        pub(super) mandate_matcher:
+            Option<crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1>,
+        /// If specified, matches only mandates created by this source owner.
+        pub(super) grantor_matcher: Option<crate::account::AccountId>,
+        /// If specified, matches only this exact deployed contract address.
+        pub(super) contract_matcher: Option<crate::smart_contract::ContractAddress>,
+        /// If specified, matches only records in this lifecycle status.
+        pub(super) status_matcher:
+            Option<crate::contract_asset_transfer_mandate::ContractAssetTransferMandateStatusV1>,
+        /// Matches only events from this set.
+        pub(super) event_set:
+            super::contract_asset_transfer_mandate::ContractAssetTransferMandateEventV1Set,
     }
 
     #[cfg(feature = "governance")]
@@ -339,6 +360,7 @@ impl_json_via_norito_bytes!(
     ExecutorEventFilter,
     EscrowEventFilter,
     AssetTransferCapabilityEventFilterV1,
+    ContractAssetTransferMandateEventFilterV1,
 );
 
 #[cfg(all(feature = "json", feature = "governance"))]
@@ -746,6 +768,72 @@ impl AssetTransferCapabilityEventFilterV1 {
 }
 
 impl Default for AssetTransferCapabilityEventFilterV1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContractAssetTransferMandateEventFilterV1 {
+    /// Create a filter accepting every contract-mandate event.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            mandate_matcher: None,
+            grantor_matcher: None,
+            contract_matcher: None,
+            status_matcher: None,
+            event_set:
+                super::contract_asset_transfer_mandate::ContractAssetTransferMandateEventV1Set::all(
+                ),
+        }
+    }
+
+    /// Restrict matches to an exact mandate id.
+    #[must_use]
+    pub const fn for_mandate(
+        mut self,
+        mandate_id: crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1,
+    ) -> Self {
+        self.mandate_matcher = Some(mandate_id);
+        self
+    }
+
+    /// Restrict matches to mandates from one source owner.
+    #[must_use]
+    pub fn for_grantor(mut self, grantor: crate::account::AccountId) -> Self {
+        self.grantor_matcher = Some(grantor);
+        self
+    }
+
+    /// Restrict matches to one exact deployed contract.
+    #[must_use]
+    pub fn for_contract(mut self, contract: crate::smart_contract::ContractAddress) -> Self {
+        self.contract_matcher = Some(contract);
+        self
+    }
+
+    /// Restrict matches to records in one lifecycle status.
+    #[must_use]
+    pub const fn for_status(
+        mut self,
+        status: crate::contract_asset_transfer_mandate::ContractAssetTransferMandateStatusV1,
+    ) -> Self {
+        self.status_matcher = Some(status);
+        self
+    }
+
+    /// Restrict matches to an event-variant set.
+    #[must_use]
+    pub const fn for_events(
+        mut self,
+        event_set: super::contract_asset_transfer_mandate::ContractAssetTransferMandateEventV1Set,
+    ) -> Self {
+        self.event_set = event_set;
+        self
+    }
+}
+
+impl Default for ContractAssetTransferMandateEventFilterV1 {
     fn default() -> Self {
         Self::new()
     }
@@ -1201,6 +1289,45 @@ impl super::EventFilter for AssetTransferCapabilityEventFilterV1 {
         if self
             .status_matcher
             .is_some_and(|expected| capability.status != expected)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(feature = "transparent_api")]
+impl super::EventFilter for ContractAssetTransferMandateEventFilterV1 {
+    type Event = super::contract_asset_transfer_mandate::ContractAssetTransferMandateEventV1;
+
+    fn matches(&self, event: &Self::Event) -> bool {
+        if !self.event_set.matches(event) {
+            return false;
+        }
+        let mandate = event.mandate();
+        if self
+            .mandate_matcher
+            .is_some_and(|expected| mandate.id != expected)
+        {
+            return false;
+        }
+        if self
+            .grantor_matcher
+            .as_ref()
+            .is_some_and(|expected| &mandate.grantor != expected)
+        {
+            return false;
+        }
+        if self
+            .contract_matcher
+            .as_ref()
+            .is_some_and(|expected| &mandate.contract_scope.contract_address != expected)
+        {
+            return false;
+        }
+        if self
+            .status_matcher
+            .is_some_and(|expected| mandate.status != expected)
         {
             return false;
         }
@@ -1776,6 +1903,10 @@ impl EventFilter for DataEventFilter {
                 DataEventFilter::AssetTransferCapability(filter),
                 DataEvent::AssetTransferCapability(capability_event),
             ) => filter.matches(capability_event),
+            (
+                DataEventFilter::ContractAssetTransferMandate(filter),
+                DataEvent::ContractAssetTransferMandate(mandate_event),
+            ) => filter.matches(mandate_event),
             (DataEventFilter::Oracle(filter), DataEvent::Oracle(oracle_event)) => {
                 filter.matches(oracle_event)
             }
@@ -1845,10 +1976,11 @@ pub mod prelude {
     pub use super::{
         AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter,
         AssetTransferCapabilityEventFilterV1, BridgeEventFilter, ConfidentialEventFilter,
-        ConfigurationEventFilter, DataEventFilter, DomainEventFilter, EscrowEventFilter,
-        ExecutorEventFilter, NftEventFilter, OracleEventFilter, PeerEventFilter, ProofEventFilter,
-        RoleEventFilter, RwaEventFilter, SocialEventFilter, SoradnsDirectoryEventFilter,
-        SorafsGatewayEventFilter, TriggerEventFilter, VerifyingKeyEventFilter,
+        ConfigurationEventFilter, ContractAssetTransferMandateEventFilterV1, DataEventFilter,
+        DomainEventFilter, EscrowEventFilter, ExecutorEventFilter, NftEventFilter,
+        OracleEventFilter, PeerEventFilter, ProofEventFilter, RoleEventFilter, RwaEventFilter,
+        SocialEventFilter, SoradnsDirectoryEventFilter, SorafsGatewayEventFilter,
+        TriggerEventFilter, VerifyingKeyEventFilter,
     };
 }
 #[cfg(test)]

@@ -769,6 +769,12 @@ ret = "u64=0"
 gas = "G_axt + bytes"
 
 [[syscall]]
+number = "0xB5"
+args = "r10=&Blob(mandate_id[32]), r11=&AccountId(source), r12=&AssetDefinitionId, r13=&DataSpaceId, r14=&AccountId(destination), r15=&Quantity, r16=&Blob(evidence_digest[32]), r17=expected_revision:u64"
+ret = "u64=0"
+gas = "G_transfer"
+
+[[syscall]]
 number = "0xB8"
 args = "r10=&Name(escrow), r11=&AssetDefinitionId, r12=&Quantity, r13=&NoritoBytes(Vec<Hash>) or 0"
 ret = "u64=0"

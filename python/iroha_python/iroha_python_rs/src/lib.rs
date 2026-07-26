@@ -8,7 +8,7 @@ use core::{
     time::Duration,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     convert::{TryFrom, TryInto},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
@@ -51,6 +51,9 @@ use iroha_data_model::{
     consensus::{
         CertPhase, Qc, QcAggregate, VALIDATOR_SET_HASH_VERSION_V1, default_chain_order_hash,
     },
+    contract_asset_transfer_mandate::{
+        ContractAssetTransferMandateIdV1, ContractAssetTransferMandateIntentV1,
+    },
     domain::prelude::{Domain, DomainId},
     escrow::{
         AssetLockAttestationValue, AssetLockCondition, AssetLockOracleCondition,
@@ -64,6 +67,10 @@ use iroha_data_model::{
         BatchMode, Burn, ExecuteTrigger, Grant, Instruction as _, InstructionBox, Mint, Register,
         RemoveKeyValue, Revoke, SetAssetHoldingLimit, SetKeyValue, SetParameter, Transfer,
         TransferAssetBatch, TransferAssetBatchEntry, Unregister,
+        contract_asset_transfer_mandate::{
+            ExecuteContractAssetTransferMandateV1, RegisterContractAssetTransferMandateV1,
+            RevokeContractAssetTransferMandateV1,
+        },
         escrow::{
             AttestAssetLockCondition, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
             OpenAssetLock,
@@ -99,11 +106,15 @@ use iroha_data_model::{
     permission::Permission,
     prelude::{AccountId, ChainId},
     proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyBox, VerifyingKeyId},
-    query::{QueryRequest, SingularQueryBox, escrow::prelude::FindAssetEscrowById},
+    query::{
+        QueryRequest, SingularQueryBox,
+        contract_asset_transfer_mandate::prelude::FindContractAssetTransferMandateByIdV1,
+        escrow::prelude::FindAssetEscrowById,
+    },
     ram_lfe::{RamLfeProgramId, RamLfeProgramPolicy},
     repo::prelude::{RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
     rwa::{NewRwa, RwaControlPolicy, RwaId, RwaParentRef},
-    smart_contract::{ContractAddress, ContractAlias},
+    smart_contract::{ContractAddress, ContractAlias, ContractEntrypointScopeV1},
     transaction::{
         Executable, ExecutableBatchItem, FeePaymentIntent, IvmBytecode, SignedTransaction,
         TransactionBuilder as ModelTransactionBuilder, TransactionPayload,
@@ -565,6 +576,22 @@ fn parse_asset_id(value: &str) -> PyResult<AssetId> {
         }
     };
     Ok(AssetId::with_scope(definition, account, scope))
+}
+
+fn parse_consensus_hash(value: &str, context: &str) -> PyResult<Hash> {
+    if value.len() != Hash::LENGTH * 2
+        || value.trim() != value
+        || value.bytes().any(|byte| {
+            !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte)
+        })
+    {
+        return Err(PyValueError::new_err(format!(
+            "{context} must be exactly 64 lowercase hexadecimal characters"
+        )));
+    }
+    Hash::from_str(value).map_err(|error| {
+        PyValueError::new_err(format!("invalid {context} `{value}`: {error}"))
+    })
 }
 
 fn ensure_ed25519_account(account: &AccountId) -> PyResult<()> {
@@ -13549,6 +13576,147 @@ mod tests {
         "tairac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjqddcyq8";
 
     #[test]
+    fn contract_asset_transfer_mandate_builders_are_native_exact_and_fail_closed() {
+        ensure_python();
+        Python::attach(|py| {
+            let instruction_type = py.get_type::<Instruction>();
+            let grantor = canonical_i105_from_seed(0x51);
+            let destination = canonical_i105_from_seed(0x52);
+            let second_destination = canonical_i105_from_seed(0x53);
+            let definition = "6pEP9RjNoZ7beWkT3pLfKoM1dyfi";
+            let source = format!("{definition}#{grantor}");
+            let code_hash = Hash::new(b"python-mandate-code").to_string();
+            let authorization_digest =
+                Hash::new(b"python-user-visible-authorization").to_string();
+
+            let registration = Instruction::register_contract_asset_transfer_mandate_v1(
+                &instruction_type,
+                &grantor,
+                &source,
+                BATCH_TEST_CONTRACT_ADDRESS,
+                &code_hash,
+                "execute_order",
+                vec![destination.clone(), second_destination.clone()],
+                "6",
+                "10",
+                3,
+                50,
+                1_000,
+                &authorization_digest,
+                17,
+            )
+            .expect("exact registration builds");
+            let decoded = json::from_str::<InstructionBox>(
+                &registration.to_json().expect("registration json"),
+            )
+            .expect("registration decodes through the native registry");
+            let instruction_ref: &dyn iroha_data_model::isi::Instruction = &*decoded;
+            let register = instruction_ref
+                .as_any()
+                .downcast_ref::<RegisterContractAssetTransferMandateV1>()
+                .expect("native mandate registration");
+            assert_eq!(register.mandate_id, register.intent.id());
+            assert_eq!(register.intent.source, parse_asset_id(&source).expect("source"));
+            assert_eq!(
+                register.intent.allowed_destinations,
+                BTreeSet::from([
+                    parse_account_id(&destination).expect("destination"),
+                    parse_account_id(&second_destination).expect("second destination"),
+                ])
+            );
+            assert_eq!(register.intent.per_use_limit, Quantity::from(6_u32));
+            assert_eq!(register.intent.aggregate_limit, Quantity::from(10_u32));
+            assert_eq!(register.intent.initial_uses, 3);
+            assert!(register.intent.validate().is_ok());
+
+            let mandate_id = registration
+                .contract_asset_transfer_mandate_id_hex()
+                .expect("registration carries its id");
+            assert_eq!(mandate_id, register.mandate_id.as_hash().to_string());
+            let revocation = Instruction::revoke_contract_asset_transfer_mandate_v1(
+                &instruction_type,
+                &mandate_id,
+                2,
+            )
+            .expect("revocation builds");
+            let decoded =
+                json::from_str::<InstructionBox>(&revocation.to_json().expect("revocation json"))
+                    .expect("revocation decodes");
+            let revoke = (&*decoded as &dyn iroha_data_model::isi::Instruction)
+                .as_any()
+                .downcast_ref::<RevokeContractAssetTransferMandateV1>()
+                .expect("native mandate revocation");
+            assert_eq!(revoke.mandate_id, register.mandate_id);
+            assert_eq!(revoke.expected_revision, 2);
+
+            let execution = Instruction::execute_contract_asset_transfer_mandate_v1(
+                &instruction_type,
+                &mandate_id,
+                &source,
+                &destination,
+                "4",
+                &Hash::new(b"python-execution-evidence").to_string(),
+                2,
+            )
+            .expect("exact contract-only execution builds");
+            let decoded =
+                json::from_str::<InstructionBox>(&execution.to_json().expect("execution json"))
+                    .expect("execution decodes");
+            let execute = (&*decoded as &dyn iroha_data_model::isi::Instruction)
+                .as_any()
+                .downcast_ref::<ExecuteContractAssetTransferMandateV1>()
+                .expect("native mandate execution");
+            assert_eq!(execute.source, register.intent.source);
+            assert_eq!(
+                execute.destination,
+                parse_account_id(&destination).expect("destination")
+            );
+            assert_eq!(execute.amount, Quantity::from(4_u32));
+            assert_eq!(execute.expected_revision, 2);
+
+            let duplicate_error = Instruction::register_contract_asset_transfer_mandate_v1(
+                &instruction_type,
+                &grantor,
+                &source,
+                BATCH_TEST_CONTRACT_ADDRESS,
+                &code_hash,
+                "execute_order",
+                vec![destination.clone(), destination.clone()],
+                "6",
+                "10",
+                3,
+                50,
+                1_000,
+                &authorization_digest,
+                17,
+            )
+            .err()
+            .expect("duplicate destination must reject");
+            assert!(duplicate_error.to_string().contains("duplicates"));
+            assert!(
+                Instruction::execute_contract_asset_transfer_mandate_v1(
+                    &instruction_type,
+                    &mandate_id,
+                    &source,
+                    &destination,
+                    "0",
+                    &Hash::new(b"python-execution-evidence").to_string(),
+                    2,
+                )
+                .is_err()
+            );
+            assert!(
+                Instruction::revoke_contract_asset_transfer_mandate_v1(
+                    &instruction_type,
+                    &mandate_id.to_ascii_uppercase(),
+                    2,
+                )
+                .is_err()
+            );
+        });
+    }
+
+    #[test]
     fn transaction_builder_preserves_mixed_batch_order_and_wire_tags() {
         ensure_python();
         let authority = canonical_i105_from_seed(0x41);
@@ -14747,11 +14915,27 @@ impl Instruction {
             .downcast_ref::<AttestAssetLockCondition>()
         {
             instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<RegisterContractAssetTransferMandateV1>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<RevokeContractAssetTransferMandateV1>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<ExecuteContractAssetTransferMandateV1>()
+        {
+            instruction.json_serialize(&mut payload_json);
         } else {
             return Err(PyValueError::new_err(
                 "to_wire_json currently supports TransferAssetBatch, \
                  SetAssetHoldingLimit, OpenAssetLock, and \
-                 AttestAssetLockCondition",
+                 AttestAssetLockCondition, and contract asset-transfer \
+                 mandate V1 instructions",
             ));
         }
         let wire_id = iroha_data_model::isi::instruction_wire_id(&self.inner)
@@ -14773,6 +14957,32 @@ impl Instruction {
     /// Return lowercase hex matching the Explorer `box.json.encoded` field.
     fn encoded_hex(&self) -> String {
         hex::encode(self.inner.dyn_encode())
+    }
+
+    /// Return the exact consensus mandate id carried by a mandate instruction.
+    fn contract_asset_transfer_mandate_id_hex(&self) -> PyResult<String> {
+        let instruction_ref: &dyn iroha_data_model::isi::Instruction = &*self.inner;
+        let id = if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<RegisterContractAssetTransferMandateV1>()
+        {
+            instruction.mandate_id
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<RevokeContractAssetTransferMandateV1>()
+        {
+            instruction.mandate_id
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<ExecuteContractAssetTransferMandateV1>()
+        {
+            instruction.mandate_id
+        } else {
+            return Err(PyValueError::new_err(
+                "instruction is not a contract asset-transfer mandate V1 instruction",
+            ));
+        };
+        Ok(id.as_hash().to_string())
     }
 
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
@@ -15513,6 +15723,155 @@ impl Instruction {
         };
         Ok(Instruction::new(
             TransferAssetBatch::new(entries).with_mode(mode).into(),
+        ))
+    }
+
+    /// Register a bounded authorization consumable only by one exact deployed
+    /// contract address, code hash, and entrypoint.
+    #[classmethod]
+    #[pyo3(signature = (
+        grantor,
+        source_asset_id,
+        contract_address,
+        code_hash_hex,
+        entrypoint,
+        allowed_destinations,
+        per_use_limit,
+        aggregate_limit,
+        initial_uses,
+        valid_from_ms,
+        expires_at_ms,
+        authorization_digest_hex,
+        nonce
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn register_contract_asset_transfer_mandate_v1(
+        _cls: &Bound<'_, PyType>,
+        grantor: &str,
+        source_asset_id: &str,
+        contract_address: &str,
+        code_hash_hex: &str,
+        entrypoint: &str,
+        allowed_destinations: Vec<String>,
+        per_use_limit: &str,
+        aggregate_limit: &str,
+        initial_uses: u32,
+        valid_from_ms: u64,
+        expires_at_ms: u64,
+        authorization_digest_hex: &str,
+        nonce: u64,
+    ) -> PyResult<Self> {
+        let grantor = parse_account_id(grantor)?;
+        ensure_ed25519_account(&grantor)?;
+        let source = parse_asset_id(source_asset_id)?;
+        ensure_ed25519_account(source.account())?;
+        let contract_address =
+            ContractAddress::from_str(contract_address).map_err(|error| {
+                PyValueError::new_err(format!(
+                    "invalid contract_address `{contract_address}`: {error}"
+                ))
+            })?;
+        let code_hash = parse_consensus_hash(code_hash_hex, "contract code hash")?;
+        let authorization_digest =
+            parse_consensus_hash(authorization_digest_hex, "authorization digest")?;
+        let mut destinations = BTreeSet::new();
+        for (index, destination) in allowed_destinations.into_iter().enumerate() {
+            let destination = parse_account_id(&destination).map_err(|error| {
+                PyValueError::new_err(format!(
+                    "invalid allowed_destinations[{index}]: {error}"
+                ))
+            })?;
+            ensure_ed25519_account(&destination)?;
+            if !destinations.insert(destination) {
+                return Err(PyValueError::new_err(format!(
+                    "allowed_destinations[{index}] duplicates an earlier account"
+                )));
+            }
+        }
+        let intent = ContractAssetTransferMandateIntentV1 {
+            grantor,
+            source,
+            contract_scope: ContractEntrypointScopeV1 {
+                contract_address,
+                code_hash,
+                entrypoint: entrypoint.to_owned(),
+            },
+            allowed_destinations: destinations,
+            per_use_limit: parse_typed_quantity(per_use_limit, "mandate per-use limit")?,
+            aggregate_limit: parse_typed_quantity(
+                aggregate_limit,
+                "mandate aggregate limit",
+            )?,
+            initial_uses,
+            valid_from_ms,
+            expires_at_ms,
+            authorization_digest,
+            nonce,
+        };
+        intent.validate().map_err(|error| {
+            PyValueError::new_err(format!(
+                "invalid contract asset-transfer mandate intent: {error}"
+            ))
+        })?;
+        Ok(Instruction::new(
+            RegisterContractAssetTransferMandateV1::new(intent).into(),
+        ))
+    }
+
+    /// Revoke the remaining authorization using exact revision compare-and-set.
+    #[classmethod]
+    fn revoke_contract_asset_transfer_mandate_v1(
+        _cls: &Bound<'_, PyType>,
+        mandate_id_hex: &str,
+        expected_revision: u64,
+    ) -> PyResult<Self> {
+        let mandate_id = ContractAssetTransferMandateIdV1::new(parse_consensus_hash(
+            mandate_id_hex,
+            "contract asset-transfer mandate id",
+        )?);
+        Ok(Instruction::new(
+            RevokeContractAssetTransferMandateV1::new(mandate_id, expected_revision).into(),
+        ))
+    }
+
+    /// Build the exact contract-only execution instruction.
+    ///
+    /// Consensus rejects this instruction when submitted as a top-level user
+    /// effect; deployed Kotodama code reaches the same primitive through its
+    /// dedicated syscall.
+    #[classmethod]
+    fn execute_contract_asset_transfer_mandate_v1(
+        _cls: &Bound<'_, PyType>,
+        mandate_id_hex: &str,
+        source_asset_id: &str,
+        destination: &str,
+        amount: &str,
+        evidence_digest_hex: &str,
+        expected_revision: u64,
+    ) -> PyResult<Self> {
+        let source = parse_asset_id(source_asset_id)?;
+        ensure_ed25519_account(source.account())?;
+        let destination = parse_account_id(destination)?;
+        ensure_ed25519_account(&destination)?;
+        let amount = parse_typed_quantity(amount, "mandate execution amount")?;
+        if amount.is_zero() {
+            return Err(PyValueError::new_err(
+                "mandate execution amount must be positive",
+            ));
+        }
+        Ok(Instruction::new(
+            ExecuteContractAssetTransferMandateV1::new(
+                ContractAssetTransferMandateIdV1::new(parse_consensus_hash(
+                    mandate_id_hex,
+                    "contract asset-transfer mandate id",
+                )?),
+                source,
+                destination,
+                amount,
+                parse_consensus_hash(evidence_digest_hex, "execution evidence digest")?,
+                expected_revision,
+            )
+            .into(),
         ))
     }
 
@@ -17343,6 +17702,42 @@ fn build_find_asset_escrow_query_py(
     let request = QueryRequest::Singular(SingularQueryBox::FindAssetEscrowById(
         FindAssetEscrowById::new(parse_escrow_id(escrow_id, "escrow_id")?),
     ));
+    let signed = request
+        .with_authority(authority)
+        .try_sign(&key_pair)
+        .map_err(|error| PyValueError::new_err(format!("query signing failed: {error}")))?;
+    Ok(Py::from(PyBytes::new(py, &signed.encode_versioned())))
+}
+
+#[pyfunction]
+#[pyo3(name = "build_find_contract_asset_transfer_mandate_query_v1")]
+/// Build the exact versioned Norito signed query for one mandate record.
+fn build_find_contract_asset_transfer_mandate_query_v1_py(
+    py: Python<'_>,
+    authority: &str,
+    private_key: &[u8],
+    mandate_id_hex: &str,
+) -> PyResult<Py<PyBytes>> {
+    let authority = parse_account_id(authority)?;
+    ensure_ed25519_account(&authority)?;
+    let private = parse_private_key(private_key)?;
+    let key_pair = KeyPair::from_private_key(private).map_err(|error| {
+        PyValueError::new_err(format!("failed to reconstruct key pair: {error}"))
+    })?;
+    if key_pair.public_key() != authority.signatory() {
+        return Err(PyValueError::new_err(
+            "query private key does not match the authority account",
+        ));
+    }
+    let mandate_id = ContractAssetTransferMandateIdV1::new(parse_consensus_hash(
+        mandate_id_hex,
+        "contract asset-transfer mandate id",
+    )?);
+    let request = QueryRequest::Singular(
+        SingularQueryBox::FindContractAssetTransferMandateByIdV1(
+            FindContractAssetTransferMandateByIdV1::new(mandate_id),
+        ),
+    );
     let signed = request
         .with_authority(authority)
         .try_sign(&key_pair)
@@ -20675,6 +21070,10 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(load_keypair_py, module)?)?;
     module.add_function(wrap_pyfunction!(sign_py, module)?)?;
     module.add_function(wrap_pyfunction!(build_find_asset_escrow_query_py, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        build_find_contract_asset_transfer_mandate_query_v1_py,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(verify_py, module)?)?;
     module.add_function(wrap_pyfunction!(public_key_multihash_py, module)?)?;
     module.add_function(wrap_pyfunction!(private_key_multihash_py, module)?)?;

@@ -947,6 +947,14 @@ fn preflight_singular_source_materialization(
                 charge(record, &mut remaining)?;
             }
         }
+        SingularQueryBox::FindContractAssetTransferMandateByIdV1(query) => {
+            if let Some(record) = world
+                .contract_asset_transfer_mandates()
+                .get(&query.mandate_id)
+            {
+                charge(record, &mut remaining)?;
+            }
+        }
         SingularQueryBox::FindAnonymousAssetEscrowById(query) => {
             if let Some(record) = world.anonymous_asset_escrows().get(&query.escrow_id) {
                 charge(record, &mut remaining)?;
@@ -1189,6 +1197,9 @@ impl ExecuteSingularQuery for SingularQueryBox {
                 Ok(SingularQueryOutputBox::from(q.execute(state)?))
             }
             SingularQueryBox::FindAssetTransferCapabilityByIdV1(q) => {
+                Ok(SingularQueryOutputBox::from(q.execute(state)?))
+            }
+            SingularQueryBox::FindContractAssetTransferMandateByIdV1(q) => {
                 Ok(SingularQueryOutputBox::from(q.execute(state)?))
             }
             SingularQueryBox::FindAnonymousAssetEscrowById(q) => {

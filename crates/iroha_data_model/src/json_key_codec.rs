@@ -109,6 +109,16 @@ impl JsonKeyCodec for crate::asset_transfer_capability::AssetTransferCapabilityI
     }
 }
 
+impl JsonKeyCodec for crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1 {
+    fn encode_json_key(&self, out: &mut String) {
+        self.as_hash().encode_json_key(out);
+    }
+
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        <Hash as JsonKeyCodec>::decode_json_key(encoded).map(Self::new)
+    }
+}
+
 impl JsonKeyCodec for crate::account::rekey::AccountAlias {
     fn encode_json_key(&self, out: &mut String) {
         let mut buf = String::new();

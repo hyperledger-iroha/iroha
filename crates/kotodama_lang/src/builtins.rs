@@ -358,6 +358,7 @@ pub enum Builtin {
     MintAsset,
     BurnAsset,
     TransferAsset,
+    ExecuteContractAssetTransferMandate,
     SetAssetTransferFreeze,
     SetAssetTransferDailyLimit,
     AccountRecoveryPropose,
@@ -652,6 +653,7 @@ impl Builtin {
             "mint_asset" => Self::MintAsset,
             "burn_asset" => Self::BurnAsset,
             "transfer_asset" => Self::TransferAsset,
+            "execute_contract_asset_transfer_mandate" => Self::ExecuteContractAssetTransferMandate,
             "set_asset_transfer_freeze" => Self::SetAssetTransferFreeze,
             "set_asset_transfer_daily_limit" => Self::SetAssetTransferDailyLimit,
             "account_recovery_propose" => Self::AccountRecoveryPropose,
@@ -916,6 +918,7 @@ impl Builtin {
             Self::MintAsset => "mint_asset",
             Self::BurnAsset => "burn_asset",
             Self::TransferAsset => "transfer_asset",
+            Self::ExecuteContractAssetTransferMandate => "execute_contract_asset_transfer_mandate",
             Self::SetAssetTransferFreeze => "set_asset_transfer_freeze",
             Self::SetAssetTransferDailyLimit => "set_asset_transfer_daily_limit",
             Self::AccountRecoveryPropose => "account_recovery_propose",
@@ -1203,6 +1206,7 @@ impl Builtin {
             Self::MintAsset => "ledger::asset::mint",
             Self::BurnAsset => "ledger::asset::burn",
             Self::TransferAsset => "ledger::asset::transfer",
+            Self::ExecuteContractAssetTransferMandate => "ledger::asset::mandate::execute",
             Self::SetAssetTransferFreeze => "ledger::asset::set_transfer_freeze",
             Self::SetAssetTransferDailyLimit => "ledger::asset::set_transfer_daily_limit",
             Self::RegisterAsset => "ledger::asset::register",
@@ -1471,6 +1475,7 @@ impl Builtin {
             | Self::MintAsset
             | Self::BurnAsset
             | Self::TransferAsset
+            | Self::ExecuteContractAssetTransferMandate
             | Self::SetAssetTransferFreeze
             | Self::SetAssetTransferDailyLimit
             | Self::AccountRecoveryPropose
@@ -1855,6 +1860,9 @@ impl Builtin {
             Self::MintAsset => &[s::SYSCALL_MINT_ASSET],
             Self::BurnAsset => &[s::SYSCALL_BURN_ASSET],
             Self::TransferAsset => &[s::SYSCALL_TRANSFER_ASSET_SCOPED],
+            Self::ExecuteContractAssetTransferMandate => {
+                &[s::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE]
+            }
             Self::SetAssetTransferFreeze => &[s::SYSCALL_SET_ASSET_TRANSFER_FREEZE],
             Self::SetAssetTransferDailyLimit => &[s::SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT],
             Self::AccountRecoveryPropose => &[s::SYSCALL_ACCOUNT_RECOVERY_PROPOSE],
@@ -2255,6 +2263,19 @@ impl Builtin {
                 ],
                 "()",
             ),
+            Self::ExecuteContractAssetTransferMandate => S::new(
+                &[
+                    "bytes",
+                    "AccountId",
+                    "AssetDefinitionId",
+                    "DataSpaceId",
+                    "AccountId",
+                    "quantity",
+                    "bytes",
+                    "int",
+                ],
+                "()",
+            ),
             Self::SetAssetTransferFreeze => {
                 S::new(&["AccountId", "AssetDefinitionId", "bool"], "()")
             }
@@ -2533,6 +2554,16 @@ impl Builtin {
                 "asset_definition",
                 "amount",
                 "dataspace",
+            ]),
+            Self::ExecuteContractAssetTransferMandate => signature.with_names(&[
+                "mandate_id",
+                "source",
+                "asset_definition",
+                "dataspace",
+                "destination",
+                "amount",
+                "evidence_digest",
+                "expected_revision",
             ]),
             Self::SetAssetTransferFreeze => {
                 signature.with_names(&["account", "asset_definition", "frozen"])
@@ -3047,6 +3078,63 @@ mod tests {
             assert_eq!(signature.parameter_names, parameter_names);
             assert_eq!(signature.return_type, "()");
         }
+    }
+
+    #[test]
+    fn contract_asset_transfer_mandate_registry_is_exact() {
+        use ivm_abi::syscalls as s;
+
+        let builtin = Builtin::ExecuteContractAssetTransferMandate;
+        assert_eq!(builtin.name(), "execute_contract_asset_transfer_mandate");
+        assert_eq!(builtin.source_name(), "ledger::asset::mandate::execute");
+        assert_eq!(
+            Builtin::from_source_name("ledger::asset::mandate::execute"),
+            Some(builtin)
+        );
+        assert_eq!(
+            Builtin::from_source_name("execute_contract_asset_transfer_mandate"),
+            None
+        );
+        assert_eq!(
+            builtin.operation_syscalls(),
+            &[s::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE]
+        );
+        assert_eq!(
+            builtin.syscall(),
+            Some(s::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE)
+        );
+        assert_eq!(builtin.lowering(), BuiltinLowering::DirectSyscall);
+        assert_eq!(builtin.effects(), BuiltinEffects::HOST);
+        assert_eq!(builtin.access(), BuiltinAccess::LedgerWrite);
+        assert_eq!(builtin.mode(), BuiltinMode::Any);
+        let signature = builtin.signature();
+        assert_eq!(
+            signature.parameters,
+            &[
+                "bytes",
+                "AccountId",
+                "AssetDefinitionId",
+                "DataSpaceId",
+                "AccountId",
+                "quantity",
+                "bytes",
+                "int",
+            ]
+        );
+        assert_eq!(
+            signature.parameter_names,
+            &[
+                "mandate_id",
+                "source",
+                "asset_definition",
+                "dataspace",
+                "destination",
+                "amount",
+                "evidence_digest",
+                "expected_revision",
+            ]
+        );
+        assert_eq!(signature.return_type, "()");
     }
 
     #[test]

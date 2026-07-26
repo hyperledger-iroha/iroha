@@ -1029,6 +1029,10 @@ mod model {
         FindAssetTransferCapabilityByIdV1(
             asset_transfer_capability::prelude::FindAssetTransferCapabilityByIdV1,
         ),
+        /// Fetch a contract-only bounded asset-transfer mandate by identifier.
+        FindContractAssetTransferMandateByIdV1(
+            contract_asset_transfer_mandate::prelude::FindContractAssetTransferMandateByIdV1,
+        ),
         /// Fetch a native anonymous asset escrow by identifier.
         FindAnonymousAssetEscrowById(escrow::prelude::FindAnonymousAssetEscrowById),
         /// Fetch a trigger by identifier.
@@ -1237,6 +1241,10 @@ mod model {
         AssetEscrowRecord(crate::escrow::AssetEscrowRecord),
         /// Exact bounded asset-transfer capability payload.
         AssetTransferCapabilityV1(crate::asset_transfer_capability::AssetTransferCapabilityV1),
+        /// Contract-only bounded asset-transfer mandate payload.
+        ContractAssetTransferMandateV1(
+            crate::contract_asset_transfer_mandate::ContractAssetTransferMandateV1,
+        ),
         /// Native anonymous asset escrow payload.
         AnonymousAssetEscrowRecord(crate::escrow::AnonymousAssetEscrowRecord),
         /// Trigger payload.
@@ -4126,6 +4134,7 @@ impl_singular_queries! {
     asset::prelude::FindAssetDefinitionById => crate::asset::definition::AssetDefinition,
     escrow::prelude::FindAssetEscrowById => crate::escrow::AssetEscrowRecord,
     asset_transfer_capability::prelude::FindAssetTransferCapabilityByIdV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
+    contract_asset_transfer_mandate::prelude::FindContractAssetTransferMandateByIdV1 => crate::contract_asset_transfer_mandate::ContractAssetTransferMandateV1,
     escrow::prelude::FindAnonymousAssetEscrowById => crate::escrow::AnonymousAssetEscrowRecord,
     trigger::prelude::FindTriggerById => crate::trigger::Trigger,
     oracle::FindTwitterBindingByHash => crate::oracle::TwitterBindingRecord,
@@ -4865,6 +4874,30 @@ pub mod asset_transfer_capability {
             FindAssetTransferCapabilitiesBySourceV1, FindAssetTransferCapabilitiesByStatusV1,
             FindAssetTransferCapabilitiesV1, FindAssetTransferCapabilityByIdV1,
         };
+    }
+}
+
+pub mod contract_asset_transfer_mandate {
+    //! Contract-only bounded asset-transfer mandate queries.
+
+    use derive_more::Display;
+
+    use crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1;
+
+    queries! {
+        /// Find one contract-only bounded asset-transfer mandate by id.
+        #[derive(Display)]
+        #[display("Find contract asset transfer mandate `{mandate_id:?}`")]
+        #[repr(transparent)]
+        pub struct FindContractAssetTransferMandateByIdV1 {
+            /// Mandate identifier.
+            pub mandate_id: ContractAssetTransferMandateIdV1,
+        }
+    }
+
+    /// Prelude exports for transfer-mandate queries.
+    pub mod prelude {
+        pub use super::FindContractAssetTransferMandateByIdV1;
     }
 }
 
@@ -7060,6 +7093,10 @@ pub mod error {
             AssetEscrow(crate::escrow::EscrowId),
             /// Failed to find exact bounded asset-transfer capability: `{0:?}`
             AssetTransferCapability(crate::asset_transfer_capability::AssetTransferCapabilityIdV1),
+            /// Failed to find contract-only bounded asset-transfer mandate: `{0:?}`
+            ContractAssetTransferMandate(
+                crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1,
+            ),
             /// Failed to find chain-authoritative `SoraFS` pin manifest: `{0:?}`
             SorafsPinManifest(crate::sorafs::pin_registry::ManifestDigest),
             /// Failed to find the active authoritative `SoraFS` orderbook policy

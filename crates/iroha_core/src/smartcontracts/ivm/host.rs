@@ -10234,6 +10234,31 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<QS> {
             | ivm::syscalls::SYSCALL_ANONYMOUS_ESCROW_RESOLVE_DISPUTE => {
                 Some(ivm::host::reserve_available_syscall_gas(vm)?)
             }
+            ivm::syscalls::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE => {
+                if self.current_contract_runtime_context.is_none()
+                    || self.current_entrypoint_authorization.is_none()
+                {
+                    return Err(ivm::VMError::PermissionDenied);
+                }
+                for (register, pointer_type) in [
+                    (10, PointerType::Blob),
+                    (11, PointerType::AccountId),
+                    (12, PointerType::AssetDefinitionId),
+                    (13, PointerType::DataSpaceId),
+                    (14, PointerType::AccountId),
+                    (15, PointerType::Quantity),
+                    (16, PointerType::Blob),
+                ] {
+                    vm.ensure_public_register(register)?;
+                    let payload_len =
+                        quote_tlv_payload_len_at(vm, vm.register(register), pointer_type)?;
+                    if matches!(register, 10 | 16) && payload_len != iroha_crypto::Hash::LENGTH {
+                        return Err(ivm::VMError::DecodeError);
+                    }
+                }
+                vm.ensure_public_register(17)?;
+                Some(ivm::host::reserve_available_syscall_gas(vm)?)
+            }
             ivm::syscalls::SYSCALL_SET_SMARTCONTRACT_EXECUTION_DEPTH => {
                 Some(ivm::host::reserve_available_syscall_gas(vm)?)
             }
@@ -10513,6 +10538,65 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<QS> {
                 let isi = Transfer::asset_quantity(asset_id, amount, to);
                 let instr = InstructionBox::from(TransferBox::from(isi));
                 Ok(self.queue_instruction(instr))
+            }
+            ivm::syscalls::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE => {
+                if self.current_contract_runtime_context.is_none()
+                    || self.current_entrypoint_authorization.is_none()
+                {
+                    return Err(ivm::VMError::PermissionDenied);
+                }
+                let mandate_bytes = Self::decode_tlv_blob(vm, vm.register(10))?;
+                let evidence_bytes = Self::decode_tlv_blob(vm, vm.register(16))?;
+                let mandate_hash_bytes: [u8; Hash::LENGTH] = mandate_bytes
+                    .try_into()
+                    .map_err(|_| ivm::VMError::DecodeError)?;
+                let evidence_hash_bytes: [u8; Hash::LENGTH] = evidence_bytes
+                    .try_into()
+                    .map_err(|_| ivm::VMError::DecodeError)?;
+                if mandate_hash_bytes[Hash::LENGTH - 1] & 1 == 0
+                    || evidence_hash_bytes[Hash::LENGTH - 1] & 1 == 0
+                {
+                    return Err(ivm::VMError::DecodeError);
+                }
+                let source_account: AccountId =
+                    Self::decode_tlv_typed(vm, vm.register(11), PointerType::AccountId)?;
+                let asset_definition: AssetDefinitionId =
+                    Self::decode_tlv_typed(vm, vm.register(12), PointerType::AssetDefinitionId)?;
+                let dataspace: DataSpaceId =
+                    Self::decode_tlv_typed(vm, vm.register(13), PointerType::DataSpaceId)?;
+                let destination: AccountId =
+                    Self::decode_tlv_typed(vm, vm.register(14), PointerType::AccountId)?;
+                let amount = Self::decode_quantity(vm, vm.register(15))?;
+                let scope = {
+                    let state_ref = self
+                        .query_state
+                        .get()
+                        .ok_or(ivm::VMError::PermissionDenied)?;
+                    match state_ref.asset_balance_policy(&asset_definition)? {
+                        AssetBalancePolicy::Global => {
+                            if dataspace != DataSpaceId::UNIVERSAL {
+                                return Err(ivm::VMError::DecodeError);
+                            }
+                            AssetBalanceScope::Global
+                        }
+                        AssetBalancePolicy::DataspaceRestricted => {
+                            AssetBalanceScope::Dataspace(dataspace)
+                        }
+                    }
+                };
+                let source = AssetId::with_scope(asset_definition, source_account, scope);
+                let instruction =
+                    iroha_data_model::isi::ExecuteContractAssetTransferMandateV1::new(
+                        iroha_data_model::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1::new(
+                            Hash::prehashed(mandate_hash_bytes),
+                        ),
+                        source,
+                        destination,
+                        amount,
+                        Hash::prehashed(evidence_hash_bytes),
+                        vm.register(17),
+                    );
+                self.queue_instruction_after_preflight(vm, InstructionBox::from(instruction))
             }
             ivm::syscalls::SYSCALL_SET_ASSET_TRANSFER_FREEZE => {
                 let account: AccountId =
@@ -15086,6 +15170,7 @@ seiyaku PrivilegedBinding {
         ));
         assert_eq!(vm.register(11), retired_blob_evidence_ptr);
         assert!(host.queued.is_empty());
+
     }
 
     #[test]
@@ -16425,6 +16510,240 @@ mod tests {
             host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm),
             Err(ivm::VMError::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn contract_asset_transfer_mandate_syscall_decodes_exact_abi_and_fails_closed() {
+        crate::test_alias::ensure();
+        let authority = ALICE_ID.clone();
+        let destination = BOB_ID.clone();
+        let state = contract_test_state(&authority);
+        let contract_address = install_contract(
+            &state,
+            &authority,
+            r#"
+seiyaku MandateHostFixture {
+  kotoage fn execute_order() {}
+}
+"#,
+            315,
+        );
+        let definition = AssetDefinitionId::new(
+            fixture_domain_id(),
+            "digital_ils".parse().expect("asset name"),
+        );
+        let next_height = u64::try_from(state.view().height() + 1)
+            .ok()
+            .and_then(core::num::NonZeroU64::new)
+            .expect("next height");
+        let mut block = state.block(BlockHeader::new(next_height, None, None, None, 100, 0));
+        let mut transaction = block.transaction();
+        transaction.world.insert_asset_definition_entry(
+            definition.clone(),
+            AssetDefinition::numeric(definition.clone())
+                .with_name("Digital ILS".to_owned())
+                .with_balance_scope_policy(AssetBalancePolicy::Global)
+                .build(&authority),
+        );
+        transaction.apply();
+        block.commit().expect("commit asset definition");
+
+        let view = state.view();
+        let code_hash = *view
+            .world()
+            .contract_instances()
+            .get(&contract_address)
+            .expect("installed contract");
+        let context = ContractRuntimeExecutionContext {
+            contract_address: contract_address.clone(),
+            contract_subject: contract_address.subject_id(),
+            contract_alias: None,
+            entrypoint: "execute_order".to_owned(),
+        };
+        let authorization = ContractEntrypointAuthorizationSnapshot::new(
+            authority.clone(),
+            context.entrypoint.clone(),
+            None,
+            &crate::smartcontracts::code::BoundContractIdentity {
+                contract_address: contract_address.clone(),
+                contract_alias: None,
+                contract_alias_binding: None,
+                code_hash,
+            },
+        );
+        let bind_host = || {
+            let mut host: CoreHostImpl<QueryStateSlot<_>> =
+                CoreHostImpl::new(authority.clone());
+            host.set_query_state(&view);
+            host.set_contract_runtime_context(Some(context.clone()));
+            host.set_contract_entrypoint_authorization(Some(authorization.clone()));
+            host
+        };
+        let canonical_mandate = Hash::new(b"mandate-id");
+        let canonical_evidence = Hash::new(b"execution-evidence");
+        let populate_vm = |mandate: &[u8], evidence: &[u8], mandate_type: PointerType| {
+            let mut vm = IVM::new(1_000_000);
+            let mandate_ptr = store_tlv(&mut vm, mandate_type, mandate);
+            let source_ptr = store_tlv(&mut vm, PointerType::AccountId, &authority.encode());
+            let definition_ptr = store_tlv(
+                &mut vm,
+                PointerType::AssetDefinitionId,
+                &definition.encode(),
+            );
+            let dataspace_ptr = store_tlv(
+                &mut vm,
+                PointerType::DataSpaceId,
+                &DataSpaceId::UNIVERSAL.encode(),
+            );
+            let destination_ptr = store_tlv(&mut vm, PointerType::AccountId, &destination.encode());
+            let amount_ptr = store_quantity(&mut vm, &Quantity::from(7_u32));
+            let evidence_ptr = store_tlv(&mut vm, PointerType::Blob, evidence);
+            for (register, value) in [
+                (10, mandate_ptr),
+                (11, source_ptr),
+                (12, definition_ptr),
+                (13, dataspace_ptr),
+                (14, destination_ptr),
+                (15, amount_ptr),
+                (16, evidence_ptr),
+                (17, 9),
+            ] {
+                vm.set_register(register, value);
+            }
+            vm
+        };
+
+        let mut host = bind_host();
+        let mut vm = populate_vm(
+            canonical_mandate.as_ref(),
+            canonical_evidence.as_ref(),
+            PointerType::Blob,
+        );
+        host.prepare_syscall(
+            ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+            &vm,
+        )
+        .expect("quote exact mandate syscall");
+        host.syscall(
+            ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+            &mut vm,
+        )
+        .expect("queue exact mandate instruction");
+        let queued = host.queued.first().expect("queued instruction");
+        assert_eq!(queued.authority, contract_address.subject_id());
+        let queued_context = queued
+            .contract_runtime_context
+            .as_ref()
+            .expect("queued exact contract frame");
+        assert_eq!(queued_context.contract_address, context.contract_address);
+        assert_eq!(queued_context.contract_subject, context.contract_subject);
+        assert_eq!(queued_context.entrypoint, context.entrypoint);
+        let execute = queued
+            .instruction
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::ExecuteContractAssetTransferMandateV1>()
+            .expect("typed mandate instruction");
+        assert_eq!(execute.mandate_id.as_hash(), &canonical_mandate);
+        assert_eq!(
+            execute.source,
+            AssetId::with_scope(
+                definition.clone(),
+                authority.clone(),
+                AssetBalanceScope::Global
+            )
+        );
+        assert_eq!(execute.destination, destination);
+        assert_eq!(execute.amount, Quantity::from(7_u32));
+        assert_eq!(execute.evidence_digest, canonical_evidence);
+        assert_eq!(execute.expected_revision, 9);
+
+        let generic_host = CoreHost::new(authority.clone());
+        let canonical_vm = populate_vm(
+            canonical_mandate.as_ref(),
+            canonical_evidence.as_ref(),
+            PointerType::Blob,
+        );
+        assert_eq!(
+            generic_host.prepare_syscall(
+                ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+                &canonical_vm,
+            ),
+            Err(ivm::VMError::PermissionDenied)
+        );
+
+        for (label, mandate, evidence, mandate_type) in [
+            (
+                "short mandate id",
+                vec![0x11; Hash::LENGTH - 1],
+                canonical_evidence.as_ref().to_vec(),
+                PointerType::Blob,
+            ),
+            (
+                "wrong mandate pointer type",
+                canonical_mandate.as_ref().to_vec(),
+                canonical_evidence.as_ref().to_vec(),
+                PointerType::Name,
+            ),
+        ] {
+            let host = bind_host();
+            let invalid_vm = populate_vm(&mandate, &evidence, mandate_type);
+            assert!(
+                host.prepare_syscall(
+                    ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+                    &invalid_vm,
+                )
+                .is_err(),
+                "{label} must fail during preparation"
+            );
+        }
+
+        let mut noncanonical_evidence = [0x44; Hash::LENGTH];
+        noncanonical_evidence[Hash::LENGTH - 1] &= !1;
+        let mut host = bind_host();
+        let mut invalid_vm = populate_vm(
+            canonical_mandate.as_ref(),
+            &noncanonical_evidence,
+            PointerType::Blob,
+        );
+        host.prepare_syscall(
+            ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+            &invalid_vm,
+        )
+        .expect("length/type preflight accepts a 32-byte blob");
+        assert_eq!(
+            host.syscall(
+                ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+                &mut invalid_vm,
+            ),
+            Err(ivm::VMError::DecodeError)
+        );
+        assert!(host.queued.is_empty());
+
+        let mut host = bind_host();
+        let mut invalid_vm = populate_vm(
+            canonical_mandate.as_ref(),
+            canonical_evidence.as_ref(),
+            PointerType::Blob,
+        );
+        let noncanonical_dataspace = store_tlv(
+            &mut invalid_vm,
+            PointerType::DataSpaceId,
+            &DataSpaceId::new(9).encode(),
+        );
+        invalid_vm.set_register(13, noncanonical_dataspace);
+        host.prepare_syscall(
+            ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+            &invalid_vm,
+        )
+        .expect("typed non-canonical dataspace reaches policy validation");
+        assert_eq!(
+            host.syscall(
+                ivm_sys::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
+                &mut invalid_vm,
+            ),
+            Err(ivm::VMError::DecodeError)
+        );
+        assert!(host.queued.is_empty());
     }
 
     fn build_fixture_account(id: &AccountId, authority: &AccountId) -> Account {
