@@ -4,11 +4,11 @@
 #![allow(unsafe_op_in_unsafe_fn)] // PyO3 generates historical wrappers that require this on edition 2024
 
 use core::{
-    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     time::Duration,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::{TryFrom, TryInto},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
@@ -36,6 +36,7 @@ use iroha_data_model::{
     account::{
         Account, OpaqueAccountId,
         address::{AccountAddress, AccountAddressError},
+        controller::{MultisigMember, MultisigPolicy},
     },
     asset::{
         AssetBalanceScope,
@@ -53,8 +54,8 @@ use iroha_data_model::{
     },
     domain::prelude::{Domain, DomainId},
     escrow::{
-        AssetLockAttestationValue, AssetLockCondition, AssetLockOracleCondition,
-        AssetLockPredicate, AssetLockWithinCondition, EscrowId,
+        ConditionalEscrowCondition, ConditionalEscrowValue, EscrowId,
+        hash_conditional_escrow_evidence_digest,
     },
     events::time::{ExecutionTime, Schedule as TimeSchedule, TimeEventFilter},
     identifier::{
@@ -65,8 +66,8 @@ use iroha_data_model::{
         RemoveKeyValue, Revoke, SetAssetHoldingLimit, SetKeyValue, SetParameter, Transfer,
         TransferAssetBatch, TransferAssetBatchEntry, Unregister,
         escrow::{
-            AttestAssetLockCondition, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
-            OpenAssetLock,
+            AttestEscrowCondition, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
+            ExpireConditionalEscrow, OpenAssetLock, OpenConditionalEscrow,
         },
         identifier::{
             ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,
@@ -121,6 +122,9 @@ use iroha_data_model::{
         ZK_ACE_PQ_AUTHORIZATION_V0_BACKEND, ZK_ACE_PQ_AUTHORIZATION_V0_DOMAIN_TAG,
         ZkAcePublicInputsV1, ZkAceWitnessV1,
     },
+};
+use iroha_executor_data_model::isi::multisig::{
+    MultisigApprove, MultisigPropose, MultisigRegister, MultisigSpec,
 };
 use iroha_primitives::{
     json::Json,
@@ -493,6 +497,116 @@ fn parse_account_id(value: &str) -> PyResult<AccountId> {
         Err(err) => Err(err.to_string()),
     };
     parsed.map_err(|err| PyValueError::new_err(format!("invalid account id: {err}")))
+}
+
+fn parse_canonical_i105_for_discriminant(
+    value: &str,
+    chain_discriminant: u16,
+    context: &str,
+) -> PyResult<AccountId> {
+    if value.is_empty() || value.trim() != value {
+        return Err(PyValueError::new_err(format!(
+            "{context} must be a non-empty exact canonical I105 literal"
+        )));
+    }
+    let address =
+        AccountAddress::parse_encoded(value, Some(chain_discriminant)).map_err(|err| {
+            PyValueError::new_err(format!(
+                "{context} is not canonical I105 for chain discriminant {chain_discriminant}: {err}"
+            ))
+        })?;
+    let canonical = address
+        .to_i105_for_discriminant(chain_discriminant)
+        .map_err(|err| PyValueError::new_err(format!("failed to project {context}: {err}")))?;
+    if canonical != value {
+        return Err(PyValueError::new_err(format!(
+            "{context} must use its exact canonical I105 spelling"
+        )));
+    }
+    address
+        .to_account_id()
+        .map_err(|err| PyValueError::new_err(format!("invalid {context}: {err}")))
+}
+
+fn native_multisig_spec_and_account(
+    signatories: Vec<(String, u16)>,
+    quorum: u16,
+    transaction_ttl_ms: u64,
+    chain_discriminant: u16,
+) -> PyResult<(MultisigSpec, AccountId)> {
+    if signatories.is_empty() {
+        return Err(PyValueError::new_err(
+            "signatories must contain at least one single-key account",
+        ));
+    }
+    let quorum = NonZeroU16::new(quorum)
+        .ok_or_else(|| PyValueError::new_err("quorum must be greater than zero"))?;
+    let transaction_ttl_ms = NonZeroU64::new(transaction_ttl_ms)
+        .ok_or_else(|| PyValueError::new_err("transaction_ttl_ms must be greater than zero"))?;
+
+    let mut spec_signatories = BTreeMap::new();
+    let mut policy_members = Vec::with_capacity(signatories.len());
+    for (index, (literal, weight)) in signatories.into_iter().enumerate() {
+        let context = format!("signatories[{index}].account_id");
+        let account =
+            parse_canonical_i105_for_discriminant(&literal, chain_discriminant, &context)?;
+        let public_key = account.try_signatory().cloned().ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "{context} must be a single-key account; nested multisig members are not supported"
+            ))
+        })?;
+        let spec_weight = u8::try_from(weight).map_err(|_| {
+            PyValueError::new_err(format!(
+                "signatories[{index}].weight must be in the range 1..=255"
+            ))
+        })?;
+        if spec_weight == 0 {
+            return Err(PyValueError::new_err(format!(
+                "signatories[{index}].weight must be in the range 1..=255"
+            )));
+        }
+        if spec_signatories.insert(account, spec_weight).is_some() {
+            return Err(PyValueError::new_err(format!(
+                "signatories[{index}] duplicates an earlier account"
+            )));
+        }
+        policy_members.push(MultisigMember::new(public_key, weight).map_err(|err| {
+            PyValueError::new_err(format!(
+                "invalid signatories[{index}] multisig member: {err}"
+            ))
+        })?);
+    }
+
+    let policy = MultisigPolicy::new(quorum.get(), policy_members)
+        .map_err(|err| PyValueError::new_err(format!("invalid multisig policy: {err}")))?;
+    let account = AccountId::new_multisig(policy);
+    let spec = MultisigSpec::new(spec_signatories, quorum, transaction_ttl_ms);
+    Ok((spec, account))
+}
+
+#[pyfunction(
+    name = "derive_native_multisig_account_id",
+    signature = (signatories, quorum, transaction_ttl_ms, *, chain_discriminant)
+)]
+fn derive_native_multisig_account_id_py(
+    signatories: Vec<(String, u16)>,
+    quorum: u16,
+    transaction_ttl_ms: u64,
+    chain_discriminant: u16,
+) -> PyResult<String> {
+    let (_, account) = native_multisig_spec_and_account(
+        signatories,
+        quorum,
+        transaction_ttl_ms,
+        chain_discriminant,
+    )?;
+    account
+        .to_i105_for_discriminant(chain_discriminant)
+        .map_err(|err| {
+            PyValueError::new_err(format!(
+                "failed to encode canonical multisig AccountId: {err}"
+            ))
+        })
 }
 
 fn parse_fee_sponsor_program_id(value: &str) -> PyResult<FeeSponsorProgramId> {
@@ -14023,97 +14137,6 @@ fn parse_transfer_asset_batch_entries(
         .collect()
 }
 
-fn parse_asset_lock_conditions(raw: &str) -> PyResult<Vec<AssetLockCondition>> {
-    let value = json::from_str::<json::Value>(raw)
-        .map_err(|error| PyValueError::new_err(format!("invalid conditions JSON: {error}")))?;
-    let json::Value::Array(values) = value else {
-        return Err(PyValueError::new_err("conditions JSON must be an array"));
-    };
-    if values.is_empty() {
-        return Err(PyValueError::new_err(
-            "conditional escrow requires at least one condition",
-        ));
-    }
-    let mut ids = HashSet::new();
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let json::Value::Object(mut fields) = value else {
-                return Err(PyValueError::new_err(format!(
-                    "conditions[{index}] must be an object"
-                )));
-            };
-            let context = format!("conditions[{index}]");
-            let kind = json_object_string(&mut fields, "kind", &context)?;
-            let id = json_object_string(&mut fields, "id", &context)?;
-            if !ids.insert(id.clone()) {
-                return Err(PyValueError::new_err(format!(
-                    "duplicate condition id `{id}`"
-                )));
-            }
-            let condition = match kind.as_str() {
-                "oracle" => {
-                    let attestor =
-                        parse_account_id(&json_object_string(&mut fields, "attestor", &context)?)?;
-                    ensure_ed25519_account(&attestor)?;
-                    let sequence =
-                        u32::try_from(json_object_u64(&mut fields, "sequence", &context)?)
-                            .map_err(|_| {
-                                PyValueError::new_err(format!("{context}.sequence exceeds u32"))
-                            })?;
-                    if sequence == 0 {
-                        return Err(PyValueError::new_err(format!(
-                            "{context}.sequence must be positive"
-                        )));
-                    }
-                    let predicate_kind =
-                        json_object_string(&mut fields, "predicate_kind", &context)?;
-                    let predicate_value =
-                        json_object_string(&mut fields, "predicate_value", &context)?;
-                    let predicate = match predicate_kind.as_str() {
-                        "text_equals" => AssetLockPredicate::TextEquals(predicate_value),
-                        "quantity_at_most" => AssetLockPredicate::QuantityAtMost(
-                            parse_typed_quantity(&predicate_value, "condition predicate quantity")?,
-                        ),
-                        _ => {
-                            return Err(PyValueError::new_err(format!(
-                                "{context}.predicate_kind must be text_equals or quantity_at_most"
-                            )));
-                        }
-                    };
-                    AssetLockCondition::Oracle(AssetLockOracleCondition {
-                        id,
-                        attestor,
-                        predicate,
-                        sequence,
-                    })
-                }
-                "within" => {
-                    let duration_ms = json_object_u64(&mut fields, "duration_ms", &context)?;
-                    if duration_ms == 0 {
-                        return Err(PyValueError::new_err(format!(
-                            "{context}.duration_ms must be positive"
-                        )));
-                    }
-                    AssetLockCondition::Within(AssetLockWithinCondition { id, duration_ms })
-                }
-                _ => {
-                    return Err(PyValueError::new_err(format!(
-                        "{context}.kind must be oracle or within"
-                    )));
-                }
-            };
-            if !fields.is_empty() {
-                return Err(PyValueError::new_err(format!(
-                    "{context} contains unknown fields"
-                )));
-            }
-            Ok(condition)
-        })
-        .collect()
-}
-
 fn parse_optional_hashes(value: Option<&Bound<'_, PyAny>>, context: &str) -> PyResult<Vec<Hash>> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -14123,6 +14146,49 @@ fn parse_optional_hashes(value: Option<&Bound<'_, PyAny>>, context: &str) -> PyR
     }
     py_fixed_array_list(value, context)
         .map(|items| items.into_iter().map(Hash::prehashed).collect())
+}
+
+fn conditional_escrow_evidence_hash_from_py(
+    value: &Bound<'_, PyAny>,
+    context: &str,
+) -> PyResult<Hash> {
+    let raw_digest = py_fixed_array::<32>(value, context)?;
+    Ok(hash_conditional_escrow_evidence_digest(&raw_digest))
+}
+
+fn parse_optional_conditional_evidence_digest(
+    value: Option<&Bound<'_, PyAny>>,
+    context: &str,
+) -> PyResult<Option<Hash>> {
+    value
+        .filter(|value| !value.is_none())
+        .map(|value| conditional_escrow_evidence_hash_from_py(value, context))
+        .transpose()
+}
+
+fn parse_optional_conditional_evidence_digests(
+    value: Option<&Bound<'_, PyAny>>,
+    context: &str,
+) -> PyResult<Vec<Hash>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_none() {
+        return Ok(Vec::new());
+    }
+    py_fixed_array_list(value, context).map(|digests| {
+        digests
+            .iter()
+            .map(hash_conditional_escrow_evidence_digest)
+            .collect()
+    })
+}
+
+#[pyfunction(name = "conditional_escrow_evidence_hash")]
+fn conditional_escrow_evidence_hash_py(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    Ok(hex_encode(
+        conditional_escrow_evidence_hash_from_py(value, "evidence_digest")?.as_ref(),
+    ))
 }
 
 fn quantity_from_py(value: &Bound<'_, PyAny>, context: &str) -> PyResult<Quantity> {
@@ -14446,7 +14512,6 @@ impl PyAccountId {
     #[new]
     fn new(value: &str) -> PyResult<Self> {
         let id = parse_account_id(value)?;
-        ensure_ed25519_account(&id)?;
         Ok(Self { inner: id })
     }
 
@@ -14457,10 +14522,27 @@ impl PyAccountId {
 
     #[getter]
     fn public_key_hex(&self) -> PyResult<String> {
-        let (algorithm, bytes) =
-            public_key_to_bytes(self.inner.signatory(), "account signatory public key")?;
+        let signatory = self.inner.try_signatory().ok_or_else(|| {
+            PyValueError::new_err("multisig AccountId does not have one public key")
+        })?;
+        let (algorithm, bytes) = public_key_to_bytes(signatory, "account signatory public key")?;
         algorithm_guard(algorithm)?;
         Ok(hex::encode(bytes))
+    }
+
+    #[getter]
+    fn is_multisig(&self) -> bool {
+        self.inner.multisig_policy().is_some()
+    }
+
+    fn to_i105_for_discriminant(&self, chain_discriminant: u16) -> PyResult<String> {
+        self.inner
+            .to_i105_for_discriminant(chain_discriminant)
+            .map_err(|err| {
+                PyValueError::new_err(format!(
+                    "failed to encode AccountId for chain discriminant {chain_discriminant}: {err}"
+                ))
+            })
     }
 
     fn __str__(&self) -> String {
@@ -14634,6 +14716,130 @@ impl Instruction {
         Ok(Instruction::new(instruction))
     }
 
+    /// Construct deterministic native multisig registration at its canonical controller id.
+    #[classmethod]
+    #[pyo3(signature = (signatories, quorum, transaction_ttl_ms, *, chain_discriminant, home_domain=None))]
+    fn multisig_register(
+        _cls: &Bound<'_, PyType>,
+        signatories: Vec<(String, u16)>,
+        quorum: u16,
+        transaction_ttl_ms: u64,
+        chain_discriminant: u16,
+        home_domain: Option<&str>,
+    ) -> PyResult<Self> {
+        let (spec, account) = native_multisig_spec_and_account(
+            signatories,
+            quorum,
+            transaction_ttl_ms,
+            chain_discriminant,
+        )?;
+        let home_domain = home_domain
+            .map(|value| {
+                if value.is_empty() || value.trim() != value {
+                    return Err(PyValueError::new_err(
+                        "home_domain must be an exact fully-qualified DomainId",
+                    ));
+                }
+                DomainId::parse_fully_qualified(value).map_err(|err| {
+                    PyValueError::new_err(format!("invalid home_domain `{value}`: {err}"))
+                })
+            })
+            .transpose()?;
+        Ok(Instruction::new(
+            MultisigRegister::new(account, home_domain, spec).into(),
+        ))
+    }
+
+    /// Construct a native multisig proposal over exact canonical instruction frames.
+    #[classmethod]
+    #[pyo3(signature = (account, instructions, *, transaction_ttl_ms=None))]
+    fn multisig_propose<'py>(
+        _cls: &Bound<'py, PyType>,
+        account: &str,
+        instructions: Vec<Bound<'py, Instruction>>,
+        transaction_ttl_ms: Option<u64>,
+    ) -> PyResult<Self> {
+        if instructions.is_empty() {
+            return Err(PyValueError::new_err(
+                "multisig proposal must contain at least one instruction",
+            ));
+        }
+        let account = parse_account_id(account)?;
+        if account.multisig_policy().is_none() {
+            return Err(PyValueError::new_err(
+                "multisig proposal account must have a native multisig controller",
+            ));
+        }
+        let transaction_ttl_ms = transaction_ttl_ms
+            .map(|value| {
+                NonZeroU64::new(value).ok_or_else(|| {
+                    PyValueError::new_err(
+                        "multisig proposal transaction_ttl_ms must be greater than zero",
+                    )
+                })
+            })
+            .transpose()?;
+        let mut instruction_boxes = Vec::with_capacity(instructions.len());
+        for instruction in instructions {
+            instruction_boxes.push(instruction.borrow().inner.clone());
+        }
+        Ok(Instruction::new(
+            MultisigPropose::new(account, instruction_boxes, transaction_ttl_ms).into(),
+        ))
+    }
+
+    /// Hash the exact canonical instruction vector used as a native multisig proposal key.
+    #[classmethod]
+    fn multisig_instructions_hash<'py>(
+        _cls: &Bound<'py, PyType>,
+        instructions: Vec<Bound<'py, Instruction>>,
+    ) -> PyResult<String> {
+        if instructions.is_empty() {
+            return Err(PyValueError::new_err(
+                "multisig proposal must contain at least one instruction",
+            ));
+        }
+        let instruction_boxes = instructions
+            .into_iter()
+            .map(|instruction| instruction.borrow().inner.clone())
+            .collect::<Vec<_>>();
+        Ok(HashOf::new(&instruction_boxes).to_string())
+    }
+
+    /// Construct a native multisig approval for one exact canonical proposal hash.
+    #[classmethod]
+    fn multisig_approve(
+        _cls: &Bound<'_, PyType>,
+        account: &str,
+        instructions_hash: &str,
+    ) -> PyResult<Self> {
+        let account = parse_account_id(account)?;
+        if account.multisig_policy().is_none() {
+            return Err(PyValueError::new_err(
+                "multisig approval account must have a native multisig controller",
+            ));
+        }
+        if instructions_hash.is_empty() || instructions_hash.trim() != instructions_hash {
+            return Err(PyValueError::new_err(
+                "instructions_hash must use exact canonical lowercase hash encoding",
+            ));
+        }
+        let canonical_literal = instructions_hash;
+        let instructions_hash = canonical_literal
+            .parse::<HashOf<Vec<InstructionBox>>>()
+            .map_err(|err| {
+                PyValueError::new_err(format!("invalid multisig instructions_hash: {err}"))
+            })?;
+        if instructions_hash.to_string() != canonical_literal {
+            return Err(PyValueError::new_err(
+                "instructions_hash must use exact canonical lowercase hash encoding",
+            ));
+        }
+        Ok(Instruction::new(
+            MultisigApprove::new(account, instructions_hash).into(),
+        ))
+    }
+
     /// Construct the atomic smart-contract deployment commit instruction.
     #[classmethod]
     #[pyo3(signature = (expected_deploy_nonce, contract_address, code_hash_hex, contract_alias, lease_expiry_ms=None, expected_previous_contract_address=None))]
@@ -14744,14 +14950,24 @@ impl Instruction {
             instruction.json_serialize(&mut payload_json);
         } else if let Some(instruction) = instruction_ref
             .as_any()
-            .downcast_ref::<AttestAssetLockCondition>()
+            .downcast_ref::<OpenConditionalEscrow>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<AttestEscrowCondition>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<ExpireConditionalEscrow>()
         {
             instruction.json_serialize(&mut payload_json);
         } else {
             return Err(PyValueError::new_err(
                 "to_wire_json currently supports TransferAssetBatch, \
-                 SetAssetHoldingLimit, OpenAssetLock, and \
-                 AttestAssetLockCondition",
+                 SetAssetHoldingLimit, OpenAssetLock, OpenConditionalEscrow, \
+                 AttestEscrowCondition, and ExpireConditionalEscrow",
             ));
         }
         let wire_id = iroha_data_model::isi::instruction_wire_id(&self.inner)
@@ -14761,6 +14977,14 @@ impl Instruction {
         projection.set_item("wire_id", wire_id)?;
         projection.set_item("payload", payload)?;
         Ok(projection.unbind())
+    }
+
+    /// Return the canonical framed Norito `InstructionBox` accepted by native multisig APIs.
+    fn to_norito_bytes<'py>(&self, py: Python<'py>) -> PyResult<Py<PyBytes>> {
+        let bytes = norito::to_bytes(&self.inner).map_err(|err| {
+            PyValueError::new_err(format!("failed to encode canonical InstructionBox: {err}"))
+        })?;
+        Ok(Py::from(PyBytes::new(py, &bytes)))
     }
 
     /// Return the stable registry identity used by canonical instruction framing.
@@ -15582,83 +15806,103 @@ impl Instruction {
         Ok(Instruction::new(instruction.into()))
     }
 
+    /// Open an ordered, all-of conditional escrow with an immutable on-chain policy.
+    ///
+    /// `conditions` uses the canonical Norito JSON shape of
+    /// `ConditionalEscrowCondition`. Each optional external `evidence_digest` is decoded as
+    /// exactly 32 raw bytes, then bound as
+    /// `Hash::new(b"iroha:conditional-escrow-evidence:v1\\0" || raw_digest)`.
     #[classmethod]
-    #[pyo3(signature = (escrow_id, asset_definition_id, destination, amount, conditions_json, *, expires_at_ms=None, evidence_hashes=None))]
+    #[pyo3(signature = (escrow_id, asset_definition_id, beneficiary, amount, conditions, expires_at_ms, *, evidence_digests=None))]
     #[allow(clippy::too_many_arguments)]
-    fn open_conditional_asset_lock<'py>(
+    fn open_conditional_escrow<'py>(
         _cls: &Bound<'py, PyType>,
+        py: Python<'py>,
         escrow_id: &str,
         asset_definition_id: &str,
-        destination: &str,
+        beneficiary: &str,
         amount: &str,
-        conditions_json: &str,
-        expires_at_ms: Option<u64>,
-        evidence_hashes: Option<&Bound<'py, PyAny>>,
+        conditions: &Bound<'py, PyAny>,
+        expires_at_ms: u64,
+        evidence_digests: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
+        if expires_at_ms == 0 {
+            return Err(PyValueError::new_err(
+                "conditional escrow expires_at_ms must be greater than zero",
+            ));
+        }
         let escrow_id = parse_escrow_id(escrow_id, "escrow_id")?;
-        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|error| {
+        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
             PyValueError::new_err(format!(
-                "invalid asset definition id `{asset_definition_id}`: {error}"
+                "invalid asset definition id `{asset_definition_id}`: {err}"
             ))
         })?;
-        let destination = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
+        let beneficiary = parse_account_id(beneficiary)?;
         let amount = parse_typed_quantity(amount, "conditional escrow amount")?;
         if amount.is_zero() {
             return Err(PyValueError::new_err(
                 "conditional escrow amount must be positive",
             ));
         }
-        let conditions = parse_asset_lock_conditions(conditions_json)?;
-        let evidence_hashes = parse_optional_hashes(evidence_hashes, "evidence_hashes")?;
-        let mut instruction = OpenAssetLock::conditional(
+        let conditions: Vec<ConditionalEscrowCondition> =
+            py_to_json_model(py, conditions, "conditional escrow conditions")?;
+        if conditions.is_empty() {
+            return Err(PyValueError::new_err(
+                "conditional escrow conditions must not be empty",
+            ));
+        }
+        let evidence_hashes =
+            parse_optional_conditional_evidence_digests(evidence_digests, "evidence_digests")?;
+        let instruction = OpenConditionalEscrow::with_evidence_hashes(
             escrow_id,
             asset_definition,
-            destination,
+            beneficiary,
             amount,
             conditions,
+            expires_at_ms,
             evidence_hashes,
         );
-        instruction.expires_at_ms = expires_at_ms;
         Ok(Instruction::new(instruction.into()))
     }
 
+    /// Attest the next ordered predicate in a native conditional escrow.
+    ///
+    /// The optional digest uses the same v1 domain-separated mapping as opening evidence.
     #[classmethod]
-    #[pyo3(signature = (escrow_id, condition_id, value_kind, value, *, evidence_hash=None))]
-    fn attest_asset_lock_condition(
-        _cls: &Bound<'_, PyType>,
+    #[pyo3(signature = (escrow_id, condition_id, value, *, evidence_digest=None))]
+    fn attest_escrow_condition<'py>(
+        _cls: &Bound<'py, PyType>,
+        py: Python<'py>,
         escrow_id: &str,
         condition_id: &str,
-        value_kind: &str,
-        value: &str,
-        evidence_hash: Option<&Bound<'_, PyAny>>,
+        value: &Bound<'py, PyAny>,
+        evidence_digest: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
-        require_non_blank_unpadded(condition_id, "condition_id")?;
-        let value = match value_kind {
-            "text" => {
-                require_non_blank_unpadded(value, "attestation text")?;
-                AssetLockAttestationValue::Text(value.to_owned())
-            }
-            "quantity" => AssetLockAttestationValue::Quantity(parse_typed_quantity(
-                value,
-                "attestation quantity",
-            )?),
-            _ => {
-                return Err(PyValueError::new_err("value_kind must be text or quantity"));
-            }
-        };
-        let evidence_hash = evidence_hash
-            .filter(|value| !value.is_none())
-            .map(|value| py_fixed_array::<32>(value, "evidence_hash").map(Hash::prehashed))
-            .transpose()?;
+        let condition_id: Name = condition_id.parse().map_err(|err| {
+            PyValueError::new_err(format!(
+                "invalid conditional escrow condition_id `{condition_id}`: {err}"
+            ))
+        })?;
+        let value: ConditionalEscrowValue =
+            py_to_json_model(py, value, "conditional escrow attestation value")?;
+        let evidence_hash =
+            parse_optional_conditional_evidence_digest(evidence_digest, "evidence_digest")?;
         Ok(Instruction::new(
-            AttestAssetLockCondition::new(
+            AttestEscrowCondition::new(
                 parse_escrow_id(escrow_id, "escrow_id")?,
                 condition_id,
                 value,
                 evidence_hash,
             )
             .into(),
+        ))
+    }
+
+    /// Expire and refund a native conditional escrow after its authoritative deadline.
+    #[classmethod]
+    fn expire_conditional_escrow(_cls: &Bound<'_, PyType>, escrow_id: &str) -> PyResult<Self> {
+        Ok(Instruction::new(
+            ExpireConditionalEscrow::new(parse_escrow_id(escrow_id, "escrow_id")?).into(),
         ))
     }
 
@@ -15737,7 +15981,6 @@ impl Instruction {
                 "new RAM-LFE program policy must be inactive; activate it separately",
             ));
         }
-        ensure_ed25519_account(&policy.owner)?;
         Ok(Instruction::new(
             Box::new(RegisterRamLfeProgramPolicy { policy }).into_instruction_box(),
         ))
@@ -15791,7 +16034,6 @@ impl Instruction {
             PyValueError::new_err(format!("invalid identifier policy id: {error}"))
         })?;
         let owner = parse_account_id(owner)?;
-        ensure_ed25519_account(&owner)?;
         let normalization = match normalization {
             "exact" => IdentifierNormalization::Exact,
             "lowercase_trimmed" => IdentifierNormalization::LowercaseTrimmed,
@@ -15893,7 +16135,6 @@ impl Instruction {
         payload: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
         let destination: AccountId = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
         let permission_name: Ident = name.parse().map_err(|err| {
             PyValueError::new_err(format!("invalid permission name `{name}`: {err}"))
         })?;
@@ -15912,7 +16153,6 @@ impl Instruction {
         payload: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
         let destination: AccountId = parse_account_id(destination)?;
-        ensure_ed25519_account(&destination)?;
         let permission_name: Ident = name.parse().map_err(|err| {
             PyValueError::new_err(format!("invalid permission name `{name}`: {err}"))
         })?;
@@ -20668,6 +20908,14 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Instruction>()?;
     module.add_class::<TransactionBuilder>()?;
     module.add_class::<SignedTransactionEnvelope>()?;
+    module.add_function(wrap_pyfunction!(
+        derive_native_multisig_account_id_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        conditional_escrow_evidence_hash_py,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(supported_crypto_algorithms_py, module)?)?;
     module.add_function(wrap_pyfunction!(normalize_crypto_algorithm_py, module)?)?;
     module.add_function(wrap_pyfunction!(generate_keypair_py, module)?)?;

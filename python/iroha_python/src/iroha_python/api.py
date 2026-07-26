@@ -18,7 +18,7 @@ __all__ = [
     "AggregateScope",
     "BatchMode",
     "DeadlineCondition",
-    "EscrowRelease",
+    "EscrowValue",
     "FundingMode",
     "IrohaClient",
     "OracleCondition",
@@ -39,12 +39,6 @@ class BatchMode(str, Enum):
 
     ATOMIC = "Atomic"
     INDEPENDENT = "Independent"
-
-
-class EscrowRelease(str, Enum):
-    """Native conditional-escrow release policy."""
-
-    ALL_CONDITIONS = "AllConditions"
 
 
 class FundingMode(str, Enum):
@@ -74,38 +68,101 @@ class Payment:
 
 
 @dataclass(frozen=True)
+class EscrowValue:
+    """One explicit typed value evaluated by a conditional escrow."""
+
+    kind: str
+    value: Any
+
+    def __post_init__(self) -> None:
+        if self.kind == "Bool":
+            if not isinstance(self.value, bool):
+                raise TypeError("Bool escrow value must be a bool")
+            return
+        if self.kind == "Text":
+            if not isinstance(self.value, str):
+                raise TypeError("Text escrow value must be a string")
+            if not self.value or len(self.value.encode("utf-8")) > 1_024:
+                raise ValueError("Text escrow value must contain 1..=1024 UTF-8 bytes")
+            return
+        if self.kind == "Quantity":
+            if not isinstance(self.value, str) or not self.value:
+                raise TypeError("Quantity escrow value must be a canonical quantity string")
+            return
+        raise ValueError("escrow value kind must be Bool, Text, or Quantity")
+
+    @classmethod
+    def boolean(cls, value: bool) -> "EscrowValue":
+        """Construct an exact Boolean value."""
+
+        return cls("Bool", value)
+
+    @classmethod
+    def text(cls, value: str) -> "EscrowValue":
+        """Construct exact non-empty UTF-8 text."""
+
+        return cls("Text", value)
+
+    @classmethod
+    def quantity(cls, value: Any) -> "EscrowValue":
+        """Construct a non-negative quantity parsed canonically by the native SDK."""
+
+        if isinstance(value, bool):
+            raise TypeError("Quantity escrow value must not be a bool")
+        return cls("Quantity", str(value))
+
+    def to_payload(self) -> dict[str, Any]:
+        """Return the canonical Norito tagged-value payload."""
+
+        return {"kind": self.kind, "value": self.value}
+
+
+@dataclass(frozen=True)
 class OracleCondition:
-    """One ordered, typed oracle predicate."""
+    """One immutable, ordered, attestor-bound predicate."""
 
     id: str
     predicate_kind: str
-    predicate_value: Any
+    predicate_value: Union[EscrowValue, str]
     attestor: str
     order: int
+
+    def __post_init__(self) -> None:
+        for value, name in ((self.id, "id"), (self.attestor, "attestor")):
+            if not isinstance(value, str) or not value or value.strip() != value:
+                raise ValueError(f"oracle condition {name} must be exact non-empty text")
+        if isinstance(self.order, bool) or not isinstance(self.order, int) or self.order <= 0:
+            raise ValueError("oracle condition order must be a positive integer")
+        if self.predicate_kind == "Equals":
+            if not isinstance(self.predicate_value, EscrowValue):
+                raise TypeError("Equals predicate requires an EscrowValue")
+        elif self.predicate_kind == "QuantityAtMost":
+            if not isinstance(self.predicate_value, str) or not self.predicate_value:
+                raise TypeError("QuantityAtMost predicate requires a quantity string")
+        else:
+            raise ValueError("predicate kind must be Equals or QuantityAtMost")
 
     @classmethod
     def equals(
         cls,
         claim: str,
-        expected: str,
+        expected: EscrowValue,
         attestor: str,
         *,
         order: int,
     ) -> "OracleCondition":
-        """Require an oracle to attest exact text equality."""
+        """Require exact typed equality."""
 
-        if not isinstance(expected, str):
-            raise TypeError("text equality expected value must be a string")
         return cls(
             id=claim,
-            predicate_kind="text_equals",
+            predicate_kind="Equals",
             predicate_value=expected,
             attestor=attestor,
             order=order,
         )
 
     @classmethod
-    def at_most(
+    def quantity_at_most(
         cls,
         claim: str,
         maximum: Any,
@@ -113,12 +170,14 @@ class OracleCondition:
         *,
         order: int,
     ) -> "OracleCondition":
-        """Require an oracle quantity no greater than ``maximum``."""
+        """Require an attested quantity no greater than ``maximum``."""
 
+        if isinstance(maximum, bool):
+            raise TypeError("maximum must be a quantity, not bool")
         return cls(
             id=claim,
-            predicate_kind="quantity_at_most",
-            predicate_value=maximum,
+            predicate_kind="QuantityAtMost",
+            predicate_value=str(maximum),
             attestor=attestor,
             order=order,
         )
@@ -126,13 +185,22 @@ class OracleCondition:
     def to_payload(self) -> dict[str, Any]:
         """Return the exact native SDK payload."""
 
+        predicate_value: Any
+        if isinstance(self.predicate_value, EscrowValue):
+            predicate_value = self.predicate_value.to_payload()
+        else:
+            predicate_value = self.predicate_value
         return {
-            "kind": "oracle",
-            "id": self.id,
-            "attestor": self.attestor,
-            "sequence": self.order,
-            "predicate_kind": self.predicate_kind,
-            "predicate_value": str(self.predicate_value),
+            "kind": "Oracle",
+            "value": {
+                "id": self.id,
+                "attestor": self.attestor,
+                "predicate": {
+                    "kind": self.predicate_kind,
+                    "value": predicate_value,
+                },
+                "sequence": self.order,
+            },
         }
 
 
@@ -142,6 +210,16 @@ class DeadlineCondition:
 
     id: str
     duration_ms: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id or self.id.strip() != self.id:
+            raise ValueError("deadline id must be exact non-empty text")
+        if (
+            isinstance(self.duration_ms, bool)
+            or not isinstance(self.duration_ms, int)
+            or self.duration_ms <= 0
+        ):
+            raise ValueError("deadline duration_ms must be a positive integer")
 
     @classmethod
     def within(
@@ -180,7 +258,10 @@ class DeadlineCondition:
     def to_payload(self) -> dict[str, Any]:
         """Return the exact native SDK payload."""
 
-        return {"kind": "within", "id": self.id, "duration_ms": self.duration_ms}
+        return {
+            "kind": "Within",
+            "value": {"id": self.id, "duration_ms": self.duration_ms},
+        }
 
 
 @dataclass(frozen=True)
@@ -256,6 +337,7 @@ class TransactionReceipt(Mapping[str, Any]):
 
 
 Condition = Union[OracleCondition, DeadlineCondition, Mapping[str, Any]]
+EscrowValueInput = Union[EscrowValue, Mapping[str, Any]]
 
 
 def _condition_payload(condition: Condition) -> Mapping[str, Any]:
@@ -264,6 +346,14 @@ def _condition_payload(condition: Condition) -> Mapping[str, Any]:
     if isinstance(condition, Mapping):
         return dict(condition)
     raise TypeError("conditions must contain condition objects or mappings")
+
+
+def _escrow_value_payload(value: EscrowValueInput) -> Mapping[str, Any]:
+    if isinstance(value, EscrowValue):
+        return value.to_payload()
+    if isinstance(value, Mapping):
+        return dict(value)
+    raise TypeError("escrow attestation value must be EscrowValue or a canonical mapping")
 
 
 class _AccountsApi:
@@ -501,15 +591,13 @@ class _EscrowsApi:
         beneficiary: str,
         conditions: Sequence[Condition],
         *,
-        release: EscrowRelease = EscrowRelease.ALL_CONDITIONS,
-        expires_at_ms: Optional[int] = None,
-        evidence_hashes: Optional[Sequence[Any]] = None,
+        expires_at_ms: int,
+        evidence_digests: Optional[Sequence[Any]] = None,
         wait: bool = True,
         timeout: Optional[float] = 30.0,
     ) -> TransactionReceipt:
         """Open one native escrow; all conditions are stored and queryable."""
 
-        release_value = release.value if isinstance(release, EscrowRelease) else str(release)
         result = self._client._torii.open_conditional_escrow_and_wait(
             **self._client._transaction_arguments(),
             escrow_id=escrow_id,
@@ -517,9 +605,8 @@ class _EscrowsApi:
             amount=amount,
             beneficiary=beneficiary,
             conditions=[_condition_payload(condition) for condition in conditions],
-            release_policy=release_value,
             expires_at_ms=expires_at_ms,
-            evidence_hashes=evidence_hashes,
+            evidence_digests=evidence_digests,
             wait=wait,
             timeout=timeout,
         )
@@ -529,7 +616,7 @@ class _EscrowsApi:
         self,
         escrow_id: str,
         claim: str,
-        value: Any,
+        value: EscrowValueInput,
         *,
         evidence_digest: Optional[Any] = None,
         wait: bool = True,
@@ -541,7 +628,7 @@ class _EscrowsApi:
             **self._client._transaction_arguments(),
             escrow_id=escrow_id,
             claim=claim,
-            value=value,
+            value=_escrow_value_payload(value),
             evidence_digest=evidence_digest,
             wait=wait,
             timeout=timeout,

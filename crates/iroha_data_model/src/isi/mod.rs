@@ -943,8 +943,18 @@ impl From<crate::isi::escrow::OpenAssetLock> for InstructionBox {
         InstructionBox(Box::new(i))
     }
 }
-impl From<crate::isi::escrow::AttestAssetLockCondition> for InstructionBox {
-    fn from(i: crate::isi::escrow::AttestAssetLockCondition) -> Self {
+impl From<crate::isi::escrow::OpenConditionalEscrow> for InstructionBox {
+    fn from(i: crate::isi::escrow::OpenConditionalEscrow) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::escrow::AttestEscrowCondition> for InstructionBox {
+    fn from(i: crate::isi::escrow::AttestEscrowCondition) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::escrow::ExpireConditionalEscrow> for InstructionBox {
+    fn from(i: crate::isi::escrow::ExpireConditionalEscrow) -> Self {
         InstructionBox(Box::new(i))
     }
 }
@@ -4116,9 +4126,9 @@ pub mod prelude {
             RegisterDomainCommittee, SetDomainEndorsementPolicy, SubmitDomainEndorsement,
         },
         escrow::{
-            AcceptAnonymousAssetEscrow, AcceptAssetEscrow, AttestAssetLockCondition,
-            CancelAnonymousAssetEscrow, CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock,
-            ExpireAssetLock, MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent,
+            AcceptAnonymousAssetEscrow, AcceptAssetEscrow, CancelAnonymousAssetEscrow,
+            CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
+            MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent,
             OpenAnonymousAssetEscrow, OpenAnonymousEscrowDispute, OpenAssetEscrow, OpenAssetLock,
             OpenEscrowDispute, ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow,
             ResolveAnonymousEscrowDispute, ResolveEscrowDispute,

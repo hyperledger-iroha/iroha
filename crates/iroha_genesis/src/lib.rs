@@ -1741,6 +1741,7 @@ pub mod genesis_instructions_json {
         use iroha_executor_data_model::permission::{
             account::{AccountAliasPermissionScope, CanManageAccountAlias, CanResolveAccountAlias},
             parameter::CanSetParameters,
+            smart_contract::{CanManageContractAlias, ContractAliasPermissionScope},
         };
         use iroha_primitives::json::Json;
         use iroha_test_samples::ALICE_ID;
@@ -2110,6 +2111,58 @@ pub mod genesis_instructions_json {
                     name => panic!("unexpected alias permission `{name}`"),
                 }
             }
+        }
+
+        #[test]
+        fn contract_alias_permission_preserves_closed_scope_through_genesis_json() {
+            let account_id = ALICE_ID.clone();
+            let permission = Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::new(
+                    6_647_857_470_246_403_404,
+                )),
+            });
+            let instructions = vec![InstructionBox::from(Grant::account_permission(
+                permission.clone(),
+                account_id.clone(),
+            ))];
+
+            let encoded = instructions_to_value(&instructions);
+            let scope = encoded
+                .as_array()
+                .and_then(|instructions| instructions.first())
+                .and_then(|instruction| instruction.get("Grant"))
+                .and_then(|grant| grant.get("Permission"))
+                .and_then(|permission| permission.get("object"))
+                .and_then(|permission| permission.get("payload"))
+                .and_then(|payload| payload.get("scope"))
+                .expect("contract-alias grant carries structured scope");
+            assert_eq!(
+                scope.get("scope").and_then(Value::as_str),
+                Some("dataspace")
+            );
+            assert_eq!(
+                scope.get("value").and_then(Value::as_u64),
+                Some(6_647_857_470_246_403_404)
+            );
+
+            let decoded = from_value(&encoded).expect("decode contract-alias permission grant");
+            let GrantBox::Permission(grant) = decoded[0]
+                .as_any()
+                .downcast_ref::<GrantBox>()
+                .expect("decoded instruction is a grant")
+            else {
+                panic!("decoded grant must target an account");
+            };
+            assert_eq!(grant.destination(), &account_id);
+            assert_eq!(grant.object(), &permission);
+            assert_eq!(
+                CanManageContractAlias::try_from(grant.object())
+                    .expect("decode typed contract-alias permission")
+                    .scope,
+                ContractAliasPermissionScope::Dataspace(DataSpaceId::new(
+                    6_647_857_470_246_403_404,
+                ))
+            );
         }
 
         #[test]

@@ -31,43 +31,50 @@ def test_boi_instruction_wire_projections_are_exact_and_structural() -> None:
         _ASSET_DEFINITION,
         "100",
     )
-    open_lock = Instruction.open_conditional_asset_lock(
+    open_lock = Instruction.open_conditional_escrow(
         _ESCROW_ID,
         _ASSET_DEFINITION,
         _DESTINATION,
         "100",
-        json.dumps(
-            [
-                {
-                    "kind": "oracle",
+        [
+            {
+                "kind": "Oracle",
+                "value": {
                     "id": "processor",
                     "attestor": _SOURCE,
                     "sequence": 1,
-                    "predicate_kind": "text_equals",
-                    "predicate_value": "i7",
+                    "predicate": {
+                        "kind": "Equals",
+                        "value": {"kind": "Text", "value": "i7"},
+                    },
                 },
-                {
-                    "kind": "oracle",
+            },
+            {
+                "kind": "Oracle",
+                "value": {
                     "id": "delivery_days",
                     "attestor": _DESTINATION,
                     "sequence": 2,
-                    "predicate_kind": "quantity_at_most",
-                    "predicate_value": "3",
+                    "predicate": {
+                        "kind": "QuantityAtMost",
+                        "value": "3",
+                    },
                 },
-                {
-                    "kind": "within",
+            },
+            {
+                "kind": "Within",
+                "value": {
                     "id": "within_7_days",
                     "duration_ms": 604_800_000,
                 },
-            ],
-            separators=(",", ":"),
-        ),
+            },
+        ],
+        1_000_000_000,
     )
-    attestation = Instruction.attest_asset_lock_condition(
+    attestation = Instruction.attest_escrow_condition(
         _ESCROW_ID,
         "processor",
-        "text",
-        "i7",
+        {"kind": "Text", "value": "i7"},
     )
 
     assert batch.to_wire_json() == {
@@ -101,20 +108,22 @@ def test_boi_instruction_wire_projections_are_exact_and_structural() -> None:
         },
     }
     assert open_lock.to_wire_json() == {
-        "wire_id": "iroha_data_model::isi::escrow::OpenAssetLock",
+        "wire_id": "iroha_data_model::isi::escrow::OpenConditionalEscrow",
         "payload": {
             "escrow_id": [_ESCROW_HASH],
             "asset_definition": _ASSET_DEFINITION,
-            "destination": _DESTINATION,
+            "beneficiary": _DESTINATION,
             "amount": "100",
-            "evidence_hashes": [],
             "conditions": [
                 {
                     "kind": "Oracle",
                     "value": {
                         "id": "processor",
                         "attestor": _SOURCE,
-                        "predicate": {"kind": "TextEquals", "value": "i7"},
+                        "predicate": {
+                            "kind": "Equals",
+                            "value": {"kind": "Text", "value": "i7"},
+                        },
                         "sequence": 1,
                     },
                 },
@@ -138,10 +147,12 @@ def test_boi_instruction_wire_projections_are_exact_and_structural() -> None:
                     },
                 },
             ],
+            "expires_at_ms": 1_000_000_000,
+            "evidence_hashes": [],
         },
     }
     assert attestation.to_wire_json() == {
-        "wire_id": "iroha_data_model::isi::escrow::AttestAssetLockCondition",
+        "wire_id": "iroha_data_model::isi::escrow::AttestEscrowCondition",
         "payload": {
             "escrow_id": [_ESCROW_HASH],
             "condition_id": "processor",

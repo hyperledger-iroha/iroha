@@ -9,7 +9,7 @@ from iroha_python import (
     AggregateScope,
     BatchMode,
     DeadlineCondition,
-    EscrowRelease,
+    EscrowValue,
     IrohaClient,
     OracleCondition,
     Payment,
@@ -242,16 +242,26 @@ def test_contract_call_exposes_real_actor_entrypoint_and_arguments() -> None:
     }
 
 
-def test_oracle_text_equality_rejects_boolean_values() -> None:
-    with pytest.raises(TypeError, match="must be a string"):
+def test_oracle_equality_requires_an_explicit_typed_value() -> None:
+    with pytest.raises(TypeError, match="requires an EscrowValue"):
         OracleCondition.equals("approved", True, "oracle@test", order=1)
 
 
 def test_exact_walkthrough_conditional_escrow_surface_serializes_three_conditions() -> None:
     client, torii = _client()
     conditions = [
-        OracleCondition.equals("processor", "i7", "product@test", order=1),
-        OracleCondition.at_most("delivery_days", 3, "delivery@test", order=2),
+        OracleCondition.equals(
+            "processor",
+            EscrowValue.text("i7"),
+            "product@test",
+            order=1,
+        ),
+        OracleCondition.quantity_at_most(
+            "delivery_days",
+            3,
+            "delivery@test",
+            order=2,
+        ),
         DeadlineCondition.within(days=7),
     ]
 
@@ -261,35 +271,58 @@ def test_exact_walkthrough_conditional_escrow_surface_serializes_three_condition
         "100",
         "beneficiary@test",
         conditions,
-        release=EscrowRelease.ALL_CONDITIONS,
+        expires_at_ms=1_000_000,
     )
 
     assert receipt.hash == "open-escrow-hash"
     name, kwargs = torii.calls[-1]
     assert name == "open-escrow"
-    assert kwargs["release_policy"] == "AllConditions"
+    assert kwargs["expires_at_ms"] == 1_000_000
     assert kwargs["conditions"] == [
         {
-            "kind": "oracle",
-            "id": "processor",
-            "attestor": "product@test",
-            "sequence": 1,
-            "predicate_kind": "text_equals",
-            "predicate_value": "i7",
+            "kind": "Oracle",
+            "value": {
+                "id": "processor",
+                "attestor": "product@test",
+                "sequence": 1,
+                "predicate": {
+                    "kind": "Equals",
+                    "value": {"kind": "Text", "value": "i7"},
+                },
+            },
         },
         {
-            "kind": "oracle",
-            "id": "delivery_days",
-            "attestor": "delivery@test",
-            "sequence": 2,
-            "predicate_kind": "quantity_at_most",
-            "predicate_value": "3",
+            "kind": "Oracle",
+            "value": {
+                "id": "delivery_days",
+                "attestor": "delivery@test",
+                "sequence": 2,
+                "predicate": {"kind": "QuantityAtMost", "value": "3"},
+            },
         },
-        {"kind": "within", "id": "deadline", "duration_ms": 604_800_000},
+        {
+            "kind": "Within",
+            "value": {"id": "deadline", "duration_ms": 604_800_000},
+        },
     ]
 
-    client.escrows.attest("11" * 32, "processor", "i7")
+    client.escrows.attest(
+        "11" * 32,
+        "processor",
+        EscrowValue.text("i7"),
+    )
     assert torii.calls[-1][0] == "attest"
+    assert torii.calls[-1][1]["value"] == {"kind": "Text", "value": "i7"}
     assert client.escrows.get("11" * 32)["conditions"] == []
     client.escrows.expire("11" * 32)
     assert torii.calls[-1][0] == "expire"
+
+
+def test_conditional_escrow_rejects_implicit_or_malformed_typed_values() -> None:
+    client, _ = _client()
+    with pytest.raises(TypeError, match="EscrowValue"):
+        client.escrows.attest("11" * 32, "approved", True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must not be a bool"):
+        EscrowValue.quantity(True)
+    with pytest.raises(ValueError, match="1..=1024"):
+        EscrowValue.text("")

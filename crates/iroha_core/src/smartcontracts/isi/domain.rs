@@ -38,12 +38,15 @@ pub mod isi {
         nexus::{DataSpaceCatalog, DataSpaceId, LaneVisibility},
         offline::OFFLINE_ASSET_ENABLED_METADATA_KEY,
     };
+    use iroha_executor_data_model::permission::smart_contract::{
+        CanManageContractAlias, ContractAliasPermissionScope,
+    };
     use iroha_logger::prelude::*;
     use norito::codec::Decode as _;
 
     use super::*;
     use crate::{
-        alias::{authority_can_manage_account_alias, authority_can_manage_account_alias_scope},
+        alias::authority_can_manage_account_alias,
         state::{
             WorldReadOnly as _, account_label_is_pii, public_lane_reward_record_matches_key,
             public_lane_stake_share_matches_key, public_lane_validator_record_matches_key,
@@ -546,13 +549,16 @@ pub mod isi {
         authority: &AccountId,
         alias: &ContractAlias,
     ) -> Result<(), InstructionExecutionError> {
-        if state_transaction.replay_compatibility {
-            return Ok(());
-        }
-        let (label, domain, dataspace) =
-            resolve_contract_alias_components(state_transaction, alias)?;
-        let account_alias = AccountAlias::new_in_dataspace(label, domain, dataspace);
-        if authority_can_manage_account_alias(&state_transaction.world, authority, &account_alias) {
+        let (_, _, dataspace) = resolve_contract_alias_components(state_transaction, alias)?;
+        if authority_has_contract_alias_permission(
+            &state_transaction.world,
+            authority,
+            ContractAliasPermissionScope::Alias(alias.clone()),
+        ) || authority_has_contract_alias_permission(
+            &state_transaction.world,
+            authority,
+            broad_contract_alias_permission_scope(alias, dataspace)?,
+        ) {
             return Ok(());
         }
         Err(InstructionExecutionError::InvariantViolation(
@@ -566,34 +572,67 @@ pub mod isi {
         contract_address: &ContractAddress,
         alias: &ContractAlias,
     ) -> Result<(), InstructionExecutionError> {
-        if state_transaction.replay_compatibility {
-            return Ok(());
-        }
         let dataspace = contract_address.dataspace_id().map_err(|err| {
             InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
                 err.to_string().into(),
             ))
         })?;
-        let domain = alias
-            .domain_segment()
-            .map(|name| DomainId::try_new(name, alias.dataspace_segment()))
-            .transpose()
-            .map_err(|err| {
-                InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                    err.to_string().into(),
-                ))
-            })?;
-        if authority_can_manage_account_alias_scope(
+        if authority_has_contract_alias_permission(
             &state_transaction.world,
             authority,
-            dataspace,
-            domain.as_ref(),
+            ContractAliasPermissionScope::Alias(alias.clone()),
+        ) || authority_has_contract_alias_permission(
+            &state_transaction.world,
+            authority,
+            broad_contract_alias_permission_scope(alias, dataspace)?,
         ) {
             return Ok(());
         }
         Err(InstructionExecutionError::InvariantViolation(
             format!("authority is not permitted to manage contract alias `{alias}`").into(),
         ))
+    }
+
+    fn broad_contract_alias_permission_scope(
+        alias: &ContractAlias,
+        dataspace: DataSpaceId,
+    ) -> Result<ContractAliasPermissionScope, InstructionExecutionError> {
+        alias.domain_segment().map_or_else(
+            || Ok(ContractAliasPermissionScope::Dataspace(dataspace)),
+            |domain| {
+                DomainId::try_new(domain, alias.dataspace_segment())
+                    .map(ContractAliasPermissionScope::Domain)
+                    .map_err(|err| {
+                        InstructionExecutionError::InvalidParameter(
+                            InvalidParameterError::SmartContract(err.to_string().into()),
+                        )
+                    })
+            },
+        )
+    }
+
+    fn authority_has_contract_alias_permission(
+        world: &impl crate::state::WorldReadOnly,
+        authority: &AccountId,
+        scope: ContractAliasPermissionScope,
+    ) -> bool {
+        let target = Permission::from(CanManageContractAlias { scope });
+        if world
+            .account_permissions_iter(authority)
+            .is_ok_and(|permissions| {
+                permissions
+                    .into_iter()
+                    .any(|permission| permission == &target)
+            })
+        {
+            return true;
+        }
+        world.account_roles_iter(authority).any(|role_id| {
+            world
+                .roles()
+                .get(role_id)
+                .is_some_and(|role| role.permissions().any(|permission| permission == &target))
+        })
     }
 
     fn account_alias_selector_for_contract_alias(
@@ -3745,6 +3784,9 @@ mod tests {
     use iroha_executor_data_model::permission::account::{
         AccountAliasPermissionScope, CanManageAccountAlias, CanRegisterAccount,
     };
+    use iroha_executor_data_model::permission::smart_contract::{
+        CanManageContractAlias, ContractAliasPermissionScope,
+    };
     use iroha_primitives::{
         json::Json,
         numeric::{NumericSpec, Quantity},
@@ -4255,17 +4297,7 @@ mod tests {
         authority: &AccountId,
         alias: &AccountAlias,
     ) {
-        if tx.world.account(authority).is_err() {
-            let account = Account {
-                id: authority.clone(),
-                metadata: Metadata::default(),
-                label: None,
-                uaid: None,
-                opaque_ids: Vec::new(),
-            };
-            let (account_id, account_value) = account.into_key_value();
-            tx.world.accounts.insert(account_id, account_value);
-        }
+        seed_authority_account(tx, authority);
         tx.world.add_account_permission(
             authority,
             Permission::from(CanManageAccountAlias {
@@ -4285,29 +4317,54 @@ mod tests {
         }
     }
 
+    fn seed_authority_account(tx: &mut StateTransaction<'_, '_>, authority: &AccountId) {
+        if tx.world.account(authority).is_err() {
+            let account = Account {
+                id: authority.clone(),
+                metadata: Metadata::default(),
+                label: None,
+                uaid: None,
+                opaque_ids: Vec::new(),
+            };
+            let (account_id, account_value) = account.into_key_value();
+            tx.world.accounts.insert(account_id, account_value);
+        }
+    }
+
     fn seed_contract_alias_manage_permissions(
         tx: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
         alias: &ContractAlias,
     ) {
-        let (label, domain, dataspace) = super::isi::resolve_contract_alias_components(tx, alias)
+        let (_, _, dataspace) = super::isi::resolve_contract_alias_components(tx, alias)
             .expect("contract alias components");
-        seed_contract_alias_manage_permissions_in_dataspace(
-            tx, authority, label, domain, dataspace,
+        seed_authority_account(tx, authority);
+        let scope = alias.domain_segment().map_or_else(
+            || ContractAliasPermissionScope::Dataspace(dataspace),
+            |domain| {
+                ContractAliasPermissionScope::Domain(
+                    DomainId::try_new(domain, alias.dataspace_segment())
+                        .expect("contract alias domain scope"),
+                )
+            },
+        );
+        tx.world.add_account_permission(
+            authority,
+            Permission::from(CanManageContractAlias { scope }),
         );
     }
 
     fn seed_contract_alias_manage_permissions_in_dataspace(
         tx: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
-        label: Name,
-        domain: Option<AccountAliasDomain>,
         dataspace: DataSpaceId,
     ) {
-        seed_account_alias_manage_permissions(
-            tx,
+        seed_authority_account(tx, authority);
+        tx.world.add_account_permission(
             authority,
-            &AccountAlias::new_in_dataspace(label, domain, dataspace),
+            Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Dataspace(dataspace),
+            }),
         );
     }
 
@@ -10554,6 +10611,189 @@ mod tests {
     }
 
     #[test]
+    fn account_alias_permission_cannot_manage_contract_aliases() {
+        let state = test_state();
+        let authority = (*ALICE_ID).clone();
+        let contract_address =
+            ContractAddress::derive(0, &authority, 0, DataSpaceId::UNIVERSAL).expect("address");
+        let alias: ContractAlias = "limits::universal".parse().expect("contract alias");
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 10_000, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        seed_authority_account(&mut tx, &authority);
+        tx.world.add_account_permission(
+            &authority,
+            Permission::from(CanManageAccountAlias {
+                scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+            }),
+        );
+        tx.world.contract_instances.insert(
+            contract_address.clone(),
+            Hash::new("contract-alias-separation"),
+        );
+
+        let error = SetContractAlias::bind(contract_address, alias, None)
+            .execute(&authority, &mut tx)
+            .expect_err("account-alias capability must not manage contract aliases");
+        assert!(
+            error
+                .to_string()
+                .contains("not permitted to manage contract alias"),
+            "unexpected cross-permission rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn contract_alias_permission_cannot_manage_account_or_sns_aliases() {
+        let state = test_state();
+        let authority = (*BOB_ID).clone();
+        let target = (*ALICE_ID).clone();
+        let alias =
+            AccountAlias::domainless("retail".parse().expect("label"), DataSpaceId::UNIVERSAL);
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 10_000, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        seed_authority_account(&mut tx, &authority);
+        seed_authority_account(&mut tx, &target);
+        tx.world.add_account_permission(
+            &authority,
+            Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+            }),
+        );
+        seed_account_alias_lease_record(&mut tx, &target, &alias);
+
+        let error = EnsureTestAccountAliasBinding::bind(target, alias, None)
+            .execute(&authority, &mut tx)
+            .expect_err("contract-alias capability must not manage account/SNS aliases");
+        assert!(
+            instruction_error_contains(&error, "alias.setup.authority_forbidden")
+                || instruction_error_contains(
+                    &error,
+                    "authority must own or hold exact management permission",
+                ),
+            "unexpected cross-permission rejection: {error:?}"
+        );
+    }
+
+    #[test]
+    fn contract_alias_permission_does_not_widen_across_dataspaces() {
+        let state = test_state();
+        let authority = (*ALICE_ID).clone();
+        let target_dataspace = DataSpaceId::new(42);
+        let contract_address =
+            ContractAddress::derive(0, &authority, 0, target_dataspace).expect("address");
+        let alias: ContractAlias = "benefit::benefit".parse().expect("contract alias");
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 10_000, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        install_dataspace_catalog_with_lane(
+            &mut tx,
+            target_dataspace,
+            "benefit",
+            LaneVisibility::Public,
+        );
+        seed_authority_account(&mut tx, &authority);
+        tx.world.add_account_permission(
+            &authority,
+            Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+            }),
+        );
+        tx.world
+            .contract_instances
+            .insert(contract_address.clone(), Hash::new("contract-alias-scope"));
+
+        let error = SetContractAlias::bind(contract_address, alias, None)
+            .execute(&authority, &mut tx)
+            .expect_err("contract-alias capability must not widen across dataspaces");
+        assert!(
+            error
+                .to_string()
+                .contains("not permitted to manage contract alias"),
+            "unexpected cross-dataspace rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn contract_alias_domain_permission_cannot_manage_a_sibling_domain() {
+        let state = test_state();
+        let authority = (*ALICE_ID).clone();
+        let dataspace = DataSpaceId::new(42);
+        let contract_address =
+            ContractAddress::derive(0, &authority, 0, dataspace).expect("address");
+        let alias: ContractAlias = "limits::ubl.benefit".parse().expect("contract alias");
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 10_000, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        install_dataspace_catalog_with_lane(&mut tx, dataspace, "benefit", LaneVisibility::Public);
+        seed_authority_account(&mut tx, &authority);
+        tx.world.add_account_permission(
+            &authority,
+            Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Domain(
+                    DomainId::try_new("hbl", "benefit").expect("HBL benefit domain"),
+                ),
+            }),
+        );
+        tx.world.contract_instances.insert(
+            contract_address.clone(),
+            Hash::new("contract-alias-domain-scope"),
+        );
+
+        let error = SetContractAlias::bind(contract_address, alias, None)
+            .execute(&authority, &mut tx)
+            .expect_err("contract-alias domain capability must not cross sibling domains");
+        assert!(
+            error
+                .to_string()
+                .contains("not permitted to manage contract alias"),
+            "unexpected sibling-domain rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn role_held_contract_alias_permission_authorizes_only_contract_alias_execution() {
+        let state = test_state();
+        let authority = (*ALICE_ID).clone();
+        let contract_address =
+            ContractAddress::derive(0, &authority, 0, DataSpaceId::UNIVERSAL).expect("address");
+        let alias: ContractAlias = "router::universal".parse().expect("contract alias");
+
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 10_000, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        seed_authority_account(&mut tx, &authority);
+        let role_id: RoleId = "contract_alias_registrar".parse().expect("role id");
+        Register::role(Role::new(role_id.clone(), authority.clone()))
+            .execute(&authority, &mut tx)
+            .expect("register contract-alias role in genesis");
+        Grant::role_permission(
+            Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+            }),
+            role_id.clone(),
+        )
+        .execute(&authority, &mut tx)
+        .expect("seed contract-alias role permission in genesis");
+        tx.world
+            .contract_instances
+            .insert(contract_address.clone(), Hash::new("role-contract-alias"));
+
+        SetContractAlias::bind(contract_address.clone(), alias.clone(), None)
+            .execute(&authority, &mut tx)
+            .expect("role-held contract-alias capability");
+        assert_eq!(
+            tx.world.contract_aliases.get(&alias),
+            Some(&contract_address)
+        );
+    }
+
+    #[test]
     fn set_contract_alias_allows_active_dynamic_sns_dataspace() {
         let state = test_state();
         let authority = (*ALICE_ID).clone();
@@ -10683,15 +10923,7 @@ mod tests {
         tx.world
             .bind_contract_alias(&contract_address, alias.clone(), None, None, 10_000)
             .expect("seed stale dynamic contract alias");
-        seed_contract_alias_manage_permissions_in_dataspace(
-            &mut tx,
-            &authority,
-            alias.name_segment().parse().expect("alias label"),
-            alias
-                .domain_segment()
-                .map(|name| AccountAliasDomain::new(name.parse().expect("alias domain"))),
-            dynamic_dataspace,
-        );
+        seed_contract_alias_manage_permissions_in_dataspace(&mut tx, &authority, dynamic_dataspace);
 
         SetContractAlias::clear(contract_address.clone())
             .execute(&authority, &mut tx)

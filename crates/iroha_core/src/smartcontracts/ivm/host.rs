@@ -16136,6 +16136,9 @@ mod tests {
     use iroha_executor_data_model::permission::account::{
         AccountAliasPermissionScope, CanManageAccountAlias, CanResolveAccountAlias,
     };
+    use iroha_executor_data_model::permission::smart_contract::{
+        CanManageContractAlias, ContractAliasPermissionScope,
+    };
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use ivm::{IVM, encoding, instruction, syscalls as ivm_sys};
     use nonzero_ext::nonzero;
@@ -17848,8 +17851,8 @@ seiyaku DedicatedQueryContract {
         let mut tx = block.transaction();
         tx.world_mut_for_testing().add_account_permission(
             &authority,
-            Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+            Permission::from(CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
             }),
         );
         iroha_data_model::isi::SetContractAlias::bind(

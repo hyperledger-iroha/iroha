@@ -40,6 +40,8 @@ import requests
 from iroha_torii_client.client import (
     ConfidentialGasSchedule,
     ConfigurationSnapshot,
+    ContractCallBatchPlan,
+    ContractCallIntent,
     OfflineActiveRecursiveStepEpVerifier,
     OfflineActiveRecursiveStepEqVerifier,
     OfflineActiveTopUpShieldVerifier,
@@ -10347,6 +10349,8 @@ def signed_transaction_envelope_from_json(envelope_json: str) -> "SignedTransact
 
 __all__ = [
     "ToriiClient",
+    "ContractCallIntent",
+    "ContractCallBatchPlan",
     "create_torii_client",
     "TransactionStatusError",
     "DataModelMismatchError",
@@ -14954,9 +14958,8 @@ class ToriiClient(_BaseToriiClient):
         amount: QuantityLike,
         beneficiary: str,
         conditions: Sequence[Mapping[str, Any]],
-        release_policy: str = "AllConditions",
-        expires_at_ms: Optional[int] = None,
-        evidence_hashes: Optional[Sequence[Any]] = None,
+        expires_at_ms: int,
+        evidence_digests: Optional[Sequence[Any]] = None,
         transaction_metadata: Optional[Mapping[str, Any]] = None,
         wait: bool = True,
         timeout: Optional[float] = 30.0,
@@ -14964,17 +14967,22 @@ class ToriiClient(_BaseToriiClient):
     ) -> Mapping[str, Any]:
         """Open a queryable native escrow with ledger-enforced conditions."""
 
-        if release_policy != "AllConditions":
-            raise ValueError("release_policy must be AllConditions")
         normalized_conditions: List[Dict[str, Any]] = []
         for index, condition in enumerate(conditions):
             if not isinstance(condition, Mapping):
                 raise TypeError(f"conditions[{index}] must be a mapping")
             normalized = dict(condition)
-            if normalized.get("kind") == "oracle" and "attestor" in normalized:
-                normalized["attestor"] = self._native_transaction_account_id(
-                    normalized["attestor"], f"conditions[{index}].attestor"
-                )
+            if normalized.get("kind") == "Oracle":
+                value = normalized.get("value")
+                if not isinstance(value, Mapping):
+                    raise TypeError(f"conditions[{index}].value must be a mapping")
+                normalized_value = dict(value)
+                if "attestor" in normalized_value:
+                    normalized_value["attestor"] = self._native_transaction_account_id(
+                        normalized_value["attestor"],
+                        f"conditions[{index}].value.attestor",
+                    )
+                normalized["value"] = normalized_value
             normalized_conditions.append(normalized)
         draft = self._transaction_draft(
             chain_id=chain_id,
@@ -14982,14 +14990,14 @@ class ToriiClient(_BaseToriiClient):
             fee_payment=fee_payment,
             metadata=transaction_metadata,
         )
-        draft.open_conditional_asset_lock(
+        draft.open_conditional_escrow(
             escrow_id,
             self.resolve_asset_definition_id(asset_definition_id),
             self._native_transaction_account_id(beneficiary, "beneficiary"),
             amount,
             normalized_conditions,
-            expires_at_ms=expires_at_ms,
-            evidence_hashes=evidence_hashes,
+            expires_at_ms,
+            evidence_digests=evidence_digests,
         )
         return self._submit_transaction_draft_result(
             draft,
@@ -15012,7 +15020,7 @@ class ToriiClient(_BaseToriiClient):
         auto_fee_quote: bool = False,
         escrow_id: str,
         claim: str,
-        value: Any,
+        value: Mapping[str, Any],
         evidence_digest: Optional[Any] = None,
         transaction_metadata: Optional[Mapping[str, Any]] = None,
         wait: bool = True,
@@ -15027,11 +15035,13 @@ class ToriiClient(_BaseToriiClient):
             fee_payment=fee_payment,
             metadata=transaction_metadata,
         )
-        draft.attest_asset_lock_condition(
+        if not isinstance(value, Mapping):
+            raise TypeError("value must be a canonical conditional-escrow mapping")
+        draft.attest_escrow_condition(
             escrow_id,
             claim,
             value,
-            evidence_hash=evidence_digest,
+            evidence_digest=evidence_digest,
         )
         return self._submit_transaction_draft_result(
             draft,
@@ -15043,10 +15053,39 @@ class ToriiClient(_BaseToriiClient):
             interval=interval,
         )
 
-    def expire_conditional_escrow_and_wait(self, **kwargs: Any) -> Mapping[str, Any]:
+    def expire_conditional_escrow_and_wait(
+        self,
+        *,
+        chain_id: str,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
+        escrow_id: str,
+        transaction_metadata: Optional[Mapping[str, Any]] = None,
+        wait: bool = True,
+        timeout: Optional[float] = 30.0,
+        interval: float = 1.0,
+    ) -> Mapping[str, Any]:
         """Expire a conditional escrow and return custody to its opener."""
 
-        return self.expire_asset_lock_and_wait(**kwargs)
+        draft = self._transaction_draft(
+            chain_id=chain_id,
+            authority=authority,
+            fee_payment=fee_payment,
+            metadata=transaction_metadata,
+        )
+        draft.expire_conditional_escrow(escrow_id)
+        return self._submit_transaction_draft_result(
+            draft,
+            private_key=private_key,
+            private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+        )
 
     def drawdown_asset_lock_and_wait(
         self,
@@ -17198,6 +17237,159 @@ class ToriiClient(_BaseToriiClient):
         )
         self._expect_status(response, {200, 202})
         return self._maybe_json(response)
+
+
+    def call_contract_batch_and_wait(
+        self,
+        *,
+        chain_id: str,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        entries: Sequence[Any],
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+        creation_time_ms: Optional[int] = None,
+        ttl_ms: Optional[int] = 900_000,
+        wait: bool = True,
+        interval: float = 1.0,
+        timeout: Optional[float] = 120.0,
+        scope: str = "global",
+        success_statuses: Optional[Iterable[str]] = None,
+        failure_statuses: Optional[Iterable[str]] = None,
+    ) -> Mapping[str, Any]:
+        """Prepare, locally sign, and submit one ordered atomic mixed batch.
+
+        ``entries`` accepts :class:`ContractCallIntent` values and native
+        :class:`Instruction` values. Torii resolves every call against the active
+        alias, code, manifest, and ABI state. The SDK validates the complete plan,
+        embeds its binding manifest in signed metadata, and submits exactly one
+        ``Executable::Batch`` transaction.
+        """
+
+        if (private_key is None) == (private_key_hex is None):
+            raise ValueError("provide exactly one of private_key or private_key_hex")
+        if not isinstance(entries, Sequence) or isinstance(
+            entries,
+            (str, bytes, bytearray, memoryview),
+        ):
+            raise TypeError("entries must be a sequence of ContractCallIntent or Instruction")
+        if not entries:
+            raise ValueError("entries must not be empty")
+        if len(entries) > 256:
+            raise ValueError("entries must contain at most 256 items")
+
+        if metadata is None:
+            signed_metadata: Dict[str, Any] = {}
+        elif isinstance(metadata, Mapping):
+            signed_metadata = dict(metadata)
+        else:
+            raise TypeError("metadata must be a mapping when provided")
+        reserved_key = "contract_batch_binding_v1"
+        if reserved_key in signed_metadata:
+            raise ValueError(f"metadata must not override reserved key {reserved_key!r}")
+
+        from .crypto import _NativeInstruction
+        from .tx import TransactionConfig, TransactionDraft
+
+        preparation_entries: List[Any] = []
+        original_instructions: Dict[int, Any] = {}
+        for index, entry in enumerate(entries):
+            if isinstance(entry, ContractCallIntent):
+                preparation_entries.append(entry)
+                continue
+            if isinstance(entry, _NativeInstruction):
+                instruction_bytes = bytes(entry.to_norito_bytes())
+                preparation_entries.append(
+                    {
+                        "instruction_b64": base64.b64encode(instruction_bytes).decode(
+                            "ascii"
+                        )
+                    }
+                )
+                original_instructions[index] = entry
+                continue
+            raise TypeError(
+                f"entries[{index}] must be a ContractCallIntent or native Instruction"
+            )
+
+        plan: ContractCallBatchPlan = self.prepare_contract_call_batch(preparation_entries)
+        if len(plan.prepared_entries) != len(entries):
+            raise RuntimeError("prepared contract batch changed the entry count")
+
+        signed_metadata[reserved_key] = {
+            "binding": plan.binding,
+            "binding_digest_hex": plan.binding_digest_hex,
+        }
+        draft = TransactionDraft(
+            TransactionConfig(
+                chain_id=_require_exact_non_empty_string(chain_id, "chain_id"),
+                authority=self._native_transaction_account_id(authority, "authority"),
+                fee_payment=fee_payment,
+                creation_time_ms=creation_time_ms,
+                ttl_ms=ttl_ms,
+                metadata=signed_metadata,
+            )
+        ).use_executable_batch()
+
+        for index, prepared in enumerate(plan.prepared_entries):
+            if prepared.kind == "contract_call":
+                if not isinstance(entries[index], ContractCallIntent):
+                    raise RuntimeError(f"prepared contract batch changed entry {index} kind")
+                if (
+                    prepared.contract_address is None
+                    or prepared.code_hash_hex is None
+                    or prepared.entrypoint is None
+                ):
+                    raise RuntimeError(f"prepared contract call {index} is incomplete")
+                draft.add_contract_call(
+                    prepared.contract_address,
+                    prepared.code_hash_hex,
+                    prepared.entrypoint,
+                    prepared.arguments,
+                )
+                continue
+            if prepared.kind == "instruction":
+                instruction = original_instructions.get(index)
+                if instruction is None:
+                    raise RuntimeError(f"prepared contract batch changed entry {index} kind")
+                if bytes(instruction.to_norito_bytes()) != prepared.instruction:
+                    raise RuntimeError(
+                        f"prepared contract batch changed native instruction {index}"
+                    )
+                if instruction.wire_id() != prepared.wire_id:
+                    raise RuntimeError(
+                        f"prepared contract batch changed native instruction {index} wire id"
+                    )
+                draft.add_instruction(instruction)
+                continue
+            raise RuntimeError(f"prepared contract batch returned unknown kind at {index}")
+
+        envelope = (
+            draft.sign_hex_private_key(private_key_hex)
+            if private_key_hex is not None
+            else draft.sign(bytes(private_key or b""))
+        )
+        submit_payload = self.submit_transaction_envelope(envelope)
+        tx_hash_hex = self._envelope_hash_hex(envelope)
+        result: Dict[str, Any] = {
+            "plan": _json_safe_value(asdict(plan)),
+            "tx_hash_hex": tx_hash_hex,
+            "submit": _json_safe_value(submit_payload),
+        }
+        if not wait:
+            return result
+        final_payload = self.wait_for_transaction_status(
+            tx_hash_hex,
+            interval=interval,
+            timeout=timeout,
+            scope=scope,
+            success_statuses=success_statuses,
+            failure_statuses=failure_statuses,
+        )
+        result["terminal_kind"] = _extract_pipeline_status_kind(final_payload)
+        result["r#final"] = _json_safe_value(final_payload)
+        return result
 
 
     def call_contract_and_wait(

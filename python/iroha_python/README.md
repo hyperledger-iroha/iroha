@@ -922,6 +922,57 @@ mixed.add_instruction(Instruction.register_domain("after"))
 envelope = mixed.sign(pair.private_key)
 ```
 
+For JSON application payloads, use the manifest-resolved batch helper rather
+than encoding ABI records yourself. Preparation is read-only; the private key
+never leaves the SDK process. Torii resolves every alias once, validates any
+address/code/ABI pins, and returns exact ordered executable material. The SDK
+then signs and submits one transaction:
+
+```python
+from iroha_python import ContractCallIntent
+
+result = client.call_contract_batch_and_wait(
+    chain_id="dev-chain",
+    authority=authority_account_id,
+    private_key=pair.private_key,
+    fee_payment=authority_fee_payment(
+        charge_limits=[],
+        gas_limit=1_500_000,
+    ),
+    entries=[
+        ContractCallIntent(
+            "begin_update",
+            contract_alias="wallet-policy::is",
+            expected_code_hash_hex=wallet_policy_code_hash,
+            expected_abi_hash_hex=wallet_policy_abi_hash,
+            payload={"revision": 7},
+        ),
+        ContractCallIntent(
+            "put_limit_row",
+            contract_alias="wallet-policy::is",
+            expected_code_hash_hex=wallet_policy_code_hash,
+            expected_abi_hash_hex=wallet_policy_abi_hash,
+            payload={"revision": 7, "tier": "retail", "daily": "5000"},
+        ),
+        ContractCallIntent(
+            "activate_update",
+            contract_alias="wallet-policy::is",
+            expected_code_hash_hex=wallet_policy_code_hash,
+            expected_abi_hash_hex=wallet_policy_abi_hash,
+            payload={"revision": 7},
+        ),
+    ],
+)
+```
+
+`contract_batch_binding_v1` metadata binds the complete ordered alias, address,
+code hash, ABI hash, entrypoint, payload/argument digest, and native-instruction
+digest manifest. An expected-address pin rejects alias drift during
+preparation, and a later alias reassignment cannot retarget the already signed
+address. A contract upgrade, malformed payload, reordered item, or later call
+failure likewise cannot produce a partial update: the transaction is rejected
+or the whole `Executable::Batch` rolls back.
+
 To request sponsorship, bind the draft to one exact program and immutable
 revision before quoting:
 
@@ -2093,7 +2144,7 @@ passing attestation transfers custody automatically.
 ```python
 from iroha_python import (
     DeadlineCondition,
-    EscrowRelease,
+    EscrowValue,
     OracleCondition,
 )
 
@@ -2103,17 +2154,23 @@ iroha.escrows.open(
     "100",
     LAPTOP_VENDOR,
     [
-        OracleCondition.equals("processor", "i7", PRODUCT_ORACLE, order=1),
-        OracleCondition.at_most(
+        OracleCondition.equals(
+            "processor", EscrowValue.text("i7"), PRODUCT_ORACLE, order=1
+        ),
+        OracleCondition.quantity_at_most(
             "delivery_days", 3, DELIVERY_ORACLE, order=2
         ),
         DeadlineCondition.within(days=7, id="within_7_days"),
     ],
-    release=EscrowRelease.ALL_CONDITIONS,
+    expires_at_ms=ESCROW_EXPIRY_MS,
 )
 
-product_oracle.escrows.attest(ESCROW_ID, "processor", "i7")
-delivery_oracle.escrows.attest(ESCROW_ID, "delivery_days", 3)
+product_oracle.escrows.attest(
+    ESCROW_ID, "processor", EscrowValue.text("i7")
+)
+delivery_oracle.escrows.attest(
+    ESCROW_ID, "delivery_days", EscrowValue.quantity(3)
+)
 state = iroha.escrows.get(ESCROW_ID)
 ```
 

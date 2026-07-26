@@ -31,6 +31,9 @@ PRIVACY_FFI_ERROR_MALFORMED_NORITO: Final[int] = 2
 PRIVACY_FFI_ERROR_UNSUPPORTED_ALGORITHM: Final[int] = 3
 PRIVACY_FFI_ERROR_PRODUCTION_DISABLED: Final[int] = 4
 PRIVACY_FFI_ERROR_INVALID_REQUEST: Final[int] = 5
+CONDITIONAL_ESCROW_EVIDENCE_DIGEST_DOMAIN_V1: Final[bytes] = (
+    b"iroha:conditional-escrow-evidence:v1\0"
+)
 _PRIVACY_MAX_BRIDGE_ABI_VERSION: Final[int] = 0xFFFF_FFFF
 _PRIVACY_NORITO_HEADER_BYTES: Final[int] = 40
 _PRIVACY_NORITO_MAX_HEADER_PADDING_BYTES: Final[int] = 64
@@ -106,6 +109,7 @@ __all__ = [
     "PRIVACY_FFI_ERROR_UNSUPPORTED_ALGORITHM",
     "PRIVACY_FFI_ERROR_PRODUCTION_DISABLED",
     "PRIVACY_FFI_ERROR_INVALID_REQUEST",
+    "CONDITIONAL_ESCROW_EVIDENCE_DIGEST_DOMAIN_V1",
     "SUPPORTED_CRYPTO_ALGORITHMS",
     "ED25519_PRIVATE_KEY_LENGTH",
     "ED25519_PUBLIC_KEY_LENGTH",
@@ -128,6 +132,8 @@ __all__ = [
     "AccountId",
     "AssetDefinitionId",
     "AssetId",
+    "derive_native_multisig_account_id",
+    "conditional_escrow_evidence_hash",
     "normalize_crypto_algorithm",
     "supported_crypto_algorithms",
     "derive_keypair_from_seed",
@@ -435,6 +441,31 @@ def build_find_asset_escrow_query(
     )
 if not TYPE_CHECKING:
     SignedTransactionEnvelope.__doc__ = """Signed transaction envelope produced by the Python SDK."""
+
+
+def derive_native_multisig_account_id(
+    signatories: Iterable[tuple[str, int]],
+    quorum: int,
+    transaction_ttl_ms: int,
+    *,
+    chain_discriminant: int,
+) -> str:
+    """Derive the exact canonical native multisig I105 account identifier.
+
+    Every member must be an exact canonical single-key I105 literal for the
+    supplied chain discriminant. Rust owns parsing, policy ordering, validation,
+    controller construction, and I105 projection; Python never recreates the
+    controller wire format.
+    """
+
+    if isinstance(signatories, (str, bytes, bytearray, memoryview)):
+        raise TypeError("signatories must be an iterable of (account_id, weight) pairs")
+    return _crypto.derive_native_multisig_account_id(
+        list(signatories),
+        quorum,
+        transaction_ttl_ms,
+        chain_discriminant=chain_discriminant,
+    )
 
 
 def signed_transaction_envelope_from_json(payload: str) -> SignedTransactionEnvelope:
@@ -1145,6 +1176,18 @@ def hash_blake2b_32(data: bytes) -> bytes:
     """Compute the canonical Iroha Blake2b-256 hash for ``data``."""
 
     return _crypto.hash_blake2b_32(data)
+
+
+def conditional_escrow_evidence_hash(
+    digest: Union[str, bytes, bytearray, memoryview],
+) -> str:
+    """Return the canonical ledger hash binding for an arbitrary 32-byte evidence digest.
+
+    The exact v1 mapping is ``Hash::new(DOMAIN_V1 || raw_digest)``. String inputs must contain
+    exactly 64 hexadecimal characters. The result is lowercase 64-hex Iroha hash bytes.
+    """
+
+    return str(_crypto.conditional_escrow_evidence_hash(digest))
 
 
 _ZK_ACE_ALGORITHM_ID: Final[str] = "zk-ace-pq-authorization-v0"

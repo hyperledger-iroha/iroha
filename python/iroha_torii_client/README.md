@@ -59,3 +59,14 @@ payer, program/revision, and gas bound, replace only that field, then sign and
 submit the unchanged payload. The client does not infer a sponsor, reserve a
 quote, or fall back to the authority. Legacy transaction metadata keys
 `fee_sponsor`, `gas_asset_id`, and `gas_limit` are rejected.
+
+## Canonical contract-call batch preparation
+
+`prepare_contract_call_batch()` targets
+`POST /v1/contracts/call/batch/prepare`. It accepts ordered
+`ContractCallIntent` values and exact native `instruction_b64` items, validates
+the returned alias/address/code/ABI/entrypoint bindings and domain-separated
+digests, and returns a typed `ContractCallBatchPlan`. The endpoint is
+preparation-only: it does not accept a private key and never submits a
+transaction. Use `iroha_python.ToriiClient.call_contract_batch_and_wait()` to
+turn that plan into one locally signed, rollback-atomic mixed executable batch.

@@ -174,6 +174,7 @@ declare_permissions! {
     iroha_executor_data_model::permission::executor::{CanUpgradeExecutor},
 
     iroha_executor_data_model::permission::smart_contract::{CanRegisterSmartContractCode},
+    iroha_executor_data_model::permission::smart_contract::{CanManageContractAlias},
     iroha_executor_data_model::permission::smart_contract::{CanInvokeContractEntrypoint},
     iroha_executor_data_model::permission::settlement::{CanManageFxCorridors},
     iroha_executor_data_model::permission::settlement::{CanSetFxCorridorPolicy},
@@ -362,7 +363,8 @@ mod executor {
 
 mod smart_contract {
     use iroha_executor_data_model::permission::smart_contract::{
-        CanInvokeContractEntrypoint, CanRegisterSmartContractCode,
+        CanInvokeContractEntrypoint, CanManageContractAlias, CanRegisterSmartContractCode,
+        ContractAliasPermissionScope,
     };
 
     use super::*;
@@ -379,6 +381,120 @@ mod smart_contract {
         ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
+    }
+
+    impl ValidateGrantRevoke for CanManageContractAlias {
+        fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
+            validate_contract_alias_delegation(self, authority, context, host)
+        }
+
+        fn validate_revoke(
+            &self,
+            authority: &AccountId,
+            context: &Context,
+            host: &Iroha,
+        ) -> Result {
+            validate_contract_alias_delegation(self, authority, context, host)
+        }
+    }
+
+    fn validate_active_dataspace_owner_by_id(
+        dataspace: crate::smart_contract::data_model::nexus::DataSpaceId,
+        authority: &AccountId,
+        host: &Iroha,
+    ) -> Result {
+        let owner = host
+            .query_single(
+                crate::smart_contract::data_model::query::sns::prelude::FindDataspaceNameOwnerById::new(
+                    dataspace,
+                ),
+            )
+            .map_err(|_| {
+                ValidationFail::NotPermitted(format!(
+                    "Dataspace alias lease for `{dataspace}` has no active owner"
+                ))
+            })?;
+        if &owner == authority {
+            Ok(())
+        } else {
+            Err(ValidationFail::NotPermitted(format!(
+                "Only the active dataspace namespace owner may delegate contract aliases in `{dataspace}`"
+            )))
+        }
+    }
+
+    fn validate_active_dataspace_owner_by_alias(
+        dataspace_alias: &str,
+        authority: &AccountId,
+        host: &Iroha,
+    ) -> Result {
+        let owner = host
+            .query_single(
+                crate::smart_contract::data_model::query::sns::prelude::FindDataspaceNameOwnerByAlias::new(
+                    dataspace_alias.to_owned(),
+                ),
+            )
+            .map_err(|_| {
+                ValidationFail::NotPermitted(format!(
+                    "Dataspace alias lease for `{dataspace_alias}` has no active owner"
+                ))
+            })?;
+        if &owner == authority {
+            Ok(())
+        } else {
+            Err(ValidationFail::NotPermitted(format!(
+                "Only the active dataspace namespace owner may delegate contract aliases in `{dataspace_alias}`"
+            )))
+        }
+    }
+
+    fn validate_contract_alias_scope_owner(
+        scope: &ContractAliasPermissionScope,
+        authority: &AccountId,
+        context: &Context,
+        host: &Iroha,
+    ) -> Result {
+        match scope {
+            ContractAliasPermissionScope::Dataspace(dataspace) => {
+                validate_active_dataspace_owner_by_id(*dataspace, authority, host)
+            }
+            ContractAliasPermissionScope::Domain(domain) => {
+                super::domain::Owner { domain }.validate(authority, host, context)
+            }
+            ContractAliasPermissionScope::Alias(alias) => {
+                if let Some(domain_alias) = alias.domain_segment() {
+                    let domain =
+                        crate::smart_contract::data_model::domain::DomainId::try_new(
+                            domain_alias,
+                            alias.dataspace_segment(),
+                        )
+                        .map_err(|_| {
+                            ValidationFail::NotPermitted(format!(
+                                "Contract alias `{alias}` does not identify a canonical domain namespace"
+                            ))
+                        })?;
+                    super::domain::Owner { domain: &domain }.validate(authority, host, context)
+                } else {
+                    validate_active_dataspace_owner_by_alias(
+                        alias.dataspace_segment(),
+                        authority,
+                        host,
+                    )
+                }
+            }
+        }
+    }
+
+    fn validate_contract_alias_delegation(
+        permission: &CanManageContractAlias,
+        authority: &AccountId,
+        context: &Context,
+        host: &Iroha,
+    ) -> Result {
+        if context.curr_block.is_genesis() {
+            return Ok(());
+        }
+        validate_contract_alias_scope_owner(&permission.scope, authority, context, host)
     }
 
     fn validate_contract_entrypoint_payload(permission: &CanInvokeContractEntrypoint) -> Result {
@@ -2176,6 +2292,7 @@ mod tests {
         },
         peer::CanManagePeers,
         query::CanReadRestrictedDataspace,
+        smart_contract::{CanManageContractAlias, ContractAliasPermissionScope},
     };
 
     use super::{
@@ -2527,6 +2644,44 @@ mod tests {
             recursive_delegation,
             Err(ValidationFail::NotPermitted(_))
         ));
+    }
+
+    #[test]
+    fn contract_alias_holder_cannot_regrant_even_the_identical_scope() {
+        let authority = make_account_id();
+        let context = make_context(&authority, 2);
+        let held = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::new(10)),
+        };
+        let raw = PermissionObject::from(held.clone());
+        assert!(matches!(
+            AnyPermission::try_from(&raw),
+            Ok(AnyPermission::CanManageContractAlias(parsed)) if parsed == held
+        ));
+        let previous = test_override::replace_permissions(vec![raw]);
+
+        let exact_grant = held.validate_grant(&authority, &context, &Iroha);
+        let exact_revoke = held.validate_revoke(&authority, &context, &Iroha);
+
+        test_override::replace_permissions(previous);
+        assert!(matches!(exact_grant, Err(ValidationFail::NotPermitted(_))));
+        assert!(matches!(exact_revoke, Err(ValidationFail::NotPermitted(_))));
+    }
+
+    #[test]
+    fn contract_alias_permission_can_be_bootstrapped_only_by_genesis_without_a_holder() {
+        let authority = make_account_id();
+        let token = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::new(10)),
+        };
+        let previous = test_override::replace_permissions(Vec::new());
+
+        let genesis = token.validate_grant(&authority, &make_context(&authority, 1), &Iroha);
+        let post_genesis = token.validate_grant(&authority, &make_context(&authority, 2), &Iroha);
+
+        test_override::replace_permissions(previous);
+        assert!(genesis.is_ok());
+        assert!(matches!(post_genesis, Err(ValidationFail::NotPermitted(_))));
     }
 
     #[test]

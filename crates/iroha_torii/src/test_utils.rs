@@ -47,9 +47,11 @@ use iroha_data_model::{
     sorafs::pricing::PricingScheduleRecord,
 };
 use iroha_executor_data_model::permission::{
-    account::{AccountAliasPermissionScope, CanManageAccountAlias},
     governance::CanEnactGovernance,
-    smart_contract::{CanInvokeContractEntrypoint, CanRegisterSmartContractCode},
+    smart_contract::{
+        CanInvokeContractEntrypoint, CanManageContractAlias, CanRegisterSmartContractCode,
+        ContractAliasPermissionScope,
+    },
 };
 use nonzero_ext::nonzero;
 
@@ -386,8 +388,8 @@ pub fn grant_contract_operator_permissions(state: &Arc<State>, authority: &Accou
         .execute(authority, &mut stx)
         .expect("grant CanEnactGovernance");
 
-    let alias_permission: permission::Permission = CanManageAccountAlias {
-        scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+    let alias_permission: permission::Permission = CanManageContractAlias {
+        scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
     }
     .into();
     Grant::account_permission(alias_permission, authority.clone())

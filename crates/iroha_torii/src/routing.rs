@@ -18898,6 +18898,22 @@ pub async fn handle_post_contract_call(
     Ok(resp)
 }
 
+/// POST /v1/contracts/call/batch/prepare — resolve and ABI-bind one exact ordered batch.
+#[cfg(feature = "app_api")]
+pub fn handle_post_contract_call_batch_prepare(
+    state: Arc<CoreState>,
+    NoritoJson(request): NoritoJson<ContractCallBatchPrepareDto>,
+) -> Result<impl IntoResponse> {
+    let response = prepare_contract_call_batch(state.as_ref(), request)?;
+    let body = norito::json::to_json_pretty(&response).map_err(norito_internal_error)?;
+    let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
+}
+
 /// POST /v1/contracts/call/simulate — execute a public contract entrypoint locally without submission.
 #[cfg(feature = "app_api")]
 pub fn handle_post_contract_call_simulate(
@@ -19899,6 +19915,284 @@ struct ContractCallSimulationError {
 pub const CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of VM executions admitted by one contract view batch.
 pub const CONTRACT_VIEW_BATCH_MAX_ITEMS: usize = 256;
+/// Maximum number of ordered executable items admitted by contract-call batch preparation.
+pub const CONTRACT_CALL_BATCH_MAX_ITEMS: usize = 256;
+
+#[cfg(feature = "app_api")]
+const CONTRACT_CALL_BATCH_BINDING_VERSION_V1: u16 = 1;
+#[cfg(feature = "app_api")]
+const CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1: &[u8] = b"iroha:contract-call-batch-binding:v1\0";
+#[cfg(feature = "app_api")]
+const CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1: &[u8] = b"iroha:contract-call-batch-arguments:v1\0";
+#[cfg(feature = "app_api")]
+const CONTRACT_CALL_BATCH_INSTRUCTION_DOMAIN_V1: &[u8] =
+    b"iroha:contract-call-batch-instruction:v1\0";
+
+#[cfg(feature = "app_api")]
+fn contract_call_batch_digest(domain: &[u8], chunks: &[&[u8]]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+#[cfg(feature = "app_api")]
+fn exact_contract_hash_pin(expected: Option<&str>, actual: &Hash, field: &str) -> Result<String> {
+    let actual = hex::encode(actual.as_ref());
+    if let Some(expected) = expected {
+        let is_canonical = expected.len() == 64
+            && expected
+                .as_bytes()
+                .iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if !is_canonical {
+            return Err(conversion_error(format!(
+                "{field} must contain exactly 32 lowercase hexadecimal bytes"
+            )));
+        }
+        if expected != actual {
+            return Err(conversion_error(format!(
+                "{field} `{expected}` does not match the active value `{actual}`"
+            )));
+        }
+    }
+    Ok(actual)
+}
+
+#[cfg(feature = "app_api")]
+fn canonical_instruction_from_base64(
+    encoded: &str,
+    index: usize,
+) -> Result<(InstructionBox, Vec<u8>, String)> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| {
+            conversion_error(format!(
+                "batch entry {index} instruction_b64 is not valid padded base64: {error}"
+            ))
+        })?;
+    if base64::engine::general_purpose::STANDARD.encode(&raw) != encoded {
+        return Err(conversion_error(format!(
+            "batch entry {index} instruction_b64 must use exact canonical padded base64"
+        )));
+    }
+    let instruction = norito::decode_from_bytes::<InstructionBox>(&raw).map_err(|error| {
+        conversion_error(format!(
+            "batch entry {index} instruction_b64 does not contain one framed InstructionBox: {error}"
+        ))
+    })?;
+    let canonical = norito::to_bytes(&instruction).map_err(|error| {
+        conversion_error(format!(
+            "batch entry {index} native instruction cannot be canonically encoded: {error}"
+        ))
+    })?;
+    if canonical != raw {
+        return Err(conversion_error(format!(
+            "batch entry {index} native instruction is not canonically framed"
+        )));
+    }
+    let wire_id = iroha_data_model::isi::instruction_wire_id(&instruction)
+        .ok_or_else(|| {
+            conversion_error(format!(
+                "batch entry {index} native instruction is absent from the registry"
+            ))
+        })?
+        .to_owned();
+    Ok((instruction, canonical, wire_id))
+}
+
+#[cfg(feature = "app_api")]
+fn prepare_contract_call_batch(
+    state: &CoreState,
+    request: ContractCallBatchPrepareDto,
+) -> Result<ContractCallBatchPlanDto> {
+    if request.entries.is_empty() {
+        return Err(conversion_error(
+            "contract call batch must include at least one entry".to_owned(),
+        ));
+    }
+    if request.entries.len() > CONTRACT_CALL_BATCH_MAX_ITEMS {
+        return Err(conversion_error(format!(
+            "contract call batch exceeds the {CONTRACT_CALL_BATCH_MAX_ITEMS}-entry limit"
+        )));
+    }
+
+    let mut binding_items = Vec::with_capacity(request.entries.len());
+    let mut prepared_entries = Vec::with_capacity(request.entries.len());
+    let alias_resolution_time_ms = current_time_millis();
+    for (index, item) in request.entries.into_iter().enumerate() {
+        let response_index = u32::try_from(index).expect("batch limit fits u32");
+        match (item.contract_call, item.instruction_b64) {
+            (Some(call), None) => {
+                let prepared = resolve_contract_call_target_at(
+                    state,
+                    call.contract_address.as_ref(),
+                    call.contract_alias.as_ref(),
+                    alias_resolution_time_ms,
+                )?;
+                let PreparedContractCall {
+                    program,
+                    code_hash,
+                    abi_hash,
+                    manifest,
+                    dataspace,
+                    contract_address,
+                    contract_alias,
+                } = prepared;
+                if let Some(expected_address) = call.expected_contract_address.as_ref() {
+                    if expected_address != &contract_address {
+                        return Err(conversion_error(format!(
+                            "batch entry {index} expected_contract_address `{expected_address}` \
+                             does not match resolved address `{contract_address}`"
+                        )));
+                    }
+                }
+                let code_hash_hex = exact_contract_hash_pin(
+                    call.expected_code_hash_hex.as_deref(),
+                    &code_hash,
+                    &format!("batch entry {index} expected_code_hash_hex"),
+                )?;
+                let abi_hash_hex = exact_contract_hash_pin(
+                    call.expected_abi_hash_hex.as_deref(),
+                    &abi_hash,
+                    &format!("batch entry {index} expected_abi_hash_hex"),
+                )?;
+                let entrypoint = explicit_contract_entrypoint(&call.entrypoint)?;
+                if entrypoint != call.entrypoint {
+                    return Err(conversion_error(format!(
+                        "batch entry {index} entrypoint must not contain surrounding whitespace"
+                    )));
+                }
+                let descriptor = ensure_contract_call_entrypoint(&manifest, entrypoint, None)?;
+                {
+                    let world = state.world_view();
+                    iroha_core::smartcontracts::code::ensure_contract_entrypoint_lifecycle(
+                        &world,
+                        &contract_address,
+                        code_hash,
+                        descriptor.kind,
+                    )
+                    .map_err(|error| conversion_error(error.to_string()))?;
+                }
+                let normalized_payload =
+                    normalize_contract_payload(descriptor, call.payload.as_ref())?;
+                let arguments = encode_contract_argument_record(
+                    program.prepared_contract(),
+                    entrypoint,
+                    normalized_payload.as_ref(),
+                )
+                .map_err(conversion_error)?;
+                let _ =
+                    bound_signed_contract_arguments(arguments.clone()).map_err(conversion_error)?;
+                let arguments_digest_hex = match arguments.as_deref() {
+                    Some(bytes) => contract_call_batch_digest(
+                        CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1,
+                        &[&[1], bytes],
+                    ),
+                    None => {
+                        contract_call_batch_digest(CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1, &[&[0]])
+                    }
+                };
+                let payload_digest_hex = contract_payload_digest_hex(normalized_payload.as_ref());
+                let contract_alias_literal = contract_alias.as_ref().map(ToString::to_string);
+                let contract_address_literal = contract_address.to_string();
+                let entrypoint = entrypoint.to_owned();
+
+                binding_items.push(ContractCallBatchBindingItemDto {
+                    index: response_index,
+                    kind: "contract_call".to_owned(),
+                    contract_alias: contract_alias_literal,
+                    contract_address: Some(contract_address_literal.clone()),
+                    dataspace: Some(dataspace),
+                    code_hash_hex: Some(code_hash_hex.clone()),
+                    abi_hash_hex: Some(abi_hash_hex.clone()),
+                    entrypoint: Some(entrypoint.clone()),
+                    payload_digest_hex: Some(payload_digest_hex),
+                    arguments_digest_hex: Some(arguments_digest_hex),
+                    wire_id: None,
+                    instruction_digest_hex: None,
+                });
+                prepared_entries.push(ContractCallBatchPreparedItemDto {
+                    index: response_index,
+                    kind: "contract_call".to_owned(),
+                    contract_address: Some(contract_address_literal),
+                    code_hash_hex: Some(code_hash_hex),
+                    abi_hash_hex: Some(abi_hash_hex),
+                    entrypoint: Some(entrypoint),
+                    arguments_b64: arguments
+                        .as_ref()
+                        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    wire_id: None,
+                    instruction_b64: None,
+                });
+            }
+            (None, Some(instruction_b64)) => {
+                let (_instruction, canonical, wire_id) =
+                    canonical_instruction_from_base64(&instruction_b64, index)?;
+                let instruction_digest_hex = contract_call_batch_digest(
+                    CONTRACT_CALL_BATCH_INSTRUCTION_DOMAIN_V1,
+                    &[&canonical],
+                );
+                binding_items.push(ContractCallBatchBindingItemDto {
+                    index: response_index,
+                    kind: "instruction".to_owned(),
+                    contract_alias: None,
+                    contract_address: None,
+                    dataspace: None,
+                    code_hash_hex: None,
+                    abi_hash_hex: None,
+                    entrypoint: None,
+                    payload_digest_hex: None,
+                    arguments_digest_hex: None,
+                    wire_id: Some(wire_id.clone()),
+                    instruction_digest_hex: Some(instruction_digest_hex),
+                });
+                prepared_entries.push(ContractCallBatchPreparedItemDto {
+                    index: response_index,
+                    kind: "instruction".to_owned(),
+                    contract_address: None,
+                    code_hash_hex: None,
+                    abi_hash_hex: None,
+                    entrypoint: None,
+                    arguments_b64: None,
+                    wire_id: Some(wire_id),
+                    instruction_b64: Some(instruction_b64),
+                });
+            }
+            _ => {
+                return Err(conversion_error(format!(
+                    "batch entry {index} must provide exactly one of contract_call or instruction_b64"
+                )));
+            }
+        }
+    }
+
+    let binding = ContractCallBatchBindingDto {
+        version: CONTRACT_CALL_BATCH_BINDING_VERSION_V1,
+        items: binding_items,
+    };
+    let binding_value = norito::json::to_value(&binding).map_err(|error| {
+        conversion_error(format!(
+            "failed to materialize canonical contract batch binding: {error}"
+        ))
+    })?;
+    let binding_bytes = norito::json::to_vec(&binding_value).map_err(|error| {
+        conversion_error(format!(
+            "failed to encode canonical contract batch binding: {error}"
+        ))
+    })?;
+    let binding_digest_hex =
+        contract_call_batch_digest(CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1, &[&binding_bytes]);
+
+    Ok(ContractCallBatchPlanDto {
+        ok: true,
+        binding,
+        binding_digest_hex,
+        prepared_entries,
+    })
+}
 
 #[cfg(feature = "app_api")]
 fn append_contract_simulation_json_literal(
@@ -21361,9 +21655,11 @@ fn multisig_proposal_terminal_state_contract_key(
 
 #[cfg(feature = "app_api")]
 fn multisig_not_found_error() -> Error {
-    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-        iroha_data_model::query::error::QueryExecutionFail::NotFound,
-    ))
+    Error::AppNotFound {
+        code: "multisig_proposal_not_found",
+        message: "native multisig proposal was not found for the exact account/hash selector"
+            .to_owned(),
+    }
 }
 
 #[cfg(feature = "app_api")]
@@ -21771,6 +22067,15 @@ struct MultisigProposalRecord {
     proposal: iroha_executor_data_model::isi::multisig::MultisigProposalValue,
     status: MultisigProposalStatus,
     terminal_at_ms: Option<u64>,
+    terminal_execution: Option<MultisigProposalExecutionEvidence>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MultisigProposalExecutionEvidence {
+    entrypoint_account_id: iroha_data_model::account::AccountId,
+    block_height: u64,
+    entrypoint_hash: String,
 }
 
 #[cfg(feature = "app_api")]
@@ -21825,12 +22130,24 @@ fn validate_multisig_terminal_proposal_binding(
         || terminal_state.proposal.expires_at_ms <= terminal_state.proposal.proposed_at_ms
         || terminal_state.terminal_at_ms < terminal_state.proposal.proposed_at_ms
         || !valid_terminal_time
+        || terminal_state.terminal_block_height == 0
     {
         return Err(conversion_error(format!(
             "terminal multisig proposal state does not match account/hash/timestamp invariants for {multisig_account_id}/{instructions_hash}"
         )));
     }
     Ok(())
+}
+
+#[cfg(feature = "app_api")]
+fn multisig_terminal_execution_evidence(
+    terminal_state: &iroha_executor_data_model::isi::multisig::MultisigProposalTerminalState,
+) -> MultisigProposalExecutionEvidence {
+    MultisigProposalExecutionEvidence {
+        entrypoint_account_id: terminal_state.terminal_entrypoint_account_id.clone(),
+        block_height: terminal_state.terminal_block_height,
+        entrypoint_hash: hex::encode(terminal_state.terminal_entrypoint_hash),
+    }
 }
 
 #[cfg(feature = "app_api")]
@@ -21917,6 +22234,7 @@ fn load_multisig_proposal_record(
             proposal,
             status,
             terminal_at_ms: None,
+            terminal_execution: None,
         }));
     }
 
@@ -21944,10 +22262,19 @@ fn load_multisig_proposal_record(
             MultisigProposalStatus::Expired
         }
     };
+    if status == MultisigProposalStatus::Finalized
+        && !approvals_reach_quorum(spec, &terminal_state.proposal.approvals)
+    {
+        return Err(conversion_error(format!(
+            "finalized multisig proposal does not contain quorum approvals for {multisig_account_id}/{instructions_hash}"
+        )));
+    }
+    let terminal_execution = multisig_terminal_execution_evidence(&terminal_state);
     Ok(Some(MultisigProposalRecord {
         proposal: terminal_state.proposal,
         status,
         terminal_at_ms: Some(terminal_state.terminal_at_ms),
+        terminal_execution: Some(terminal_execution),
     }))
 }
 
@@ -22814,6 +23141,11 @@ fn query_multisig_proposals(
             proposal,
             status: status.as_str().to_owned(),
             terminal_at_ms: None,
+            terminal_block_height: None,
+            terminal_entrypoint_account_id: None,
+            terminal_entrypoint_hash: None,
+            executed_approval_block_height: None,
+            executed_approval_tx_hash: None,
         });
     }
 
@@ -22872,6 +23204,14 @@ fn query_multisig_proposals(
                 MultisigProposalStatus::Expired
             }
         };
+        if status == MultisigProposalStatus::Finalized
+            && !approvals_reach_quorum(spec, &terminal_state.proposal.approvals)
+        {
+            return Err(conversion_error(format!(
+                "finalized multisig proposal does not contain quorum approvals for {multisig_account_id}/{instructions_hash}"
+            )));
+        }
+        let execution = multisig_terminal_execution_evidence(&terminal_state);
         if !status_matches_requested_set(requested_statuses, status) {
             continue;
         }
@@ -22888,6 +23228,13 @@ fn query_multisig_proposals(
             proposal: terminal_state.proposal,
             status: status.as_str().to_owned(),
             terminal_at_ms: Some(terminal_state.terminal_at_ms),
+            terminal_block_height: Some(execution.block_height),
+            terminal_entrypoint_account_id: Some(execution.entrypoint_account_id),
+            terminal_entrypoint_hash: Some(execution.entrypoint_hash.clone()),
+            executed_approval_block_height: (status == MultisigProposalStatus::Finalized)
+                .then_some(execution.block_height),
+            executed_approval_tx_hash: (status == MultisigProposalStatus::Finalized)
+                .then_some(execution.entrypoint_hash),
         });
     }
 
@@ -24949,8 +25296,8 @@ mod multisig_selector_tests {
                 .expect("test contract dataspace");
             Grant::account_permission(
                 Permission::from(
-                    iroha_executor_data_model::permission::account::CanManageAccountAlias {
-                        scope: iroha_executor_data_model::permission::account::AccountAliasPermissionScope::Dataspace(
+                    iroha_executor_data_model::permission::smart_contract::CanManageContractAlias {
+                        scope: iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Dataspace(
                             alias_dataspace,
                         ),
                     },
@@ -24970,13 +25317,6 @@ mod multisig_selector_tests {
 
         stx.apply();
         block.commit().expect("commit block");
-    }
-
-    fn expect_not_found(err: Error) {
-        match err {
-            Error::Query(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)) => {}
-            other => panic!("expected not found error, got {other:?}"),
-        }
     }
 
     fn expect_conversion(err: Error) -> String {
@@ -25313,6 +25653,9 @@ mod multisig_selector_tests {
             proposal.clone(),
             MultisigProposalTerminalStatus::Finalized,
             200,
+            account.clone(),
+            1,
+            [0xa1; 32],
         );
         assert!(
             validate_multisig_terminal_proposal_binding(
@@ -25329,6 +25672,9 @@ mod multisig_selector_tests {
             proposal.clone(),
             MultisigProposalTerminalStatus::Expired,
             199,
+            account.clone(),
+            1,
+            [0xa2; 32],
         );
         assert!(
             validate_multisig_terminal_proposal_binding(
@@ -25345,6 +25691,9 @@ mod multisig_selector_tests {
             proposal,
             MultisigProposalTerminalStatus::Canceled,
             150,
+            account.clone(),
+            1,
+            [0xa3; 32],
         );
         validate_multisig_terminal_proposal_binding(&account, &instructions_hash, &canceled)
             .expect("a cancellation between proposal creation and expiry is coherent");
@@ -25393,6 +25742,155 @@ mod multisig_selector_tests {
         .expect_err("non-multisig alias must fail");
         let message = expect_app_conflict(err, "multisig_account_not_authority");
         assert!(message.contains("resolved account is not a multisig authority"));
+    }
+
+    #[test]
+    fn contract_call_batch_prepare_binds_mixed_order_and_rejects_substitution() {
+        let authority_keypair = checked_multisig_selector_keypair(
+            0x68,
+            "derive contract-call batch preparation authority key",
+        );
+        let authority = dm::AccountId::new(authority_keypair.public_key().clone());
+        let authority_account = Account::new(authority.clone()).build(&authority);
+        let state = build_state(World::with([], [authority_account], []));
+        let contract_address = derived_universal_contract_address(&authority, 1);
+        install_contract_instance(
+            state.as_ref(),
+            &authority,
+            &authority_keypair,
+            &contract_address,
+        );
+        let resolved = prepare_contract_call_by_address(state.as_ref(), &contract_address)
+            .expect("resolve installed contract");
+        let code_hash_hex = hex::encode(resolved.code_hash.as_ref());
+        let abi_hash_hex = hex::encode(resolved.abi_hash.as_ref());
+        let instruction: InstructionBox =
+            dm::Log::new(dm::Level::INFO, "atomic batch tail".to_owned()).into();
+        let instruction_bytes =
+            norito::to_bytes(&instruction).expect("encode canonical instruction");
+        let instruction_b64 = base64::engine::general_purpose::STANDARD.encode(&instruction_bytes);
+        let request = || ContractCallBatchPrepareDto {
+            entries: vec![
+                ContractCallBatchPrepareItemDto {
+                    contract_call: Some(ContractCallBatchIntentDto {
+                        contract_address: Some(contract_address.clone()),
+                        contract_alias: None,
+                        expected_contract_address: Some(contract_address.clone()),
+                        expected_code_hash_hex: Some(code_hash_hex.clone()),
+                        expected_abi_hash_hex: Some(abi_hash_hex.clone()),
+                        entrypoint: "main".to_owned(),
+                        payload: None,
+                    }),
+                    instruction_b64: None,
+                },
+                ContractCallBatchPrepareItemDto {
+                    contract_call: None,
+                    instruction_b64: Some(instruction_b64.clone()),
+                },
+            ],
+        };
+
+        let plan = prepare_contract_call_batch(state.as_ref(), request())
+            .expect("prepare exact mixed batch");
+        assert!(plan.ok);
+        assert_eq!(plan.binding.version, 1);
+        assert_eq!(
+            plan.binding
+                .items
+                .iter()
+                .map(|item| item.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["contract_call", "instruction"],
+        );
+        assert_eq!(
+            plan.prepared_entries[0].contract_address.as_deref(),
+            Some(contract_address.as_ref()),
+        );
+        assert_eq!(
+            plan.prepared_entries[1].instruction_b64.as_deref(),
+            Some(instruction_b64.as_str()),
+        );
+        assert_eq!(
+            plan.binding.items[1].wire_id.as_deref(),
+            iroha_data_model::isi::instruction_wire_id(&instruction),
+        );
+        assert_eq!(plan.binding_digest_hex.len(), 64);
+
+        let replay = prepare_contract_call_batch(state.as_ref(), request())
+            .expect("identical plan is deterministic");
+        assert_eq!(replay.binding_digest_hex, plan.binding_digest_hex);
+
+        let mut reversed = request();
+        reversed.entries.reverse();
+        let reversed =
+            prepare_contract_call_batch(state.as_ref(), reversed).expect("reversed valid plan");
+        assert_ne!(reversed.binding_digest_hex, plan.binding_digest_hex);
+
+        let mut wrong_code = request();
+        wrong_code.entries[0]
+            .contract_call
+            .as_mut()
+            .expect("call")
+            .expected_code_hash_hex = Some("00".repeat(32));
+        let error = prepare_contract_call_batch(state.as_ref(), wrong_code)
+            .expect_err("code substitution must fail");
+        assert!(expect_conversion(error).contains("does not match the active value"));
+
+        let mut malformed_source = request();
+        let malformed = ContractCallBatchPrepareDto {
+            entries: vec![ContractCallBatchPrepareItemDto {
+                contract_call: Some(
+                    malformed_source
+                        .entries
+                        .remove(0)
+                        .contract_call
+                        .expect("call intent"),
+                ),
+                instruction_b64: Some(instruction_b64),
+            }],
+        };
+        let error = prepare_contract_call_batch(state.as_ref(), malformed)
+            .expect_err("ambiguous item must fail");
+        assert!(expect_conversion(error).contains("exactly one"));
+    }
+
+    #[test]
+    fn contract_call_batch_binding_digest_matches_sdk_vector() {
+        let binding = ContractCallBatchBindingDto {
+            version: CONTRACT_CALL_BATCH_BINDING_VERSION_V1,
+            items: vec![ContractCallBatchBindingItemDto {
+                index: 0,
+                kind: "instruction".to_owned(),
+                contract_alias: None,
+                contract_address: None,
+                dataspace: None,
+                code_hash_hex: None,
+                abi_hash_hex: None,
+                entrypoint: None,
+                payload_digest_hex: None,
+                arguments_digest_hex: None,
+                wire_id: Some("Log".to_owned()),
+                instruction_digest_hex: Some("11".repeat(32)),
+            }],
+        };
+        let binding_value =
+            norito::json::to_value(&binding).expect("materialize batch binding vector");
+        let binding_bytes =
+            norito::json::to_vec(&binding_value).expect("encode batch binding vector");
+
+        assert_eq!(
+            std::str::from_utf8(&binding_bytes).expect("binding JSON is UTF-8"),
+            concat!(
+                "{\"items\":[{\"index\":0,",
+                "\"instruction_digest_hex\":\"",
+                "1111111111111111111111111111111111111111111111111111111111111111\",",
+                "\"kind\":\"instruction\",\"wire_id\":\"Log\"}],\"version\":1}"
+            ),
+        );
+        assert_eq!(
+            contract_call_batch_digest(CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1, &[&binding_bytes]),
+            "87cf694942818f671b4de9e5992ea8e4b76e03863f0777aac1a84815b4d2bb9e",
+        );
     }
 
     #[tokio::test]
@@ -26062,6 +26560,9 @@ mod multisig_selector_tests {
             ),
             MultisigProposalTerminalStatus::Canceled,
             1_700_000_000_010,
+            multisig_account_id.clone(),
+            1,
+            [0xa4; 32],
         );
         world.smart_contract_state_mut_for_testing().insert(
             multisig_proposal_terminal_state_contract_key(&multisig_account_id, &instructions_hash),
@@ -26118,6 +26619,9 @@ mod multisig_selector_tests {
                     canceled_value.clone(),
                     iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled,
                     1_700_000_000_333,
+                    multisig_account_id.clone(),
+                    17,
+                    [0xa5; 32],
                 ),
             )
             .expect("encode canceled terminal state"),
@@ -28953,6 +29457,25 @@ fn multisig_proposals_resolve_response(
         &resolved_multisig_account_id,
         &proposal_record.proposal,
     );
+    let terminal_block_height = proposal_record
+        .terminal_execution
+        .as_ref()
+        .map(|evidence| evidence.block_height);
+    let terminal_entrypoint_account_id = proposal_record
+        .terminal_execution
+        .as_ref()
+        .map(|evidence| evidence.entrypoint_account_id.clone());
+    let terminal_entrypoint_hash = proposal_record
+        .terminal_execution
+        .as_ref()
+        .map(|evidence| evidence.entrypoint_hash.clone());
+    let executed_approval_block_height = (proposal_record.status
+        == MultisigProposalStatus::Finalized)
+        .then_some(terminal_block_height)
+        .flatten();
+    let executed_approval_tx_hash = (proposal_record.status == MultisigProposalStatus::Finalized)
+        .then_some(terminal_entrypoint_hash.clone())
+        .flatten();
     Ok(MultisigProposalResolveResponseDto {
         resolved_multisig_account_id,
         proposal_id: hash_literal.clone(),
@@ -28962,6 +29485,11 @@ fn multisig_proposals_resolve_response(
         proposal: proposal_record.proposal,
         status: proposal_record.status.as_str().to_owned(),
         terminal_at_ms: proposal_record.terminal_at_ms,
+        terminal_block_height,
+        terminal_entrypoint_account_id,
+        terminal_entrypoint_hash,
+        executed_approval_block_height,
+        executed_approval_tx_hash,
     })
 }
 
@@ -30237,13 +30765,28 @@ fn resolve_contract_call_target(
     contract_address: Option<&iroha_data_model::smart_contract::ContractAddress>,
     contract_alias: Option<&iroha_data_model::smart_contract::ContractAlias>,
 ) -> core::result::Result<PreparedContractCall, Error> {
+    resolve_contract_call_target_at(
+        state,
+        contract_address,
+        contract_alias,
+        current_time_millis(),
+    )
+}
+
+#[cfg(feature = "app_api")]
+fn resolve_contract_call_target_at(
+    state: &CoreState,
+    contract_address: Option<&iroha_data_model::smart_contract::ContractAddress>,
+    contract_alias: Option<&iroha_data_model::smart_contract::ContractAlias>,
+    observation_time_ms: u64,
+) -> core::result::Result<PreparedContractCall, Error> {
     match (contract_address, contract_alias) {
         (Some(_), Some(_)) => Err(conversion_error(
             "exactly one of contract_address or contract_alias must be provided".to_owned(),
         )),
         (Some(contract_address), None) => prepare_contract_call_by_address(state, contract_address),
         (None, Some(contract_alias)) => {
-            prepare_contract_call_by_alias(state, contract_alias, current_time_millis())
+            prepare_contract_call_by_alias(state, contract_alias, observation_time_ms)
         }
         _ => Err(conversion_error(
             "provide exactly one contract target via contract_address or contract_alias".to_owned(),
@@ -30471,6 +31014,171 @@ pub struct ContractCallDto {
     pub transaction_ttl_ms: Option<u64>,
     /// Explicit payer selection, sponsor revision, fee limits, and gas bound.
     pub fee_payment: iroha_data_model::transaction::FeePaymentIntent,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(
+    Clone,
+    Debug,
+    crate::json_macros::JsonDeserialize,
+    norito::derive::NoritoDeserialize,
+    crate::json_macros::JsonSerialize,
+    norito::derive::NoritoSerialize,
+)]
+#[norito(deny_unknown_fields)]
+/// One manifest-resolved contract-call intent in an ordered batch.
+pub struct ContractCallBatchIntentDto {
+    /// Optional canonical contract address.
+    #[norito(default)]
+    pub contract_address: Option<iroha_data_model::smart_contract::ContractAddress>,
+    /// Optional on-chain contract alias (`name::domain.dataspace` or `name::dataspace`).
+    #[norito(default)]
+    pub contract_alias: Option<iroha_data_model::smart_contract::ContractAlias>,
+    /// Optional exact address pin. Alias resolution must produce this address when supplied.
+    #[norito(default)]
+    pub expected_contract_address: Option<iroha_data_model::smart_contract::ContractAddress>,
+    /// Optional exact lowercase code-hash pin.
+    #[norito(default)]
+    pub expected_code_hash_hex: Option<String>,
+    /// Optional exact lowercase ABI-hash pin.
+    #[norito(default)]
+    pub expected_abi_hash_hex: Option<String>,
+    /// Exact callable entrypoint selector.
+    pub entrypoint: String,
+    /// Optional Norito JSON payload normalized against the active manifest ABI.
+    #[norito(default)]
+    pub payload: Option<IrohaJson>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(
+    Clone,
+    Debug,
+    crate::json_macros::JsonDeserialize,
+    norito::derive::NoritoDeserialize,
+    crate::json_macros::JsonSerialize,
+    norito::derive::NoritoSerialize,
+)]
+#[norito(deny_unknown_fields)]
+/// One ordered input to contract-call batch preparation.
+pub struct ContractCallBatchPrepareItemDto {
+    /// Contract-call intent. Exactly one of this field and `instruction_b64` is required.
+    #[norito(default)]
+    pub contract_call: Option<ContractCallBatchIntentDto>,
+    /// Canonical padded base64 of one exact framed native `InstructionBox`.
+    #[norito(default)]
+    pub instruction_b64: Option<String>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(
+    Clone,
+    Debug,
+    crate::json_macros::JsonDeserialize,
+    norito::derive::NoritoDeserialize,
+    crate::json_macros::JsonSerialize,
+    norito::derive::NoritoSerialize,
+)]
+#[norito(deny_unknown_fields)]
+/// Request for canonical ordered contract-call batch preparation.
+pub struct ContractCallBatchPrepareDto {
+    /// Ordered call and native-instruction items. The order is consensus-significant.
+    pub entries: Vec<ContractCallBatchPrepareItemDto>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Clone, Debug, crate::json_macros::JsonSerialize)]
+/// Signature-bound public descriptor for one prepared batch item.
+pub struct ContractCallBatchBindingItemDto {
+    /// Zero-based position in the atomic executable batch.
+    pub index: u32,
+    /// Exact item kind: `contract_call` or `instruction`.
+    pub kind: String,
+    /// Alias selected by the caller, when alias targeting was used.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub contract_alias: Option<String>,
+    /// Resolved canonical contract address.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub contract_address: Option<String>,
+    /// Resolved dataspace alias.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub dataspace: Option<String>,
+    /// Exact active code hash.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub code_hash_hex: Option<String>,
+    /// Exact active ABI hash.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub abi_hash_hex: Option<String>,
+    /// Exact entrypoint.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<String>,
+    /// Domain-separated digest of the normalized JSON payload.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub payload_digest_hex: Option<String>,
+    /// Domain-separated digest of the canonical ABI argument record.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub arguments_digest_hex: Option<String>,
+    /// Stable native instruction registry identity.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub wire_id: Option<String>,
+    /// Domain-separated digest of the canonical framed native instruction.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub instruction_digest_hex: Option<String>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Clone, Debug, crate::json_macros::JsonSerialize)]
+/// Canonical manifest that the SDK embeds in signed transaction metadata.
+pub struct ContractCallBatchBindingDto {
+    /// Binding layout version.
+    pub version: u16,
+    /// Ordered exact item bindings.
+    pub items: Vec<ContractCallBatchBindingItemDto>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Clone, Debug, crate::json_macros::JsonSerialize)]
+/// One exact executable item returned by batch preparation.
+pub struct ContractCallBatchPreparedItemDto {
+    /// Zero-based position in the atomic executable batch.
+    pub index: u32,
+    /// Exact item kind: `contract_call` or `instruction`.
+    pub kind: String,
+    /// Resolved canonical contract address for a call.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub contract_address: Option<String>,
+    /// Exact active code hash for a call.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub code_hash_hex: Option<String>,
+    /// Exact active ABI hash for a call.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub abi_hash_hex: Option<String>,
+    /// Exact call entrypoint.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<String>,
+    /// Canonical padded base64 of schema-bound argument-record bytes.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub arguments_b64: Option<String>,
+    /// Stable native instruction registry identity.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub wire_id: Option<String>,
+    /// Canonical padded base64 of one exact framed native `InstructionBox`.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub instruction_b64: Option<String>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Clone, Debug, crate::json_macros::JsonSerialize)]
+/// Canonical plan returned by `/v1/contracts/call/batch/prepare`.
+pub struct ContractCallBatchPlanDto {
+    /// Whether every item was resolved and normalized successfully.
+    pub ok: bool,
+    /// Exact public binding manifest to place in signed metadata.
+    pub binding: ContractCallBatchBindingDto,
+    /// Domain-separated digest of canonical Norito JSON for `binding`.
+    pub binding_digest_hex: String,
+    /// Ordered exact executable material consumed by the local transaction builder.
+    pub prepared_entries: Vec<ContractCallBatchPreparedItemDto>,
 }
 
 #[cfg(feature = "app_api")]
@@ -31604,6 +32312,21 @@ pub struct MultisigProposalResolveResponseDto {
     pub status: String,
     #[norito(default)]
     pub terminal_at_ms: Option<u64>,
+    /// Finalized block height of the entrypoint that made this proposal terminal.
+    #[norito(default)]
+    pub terminal_block_height: Option<u64>,
+    /// Exact multisig account identifier carried by the terminal entrypoint.
+    #[norito(default)]
+    pub terminal_entrypoint_account_id: Option<iroha_data_model::account::AccountId>,
+    /// Canonical lowercase hash of the entrypoint that made this proposal terminal.
+    #[norito(default)]
+    pub terminal_entrypoint_hash: Option<String>,
+    /// Approval block height when `status` is `FINALIZED`.
+    #[norito(default)]
+    pub executed_approval_block_height: Option<u64>,
+    /// Approval transaction entrypoint hash when `status` is `FINALIZED`.
+    #[norito(default)]
+    pub executed_approval_tx_hash: Option<String>,
 }
 
 #[cfg(feature = "app_api")]
@@ -31646,6 +32369,16 @@ pub struct MultisigProposalEntryDto {
     pub status: String,
     #[norito(default)]
     pub terminal_at_ms: Option<u64>,
+    #[norito(default)]
+    pub terminal_block_height: Option<u64>,
+    #[norito(default)]
+    pub terminal_entrypoint_account_id: Option<iroha_data_model::account::AccountId>,
+    #[norito(default)]
+    pub terminal_entrypoint_hash: Option<String>,
+    #[norito(default)]
+    pub executed_approval_block_height: Option<u64>,
+    #[norito(default)]
+    pub executed_approval_tx_hash: Option<String>,
 }
 
 #[cfg(feature = "app_api")]

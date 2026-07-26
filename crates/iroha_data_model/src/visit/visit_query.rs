@@ -63,6 +63,7 @@ fn try_visit_non_sorafs_singular_query<V: Visit + ?Sized>(
         visit_find_da_pin_intent_by_lane_epoch_sequence(FindDaPinIntentByLaneEpochSequence),
         visit_find_lane_relay_envelope_by_ref(FindLaneRelayEnvelopeByRef),
         visit_find_dataspace_name_owner_by_id(FindDataspaceNameOwnerById),
+        visit_find_dataspace_name_owner_by_alias(FindDataspaceNameOwnerByAlias),
         visit_find_musubi_release_by_ref(FindMusubiReleaseByRef),
         visit_find_musubi_package_versions(FindMusubiPackageVersions),
         visit_find_musubi_package_releases(FindMusubiPackageReleases),
@@ -424,6 +425,9 @@ macro_rules! query_visitors {
             visit_find_dataspace_name_owner_by_id(
                 &$crate::query::sns::prelude::FindDataspaceNameOwnerById
             ),
+            visit_find_dataspace_name_owner_by_alias(
+                &$crate::query::sns::prelude::FindDataspaceNameOwnerByAlias
+            ),
             visit_find_musubi_release_by_ref(
                 &$crate::query::musubi::prelude::FindMusubiReleaseByRef
             ),
@@ -590,6 +594,7 @@ mod tests {
             SingularQueryBox::FindSorafsModerationSnapshot(_) => {}
             SingularQueryBox::FindSorafsModerationEvents(_) => {}
             SingularQueryBox::FindDataspaceNameOwnerById(_) => {}
+            SingularQueryBox::FindDataspaceNameOwnerByAlias(_) => {}
             SingularQueryBox::FindMusubiReleaseByRef(_) => {}
             SingularQueryBox::FindMusubiPackageVersions(_) => {}
             SingularQueryBox::FindMusubiPackageReleases(_) => {}

@@ -1,5 +1,7 @@
 //! Generic asset escrow records and identifiers.
 
+use core::num::{NonZeroU32, NonZeroU64};
+
 use iroha_crypto::Hash;
 use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
@@ -9,6 +11,23 @@ use crate::{account::AccountId, asset::AssetDefinitionId, name::Name};
 
 /// Domain-separation prefix for escrow ids derived from Kotodama escrow names.
 pub const KOTODAMA_ESCROW_ID_PREFIX: &str = "kotodama-native-escrow:";
+
+/// Domain separator used to bind an external 32-byte conditional-escrow evidence digest.
+///
+/// The trailing NUL is part of the stable v1 preimage and prevents this prefix from being
+/// confused with a future textual suffix. The canonical ledger hash is
+/// `Hash::new(domain_separator || raw_digest)`, never `Hash::prehashed(raw_digest)`.
+pub const CONDITIONAL_ESCROW_EVIDENCE_DIGEST_DOMAIN_V1: &[u8] =
+    b"iroha:conditional-escrow-evidence:v1\0";
+
+/// Bind an arbitrary external 32-byte evidence digest to a domain-separated Iroha hash.
+///
+/// Hashing the complete digest preserves collision resistance for inputs that differ only in the
+/// marker bit used internally by [`Hash`].
+#[must_use]
+pub fn hash_conditional_escrow_evidence_digest(raw_digest: &[u8; Hash::LENGTH]) -> Hash {
+    Hash::new_from_chunks(&[CONDITIONAL_ESCROW_EVIDENCE_DIGEST_DOMAIN_V1, raw_digest])
+}
 
 /// Stable identifier for a native asset escrow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Decode, Encode, IntoSchema)]
@@ -98,84 +117,88 @@ pub enum AssetEscrowKind {
     Marketplace,
     /// Generic conditional custody lock with optional release authority and expiry.
     Lock,
+    /// Ordered, attestor-bound conditional custody that releases only when every predicate passes.
+    Conditional,
 }
 
-/// Typed value supplied by an oracle when attesting an asset-lock condition.
+/// Typed value supplied by an attestor for a conditional escrow predicate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
 #[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
-pub enum AssetLockAttestationValue {
+pub enum ConditionalEscrowValue {
+    /// Boolean value, such as whether a ticket was presented.
+    Bool(bool),
     /// Exact UTF-8 text, such as a processor model.
     Text(String),
     /// Non-negative numeric value, such as a delivery-day count.
     Quantity(Quantity),
 }
 
-/// Predicate evaluated against a typed oracle attestation.
+/// Predicate evaluated by the ledger against a typed conditional-escrow attestation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
 #[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
-pub enum AssetLockPredicate {
-    /// Require exact text equality.
-    TextEquals(String),
+pub enum ConditionalEscrowPredicate {
+    /// Require exact typed equality.
+    Equals(ConditionalEscrowValue),
     /// Require a numeric value no greater than this bound.
     QuantityAtMost(Quantity),
 }
 
-/// Oracle predicate configuration for a native conditional asset lock.
+/// Attestor-bound predicate in an ordered conditional-escrow release policy.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
-pub struct AssetLockOracleCondition {
-    /// Caller-selected condition identifier.
-    pub id: String,
-    /// Account authorized to attest this condition.
+pub struct ConditionalEscrowOracleCondition {
+    /// Caller-selected canonical condition identifier.
+    pub id: Name,
+    /// Account exclusively authorized to attest this condition.
     pub attestor: AccountId,
     /// Predicate evaluated against the attested value.
-    pub predicate: AssetLockPredicate,
-    /// One-based priority sequence. Lower values must attest first.
-    pub sequence: u32,
+    pub predicate: ConditionalEscrowPredicate,
+    /// One-based attestation sequence. Every lower sequence must pass first.
+    pub sequence: NonZeroU32,
 }
 
-/// Time-window configuration for a native conditional asset lock.
+/// Ledger-time window that bounds all attestations for one conditional escrow.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
-pub struct AssetLockWithinCondition {
-    /// Caller-selected condition identifier.
-    pub id: String,
-    /// Allowed duration in milliseconds from committed lock creation time.
-    pub duration_ms: u64,
+pub struct ConditionalEscrowWithinCondition {
+    /// Caller-selected canonical condition identifier.
+    pub id: Name,
+    /// Maximum duration from committed escrow creation time.
+    pub duration_ms: NonZeroU64,
 }
 
-/// One first-class condition on a native conditional asset lock.
+/// One immutable first-class condition in a conditional escrow.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
 #[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
-pub enum AssetLockCondition {
-    /// Oracle-signed predicate, optionally ordered relative to other oracle predicates.
-    Oracle(AssetLockOracleCondition),
-    /// Require every oracle attestation to commit within this duration from lock creation.
-    Within(AssetLockWithinCondition),
+pub enum ConditionalEscrowCondition {
+    /// Attestor-signed predicate.
+    Oracle(ConditionalEscrowOracleCondition),
+    /// Ledger-time window applying to all oracle predicates.
+    Within(ConditionalEscrowWithinCondition),
 }
 
-impl AssetLockCondition {
-    /// Return the caller-selected condition identifier.
+impl ConditionalEscrowCondition {
+    /// Return the immutable condition identifier.
     #[must_use]
-    pub fn id(&self) -> &str {
+    pub const fn id(&self) -> &Name {
         match self {
             Self::Oracle(condition) => &condition.id,
             Self::Within(condition) => &condition.id,
@@ -183,35 +206,35 @@ impl AssetLockCondition {
     }
 }
 
-/// Consensus-bound evidence for a satisfied oracle condition.
+/// Consensus-bound evidence for one satisfied oracle condition.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
-pub struct AssetLockAttestation {
-    /// Oracle account that signed the attestation transaction.
+pub struct ConditionalEscrowAttestation {
+    /// Exact account that authorized the attestation transaction.
     pub attestor: AccountId,
-    /// Typed value evaluated by the ledger.
-    pub value: AssetLockAttestationValue,
+    /// Typed value evaluated on-chain.
+    pub value: ConditionalEscrowValue,
     /// Optional external evidence digest.
     pub evidence_hash: Option<Hash>,
     /// Committed ledger timestamp in milliseconds.
     pub committed_at_ms: u64,
 }
 
-/// Queryable satisfaction state for one native asset-lock condition.
+/// Query-visible satisfaction state for one conditional-escrow condition.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
-pub struct AssetLockConditionState {
+pub struct ConditionalEscrowConditionState {
     /// Immutable condition definition.
-    pub condition: AssetLockCondition,
-    /// Oracle evidence, present only for an attested oracle condition.
-    pub attestation: Option<AssetLockAttestation>,
-    /// Ledger timestamp when the condition became satisfied.
+    pub condition: ConditionalEscrowCondition,
+    /// Attestor evidence, present only after an oracle predicate passes.
+    pub attestation: Option<ConditionalEscrowAttestation>,
+    /// Ledger timestamp at which this condition became satisfied.
     pub satisfied_at_ms: Option<u64>,
 }
 
@@ -268,12 +291,10 @@ pub struct AssetEscrowRecord {
     pub expires_at_ms: Option<u64>,
     /// Evidence hashes attached by the parties.
     pub evidence_hashes: Vec<Hash>,
-    /// Typed conditions governing automatic release of a generic lock.
+    /// Immutable conditional release policy and its consensus satisfaction state.
     ///
-    /// An empty list denotes a manual lock. A non-empty list denotes an
-    /// all-conditions release policy and cannot be manually drawn down.
-    #[cfg_attr(feature = "json", norito(default))]
-    pub conditions: Vec<AssetLockConditionState>,
+    /// This is non-empty exactly when `kind` is [`AssetEscrowKind::Conditional`].
+    pub conditions: Vec<ConditionalEscrowConditionState>,
     /// Unix timestamp (milliseconds) when the escrow was opened.
     pub created_at_ms: u64,
     /// Unix timestamp (milliseconds) when a buyer accepted.
@@ -415,9 +436,11 @@ pub mod prelude {
     pub use super::{
         AnonymousAssetEscrowProofRecord, AnonymousAssetEscrowRecord,
         AnonymousAssetEscrowResolution, AssetEscrowKind, AssetEscrowRecord, AssetEscrowResolution,
-        AssetEscrowStatus, AssetLockAttestation, AssetLockAttestationValue, AssetLockCondition,
-        AssetLockConditionState, AssetLockOracleCondition, AssetLockPredicate, AssetLockWithinCondition,
-        EscrowId, KOTODAMA_ESCROW_ID_PREFIX,
+        AssetEscrowStatus, CONDITIONAL_ESCROW_EVIDENCE_DIGEST_DOMAIN_V1,
+        ConditionalEscrowAttestation, ConditionalEscrowCondition, ConditionalEscrowConditionState,
+        ConditionalEscrowOracleCondition, ConditionalEscrowPredicate, ConditionalEscrowValue,
+        ConditionalEscrowWithinCondition, EscrowId, KOTODAMA_ESCROW_ID_PREFIX,
+        hash_conditional_escrow_evidence_digest,
     };
 }
 
@@ -442,7 +465,7 @@ mod tests {
         release_authority: Option<AccountId>,
         expires_at_ms: Option<u64>,
         evidence_hashes: Vec<Hash>,
-        conditions: Vec<AssetLockConditionState>,
+        conditions: Vec<ConditionalEscrowConditionState>,
         created_at_ms: u64,
         accepted_at_ms: Option<u64>,
         payment_sent_at_ms: Option<u64>,
@@ -454,6 +477,37 @@ mod tests {
     fn checked_seed_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("derive checked escrow fixture keypair")
+    }
+
+    #[test]
+    fn conditional_evidence_digest_binding_is_domain_separated_and_not_marker_lossy() {
+        let mut even_lsb = [0x11; Hash::LENGTH];
+        even_lsb[Hash::LENGTH - 1] = 0x10;
+        let mut odd_lsb = even_lsb;
+        odd_lsb[Hash::LENGTH - 1] = 0x11;
+
+        assert_eq!(
+            Hash::prehashed(even_lsb),
+            Hash::prehashed(odd_lsb),
+            "the generic prehashed constructor is intentionally marker-normalizing"
+        );
+        assert_ne!(
+            hash_conditional_escrow_evidence_digest(&even_lsb),
+            hash_conditional_escrow_evidence_digest(&odd_lsb),
+            "conditional evidence binding must not inherit the marker-bit collision"
+        );
+        assert_eq!(
+            hex::encode(hash_conditional_escrow_evidence_digest(&even_lsb).as_ref()),
+            "0afe2cfb1c72f6a1047cbef6aa96664a3b7398f2e10d1fcd6ae1a387fa4a3c13"
+        );
+        assert_eq!(
+            hex::encode(hash_conditional_escrow_evidence_digest(&odd_lsb).as_ref()),
+            "fe4bba8076beddbfb0edbae6cbfcb65b53bca24e794bc16428438fd924ffe0e1"
+        );
+        assert_eq!(
+            hash_conditional_escrow_evidence_digest(&even_lsb),
+            Hash::new_from_chunks(&[b"iroha:conditional-escrow-evidence:v1\0", &even_lsb,])
+        );
     }
 
     #[test]
@@ -491,6 +545,73 @@ mod tests {
         let decoded: AssetEscrowRecord = norito::decode_from_bytes(&bytes).expect("decode");
         assert_eq!(decoded, record);
         assert_eq!(decoded.buyer, Some(buyer));
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn conditional_asset_escrow_record_has_canonical_query_json_shape() {
+        let seller = AccountId::new(checked_seed_keypair(0x71).public_key().clone());
+        let buyer = AccountId::new(checked_seed_keypair(0x72).public_key().clone());
+        let oracle = AccountId::new(checked_seed_keypair(0x73).public_key().clone());
+        let asset_definition: AssetDefinitionId =
+            "61CtjvNd9T3THAR65GsMVHr82Bjc".parse().expect("asset id");
+        let record = AssetEscrowRecord {
+            id: EscrowId::new(Hash::new("conditional-json-shape")),
+            seller: seller.clone(),
+            buyer: Some(buyer),
+            asset_definition,
+            amount: Quantity::from(42_u32),
+            custody: seller,
+            status: AssetEscrowStatus::Locked,
+            kind: AssetEscrowKind::Conditional,
+            remaining_amount: Quantity::from(42_u32),
+            release_authority: None,
+            expires_at_ms: Some(9_000),
+            evidence_hashes: vec![Hash::new("opening-evidence")],
+            conditions: vec![
+                ConditionalEscrowConditionState {
+                    condition: ConditionalEscrowCondition::Oracle(
+                        ConditionalEscrowOracleCondition {
+                            id: "delivery".parse().expect("condition id"),
+                            attestor: oracle.clone(),
+                            predicate: ConditionalEscrowPredicate::Equals(
+                                ConditionalEscrowValue::Bool(true),
+                            ),
+                            sequence: NonZeroU32::new(1).expect("sequence"),
+                        },
+                    ),
+                    attestation: Some(ConditionalEscrowAttestation {
+                        attestor: oracle,
+                        value: ConditionalEscrowValue::Bool(true),
+                        evidence_hash: Some(Hash::new("delivery-evidence")),
+                        committed_at_ms: 2_000,
+                    }),
+                    satisfied_at_ms: Some(2_000),
+                },
+                ConditionalEscrowConditionState {
+                    condition: ConditionalEscrowCondition::Within(
+                        ConditionalEscrowWithinCondition {
+                            id: "window".parse().expect("condition id"),
+                            duration_ms: NonZeroU64::new(8_000).expect("duration"),
+                        },
+                    ),
+                    attestation: None,
+                    satisfied_at_ms: None,
+                },
+            ],
+            created_at_ms: 1_000,
+            accepted_at_ms: None,
+            payment_sent_at_ms: None,
+            disputed_at_ms: None,
+            closed_at_ms: None,
+            resolution: None,
+        };
+
+        let json = norito::json::to_string_pretty(&record).expect("serialize conditional record");
+        println!("{json}");
+        let decoded: AssetEscrowRecord =
+            norito::json::from_str(&json).expect("decode canonical conditional record JSON");
+        assert_eq!(decoded, record);
     }
 
     #[test]

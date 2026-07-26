@@ -3148,6 +3148,17 @@ fn contracts_paths() -> Map {
         )),
     );
     paths.insert(
+        "/v1/contracts/call/batch/prepare".to_owned(),
+        Value::Object(json_post_operation(
+            "Contracts",
+            "Prepare an ordered atomic contract-call batch.",
+            "Resolve aliases against active on-chain bindings, validate exact optional address/code/ABI pins, normalize every payload against its manifest ABI, and return canonical mixed Executable::Batch material plus a domain-separated signature-binding manifest. The endpoint never signs or submits a transaction.",
+            "#/components/schemas/ContractCallBatchPrepareRequest",
+            "#/components/schemas/ContractCallBatchPlan",
+            Vec::new(),
+        )),
+    );
+    paths.insert(
         "/v1/contracts/call/simulate".to_owned(),
         Value::Object(json_post_operation(
             "Contracts",
@@ -26041,6 +26052,141 @@ fn openapi_schemas() -> Map {
         }),
     );
     schemas.insert(
+        "ContractCallBatchIntent".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["entrypoint"],
+            "additionalProperties": false,
+            "properties": {
+                "contract_address": {"type": "string"},
+                "contract_alias": {"type": "string"},
+                "expected_contract_address": {"type": "string"},
+                "expected_code_hash_hex": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                },
+                "expected_abi_hash_hex": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                },
+                "entrypoint": {"type": "string", "minLength": 1},
+                "payload": {"$ref": "#/components/schemas/JsonValue"}
+            },
+            "oneOf": [
+                {"required": ["contract_address"], "not": {"required": ["contract_alias"]}},
+                {"required": ["contract_alias"], "not": {"required": ["contract_address"]}}
+            ]
+        }),
+    );
+    schemas.insert(
+        "ContractCallBatchPrepareItem".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "contract_call": {"$ref": "#/components/schemas/ContractCallBatchIntent"},
+                "instruction_b64": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Canonical padded base64 of one framed native InstructionBox."
+                }
+            },
+            "oneOf": [
+                {"required": ["contract_call"], "not": {"required": ["instruction_b64"]}},
+                {"required": ["instruction_b64"], "not": {"required": ["contract_call"]}}
+            ]
+        }),
+    );
+    schemas.insert(
+        "ContractCallBatchPrepareRequest".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["entries"],
+            "additionalProperties": false,
+            "properties": {
+                "entries": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 256,
+                    "items": {"$ref": "#/components/schemas/ContractCallBatchPrepareItem"}
+                }
+            }
+        }),
+    );
+    schemas.insert(
+        "ContractCallBatchBindingItem".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["index", "kind"],
+            "additionalProperties": false,
+            "properties": {
+                "index": {"type": "integer", "format": "uint32"},
+                "kind": {"type": "string", "enum": ["contract_call", "instruction"]},
+                "contract_alias": {"type": "string"},
+                "contract_address": {"type": "string"},
+                "dataspace": {"type": "string"},
+                "code_hash_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "abi_hash_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "entrypoint": {"type": "string"},
+                "payload_digest_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "arguments_digest_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "wire_id": {"type": "string"},
+                "instruction_digest_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+        }),
+    );
+    schemas.insert(
+        "ContractCallBatchPreparedItem".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["index", "kind"],
+            "additionalProperties": false,
+            "properties": {
+                "index": {"type": "integer", "format": "uint32"},
+                "kind": {"type": "string", "enum": ["contract_call", "instruction"]},
+                "contract_address": {"type": "string"},
+                "code_hash_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "abi_hash_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "entrypoint": {"type": "string"},
+                "arguments_b64": {"type": "string"},
+                "wire_id": {"type": "string"},
+                "instruction_b64": {"type": "string"}
+            }
+        }),
+    );
+    schemas.insert(
+        "ContractCallBatchPlan".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["ok", "binding", "binding_digest_hex", "prepared_entries"],
+            "additionalProperties": false,
+            "properties": {
+                "ok": {"type": "boolean"},
+                "binding": {
+                    "type": "object",
+                    "required": ["version", "items"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "version": {"type": "integer", "enum": [1]},
+                        "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 256,
+                            "items": {"$ref": "#/components/schemas/ContractCallBatchBindingItem"}
+                        }
+                    }
+                },
+                "binding_digest_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "prepared_entries": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 256,
+                    "items": {"$ref": "#/components/schemas/ContractCallBatchPreparedItem"}
+                }
+            }
+        }),
+    );
+    schemas.insert(
         "ContractCallSimulateRequest".to_owned(),
         norito::json!({
             "type": "object",
@@ -26600,6 +26746,38 @@ fn openapi_schemas() -> Map {
                         { "type": "integer", "format": "uint64" },
                         { "type": "null" }
                     ]
+                },
+                "terminal_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_account_id": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ]
+                },
+                "executed_approval_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval block height; present only for FINALIZED."
+                },
+                "executed_approval_tx_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval transaction entrypoint hash; present only for FINALIZED."
                 }
             }
         }),
@@ -26703,6 +26881,38 @@ fn openapi_schemas() -> Map {
                         { "type": "integer", "format": "uint64" },
                         { "type": "null" }
                     ]
+                },
+                "terminal_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_account_id": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ]
+                },
+                "executed_approval_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval block height; present only for FINALIZED."
+                },
+                "executed_approval_tx_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval transaction entrypoint hash; present only for FINALIZED."
                 }
             }
         }),

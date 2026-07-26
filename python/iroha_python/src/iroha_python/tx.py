@@ -922,70 +922,73 @@ class TransactionDraft:
         )
         return self
 
-    def open_conditional_asset_lock(
+    def open_conditional_escrow(
         self,
         escrow_id: str,
         asset_definition_id: str,
-        destination: str,
+        beneficiary: str,
         amount: QuantityLike,
         conditions: Sequence[Mapping[str, Any]],
+        expires_at_ms: int,
         *,
-        expires_at_ms: Optional[int] = None,
-        evidence_hashes: Optional[Sequence[FixedBytesLike]] = None,
+        evidence_digests: Optional[Sequence[FixedBytesLike]] = None,
     ) -> TransactionDraft:
-        """Open a native escrow that releases automatically when all conditions pass."""
+        """Append an ordered native `OpenConditionalEscrow` instruction."""
 
-        if isinstance(conditions, (str, bytes, bytearray, memoryview)) or not isinstance(
-            conditions, Sequence
-        ):
+        if isinstance(conditions, (str, bytes, bytearray, memoryview)):
             raise TypeError("conditions must be a sequence of mappings")
-        normalized_conditions: List[Dict[str, Any]] = []
-        for index, condition in enumerate(conditions):
-            if not isinstance(condition, Mapping):
-                raise TypeError(f"conditions[{index}] must be a mapping")
-            normalized_conditions.append(
-                _normalize_mapping_payload(condition, f"conditions[{index}]")
-            )
+        normalized_conditions = [
+            dict(_normalize_mapping_payload(condition, f"conditions[{index}]"))
+            for index, condition in enumerate(conditions)
+        ]
+        if not normalized_conditions:
+            raise ValueError("conditions must not be empty")
+        if isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int):
+            raise TypeError("expires_at_ms must be a positive integer")
+        if expires_at_ms <= 0:
+            raise ValueError("expires_at_ms must be a positive integer")
         self.add_instruction(
-            Instruction.open_conditional_asset_lock(
+            Instruction.open_conditional_escrow(
                 _require_exact_non_empty_string(escrow_id, "escrow_id"),
                 _require_exact_non_empty_string(
-                    asset_definition_id, "asset_definition_id"
+                    asset_definition_id,
+                    "asset_definition_id",
                 ),
-                _require_exact_non_empty_string(destination, "destination"),
+                _require_exact_non_empty_string(beneficiary, "beneficiary"),
                 _normalize_positive_quantity(amount, "amount"),
-                json.dumps(normalized_conditions, separators=(",", ":"), sort_keys=True),
-                expires_at_ms=expires_at_ms,
-                evidence_hashes=list(evidence_hashes or []),
+                normalized_conditions,
+                expires_at_ms,
+                evidence_digests=list(evidence_digests or []),
             )
         )
         return self
 
-    def attest_asset_lock_condition(
+    def attest_escrow_condition(
         self,
         escrow_id: str,
         condition_id: str,
-        value: Any,
+        value: Mapping[str, Any],
         *,
-        evidence_hash: Optional[FixedBytesLike] = None,
+        evidence_digest: Optional[FixedBytesLike] = None,
     ) -> TransactionDraft:
-        """Attest one typed escrow condition; the final attestation releases escrow."""
+        """Append an ordered native `AttestEscrowCondition` instruction."""
 
-        if isinstance(value, bool):
-            raise TypeError("condition attestation value must be text or a quantity")
-        if isinstance(value, str):
-            value_kind = "text"
-            normalized_value = _require_exact_non_empty_string(value, "value")
-        else:
-            value_kind = "quantity"
-            normalized_value = _normalize_quantity(value)
         self.add_instruction(
-            Instruction.attest_asset_lock_condition(
+            Instruction.attest_escrow_condition(
                 _require_exact_non_empty_string(escrow_id, "escrow_id"),
                 _require_exact_non_empty_string(condition_id, "condition_id"),
-                value_kind,
-                normalized_value,
-                evidence_hash=evidence_hash,
+                dict(_normalize_mapping_payload(value, "value")),
+                evidence_digest=evidence_digest,
+            )
+        )
+        return self
+
+    def expire_conditional_escrow(self, escrow_id: str) -> TransactionDraft:
+        """Append a native `ExpireConditionalEscrow` refund instruction."""
+
+        self.add_instruction(
+            Instruction.expire_conditional_escrow(
+                _require_exact_non_empty_string(escrow_id, "escrow_id")
             )
         )
         return self

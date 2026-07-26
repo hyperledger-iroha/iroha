@@ -636,10 +636,16 @@ __all__ = [
     "GovernanceProposalDraft",
     "ContractOperationReceipt",
     "ContractCallResponse",
+    "ContractCallIntent",
+    "ContractCallBatchPreparedItem",
+    "ContractCallBatchPlan",
     "PipelineDiagnostic",
     "PipelineTransactionStatus",
     "PipelineTransactionStatusResponse",
     "MultisigResponse",
+    "NativeMultisigSpec",
+    "NativeMultisigProposal",
+    "NativeMultisigProposalState",
     "GovernanceContractResponse",
     "BallotSubmitResult",
     "ProtectedNamespacesApplyResult",
@@ -6561,6 +6567,136 @@ class ContractCallResponse:
     operation_receipt: ContractOperationReceipt
 
 
+_CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1 = b"iroha:contract-call-batch-binding:v1\0"
+_CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1 = b"iroha:contract-call-batch-arguments:v1\0"
+_CONTRACT_CALL_BATCH_INSTRUCTION_DOMAIN_V1 = b"iroha:contract-call-batch-instruction:v1\0"
+_CONTRACT_CALL_BATCH_MAX_ITEMS = 256
+
+
+@dataclass(frozen=True, init=False)
+class ContractCallIntent:
+    """One manifest-resolved call requested for an ordered atomic batch."""
+
+    entrypoint: str
+    contract_address: Optional[str] = None
+    contract_alias: Optional[str] = None
+    payload: Any = None
+    expected_contract_address: Optional[str] = None
+    expected_code_hash_hex: Optional[str] = None
+    expected_abi_hash_hex: Optional[str] = None
+
+    def __init__(
+        self,
+        entrypoint: str,
+        *,
+        contract_address: Optional[str] = None,
+        contract_alias: Optional[str] = None,
+        payload: Any = None,
+        expected_contract_address: Optional[str] = None,
+        expected_code_hash_hex: Optional[str] = None,
+        expected_abi_hash_hex: Optional[str] = None,
+    ) -> None:
+        object.__setattr__(self, "entrypoint", entrypoint)
+        object.__setattr__(self, "contract_address", contract_address)
+        object.__setattr__(self, "contract_alias", contract_alias)
+        object.__setattr__(self, "payload", payload)
+        object.__setattr__(
+            self,
+            "expected_contract_address",
+            expected_contract_address,
+        )
+        object.__setattr__(self, "expected_code_hash_hex", expected_code_hash_hex)
+        object.__setattr__(self, "expected_abi_hash_hex", expected_abi_hash_hex)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
+        _require_exact_non_empty_string(self.entrypoint, "ContractCallIntent.entrypoint")
+        if self.entrypoint != self.entrypoint.strip():
+            raise ValueError("ContractCallIntent.entrypoint must not contain surrounding whitespace")
+        has_address = self.contract_address is not None
+        has_alias = self.contract_alias is not None
+        if has_address == has_alias:
+            raise ValueError(
+                "ContractCallIntent requires exactly one of contract_address or contract_alias"
+            )
+        if self.contract_address is not None:
+            _require_exact_non_empty_string(
+                self.contract_address,
+                "ContractCallIntent.contract_address",
+            )
+        if self.contract_alias is not None:
+            _require_exact_non_empty_string(
+                self.contract_alias,
+                "ContractCallIntent.contract_alias",
+            )
+        if self.expected_contract_address is not None:
+            _require_exact_non_empty_string(
+                self.expected_contract_address,
+                "ContractCallIntent.expected_contract_address",
+            )
+        for value, field in (
+            (self.expected_code_hash_hex, "expected_code_hash_hex"),
+            (self.expected_abi_hash_hex, "expected_abi_hash_hex"),
+        ):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise TypeError(f"ContractCallIntent.{field} must be a string")
+            if len(value) != 64 or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(
+                    f"ContractCallIntent.{field} must be exactly 32 lowercase hexadecimal bytes"
+                )
+            if int(value[-1], 16) & 1 != 1:
+                raise ValueError(
+                    f"ContractCallIntent.{field} must carry the canonical Iroha hash marker bit"
+                )
+
+    def to_payload(self) -> Dict[str, Any]:
+        """Return the strict Torii intent object."""
+
+        payload: Dict[str, Any] = {"entrypoint": self.entrypoint}
+        if self.contract_address is not None:
+            payload["contract_address"] = self.contract_address
+        if self.contract_alias is not None:
+            payload["contract_alias"] = self.contract_alias
+        if self.payload is not None:
+            payload["payload"] = ToriiClient._clone_json_value(
+                self.payload,
+                context="ContractCallIntent.payload",
+            )
+        if self.expected_contract_address is not None:
+            payload["expected_contract_address"] = self.expected_contract_address
+        if self.expected_code_hash_hex is not None:
+            payload["expected_code_hash_hex"] = self.expected_code_hash_hex
+        if self.expected_abi_hash_hex is not None:
+            payload["expected_abi_hash_hex"] = self.expected_abi_hash_hex
+        return payload
+
+
+@dataclass(frozen=True)
+class ContractCallBatchPreparedItem:
+    """Exact executable material returned by Torii batch preparation."""
+
+    index: int
+    kind: str
+    contract_address: Optional[str] = None
+    code_hash_hex: Optional[str] = None
+    abi_hash_hex: Optional[str] = None
+    entrypoint: Optional[str] = None
+    arguments: Optional[bytes] = None
+    wire_id: Optional[str] = None
+    instruction: Optional[bytes] = None
+
+
+@dataclass(frozen=True)
+class ContractCallBatchPlan:
+    """Canonical resolved batch plan verified by the Python client."""
+
+    binding: Dict[str, Any]
+    binding_digest_hex: str
+    prepared_entries: Tuple[ContractCallBatchPreparedItem, ...]
+
+
 @dataclass(frozen=True)
 class MultisigResponse:
     """Result returned by multisig participation endpoints."""
@@ -6574,6 +6710,46 @@ class MultisigResponse:
     executed_tx_hash_hex: Optional[str]
     creation_time_ms: Optional[int]
     signing_message_b64: Optional[str]
+
+
+@dataclass(frozen=True)
+class NativeMultisigSpec:
+    """Canonical native multisig authority specification returned by Torii."""
+
+    resolved_multisig_account_id: str
+    signatories: Tuple[Tuple[str, int], ...]
+    quorum: int
+    transaction_ttl_ms: int
+
+
+@dataclass(frozen=True)
+class NativeMultisigProposal:
+    """Exact native proposal payload and its current approval set."""
+
+    instructions: Tuple[Any, ...]
+    proposed_at_ms: int
+    expires_at_ms: int
+    approvals: Tuple[str, ...]
+    is_relayed: Optional[bool]
+
+
+@dataclass(frozen=True)
+class NativeMultisigProposalState:
+    """Exact query-visible state for one account/instruction-hash proposal."""
+
+    resolved_multisig_account_id: str
+    proposal_id: str
+    instructions_hash: str
+    operation_type: str
+    intent: Any
+    proposal: NativeMultisigProposal
+    status: str
+    terminal_at_ms: Optional[int]
+    terminal_block_height: Optional[int]
+    terminal_entrypoint_account_id: Optional[str]
+    terminal_entrypoint_hash: Optional[str]
+    executed_approval_block_height: Optional[int]
+    executed_approval_tx_hash: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -13422,6 +13598,376 @@ class ToriiClient:
     # Contract, governance, and council helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _canonical_padded_base64(value: Any, *, context: str) -> Tuple[str, bytes]:
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{context} must be non-empty canonical padded base64")
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"{context} must be valid canonical padded base64") from exc
+        if base64.b64encode(decoded).decode("ascii") != value:
+            raise ValueError(f"{context} must use exact canonical padded base64")
+        return value, decoded
+
+    @classmethod
+    def _normalize_contract_call_batch_intent(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        if isinstance(value, ContractCallIntent):
+            return value.to_payload()
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{context} must be a ContractCallIntent or object")
+        allowed = {
+            "contract_address",
+            "contract_alias",
+            "expected_contract_address",
+            "expected_code_hash_hex",
+            "expected_abi_hash_hex",
+            "entrypoint",
+            "payload",
+        }
+        if set(value) - allowed:
+            raise ValueError(f"{context} contains unsupported fields")
+        selector = cls._normalize_contract_selector(
+            contract_address=value.get("contract_address"),
+            contract_alias=value.get("contract_alias"),
+            context=context,
+        )
+        entrypoint = _require_exact_non_empty_string(
+            value.get("entrypoint"),
+            f"{context}.entrypoint",
+        )
+        if entrypoint != entrypoint.strip():
+            raise ValueError(f"{context}.entrypoint must not contain surrounding whitespace")
+        normalized: Dict[str, Any] = {**selector, "entrypoint": entrypoint}
+        if "payload" in value and value.get("payload") is not None:
+            normalized["payload"] = cls._clone_json_value(
+                value.get("payload"),
+                context=f"{context}.payload",
+            )
+        expected_address = value.get("expected_contract_address")
+        if expected_address is not None:
+            normalized["expected_contract_address"] = _require_exact_non_empty_string(
+                expected_address,
+                f"{context}.expected_contract_address",
+            )
+        for field in ("expected_code_hash_hex", "expected_abi_hash_hex"):
+            expected_hash = value.get(field)
+            if expected_hash is not None:
+                normalized[field] = cls._require_exact_current_hash_hex(
+                    expected_hash,
+                    context=f"{context}.{field}",
+                )
+        return normalized
+
+    @classmethod
+    def _normalize_contract_call_batch_entries(
+        cls,
+        entries: Sequence[Any],
+    ) -> List[Dict[str, Any]]:
+        if isinstance(entries, (str, bytes, bytearray, memoryview)) or not isinstance(
+            entries, Sequence
+        ):
+            raise TypeError("prepare_contract_call_batch.entries must be a sequence")
+        if not entries:
+            raise ValueError("prepare_contract_call_batch.entries must not be empty")
+        if len(entries) > _CONTRACT_CALL_BATCH_MAX_ITEMS:
+            raise ValueError(
+                "prepare_contract_call_batch.entries exceeds the 256-entry limit"
+            )
+        normalized: List[Dict[str, Any]] = []
+        for index, item in enumerate(entries):
+            context = f"prepare_contract_call_batch.entries[{index}]"
+            if isinstance(item, ContractCallIntent):
+                normalized.append({"contract_call": item.to_payload()})
+                continue
+            if not isinstance(item, Mapping):
+                raise TypeError(
+                    f"{context} must be a ContractCallIntent or a strict batch item object"
+                )
+            if set(item) == {"contract_call"}:
+                normalized.append(
+                    {
+                        "contract_call": cls._normalize_contract_call_batch_intent(
+                            item.get("contract_call"),
+                            context=f"{context}.contract_call",
+                        )
+                    }
+                )
+                continue
+            if set(item) == {"instruction_b64"}:
+                encoded, _ = cls._canonical_padded_base64(
+                    item.get("instruction_b64"),
+                    context=f"{context}.instruction_b64",
+                )
+                normalized.append({"instruction_b64": encoded})
+                continue
+            raise ValueError(
+                f"{context} must contain exactly one of contract_call or instruction_b64"
+            )
+        return normalized
+
+    @classmethod
+    def _parse_contract_call_batch_plan(
+        cls,
+        payload: Any,
+        *,
+        requested_entries: Sequence[Mapping[str, Any]],
+        context: str,
+    ) -> ContractCallBatchPlan:
+        record = cls._ensure_mapping(payload, context)
+        if set(record) != {
+            "ok",
+            "binding",
+            "binding_digest_hex",
+            "prepared_entries",
+        }:
+            raise RuntimeError(f"{context} contains unsupported or missing fields")
+        if record.get("ok") is not True:
+            raise RuntimeError(f"{context}.ok must be true")
+        binding = dict(cls._ensure_mapping(record.get("binding"), f"{context}.binding"))
+        if set(binding) != {"version", "items"} or binding.get("version") != 1:
+            raise RuntimeError(f"{context}.binding must use exact version 1 layout")
+        binding_items = binding.get("items")
+        prepared_items = record.get("prepared_entries")
+        if not isinstance(binding_items, list) or not isinstance(prepared_items, list):
+            raise RuntimeError(f"{context} batch item vectors must be arrays")
+        if (
+            not binding_items
+            or len(binding_items) != len(prepared_items)
+            or len(binding_items) != len(requested_entries)
+            or len(binding_items) > _CONTRACT_CALL_BATCH_MAX_ITEMS
+        ):
+            raise RuntimeError(f"{context} batch item vectors do not match the request")
+
+        binding_digest_hex = cls._require_exact_lower_hex_string(
+            record.get("binding_digest_hex"),
+            context=f"{context}.binding_digest_hex",
+            expected_length=64,
+        )
+        canonical_binding = json.dumps(
+            binding,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        expected_binding_digest = blake3(
+            _CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1 + canonical_binding
+        ).hexdigest()
+        if binding_digest_hex != expected_binding_digest:
+            raise RuntimeError(f"{context}.binding_digest_hex does not match binding")
+
+        parsed_entries: List[ContractCallBatchPreparedItem] = []
+        binding_allowed = {
+            "index",
+            "kind",
+            "contract_alias",
+            "contract_address",
+            "dataspace",
+            "code_hash_hex",
+            "abi_hash_hex",
+            "entrypoint",
+            "payload_digest_hex",
+            "arguments_digest_hex",
+            "wire_id",
+            "instruction_digest_hex",
+        }
+        prepared_allowed = {
+            "index",
+            "kind",
+            "contract_address",
+            "code_hash_hex",
+            "abi_hash_hex",
+            "entrypoint",
+            "arguments_b64",
+            "wire_id",
+            "instruction_b64",
+        }
+        for index, (binding_raw, prepared_raw, requested) in enumerate(
+            zip(binding_items, prepared_items, requested_entries)
+        ):
+            binding_item = cls._ensure_mapping(
+                binding_raw,
+                f"{context}.binding.items[{index}]",
+            )
+            prepared_item = cls._ensure_mapping(
+                prepared_raw,
+                f"{context}.prepared_entries[{index}]",
+            )
+            if set(binding_item) - binding_allowed or set(prepared_item) - prepared_allowed:
+                raise RuntimeError(f"{context} batch item {index} contains unsupported fields")
+            if (
+                binding_item.get("index") != index
+                or prepared_item.get("index") != index
+                or binding_item.get("kind") != prepared_item.get("kind")
+            ):
+                raise RuntimeError(f"{context} batch item {index} order/kind mismatch")
+            kind = binding_item.get("kind")
+            if kind == "contract_call":
+                if set(requested) != {"contract_call"}:
+                    raise RuntimeError(f"{context} batch item {index} changed kind")
+                requested_call = cls._ensure_mapping(
+                    requested.get("contract_call"),
+                    f"{context}.requested_entries[{index}].contract_call",
+                )
+                contract_address = _require_exact_non_empty_string(
+                    binding_item.get("contract_address"),
+                    f"{context}.binding.items[{index}].contract_address",
+                )
+                if prepared_item.get("contract_address") != contract_address:
+                    raise RuntimeError(f"{context} batch item {index} address mismatch")
+                requested_address = requested_call.get("contract_address")
+                expected_address = requested_call.get("expected_contract_address")
+                if requested_address is not None and requested_address != contract_address:
+                    raise RuntimeError(f"{context} batch item {index} changed target address")
+                if expected_address is not None and expected_address != contract_address:
+                    raise RuntimeError(f"{context} batch item {index} violated address pin")
+                requested_alias = requested_call.get("contract_alias")
+                if binding_item.get("contract_alias") != requested_alias:
+                    raise RuntimeError(f"{context} batch item {index} changed target alias")
+                code_hash_hex = cls._require_exact_current_hash_hex(
+                    binding_item.get("code_hash_hex"),
+                    context=f"{context}.binding.items[{index}].code_hash_hex",
+                )
+                abi_hash_hex = cls._require_exact_current_hash_hex(
+                    binding_item.get("abi_hash_hex"),
+                    context=f"{context}.binding.items[{index}].abi_hash_hex",
+                )
+                if (
+                    prepared_item.get("code_hash_hex") != code_hash_hex
+                    or prepared_item.get("abi_hash_hex") != abi_hash_hex
+                ):
+                    raise RuntimeError(f"{context} batch item {index} hash mismatch")
+                if (
+                    requested_call.get("expected_code_hash_hex") is not None
+                    and requested_call.get("expected_code_hash_hex") != code_hash_hex
+                ):
+                    raise RuntimeError(f"{context} batch item {index} violated code hash pin")
+                if (
+                    requested_call.get("expected_abi_hash_hex") is not None
+                    and requested_call.get("expected_abi_hash_hex") != abi_hash_hex
+                ):
+                    raise RuntimeError(f"{context} batch item {index} violated ABI hash pin")
+                entrypoint = _require_exact_non_empty_string(
+                    binding_item.get("entrypoint"),
+                    f"{context}.binding.items[{index}].entrypoint",
+                )
+                if (
+                    entrypoint != requested_call.get("entrypoint")
+                    or prepared_item.get("entrypoint") != entrypoint
+                ):
+                    raise RuntimeError(f"{context} batch item {index} changed entrypoint")
+                _require_exact_non_empty_string(
+                    binding_item.get("dataspace"),
+                    f"{context}.binding.items[{index}].dataspace",
+                )
+                cls._require_exact_lower_hex_string(
+                    binding_item.get("payload_digest_hex"),
+                    context=f"{context}.binding.items[{index}].payload_digest_hex",
+                    expected_length=64,
+                )
+                arguments_b64 = prepared_item.get("arguments_b64")
+                if arguments_b64 is None:
+                    arguments = None
+                    arguments_digest = blake3(
+                        _CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1 + b"\x00"
+                    ).hexdigest()
+                else:
+                    _, arguments = cls._canonical_padded_base64(
+                        arguments_b64,
+                        context=f"{context}.prepared_entries[{index}].arguments_b64",
+                    )
+                    arguments_digest = blake3(
+                        _CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1 + b"\x01" + arguments
+                    ).hexdigest()
+                if binding_item.get("arguments_digest_hex") != arguments_digest:
+                    raise RuntimeError(f"{context} batch item {index} arguments digest mismatch")
+                parsed_entries.append(
+                    ContractCallBatchPreparedItem(
+                        index=index,
+                        kind=kind,
+                        contract_address=contract_address,
+                        code_hash_hex=code_hash_hex,
+                        abi_hash_hex=abi_hash_hex,
+                        entrypoint=entrypoint,
+                        arguments=arguments,
+                    )
+                )
+                continue
+            if kind == "instruction":
+                if set(requested) != {"instruction_b64"}:
+                    raise RuntimeError(f"{context} batch item {index} changed kind")
+                instruction_b64, instruction = cls._canonical_padded_base64(
+                    prepared_item.get("instruction_b64"),
+                    context=f"{context}.prepared_entries[{index}].instruction_b64",
+                )
+                if instruction_b64 != requested.get("instruction_b64"):
+                    raise RuntimeError(f"{context} batch item {index} changed instruction bytes")
+                wire_id = _require_exact_non_empty_string(
+                    binding_item.get("wire_id"),
+                    f"{context}.binding.items[{index}].wire_id",
+                )
+                if prepared_item.get("wire_id") != wire_id:
+                    raise RuntimeError(f"{context} batch item {index} wire id mismatch")
+                instruction_digest = blake3(
+                    _CONTRACT_CALL_BATCH_INSTRUCTION_DOMAIN_V1 + instruction
+                ).hexdigest()
+                if binding_item.get("instruction_digest_hex") != instruction_digest:
+                    raise RuntimeError(
+                        f"{context} batch item {index} instruction digest mismatch"
+                    )
+                parsed_entries.append(
+                    ContractCallBatchPreparedItem(
+                        index=index,
+                        kind=kind,
+                        wire_id=wire_id,
+                        instruction=instruction,
+                    )
+                )
+                continue
+            raise RuntimeError(f"{context} batch item {index} has unknown kind")
+
+        return ContractCallBatchPlan(
+            binding=binding,
+            binding_digest_hex=binding_digest_hex,
+            prepared_entries=tuple(parsed_entries),
+        )
+
+    def prepare_contract_call_batch(
+        self,
+        entries: Sequence[Any],
+    ) -> ContractCallBatchPlan:
+        """Resolve and ABI-bind one exact ordered mixed executable batch."""
+
+        normalized_entries = self._normalize_contract_call_batch_entries(entries)
+        response = self._request(
+            "POST",
+            "/v1/contracts/call/batch/prepare",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            data=json.dumps(
+                {"entries": normalized_entries},
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8"),
+        )
+        self._expect_status(response, {200})
+        body = self._maybe_json(response)
+        if body is None:
+            raise RuntimeError("contract call batch prepare endpoint returned no payload")
+        return self._parse_contract_call_batch_plan(
+            body,
+            requested_entries=normalized_entries,
+            context="contract call batch plan",
+        )
+
     def quote_fees(
         self,
         unsigned_payload: Mapping[str, Any],
@@ -13710,6 +14256,198 @@ class ToriiClient:
         return self._parse_multisig_response(
             body,
             context="multisig propose response",
+        )
+
+    def approve_multisig(
+        self,
+        *,
+        multisig_account_id: Optional[str] = None,
+        multisig_account_alias: Optional[str] = None,
+        signer_account_id: str,
+        fee_payment: Mapping[str, Any],
+        proposal_id: Optional[str] = None,
+        instructions_hash: Optional[str] = None,
+        public_key_hex: Optional[str] = None,
+        signature_b64: Optional[str] = None,
+        creation_time_ms: Optional[int] = None,
+    ) -> MultisigResponse:
+        """Approve one exact native multisig proposal via ``POST /v1/multisig/approve``."""
+
+        has_account_id = multisig_account_id is not None
+        has_alias = multisig_account_alias is not None
+        if has_account_id == has_alias:
+            raise ValueError(
+                "approve_multisig requires exactly one of multisig_account_id or multisig_account_alias"
+            )
+        has_proposal_id = proposal_id is not None
+        has_instructions_hash = instructions_hash is not None
+        if has_proposal_id == has_instructions_hash:
+            raise ValueError(
+                "approve_multisig requires exactly one of proposal_id or instructions_hash"
+            )
+
+        request_payload: Dict[str, Any] = {
+            "signer_account_id": self._normalize_canonical_account_id(
+                signer_account_id,
+                "approve_multisig.signer_account_id",
+            ),
+            "fee_payment": self._normalize_fee_payment_intent(
+                fee_payment,
+                context="approve_multisig.fee_payment",
+            ),
+        }
+        if has_account_id:
+            request_payload["multisig_account_id"] = self._normalize_canonical_account_id(
+                multisig_account_id,
+                "approve_multisig.multisig_account_id",
+            )
+        else:
+            request_payload["multisig_account_alias"] = self._require_non_empty_string(
+                multisig_account_alias,
+                "approve_multisig.multisig_account_alias",
+            )
+
+        hash_field = "proposal_id" if has_proposal_id else "instructions_hash"
+        hash_value = proposal_id if has_proposal_id else instructions_hash
+        request_payload[hash_field] = self._require_exact_current_hash_hex(
+            hash_value,
+            context=f"approve_multisig.{hash_field}",
+        )
+        if public_key_hex is not None:
+            request_payload["public_key_hex"] = self._normalize_hex_string(
+                public_key_hex,
+                context="approve_multisig.public_key_hex",
+                expected_length=64,
+            )
+        if signature_b64 is not None:
+            request_payload["signature_b64"] = self._normalize_required_exact_base64_payload(
+                signature_b64,
+                "approve_multisig.signature_b64",
+            )
+        normalized_creation_time = self._normalize_optional_int(
+            creation_time_ms,
+            "approve_multisig.creation_time_ms",
+            allow_zero=True,
+        )
+        if normalized_creation_time is not None:
+            request_payload["creation_time_ms"] = normalized_creation_time
+
+        body = self._post_json(
+            "/v1/multisig/approve",
+            request_payload,
+            context="multisig approve response",
+        )
+        return self._parse_multisig_response(
+            body,
+            context="multisig approve response",
+        )
+
+    def get_native_multisig_spec(
+        self,
+        *,
+        multisig_account_id: str,
+    ) -> NativeMultisigSpec:
+        """Read the one canonical native multisig specification for an exact account id."""
+
+        account_id = self._require_exact_i105_account_id(
+            multisig_account_id,
+            "get_native_multisig_spec.multisig_account_id",
+        )
+        body = self._post_json(
+            "/v1/multisig/spec",
+            {"multisig_account_id": account_id},
+            context="native multisig spec response",
+        )
+        return self._parse_native_multisig_spec(
+            body,
+            context="native multisig spec response",
+        )
+
+    def resolve_native_multisig_proposal(
+        self,
+        *,
+        multisig_account_id: str,
+        proposal_id: Optional[str] = None,
+        instructions_hash: Optional[str] = None,
+    ) -> NativeMultisigProposalState:
+        """Require one proposal by exact native account and exact instruction hash."""
+
+        state = self.find_native_multisig_proposal(
+            multisig_account_id=multisig_account_id,
+            proposal_id=proposal_id,
+            instructions_hash=instructions_hash,
+        )
+        if state is None:
+            raise LookupError(
+                "native multisig proposal was not found for the exact account/hash selector"
+            )
+        return state
+
+    def find_native_multisig_proposal(
+        self,
+        *,
+        multisig_account_id: str,
+        proposal_id: Optional[str] = None,
+        instructions_hash: Optional[str] = None,
+    ) -> Optional[NativeMultisigProposalState]:
+        """Find one exact proposal, returning ``None`` only for Torii's canonical not-found.
+
+        Alias selectors intentionally are not accepted here: the public read endpoint requires
+        signed account headers for alias resolution, while this lightweight client method is an
+        unsigned canonical-id query.
+        """
+
+        has_proposal_id = proposal_id is not None
+        has_instructions_hash = instructions_hash is not None
+        if has_proposal_id == has_instructions_hash:
+            raise ValueError(
+                "resolve_native_multisig_proposal requires exactly one of proposal_id or instructions_hash"
+            )
+        selector_field = "proposal_id" if has_proposal_id else "instructions_hash"
+        selector_value = proposal_id if has_proposal_id else instructions_hash
+        payload = {
+            "multisig_account_id": self._require_exact_i105_account_id(
+                multisig_account_id,
+                "resolve_native_multisig_proposal.multisig_account_id",
+            ),
+            selector_field: self._require_exact_current_hash_hex(
+                selector_value,
+                context=f"resolve_native_multisig_proposal.{selector_field}",
+            ),
+        }
+        response = self._request(
+            "POST",
+            "/v1/multisig/proposals/resolve",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            data=json.dumps(payload).encode("utf-8"),
+        )
+        if response.status_code == 404:
+            reject_code = response.headers.get("X-Iroha-Reject-Code")
+            try:
+                error_body = response.json()
+            except ValueError:
+                error_body = None
+            if (
+                reject_code == "multisig_proposal_not_found"
+                and isinstance(error_body, Mapping)
+                and set(error_body).issubset({"code", "message", "details"})
+                and error_body.get("code") == "multisig_proposal_not_found"
+                and isinstance(error_body.get("message"), str)
+                and bool(error_body.get("message"))
+                and error_body.get("details") in (None,)
+            ):
+                return None
+        self._expect_status(response, {200})
+        body = self._ensure_mapping(
+            response.json(),
+            "native multisig proposal response",
+        )
+        return self._parse_native_multisig_proposal_state(
+            body,
+            context="native multisig proposal response",
         )
 
     def get_governance_contract(
@@ -18504,6 +19242,35 @@ class ToriiClient:
         return value
 
     @classmethod
+    def _require_exact_current_hash_hex(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> str:
+        normalized = cls._require_exact_lower_hex_string(
+            value,
+            context=context,
+            expected_length=64,
+        )
+        if int(normalized[-1], 16) & 1 != 1:
+            raise RuntimeError(
+                f"{context} must be a canonical current Iroha hash with its marker bit set"
+            )
+        return normalized
+
+    @classmethod
+    def _require_optional_exact_current_hash_hex(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Optional[str]:
+        if value is None:
+            return None
+        return cls._require_exact_current_hash_hex(value, context=context)
+
+    @classmethod
     def _normalize_vpn_canonical_hex_input(
         cls,
         value: Union[str, bytes, bytearray, memoryview],
@@ -19256,10 +20023,9 @@ class ToriiClient:
             raw = record.get(field)
             if raw is None:
                 return None
-            return ToriiClient._normalize_hex_string(
+            return ToriiClient._require_exact_current_hash_hex(
                 raw,
                 context=f"{context}.{field}",
-                expected_length=64,
             )
 
         creation_raw = record.get("creation_time_ms")
@@ -19278,7 +20044,7 @@ class ToriiClient:
                 f"{context}.resolved_multisig_account_id",
             ),
             submitted=submitted,
-            proposal_id=ToriiClient._coerce_optional_string(
+            proposal_id=ToriiClient._require_optional_exact_current_hash_hex(
                 record.get("proposal_id"),
                 context=f"{context}.proposal_id",
             ),
@@ -19290,6 +20056,340 @@ class ToriiClient:
                 record.get("signing_message_b64"),
                 context=f"{context}.signing_message_b64",
             ),
+        )
+
+    @staticmethod
+    def _parse_native_multisig_spec(
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> NativeMultisigSpec:
+        record = ToriiClient._ensure_mapping(payload, context)
+        ToriiClient._validate_exact_fields(
+            record,
+            {"resolved_multisig_account_id", "spec"},
+            context,
+        )
+        resolved_account = ToriiClient._require_exact_i105_account_id(
+            record.get("resolved_multisig_account_id"),
+            f"{context}.resolved_multisig_account_id",
+        )
+        spec = ToriiClient._ensure_mapping(record.get("spec"), f"{context}.spec")
+        ToriiClient._validate_exact_fields(
+            spec,
+            {"signatories", "quorum", "transaction_ttl_ms"},
+            f"{context}.spec",
+        )
+        raw_signatories = ToriiClient._ensure_mapping(
+            spec.get("signatories"),
+            f"{context}.spec.signatories",
+        )
+        if not raw_signatories:
+            raise RuntimeError(f"{context}.spec.signatories must not be empty")
+        signatories: List[Tuple[str, int]] = []
+        total_weight = 0
+        for raw_account, raw_weight in raw_signatories.items():
+            account = ToriiClient._require_exact_i105_account_id(
+                raw_account,
+                f"{context}.spec.signatories account",
+            )
+            if (
+                isinstance(raw_weight, bool)
+                or not isinstance(raw_weight, int)
+                or not 1 <= raw_weight <= 0xFF
+            ):
+                raise RuntimeError(
+                    f"{context}.spec.signatories[{account}] must be an integer in 1..=255"
+                )
+            signatories.append((account, raw_weight))
+            total_weight += raw_weight
+
+        def positive_uint(value: Any, field: str, maximum: int) -> int:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 1 <= value <= maximum
+            ):
+                raise RuntimeError(
+                    f"{context}.spec.{field} must be an integer in 1..={maximum}"
+                )
+            return value
+
+        quorum = positive_uint(spec.get("quorum"), "quorum", 0xFFFF)
+        if quorum > total_weight:
+            raise RuntimeError(
+                f"{context}.spec.quorum exceeds the total signatory weight"
+            )
+        transaction_ttl_ms = positive_uint(
+            spec.get("transaction_ttl_ms"),
+            "transaction_ttl_ms",
+            (1 << 64) - 1,
+        )
+        return NativeMultisigSpec(
+            resolved_multisig_account_id=resolved_account,
+            signatories=tuple(sorted(signatories)),
+            quorum=quorum,
+            transaction_ttl_ms=transaction_ttl_ms,
+        )
+
+    @staticmethod
+    def _parse_native_multisig_proposal_state(
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> NativeMultisigProposalState:
+        record = ToriiClient._ensure_mapping(payload, context)
+        required_fields = {
+            "resolved_multisig_account_id",
+            "proposal_id",
+            "instructions_hash",
+            "operation_type",
+            "proposal",
+            "status",
+        }
+        optional_fields = {
+            "intent",
+            "terminal_at_ms",
+            "terminal_block_height",
+            "terminal_entrypoint_account_id",
+            "terminal_entrypoint_hash",
+            "executed_approval_block_height",
+            "executed_approval_tx_hash",
+        }
+        ToriiClient._reject_unknown_fields(
+            record,
+            required_fields | optional_fields,
+            context,
+        )
+        missing = sorted(required_fields - set(record))
+        if missing:
+            raise RuntimeError(
+                f"{context} is missing required fields: {', '.join(missing)}"
+            )
+
+        resolved_account = ToriiClient._require_exact_i105_account_id(
+            record.get("resolved_multisig_account_id"),
+            f"{context}.resolved_multisig_account_id",
+        )
+        proposal_id = ToriiClient._require_exact_current_hash_hex(
+            record.get("proposal_id"),
+            context=f"{context}.proposal_id",
+        )
+        instructions_hash = ToriiClient._require_exact_current_hash_hex(
+            record.get("instructions_hash"),
+            context=f"{context}.instructions_hash",
+        )
+        if proposal_id != instructions_hash:
+            raise RuntimeError(
+                f"{context}.proposal_id must equal instructions_hash exactly"
+            )
+        operation_type = record.get("operation_type")
+        if (
+            not isinstance(operation_type, str)
+            or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", operation_type) is None
+        ):
+            raise RuntimeError(
+                f"{context}.operation_type must be a canonical uppercase operation label"
+            )
+        status = record.get("status")
+        allowed_statuses = {
+            "COLLECTING_SIGNATURES",
+            "FINALIZED",
+            "CANCELED",
+            "EXPIRED",
+        }
+        if not isinstance(status, str) or status not in allowed_statuses:
+            raise RuntimeError(
+                f"{context}.status must be one of {', '.join(sorted(allowed_statuses))}"
+            )
+
+        proposal_record = ToriiClient._ensure_mapping(
+            record.get("proposal"),
+            f"{context}.proposal",
+        )
+        proposal_required = {
+            "instructions",
+            "proposed_at_ms",
+            "expires_at_ms",
+            "approvals",
+        }
+        ToriiClient._reject_unknown_fields(
+            proposal_record,
+            proposal_required | {"is_relayed"},
+            f"{context}.proposal",
+        )
+        proposal_missing = sorted(proposal_required - set(proposal_record))
+        if proposal_missing:
+            raise RuntimeError(
+                f"{context}.proposal is missing required fields: {', '.join(proposal_missing)}"
+            )
+
+        def uint(value: Any, field_context: str, *, positive: bool = False) -> int:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < (1 if positive else 0)
+                or value > (1 << 64) - 1
+            ):
+                qualifier = "positive" if positive else "non-negative"
+                raise RuntimeError(
+                    f"{field_context} must be a {qualifier} uint64 integer"
+                )
+            return value
+
+        instructions_raw = proposal_record.get("instructions")
+        if not isinstance(instructions_raw, list):
+            raise RuntimeError(f"{context}.proposal.instructions must be a list")
+        instructions = tuple(
+            ToriiClient._clone_json_value(
+                instruction,
+                context=f"{context}.proposal.instructions[{index}]",
+            )
+            for index, instruction in enumerate(instructions_raw)
+        )
+        proposed_at_ms = uint(
+            proposal_record.get("proposed_at_ms"),
+            f"{context}.proposal.proposed_at_ms",
+        )
+        expires_at_ms = uint(
+            proposal_record.get("expires_at_ms"),
+            f"{context}.proposal.expires_at_ms",
+            positive=True,
+        )
+        if expires_at_ms <= proposed_at_ms:
+            raise RuntimeError(
+                f"{context}.proposal.expires_at_ms must be later than proposed_at_ms"
+            )
+        approvals_raw = proposal_record.get("approvals")
+        if not isinstance(approvals_raw, list):
+            raise RuntimeError(f"{context}.proposal.approvals must be a list")
+        approvals = tuple(
+            ToriiClient._require_exact_i105_account_id(
+                account,
+                f"{context}.proposal.approvals[{index}]",
+            )
+            for index, account in enumerate(approvals_raw)
+        )
+        if len(set(approvals)) != len(approvals):
+            raise RuntimeError(f"{context}.proposal.approvals must not contain duplicates")
+        is_relayed = proposal_record.get("is_relayed")
+        if is_relayed is not None:
+            if not isinstance(is_relayed, bool):
+                raise RuntimeError(f"{context}.proposal.is_relayed must be boolean or null")
+            raise RuntimeError(
+                f"{context}.proposal.is_relayed must be null for a user-visible proposal"
+            )
+
+        def optional_uint(field: str, *, positive: bool = False) -> Optional[int]:
+            value = record.get(field)
+            if value is None:
+                return None
+            return uint(value, f"{context}.{field}", positive=positive)
+
+        terminal_at_ms = optional_uint("terminal_at_ms")
+        terminal_block_height = optional_uint(
+            "terminal_block_height",
+            positive=True,
+        )
+        terminal_account_raw = record.get("terminal_entrypoint_account_id")
+        terminal_entrypoint_account_id = (
+            None
+            if terminal_account_raw is None
+            else ToriiClient._require_exact_i105_account_id(
+                terminal_account_raw,
+                f"{context}.terminal_entrypoint_account_id",
+            )
+        )
+        terminal_entrypoint_hash = ToriiClient._require_optional_exact_current_hash_hex(
+            record.get("terminal_entrypoint_hash"),
+            context=f"{context}.terminal_entrypoint_hash",
+        )
+        executed_approval_block_height = optional_uint(
+            "executed_approval_block_height",
+            positive=True,
+        )
+        executed_approval_tx_hash = ToriiClient._require_optional_exact_current_hash_hex(
+            record.get("executed_approval_tx_hash"),
+            context=f"{context}.executed_approval_tx_hash",
+        )
+
+        terminal_values = (
+            terminal_at_ms,
+            terminal_block_height,
+            terminal_entrypoint_account_id,
+            terminal_entrypoint_hash,
+        )
+        has_terminal_evidence = all(value is not None for value in terminal_values)
+        if any(value is not None for value in terminal_values) and not has_terminal_evidence:
+            raise RuntimeError(
+                f"{context} terminal evidence fields must be all present or all null"
+            )
+        if terminal_at_ms is not None and terminal_at_ms < proposed_at_ms:
+            raise RuntimeError(
+                f"{context}.terminal_at_ms precedes proposal creation"
+            )
+        if status in {"FINALIZED", "CANCELED"}:
+            if not has_terminal_evidence:
+                raise RuntimeError(f"{context}.{status} requires terminal execution evidence")
+            if terminal_at_ms is not None and terminal_at_ms >= expires_at_ms:
+                raise RuntimeError(f"{context}.{status} cannot occur at or after expiry")
+        elif status == "COLLECTING_SIGNATURES" and has_terminal_evidence:
+            raise RuntimeError(
+                f"{context}.COLLECTING_SIGNATURES cannot contain terminal evidence"
+            )
+        elif (
+            status == "EXPIRED"
+            and terminal_at_ms is not None
+            and terminal_at_ms < expires_at_ms
+        ):
+            raise RuntimeError(f"{context}.EXPIRED terminal time precedes expiry")
+
+        if status == "FINALIZED":
+            if not approvals:
+                raise RuntimeError(f"{context}.FINALIZED must contain approvals")
+            if (
+                executed_approval_block_height != terminal_block_height
+                or executed_approval_tx_hash != terminal_entrypoint_hash
+            ):
+                raise RuntimeError(
+                    f"{context}.FINALIZED executed approval evidence must equal terminal evidence"
+                )
+        elif (
+            executed_approval_block_height is not None
+            or executed_approval_tx_hash is not None
+        ):
+            raise RuntimeError(
+                f"{context}.{status} cannot contain executed approval evidence"
+            )
+
+        intent = (
+            None
+            if "intent" not in record
+            else ToriiClient._clone_json_value(
+                record.get("intent"),
+                context=f"{context}.intent",
+            )
+        )
+        return NativeMultisigProposalState(
+            resolved_multisig_account_id=resolved_account,
+            proposal_id=proposal_id,
+            instructions_hash=instructions_hash,
+            operation_type=operation_type,
+            intent=intent,
+            proposal=NativeMultisigProposal(
+                instructions=instructions,
+                proposed_at_ms=proposed_at_ms,
+                expires_at_ms=expires_at_ms,
+                approvals=approvals,
+                is_relayed=None,
+            ),
+            status=status,
+            terminal_at_ms=terminal_at_ms,
+            terminal_block_height=terminal_block_height,
+            terminal_entrypoint_account_id=terminal_entrypoint_account_id,
+            terminal_entrypoint_hash=terminal_entrypoint_hash,
+            executed_approval_block_height=executed_approval_block_height,
+            executed_approval_tx_hash=executed_approval_tx_hash,
         )
 
     @staticmethod

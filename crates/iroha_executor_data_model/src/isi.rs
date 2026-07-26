@@ -458,29 +458,8 @@ pub mod multisig {
         pub status: MultisigProposalTerminalStatus,
         /// Time in milliseconds at which the proposal became terminal.
         pub terminal_at_ms: u64,
-    }
-
-    /// Immutable transaction-bound evidence that a multisig proposal became terminal.
-    ///
-    /// This is intentionally a distinct versioned value instead of extending
-    /// [`MultisigProposalTerminalState`], whose persisted Norito schema must remain decodable for
-    /// existing ledgers.
-    #[derive(
-        Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema, Constructor,
-    )]
-    #[cfg_attr(
-        feature = "json",
-        derive(crate::json_macros::FastJson, crate::json_macros::FastJsonWrite)
-    )]
-    pub struct MultisigProposalTerminalExecutionStateV1 {
-        /// Terminal proposal payload captured at execution time.
-        pub terminal: MultisigProposalTerminalState,
         /// Exact multisig account identifier carried by the entrypoint instruction.
-        ///
-        /// Current native approval admission requires this to resolve to the existing canonical
-        /// account in `terminal.multisig_account_id`; persisting both makes that signed-to-resolved
-        /// binding independently verifiable.
-        pub entrypoint_account_id: AccountId,
+        pub terminal_entrypoint_account_id: AccountId,
         /// Finalised block height at which the proposal became terminal.
         pub terminal_block_height: u64,
         /// Hash of the block entrypoint that made the proposal terminal.
@@ -921,6 +900,9 @@ pub mod multisig {
                 proposal.clone(),
                 MultisigProposalTerminalStatus::Canceled,
                 1_700_000_010_000,
+                multisig_account.clone(),
+                42,
+                [0xabu8; 32],
             );
 
             let bytes = norito::to_bytes(&terminal).expect("encode terminal state");
@@ -932,39 +914,7 @@ pub mod multisig {
             assert_eq!(decoded.proposal, proposal);
             assert_eq!(decoded.status, MultisigProposalTerminalStatus::Canceled);
             assert_eq!(decoded.terminal_at_ms, 1_700_000_010_000);
-        }
-
-        #[test]
-        fn multisig_terminal_execution_state_roundtrip_preserves_binding() {
-            let multisig_account = fixture_account(13);
-            let instructions = vec![sample_instruction_box()];
-            let instructions_hash = HashOf::new(&instructions);
-            let terminal = MultisigProposalTerminalState::new(
-                multisig_account.clone(),
-                instructions_hash,
-                MultisigProposalValue::new(
-                    instructions,
-                    1_700_000_000_000,
-                    1_700_000_060_000,
-                    BTreeSet::new(),
-                    None,
-                ),
-                MultisigProposalTerminalStatus::Finalized,
-                1_700_000_010_000,
-            );
-            let execution = MultisigProposalTerminalExecutionStateV1::new(
-                terminal.clone(),
-                multisig_account.clone(),
-                42,
-                [0xabu8; 32],
-            );
-
-            let bytes = norito::to_bytes(&execution).expect("encode terminal execution state");
-            let decoded =
-                norito::decode_from_bytes::<MultisigProposalTerminalExecutionStateV1>(&bytes)
-                    .expect("decode terminal execution state");
-            assert_eq!(decoded.terminal, terminal);
-            assert_eq!(decoded.entrypoint_account_id, multisig_account);
+            assert_eq!(decoded.terminal_entrypoint_account_id, multisig_account);
             assert_eq!(decoded.terminal_block_height, 42);
             assert_eq!(decoded.terminal_entrypoint_hash, [0xabu8; 32]);
         }
