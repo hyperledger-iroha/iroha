@@ -67,6 +67,8 @@ pub mod alias;
 pub mod alias_setup;
 /// Asset definitions, instances, and utilities.
 pub mod asset;
+/// Exact bounded native asset-transfer capabilities.
+pub mod asset_transfer_capability;
 pub use asset::{AssetDefinitionId, AssetId};
 /// Block-level data structures and helpers.
 pub mod block;
@@ -141,10 +143,10 @@ pub mod peer;
 pub mod permission;
 /// Petal stream framing for offline payload handoff.
 pub mod petal_stream;
-/// Zero-knowledge proof payload types
-pub mod proof;
 /// Canonical protocol-bound privacy proof and activation types.
 pub mod privacy;
+/// Zero-knowledge proof payload types
+pub mod proof;
 /// QR stream framing types for offline payload handoff.
 pub mod qr_stream;
 /// Query builders, predicates, and parameter types.
@@ -366,6 +368,7 @@ pub mod prelude {
         account::prelude::*,
         alias_setup::*,
         asset::prelude::*,
+        asset_transfer_capability::prelude::*,
         block::prelude::*,
         bridge::*,
         confidential::prelude::*,

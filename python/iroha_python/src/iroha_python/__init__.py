@@ -985,6 +985,16 @@ _BASE_EXPORTS = [
 ]
 
 _CRYPTO_EXPORTS: List[str] = [
+    "IrohaClient",
+    "Signer",
+    "Payment",
+    "AggregateScope",
+    "BatchMode",
+    "FundingMode",
+    "OracleCondition",
+    "DeadlineCondition",
+    "EscrowRelease",
+    "TransactionReceipt",
     "ContractCall",
     "TransactionExecutableEntry",
     "TransactionConfig",
@@ -1164,6 +1174,18 @@ _CRYPTO_EXPORTS: List[str] = [
 ]
 
 try:
+    from .api import (
+        AggregateScope,
+        BatchMode,
+        DeadlineCondition,
+        EscrowRelease,
+        FundingMode,
+        IrohaClient,
+        OracleCondition,
+        Payment,
+        Signer,
+        TransactionReceipt,
+    )
     from .tx import (
         ContractCall,
         TransactionConfig,

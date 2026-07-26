@@ -24,6 +24,22 @@ isi! {
 }
 
 isi! {
+    /// Set or clear the maximum balance an account may hold for one asset definition.
+    #[cfg_attr(
+        feature = "json",
+        derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+    )]
+    pub struct SetAssetHoldingLimit {
+        /// Controlled account.
+        pub account_id: AccountId,
+        /// Controlled asset definition.
+        pub asset_definition_id: AssetDefinitionId,
+        /// Maximum allowed balance, or `None` to clear the limit.
+        pub holding_limit: Option<iroha_primitives::numeric::Quantity>,
+    }
+}
+
+isi! {
     /// Blacklist or clear outbound transfers for an account on one asset definition.
     pub struct SetAssetTransferBlacklist {
         /// Controlled account.
@@ -107,9 +123,29 @@ impl SetAssetTransferControl {
     }
 }
 
+impl SetAssetHoldingLimit {
+    /// Stable wire identifier.
+    pub const WIRE_ID: &'static str = "iroha.asset.holding_limit.set";
+
+    /// Convenience constructor.
+    #[must_use]
+    pub fn new(
+        account_id: AccountId,
+        asset_definition_id: AssetDefinitionId,
+        holding_limit: Option<iroha_primitives::numeric::Quantity>,
+    ) -> Self {
+        Self {
+            account_id,
+            asset_definition_id,
+            holding_limit,
+        }
+    }
+}
+
 impl crate::seal::Instruction for SetAssetTransferFreeze {}
 impl crate::seal::Instruction for SetAssetTransferBlacklist {}
 impl crate::seal::Instruction for SetAssetTransferControl {}
+impl crate::seal::Instruction for SetAssetHoldingLimit {}
 
 impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetTransferFreeze {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
@@ -232,6 +268,41 @@ impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetTransferControl {
     }
 }
 
+impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetHoldingLimit {
+    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+        let flags = norito::core::effective_decode_flags()
+            .unwrap_or_else(norito::core::default_encode_flags);
+        if flags & norito::core::header_flags::PACKED_STRUCT != 0 {
+            return super::decode_packed_instruction_payload::<Self>(bytes);
+        }
+
+        let mut offset = 0usize;
+        let account_id = super::decode_aos_canonical_field::<AccountId>(
+            super::read_aos_field(bytes, &mut offset, flags)?,
+            flags,
+        )?;
+        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
+            super::read_aos_field(bytes, &mut offset, flags)?,
+            flags,
+        )?;
+        let holding_limit = super::decode_aos_canonical_field::<
+            Option<iroha_primitives::numeric::Quantity>,
+        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
+        if offset != bytes.len() {
+            return Err(norito::core::Error::LengthMismatch);
+        }
+        norito::core::note_payload_access(bytes, offset);
+        Ok((
+            Self {
+                account_id,
+                asset_definition_id,
+                holding_limit,
+            },
+            offset,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
@@ -308,6 +379,11 @@ mod tests {
                 cap_amount: Some(10_u32.into()),
             }],
         ));
+        assert_slice_roundtrip(SetAssetHoldingLimit::new(
+            account(0x93),
+            asset_definition(),
+            Some(50_u32.into()),
+        ));
     }
 
     #[test]
@@ -315,7 +391,8 @@ mod tests {
         let registry = crate::isi::InstructionRegistry::new()
             .register_with_id_slice::<SetAssetTransferFreeze>(SetAssetTransferFreeze::WIRE_ID)
             .register_with_id_slice::<SetAssetTransferBlacklist>(SetAssetTransferBlacklist::WIRE_ID)
-            .register_with_id_slice::<SetAssetTransferControl>(SetAssetTransferControl::WIRE_ID);
+            .register_with_id_slice::<SetAssetTransferControl>(SetAssetTransferControl::WIRE_ID)
+            .register_with_id_slice::<SetAssetHoldingLimit>(SetAssetHoldingLimit::WIRE_ID);
         let account_id = account(0x92);
         let asset_definition_id = asset_definition();
 
@@ -328,6 +405,11 @@ mod tests {
                 false,
                 None,
             ),
+        );
+        assert_registry_decodes(
+            &registry,
+            SetAssetHoldingLimit::WIRE_ID,
+            SetAssetHoldingLimit::new(account(0x94), asset_definition(), Some(25_u32.into())),
         );
         assert_registry_decodes(
             &registry,

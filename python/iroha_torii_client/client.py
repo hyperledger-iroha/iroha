@@ -1372,6 +1372,103 @@ def verify_identifier_resolution_receipt(
     return _identifier_verify_ed25519(public_key, prehash, signature)
 
 
+def _identifier_require_exact_fields(
+    value: Any,
+    required: Iterable[str],
+    optional: Iterable[str],
+    context: str,
+) -> Mapping[str, Any]:
+    record = _require_mapping(value, context)
+    required_set = set(required)
+    allowed = required_set | set(optional)
+    missing = required_set - set(record)
+    unknown = set(record) - allowed
+    if missing:
+        raise ValueError(f"{context} is missing fields: {sorted(missing)}")
+    if unknown:
+        raise ValueError(f"{context} contains unknown fields: {sorted(unknown)}")
+    return record
+
+
+def _validate_identifier_receipt_shape(value: Any, context: str) -> Dict[str, Any]:
+    receipt = _identifier_require_exact_fields(
+        value, {"payload", "attestation"}, set(), context
+    )
+    payload = _identifier_require_exact_fields(
+        receipt["payload"],
+        {
+            "policy_id",
+            "execution",
+            "opening",
+            "opaque_id",
+            "receipt_hash",
+            "uaid",
+            "account_id",
+        },
+        set(),
+        f"{context}.payload",
+    )
+    _identifier_require_exact_fields(
+        payload["execution"],
+        {
+            "program_id",
+            "program_digest",
+            "backend",
+            "verification_mode",
+            "input_ciphertext_hash",
+            "output_ciphertext_hash",
+            "parameter_digest",
+            "evaluation_key_digest",
+            "output_hash",
+            "associated_data_hash",
+            "executed_at_ms",
+        },
+        {"expires_at_ms"},
+        f"{context}.payload.execution",
+    )
+    opening = _identifier_require_exact_fields(
+        payload["opening"],
+        {"payload", "signature"},
+        set(),
+        f"{context}.payload.opening",
+    )
+    _identifier_require_exact_fields(
+        opening["payload"],
+        {
+            "program_id",
+            "input_ciphertext_hash",
+            "output_ciphertext_hash",
+            "parameter_digest",
+            "evaluation_key_digest",
+            "opened_output_hash",
+            "opened_at_ms",
+        },
+        {"expires_at_ms"},
+        f"{context}.payload.opening.payload",
+    )
+    attestation = _require_mapping(receipt["attestation"], f"{context}.attestation")
+    kind = attestation.get("kind")
+    if kind == "signed":
+        _identifier_require_exact_fields(
+            attestation,
+            {"kind", "signature"},
+            set(),
+            f"{context}.attestation",
+        )
+    elif kind == "proof":
+        _identifier_require_exact_fields(
+            attestation,
+            {"kind", "proof_backend", "proof_b64"},
+            set(),
+            f"{context}.attestation",
+        )
+    else:
+        raise ValueError(f"{context}.attestation.kind must be signed or proof")
+    encode_identifier_resolution_receipt_payload(payload)
+    encode_identifier_resolution_receipt_attestation(attestation)
+    return dict(receipt)
+
+
 def decode_pdp_commitment_header(headers: Optional[Mapping[str, str]]) -> Optional[bytes]:
     """Decode the Norito-encoded PDP commitment advertised via HTTP headers.
 
@@ -10862,6 +10959,332 @@ class ToriiClient:
         self._base_url = base_url.rstrip("/")
         self._session = session or requests.Session()
         self._status_state = _StatusMetricsState()
+
+    # ------------------------------------------------------------------
+    # Hidden-function RAM-LFE program policies
+    # ------------------------------------------------------------------
+    def list_ram_lfe_program_policies(
+        self, *, headers: Optional[Mapping[str, str]] = None
+    ) -> Dict[str, Any]:
+        """Return exact public summaries for all on-chain RAM-LFE policies."""
+
+        response = self._request(
+            "GET",
+            "/v1/ram-lfe/program-policies",
+            headers=dict(headers or {}),
+        )
+        self._expect_status(response, {200})
+        payload = _identifier_require_exact_fields(
+            response.json(),
+            {"total", "items"},
+            set(),
+            "RAM-LFE program policy list response",
+        )
+        total = payload["total"]
+        items = payload["items"]
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise ValueError(
+                "RAM-LFE program policy list response.total must be a non-negative integer"
+            )
+        if not isinstance(items, list) or total != len(items):
+            raise ValueError(
+                "RAM-LFE program policy list response.total must equal items length"
+            )
+        required = {
+            "program_id",
+            "owner",
+            "active",
+            "resolver_public_key",
+            "output_opening_public_key",
+            "backend",
+            "verification_mode",
+            "policy_hash",
+            "commitment_public_parameters",
+        }
+        optional = {
+            "input_encryption",
+            "input_encryption_public_parameters",
+            "input_encryption_public_parameters_decoded",
+            "ram_fhe_profile",
+            "proof_verifier",
+            "note",
+        }
+        normalized: List[Dict[str, Any]] = []
+        for index, item in enumerate(items):
+            context = f"RAM-LFE program policy list response.items[{index}]"
+            record = _identifier_require_exact_fields(
+                item,
+                required,
+                optional,
+                context,
+            )
+            for field in (
+                "program_id",
+                "owner",
+                "resolver_public_key",
+                "output_opening_public_key",
+                "backend",
+                "verification_mode",
+            ):
+                _require_exact_non_empty_string(record[field], f"{context}.{field}")
+            if not isinstance(record["active"], bool):
+                raise TypeError(f"{context}.active must be a boolean")
+            policy_hash = _require_exact_non_empty_string(
+                record["policy_hash"], f"{context}.policy_hash"
+            )
+            if (
+                len(policy_hash) != 64
+                or policy_hash != policy_hash.lower()
+                or any(character not in "0123456789abcdef" for character in policy_hash)
+            ):
+                raise ValueError(
+                    f"{context}.policy_hash must be exactly 64 lowercase hex characters"
+                )
+            public_parameters = record["commitment_public_parameters"]
+            if not isinstance(public_parameters, str):
+                raise TypeError(
+                    f"{context}.commitment_public_parameters must be a string"
+                )
+            if (
+                len(public_parameters) % 2 != 0
+                or public_parameters != public_parameters.upper()
+                or any(
+                    character not in "0123456789ABCDEF"
+                    for character in public_parameters
+                )
+            ):
+                raise ValueError(
+                    f"{context}.commitment_public_parameters must be exact uppercase hex"
+                )
+            normalized.append(dict(record))
+        return {"total": total, "items": normalized}
+
+    def get_ram_lfe_program_policy(
+        self,
+        program_id: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Return exactly one on-chain RAM-LFE policy summary."""
+
+        program = _require_exact_non_empty_string(program_id, "program_id")
+        matches = [
+            item
+            for item in self.list_ram_lfe_program_policies(headers=headers)["items"]
+            if item["program_id"] == program
+        ]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"expected exactly one RAM-LFE program policy `{program}`, found {len(matches)}"
+            )
+        return matches[0]
+
+    # ------------------------------------------------------------------
+    # Hidden-function identifier policies and receipts
+    # ------------------------------------------------------------------
+    def list_identifier_policies(
+        self, *, headers: Optional[Mapping[str, str]] = None
+    ) -> Dict[str, Any]:
+        """Return the exact public on-chain identifier-policy summaries."""
+
+        response = self._request(
+            "GET",
+            "/v1/identifier-policies",
+            headers=dict(headers or {}),
+        )
+        self._expect_status(response, {200})
+        payload = _identifier_require_exact_fields(
+            response.json(),
+            {"total", "items"},
+            set(),
+            "identifier policy list response",
+        )
+        total = payload["total"]
+        items = payload["items"]
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise ValueError("identifier policy list response.total must be a non-negative integer")
+        if not isinstance(items, list) or total != len(items):
+            raise ValueError("identifier policy list response.total must equal items length")
+        required = {
+            "policy_id",
+            "program_id",
+            "owner",
+            "active",
+            "normalization",
+            "resolver_public_key",
+            "output_opening_public_key",
+            "backend",
+        }
+        optional = {
+            "input_encryption",
+            "input_encryption_public_parameters",
+            "input_encryption_public_parameters_decoded",
+            "ram_fhe_profile",
+            "proof_verifier",
+            "note",
+        }
+        normalized = [
+            dict(
+                _identifier_require_exact_fields(
+                    item,
+                    required,
+                    optional,
+                    f"identifier policy list response.items[{index}]",
+                )
+            )
+            for index, item in enumerate(items)
+        ]
+        return {"total": total, "items": normalized}
+
+    def get_identifier_policy(
+        self,
+        policy_id: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Return one exact policy summary, rejecting absent or duplicate IDs."""
+
+        _identifier_policy_id_payload(policy_id)
+        matches = [
+            item
+            for item in self.list_identifier_policies(headers=headers)["items"]
+            if item["policy_id"] == policy_id
+        ]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"expected exactly one identifier policy `{policy_id}`, found {len(matches)}"
+            )
+        return matches[0]
+
+    def resolve_identifier(
+        self,
+        policy_id: str,
+        encrypted_input: str,
+        output_opening: Mapping[str, Any],
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Resolve encrypted input and return one exact native receipt."""
+
+        return self._post_identifier_receipt(
+            "/v1/identifiers/resolve",
+            policy_id,
+            encrypted_input,
+            output_opening,
+            headers=headers,
+            context="identifier resolve response",
+        )
+
+    def issue_identifier_claim_receipt(
+        self,
+        account_id: str,
+        policy_id: str,
+        encrypted_input: str,
+        output_opening: Mapping[str, Any],
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Issue an exact receipt bound to one canonical target account."""
+
+        account = _require_exact_non_empty_string(account_id, "account_id")
+        receipt = self._post_identifier_receipt(
+            f"/v1/accounts/{quote(account, safe='')}/identifiers/claim-receipt",
+            policy_id,
+            encrypted_input,
+            output_opening,
+            headers=headers,
+            context="identifier claim-receipt response",
+        )
+        if receipt["payload"]["account_id"] != account:
+            raise ValueError(
+                "identifier claim-receipt response account_id does not match requested account"
+            )
+        return receipt
+
+    def get_identifier_claim_by_receipt(
+        self,
+        receipt_hash: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Read one finalized identifier claim by its exact receipt hash."""
+
+        if not isinstance(receipt_hash, str):
+            raise TypeError("receipt_hash must be exactly 64 lowercase hex characters")
+        if (
+            len(receipt_hash) != 64
+            or receipt_hash != receipt_hash.lower()
+            or any(character not in "0123456789abcdef" for character in receipt_hash)
+        ):
+            raise ValueError("receipt_hash must be exactly 64 lowercase hex characters")
+        digest = _identifier_exact_hex_bytes(receipt_hash, "receipt_hash")
+        if len(digest) != 32:
+            raise ValueError("receipt_hash must be exactly 64 lowercase hex characters")
+        response = self._request(
+            "GET",
+            f"/v1/identifiers/receipts/{receipt_hash}",
+            headers=dict(headers or {}),
+        )
+        self._expect_status(response, {200})
+        record = _identifier_require_exact_fields(
+            response.json(),
+            {
+                "policy_id",
+                "opaque_id",
+                "receipt_hash",
+                "uaid",
+                "account_id",
+                "verified_at_ms",
+            },
+            {"expires_at_ms"},
+            "identifier claim lookup response",
+        )
+        if record["receipt_hash"] != receipt_hash:
+            raise ValueError("identifier claim lookup response receipt_hash mismatch")
+        return dict(record)
+
+    def _post_identifier_receipt(
+        self,
+        path: str,
+        policy_id: str,
+        encrypted_input: str,
+        output_opening: Mapping[str, Any],
+        *,
+        headers: Optional[Mapping[str, str]],
+        context: str,
+    ) -> Dict[str, Any]:
+        _identifier_policy_id_payload(policy_id)
+        encrypted = _require_exact_non_empty_string(
+            encrypted_input, "encrypted_input"
+        )
+        _identifier_exact_hex_bytes(encrypted, "encrypted_input")
+        opening = _identifier_require_exact_fields(
+            output_opening,
+            {"payload", "signature"},
+            set(),
+            "output_opening",
+        )
+        _identifier_output_opening(opening)
+        request_headers = dict(headers or {})
+        request_headers["Content-Type"] = "application/json"
+        request_headers["Accept"] = "application/json"
+        response = self._request(
+            "POST",
+            path,
+            headers=request_headers,
+            data=json.dumps(
+                {
+                    "policy_id": policy_id,
+                    "encrypted_input": encrypted,
+                    "output_opening": dict(opening),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8"),
+        )
+        self._expect_status(response, {200})
+        return _validate_identifier_receipt_shape(response.json(), context)
 
     # ------------------------------------------------------------------
     # Attachments

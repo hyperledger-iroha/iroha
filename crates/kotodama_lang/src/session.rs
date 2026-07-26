@@ -2251,6 +2251,47 @@ mod tests {
     }
 
     #[test]
+    fn standalone_test_calling_state_map_unwrap_helper_preserves_runtime_projection() {
+        let target = TestSourceUnit {
+            source_name: "contracts/limits.ko".to_owned(),
+            source: r#"seiyaku Limits {
+                state StateMap<Name, int> limits;
+                hajimari() {}
+                fn limit_or_zero(Name key) -> int {
+                    return limits.get(key).unwrap_or(0);
+                }
+                view fn limit(Name key) -> int {
+                    return limit_or_zero(key);
+                }
+            }"#
+            .to_owned(),
+        };
+        let test = TestSourceUnit {
+            source_name: "tests/limits.test.ko".to_owned(),
+            source: r#"module LimitsTests {
+                koto_test { target: "../contracts/limits.ko" }
+                #[test]
+                fn missing_limit_is_zero() {
+                    test::assert(limit_or_zero(Name::parse("missing")) == 0);
+                }
+            }"#
+            .to_owned(),
+        };
+
+        let outputs = CompilerSession::new(CompilerOptions {
+            mode: CompilerMode::Test,
+            ..CompilerOptions::default()
+        })
+        .build_test_sources(&target, &[test])
+        .expect("typed StateMap.get and Option.unwrap_or calls must survive test projection");
+
+        assert!(
+            outputs.runtime.is_some(),
+            "the deployable target must retain its projected runtime artifact"
+        );
+    }
+
+    #[test]
     fn standalone_test_graph_keeps_stable_distinct_sources_and_typed_target_state() {
         let target = TestSourceUnit {
             source_name: "contracts/counter.ko".to_owned(),

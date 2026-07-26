@@ -814,6 +814,84 @@ class TransactionDraft:
         )
         return self
 
+    def transfer_asset_batch(
+        self,
+        source_account: str,
+        asset_definition_id: str,
+        payments: Sequence[Mapping[str, Any]],
+        *,
+        mode: str = "Independent",
+    ) -> TransactionDraft:
+        """Append one native multi-payment instruction.
+
+        ``Independent`` commits every valid payment leg and records a rejection
+        outcome for every invalid leg. ``Atomic`` preserves all-or-nothing
+        semantics.
+        """
+
+        if isinstance(payments, (str, bytes, bytearray, memoryview)) or not isinstance(
+            payments, Sequence
+        ):
+            raise TypeError("payments must be a sequence of mappings")
+        normalized_payments: List[Dict[str, str]] = []
+        for index, payment in enumerate(payments):
+            if not isinstance(payment, Mapping):
+                raise TypeError(f"payments[{index}] must be a mapping")
+            unknown = set(payment).difference({"id", "to", "amount"})
+            missing = {"id", "to", "amount"}.difference(payment)
+            if unknown or missing:
+                raise ValueError(
+                    f"payments[{index}] must contain exactly id, to, and amount"
+                )
+            normalized_payments.append(
+                {
+                    "id": _require_exact_non_empty_string(
+                        payment["id"], f"payments[{index}].id"
+                    ),
+                    "to": _require_exact_non_empty_string(
+                        payment["to"], f"payments[{index}].to"
+                    ),
+                    "amount": _normalize_positive_quantity(
+                        payment["amount"], f"payments[{index}].amount"
+                    ),
+                }
+            )
+        self.add_instruction(
+            Instruction.transfer_asset_batch(
+                _require_exact_non_empty_string(source_account, "source_account"),
+                _require_exact_non_empty_string(
+                    asset_definition_id, "asset_definition_id"
+                ),
+                json.dumps(normalized_payments, separators=(",", ":"), sort_keys=True),
+                mode=_require_exact_non_empty_string(mode, "mode"),
+            )
+        )
+        return self
+
+    def set_asset_holding_limit(
+        self,
+        account_id: str,
+        asset_definition_id: str,
+        holding_limit: Optional[QuantityLike],
+    ) -> TransactionDraft:
+        """Set or clear the ledger-enforced balance ceiling for one account."""
+
+        normalized_limit = (
+            _normalize_positive_quantity(holding_limit, "holding_limit")
+            if holding_limit is not None
+            else None
+        )
+        self.add_instruction(
+            Instruction.set_asset_holding_limit(
+                _require_exact_non_empty_string(account_id, "account_id"),
+                _require_exact_non_empty_string(
+                    asset_definition_id, "asset_definition_id"
+                ),
+                normalized_limit,
+            )
+        )
+        return self
+
     def open_asset_lock(
         self,
         escrow_id: str,
@@ -840,6 +918,74 @@ class TransactionDraft:
                 ),
                 expires_at_ms=expires_at_ms,
                 evidence_hashes=list(evidence_hashes or []),
+            )
+        )
+        return self
+
+    def open_conditional_asset_lock(
+        self,
+        escrow_id: str,
+        asset_definition_id: str,
+        destination: str,
+        amount: QuantityLike,
+        conditions: Sequence[Mapping[str, Any]],
+        *,
+        expires_at_ms: Optional[int] = None,
+        evidence_hashes: Optional[Sequence[FixedBytesLike]] = None,
+    ) -> TransactionDraft:
+        """Open a native escrow that releases automatically when all conditions pass."""
+
+        if isinstance(conditions, (str, bytes, bytearray, memoryview)) or not isinstance(
+            conditions, Sequence
+        ):
+            raise TypeError("conditions must be a sequence of mappings")
+        normalized_conditions: List[Dict[str, Any]] = []
+        for index, condition in enumerate(conditions):
+            if not isinstance(condition, Mapping):
+                raise TypeError(f"conditions[{index}] must be a mapping")
+            normalized_conditions.append(
+                _normalize_mapping_payload(condition, f"conditions[{index}]")
+            )
+        self.add_instruction(
+            Instruction.open_conditional_asset_lock(
+                _require_exact_non_empty_string(escrow_id, "escrow_id"),
+                _require_exact_non_empty_string(
+                    asset_definition_id, "asset_definition_id"
+                ),
+                _require_exact_non_empty_string(destination, "destination"),
+                _normalize_positive_quantity(amount, "amount"),
+                json.dumps(normalized_conditions, separators=(",", ":"), sort_keys=True),
+                expires_at_ms=expires_at_ms,
+                evidence_hashes=list(evidence_hashes or []),
+            )
+        )
+        return self
+
+    def attest_asset_lock_condition(
+        self,
+        escrow_id: str,
+        condition_id: str,
+        value: Any,
+        *,
+        evidence_hash: Optional[FixedBytesLike] = None,
+    ) -> TransactionDraft:
+        """Attest one typed escrow condition; the final attestation releases escrow."""
+
+        if isinstance(value, bool):
+            raise TypeError("condition attestation value must be text or a quantity")
+        if isinstance(value, str):
+            value_kind = "text"
+            normalized_value = _require_exact_non_empty_string(value, "value")
+        else:
+            value_kind = "quantity"
+            normalized_value = _normalize_quantity(value)
+        self.add_instruction(
+            Instruction.attest_asset_lock_condition(
+                _require_exact_non_empty_string(escrow_id, "escrow_id"),
+                _require_exact_non_empty_string(condition_id, "condition_id"),
+                value_kind,
+                normalized_value,
+                evidence_hash=evidence_hash,
             )
         )
         return self
@@ -888,6 +1034,112 @@ class TransactionDraft:
         self.add_instruction(
             Instruction.expire_asset_lock(
                 _require_non_empty_string(escrow_id, "escrow_id")
+            )
+        )
+        return self
+
+    def register_identifier_policy(
+        self,
+        policy_id: str,
+        owner: str,
+        normalization: str,
+        program_id: str,
+        *,
+        note: Optional[str] = None,
+    ) -> TransactionDraft:
+        """Append a native inactive identifier-policy registration."""
+
+        self.add_instruction(
+            Instruction.register_identifier_policy(
+                _require_exact_non_empty_string(policy_id, "policy_id"),
+                _require_exact_non_empty_string(owner, "owner"),
+                _require_exact_non_empty_string(normalization, "normalization"),
+                _require_exact_non_empty_string(program_id, "program_id"),
+                note=(
+                    _require_exact_non_empty_string(note, "note")
+                    if note is not None
+                    else None
+                ),
+            )
+        )
+        return self
+
+    def register_ram_lfe_program_policy(
+        self, policy: Mapping[str, Any]
+    ) -> TransactionDraft:
+        """Append an exact native inactive RAM-LFE program-policy registration."""
+
+        policy_payload = _normalize_mapping_payload(policy, "policy")
+        self.add_instruction(
+            Instruction.register_ram_lfe_program_policy(
+                json.dumps(
+                    policy_payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+            )
+        )
+        return self
+
+    def activate_ram_lfe_program_policy(self, program_id: str) -> TransactionDraft:
+        """Append a native RAM-LFE program-policy activation."""
+
+        self.add_instruction(
+            Instruction.activate_ram_lfe_program_policy(
+                _require_exact_non_empty_string(program_id, "program_id")
+            )
+        )
+        return self
+
+    def deactivate_ram_lfe_program_policy(self, program_id: str) -> TransactionDraft:
+        """Append a native RAM-LFE program-policy deactivation."""
+
+        self.add_instruction(
+            Instruction.deactivate_ram_lfe_program_policy(
+                _require_exact_non_empty_string(program_id, "program_id")
+            )
+        )
+        return self
+
+    def activate_identifier_policy(self, policy_id: str) -> TransactionDraft:
+        """Append a native identifier-policy activation."""
+
+        self.add_instruction(
+            Instruction.activate_identifier_policy(
+                _require_exact_non_empty_string(policy_id, "policy_id")
+            )
+        )
+        return self
+
+    def claim_identifier(
+        self,
+        account: str,
+        receipt: Mapping[str, Any],
+    ) -> TransactionDraft:
+        """Append a native receipt-bound identifier claim."""
+
+        receipt_payload = _normalize_mapping_payload(receipt, "receipt")
+        self.add_instruction(
+            Instruction.claim_identifier(
+                _require_exact_non_empty_string(account, "account"),
+                json.dumps(
+                    receipt_payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+            )
+        )
+        return self
+
+    def revoke_identifier(self, policy_id: str, opaque_id: str) -> TransactionDraft:
+        """Append a native opaque-identifier revocation."""
+
+        self.add_instruction(
+            Instruction.revoke_identifier(
+                _require_exact_non_empty_string(policy_id, "policy_id"),
+                _require_exact_non_empty_string(opaque_id, "opaque_id"),
             )
         )
         return self

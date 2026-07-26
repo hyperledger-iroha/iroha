@@ -280,6 +280,32 @@ impl From<crate::isi::asset_transfer_control::SetAssetTransferControl> for Instr
         InstructionBox(Box::new(i))
     }
 }
+impl From<crate::isi::asset_transfer_control::SetAssetHoldingLimit> for InstructionBox {
+    fn from(i: crate::isi::asset_transfer_control::SetAssetHoldingLimit) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::asset_transfer_capability::RegisterAssetTransferCapabilityV1>
+    for InstructionBox
+{
+    fn from(i: crate::isi::asset_transfer_capability::RegisterAssetTransferCapabilityV1) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::asset_transfer_capability::RevokeAssetTransferCapabilityV1>
+    for InstructionBox
+{
+    fn from(i: crate::isi::asset_transfer_capability::RevokeAssetTransferCapabilityV1) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1>
+    for InstructionBox
+{
+    fn from(i: crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
 
 // Allow direct boxing of ZK asset and voting instructions
 impl From<crate::isi::zk::RegisterZkAsset> for InstructionBox {
@@ -914,6 +940,11 @@ impl From<crate::isi::escrow::ResolveEscrowDispute> for InstructionBox {
 }
 impl From<crate::isi::escrow::OpenAssetLock> for InstructionBox {
     fn from(i: crate::isi::escrow::OpenAssetLock) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::escrow::AttestAssetLockCondition> for InstructionBox {
+    fn from(i: crate::isi::escrow::AttestAssetLockCondition) -> Self {
         InstructionBox(Box::new(i))
     }
 }
@@ -3198,6 +3229,8 @@ pub mod account_recovery;
 pub mod alias_setup;
 /// Asset-definition alias binding instructions.
 pub mod asset_alias;
+/// Exact bounded native asset-transfer capability instructions.
+pub mod asset_transfer_capability;
 /// Asset-scoped outbound transfer control instructions.
 pub mod asset_transfer_control;
 /// Confidential registry management instructions.
@@ -3271,6 +3304,7 @@ pub mod zk;
 
 pub use account_recovery::*;
 pub use asset_alias::*;
+pub use asset_transfer_capability::*;
 pub use asset_transfer_control::*;
 pub use confidential::*;
 pub use contract_alias::*;
@@ -4049,7 +4083,7 @@ pub mod prelude {
         RecordTwitterBinding, Register, RegisterBox, RegisterOracleFeed, RemoveKeyValue,
         RemoveKeyValueBox, ResolveOracleDispute, Revoke, RevokeBox, RevokeTwitterBinding,
         RollbackOracleChange, SetKeyValue, SetKeyValueBox, SetParameter, SubmitOracleObservation,
-        Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox, Unregister,
+        BatchMode, Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox, Unregister,
         UnregisterBox, Upgrade, VoteOracleChangeStage,
         account_recovery::{
             ApproveAccountRecovery, CancelAccountRecovery, ClearAccountRecoveryPolicy,
@@ -4060,8 +4094,13 @@ pub mod prelude {
             CompareAndSetPrimaryAccountAlias, ConfigureAliasAutoRenew, EnsureAlias,
             RebindAccountAlias, RenewAliasLease,
         },
+        asset_transfer_capability::{
+            ExecuteAssetTransferCapabilityV1, RegisterAssetTransferCapabilityV1,
+            RevokeAssetTransferCapabilityV1,
+        },
         asset_transfer_control::{
-            SetAssetTransferBlacklist, SetAssetTransferControl, SetAssetTransferFreeze,
+            SetAssetHoldingLimit, SetAssetTransferBlacklist, SetAssetTransferControl,
+            SetAssetTransferFreeze,
         },
         bridge::{
             ApplySccpRouteGovernance, RecordBridgeReceipt, RecordSccpMessage, SubmitBridgeProof,
@@ -4077,12 +4116,12 @@ pub mod prelude {
             RegisterDomainCommittee, SetDomainEndorsementPolicy, SubmitDomainEndorsement,
         },
         escrow::{
-            AcceptAnonymousAssetEscrow, AcceptAssetEscrow, CancelAnonymousAssetEscrow,
-            CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
-            MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent, OpenAnonymousAssetEscrow,
-            OpenAnonymousEscrowDispute, OpenAssetEscrow, OpenAssetLock, OpenEscrowDispute,
-            ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow, ResolveAnonymousEscrowDispute,
-            ResolveEscrowDispute,
+            AcceptAnonymousAssetEscrow, AcceptAssetEscrow, AttestAssetLockCondition,
+            CancelAnonymousAssetEscrow, CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock,
+            ExpireAssetLock, MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent,
+            OpenAnonymousAssetEscrow, OpenAnonymousEscrowDispute, OpenAssetEscrow, OpenAssetLock,
+            OpenEscrowDispute, ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow,
+            ResolveAnonymousEscrowDispute, ResolveEscrowDispute,
         },
         identifier::{
             ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,

@@ -108,6 +108,11 @@ pub struct AssetTransferControlRecord {
     /// Whether outbound transfers are blacklisted.
     #[norito(default)]
     pub blacklisted: bool,
+    /// Maximum balance this account may hold for the asset definition.
+    ///
+    /// `None` means that no native holding limit is configured.
+    #[norito(default)]
+    pub holding_limit: Option<Quantity>,
     /// Configured transfer caps.
     #[norito(default)]
     pub limits: Vec<AssetTransferLimit>,
@@ -125,6 +130,7 @@ impl AssetTransferControlRecord {
     pub fn is_empty(&self) -> bool {
         !self.outgoing_frozen
             && !self.blacklisted
+            && self.holding_limit.is_none()
             && self.limits.iter().all(|limit| limit.cap_amount.is_none())
     }
 }

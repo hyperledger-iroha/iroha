@@ -87,6 +87,121 @@ pub enum AssetEscrowKind {
     Lock,
 }
 
+/// Typed value supplied by an oracle when attesting an asset-lock condition.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+#[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
+pub enum AssetLockAttestationValue {
+    /// Exact UTF-8 text, such as a processor model.
+    Text(String),
+    /// Non-negative numeric value, such as a delivery-day count.
+    Quantity(Quantity),
+}
+
+/// Predicate evaluated against a typed oracle attestation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+#[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
+pub enum AssetLockPredicate {
+    /// Require exact text equality.
+    TextEquals(String),
+    /// Require a numeric value no greater than this bound.
+    QuantityAtMost(Quantity),
+}
+
+/// Oracle predicate configuration for a native conditional asset lock.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+pub struct AssetLockOracleCondition {
+    /// Caller-selected condition identifier.
+    pub id: String,
+    /// Account authorized to attest this condition.
+    pub attestor: AccountId,
+    /// Predicate evaluated against the attested value.
+    pub predicate: AssetLockPredicate,
+    /// One-based priority sequence. Lower values must attest first.
+    pub sequence: u32,
+}
+
+/// Time-window configuration for a native conditional asset lock.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+pub struct AssetLockWithinCondition {
+    /// Caller-selected condition identifier.
+    pub id: String,
+    /// Allowed duration in milliseconds from committed lock creation time.
+    pub duration_ms: u64,
+}
+
+/// One first-class condition on a native conditional asset lock.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+#[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
+pub enum AssetLockCondition {
+    /// Oracle-signed predicate, optionally ordered relative to other oracle predicates.
+    Oracle(AssetLockOracleCondition),
+    /// Require every oracle attestation to commit within this duration from lock creation.
+    Within(AssetLockWithinCondition),
+}
+
+impl AssetLockCondition {
+    /// Return the caller-selected condition identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Oracle(condition) => &condition.id,
+            Self::Within(condition) => &condition.id,
+        }
+    }
+}
+
+/// Consensus-bound evidence for a satisfied oracle condition.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+pub struct AssetLockAttestation {
+    /// Oracle account that signed the attestation transaction.
+    pub attestor: AccountId,
+    /// Typed value evaluated by the ledger.
+    pub value: AssetLockAttestationValue,
+    /// Optional external evidence digest.
+    pub evidence_hash: Option<Hash>,
+    /// Committed ledger timestamp in milliseconds.
+    pub committed_at_ms: u64,
+}
+
+/// Queryable satisfaction state for one native asset-lock condition.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+pub struct AssetLockConditionState {
+    /// Immutable condition definition.
+    pub condition: AssetLockCondition,
+    /// Oracle evidence, present only for an attested oracle condition.
+    pub attestation: Option<AssetLockAttestation>,
+    /// Ledger timestamp when the condition became satisfied.
+    pub satisfied_at_ms: Option<u64>,
+}
+
 /// Court resolution details for a disputed escrow.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(
@@ -140,6 +255,12 @@ pub struct AssetEscrowRecord {
     pub expires_at_ms: Option<u64>,
     /// Evidence hashes attached by the parties.
     pub evidence_hashes: Vec<Hash>,
+    /// Typed conditions governing automatic release of a generic lock.
+    ///
+    /// An empty list denotes a manual lock. A non-empty list denotes an
+    /// all-conditions release policy and cannot be manually drawn down.
+    #[cfg_attr(feature = "json", norito(default))]
+    pub conditions: Vec<AssetLockConditionState>,
     /// Unix timestamp (milliseconds) when the escrow was opened.
     pub created_at_ms: u64,
     /// Unix timestamp (milliseconds) when a buyer accepted.
@@ -281,7 +402,9 @@ pub mod prelude {
     pub use super::{
         AnonymousAssetEscrowProofRecord, AnonymousAssetEscrowRecord,
         AnonymousAssetEscrowResolution, AssetEscrowKind, AssetEscrowRecord, AssetEscrowResolution,
-        AssetEscrowStatus, EscrowId, KOTODAMA_ESCROW_ID_PREFIX,
+        AssetEscrowStatus, AssetLockAttestation, AssetLockAttestationValue, AssetLockCondition,
+        AssetLockConditionState, AssetLockOracleCondition, AssetLockPredicate, AssetLockWithinCondition,
+        EscrowId, KOTODAMA_ESCROW_ID_PREFIX,
     };
 }
 
@@ -306,6 +429,7 @@ mod tests {
         release_authority: Option<AccountId>,
         expires_at_ms: Option<u64>,
         evidence_hashes: Vec<Hash>,
+        conditions: Vec<AssetLockConditionState>,
         created_at_ms: u64,
         accepted_at_ms: Option<u64>,
         payment_sent_at_ms: Option<u64>,
@@ -341,6 +465,7 @@ mod tests {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: vec![Hash::new("evidence")],
+            conditions: Vec::new(),
             created_at_ms: 1,
             accepted_at_ms: Some(2),
             payment_sent_at_ms: Some(3),
@@ -373,6 +498,7 @@ mod tests {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: Vec::new(),
+            conditions: Vec::new(),
             created_at_ms: 1,
             accepted_at_ms: None,
             payment_sent_at_ms: None,

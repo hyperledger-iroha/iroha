@@ -11,20 +11,21 @@ use iroha_data_model::{
     escrow::{
         AnonymousAssetEscrowProofRecord, AnonymousAssetEscrowRecord,
         AnonymousAssetEscrowResolution, AssetEscrowKind, AssetEscrowRecord, AssetEscrowResolution,
-        AssetEscrowStatus, EscrowId,
+        AssetEscrowStatus, AssetLockAttestation, AssetLockAttestationValue, AssetLockCondition,
+        AssetLockConditionState, AssetLockPredicate, EscrowId,
     },
     events::data::{
-        escrow::{AssetEscrowDisputed, AssetEscrowResolved, EscrowEvent},
+        escrow::{AssetEscrowAttested, AssetEscrowDisputed, AssetEscrowResolved, EscrowEvent},
         prelude::{AssetChanged, AssetEvent},
     },
     fastpq::TransferDeltaTranscript,
     isi::escrow::{
-        AcceptAnonymousAssetEscrow, AcceptAssetEscrow, CancelAnonymousAssetEscrow,
-        CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
-        MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent, OpenAnonymousAssetEscrow,
-        OpenAnonymousEscrowDispute, OpenAssetEscrow, OpenAssetLock, OpenEscrowDispute,
-        ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow, ResolveAnonymousEscrowDispute,
-        ResolveEscrowDispute,
+        AcceptAnonymousAssetEscrow, AcceptAssetEscrow, AttestAssetLockCondition,
+        CancelAnonymousAssetEscrow, CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock,
+        ExpireAssetLock, MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent,
+        OpenAnonymousAssetEscrow, OpenAnonymousEscrowDispute, OpenAssetEscrow, OpenAssetLock,
+        OpenEscrowDispute, ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow,
+        ResolveAnonymousEscrowDispute, ResolveEscrowDispute,
     },
     permission::Permission,
     prelude::*,
@@ -921,6 +922,7 @@ pub(crate) fn partition_orderbook_asset_lock(
         release_authority: Some(release_authority),
         expires_at_ms: Some(expires_at_ms),
         evidence_hashes: Vec::new(),
+        conditions: Vec::new(),
         created_at_ms: now_ms,
         accepted_at_ms: None,
         payment_sent_at_ms: None,
@@ -1513,6 +1515,7 @@ impl Execute for OpenAssetEscrow {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: self.evidence_hashes,
+            conditions: Vec::new(),
             created_at_ms: state_transaction.block_unix_timestamp_ms(),
             accepted_at_ms: None,
             payment_sent_at_ms: None,
@@ -1839,6 +1842,47 @@ fn execute_open_asset_lock(
     }
 
     ensure_positive(&instruction.amount)?;
+    let created_at_ms = state_transaction.block_unix_timestamp_ms();
+    let mut condition_ids = BTreeSet::new();
+    let mut oracle_sequences = BTreeSet::new();
+    let mut conditional_expiry = None::<u64>;
+    for condition in &instruction.conditions {
+        if condition.id().trim().is_empty() || condition.id().trim() != condition.id() {
+            return Err(validation_err(
+                "asset lock condition id must be non-empty and unpadded",
+            ));
+        }
+        if !condition_ids.insert(condition.id()) {
+            return Err(validation_err("asset lock condition ids must be unique"));
+        }
+        match condition {
+            AssetLockCondition::Oracle(condition) => {
+                if condition.sequence == 0 || !oracle_sequences.insert(condition.sequence) {
+                    return Err(validation_err(
+                        "asset lock oracle condition sequences must be unique and non-zero",
+                    ));
+                }
+                state_transaction.world.account(&condition.attestor)?;
+            }
+            AssetLockCondition::Within(condition) => {
+                if condition.duration_ms == 0 {
+                    return Err(validation_err(
+                        "asset lock within duration must be non-zero",
+                    ));
+                }
+                let deadline = created_at_ms
+                    .checked_add(condition.duration_ms)
+                    .ok_or_else(|| validation_err("asset lock within deadline overflow"))?;
+                conditional_expiry =
+                    Some(conditional_expiry.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+    }
+    if !instruction.conditions.is_empty() && instruction.release_authority.is_some() {
+        return Err(validation_err(
+            "conditional asset locks release automatically and cannot set release_authority",
+        ));
+    }
     let spec = state_transaction
         .numeric_spec_for(&instruction.asset_definition)
         .map_err(Error::from)?;
@@ -1873,6 +1917,10 @@ fn execute_open_asset_lock(
     let delta = transfer_result?;
     state_transaction.record_transfer_transcript(authority, delta)?;
 
+    let expires_at_ms = match (instruction.expires_at_ms, conditional_expiry) {
+        (Some(explicit), Some(conditional)) => Some(explicit.min(conditional)),
+        (explicit, conditional) => explicit.or(conditional),
+    };
     let record = AssetEscrowRecord {
         id: instruction.escrow_id,
         seller: authority.clone(),
@@ -1884,9 +1932,18 @@ fn execute_open_asset_lock(
         kind: AssetEscrowKind::Lock,
         remaining_amount: instruction.amount,
         release_authority: instruction.release_authority,
-        expires_at_ms: instruction.expires_at_ms,
+        expires_at_ms,
         evidence_hashes: instruction.evidence_hashes,
-        created_at_ms: state_transaction.block_unix_timestamp_ms(),
+        conditions: instruction
+            .conditions
+            .into_iter()
+            .map(|condition| AssetLockConditionState {
+                condition,
+                attestation: None,
+                satisfied_at_ms: None,
+            })
+            .collect(),
+        created_at_ms,
         accepted_at_ms: None,
         payment_sent_at_ms: None,
         disputed_at_ms: None,
@@ -1912,6 +1969,166 @@ impl Execute for OpenAssetLock {
     }
 }
 
+impl Execute for AttestAssetLockCondition {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let Some(mut record) = state_transaction
+            .world
+            .asset_escrows
+            .get(&self.escrow_id)
+            .cloned()
+        else {
+            return Err(validation_err("escrow not found"));
+        };
+        ensure_asset_lock(&record)?;
+        reject_native_orderbook_lock(state_transaction.world(), &self.escrow_id, "attested")?;
+        if record.status != AssetEscrowStatus::Locked {
+            return Err(validation_err(
+                "only locked conditional asset locks can be attested",
+            ));
+        }
+        if record.conditions.is_empty() {
+            return Err(validation_err("asset lock has no automatic conditions"));
+        }
+        if self.condition_id.trim().is_empty() || self.condition_id.trim() != self.condition_id {
+            return Err(validation_err(
+                "asset lock condition id must be non-empty and unpadded",
+            ));
+        }
+
+        let now_ms = state_transaction.block_unix_timestamp_ms();
+        for condition in &record.conditions {
+            if let AssetLockCondition::Within(condition) = &condition.condition {
+                let deadline = record
+                    .created_at_ms
+                    .checked_add(condition.duration_ms)
+                    .ok_or_else(|| validation_err("asset lock within deadline overflow"))?;
+                if now_ms > deadline {
+                    return Err(validation_err(
+                        "asset lock attestation committed after its within-duration condition",
+                    ));
+                }
+            }
+        }
+
+        let condition_index = record
+            .conditions
+            .iter()
+            .position(|state| state.condition.id() == self.condition_id)
+            .ok_or_else(|| validation_err("asset lock condition not found"))?;
+        let (attestor, predicate, sequence) =
+            match record.conditions[condition_index].condition.clone() {
+                AssetLockCondition::Oracle(condition) => (
+                    condition.attestor,
+                    condition.predicate,
+                    condition.sequence,
+                ),
+                AssetLockCondition::Within(_) => {
+                    return Err(validation_err(
+                        "within-duration conditions are satisfied by ledger time, not attestation",
+                    ));
+                }
+            };
+        if &attestor != authority {
+            return Err(validation_err(
+                "only the condition attestor may attest this asset lock condition",
+            ));
+        }
+        if record.conditions[condition_index].satisfied_at_ms.is_some() {
+            return Err(validation_err("asset lock condition is already satisfied"));
+        }
+        if record.conditions.iter().any(|state| {
+            matches!(
+                &state.condition,
+                AssetLockCondition::Oracle(condition)
+                    if condition.sequence < sequence && state.satisfied_at_ms.is_none()
+            )
+        }) {
+            return Err(validation_err(
+                "asset lock oracle conditions must be attested in sequence",
+            ));
+        }
+        let predicate_satisfied = match (&predicate, &self.value) {
+            (AssetLockPredicate::TextEquals(expected), AssetLockAttestationValue::Text(actual)) => {
+                actual == expected
+            }
+            (
+                AssetLockPredicate::QuantityAtMost(maximum),
+                AssetLockAttestationValue::Quantity(actual),
+            ) => actual <= maximum,
+            _ => false,
+        };
+        if !predicate_satisfied {
+            return Err(validation_err(
+                "asset lock attestation value does not satisfy its typed predicate",
+            ));
+        }
+
+        record.conditions[condition_index].attestation = Some(AssetLockAttestation {
+            attestor: authority.clone(),
+            value: self.value,
+            evidence_hash: self.evidence_hash,
+            committed_at_ms: now_ms,
+        });
+        record.conditions[condition_index].satisfied_at_ms = Some(now_ms);
+
+        let all_oracles_satisfied = record.conditions.iter().all(|state| {
+            matches!(&state.condition, AssetLockCondition::Within(_))
+                || state.satisfied_at_ms.is_some()
+        });
+        if all_oracles_satisfied {
+            for state in &mut record.conditions {
+                if matches!(&state.condition, AssetLockCondition::Within(_)) {
+                    state.satisfied_at_ms = Some(now_ms);
+                }
+            }
+        }
+        let automatically_released = record
+            .conditions
+            .iter()
+            .all(|state| state.satisfied_at_ms.is_some());
+        if automatically_released {
+            let destination = record
+                .buyer
+                .clone()
+                .ok_or_else(|| validation_err("lock destination missing"))?;
+            let custody_asset = custody_asset(&record);
+            let destination_asset = party_asset(&record, &destination);
+            let delta = transfer_numeric_asset_for_escrow(
+                state_transaction,
+                &custody_asset,
+                &destination_asset,
+                &record.remaining_amount,
+                NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+            )?;
+            state_transaction.record_transfer_transcript(authority, delta)?;
+            record.remaining_amount = Quantity::zero();
+            record.status = AssetEscrowStatus::Released;
+            record.closed_at_ms = Some(now_ms);
+        }
+        state_transaction
+            .world
+            .insert_asset_escrow_entry(record.clone());
+        state_transaction
+            .world
+            .emit_events(Some(EscrowEvent::Attested(AssetEscrowAttested {
+                escrow: record.clone(),
+                condition_id: self.condition_id,
+                attestor: authority.clone(),
+                automatically_released,
+            })));
+        if automatically_released {
+            state_transaction
+                .world
+                .emit_events(Some(EscrowEvent::Released(record)));
+        }
+        Ok(())
+    }
+}
+
 impl Execute for DrawdownAssetLock {
     fn execute(
         self,
@@ -1931,6 +2148,11 @@ impl Execute for DrawdownAssetLock {
         reject_native_orderbook_lock(state_transaction.world(), &self.escrow_id, "drawn down")?;
         if record.status != AssetEscrowStatus::Locked {
             return Err(validation_err("only locked asset locks can be drawn down"));
+        }
+        if !record.conditions.is_empty() {
+            return Err(validation_err(
+                "conditional asset locks release automatically and cannot be drawn down",
+            ));
         }
         if let Some(release_authority) = record.release_authority.as_ref() {
             if release_authority != authority {
@@ -2004,6 +2226,11 @@ impl Execute for CancelAssetLock {
         reject_native_orderbook_lock(state_transaction.world(), &self.escrow_id, "cancelled")?;
         if record.status != AssetEscrowStatus::Locked {
             return Err(validation_err("only locked asset locks can be cancelled"));
+        }
+        if !record.conditions.is_empty() {
+            return Err(validation_err(
+                "conditional asset locks cannot be manually cancelled",
+            ));
         }
         if &record.seller != authority {
             return Err(validation_err("only lock opener may cancel lock"));
@@ -2829,6 +3056,7 @@ mod tests {
             AssetSubjectBindingV1, definition::AssetConfidentialPolicy,
         },
         events::{EventBox, data::prelude as data_pre},
+        escrow::{AssetLockOracleCondition, AssetLockWithinCondition},
         isi::SetAssetTransferFreeze,
         permission::Permissions,
     };
@@ -3053,6 +3281,7 @@ mod tests {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: Vec::new(),
+            conditions: Vec::new(),
             created_at_ms: 1,
             accepted_at_ms: None,
             payment_sent_at_ms: None,
@@ -3929,6 +4158,103 @@ mod tests {
         assert_eq!(record.closed_at_ms, Some(1_000));
         assert_eq!(
             balance(&tx, &destination, &asset_definition),
+            Quantity::from(40_u32)
+        );
+        assert_eq!(
+            balance(&tx, &record.custody, &asset_definition),
+            Quantity::zero()
+        );
+    }
+
+    #[test]
+    fn conditional_asset_lock_releases_only_after_all_three_conditions() {
+        let source = fixture_account("conditional-lock-source");
+        let beneficiary = fixture_account("conditional-lock-beneficiary");
+        let delivery_oracle = fixture_account("conditional-lock-delivery-oracle");
+        let asset_definition = fixture_asset_definition_id();
+        let escrow_id = fixture_escrow_id("conditional-lock-three-conditions");
+        let amount = Quantity::from(40_u32);
+        let state = state_with_parties(
+            &source,
+            &beneficiary,
+            &delivery_oracle,
+            &asset_definition,
+            Quantity::from(100_u32),
+        );
+        let mut block = state.block(block_header(1_000));
+        let mut tx = block.transaction();
+        seed_test_call_hash(&mut tx, 0xC7);
+
+        OpenAssetLock::conditional(
+            escrow_id,
+            asset_definition.clone(),
+            beneficiary.clone(),
+            amount.clone(),
+            vec![
+                AssetLockCondition::Oracle(AssetLockOracleCondition {
+                    id: "processor".to_owned(),
+                    attestor: source.clone(),
+                    predicate: AssetLockPredicate::TextEquals("i7".to_owned()),
+                    sequence: 1,
+                }),
+                AssetLockCondition::Oracle(AssetLockOracleCondition {
+                    id: "delivery_days".to_owned(),
+                    attestor: delivery_oracle.clone(),
+                    predicate: AssetLockPredicate::QuantityAtMost(Quantity::from(3_u32)),
+                    sequence: 2,
+                }),
+                AssetLockCondition::Within(AssetLockWithinCondition {
+                    id: "deadline".to_owned(),
+                    duration_ms: 7 * 86_400_000,
+                }),
+            ],
+            Vec::new(),
+        )
+        .execute(&source, &mut tx)
+        .expect("open conditional asset lock");
+
+        AttestAssetLockCondition::new(
+            escrow_id,
+            "processor",
+            AssetLockAttestationValue::Text("i7".to_owned()),
+            None,
+        )
+        .execute(&source, &mut tx)
+        .expect("attest processor condition");
+        let record = escrow_record(&tx, &escrow_id);
+        assert_eq!(record.status, AssetEscrowStatus::Locked);
+        assert_eq!(
+            balance(&tx, &beneficiary, &asset_definition),
+            Quantity::zero()
+        );
+        assert_eq!(
+            record
+                .conditions
+                .iter()
+                .filter(|state| state.satisfied_at_ms.is_some())
+                .count(),
+            1
+        );
+
+        AttestAssetLockCondition::new(
+            escrow_id,
+            "delivery_days",
+            AssetLockAttestationValue::Quantity(Quantity::from(3_u32)),
+            Some(Hash::new("delivery evidence")),
+        )
+        .execute(&delivery_oracle, &mut tx)
+        .expect("final oracle attestation releases escrow");
+        let record = escrow_record(&tx, &escrow_id);
+        assert_eq!(record.status, AssetEscrowStatus::Released);
+        assert_eq!(record.remaining_amount, Quantity::zero());
+        assert!(
+            record
+                .conditions
+                .iter()
+                .all(|state| state.satisfied_at_ms == Some(1_000))
+        );
+        assert_eq!(
+            balance(&tx, &beneficiary, &asset_definition),
             Quantity::from(40_u32)
         );
         assert_eq!(
