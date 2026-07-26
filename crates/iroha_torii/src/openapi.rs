@@ -18921,6 +18921,96 @@ fn insert_sorafs_hedging_billing_schemas(schemas: &mut Map) {
     );
 }
 
+fn contract_state_schemas() -> Map {
+    let mut schemas = Map::new();
+    schemas.insert(
+        "ContractStateEntry".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["path", "found"],
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "found": { "type": "boolean" },
+                "value_b64": {
+                    "type": "string",
+                    "format": "byte",
+                    "description": "Base64-encoded persisted value when requested and present."
+                },
+                "value_len": { "type": "integer", "format": "uint64" },
+                "value_json": { "$ref": "#/components/schemas/JsonValue" }
+            }
+        }),
+    );
+    schemas.insert(
+        "ContractStateResponse".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": [
+                "contract_subject_account",
+                "code_hash_hex",
+                "abi_hash_hex",
+                "public_entrypoints",
+                "entries",
+                "offset",
+                "limit"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "contract_address": { "type": "string" },
+                "contract_alias": { "type": "string" },
+                "contract_subject_account": {
+                    "oneOf": [
+                        {
+                            "type": "string",
+                            "description": "Consensus-persisted deterministic non-signing authority for the exact contract address."
+                        },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; null only for unscoped global state reads."
+                },
+                "code_hash_hex": {
+                    "oneOf": [
+                        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; exact active bytecode hash."
+                },
+                "abi_hash_hex": {
+                    "oneOf": [
+                        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; exact ABI hash committed by the active manifest."
+                },
+                "public_entrypoints": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,127}$"
+                    },
+                    "description": "Lexicographically sorted Kotoage and View entrypoint names from the authenticated active manifest."
+                },
+                "path": { "type": "string" },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prefix": { "type": "string" },
+                "entries": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ContractStateEntry" }
+                },
+                "offset": { "type": "integer", "format": "uint64" },
+                "limit": { "type": "integer", "format": "uint64" },
+                "next_offset": { "type": "integer", "format": "uint64" }
+            }
+        }),
+    );
+    schemas
+}
+
 fn openapi_schemas() -> Map {
     let max_sumeragi_validators =
         u64::try_from(iroha_data_model::block::consensus_v2::MAX_VALIDATORS_PER_HEIGHT)
@@ -18930,6 +19020,7 @@ fn openapi_schemas() -> Map {
             .expect("Sumeragi Commit quorum-group bound must fit in an OpenAPI uint64");
     let mut schemas = Map::new();
     schemas.extend(sccp_schemas());
+    schemas.extend(contract_state_schemas());
     bridge_finality_schemas(&mut schemas);
     validation_fee_schemas(&mut schemas);
     subscription_schemas(&mut schemas);

@@ -14162,6 +14162,14 @@ pub struct ContractStateResponse {
     pub contract_address: Option<String>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub contract_alias: Option<String>,
+    /// Canonical non-signing account subject derived from and irreversibly bound to the address.
+    pub contract_subject_account: Option<String>,
+    /// Exact active bytecode hash, encoded as 32 lowercase hexadecimal bytes.
+    pub code_hash_hex: Option<String>,
+    /// Exact ABI hash committed by the active code manifest.
+    pub abi_hash_hex: Option<String>,
+    /// Sorted public (`kotoage` and `view`) entrypoint names committed by the active manifest.
+    pub public_entrypoints: Vec<String>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[norito(skip_serializing_if = "Option::is_none")]
@@ -14179,6 +14187,93 @@ pub struct ContractStateResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContractStateDecodeMode {
     Json,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContractStateIdentity {
+    contract_subject_account: String,
+    code_hash_hex: String,
+    abi_hash_hex: String,
+    public_entrypoints: Vec<String>,
+}
+
+#[cfg(feature = "app_api")]
+fn contract_state_identity_error(message: impl Into<String>) -> Error {
+    Error::AppConflict {
+        code: "contract_state_identity_invalid",
+        message: message.into(),
+    }
+}
+
+#[cfg(feature = "app_api")]
+fn resolve_contract_state_identity(
+    world: &impl WorldReadOnly,
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+) -> Result<ContractStateIdentity> {
+    let subject = iroha_core::smartcontracts::code::bound_contract_subject_from_world(
+        world,
+        contract_address,
+    )
+    .ok_or_else(|| {
+        contract_state_identity_error(format!(
+            "contract `{contract_address}` has no active canonical subject binding"
+        ))
+    })?;
+    if world.contract_subject_addresses().get(&subject) != Some(contract_address) {
+        return Err(contract_state_identity_error(format!(
+            "contract `{contract_address}` subject reverse binding is missing or inconsistent"
+        )));
+    }
+
+    let code_hash = world
+        .contract_instances()
+        .get(contract_address)
+        .copied()
+        .ok_or_else(|| {
+            contract_state_identity_error(format!(
+                "contract `{contract_address}` has no active code binding"
+            ))
+        })?;
+    let manifest = world.contract_manifests().get(&code_hash).ok_or_else(|| {
+        contract_state_identity_error(format!(
+            "contract `{contract_address}` active code has no committed manifest"
+        ))
+    })?;
+    if manifest.code_hash != Some(code_hash) {
+        return Err(contract_state_identity_error(format!(
+            "contract `{contract_address}` manifest does not commit its active code hash"
+        )));
+    }
+    let abi_hash = manifest.abi_hash.ok_or_else(|| {
+        contract_state_identity_error(format!(
+            "contract `{contract_address}` manifest does not commit an ABI hash"
+        ))
+    })?;
+
+    let mut all_entrypoints = BTreeSet::new();
+    let mut public_entrypoints = BTreeSet::new();
+    for descriptor in manifest.entrypoints.as_deref().unwrap_or_default() {
+        if !all_entrypoints.insert(descriptor.name.as_str()) {
+            return Err(contract_state_identity_error(format!(
+                "contract `{contract_address}` manifest contains duplicate entrypoint `{}`",
+                descriptor.name
+            )));
+        }
+        if matches!(
+            descriptor.kind,
+            manifest::EntryPointKind::Kotoage | manifest::EntryPointKind::View
+        ) {
+            public_entrypoints.insert(descriptor.name.clone());
+        }
+    }
+
+    Ok(ContractStateIdentity {
+        contract_subject_account: subject.to_string(),
+        code_hash_hex: hex::encode(code_hash.as_ref()),
+        abi_hash_hex: hex::encode(abi_hash.as_ref()),
+        public_entrypoints: public_entrypoints.into_iter().collect(),
+    })
 }
 
 #[cfg(feature = "app_api")]
@@ -15088,7 +15183,7 @@ pub async fn handle_get_contract_state(
         parse_contract_state_decode_mode(q.decode.as_deref()).map_err(conversion_error)?;
 
     let world = state.world_view();
-    let (resolved_contract_address, resolved_contract_alias) =
+    let (resolved_contract_address, resolved_contract_alias, contract_identity) =
         match (q.contract_address.as_deref(), q.contract_alias.as_deref()) {
             (Some(_), Some(_)) => {
                 return Err(conversion_error(
@@ -15099,7 +15194,8 @@ pub async fn handle_get_contract_state(
                 let contract_address = raw.parse().map_err(|err| {
                     conversion_error(format!("invalid contract address `{raw}`: {err}"))
                 })?;
-                (Some(contract_address), None)
+                let identity = resolve_contract_state_identity(&world, &contract_address)?;
+                (Some(contract_address), None, Some(identity))
             }
             (None, Some(raw)) => {
                 let contract_alias = raw.parse().map_err(|err| {
@@ -15112,9 +15208,10 @@ pub async fn handle_get_contract_state(
                             iroha_data_model::query::error::QueryExecutionFail::NotFound,
                         ))
                     })?;
-                (Some(contract_address), Some(contract_alias))
+                let identity = resolve_contract_state_identity(&world, &contract_address)?;
+                (Some(contract_address), Some(contract_alias), Some(identity))
             }
-            (None, None) => (None, None),
+            (None, None) => (None, None, None),
         };
     let scoped_prefix = resolved_contract_address.as_ref().map(|contract_address| {
         let scope_id = contract_address.to_string();
@@ -15176,6 +15273,18 @@ pub async fn handle_get_contract_state(
     let contract_alias_response = resolved_contract_alias
         .as_ref()
         .map(std::string::ToString::to_string);
+    let contract_subject_account_response = contract_identity
+        .as_ref()
+        .map(|identity| identity.contract_subject_account.clone());
+    let code_hash_hex_response = contract_identity
+        .as_ref()
+        .map(|identity| identity.code_hash_hex.clone());
+    let abi_hash_hex_response = contract_identity
+        .as_ref()
+        .map(|identity| identity.abi_hash_hex.clone());
+    let public_entrypoints_response = contract_identity
+        .as_ref()
+        .map_or_else(Vec::new, |identity| identity.public_entrypoints.clone());
 
     let encode_entry = |path: &str,
                         value: Option<&Vec<u8>>,
@@ -15238,6 +15347,10 @@ pub async fn handle_get_contract_state(
         return Ok(JsonBody(ContractStateResponse {
             contract_address: contract_address_response.clone(),
             contract_alias: contract_alias_response.clone(),
+            contract_subject_account: contract_subject_account_response.clone(),
+            code_hash_hex: code_hash_hex_response.clone(),
+            abi_hash_hex: abi_hash_hex_response.clone(),
+            public_entrypoints: public_entrypoints_response.clone(),
             path: Some(path.to_string()),
             paths: None,
             prefix: None,
@@ -15289,6 +15402,10 @@ pub async fn handle_get_contract_state(
         return Ok(JsonBody(ContractStateResponse {
             contract_address: contract_address_response.clone(),
             contract_alias: contract_alias_response.clone(),
+            contract_subject_account: contract_subject_account_response.clone(),
+            code_hash_hex: code_hash_hex_response.clone(),
+            abi_hash_hex: abi_hash_hex_response.clone(),
+            public_entrypoints: public_entrypoints_response.clone(),
             path: None,
             paths: Some(paths),
             prefix: None,
@@ -15367,6 +15484,10 @@ pub async fn handle_get_contract_state(
             return Ok(JsonBody(ContractStateResponse {
                 contract_address: contract_address_response.clone(),
                 contract_alias: contract_alias_response.clone(),
+                contract_subject_account: contract_subject_account_response.clone(),
+                code_hash_hex: code_hash_hex_response.clone(),
+                abi_hash_hex: abi_hash_hex_response.clone(),
+                public_entrypoints: public_entrypoints_response.clone(),
                 path: None,
                 paths: None,
                 prefix: Some(prefix_str.to_string()),
@@ -15422,6 +15543,10 @@ pub async fn handle_get_contract_state(
     Ok(JsonBody(ContractStateResponse {
         contract_address: contract_address_response,
         contract_alias: contract_alias_response,
+        contract_subject_account: contract_subject_account_response,
+        code_hash_hex: code_hash_hex_response,
+        abi_hash_hex: abi_hash_hex_response,
+        public_entrypoints: public_entrypoints_response,
         path: None,
         paths: None,
         prefix: Some(prefix_str.to_string()),
@@ -15479,6 +15604,76 @@ mod contract_state_tests {
         Name::from_str(&scoped).expect("scoped contract state path")
     }
 
+    fn entrypoint(name: &str, kind: manifest::EntryPointKind) -> manifest::EntrypointDescriptor {
+        manifest::EntrypointDescriptor {
+            name: name.to_owned(),
+            kind,
+            params: Vec::new(),
+            argument_schema: None,
+            return_type: None,
+            return_schema: None,
+            permission: None,
+            read_keys: Vec::new(),
+            write_keys: Vec::new(),
+            access_hints_complete: Some(true),
+            access_hints_skipped: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    fn contract_manifest(
+        code_hash: Option<Hash>,
+        abi_hash: Option<Hash>,
+        entrypoints: Vec<manifest::EntrypointDescriptor>,
+    ) -> manifest::ContractManifest {
+        manifest::ContractManifest {
+            seiyaku_name: Some("contract-state-test".to_owned()),
+            code_hash,
+            abi_hash,
+            compiler_fingerprint: Some("contract-state-tests".to_owned()),
+            features_bitmap: Some(0),
+            access_set_hints: None,
+            entrypoints: Some(entrypoints),
+            states: None,
+            error_codes: None,
+            kotoba: None,
+            provenance: None,
+        }
+    }
+
+    fn state_with_contract_identity(
+        world: World,
+        contract_address: &iroha_data_model::smart_contract::ContractAddress,
+        active_code_hash: Hash,
+        manifest: manifest::ContractManifest,
+    ) -> Arc<CoreState> {
+        let state = CoreState::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let header = iroha_data_model::block::BlockHeader::new(
+            nonzero_ext::nonzero!(1_u64),
+            None,
+            None,
+            None,
+            0,
+            0,
+        );
+        let mut block = state.block(header);
+        let mut transaction = block.transaction();
+        transaction
+            .world_mut_for_testing()
+            .bind_active_contract_subject_for_testing(contract_address.clone(), active_code_hash);
+        transaction
+            .world_mut_for_testing()
+            .contract_manifests_mut_for_testing()
+            .insert(active_code_hash, manifest);
+        transaction.apply();
+        block.commit().expect("commit contract identity fixture");
+        Arc::new(state)
+    }
+
     #[tokio::test]
     async fn contract_state_prefix_empty_on_blank_state() {
         let state = Arc::new(CoreState::new_for_testing(
@@ -15515,11 +15710,23 @@ mod contract_state_tests {
                 &norito::to_bytes(&"open".to_owned()).expect("encode state"),
             ),
         );
-        let state = Arc::new(CoreState::new_for_testing(
+        let code_hash = Hash::new(b"contract-state-positive-code");
+        let abi_hash = Hash::new(b"contract-state-positive-abi");
+        let state = state_with_contract_identity(
             world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+            &contract_address,
+            code_hash,
+            contract_manifest(
+                Some(code_hash),
+                Some(abi_hash),
+                vec![
+                    entrypoint("zeta", manifest::EntryPointKind::Kotoage),
+                    entrypoint("bootstrap", manifest::EntryPointKind::Hajimari),
+                    entrypoint("alpha", manifest::EntryPointKind::Kotoage),
+                    entrypoint("inspect", manifest::EntryPointKind::View),
+                ],
+            ),
+        );
         let query = ContractStateQuery {
             contract_address: Some(contract_address.to_string()),
             path: Some("market/by-id/mkt-1/state".to_owned()),
@@ -15533,6 +15740,22 @@ mod contract_state_tests {
         assert_eq!(
             response.contract_address.as_deref(),
             Some(contract_address.to_string().as_str())
+        );
+        assert_eq!(
+            response.contract_subject_account.as_deref(),
+            Some(contract_address.subject_id().to_string().as_str())
+        );
+        assert_eq!(
+            response.code_hash_hex.as_deref(),
+            Some(hex::encode(code_hash.as_ref()).as_str())
+        );
+        assert_eq!(
+            response.abi_hash_hex.as_deref(),
+            Some(hex::encode(abi_hash.as_ref()).as_str())
+        );
+        assert_eq!(
+            response.public_entrypoints,
+            vec!["alpha", "inspect", "zeta"]
         );
         assert_eq!(response.entries.len(), 1);
         assert_eq!(response.entries[0].path, "market/by-id/mkt-1/state");
@@ -15560,11 +15783,17 @@ mod contract_state_tests {
                 &norito::to_bytes(&"open".to_owned()).expect("encode state"),
             ),
         );
-        let state = Arc::new(CoreState::new_for_testing(
+        let code_hash = Hash::new(b"contract-state-prefix-code");
+        let state = state_with_contract_identity(
             world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+            &contract_address,
+            code_hash,
+            contract_manifest(
+                Some(code_hash),
+                Some(Hash::new(b"contract-state-prefix-abi")),
+                Vec::new(),
+            ),
+        );
         let query = ContractStateQuery {
             contract_address: Some(contract_address.to_string()),
             prefix: Some("market/by-id/mkt-1".to_owned()),
@@ -15584,6 +15813,94 @@ mod contract_state_tests {
             paths,
             vec!["market/by-id/mkt-1/meta", "market/by-id/mkt-1/state"]
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_contract_state_fails_closed_without_certified_identity() {
+        let contract_address: iroha_data_model::smart_contract::ContractAddress =
+            "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7"
+                .parse()
+                .expect("contract address");
+        let mut world = World::default();
+        world.smart_contract_state_mut_for_testing().insert(
+            scoped_state_key(&contract_address, "rail/status"),
+            make_tlv(
+                PointerType::NoritoBytes,
+                &norito::to_bytes(&"ready".to_owned()).expect("encode state"),
+            ),
+        );
+        let state = Arc::new(CoreState::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let query = ContractStateQuery {
+            contract_address: Some(contract_address.to_string()),
+            path: Some("rail/status".to_owned()),
+            ..Default::default()
+        };
+
+        let error = handle_get_contract_state(state, NoritoQuery(query))
+            .await
+            .expect_err("unbound state must not impersonate a certified contract");
+        assert!(matches!(
+            error,
+            Error::AppConflict {
+                code: "contract_state_identity_invalid",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn scoped_contract_state_rejects_manifest_hash_or_abi_gaps() {
+        let contract_address: iroha_data_model::smart_contract::ContractAddress =
+            "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7"
+                .parse()
+                .expect("contract address");
+        let active_code_hash = Hash::new(b"contract-state-active-code");
+        let mismatched_state = state_with_contract_identity(
+            World::default(),
+            &contract_address,
+            active_code_hash,
+            contract_manifest(
+                Some(Hash::new(b"substituted-code")),
+                Some(Hash::new(b"contract-state-abi")),
+                Vec::new(),
+            ),
+        );
+        let query = || ContractStateQuery {
+            contract_address: Some(contract_address.to_string()),
+            prefix: Some("rail".to_owned()),
+            ..Default::default()
+        };
+        let mismatch = handle_get_contract_state(mismatched_state, NoritoQuery(query()))
+            .await
+            .expect_err("manifest code substitution must fail closed");
+        assert!(matches!(
+            mismatch,
+            Error::AppConflict {
+                code: "contract_state_identity_invalid",
+                ..
+            }
+        ));
+
+        let missing_abi_state = state_with_contract_identity(
+            World::default(),
+            &contract_address,
+            active_code_hash,
+            contract_manifest(Some(active_code_hash), None, Vec::new()),
+        );
+        let missing_abi = handle_get_contract_state(missing_abi_state, NoritoQuery(query()))
+            .await
+            .expect_err("missing ABI commitment must fail closed");
+        assert!(matches!(
+            missing_abi,
+            Error::AppConflict {
+                code: "contract_state_identity_invalid",
+                ..
+            }
+        ));
     }
 
     #[test]
