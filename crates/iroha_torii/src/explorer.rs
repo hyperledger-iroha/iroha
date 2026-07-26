@@ -879,7 +879,8 @@ pub(crate) fn instruction_kind(instruction: &InstructionBox) -> ExplorerInstruct
 }
 
 fn instruction_wire_id(instruction: &InstructionBox) -> &str {
-    IsiInstruction::id(&**instruction)
+    iroha_data_model::isi::instruction_wire_id(instruction)
+        .unwrap_or_else(|| IsiInstruction::id(&**instruction))
 }
 
 fn instruction_variant_from_wire_id(wire_id: &str) -> &str {
@@ -954,9 +955,7 @@ fn instruction_encoded_hex(instruction: &InstructionBox) -> String {
 }
 
 fn instruction_framed_sha256(instruction: &InstructionBox) -> String {
-    let wire_id = IsiInstruction::id(&**instruction);
-    let payload = instruction.dyn_encode();
-    let framed = iroha_data_model::isi::frame_instruction_payload(wire_id, &payload)
+    let (_, framed) = iroha_data_model::isi::framed_instruction_payload(instruction)
         .expect("registered explorer instruction must use canonical Norito framing");
     format!("0x{}", hex::encode(Sha256::digest(framed)))
 }
@@ -983,6 +982,9 @@ fn structured_instruction_payload(
     instruction: &InstructionBox,
     kind: ExplorerInstructionKind,
 ) -> Value {
+    if let Some(payload) = claim_identifier_payload(instruction) {
+        return payload;
+    }
     if let Some(payload) = propose_sccp_route_governance_payload(instruction) {
         return payload;
     }
@@ -1008,6 +1010,22 @@ fn structured_instruction_payload(
         ExplorerInstructionKind::Custom => custom_payload(instruction),
     }
     .unwrap_or_else(|| fallback_structured_payload(instruction))
+}
+
+fn claim_identifier_payload(instruction: &InstructionBox) -> Option<Value> {
+    let claim = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::identifier::ClaimIdentifier>()?;
+    let mut value = Map::new();
+    value.insert(
+        "account".to_owned(),
+        Value::String(account_literal::display_literal(&claim.account)),
+    );
+    value.insert("receipt".to_owned(), json::to_value(&claim.receipt).ok()?);
+    Some(instruction_variant_value(
+        "ClaimIdentifier",
+        Value::Object(value),
+    ))
 }
 
 fn propose_sccp_route_governance_payload(instruction: &InstructionBox) -> Option<Value> {
@@ -2000,17 +2018,25 @@ mod tests {
         collections::BTreeSet, iter, num::NonZeroU32, str::FromStr, time::Duration as StdDuration,
     };
 
+    use iroha_crypto::{Hash, RamLfeBackend, RamLfeVerificationMode, Signature, SignatureOf};
     use iroha_data_model::{
         ChainId, Registrable, ValidationFail,
-        account::AccountDetails,
+        account::{AccountDetails, OpaqueAccountId},
         asset::{AssetDefinitionId, AssetId, definition::MintabilityTokens},
         block::{BlockHeader, builder::BlockBuilder},
         common::{Owned, Ref},
         domain::DomainId,
-        isi::{Register, Transfer},
+        identifier::{
+            IdentifierPolicyId, IdentifierResolutionReceipt, IdentifierResolutionReceiptPayload,
+        },
+        isi::{Register, Transfer, identifier::ClaimIdentifier},
         metadata::Metadata,
-        nexus::DataSpaceId,
+        nexus::{DataSpaceId, UniversalAccountId},
         nft::{NftData, NftId},
+        ram_lfe::{
+            RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload,
+            RamLfeProgramId, RamLfeReceiptAttestation,
+        },
         rwa::{RwaControlPolicy, RwaData, RwaId, RwaParentRef},
         smart_contract::ContractAddress,
         transaction::{
@@ -2025,6 +2051,59 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+
+    fn claim_identifier_receipt() -> IdentifierResolutionReceipt {
+        let program_id: RamLfeProgramId = "fi_alias_directory".parse().expect("RAM-LFE program id");
+        let opening_payload = RamLfeOutputOpeningPayload {
+            program_id: program_id.clone(),
+            input_ciphertext_hash: Hash::new(b"claim-input-ciphertext"),
+            output_ciphertext_hash: Hash::new(b"claim-output-ciphertext"),
+            parameter_digest: Hash::new(b"claim-parameters"),
+            evaluation_key_digest: Hash::new(b"claim-evaluation-keys"),
+            opened_output_hash: Hash::new(b"claim-opened-output"),
+            opened_at_ms: 1_777_777_777_001,
+            expires_at_ms: Some(1_777_777_877_000),
+        };
+        let opening_signature = SignatureOf::try_new(ALICE_KEYPAIR.private_key(), &opening_payload)
+            .expect("sign output-opening fixture");
+        let payload = IdentifierResolutionReceiptPayload {
+            policy_id: "phone#fi_directory"
+                .parse::<IdentifierPolicyId>()
+                .expect("identifier policy id"),
+            execution: RamLfeExecutionReceiptPayload {
+                program_id,
+                program_digest: Hash::new(b"claim-program"),
+                backend: RamLfeBackend::BfvProgrammedSha3_256V1,
+                verification_mode: RamLfeVerificationMode::Signed,
+                input_ciphertext_hash: Hash::new(b"claim-input-ciphertext"),
+                output_ciphertext_hash: Hash::new(b"claim-output-ciphertext"),
+                parameter_digest: Hash::new(b"claim-parameters"),
+                evaluation_key_digest: Hash::new(b"claim-evaluation-keys"),
+                output_hash: Hash::new(b"claim-output"),
+                associated_data_hash: Hash::new(b"claim-associated-data"),
+                executed_at_ms: 1_777_777_777_000,
+                expires_at_ms: Some(1_777_777_877_000),
+            },
+            opening: RamLfeOutputOpening {
+                payload: opening_payload,
+                signature: Signature::try_from_bytes(opening_signature.payload())
+                    .expect("checked output-opening signature"),
+            },
+            opaque_id: OpaqueAccountId::from_hash(Hash::new(b"claim-opaque-id")),
+            receipt_hash: Hash::new(b"claim-receipt"),
+            uaid: UniversalAccountId::from_hash(Hash::new(b"claim-uaid")),
+            account_id: BOB_ID.clone(),
+        };
+        let receipt_signature = SignatureOf::try_new(ALICE_KEYPAIR.private_key(), &payload)
+            .expect("sign identifier receipt fixture");
+        IdentifierResolutionReceipt {
+            payload,
+            attestation: RamLfeReceiptAttestation::Signed(
+                Signature::try_from_bytes(receipt_signature.payload())
+                    .expect("checked receipt signature"),
+            ),
+        }
+    }
 
     #[test]
     fn instruction_kind_filter_accepts_kagemusha_camelcase_and_snake_case() {
@@ -2944,6 +3023,74 @@ mod tests {
                 assert!(payload.get("args").is_some());
             }
             _ => panic!("custom payload should be a structured object"),
+        }
+    }
+
+    #[test]
+    fn claim_identifier_projection_exposes_exact_full_typed_receipt() {
+        let receipt = claim_identifier_receipt();
+        let expected_receipt =
+            json::to_value(&receipt).expect("identifier receipt should serialize");
+        let instruction: InstructionBox = ClaimIdentifier {
+            account: BOB_ID.clone(),
+            receipt,
+        }
+        .into();
+        let kind = instruction_kind(&instruction);
+        assert_eq!(kind, ExplorerInstructionKind::Custom);
+
+        let dto = instruction_box_dto(&instruction, kind);
+        let Value::Object(root) = dto.json else {
+            panic!("instruction JSON should be an object");
+        };
+        assert_eq!(
+            root.get("wire_id").and_then(Value::as_str),
+            Some("identity::ClaimIdentifier")
+        );
+        let payload = root
+            .get("payload")
+            .and_then(Value::as_object)
+            .expect("typed ClaimIdentifier payload");
+        assert_eq!(
+            payload.get("variant").and_then(Value::as_str),
+            Some("ClaimIdentifier")
+        );
+        let value = payload
+            .get("value")
+            .and_then(Value::as_object)
+            .expect("typed ClaimIdentifier value");
+        assert_eq!(
+            value.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["account".to_owned(), "receipt".to_owned()])
+        );
+        let expected_account = account_literal::display_literal(&BOB_ID);
+        assert_eq!(
+            value.get("account").and_then(Value::as_str),
+            Some(expected_account.as_str())
+        );
+        assert_eq!(value.get("receipt"), Some(&expected_receipt));
+        assert!(
+            !value.contains_key("wire_id") && !value.contains_key("encoded"),
+            "the typed value must never degrade to the opaque fallback"
+        );
+        let receipt_payload = value
+            .get("receipt")
+            .and_then(|receipt| receipt.get("payload"))
+            .and_then(Value::as_object)
+            .expect("full receipt payload");
+        for field in [
+            "policy_id",
+            "execution",
+            "opening",
+            "opaque_id",
+            "receipt_hash",
+            "uaid",
+            "account_id",
+        ] {
+            assert!(
+                receipt_payload.contains_key(field),
+                "typed receipt is missing {field}"
+            );
         }
     }
 

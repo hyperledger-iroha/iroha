@@ -4,6 +4,8 @@
 pub mod account;
 mod account_admission;
 pub mod asset;
+/// Exact bounded asset-transfer capability handlers.
+pub mod asset_transfer_capability;
 pub mod block;
 /// Content lane instruction handlers.
 pub mod content;
@@ -165,6 +167,10 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::SetAssetTransferFreeze>,
     dispatch_instruction::<iroha_data_model::isi::SetAssetTransferBlacklist>,
     dispatch_instruction::<iroha_data_model::isi::SetAssetTransferControl>,
+    dispatch_instruction::<iroha_data_model::isi::SetAssetHoldingLimit>,
+    dispatch_instruction::<iroha_data_model::isi::RegisterAssetTransferCapabilityV1>,
+    dispatch_instruction::<iroha_data_model::isi::RevokeAssetTransferCapabilityV1>,
+    dispatch_instruction::<iroha_data_model::isi::ExecuteAssetTransferCapabilityV1>,
     dispatch_instruction::<iroha_data_model::isi::repo::RepoInstructionBox>,
     dispatch_instruction::<iroha_data_model::isi::repo::RepoIsi>,
     dispatch_instruction::<iroha_data_model::isi::repo::ReverseRepoIsi>,
@@ -299,6 +305,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::escrow::OpenEscrowDispute>,
     dispatch_instruction::<iroha_data_model::isi::escrow::ResolveEscrowDispute>,
     dispatch_instruction::<iroha_data_model::isi::escrow::OpenAssetLock>,
+    dispatch_instruction::<iroha_data_model::isi::escrow::AttestAssetLockCondition>,
     dispatch_instruction::<iroha_data_model::isi::escrow::DrawdownAssetLock>,
     dispatch_instruction::<iroha_data_model::isi::escrow::CancelAssetLock>,
     dispatch_instruction::<iroha_data_model::isi::escrow::ExpireAssetLock>,

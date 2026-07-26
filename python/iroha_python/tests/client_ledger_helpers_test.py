@@ -738,6 +738,81 @@ def test_get_asset_definition_returns_none_for_missing_definition() -> None:
     assert client.get_asset_definition("ds#wonderland.is") is None
 
 
+def test_resolve_asset_definition_id_resolves_friendly_alias() -> None:
+    canonical = "6pEP9RjNoZ7beWkT3pLfKoM1dyfi"
+    session = FakeSession(
+        [
+            response(
+                200,
+                {
+                    "id": canonical,
+                    "asset_alias": "ds#is",
+                    "metadata": {},
+                },
+            )
+        ]
+    )
+    client = ToriiClient("http://torii.example", session=session, max_retries=0)
+
+    assert client.resolve_asset_definition_id("ds#is") == canonical
+    assert session.calls[0]["path"] == "/v1/assets/definitions/ds%23is"
+
+
+def test_resolve_asset_definition_id_does_not_fetch_canonical_id() -> None:
+    canonical = "6pEP9RjNoZ7beWkT3pLfKoM1dyfi"
+    session = FakeSession([])
+    client = ToriiClient("http://torii.example", session=session, max_retries=0)
+
+    assert client.resolve_asset_definition_id(canonical) == canonical
+    assert session.calls == []
+
+
+def test_transfer_batch_resolves_alias_before_signing_native_instruction() -> None:
+    canonical = "6pEP9RjNoZ7beWkT3pLfKoM1dyfi"
+    source = account_address(0x45)
+    destination = account_address(0x46)
+    session = FakeSession(
+        [
+            response(
+                200,
+                {
+                    "id": canonical,
+                    "asset_alias": "ds#is",
+                    "metadata": {},
+                },
+            )
+        ]
+    )
+    client = ToriiClient("http://torii.example", session=session, max_retries=0)
+    captured: dict[str, object] = {}
+
+    def fake_submit(draft: object, **kwargs: object) -> dict[str, object]:
+        captured["draft"] = draft
+        captured["kwargs"] = kwargs
+        return {"hash": "batch"}
+
+    client._submit_transaction_draft_result = fake_submit  # type: ignore[method-assign]
+
+    result = client.transfer_asset_batch_and_wait(
+        chain_id="chain",
+        authority=source,
+        fee_payment=FEE_PAYMENT,
+        private_key_hex="11" * 32,
+        asset_definition_id="ds#is",
+        source_account=source,
+        payments=[{"id": "leg-1", "to": destination, "amount": "7"}],
+        mode="Independent",
+        wait=False,
+    )
+
+    draft = captured["draft"]
+    assert result == {"hash": "batch"}
+    assert draft.instructions[0].to_wire_json()["payload"]["entries"][0][
+        "asset_definition"
+    ] == canonical
+    assert session.calls[0]["path"] == "/v1/assets/definitions/ds%23is"
+
+
 def test_data_model_validation_uses_typed_node_capabilities() -> None:
     session = FakeSession(
         [response(200, {"abi_version": 1, "data_model_version": DATA_MODEL_VERSION})]

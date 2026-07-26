@@ -1854,6 +1854,152 @@ def test_identifier_resolution_receipt_matches_shared_vectors() -> None:
             ), negative["name"]
 
 
+def test_identifier_client_methods_use_exact_native_routes_and_shapes() -> None:
+    fixture = json.loads(
+        (
+            PACKAGE_ROOT.parent
+            / "fixtures/soracloud/identifier_receipt_vectors_v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    receipt = fixture["receipt"]
+    payload = receipt["payload"]
+    policy = {
+        "policy_id": payload["policy_id"],
+        "program_id": payload["execution"]["program_id"],
+        "owner": payload["account_id"],
+        "active": True,
+        "normalization": "phone_e164",
+        "resolver_public_key": fixture["resolver_public_key"],
+        "output_opening_public_key": fixture["resolver_public_key"],
+        "backend": payload["execution"]["backend"],
+    }
+    session = RecordingSession()
+    client = ToriiClient("https://torii.example", session=session)
+
+    session.queue(StubResponse(payload={"total": 1, "items": [policy]}))
+    assert client.get_identifier_policy(payload["policy_id"]) == policy
+    assert session.calls[-1]["url"].endswith("/v1/identifier-policies")
+
+    session.queue(StubResponse(payload=receipt))
+    resolved = client.resolve_identifier(
+        payload["policy_id"],
+        "01aa",
+        payload["opening"],
+    )
+    assert resolved == receipt
+    assert session.calls[-1]["url"].endswith("/v1/identifiers/resolve")
+
+    session.queue(StubResponse(payload=receipt))
+    issued = client.issue_identifier_claim_receipt(
+        payload["account_id"],
+        payload["policy_id"],
+        "01aa",
+        payload["opening"],
+    )
+    assert issued == receipt
+    assert "/identifiers/claim-receipt" in session.calls[-1]["url"]
+
+    claim = {
+        "policy_id": payload["policy_id"],
+        "opaque_id": payload["opaque_id"],
+        "receipt_hash": payload["receipt_hash"],
+        "uaid": payload["uaid"],
+        "account_id": payload["account_id"],
+        "verified_at_ms": payload["execution"]["executed_at_ms"],
+        "expires_at_ms": payload["execution"]["expires_at_ms"],
+    }
+    session.queue(StubResponse(payload=claim))
+    assert client.get_identifier_claim_by_receipt(payload["receipt_hash"]) == claim
+    assert session.calls[-1]["url"].endswith(
+        f"/v1/identifiers/receipts/{payload['receipt_hash']}"
+    )
+
+
+def test_ram_lfe_policy_client_authenticates_exact_public_commitment() -> None:
+    policy = {
+        "program_id": "phone_identifier_v1",
+        "owner": CANONICAL_OWNER,
+        "active": False,
+        "resolver_public_key": "ed0120" + "11" * 32,
+        "output_opening_public_key": "ed0120" + "22" * 32,
+        "backend": "bfv-programmed-sha3-256-v1",
+        "verification_mode": "signed",
+        "policy_hash": "ab" * 32,
+        "commitment_public_parameters": "00A1FF",
+    }
+    session = RecordingSession()
+    client = ToriiClient("https://torii.example", session=session)
+
+    session.queue(StubResponse(payload={"total": 1, "items": [policy]}))
+    assert client.get_ram_lfe_program_policy(policy["program_id"]) == policy
+    assert session.calls[-1]["url"].endswith("/v1/ram-lfe/program-policies")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("policy_hash", "AB" * 32, "64 lowercase hex"),
+        ("policy_hash", "ab" * 31, "64 lowercase hex"),
+        ("commitment_public_parameters", "00a1FF", "uppercase hex"),
+        ("commitment_public_parameters", "0", "uppercase hex"),
+    ],
+)
+def test_ram_lfe_policy_client_rejects_noncanonical_commitment_projection(
+    field: str, value: str, match: str
+) -> None:
+    policy = {
+        "program_id": "phone_identifier_v1",
+        "owner": CANONICAL_OWNER,
+        "active": False,
+        "resolver_public_key": "ed0120" + "11" * 32,
+        "output_opening_public_key": "ed0120" + "22" * 32,
+        "backend": "bfv-programmed-sha3-256-v1",
+        "verification_mode": "signed",
+        "policy_hash": "ab" * 32,
+        "commitment_public_parameters": "00A1FF",
+    }
+    policy[field] = value
+    session = RecordingSession()
+    session.queue(StubResponse(payload={"total": 1, "items": [policy]}))
+
+    with pytest.raises(ValueError, match=match):
+        ToriiClient(
+            "https://torii.example", session=session
+        ).list_ram_lfe_program_policies()
+
+
+def test_identifier_client_rejects_extensions_and_receipt_rebinding() -> None:
+    fixture = json.loads(
+        (
+            PACKAGE_ROOT.parent
+            / "fixtures/soracloud/identifier_receipt_vectors_v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    receipt = fixture["receipt"]
+    payload = receipt["payload"]
+    session = RecordingSession()
+    client = ToriiClient("https://torii.example", session=session)
+
+    extended = copy.deepcopy(receipt)
+    extended["middleware_authority"] = payload["account_id"]
+    session.queue(StubResponse(payload=extended))
+    with pytest.raises(ValueError, match="unknown fields"):
+        client.resolve_identifier(
+            payload["policy_id"], "01aa", payload["opening"]
+        )
+
+    rebound = copy.deepcopy(receipt)
+    rebound["payload"]["account_id"] = CANONICAL_OWNER
+    session.queue(StubResponse(payload=rebound))
+    with pytest.raises(ValueError, match="does not match requested account"):
+        client.issue_identifier_claim_receipt(
+            payload["account_id"],
+            payload["policy_id"],
+            "01aa",
+            payload["opening"],
+        )
+
+
 def test_vpn_session_accepts_exact_lowercase_664_byte_helper_ticket() -> None:
     parsed = ToriiClient._parse_vpn_session(
         _vpn_session_payload(),

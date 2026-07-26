@@ -188,6 +188,33 @@ def test_asset_holders_envelope_omits_canonical_i105() -> None:
     assert "canonical_i105" not in payload
 
 
+def test_asset_holders_envelope_preserves_native_aggregate_spec() -> None:
+    aggregate = {
+        "group_by": [],
+        "metrics": [
+            {
+                "alias": "wallet_count",
+                "fn": "distinct_count",
+                "field": "account_id",
+            }
+        ],
+    }
+
+    payload = asset_holders_query_envelope(
+        aggregate=aggregate,
+        limit=1,
+        count_mode="exact",
+    )
+
+    assert payload["aggregate"] == aggregate
+    assert payload["pagination"] == {"offset": 0, "limit": 1}
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        asset_holders_query_envelope(
+            select=["account_id"],
+            aggregate=aggregate,
+        )
+
+
 def test_query_envelope_normalizes_string_and_object_select_entries() -> None:
     payload = QueryEnvelope(
         select=[" id ", {"metadata": {"amount": True}}],

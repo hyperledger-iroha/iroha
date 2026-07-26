@@ -361,6 +361,21 @@ fn instruction_box_is_hintable(instr: &InstructionBox) -> bool {
             return true;
         }
     }
+    {
+        use iroha_data_model::isi::asset_transfer_capability as DMCapability;
+        if any
+            .downcast_ref::<DMCapability::RegisterAssetTransferCapabilityV1>()
+            .is_some()
+            || any
+                .downcast_ref::<DMCapability::RevokeAssetTransferCapabilityV1>()
+                .is_some()
+            || any
+                .downcast_ref::<DMCapability::ExecuteAssetTransferCapabilityV1>()
+                .is_some()
+        {
+            return true;
+        }
+    }
 
     false
 }

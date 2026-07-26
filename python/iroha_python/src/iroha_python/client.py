@@ -10751,6 +10751,57 @@ class ToriiClient(_BaseToriiClient):
         payload = envelope.signed_transaction_versioned
         return self.submit_transaction(bytes(payload))
 
+    def get_asset_escrow(
+        self,
+        *,
+        escrow_id: str,
+        authority: str,
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+    ) -> Mapping[str, Any]:
+        """Execute ``FindAssetEscrowById`` and return its complete native record."""
+
+        if (private_key is None) == (private_key_hex is None):
+            raise ValueError("provide exactly one of private_key or private_key_hex")
+        if private_key_hex is not None:
+            try:
+                signing_key = bytes.fromhex(private_key_hex)
+            except ValueError as error:
+                raise ValueError("private_key_hex must be valid hexadecimal") from error
+        else:
+            signing_key = bytes(private_key or b"")
+        from .crypto import build_find_asset_escrow_query
+
+        request = build_find_asset_escrow_query(
+            self._native_transaction_account_id(authority, "authority"),
+            signing_key,
+            _require_exact_non_empty_string(escrow_id, "escrow_id"),
+        )
+        response = self._request(
+            "POST",
+            "/query",
+            data=request,
+            headers={
+                "Content-Type": "application/x-norito",
+                "Accept": "application/json",
+            },
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if not isinstance(payload, Mapping):
+            raise RuntimeError("unexpected native escrow query response")
+        outer = payload.get("content") if payload.get("kind") == "Singular" else None
+        if not isinstance(outer, Mapping):
+            raise RuntimeError("native escrow query did not return a singular result")
+        record = (
+            outer.get("content")
+            if outer.get("kind") == "AssetEscrowRecord"
+            else None
+        )
+        if not isinstance(record, Mapping):
+            raise RuntimeError("native escrow query did not return an asset escrow record")
+        return dict(record)
+
     def submit_transaction_draft(
         self,
         draft: "TransactionDraft",
@@ -14206,6 +14257,7 @@ class ToriiClient(_BaseToriiClient):
         *,
         private_key: Optional[bytes] = None,
         private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
         wait: bool = True,
         interval: float = 1.0,
         timeout: Optional[float] = 30.0,
@@ -14216,13 +14268,28 @@ class ToriiClient(_BaseToriiClient):
         on_status: Optional[Callable[[Optional[str], Any, int], None]] = None,
         **sign_overrides: Any,
     ) -> Mapping[str, Any]:
-        envelope = self._sign_transaction_draft(
-            draft,
-            private_key=private_key,
-            private_key_hex=private_key_hex,
-            instructions=None,
-            **sign_overrides,
-        )
+        fee_quote: Optional[Mapping[str, Any]] = None
+        if auto_fee_quote:
+            if (private_key is None) == (private_key_hex is None):
+                raise ValueError("automatic fee quoting requires exactly one private key")
+            if private_key_hex is not None:
+                try:
+                    quote_key = bytes.fromhex(private_key_hex)
+                except ValueError as error:
+                    raise ValueError(
+                        "private_key_hex must be valid hexadecimal"
+                    ) from error
+            else:
+                quote_key = bytes(private_key or b"")
+            envelope, fee_quote = draft.quote_and_sign(self, quote_key)
+        else:
+            envelope = self._sign_transaction_draft(
+                draft,
+                private_key=private_key,
+                private_key_hex=private_key_hex,
+                instructions=None,
+                **sign_overrides,
+            )
         hash_hex = self._envelope_hash_hex(envelope)
         try:
             status = self.submit_transaction_envelope(envelope)
@@ -14239,6 +14306,8 @@ class ToriiClient(_BaseToriiClient):
             "hash": hash_hex,
             "submission": status,
         }
+        if fee_quote is not None:
+            result["fee_quote"] = fee_quote
         if wait:
             result["terminal"] = self.wait_for_transaction_status(
                 hash_hex,
@@ -14333,6 +14402,7 @@ class ToriiClient(_BaseToriiClient):
         fee_payment: Mapping[str, Any],
         private_key: Optional[bytes] = None,
         private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
         account_id: str,
         account_metadata: Optional[Mapping[str, Any]] = None,
         transaction_metadata: Optional[Mapping[str, Any]] = None,
@@ -14348,6 +14418,7 @@ class ToriiClient(_BaseToriiClient):
             fee_payment=fee_payment,
             private_key=private_key,
             private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
             accounts=[account_id],
             account_metadata={account_id: account_metadata or {}},
             transaction_metadata=transaction_metadata,
@@ -14364,6 +14435,7 @@ class ToriiClient(_BaseToriiClient):
         fee_payment: Mapping[str, Any],
         private_key: Optional[bytes] = None,
         private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
         accounts: Iterable[str],
         account_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
         transaction_metadata: Optional[Mapping[str, Any]] = None,
@@ -14400,6 +14472,7 @@ class ToriiClient(_BaseToriiClient):
             draft,
             private_key=private_key,
             private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
             wait=wait,
             timeout=timeout,
             interval=interval,
@@ -14679,6 +14752,7 @@ class ToriiClient(_BaseToriiClient):
         fee_payment: Mapping[str, Any],
         private_key: Optional[bytes] = None,
         private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
         asset_id: str,
         quantity: QuantityLike,
         destination: str,
@@ -14704,6 +14778,7 @@ class ToriiClient(_BaseToriiClient):
             draft,
             private_key=private_key,
             private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
             wait=wait,
             timeout=timeout,
             interval=interval,
@@ -14714,6 +14789,102 @@ class ToriiClient(_BaseToriiClient):
 
         return self.transfer_asset_quantity_and_wait(**kwargs)
 
+    def transfer_asset_batch_and_wait(
+        self,
+        *,
+        chain_id: str,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
+        asset_definition_id: str,
+        source_account: str,
+        payments: Sequence[Mapping[str, Any]],
+        mode: str = "Independent",
+        transaction_metadata: Optional[Mapping[str, Any]] = None,
+        wait: bool = True,
+        timeout: Optional[float] = 30.0,
+        interval: float = 1.0,
+    ) -> Mapping[str, Any]:
+        """Submit exactly one native batch-transfer instruction.
+
+        In ``Independent`` mode, valid legs commit and rejected legs remain
+        queryable as per-leg outcome events in the same transaction.
+        """
+
+        draft = self._transaction_draft(
+            chain_id=chain_id,
+            authority=authority,
+            fee_payment=fee_payment,
+            metadata=transaction_metadata,
+        )
+        normalized_payments: List[Dict[str, Any]] = []
+        for index, payment in enumerate(payments):
+            if not isinstance(payment, Mapping):
+                raise TypeError(f"payments[{index}] must be a mapping")
+            normalized = dict(payment)
+            if "to" in normalized:
+                normalized["to"] = self._native_transaction_account_id(
+                    normalized["to"], f"payments[{index}].to"
+                )
+            normalized_payments.append(normalized)
+        draft.transfer_asset_batch(
+            self._native_transaction_account_id(source_account, "source_account"),
+            self.resolve_asset_definition_id(asset_definition_id),
+            normalized_payments,
+            mode=mode,
+        )
+        return self._submit_transaction_draft_result(
+            draft,
+            private_key=private_key,
+            private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+        )
+
+    def set_asset_holding_limit_and_wait(
+        self,
+        *,
+        chain_id: str,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
+        account_id: str,
+        asset_definition_id: str,
+        holding_limit: Optional[QuantityLike],
+        transaction_metadata: Optional[Mapping[str, Any]] = None,
+        wait: bool = True,
+        timeout: Optional[float] = 30.0,
+        interval: float = 1.0,
+    ) -> Mapping[str, Any]:
+        """Set or clear one native account holding limit and wait for commit."""
+
+        draft = self._transaction_draft(
+            chain_id=chain_id,
+            authority=authority,
+            fee_payment=fee_payment,
+            metadata=transaction_metadata,
+        )
+        draft.set_asset_holding_limit(
+            self._native_transaction_account_id(account_id, "account_id"),
+            self.resolve_asset_definition_id(asset_definition_id),
+            holding_limit,
+        )
+        return self._submit_transaction_draft_result(
+            draft,
+            private_key=private_key,
+            private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+        )
+
     def open_asset_lock_and_wait(
         self,
         *,
@@ -14722,6 +14893,7 @@ class ToriiClient(_BaseToriiClient):
         fee_payment: Mapping[str, Any],
         private_key: Optional[bytes] = None,
         private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
         escrow_id: str,
         asset_definition_id: str,
         destination: str,
@@ -14744,7 +14916,7 @@ class ToriiClient(_BaseToriiClient):
         )
         draft.open_asset_lock(
             escrow_id,
-            asset_definition_id,
+            self.resolve_asset_definition_id(asset_definition_id),
             self._native_transaction_account_id(destination, "destination"),
             amount,
             release_authority=(
@@ -14762,10 +14934,119 @@ class ToriiClient(_BaseToriiClient):
             draft,
             private_key=private_key,
             private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
             wait=wait,
             timeout=timeout,
             interval=interval,
         )
+
+    def open_conditional_escrow_and_wait(
+        self,
+        *,
+        chain_id: str,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
+        escrow_id: str,
+        asset_definition_id: str,
+        amount: QuantityLike,
+        beneficiary: str,
+        conditions: Sequence[Mapping[str, Any]],
+        release_policy: str = "AllConditions",
+        expires_at_ms: Optional[int] = None,
+        evidence_hashes: Optional[Sequence[Any]] = None,
+        transaction_metadata: Optional[Mapping[str, Any]] = None,
+        wait: bool = True,
+        timeout: Optional[float] = 30.0,
+        interval: float = 1.0,
+    ) -> Mapping[str, Any]:
+        """Open a queryable native escrow with ledger-enforced conditions."""
+
+        if release_policy != "AllConditions":
+            raise ValueError("release_policy must be AllConditions")
+        normalized_conditions: List[Dict[str, Any]] = []
+        for index, condition in enumerate(conditions):
+            if not isinstance(condition, Mapping):
+                raise TypeError(f"conditions[{index}] must be a mapping")
+            normalized = dict(condition)
+            if normalized.get("kind") == "oracle" and "attestor" in normalized:
+                normalized["attestor"] = self._native_transaction_account_id(
+                    normalized["attestor"], f"conditions[{index}].attestor"
+                )
+            normalized_conditions.append(normalized)
+        draft = self._transaction_draft(
+            chain_id=chain_id,
+            authority=authority,
+            fee_payment=fee_payment,
+            metadata=transaction_metadata,
+        )
+        draft.open_conditional_asset_lock(
+            escrow_id,
+            self.resolve_asset_definition_id(asset_definition_id),
+            self._native_transaction_account_id(beneficiary, "beneficiary"),
+            amount,
+            normalized_conditions,
+            expires_at_ms=expires_at_ms,
+            evidence_hashes=evidence_hashes,
+        )
+        return self._submit_transaction_draft_result(
+            draft,
+            private_key=private_key,
+            private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+        )
+
+    def attest_escrow_condition_and_wait(
+        self,
+        *,
+        chain_id: str,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        private_key: Optional[bytes] = None,
+        private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
+        escrow_id: str,
+        claim: str,
+        value: Any,
+        evidence_digest: Optional[Any] = None,
+        transaction_metadata: Optional[Mapping[str, Any]] = None,
+        wait: bool = True,
+        timeout: Optional[float] = 30.0,
+        interval: float = 1.0,
+    ) -> Mapping[str, Any]:
+        """Attest one escrow condition; the final passing claim releases funds."""
+
+        draft = self._transaction_draft(
+            chain_id=chain_id,
+            authority=authority,
+            fee_payment=fee_payment,
+            metadata=transaction_metadata,
+        )
+        draft.attest_asset_lock_condition(
+            escrow_id,
+            claim,
+            value,
+            evidence_hash=evidence_digest,
+        )
+        return self._submit_transaction_draft_result(
+            draft,
+            private_key=private_key,
+            private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
+            wait=wait,
+            timeout=timeout,
+            interval=interval,
+        )
+
+    def expire_conditional_escrow_and_wait(self, **kwargs: Any) -> Mapping[str, Any]:
+        """Expire a conditional escrow and return custody to its opener."""
+
+        return self.expire_asset_lock_and_wait(**kwargs)
 
     def drawdown_asset_lock_and_wait(
         self,
@@ -14842,6 +15123,7 @@ class ToriiClient(_BaseToriiClient):
         fee_payment: Mapping[str, Any],
         private_key: Optional[bytes] = None,
         private_key_hex: Optional[str] = None,
+        auto_fee_quote: bool = False,
         escrow_id: str,
         transaction_metadata: Optional[Mapping[str, Any]] = None,
         wait: bool = True,
@@ -14861,6 +15143,7 @@ class ToriiClient(_BaseToriiClient):
             draft,
             private_key=private_key,
             private_key_hex=private_key_hex,
+            auto_fee_quote=auto_fee_quote,
             wait=wait,
             timeout=timeout,
             interval=interval,
@@ -15764,6 +16047,35 @@ class ToriiClient(_BaseToriiClient):
             raise RuntimeError("asset definition endpoint returned non-object payload")
         return payload
 
+    def resolve_asset_definition_id(self, selector: str) -> str:
+        """Resolve an asset alias such as ``ds#is`` to its canonical native ID.
+
+        Native instructions commit the opaque Base58 asset-definition ID. Torii
+        REST selectors also accept the human-facing on-chain alias, so SDK
+        transaction helpers resolve aliases before signing rather than asking
+        application code to copy opaque identifiers.
+        """
+
+        literal = _require_exact_non_empty_string(
+            selector,
+            "asset_definition_selector",
+        )
+        if "#" not in literal:
+            return literal
+        record = self.get_asset_definition(literal)
+        if record is None:
+            raise ValueError(f"asset definition alias `{literal}` was not found")
+        canonical = record.get("id")
+        if not isinstance(canonical, str) or not canonical:
+            raise RuntimeError(
+                "asset definition response is missing canonical string `id`"
+            )
+        if canonical != canonical.strip() or "#" in canonical:
+            raise RuntimeError(
+                "asset definition response returned a non-canonical native `id`"
+            )
+        return canonical
+
     def asset_definition_exists(self, asset_definition_id: str) -> bool:
         """Return whether Torii can resolve the asset definition."""
 
@@ -16585,6 +16897,7 @@ class ToriiClient(_BaseToriiClient):
         fetch_size: Optional[int] = None,
         count_mode: Optional[str] = None,
         query_name: Optional[str] = None,
+        aggregate: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """POST `/v1/assets/{definition}/holders/query` with a structured envelope."""
 
@@ -16597,6 +16910,7 @@ class ToriiClient(_BaseToriiClient):
             fetch_size=fetch_size,
             count_mode=count_mode,
             query_name=query_name,
+            aggregate=aggregate,
         )
         response = self._request(
             "POST",

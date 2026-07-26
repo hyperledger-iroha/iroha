@@ -76,6 +76,7 @@ class QueryEnvelope:
     count_mode: Optional[str] = None
     query_name: Optional[str] = None
     select: Optional[Iterable[SelectEntry]] = None
+    aggregate: Optional[Mapping[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -93,8 +94,14 @@ class QueryEnvelope:
         if query_name is not None:
             payload["query"] = query_name
         select = _normalize_select(self.select)
+        if select is not None and self.aggregate is not None:
+            raise ValueError("select and aggregate are mutually exclusive")
         if select is not None:
             payload["select"] = select
+        if self.aggregate is not None:
+            if not isinstance(self.aggregate, Mapping):
+                raise TypeError("aggregate must be a mapping")
+            payload["aggregate"] = dict(self.aggregate)
         return payload
 
 
@@ -121,6 +128,7 @@ def account_query_envelope(
         select=select,
     )
     return envelope.to_dict()
+
 
 def asset_definitions_query_envelope(
     *,
@@ -182,6 +190,7 @@ def asset_holders_query_envelope(
     count_mode: Optional[str] = None,
     query_name: Optional[str] = None,
     select: Optional[Iterable[SelectEntry]] = None,
+    aggregate: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build an envelope for POST `/v1/assets/{definition}/holders/query`."""
 
@@ -193,6 +202,7 @@ def asset_holders_query_envelope(
         count_mode=count_mode,
         query_name=query_name,
         select=select,
+        aggregate=aggregate,
     )
     return envelope.to_dict()
 

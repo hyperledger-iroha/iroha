@@ -34,6 +34,8 @@ pub enum EscrowEvent {
     PaymentSent(AssetEscrowRecord),
     /// Seller released funds to the buyer.
     Released(AssetEscrowRecord),
+    /// Oracle condition was attested; the record may also be automatically released.
+    Attested(AssetEscrowAttested),
     /// Escrow cancelled and refunded to the seller.
     Cancelled(AssetEscrowRecord),
     /// Generic lock expired and refunded remaining custody.
@@ -56,9 +58,27 @@ impl EscrowEvent {
             | Self::Cancelled(escrow)
             | Self::Expired(escrow) => escrow,
             Self::Disputed(payload) => &payload.escrow,
+            Self::Attested(payload) => &payload.escrow,
             Self::Resolved(payload) => &payload.escrow,
         }
     }
+}
+
+/// Native conditional-lock attestation event.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
+#[cfg_attr(
+    feature = "json",
+    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+)]
+pub struct AssetEscrowAttested {
+    /// Escrow record after applying the attestation.
+    pub escrow: AssetEscrowRecord,
+    /// Exact condition identifier that was satisfied.
+    pub condition_id: String,
+    /// Account that supplied the attestation.
+    pub attestor: AccountId,
+    /// Whether this attestation also released the escrow.
+    pub automatically_released: bool,
 }
 
 /// Dispute opening event.
@@ -95,6 +115,8 @@ pub struct AssetEscrowResolved {
 
 /// Prelude exports for native escrow events.
 pub mod prelude {
-    pub use super::{AssetEscrowDisputed, AssetEscrowResolved, EscrowEvent, EscrowEventSet};
+    pub use super::{
+        AssetEscrowAttested, AssetEscrowDisputed, AssetEscrowResolved, EscrowEvent, EscrowEventSet,
+    };
     pub use crate::escrow::{AssetEscrowRecord, EscrowId};
 }
