@@ -665,8 +665,12 @@ pub fn fetch_bound_contract_subject(
 }
 
 /// Resolve a validated active contract authority directly from a world-state view.
+///
+/// This variant is intended for callers that already hold a coherent immutable
+/// world snapshot and must avoid resolving related contract identity fields
+/// from different state views.
 #[must_use]
-pub(crate) fn bound_contract_subject_from_world(
+pub fn bound_contract_subject_from_world(
     world: &impl WorldReadOnly,
     contract_address: &ContractAddress,
 ) -> Option<AccountId> {
