@@ -34,7 +34,7 @@ use iroha_crypto::{
 };
 use iroha_data_model::{
     account::{
-        Account,
+        Account, OpaqueAccountId,
         address::{AccountAddress, AccountAddressError},
     },
     asset::{
@@ -54,10 +54,19 @@ use iroha_data_model::{
     domain::prelude::{Domain, DomainId},
     escrow::EscrowId,
     events::time::{ExecutionTime, Schedule as TimeSchedule, TimeEventFilter},
+    identifier::{
+        IdentifierNormalization, IdentifierPolicy, IdentifierPolicyId, IdentifierResolutionReceipt,
+    },
     isi::{
-        Burn, ExecuteTrigger, Grant, InstructionBox, Mint, Register, RemoveKeyValue, Revoke,
-        SetKeyValue, SetParameter, Transfer, Unregister,
+        Burn, ExecuteTrigger, Grant, Instruction as _, InstructionBox, Mint, Register,
+        RemoveKeyValue, Revoke, SetKeyValue, SetParameter, Transfer, Unregister,
         escrow::{CancelAssetLock, DrawdownAssetLock, ExpireAssetLock, OpenAssetLock},
+        identifier::{
+            ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,
+        },
+        ram_lfe::{
+            ActivateRamLfeProgramPolicy, DeactivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy,
+        },
         repo::{RepoIsi, RepoMarginCallIsi, ReverseRepoIsi},
         settlement::{
             DvpIsi, PvpIsi, SettlementAtomicity, SettlementExecutionOrder, SettlementId,
@@ -83,6 +92,7 @@ use iroha_data_model::{
     permission::Permission,
     prelude::{AccountId, ChainId},
     proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyBox, VerifyingKeyId},
+    ram_lfe::{RamLfeProgramId, RamLfeProgramPolicy},
     repo::prelude::{RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
     rwa::{NewRwa, RwaControlPolicy, RwaId, RwaParentRef},
     smart_contract::{ContractAddress, ContractAlias},
@@ -421,6 +431,45 @@ fn require_non_blank_unpadded(value: &str, field: &str) -> PyResult<()> {
     if trimmed != value {
         return Err(PyValueError::new_err(format!(
             "{field} must not contain surrounding whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_exact_json_object_fields(
+    raw: &str,
+    context: &str,
+    required: &[&str],
+    optional: &[&str],
+) -> PyResult<()> {
+    let value = json::from_str::<json::Value>(raw)
+        .map_err(|error| PyValueError::new_err(format!("invalid {context} JSON: {error}")))?;
+    let json::Value::Object(fields) = value else {
+        return Err(PyValueError::new_err(format!(
+            "{context} JSON must be an object"
+        )));
+    };
+    let required = required.iter().copied().collect::<HashSet<_>>();
+    let allowed = required
+        .iter()
+        .copied()
+        .chain(optional.iter().copied())
+        .collect::<HashSet<_>>();
+    let observed = fields.keys().map(String::as_str).collect::<HashSet<_>>();
+    let mut unknown = observed.difference(&allowed).copied().collect::<Vec<_>>();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{context} JSON contains unknown fields: {}",
+            unknown.join(", ")
+        )));
+    }
+    let mut missing = required.difference(&observed).copied().collect::<Vec<_>>();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{context} JSON is missing required fields: {}",
+            missing.join(", ")
         )));
     }
     Ok(())
@@ -14493,6 +14542,18 @@ impl Instruction {
         Ok(output)
     }
 
+    /// Return the stable registry identity used by canonical instruction framing.
+    fn wire_id(&self) -> PyResult<String> {
+        iroha_data_model::isi::instruction_wire_id(&self.inner)
+            .map(str::to_owned)
+            .ok_or_else(|| PyValueError::new_err("instruction is not registered"))
+    }
+
+    /// Return lowercase hex matching the Explorer `box.json.encoded` field.
+    fn encoded_hex(&self) -> String {
+        hex::encode(self.inner.dyn_encode())
+    }
+
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
         let json_str = self.to_json()?;
         let json_module = py.import("json")?;
@@ -15289,6 +15350,182 @@ impl Instruction {
     fn expire_asset_lock(_cls: &Bound<'_, PyType>, escrow_id: &str) -> PyResult<Self> {
         let instruction = ExpireAssetLock::new(parse_escrow_id(escrow_id, "escrow_id")?);
         Ok(Instruction::new(instruction.into()))
+    }
+
+    /// Register one exact inactive native RAM-LFE program policy.
+    #[classmethod]
+    fn register_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        policy_json: &str,
+    ) -> PyResult<Self> {
+        ensure_exact_json_object_fields(
+            policy_json,
+            "RAM-LFE program policy",
+            &[
+                "program_id",
+                "owner",
+                "backend",
+                "verification_mode",
+                "commitment",
+                "resolver_public_key",
+                "output_opening_public_key",
+                "active",
+            ],
+            &["note"],
+        )?;
+        let policy = json::from_str::<RamLfeProgramPolicy>(policy_json).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program policy JSON: {error}"))
+        })?;
+        if policy.active {
+            return Err(PyValueError::new_err(
+                "new RAM-LFE program policy must be inactive; activate it separately",
+            ));
+        }
+        ensure_ed25519_account(&policy.owner)?;
+        Ok(Instruction::new(
+            Box::new(RegisterRamLfeProgramPolicy { policy }).into_instruction_box(),
+        ))
+    }
+
+    /// Activate one existing native RAM-LFE program policy.
+    #[classmethod]
+    fn activate_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        program_id: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(program_id, "RAM-LFE program id")?;
+        let program_id = RamLfeProgramId::from_str(program_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program id: {error}"))
+        })?;
+        Ok(Instruction::new(
+            Box::new(ActivateRamLfeProgramPolicy { program_id }).into_instruction_box(),
+        ))
+    }
+
+    /// Deactivate one existing native RAM-LFE program policy.
+    #[classmethod]
+    fn deactivate_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        program_id: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(program_id, "RAM-LFE program id")?;
+        let program_id = RamLfeProgramId::from_str(program_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program id: {error}"))
+        })?;
+        Ok(Instruction::new(
+            Box::new(DeactivateRamLfeProgramPolicy { program_id }).into_instruction_box(),
+        ))
+    }
+
+    /// Register one inactive hidden-function identifier policy.
+    #[classmethod]
+    #[pyo3(signature = (policy_id, owner, normalization, program_id, *, note=None))]
+    fn register_identifier_policy(
+        _cls: &Bound<'_, PyType>,
+        policy_id: &str,
+        owner: &str,
+        normalization: &str,
+        program_id: &str,
+        note: Option<&str>,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(policy_id, "identifier policy id")?;
+        require_non_blank_unpadded(owner, "identifier policy owner")?;
+        require_non_blank_unpadded(program_id, "RAM-LFE program id")?;
+        let policy_id = IdentifierPolicyId::from_str(policy_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid identifier policy id: {error}"))
+        })?;
+        let owner = parse_account_id(owner)?;
+        ensure_ed25519_account(&owner)?;
+        let normalization = match normalization {
+            "exact" => IdentifierNormalization::Exact,
+            "lowercase_trimmed" => IdentifierNormalization::LowercaseTrimmed,
+            "phone_e164" => IdentifierNormalization::PhoneE164,
+            "email_address" => IdentifierNormalization::EmailAddress,
+            "account_number" => IdentifierNormalization::AccountNumber,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "identifier normalization must be one of exact, lowercase_trimmed, \
+                     phone_e164, email_address, account_number",
+                ));
+            }
+        };
+        let program_id = RamLfeProgramId::from_str(program_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program id: {error}"))
+        })?;
+        let mut policy = IdentifierPolicy::new(policy_id, owner, normalization, program_id);
+        if let Some(note) = note {
+            require_non_blank_unpadded(note, "identifier policy note")?;
+            policy = policy.with_note(note);
+        }
+        Ok(Instruction::new(RegisterIdentifierPolicy { policy }.into()))
+    }
+
+    /// Activate one existing identifier policy.
+    #[classmethod]
+    fn activate_identifier_policy(_cls: &Bound<'_, PyType>, policy_id: &str) -> PyResult<Self> {
+        require_non_blank_unpadded(policy_id, "identifier policy id")?;
+        let policy_id = IdentifierPolicyId::from_str(policy_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid identifier policy id: {error}"))
+        })?;
+        Ok(Instruction::new(
+            ActivateIdentifierPolicy { policy_id }.into(),
+        ))
+    }
+
+    /// Claim an identifier using one exact native resolution receipt.
+    #[classmethod]
+    fn claim_identifier(
+        _cls: &Bound<'_, PyType>,
+        account: &str,
+        receipt_json: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(account, "identifier claim account")?;
+        let account = parse_account_id(account)?;
+        ensure_ed25519_account(&account)?;
+        ensure_exact_json_object_fields(
+            receipt_json,
+            "identifier resolution receipt",
+            &["payload", "attestation"],
+            &[],
+        )?;
+        let receipt =
+            json::from_str::<IdentifierResolutionReceipt>(receipt_json).map_err(|error| {
+                PyValueError::new_err(format!(
+                    "invalid identifier resolution receipt JSON: {error}"
+                ))
+            })?;
+        if receipt.payload.account_id != account {
+            return Err(PyValueError::new_err(
+                "identifier claim account must exactly match receipt.payload.account_id",
+            ));
+        }
+        Ok(Instruction::new(
+            ClaimIdentifier { account, receipt }.into(),
+        ))
+    }
+
+    /// Revoke one exact opaque identifier under its policy namespace.
+    #[classmethod]
+    fn revoke_identifier(
+        _cls: &Bound<'_, PyType>,
+        policy_id: &str,
+        opaque_id: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(policy_id, "identifier policy id")?;
+        require_non_blank_unpadded(opaque_id, "opaque identifier")?;
+        let policy_id = IdentifierPolicyId::from_str(policy_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid identifier policy id: {error}"))
+        })?;
+        let opaque_id = OpaqueAccountId::from_str(opaque_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid opaque identifier: {error}"))
+        })?;
+        Ok(Instruction::new(
+            RevokeIdentifier {
+                policy_id,
+                opaque_id,
+            }
+            .into(),
+        ))
     }
 
     #[classmethod]
