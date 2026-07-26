@@ -123,6 +123,7 @@ pub static DOCS: &[crate::syscalls::SyscallDoc] = &[
     crate::syscalls::SyscallDoc { number: 178, args: "-", ret: "u64=0", gas: "asset:gas/G_axt@ivm.core/v2 + entries" },
     crate::syscalls::SyscallDoc { number: 179, args: "r10=&DataSpaceId, r11=&ProofBlob or 0", ret: "u64=0/1", gas: "asset:gas/G_verify@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 180, args: "r10=&AssetHandle, r11=&NoritoBytes(RemoteSpendIntent), r12=&ProofBlob?", ret: "u64=0", gas: "asset:gas/G_axt@ivm.core/v2 + bytes" },
+    crate::syscalls::SyscallDoc { number: 181, args: "r10=&Blob(mandate_id[32]), r11=&AccountId(source), r12=&AssetDefinitionId, r13=&DataSpaceId, r14=&AccountId(destination), r15=&Quantity, r16=&Blob(evidence_digest[32]), r17=expected_revision:u64", ret: "u64=0", gas: "asset:gas/G_transfer@ivm.core/v2" },
     crate::syscalls::SyscallDoc { number: 184, args: "r10=&Name(escrow), r11=&AssetDefinitionId, r12=&Quantity, r13=&NoritoBytes(Vec<Hash>) or 0", ret: "u64=0", gas: "asset:gas/G_escrow@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 185, args: "r10=&Name(escrow)", ret: "u64=0", gas: "asset:gas/G_escrow@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 186, args: "r10=&Name(escrow)", ret: "u64=0", gas: "asset:gas/G_escrow@ivm.core/v2 + bytes" },

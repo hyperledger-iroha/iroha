@@ -444,6 +444,7 @@ AXT host flow
 - 0xB2 AXT_COMMIT — Args: none. Validates recorded handles, manifests, and proofs for the active envelope and clears host state on success. Gas: G_axt + entries.
 - 0xB3 VERIFY_DS_PROOF — Args: `r10=&DataSpaceId`, `r11=&ProofBlob` (or `0` to clear). Associates dataspace proof material with the active envelope. Gas: G_verify + bytes.
 - 0xB4 USE_ASSET_HANDLE — Args: `r10=&AssetHandle`, `r11=&NoritoBytes(RemoteSpendIntent)`, `r12=&ProofBlob` (optional). Validates capability bindings/budgets and records spend intents for later commit checks. Gas: G_axt + bytes.
+- 0xB5 EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE — Args: `r10=&Blob(mandate_id[32])`, `r11=&AccountId(source)`, `r12=&AssetDefinitionId`, `r13=&DataSpaceId`, `r14=&AccountId(destination)`, `r15=&Quantity`, `r16=&Blob(evidence_digest[32])`, `r17=expected_revision:u64`. Queues one compare-and-set mandate execution under the exact authenticated contract address, code hash, and entrypoint frame; Core atomically applies the ordinary transfer controls and mandate budget transition. Gas: G_transfer.
 - Default and WSV hosts enforce descriptor membership, capability binding equality, budget checks, and proof presence before permitting commit.
 
 Native asset escrow
@@ -676,6 +677,7 @@ node enforces that policy unconditionally.
 | 0xB2 | AXT_COMMIT | - | u64=0 | asset:gas/G_axt@ivm.core/v2 + entries |
 | 0xB3 | VERIFY_DS_PROOF | r10=&DataSpaceId, r11=&ProofBlob or 0 | u64=0/1 | asset:gas/G_verify@ivm.core/v2 + bytes |
 | 0xB4 | USE_ASSET_HANDLE | r10=&AssetHandle, r11=&NoritoBytes(RemoteSpendIntent), r12=&ProofBlob? | u64=0 | asset:gas/G_axt@ivm.core/v2 + bytes |
+| 0xB5 | EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE | r10=&Blob(mandate_id[32]), r11=&AccountId(source), r12=&AssetDefinitionId, r13=&DataSpaceId, r14=&AccountId(destination), r15=&Quantity, r16=&Blob(evidence_digest[32]), r17=expected_revision:u64 | u64=0 | asset:gas/G_transfer@ivm.core/v2 |
 | 0xB8 | ESCROW_OPEN_OFFER | r10=&Name(escrow), r11=&AssetDefinitionId, r12=&Quantity, r13=&NoritoBytes(Vec<Hash>) or 0 | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xB9 | ESCROW_ACCEPT | r10=&Name(escrow) | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |
 | 0xBA | ESCROW_MARK_PAYMENT_SENT | r10=&Name(escrow) | u64=0 | asset:gas/G_escrow@ivm.core/v2 + bytes |

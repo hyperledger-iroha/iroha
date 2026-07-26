@@ -2134,6 +2134,42 @@ receipt = iroha.contracts.call(
 )
 ```
 
+When a user authorizes a contract to transfer from their wallet, register a
+native contract asset-transfer mandate instead of storing limits in middleware.
+The identifier commits the exact source asset, destination allowlist, deployed
+address, active code hash, entrypoint, time window, count budget, per-use
+ceiling, and aggregate ceiling:
+
+```python
+registration = Instruction.register_contract_asset_transfer_mandate_v1(
+    grantor=USER,
+    source_asset_id=USER_DIGITAL_ILS_ASSET_ID,
+    contract_address=POLICY_CONTRACT_ADDRESS,
+    code_hash_hex=POLICY_CONTRACT_CODE_HASH,
+    entrypoint="execute_order",
+    allowed_destinations=[PSP, COURT_CUSTODY],
+    per_use_limit="100",
+    aggregate_limit="250",
+    initial_uses=3,
+    valid_from_ms=VALID_FROM_MS,
+    expires_at_ms=EXPIRES_AT_MS,
+    authorization_digest_hex=USER_AUTHORIZATION_DIGEST,
+    nonce=NONCE,
+)
+mandate_id = registration.contract_asset_transfer_mandate_id_hex()
+
+revocation = Instruction.revoke_contract_asset_transfer_mandate_v1(
+    mandate_id,
+    expected_revision=0,
+)
+```
+
+Execution is available to Kotodama as
+`ledger::asset::mandate::execute(...)`. Consensus rejects a Python-built
+execution instruction at the top level: only the exact registered deployed
+contract frame may consume a revision, and transfer plus budget consumption
+commit atomically.
+
 ## Next steps
 
 - Expand the transaction builder with ergonomic instruction builders and account

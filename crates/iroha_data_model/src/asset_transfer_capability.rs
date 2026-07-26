@@ -5,7 +5,7 @@ use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 
-use crate::{account::AccountId, asset::AssetId, smart_contract::ContractAddress};
+use crate::{account::AccountId, asset::AssetId, smart_contract::ContractEntrypointScopeV1};
 
 /// Domain separator used when deriving capability identifiers.
 pub const ASSET_TRANSFER_CAPABILITY_ID_DOMAIN_V1: &[u8] = b"iroha:asset-transfer-capability:id:v1:";
@@ -41,21 +41,6 @@ impl AssetTransferCapabilityIdV1 {
     }
 }
 
-/// Optional smart-contract execution scope for a capability.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct AssetTransferCapabilityContractScopeV1 {
-    /// Exact active contract address.
-    pub contract_address: ContractAddress,
-    /// Exact code hash activated at registration and execution.
-    pub code_hash: Hash,
-    /// Exact entrypoint allowed to consume the capability.
-    pub entrypoint: String,
-}
-
 /// Immutable intent from which a capability id and ledger record are derived.
 ///
 /// `nonce` is selected by the grantor. It permits multiple otherwise-identical authorizations
@@ -85,7 +70,7 @@ pub struct AssetTransferCapabilityIntentV1 {
     /// Number of authorized executions.
     pub initial_uses: u32,
     /// Optional contract address, code, and entrypoint binding.
-    pub contract_scope: Option<AssetTransferCapabilityContractScopeV1>,
+    pub contract_scope: Option<ContractEntrypointScopeV1>,
     /// Grantor-selected uniqueness value included in the id commitment.
     pub nonce: u64,
 }
@@ -215,7 +200,7 @@ pub struct AssetTransferCapabilityV1 {
     /// Number of executions remaining.
     pub remaining_uses: u32,
     /// Optional contract address, code, and entrypoint binding.
-    pub contract_scope: Option<AssetTransferCapabilityContractScopeV1>,
+    pub contract_scope: Option<ContractEntrypointScopeV1>,
     /// Grantor-selected uniqueness value committed by `id`.
     pub nonce: u64,
     /// Current lifecycle status.
@@ -332,10 +317,9 @@ impl std::error::Error for AssetTransferCapabilityRecordErrorV1 {}
 /// Prelude exports for the native capability model.
 pub mod prelude {
     pub use super::{
-        AssetTransferCapabilityContractScopeV1, AssetTransferCapabilityIdV1,
-        AssetTransferCapabilityIntentV1, AssetTransferCapabilityRecordErrorV1,
-        AssetTransferCapabilityStatusV1, AssetTransferCapabilityV1,
-        AssetTransferCapabilityValidationErrorV1,
+        AssetTransferCapabilityIdV1, AssetTransferCapabilityIntentV1,
+        AssetTransferCapabilityRecordErrorV1, AssetTransferCapabilityStatusV1,
+        AssetTransferCapabilityV1, AssetTransferCapabilityValidationErrorV1,
         MAX_ASSET_TRANSFER_CAPABILITY_ENTRYPOINT_BYTES_V1, MAX_ASSET_TRANSFER_CAPABILITY_USES_V1,
     };
 }

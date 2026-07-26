@@ -94,6 +94,10 @@ mod model {
         Escrow(super::escrow::EscrowEvent),
         /// Exact bounded asset-transfer capability lifecycle events.
         AssetTransferCapability(super::asset_transfer_capability::AssetTransferCapabilityEventV1),
+        /// Contract-only bounded asset-transfer mandate lifecycle events.
+        ContractAssetTransferMandate(
+            super::contract_asset_transfer_mandate::ContractAssetTransferMandateEventV1,
+        ),
         /// Oracle feed aggregation lifecycle events
         Oracle(super::oracle::OracleEvent),
         #[cfg(feature = "governance")]

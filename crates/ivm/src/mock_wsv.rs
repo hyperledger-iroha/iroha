@@ -6140,6 +6140,12 @@ impl IVMHost for WsvHost {
             syscalls::SYSCALL_VERIFY_DS_PROOF => self.handle_axt_verify_ds_proof(vm),
             syscalls::SYSCALL_USE_ASSET_HANDLE => self.handle_axt_use_asset_handle(vm),
             syscalls::SYSCALL_AXT_COMMIT => self.handle_axt_commit(),
+            // The lightweight mock has no consensus mandate registry or authenticated
+            // deployed-contract frame. Reject this known syscall deliberately instead
+            // of misrepresenting it as an unknown ABI number.
+            syscalls::SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE => {
+                Err(VMError::PermissionDenied)
+            }
             _ => Err(Self::unsupported_syscall_error(number)),
         }
     }

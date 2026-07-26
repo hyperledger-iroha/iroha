@@ -3243,6 +3243,18 @@ fn native_instruction_ds_effect_disposition(
             NativeInstructionDsEffectDisposition::AuditedNoDsEffect
         };
     }
+    if let Some(execute) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteContractAssetTransferMandateV1>(
+    ) {
+        return if execute.source.definition() == fee_asset_definition_id {
+            NativeInstructionDsEffectDisposition::RejectKnownDsCapable(core::any::type_name::<
+                iroha_data_model::isi::ExecuteContractAssetTransferMandateV1,
+            >())
+        } else {
+            NativeInstructionDsEffectDisposition::AuditedNoDsEffect
+        };
+    }
 
     // These families have native, state-derived balance/supply/custody effects that cannot be
     // represented faithfully as a signed transparent transfer coordinate. Keep them disabled
@@ -3377,6 +3389,8 @@ fn native_instruction_ds_effect_disposition(
         iroha_data_model::isi::SetAssetDefinitionAlias,
         iroha_data_model::isi::RegisterAssetTransferCapabilityV1,
         iroha_data_model::isi::RevokeAssetTransferCapabilityV1,
+        iroha_data_model::isi::RegisterContractAssetTransferMandateV1,
+        iroha_data_model::isi::RevokeContractAssetTransferMandateV1,
         SetKeyValue<Trigger>,
     );
 

@@ -7,7 +7,7 @@ fn schedule_hash_matches_expected_digest() {
     let digest = ivm::gas::schedule_hash();
     // Blake2b-32 over the canonical opcode/host/numeric schedule descriptor,
     // with the LSB set per `iroha_crypto::Hash`.
-    let expected = hex!("045d6b9e7752cfde8cb58bb318e70f1730f8ee2cf0bbd9e196f6423aed3e2d19");
+    let expected = hex!("7d34025690bce83203451ee0d3f071dec2cef5660dabba64855ff38e12a2ff8d");
     assert_eq!(digest.as_ref(), &expected);
 }
 

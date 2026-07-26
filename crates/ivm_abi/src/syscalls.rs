@@ -464,6 +464,18 @@ pub const SYSCALL_AXT_COMMIT: u32 = 0xB2;
 pub const SYSCALL_VERIFY_DS_PROOF: u32 = 0xB3;
 /// Use a capability handle granted by an asset DS inside an AXT.
 pub const SYSCALL_USE_ASSET_HANDLE: u32 = 0xB4;
+/// Atomically execute one exact contract-only asset-transfer mandate revision.
+///
+/// Args:
+/// - r10 = &Blob mandate id (exact 32-byte canonical Iroha hash)
+/// - r11 = &AccountId source owner
+/// - r12 = &AssetDefinitionId source definition
+/// - r13 = &DataSpaceId source dataspace
+/// - r14 = &AccountId destination
+/// - r15 = &Quantity amount
+/// - r16 = &Blob execution evidence digest (exact 32-byte canonical Iroha hash)
+/// - r17 = expected mandate revision
+pub const SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE: u32 = 0xB5;
 
 /// Open and fund a native asset escrow.
 pub const SYSCALL_ESCROW_OPEN_OFFER: u32 = 0xB8;
@@ -981,6 +993,7 @@ pub const fn registered_syscall_access(number: u32) -> Option<SyscallAccess> {
             | SYSCALL_AXT_COMMIT
             | SYSCALL_VERIFY_DS_PROOF
             | SYSCALL_USE_ASSET_HANDLE
+            | SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE
             | SYSCALL_ANONYMOUS_ESCROW_OPEN_OFFER
             | SYSCALL_ANONYMOUS_ESCROW_ACCEPT
             | SYSCALL_ANONYMOUS_ESCROW_MARK_PAYMENT_SENT
@@ -1388,6 +1401,7 @@ pub fn syscalls_for_policy(policy: crate::SyscallPolicy) -> &'static [u32] {
             SYSCALL_AXT_COMMIT,
             SYSCALL_VERIFY_DS_PROOF,
             SYSCALL_USE_ASSET_HANDLE,
+            SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE,
         ]);
         // Native asset escrow
         v.extend_from_slice(&[
@@ -1677,6 +1691,9 @@ pub fn syscall_name(number: u32) -> Option<&'static str> {
         SYSCALL_AXT_COMMIT => "AXT_COMMIT",
         SYSCALL_VERIFY_DS_PROOF => "VERIFY_DS_PROOF",
         SYSCALL_USE_ASSET_HANDLE => "USE_ASSET_HANDLE",
+        SYSCALL_EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE => {
+            "EXECUTE_CONTRACT_ASSET_TRANSFER_MANDATE"
+        }
         SYSCALL_ESCROW_OPEN_OFFER => "ESCROW_OPEN_OFFER",
         SYSCALL_ESCROW_ACCEPT => "ESCROW_ACCEPT",
         SYSCALL_ESCROW_MARK_PAYMENT_SENT => "ESCROW_MARK_PAYMENT_SENT",

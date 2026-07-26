@@ -245,6 +245,11 @@ pub enum SingularQueryJson {
         /// Hex-encoded capability hash identifier.
         capability_id: String,
     },
+    /// Looks up a contract-only bounded asset-transfer mandate by identifier.
+    FindContractAssetTransferMandateByIdV1 {
+        /// Hex-encoded mandate hash identifier.
+        mandate_id: String,
+    },
     /// Looks up a native anonymous asset escrow by identifier.
     FindAnonymousAssetEscrowById {
         /// Hex-encoded escrow hash identifier.
@@ -382,6 +387,12 @@ impl SingularQueryJson {
         })
     }
 
+    fn parse_contract_asset_transfer_mandate(payload: &Map) -> Result<Self, QueryJsonError> {
+        Ok(Self::FindContractAssetTransferMandateByIdV1 {
+            mandate_id: payload_required_string(payload, "mandate_id")?.to_owned(),
+        })
+    }
+
     fn parse_anonymous_asset_escrow(payload: &Map) -> Result<Self, QueryJsonError> {
         Ok(Self::FindAnonymousAssetEscrowById {
             escrow_id: payload_required_string(payload, "escrow_id")?.to_owned(),
@@ -485,6 +496,20 @@ impl SingularQueryJson {
             .map_err(|_| QueryJsonError::InvalidField("payload", "capability_id"))
     }
 
+    fn decode_contract_asset_transfer_mandate_id(
+        mandate_id: &str,
+    ) -> Result<
+        crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1,
+        QueryJsonError,
+    > {
+        mandate_id
+            .parse::<iroha_crypto::Hash>()
+            .map(
+                crate::contract_asset_transfer_mandate::ContractAssetTransferMandateIdV1::new,
+            )
+            .map_err(|_| QueryJsonError::InvalidField("payload", "mandate_id"))
+    }
+
     fn to_value(&self) -> Value {
         let mut map = Map::new();
         map.insert(
@@ -544,6 +569,14 @@ impl SingularQueryJson {
                 payload.insert(
                     "capability_id".to_owned(),
                     Value::String(capability_id.clone()),
+                );
+                map.insert("payload".to_owned(), Value::Object(payload));
+            }
+            Self::FindContractAssetTransferMandateByIdV1 { mandate_id } => {
+                let mut payload = Map::new();
+                payload.insert(
+                    "mandate_id".to_owned(),
+                    Value::String(mandate_id.clone()),
                 );
                 map.insert("payload".to_owned(), Value::Object(payload));
             }
@@ -621,6 +654,9 @@ impl SingularQueryJson {
             "FindAssetTransferCapabilityByIdV1" => {
                 Self::parse_asset_transfer_capability(singular_payload(map)?)
             }
+            "FindContractAssetTransferMandateByIdV1" => {
+                Self::parse_contract_asset_transfer_mandate(singular_payload(map)?)
+            }
             "FindAnonymousAssetEscrowById" => {
                 Self::parse_anonymous_asset_escrow(singular_payload(map)?)
             }
@@ -658,6 +694,9 @@ impl SingularQueryJson {
             SingularQueryJson::FindAssetEscrowById { .. } => "FindAssetEscrowById",
             SingularQueryJson::FindAssetTransferCapabilityByIdV1 { .. } => {
                 "FindAssetTransferCapabilityByIdV1"
+            }
+            SingularQueryJson::FindContractAssetTransferMandateByIdV1 { .. } => {
+                "FindContractAssetTransferMandateByIdV1"
             }
             SingularQueryJson::FindAnonymousAssetEscrowById { .. } => {
                 "FindAnonymousAssetEscrowById"
@@ -757,6 +796,12 @@ impl SingularQueryJson {
                 let id = Self::decode_asset_transfer_capability_id(&capability_id)?;
                 Ok(SingularQueryBox::FindAssetTransferCapabilityByIdV1(
                     crate::query::asset_transfer_capability::prelude::FindAssetTransferCapabilityByIdV1::new(id),
+                ))
+            }
+            SingularQueryJson::FindContractAssetTransferMandateByIdV1 { mandate_id } => {
+                let id = Self::decode_contract_asset_transfer_mandate_id(&mandate_id)?;
+                Ok(SingularQueryBox::FindContractAssetTransferMandateByIdV1(
+                    crate::query::contract_asset_transfer_mandate::prelude::FindContractAssetTransferMandateByIdV1::new(id),
                 ))
             }
             SingularQueryJson::FindAnonymousAssetEscrowById { escrow_id } => {

@@ -5308,6 +5308,8 @@ fn lower_direct_helper_call(
     for (idx, arg) in args.iter().enumerate() {
         let temp = if builtin == Builtin::JsonSetIntDirect && idx == 2 {
             lower_expr_as_i64(ctx, arg, vars)
+        } else if builtin == Builtin::ExecuteContractAssetTransferMandate && idx == 7 {
+            lower_expr_as_u64(ctx, arg, vars)
         } else {
             lower_expr(ctx, arg, vars)
         };
@@ -5513,6 +5515,7 @@ fn lower_surface_builtin_call(
         | Builtin::NumericLeDirect
         | Builtin::NumericGtDirect
         | Builtin::NumericGeDirect
+        | Builtin::ExecuteContractAssetTransferMandate
         | Builtin::SetAssetTransferFreeze
         | Builtin::SetAssetTransferDailyLimit
         | Builtin::AccountRecoveryPropose
