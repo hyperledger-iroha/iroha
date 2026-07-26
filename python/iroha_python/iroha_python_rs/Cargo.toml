@@ -15,6 +15,7 @@ schema-structural = []
 [dependencies]
 iroha_crypto = { path = "../../../crates/iroha_crypto", features = ["bls", "gost", "sm"] }
 iroha_data_model = { path = "../../../crates/iroha_data_model", features = ["json"] }
+iroha_executor_data_model = { path = "../../../crates/iroha_executor_data_model" }
 iroha_primitives = { path = "../../../crates/iroha_primitives" }
 iroha_schema = { path = "../../../crates/iroha_schema" }
 iroha_version = { path = "../../../crates/iroha_version" }

@@ -3153,6 +3153,16 @@ pub mod domain {
                     iroha_executor_data_model::permission::account::AccountAliasPermissionScope::Dataspace(_) => false,
                 }
             }
+            AnyPermission::CanManageContractAlias(permission) => {
+                match &permission.scope {
+                    iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Domain(domain) => domain == domain_id,
+                    iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Alias(alias) => {
+                        alias.domain_segment() == Some(domain_id.name().as_ref())
+                            && alias.dataspace_segment() == domain_id.dataspace().as_ref()
+                    }
+                    iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Dataspace(_) => false,
+                }
+            }
             AnyPermission::CanUnregisterAssetDefinition(permission) => {
                 asset_definition_matches_domain(&permission.asset_definition)
             }
@@ -3513,6 +3523,7 @@ pub mod account {
             | AnyPermission::CanResolveAccountAlias(_)
             | AnyPermission::CanDelegateAccountAliasResolution(_)
             | AnyPermission::CanManageAccountAlias(_)
+            | AnyPermission::CanManageContractAlias(_)
             | AnyPermission::CanReadRestrictedDataspace(_)
             | AnyPermission::CanManagePeers(_)
             | AnyPermission::CanManageLaneRelayEmergency(_)
@@ -3825,6 +3836,7 @@ pub mod asset_definition {
             | AnyPermission::CanResolveAccountAlias(_)
             | AnyPermission::CanDelegateAccountAliasResolution(_)
             | AnyPermission::CanManageAccountAlias(_)
+            | AnyPermission::CanManageContractAlias(_)
             | AnyPermission::CanReadRestrictedDataspace(_)
             | AnyPermission::CanRegisterTrigger(_)
             | AnyPermission::CanUnregisterTrigger(_)
@@ -5302,6 +5314,7 @@ pub mod trigger {
             | AnyPermission::CanResolveAccountAlias(_)
             | AnyPermission::CanDelegateAccountAliasResolution(_)
             | AnyPermission::CanManageAccountAlias(_)
+            | AnyPermission::CanManageContractAlias(_)
             | AnyPermission::CanReadRestrictedDataspace(_)
             | AnyPermission::CanUnregisterAssetDefinition(_)
             | AnyPermission::CanModifyAssetDefinitionMetadata(_)

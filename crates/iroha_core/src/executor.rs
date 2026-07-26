@@ -8752,6 +8752,59 @@ fn initial_alias_scope_owned_by(
     }
 }
 
+fn initial_contract_alias_scope_owned_by(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    scope: &executor_permission::smart_contract::ContractAliasPermissionScope,
+) -> Result<bool, ValidationFail> {
+    match scope {
+        executor_permission::smart_contract::ContractAliasPermissionScope::Dataspace(dataspace) => {
+            let now_ms = state_transaction.block_unix_timestamp_ms();
+            Ok(crate::sns::active_dataspace_owner_by_id(
+                &state_transaction.world,
+                state_transaction.world.dataspace_catalog(),
+                *dataspace,
+                now_ms,
+            )
+            .as_ref()
+                == Some(authority))
+        }
+        executor_permission::smart_contract::ContractAliasPermissionScope::Domain(domain) => {
+            authority_owns_domain(&state_transaction.world, authority, domain)
+        }
+        executor_permission::smart_contract::ContractAliasPermissionScope::Alias(alias) => {
+            if let Some(domain_alias) = alias.domain_segment() {
+                let domain = DomainId::try_new(domain_alias, alias.dataspace_segment()).map_err(
+                    |_| {
+                        ValidationFail::NotPermitted(format!(
+                            "contract alias `{alias}` does not identify a canonical domain namespace"
+                        ))
+                    },
+                )?;
+                authority_owns_domain(&state_transaction.world, authority, &domain)
+            } else {
+                let now_ms = state_transaction.block_unix_timestamp_ms();
+                let Some(dataspace) = crate::sns::active_dataspace_id_by_alias(
+                    &state_transaction.world,
+                    state_transaction.world.dataspace_catalog(),
+                    alias.dataspace_segment(),
+                    now_ms,
+                ) else {
+                    return Ok(false);
+                };
+                Ok(crate::sns::active_dataspace_owner_by_id(
+                    &state_transaction.world,
+                    state_transaction.world.dataspace_catalog(),
+                    dataspace,
+                    now_ms,
+                )
+                .as_ref()
+                    == Some(authority))
+            }
+        }
+    }
+}
+
 fn initial_nft_transfer_authority(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -8846,6 +8899,10 @@ fn initial_permission_resource_authority(
         "CanManageAccountAlias" => {
             let token = decode!(executor_permission::account::CanManageAccountAlias);
             initial_alias_scope_owned_by(state_transaction, authority, &token.scope)?
+        }
+        "CanManageContractAlias" => {
+            let token = decode!(executor_permission::smart_contract::CanManageContractAlias);
+            initial_contract_alias_scope_owned_by(state_transaction, authority, &token.scope)?
         }
         "CanUnregisterAssetDefinition" => {
             let token =
@@ -10649,6 +10706,7 @@ const INITIAL_EXECUTOR_PERMISSION_NAMES: &[&str] = &[
     "CanModifyAccountMetadata",
     "CanReplaceAccountController",
     "CanManageAccountAlias",
+    "CanManageContractAlias",
     "CanDelegateAccountAliasResolution",
     "CanResolveAccountAlias",
     "CanReadRestrictedDataspace",
@@ -11357,6 +11415,59 @@ mod tests {
 
     fn checked_keypair() -> KeyPair {
         KeyPair::try_random().expect("executor fixture key generation should succeed")
+    }
+
+    fn seed_active_dataspace_namespace(
+        world: &mut World,
+        alias: &str,
+        dataspace: DataSpaceId,
+        owner: &AccountId,
+        expires_at_ms: u64,
+    ) -> (
+        iroha_data_model::name::Name,
+        iroha_data_model::nexus::DataSpaceCatalog,
+    ) {
+        use iroha_data_model::{
+            account::AccountAddress,
+            alias_setup::{AliasTargetV1, ResolvedDataSpaceV1},
+            nexus::{DataSpaceCatalog, DataSpaceMetadata},
+            sns::{NameControllerV1, NameRecordV1},
+        };
+
+        let catalog = DataSpaceCatalog::new(vec![
+            DataSpaceMetadata::default(),
+            DataSpaceMetadata {
+                id: dataspace,
+                alias: alias.to_owned(),
+                description: None,
+                fault_tolerance: 1,
+            },
+        ])
+        .expect("contract-alias namespace catalog");
+        let target = AliasTargetV1::Dataspace(ResolvedDataSpaceV1::new(
+            alias.parse().expect("canonical dataspace alias"),
+            dataspace,
+        ));
+        let selector = crate::alias_setup::selector_for_resolved_alias_target(&target)
+            .expect("dataspace selector");
+        let address = AccountAddress::from_account_id(owner).expect("namespace owner address");
+        let lease = NameRecordV1::new(
+            selector.clone(),
+            owner.clone(),
+            vec![NameControllerV1::account(&address)],
+            0,
+            0,
+            expires_at_ms,
+            expires_at_ms,
+            expires_at_ms,
+            crate::alias_setup::alias_registration_metadata(&target)
+                .expect("dataspace registration metadata"),
+        );
+        let storage_key = crate::sns::record_storage_key(&selector);
+        world
+            .smart_contract_state_mut_for_testing()
+            .insert(storage_key.clone(), lease.encode());
+        (storage_key, catalog)
     }
 
     fn seed_test_asset_supply(world: &mut World, asset_definition_id: &AssetDefinitionId) {
@@ -12855,6 +12966,264 @@ mod tests {
                 .get(&attempted_registration)
                 .is_none(),
             "rejected role registration must not create the role",
+        );
+    }
+
+    #[test]
+    fn initial_executor_contract_alias_capability_is_rotated_only_by_live_namespace_owner() {
+        use iroha_data_model::sns::NameRecordV1;
+        use iroha_executor_data_model::permission::smart_contract::{
+            CanManageContractAlias, ContractAliasPermissionScope,
+        };
+
+        let namespace_owner = checked_account_id();
+        let holder = checked_account_id();
+        let replacement = checked_account_id();
+        let attacker = checked_account_id();
+        let dataspace = DataSpaceId::new(10);
+        let namespace_domain =
+            DomainId::try_new("fi", "is").expect("contract-alias namespace domain");
+        let sibling_domain = DomainId::try_new("sibling", "is").expect("sibling namespace domain");
+        let mut world = World::with(
+            [
+                Domain::new(namespace_domain.clone()).build(&namespace_owner),
+                Domain::new(sibling_domain).build(&attacker),
+            ],
+            [
+                Account::new(namespace_owner.clone()).build(&namespace_owner),
+                Account::new(holder.clone()).build(&holder),
+                Account::new(replacement.clone()).build(&replacement),
+                Account::new(attacker.clone()).build(&attacker),
+            ],
+            [],
+        );
+        let (namespace_storage_key, dataspace_catalog) =
+            seed_active_dataspace_namespace(&mut world, "is", dataspace, &namespace_owner, 100);
+        let dataspace_permission: Permission = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Dataspace(dataspace),
+        }
+        .into();
+        world.account_permissions.insert(
+            holder.clone(),
+            BTreeSet::from([dataspace_permission.clone()]),
+        );
+
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            query::store::LiveQueryStore::start_test(),
+        );
+        state.nexus.write().dataspace_catalog = dataspace_catalog;
+        let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 50, 0));
+        let mut transaction = block.transaction();
+
+        let holder_regrant = super::Executor::Initial.execute_instruction(
+            &mut transaction,
+            &holder,
+            Grant::account_permission(dataspace_permission.clone(), attacker.clone()).into(),
+        );
+        assert!(
+            matches!(holder_regrant, Err(ValidationFail::NotPermitted(_))),
+            "mere capability possession must never create recursive delegation authority"
+        );
+
+        super::Executor::Initial
+            .execute_instruction(
+                &mut transaction,
+                &namespace_owner,
+                Grant::account_permission(dataspace_permission.clone(), replacement.clone()).into(),
+            )
+            .expect("live namespace owner may grant replacement capability");
+        super::Executor::Initial
+            .execute_instruction(
+                &mut transaction,
+                &namespace_owner,
+                Revoke::account_permission(dataspace_permission.clone(), holder.clone()).into(),
+            )
+            .expect("live namespace owner may revoke previous capability");
+        assert!(
+            transaction
+                .world
+                .account_permissions_iter(&replacement)
+                .expect("replacement permissions")
+                .any(|permission| permission == &dataspace_permission)
+        );
+        assert!(
+            !transaction
+                .world
+                .account_permissions_iter(&holder)
+                .expect("holder permissions")
+                .any(|permission| permission == &dataspace_permission)
+        );
+
+        let exact_domainless: Permission = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Alias(
+                "ram-policy::is".parse().expect("domainless contract alias"),
+            ),
+        }
+        .into();
+        super::Executor::Initial
+            .execute_instruction(
+                &mut transaction,
+                &namespace_owner,
+                Grant::account_permission(exact_domainless.clone(), replacement.clone()).into(),
+            )
+            .expect("active namespace owner may grant a domainless exact alias capability");
+
+        let domain_permission: Permission = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Domain(namespace_domain),
+        }
+        .into();
+        super::Executor::Initial
+            .execute_instruction(
+                &mut transaction,
+                &namespace_owner,
+                Grant::account_permission(domain_permission.clone(), replacement.clone()).into(),
+            )
+            .expect("exact domain owner may grant domain-scoped contract alias capability");
+        assert!(
+            super::Executor::Initial
+                .execute_instruction(
+                    &mut transaction,
+                    &attacker,
+                    Grant::account_permission(domain_permission, attacker.clone()).into(),
+                )
+                .is_err(),
+            "a sibling domain owner must not govern the target domain"
+        );
+
+        let unknown_alias: Permission = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Alias(
+                "ram-policy::unknown"
+                    .parse()
+                    .expect("unknown namespace alias"),
+            ),
+        }
+        .into();
+        assert!(
+            super::Executor::Initial
+                .execute_instruction(
+                    &mut transaction,
+                    &namespace_owner,
+                    Grant::account_permission(unknown_alias, replacement.clone()).into(),
+                )
+                .is_err(),
+            "an unknown namespace must fail closed"
+        );
+
+        let mut expired_lease = transaction
+            .world
+            .smart_contract_state()
+            .get(&namespace_storage_key)
+            .and_then(|bytes| NameRecordV1::decode(&mut bytes.as_slice()).ok())
+            .expect("active namespace lease");
+        expired_lease.expires_at_ms = 40;
+        expired_lease.grace_expires_at_ms = 45;
+        expired_lease.redemption_expires_at_ms = 50;
+        transaction
+            .world
+            .smart_contract_state
+            .insert(namespace_storage_key, expired_lease.encode());
+        assert!(
+            super::Executor::Initial
+                .execute_instruction(
+                    &mut transaction,
+                    &namespace_owner,
+                    Revoke::account_permission(exact_domainless, replacement.clone()).into(),
+                )
+                .is_err(),
+            "an expired namespace lease must remove delegation and revocation authority"
+        );
+    }
+
+    #[test]
+    fn default_executor_contract_alias_capability_uses_same_live_namespace_owner() {
+        use iroha_data_model::sns::NameRecordV1;
+        use iroha_executor_data_model::permission::smart_contract::{
+            CanManageContractAlias, ContractAliasPermissionScope,
+        };
+
+        let namespace_owner = checked_account_id();
+        let holder = checked_account_id();
+        let replacement = checked_account_id();
+        let attacker = checked_account_id();
+        let dataspace = DataSpaceId::new(10);
+        let permission: Permission = CanManageContractAlias {
+            scope: ContractAliasPermissionScope::Dataspace(dataspace),
+        }
+        .into();
+        let mut world = World::with(
+            [],
+            [
+                Account::new(namespace_owner.clone()).build(&namespace_owner),
+                Account::new(holder.clone()).build(&holder),
+                Account::new(replacement.clone()).build(&replacement),
+                Account::new(attacker.clone()).build(&attacker),
+            ],
+            [],
+        );
+        let (namespace_storage_key, dataspace_catalog) =
+            seed_active_dataspace_namespace(&mut world, "is", dataspace, &namespace_owner, 100);
+        world
+            .account_permissions
+            .insert(holder.clone(), BTreeSet::from([permission.clone()]));
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            query::store::LiveQueryStore::start_test(),
+        );
+        state.nexus.write().dataspace_catalog = dataspace_catalog;
+        let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 50, 0));
+        let mut transaction = block.transaction();
+        let executor = bundled_default_user_provided_executor();
+
+        assert!(
+            executor
+                .execute_instruction(
+                    &mut transaction,
+                    &holder,
+                    Grant::account_permission(permission.clone(), attacker.clone()).into(),
+                )
+                .is_err(),
+            "default executor must not treat a capability holder as its grant root"
+        );
+        executor
+            .execute_instruction(
+                &mut transaction,
+                &namespace_owner,
+                Grant::account_permission(permission.clone(), replacement.clone()).into(),
+            )
+            .expect("default executor permits the active namespace owner to rotate capability");
+        executor
+            .execute_instruction(
+                &mut transaction,
+                &namespace_owner,
+                Revoke::account_permission(permission.clone(), holder.clone()).into(),
+            )
+            .expect("default executor permits the active namespace owner to revoke capability");
+
+        let mut expired_lease = transaction
+            .world
+            .smart_contract_state()
+            .get(&namespace_storage_key)
+            .and_then(|bytes| NameRecordV1::decode(&mut bytes.as_slice()).ok())
+            .expect("active namespace lease");
+        expired_lease.expires_at_ms = 40;
+        expired_lease.grace_expires_at_ms = 45;
+        expired_lease.redemption_expires_at_ms = 50;
+        transaction
+            .world
+            .smart_contract_state
+            .insert(namespace_storage_key, expired_lease.encode());
+        assert!(
+            executor
+                .execute_instruction(
+                    &mut transaction,
+                    &namespace_owner,
+                    Revoke::account_permission(permission, replacement).into(),
+                )
+                .is_err(),
+            "default executor must fail closed after namespace expiry"
         );
     }
 

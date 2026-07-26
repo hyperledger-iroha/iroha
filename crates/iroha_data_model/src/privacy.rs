@@ -7122,7 +7122,7 @@ mod tests {
             Err(PrivacyStatementValidationError::DuplicateJindoEvaluationPoint)
         ));
 
-        let mut bad_matrix = value;
+        let mut bad_matrix = value.clone();
         let PrivacyStatementV1::IrohaJindoPolynomialCommitmentV0(statement) = &mut bad_matrix
         else {
             unreachable!()

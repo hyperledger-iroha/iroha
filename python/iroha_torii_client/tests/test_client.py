@@ -29,6 +29,8 @@ from iroha_torii_client import (  # noqa: E402  (import depends on sys.path muta
     KagemushaRedeemRequestV4,
     KagemushaTopUpRequestV4,
     MultisigResponse,
+    NativeMultisigProposalState,
+    NativeMultisigSpec,
     NetworkTimeSnapshot,
     NetworkTimeStatus,
     OfflineAppliedOperation,
@@ -2898,7 +2900,7 @@ def test_call_contract_response_requires_operation_receipt() -> None:
 def test_propose_multisig_posts_native_norito_instruction_payloads() -> None:
     session = RecordingSession()
     instruction = b"\x01\x02\x03\x04"
-    proposal_id = "aa" * 32
+    proposal_id = "ab" * 32
     session.queue(
         StubResponse(
             payload={
@@ -3021,6 +3023,423 @@ def test_propose_multisig_rejects_adversarial_request_shapes() -> None:
         )
 
 
+def test_approve_multisig_posts_exact_native_proposal_selector() -> None:
+    session = RecordingSession()
+    instructions_hash = "ab" * 32
+    session.queue(
+        StubResponse(
+            payload={
+                "ok": True,
+                "resolved_multisig_account_id": CANONICAL_OWNER,
+                "submitted": False,
+                "proposal_id": None,
+                "instructions_hash": instructions_hash,
+                "tx_hash_hex": None,
+                "executed_tx_hash_hex": None,
+                "creation_time_ms": 456,
+                "signing_message_b64": "AQID",
+            },
+        )
+    )
+    client = ToriiClient("http://node.test", session=session)
+
+    result = client.approve_multisig(
+        multisig_account_alias="cbdc@banka",
+        signer_account_id=CANONICAL_OWNER,
+        instructions_hash=instructions_hash,
+        creation_time_ms=456,
+        fee_payment=_sponsor_fee_payment(),
+    )
+
+    assert isinstance(result, MultisigResponse)
+    assert result.resolved_multisig_account_id == CANONICAL_OWNER
+    assert result.instructions_hash == instructions_hash
+    call = session.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "http://node.test/v1/multisig/approve"
+    assert json.loads(call["data"].decode("utf-8")) == {
+        "signer_account_id": CANONICAL_OWNER,
+        "multisig_account_alias": "cbdc@banka",
+        "instructions_hash": instructions_hash,
+        "creation_time_ms": 456,
+        "fee_payment": _sponsor_fee_payment(),
+    }
+
+
+def test_approve_multisig_rejects_ambiguous_or_noncanonical_inputs() -> None:
+    client = ToriiClient("http://node.test", session=RecordingSession())
+    proposal_id = "ab" * 32
+    kwargs = {
+        "signer_account_id": CANONICAL_OWNER,
+        "fee_payment": _authority_fee_payment(),
+        "proposal_id": proposal_id,
+    }
+    with pytest.raises(ValueError, match="exactly one"):
+        client.approve_multisig(**kwargs)
+    with pytest.raises(ValueError, match="exactly one"):
+        client.approve_multisig(
+            multisig_account_id=CANONICAL_OWNER,
+            multisig_account_alias="cbdc@banka",
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        client.approve_multisig(
+            multisig_account_id=CANONICAL_OWNER,
+            signer_account_id=CANONICAL_OWNER,
+            fee_payment=_authority_fee_payment(),
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        client.approve_multisig(
+            multisig_account_id=CANONICAL_OWNER,
+            signer_account_id=CANONICAL_OWNER,
+            fee_payment=_authority_fee_payment(),
+            proposal_id=proposal_id,
+            instructions_hash=proposal_id,
+        )
+    for invalid_hash in (
+        "",
+        "ab",
+        "AB" * 32,
+        f"{proposal_id} ",
+        "gg" * 32,
+    ):
+        with pytest.raises(RuntimeError, match="exact lowercase"):
+            client.approve_multisig(
+                multisig_account_id=CANONICAL_OWNER,
+                signer_account_id=CANONICAL_OWNER,
+                fee_payment=_authority_fee_payment(),
+                proposal_id=invalid_hash,
+            )
+    with pytest.raises(RuntimeError, match="marker bit"):
+        client.approve_multisig(
+            multisig_account_id=CANONICAL_OWNER,
+            signer_account_id=CANONICAL_OWNER,
+            fee_payment=_authority_fee_payment(),
+            proposal_id="aa" * 32,
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        client.approve_multisig(
+            multisig_account_id=CANONICAL_OWNER,
+            signer_account_id=CANONICAL_OWNER,
+            fee_payment=_authority_fee_payment(),
+            proposal_id=proposal_id,
+            creation_time_ms=-1,
+        )
+
+
+def test_get_native_multisig_spec_posts_exact_account_and_validates_policy() -> None:
+    session = RecordingSession()
+    session.queue(
+        StubResponse(
+            payload={
+                "resolved_multisig_account_id": CANONICAL_OWNER,
+                "spec": {
+                    "signatories": {CANONICAL_OWNER: 2},
+                    "quorum": 2,
+                    "transaction_ttl_ms": 60_000,
+                },
+            }
+        )
+    )
+    client = ToriiClient("http://node.test", session=session)
+
+    result = client.get_native_multisig_spec(multisig_account_id=CANONICAL_OWNER)
+
+    assert isinstance(result, NativeMultisigSpec)
+    assert result.resolved_multisig_account_id == CANONICAL_OWNER
+    assert result.signatories == ((CANONICAL_OWNER, 2),)
+    assert result.quorum == 2
+    assert result.transaction_ttl_ms == 60_000
+    call = session.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "http://node.test/v1/multisig/spec"
+    assert json.loads(call["data"].decode("utf-8")) == {
+        "multisig_account_id": CANONICAL_OWNER
+    }
+
+
+def test_get_native_multisig_spec_rejects_unreachable_or_ambiguous_policy() -> None:
+    for spec, expected in [
+        (
+            {
+                "signatories": {CANONICAL_OWNER: 1},
+                "quorum": 2,
+                "transaction_ttl_ms": 60_000,
+            },
+            "exceeds",
+        ),
+        (
+            {
+                "signatories": {CANONICAL_OWNER: True},
+                "quorum": 1,
+                "transaction_ttl_ms": 60_000,
+            },
+            "1..=255",
+        ),
+        (
+            {
+                "signatories": {CANONICAL_OWNER: 1},
+                "quorum": 1,
+                "transaction_ttl_ms": 0,
+            },
+            "transaction_ttl_ms",
+        ),
+    ]:
+        session = RecordingSession()
+        session.queue(
+            StubResponse(
+                payload={
+                    "resolved_multisig_account_id": CANONICAL_OWNER,
+                    "spec": spec,
+                }
+            )
+        )
+        with pytest.raises(RuntimeError, match=expected):
+            ToriiClient(
+                "http://node.test",
+                session=session,
+            ).get_native_multisig_spec(multisig_account_id=CANONICAL_OWNER)
+
+    client = ToriiClient("http://node.test", session=RecordingSession())
+    for invalid in ("treasury@banka", f"{CANONICAL_OWNER} "):
+        with pytest.raises(ValueError, match="multisig_account_id"):
+            client.get_native_multisig_spec(multisig_account_id=invalid)
+
+
+def _native_multisig_proposal_payload(
+    *,
+    status: str = "FINALIZED",
+) -> Dict[str, Any]:
+    instructions_hash = "ab" * 32
+    terminal = status in {"FINALIZED", "CANCELED"}
+    return {
+        "resolved_multisig_account_id": CANONICAL_OWNER,
+        "proposal_id": instructions_hash,
+        "instructions_hash": instructions_hash,
+        "operation_type": "CUSTOM_INSTRUCTION",
+        "intent": {"kind": "fi_provisioning"},
+        "proposal": {
+            "instructions": [{"Custom": {"payload": "00"}}],
+            "proposed_at_ms": 1_000,
+            "expires_at_ms": 10_000,
+            "approvals": [CANONICAL_OWNER],
+            "is_relayed": None,
+        },
+        "status": status,
+        "terminal_at_ms": 2_000 if terminal else None,
+        "terminal_block_height": 17 if terminal else None,
+        "terminal_entrypoint_account_id": CANONICAL_OWNER if terminal else None,
+        "terminal_entrypoint_hash": "cd" * 32 if terminal else None,
+        "executed_approval_block_height": 17 if status == "FINALIZED" else None,
+        "executed_approval_tx_hash": "cd" * 32 if status == "FINALIZED" else None,
+    }
+
+
+def test_resolve_native_multisig_proposal_returns_exact_execution_evidence() -> None:
+    session = RecordingSession()
+    session.queue(StubResponse(payload=_native_multisig_proposal_payload()))
+    client = ToriiClient("http://node.test", session=session)
+    instructions_hash = "ab" * 32
+
+    result = client.resolve_native_multisig_proposal(
+        multisig_account_id=CANONICAL_OWNER,
+        instructions_hash=instructions_hash,
+    )
+
+    assert isinstance(result, NativeMultisigProposalState)
+    assert result.status == "FINALIZED"
+    assert result.proposal.approvals == (CANONICAL_OWNER,)
+    assert result.proposal.instructions == ({"Custom": {"payload": "00"}},)
+    assert result.terminal_block_height == 17
+    assert result.terminal_entrypoint_account_id == CANONICAL_OWNER
+    assert result.terminal_entrypoint_hash == "cd" * 32
+    assert result.executed_approval_block_height == 17
+    assert result.executed_approval_tx_hash == "cd" * 32
+    call = session.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "http://node.test/v1/multisig/proposals/resolve"
+    assert json.loads(call["data"].decode("utf-8")) == {
+        "multisig_account_id": CANONICAL_OWNER,
+        "instructions_hash": instructions_hash,
+    }
+
+
+def test_resolve_native_multisig_proposal_rejects_ambiguous_selectors() -> None:
+    client = ToriiClient("http://node.test", session=RecordingSession())
+    instructions_hash = "ab" * 32
+    with pytest.raises(ValueError, match="exactly one"):
+        client.resolve_native_multisig_proposal(
+            multisig_account_id=CANONICAL_OWNER,
+        )
+    with pytest.raises(ValueError, match="exactly one"):
+        client.resolve_native_multisig_proposal(
+            multisig_account_id=CANONICAL_OWNER,
+            proposal_id=instructions_hash,
+            instructions_hash=instructions_hash,
+        )
+    for invalid_hash in ("AB" * 32, "ab", f"{instructions_hash} ", "gg" * 32):
+        with pytest.raises(RuntimeError, match="exact lowercase"):
+            client.resolve_native_multisig_proposal(
+                multisig_account_id=CANONICAL_OWNER,
+                proposal_id=invalid_hash,
+            )
+    with pytest.raises(RuntimeError, match="marker bit"):
+        client.resolve_native_multisig_proposal(
+            multisig_account_id=CANONICAL_OWNER,
+            proposal_id="aa" * 32,
+        )
+    with pytest.raises(ValueError, match="multisig_account_id"):
+        client.resolve_native_multisig_proposal(
+            multisig_account_id="treasury@banka",
+            proposal_id=instructions_hash,
+        )
+    assert client._session.calls == []
+
+
+def test_find_native_multisig_proposal_returns_none_only_for_canonical_404() -> None:
+    instructions_hash = "ab" * 32
+    canonical_session = RecordingSession()
+    canonical_session.queue(
+        StubResponse(
+            status_code=404,
+            payload={
+                "code": "multisig_proposal_not_found",
+                "message": "native multisig proposal was not found",
+            },
+            headers={
+                "X-Iroha-Reject-Code": "multisig_proposal_not_found",
+            },
+        )
+    )
+    client = ToriiClient("http://node.test", session=canonical_session)
+    assert (
+        client.find_native_multisig_proposal(
+            multisig_account_id=CANONICAL_OWNER,
+            instructions_hash=instructions_hash,
+        )
+        is None
+    )
+    assert json.loads(canonical_session.calls[0]["data"].decode("utf-8")) == {
+        "multisig_account_id": CANONICAL_OWNER,
+        "instructions_hash": instructions_hash,
+    }
+
+    for response in [
+        StubResponse(status_code=404, payload=None),
+        StubResponse(
+            status_code=404,
+            payload={
+                "code": "multisig_proposal_not_found",
+                "message": "native multisig proposal was not found",
+            },
+        ),
+        StubResponse(
+            status_code=404,
+            payload={
+                "code": "proxy_not_found",
+                "message": "upstream route not found",
+            },
+            headers={"X-Iroha-Reject-Code": "proxy_not_found"},
+        ),
+    ]:
+        session = RecordingSession()
+        session.queue(response)
+        client = ToriiClient("http://node.test", session=session)
+        with pytest.raises(RuntimeError, match="unexpected status 404"):
+            client.find_native_multisig_proposal(
+                multisig_account_id=CANONICAL_OWNER,
+                proposal_id=instructions_hash,
+            )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        (
+            lambda payload: payload.update({"proposal_id": "ef" * 32}),
+            "must equal",
+        ),
+        (
+            lambda payload: payload.update(
+                {
+                    "proposal_id": "aa" * 32,
+                    "instructions_hash": "aa" * 32,
+                }
+            ),
+            "marker bit",
+        ),
+        (
+            lambda payload: payload.update({"instructions_hash": "aa" * 32}),
+            "marker bit",
+        ),
+        (
+            lambda payload: payload.update({"status": "EXECUTED"}),
+            "status must be one of",
+        ),
+        (
+            lambda payload: payload.update({"terminal_block_height": None}),
+            "all present or all null",
+        ),
+        (
+            lambda payload: payload.update(
+                {"executed_approval_tx_hash": "ef" * 32}
+            ),
+            "must equal terminal",
+        ),
+        (
+            lambda payload: payload.update(
+                {
+                    "terminal_entrypoint_hash": "cc" * 32,
+                    "executed_approval_tx_hash": "cc" * 32,
+                }
+            ),
+            "marker bit",
+        ),
+        (
+            lambda payload: payload.update(
+                {"executed_approval_tx_hash": "cc" * 32}
+            ),
+            "marker bit",
+        ),
+        (
+            lambda payload: payload["proposal"].update(
+                {"approvals": [CANONICAL_OWNER, CANONICAL_OWNER]}
+            ),
+            "must not contain duplicates",
+        ),
+        (
+            lambda payload: payload["proposal"].update(
+                {"expires_at_ms": payload["proposal"]["proposed_at_ms"]}
+            ),
+            "later than",
+        ),
+        (
+            lambda payload: payload.update({"unexpected": True}),
+            "unsupported fields",
+        ),
+        (
+            lambda payload: payload["proposal"].update({"is_relayed": False}),
+            "must be null",
+        ),
+    ],
+)
+def test_resolve_native_multisig_proposal_fails_closed_on_adversarial_response(
+    mutate: Callable[[Dict[str, Any]], None],
+    expected: str,
+) -> None:
+    payload = _native_multisig_proposal_payload()
+    mutate(payload)
+    session = RecordingSession()
+    session.queue(StubResponse(payload=payload))
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(RuntimeError, match=expected):
+        client.resolve_native_multisig_proposal(
+            multisig_account_id=CANONICAL_OWNER,
+            proposal_id="ab" * 32,
+        )
+
+
 def test_propose_multisig_rejects_malformed_response_fields() -> None:
     session = RecordingSession()
     session.queue(
@@ -3093,7 +3512,7 @@ def test_propose_multisig_rejects_malformed_response_fields() -> None:
         )
     )
     client = ToriiClient("http://node.test", session=session)
-    with pytest.raises(RuntimeError, match="64 hex"):
+    with pytest.raises(RuntimeError, match="32-byte hex"):
         client.propose_multisig(
             multisig_account_alias="cbdc@banka",
             signer_account_id=CANONICAL_OWNER,

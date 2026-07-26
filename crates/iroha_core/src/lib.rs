@@ -77,6 +77,9 @@ pub mod block;
 pub mod block_sync;
 /// Bridge finality proof helpers.
 pub mod bridge;
+/// Authenticated source and Sumeragi runtime build-identity derivation.
+#[path = "../build_identity.rs"]
+pub mod build_identity;
 /// Durable archival commit-roster journal used by internal recovery audits.
 ///
 /// Finality authority is the Kura-owned, cryptographically verified v2

@@ -42,6 +42,29 @@ impl ValidSingularQuery for FindDataspaceNameOwnerById {
     }
 }
 
+impl ValidSingularQuery for FindDataspaceNameOwnerByAlias {
+    #[metrics(+"find_dataspace_name_owner_by_alias")]
+    fn execute(&self, state_ro: &impl StateReadOnly) -> Result<AccountId, QueryError> {
+        let now_ms = state_ro.latest_block().map_or(0, |block| {
+            u64::try_from(block.header().creation_time().as_millis()).unwrap_or(u64::MAX)
+        });
+        let dataspace_id = crate::sns::resolve_active_dataspace_id_by_alias(
+            state_ro.world(),
+            &state_ro.nexus().dataspace_catalog,
+            self.dataspace_alias(),
+            now_ms,
+        )
+        .map_err(|_| QueryError::NotFound)?;
+        crate::sns::active_dataspace_owner_by_id(
+            state_ro.world(),
+            &state_ro.nexus().dataspace_catalog,
+            dataspace_id,
+            now_ms,
+        )
+        .ok_or(QueryError::NotFound)
+    }
+}
+
 fn alias_lease_instruction_error(err: crate::sns::SnsError) -> InstructionExecutionError {
     match err {
         crate::sns::SnsError::NotFound(message)
@@ -1071,6 +1094,16 @@ mod tests {
         dataspace_id: DataSpaceId,
         owner: &AccountId,
     ) -> iroha_data_model::sns::NameSelectorV1 {
+        seed_dataspace_lease(world, alias, dataspace_id, owner, u64::MAX)
+    }
+
+    fn seed_dataspace_lease(
+        world: &mut World,
+        alias: &str,
+        dataspace_id: DataSpaceId,
+        owner: &AccountId,
+        expires_at_ms: u64,
+    ) -> iroha_data_model::sns::NameSelectorV1 {
         let target = AliasTargetV1::Dataspace(ResolvedDataSpaceV1::new(
             alias.parse().expect("canonical dataspace alias"),
             dataspace_id,
@@ -1084,9 +1117,9 @@ mod tests {
             vec![NameControllerV1::account(&address)],
             0,
             0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
+            expires_at_ms,
+            expires_at_ms,
+            expires_at_ms,
             crate::alias_setup::alias_registration_metadata(&target)
                 .expect("fixture dataspace metadata"),
         );
@@ -2486,6 +2519,43 @@ mod tests {
             .execute(&view)
             .expect("query succeeds");
         assert_eq!(resolved, owner);
+        let resolved = FindDataspaceNameOwnerByAlias::new("trade".to_owned())
+            .execute(&view)
+            .expect("alias query succeeds");
+        assert_eq!(resolved, owner);
+        assert_eq!(
+            FindDataspaceNameOwnerByAlias::new("unknown".to_owned()).execute(&view),
+            Err(QueryError::NotFound),
+            "an unknown alias must fail closed"
+        );
+    }
+
+    #[test]
+    fn find_dataspace_name_owner_by_alias_rejects_expired_lease() {
+        let mut state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![
+            DataSpaceMetadata::default(),
+            DataSpaceMetadata {
+                id: DataSpaceId::new(9),
+                alias: "trade".to_owned(),
+                description: None,
+                fault_tolerance: 1,
+            },
+        ])
+        .expect("catalog");
+
+        let owner = owner();
+        seed_dataspace_lease(&mut state.world, "trade", DataSpaceId::new(9), &owner, 0);
+
+        assert_eq!(
+            FindDataspaceNameOwnerByAlias::new("trade".to_owned()).execute(&state.view()),
+            Err(QueryError::NotFound),
+            "an expired namespace must never authorize delegation"
+        );
     }
 
     #[test]

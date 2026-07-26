@@ -1122,6 +1122,9 @@ fn preflight_singular_source_materialization(
         SingularQueryBox::FindDataspaceNameOwnerById(_) => {
             return Err(reject_unbounded("FindDataspaceNameOwnerById"));
         }
+        SingularQueryBox::FindDataspaceNameOwnerByAlias(_) => {
+            return Err(reject_unbounded("FindDataspaceNameOwnerByAlias"));
+        }
         SingularQueryBox::FindMusubiReleaseByRef(_) => {
             return Err(reject_unbounded("FindMusubiReleaseByRef"));
         }
@@ -1396,6 +1399,9 @@ impl ExecuteSingularQuery for SingularQueryBox {
                 Ok(SingularQueryOutputBox::from(q.execute(state)?))
             }
             SingularQueryBox::FindDataspaceNameOwnerById(q) => {
+                Ok(SingularQueryOutputBox::from(q.execute(state)?))
+            }
+            SingularQueryBox::FindDataspaceNameOwnerByAlias(q) => {
                 Ok(SingularQueryOutputBox::from(q.execute(state)?))
             }
             SingularQueryBox::FindMusubiReleaseByRef(q) => {

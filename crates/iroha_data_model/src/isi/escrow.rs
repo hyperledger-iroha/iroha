@@ -261,6 +261,120 @@ impl OpenAssetLock {
 }
 
 isi! {
+    /// Open an attestor-bound conditional escrow with ordered all-of release semantics.
+    pub struct OpenConditionalEscrow {
+        /// Caller-selected escrow identifier.
+        pub escrow_id: crate::escrow::EscrowId,
+        /// Asset definition to lock in protocol custody.
+        pub asset_definition: crate::asset::AssetDefinitionId,
+        /// Account that receives the full amount after every condition passes.
+        pub beneficiary: crate::account::AccountId,
+        /// Amount to lock.
+        pub amount: iroha_primitives::numeric::Quantity,
+        /// Immutable typed predicates and optional ledger-time window.
+        pub conditions: Vec<crate::escrow::ConditionalEscrowCondition>,
+        /// Absolute Unix timestamp (milliseconds) at or after which anyone may trigger refund.
+        pub expires_at_ms: u64,
+        /// Evidence hashes attached when opening the escrow.
+        #[cfg_attr(feature = "json", norito(default))]
+        pub evidence_hashes: Vec<iroha_crypto::Hash>,
+    }
+}
+
+impl OpenConditionalEscrow {
+    /// Construct a native ordered all-of conditional escrow.
+    #[must_use]
+    pub fn new(
+        escrow_id: crate::escrow::EscrowId,
+        asset_definition: crate::asset::AssetDefinitionId,
+        beneficiary: crate::account::AccountId,
+        amount: impl Into<iroha_primitives::numeric::Quantity>,
+        conditions: Vec<crate::escrow::ConditionalEscrowCondition>,
+        expires_at_ms: u64,
+    ) -> Self {
+        Self {
+            escrow_id,
+            asset_definition,
+            beneficiary,
+            amount: amount.into(),
+            conditions,
+            expires_at_ms,
+            evidence_hashes: Vec::new(),
+        }
+    }
+
+    /// Construct a native conditional escrow with opening evidence.
+    #[must_use]
+    pub fn with_evidence_hashes(
+        escrow_id: crate::escrow::EscrowId,
+        asset_definition: crate::asset::AssetDefinitionId,
+        beneficiary: crate::account::AccountId,
+        amount: impl Into<iroha_primitives::numeric::Quantity>,
+        conditions: Vec<crate::escrow::ConditionalEscrowCondition>,
+        expires_at_ms: u64,
+        evidence_hashes: Vec<iroha_crypto::Hash>,
+    ) -> Self {
+        Self {
+            escrow_id,
+            asset_definition,
+            beneficiary,
+            amount: amount.into(),
+            conditions,
+            expires_at_ms,
+            evidence_hashes,
+        }
+    }
+}
+
+isi! {
+    /// Attest the next ordered predicate of one native conditional escrow.
+    pub struct AttestEscrowCondition {
+        /// Conditional escrow to update.
+        pub escrow_id: crate::escrow::EscrowId,
+        /// Exact immutable condition identifier.
+        pub condition_id: crate::name::Name,
+        /// Typed value evaluated by the ledger.
+        pub value: crate::escrow::ConditionalEscrowValue,
+        /// Optional external evidence digest.
+        pub evidence_hash: Option<iroha_crypto::Hash>,
+    }
+}
+
+impl AttestEscrowCondition {
+    /// Construct an ordered conditional-escrow attestation.
+    #[must_use]
+    pub const fn new(
+        escrow_id: crate::escrow::EscrowId,
+        condition_id: crate::name::Name,
+        value: crate::escrow::ConditionalEscrowValue,
+        evidence_hash: Option<iroha_crypto::Hash>,
+    ) -> Self {
+        Self {
+            escrow_id,
+            condition_id,
+            value,
+            evidence_hash,
+        }
+    }
+}
+
+isi! {
+    /// Refund a native conditional escrow whose authoritative deadline has passed.
+    pub struct ExpireConditionalEscrow {
+        /// Conditional escrow to expire.
+        pub escrow_id: crate::escrow::EscrowId,
+    }
+}
+
+impl ExpireConditionalEscrow {
+    /// Construct a conditional-escrow expiry instruction.
+    #[must_use]
+    pub const fn new(escrow_id: crate::escrow::EscrowId) -> Self {
+        Self { escrow_id }
+    }
+}
+
+isi! {
     /// Draw down funds from an active generic asset lock.
     pub struct DrawdownAssetLock {
         /// Lock to draw down.
@@ -631,6 +745,9 @@ impl crate::seal::Instruction for CancelAssetEscrow {}
 impl crate::seal::Instruction for OpenEscrowDispute {}
 impl crate::seal::Instruction for ResolveEscrowDispute {}
 impl crate::seal::Instruction for OpenAssetLock {}
+impl crate::seal::Instruction for OpenConditionalEscrow {}
+impl crate::seal::Instruction for AttestEscrowCondition {}
+impl crate::seal::Instruction for ExpireConditionalEscrow {}
 impl crate::seal::Instruction for DrawdownAssetLock {}
 impl crate::seal::Instruction for CancelAssetLock {}
 impl crate::seal::Instruction for ExpireAssetLock {}
@@ -715,6 +832,27 @@ impl_escrow_decode_from_slice!(OpenAssetLock {
     release_authority: Option<crate::account::AccountId>,
     expires_at_ms: Option<u64>,
     evidence_hashes: Vec<iroha_crypto::Hash>,
+});
+
+impl_escrow_decode_from_slice!(OpenConditionalEscrow {
+    escrow_id: crate::escrow::EscrowId,
+    asset_definition: crate::asset::AssetDefinitionId,
+    beneficiary: crate::account::AccountId,
+    amount: iroha_primitives::numeric::Quantity,
+    conditions: Vec<crate::escrow::ConditionalEscrowCondition>,
+    expires_at_ms: u64,
+    evidence_hashes: Vec<iroha_crypto::Hash>,
+});
+
+impl_escrow_decode_from_slice!(AttestEscrowCondition {
+    escrow_id: crate::escrow::EscrowId,
+    condition_id: crate::name::Name,
+    value: crate::escrow::ConditionalEscrowValue,
+    evidence_hash: Option<iroha_crypto::Hash>,
+});
+
+impl_escrow_decode_from_slice!(ExpireConditionalEscrow {
+    escrow_id: crate::escrow::EscrowId,
 });
 
 impl_escrow_decode_from_slice!(DrawdownAssetLock {

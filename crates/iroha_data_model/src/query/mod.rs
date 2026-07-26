@@ -1175,8 +1175,10 @@ mod model {
         FindSorafsModerationSnapshot(sorafs::prelude::FindSorafsModerationSnapshot),
         /// Fetch a cursor-bounded page of committed moderation events.
         FindSorafsModerationEvents(sorafs::prelude::FindSorafsModerationEvents),
-        /// Fetch the active SNS owner for a dataspace alias.
+        /// Fetch the active SNS owner for a dataspace id.
         FindDataspaceNameOwnerById(sns::prelude::FindDataspaceNameOwnerById),
+        /// Fetch the active SNS owner for a canonical dataspace alias.
+        FindDataspaceNameOwnerByAlias(sns::prelude::FindDataspaceNameOwnerByAlias),
         /// Fetch a Musubi release by exact package reference.
         FindMusubiReleaseByRef(musubi::prelude::FindMusubiReleaseByRef),
         /// Fetch all registered versions for a Musubi package id.
@@ -4146,6 +4148,7 @@ impl_singular_queries! {
     settlement::prelude::FindFxCorridorPolicyRegistry => crate::isi::settlement::FxCorridorPolicyRegistry,
     settlement::prelude::FindFxCorridorPolicyById => crate::isi::settlement::FxCorridorPolicy,
     sns::prelude::FindDataspaceNameOwnerById => crate::account::AccountId,
+    sns::prelude::FindDataspaceNameOwnerByAlias => crate::account::AccountId,
     musubi::prelude::FindMusubiReleaseByRef => crate::musubi::MusubiRelease,
     musubi::prelude::FindMusubiPackageVersions => Vec<crate::musubi::MusubiVersion>,
     musubi::prelude::FindMusubiPackageReleases => Vec<crate::musubi::MusubiReleaseSummary>,
@@ -6658,6 +6661,8 @@ pub mod sns {
     //!
     //! Queries related to authoritative SNS-backed ownership.
 
+    use std::string::String;
+
     use derive_more::Display;
 
     use crate::nexus::DataSpaceId;
@@ -6671,6 +6676,15 @@ pub mod sns {
             /// Dataspace identifier whose leased alias owner should be resolved.
             pub dataspace_id: DataSpaceId,
         }
+
+        /// Fetch the active SNS owner for a canonical dataspace alias.
+        #[derive(Display)]
+        #[display("Find SNS dataspace owner for alias `{dataspace_alias}`")]
+        #[repr(transparent)]
+        pub struct FindDataspaceNameOwnerByAlias {
+            /// Canonical dataspace alias whose active owner should be resolved.
+            pub dataspace_alias: String,
+        }
     }
 
     impl FindDataspaceNameOwnerById {
@@ -6680,9 +6694,16 @@ pub mod sns {
         }
     }
 
+    impl FindDataspaceNameOwnerByAlias {
+        /// Return the queried dataspace alias.
+        pub fn dataspace_alias(&self) -> &str {
+            &self.dataspace_alias
+        }
+    }
+
     /// Prelude re-exports for SNS queries.
     pub mod prelude {
-        pub use super::FindDataspaceNameOwnerById;
+        pub use super::{FindDataspaceNameOwnerByAlias, FindDataspaceNameOwnerById};
     }
 }
 

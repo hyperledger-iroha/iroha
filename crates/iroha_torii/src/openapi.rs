@@ -26600,6 +26600,38 @@ fn openapi_schemas() -> Map {
                         { "type": "integer", "format": "uint64" },
                         { "type": "null" }
                     ]
+                },
+                "terminal_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_account_id": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ]
+                },
+                "executed_approval_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval block height; present only for FINALIZED."
+                },
+                "executed_approval_tx_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval transaction entrypoint hash; present only for FINALIZED."
                 }
             }
         }),
@@ -26703,6 +26735,38 @@ fn openapi_schemas() -> Map {
                         { "type": "integer", "format": "uint64" },
                         { "type": "null" }
                     ]
+                },
+                "terminal_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_account_id": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "terminal_entrypoint_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ]
+                },
+                "executed_approval_block_height": {
+                    "oneOf": [
+                        { "type": "integer", "format": "uint64", "minimum": 1 },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval block height; present only for FINALIZED."
+                },
+                "executed_approval_tx_hash": {
+                    "oneOf": [
+                        { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Exact approval transaction entrypoint hash; present only for FINALIZED."
                 }
             }
         }),

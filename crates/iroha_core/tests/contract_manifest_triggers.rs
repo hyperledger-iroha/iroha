@@ -35,8 +35,8 @@ use iroha_data_model::{
     },
     trigger::action::Repeats,
 };
-use iroha_executor_data_model::permission::account::{
-    AccountAliasPermissionScope, CanManageAccountAlias,
+use iroha_executor_data_model::permission::smart_contract::{
+    CanManageContractAlias, ContractAliasPermissionScope,
 };
 use iroha_primitives::json::Json;
 use mv::storage::StorageReadOnly;
@@ -606,13 +606,13 @@ fn activate_registers_cross_contract_manifest_trigger_callback() {
     Grant::account_permission(enact_perm, authority.clone())
         .execute(&authority, &mut stx)
         .expect("grant CanEnactGovernance");
-    let alias_manage_permission: permission::Permission = CanManageAccountAlias {
-        scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+    let alias_manage_permission: permission::Permission = CanManageContractAlias {
+        scope: ContractAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
     }
     .into();
     Grant::account_permission(alias_manage_permission, authority.clone())
         .execute(&authority, &mut stx)
-        .expect("grant universal-dataspace account-alias management");
+        .expect("grant universal-dataspace contract-alias management");
 
     let target_entrypoint = EntrypointDescriptor {
         name: "run".to_string(),

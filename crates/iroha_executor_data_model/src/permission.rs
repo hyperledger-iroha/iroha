@@ -642,10 +642,139 @@ pub mod executor {
 pub mod smart_contract {
     use super::*;
 
+    /// Closed scope carried by contract-alias management permissions.
+    #[derive(Debug, Clone, PartialEq, Eq, iroha_schema::IntoSchema)]
+    #[allow(variant_size_differences)]
+    #[norito(tag = "scope", content = "value", rename_all = "snake_case")]
+    pub enum ContractAliasPermissionScope {
+        /// Permission for domainless contract aliases in one exact dataspace.
+        Dataspace(DataSpaceId),
+        /// Permission for contract aliases in one exact dataspace-qualified domain.
+        Domain(DomainId),
+        /// Permission for one exact contract alias.
+        Alias(ContractAlias),
+    }
+
+    impl norito::json::JsonSerialize for ContractAliasPermissionScope {
+        fn json_serialize(&self, out: &mut String) {
+            out.push_str("{\"scope\":\"");
+            match self {
+                Self::Dataspace(value) => {
+                    out.push_str("dataspace\",\"value\":");
+                    norito::json::JsonSerialize::json_serialize(value, out);
+                }
+                Self::Domain(value) => {
+                    out.push_str("domain\",\"value\":");
+                    norito::json::JsonSerialize::json_serialize(value, out);
+                }
+                Self::Alias(value) => {
+                    out.push_str("alias\",\"value\":");
+                    norito::json::JsonSerialize::json_serialize(value, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+
+    impl norito::json::JsonDeserialize for ContractAliasPermissionScope {
+        fn json_deserialize(p: &mut norito::json::Parser<'_>) -> Result<Self, norito::json::Error> {
+            use norito::json::{MapVisitor, Value};
+
+            let mut visitor = MapVisitor::new(p)?;
+            let mut scope: Option<String> = None;
+            let mut value: Option<Value> = None;
+            while let Some(key) = visitor.next_key()? {
+                match key.as_str() {
+                    "scope" => {
+                        if scope.is_some() {
+                            visitor.skip_value()?;
+                            return Err(norito::json::Error::duplicate_field("scope"));
+                        }
+                        scope = Some(visitor.parse_value::<String>()?);
+                    }
+                    "value" => {
+                        if value.is_some() {
+                            visitor.skip_value()?;
+                            return Err(norito::json::Error::duplicate_field("value"));
+                        }
+                        value = Some(visitor.parse_value::<Value>()?);
+                    }
+                    other => {
+                        visitor.skip_value()?;
+                        return Err(norito::json::Error::unknown_field(other));
+                    }
+                }
+            }
+            visitor.finish()?;
+            let scope = scope.ok_or_else(|| norito::json::Error::missing_field("scope"))?;
+            let value = value.ok_or_else(|| norito::json::Error::missing_field("value"))?;
+            Self::from_scope_and_value(&scope, &value)
+        }
+
+        fn json_from_value(value: &norito::json::Value) -> Result<Self, norito::json::Error> {
+            let object = value.as_object().ok_or_else(|| {
+                norito::json::Error::Message(
+                    "expected contract-alias permission scope object".into(),
+                )
+            })?;
+            for key in object.keys() {
+                if key != "scope" && key != "value" {
+                    return Err(norito::json::Error::unknown_field(key));
+                }
+            }
+            let scope = object
+                .get("scope")
+                .and_then(norito::json::Value::as_str)
+                .ok_or_else(|| {
+                    norito::json::Error::Message(
+                        "missing contract-alias permission scope discriminator".into(),
+                    )
+                })?;
+            let value = object.get("value").ok_or_else(|| {
+                norito::json::Error::Message("missing contract-alias permission scope value".into())
+            })?;
+
+            Self::from_scope_and_value(scope, value)
+        }
+    }
+
+    impl ContractAliasPermissionScope {
+        fn from_scope_and_value(
+            scope: &str,
+            value: &norito::json::Value,
+        ) -> Result<Self, norito::json::Error> {
+            match scope {
+                "dataspace" => Ok(Self::Dataspace(
+                    <DataSpaceId as norito::json::JsonDeserialize>::json_from_value(value)?,
+                )),
+                "domain" => Ok(Self::Domain(
+                    <DomainId as norito::json::JsonDeserialize>::json_from_value(value)?,
+                )),
+                "alias" => Ok(Self::Alias(
+                    <ContractAlias as norito::json::JsonDeserialize>::json_from_value(value)?,
+                )),
+                other => Err(norito::json::Error::Message(format!(
+                    "unknown contract-alias permission scope `{other}`"
+                ))),
+            }
+        }
+    }
+
     permission! {
         /// Permission to register smart contract code artifacts.
         #[derive(Copy)]
         pub struct CanRegisterSmartContractCode;
+    }
+
+    permission! {
+        /// Permission to bind, replace, or clear contract-address aliases in one exact scope.
+        ///
+        /// This capability is deliberately independent from account/SNS alias
+        /// permissions and never authorizes account-alias mutation.
+        pub struct CanManageContractAlias {
+            /// Exact contract-alias namespace scope.
+            pub scope: ContractAliasPermissionScope,
+        }
     }
 
     permission! {
@@ -655,6 +784,80 @@ pub mod smart_contract {
             pub contract: ContractAddress,
             /// Exact case-sensitive public entrypoint selector.
             pub entrypoint: String,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use iroha_schema::{IntoSchema, Metadata};
+
+        #[test]
+        fn contract_alias_scope_uses_closed_snake_case_wire_shape() {
+            let scope = ContractAliasPermissionScope::Dataspace(DataSpaceId::new(
+                6_647_857_470_246_403_404,
+            ));
+            let json = norito::json::to_json(&scope).expect("serialize contract-alias scope");
+            assert_eq!(
+                json,
+                "{\"scope\":\"dataspace\",\"value\":6647857470246403404}"
+            );
+            let decoded: ContractAliasPermissionScope =
+                norito::json::from_str(&json).expect("deserialize contract-alias scope");
+            assert_eq!(decoded, scope);
+
+            let schema = ContractAliasPermissionScope::schema();
+            let Some(Metadata::Enum(meta)) = schema.get::<ContractAliasPermissionScope>() else {
+                panic!("contract-alias scope schema must be an enum");
+            };
+            let tags = meta
+                .variants
+                .iter()
+                .map(|variant| variant.tag.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(tags, vec!["dataspace", "domain", "alias"]);
+        }
+
+        #[test]
+        fn exact_contract_alias_scope_roundtrips_without_account_alias_coercion() {
+            let alias: ContractAlias = "limits::is".parse().expect("canonical contract alias");
+            let permission = CanManageContractAlias {
+                scope: ContractAliasPermissionScope::Alias(alias),
+            };
+            let json =
+                norito::json::to_json(&permission).expect("serialize contract-alias permission");
+            let decoded: CanManageContractAlias =
+                norito::json::from_str(&json).expect("deserialize contract-alias permission");
+            assert_eq!(decoded, permission);
+            assert!(json.contains("limits::is"));
+        }
+
+        #[test]
+        fn contract_alias_scope_rejects_unknown_missing_and_duplicate_fields() {
+            let cases = [
+                (
+                    "{\"scope\":\"dataspace\",\"value\":7,\"extra\":true}",
+                    "unknown field",
+                ),
+                ("{\"scope\":\"dataspace\"}", "missing field `value`"),
+                ("{\"value\":7}", "missing field `scope`"),
+                (
+                    "{\"scope\":\"dataspace\",\"scope\":\"domain\",\"value\":7}",
+                    "duplicate field `scope`",
+                ),
+                (
+                    "{\"scope\":\"dataspace\",\"value\":7,\"value\":8}",
+                    "duplicate field `value`",
+                ),
+            ];
+            for (json, expected) in cases {
+                let error = norito::json::from_str::<ContractAliasPermissionScope>(json)
+                    .expect_err("noncanonical contract-alias scope must fail closed");
+                assert!(
+                    error.to_string().contains(expected),
+                    "unexpected error for {json}: {error}"
+                );
+            }
         }
     }
 }

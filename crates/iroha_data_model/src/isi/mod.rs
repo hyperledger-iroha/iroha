@@ -938,6 +938,21 @@ impl From<crate::isi::escrow::OpenAssetLock> for InstructionBox {
         InstructionBox(Box::new(i))
     }
 }
+impl From<crate::isi::escrow::OpenConditionalEscrow> for InstructionBox {
+    fn from(i: crate::isi::escrow::OpenConditionalEscrow) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::escrow::AttestEscrowCondition> for InstructionBox {
+    fn from(i: crate::isi::escrow::AttestEscrowCondition) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::escrow::ExpireConditionalEscrow> for InstructionBox {
+    fn from(i: crate::isi::escrow::ExpireConditionalEscrow) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
 impl From<crate::isi::escrow::DrawdownAssetLock> for InstructionBox {
     fn from(i: crate::isi::escrow::DrawdownAssetLock) -> Self {
         InstructionBox(Box::new(i))

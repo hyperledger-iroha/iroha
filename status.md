@@ -2,6 +2,46 @@
 
 Last updated: 2026-07-26
 
+## 2026-07-26 source-bound Sumeragi and PK2 runtime admission
+
+- Certified `iroha_core` builds now reproduce the complete materialized Git
+  tree directly from the frozen plain source directory using canonical Git
+  object framing, with no `.git` dependency. The embedded SHA-256 source
+  fingerprint derives from the official base commit, that exact tree, and the
+  separately verified workspace `Cargo.lock` SHA-256. Partial inputs, ignored
+  source drift, tree/lock drift, escaping symlinks, special files, arbitrary
+  fingerprint labels, and the former `IROHA_BUILD_FINGERPRINT` relabelling
+  path fail the build.
+- Sumeragi's runtime build fingerprint now hashes a domain-separated,
+  length-framed package-version, official-commit, and authenticated-source
+  identity. Ordinary developer builds remain available under a distinct
+  non-certified domain, while `/status.build.git_commit_sha` remains the
+  official base commit for certified materializations. This semantic runtime
+  identity is trusted only together with the exact binary SHA-256 and certified
+  build provenance bound by deployment/reset authority; it is not a binary
+  digest.
+- The PK2 bridge verifier now has only the signed attestation/genesis mode. Its
+  signed compatibility-source identity remains embedded for artifact-sidecar
+  authentication, while node verification requires the reset/finality
+  authority's explicit full-node runtime fingerprint instead of assuming that
+  the verifier and node were compiled from the same source boundary.
+
+## 2026-07-26 dedicated contract-alias capability
+
+- Added `CanManageContractAlias` with a closed
+  `ContractAliasPermissionScope` for one dataspace, domain, or exact contract
+  alias. `SetContractAlias` accepts only the matching contract-alias
+  capability, including role-held permissions and stale-binding cleanup; it
+  never treats `CanManageAccountAlias` as a substitute.
+- Contract-alias capability grant and revocation follow the namespace root:
+  the active SNS dataspace owner for a dataspace or domainless exact alias,
+  and the exact domain owner for a domain or domain-qualified exact alias.
+  Genesis may bootstrap those roots, but a capability holder or bound contract
+  subject cannot proliferate the capability merely by holding or using it.
+  Expired, unknown, conflicting, sibling, and cross-dataspace namespaces fail
+  closed. Account/SNS alias management remains independently governed, and
+  neither capability authorizes the other's mutation surface.
+
 ## 2026-07-26 `optimizations` merge reconciliation
 
 - Resolved all 15 textual conflicts across the SoraFS data model and runtime,

@@ -2846,17 +2846,18 @@ fn candidate_attachments(
 
 fn adapter_fingerprints(local_peer: &PeerId, config: &SumeragiV2Config) -> AdapterFingerprints {
     let node = Hash::new(local_peer.encode());
-    let mut build_preimage = env!("CARGO_PKG_VERSION").as_bytes().to_vec();
-    build_preimage.extend_from_slice(
-        option_env!("GIT_COMMIT_HASH")
-            .unwrap_or("unknown")
-            .as_bytes(),
-    );
     AdapterFingerprints {
         node,
-        build: Hash::new(build_preimage),
+        build: compiled_runtime_build_fingerprint(),
         config: config.fingerprint(),
     }
+}
+
+fn compiled_runtime_build_fingerprint() -> Hash {
+    let preimage =
+        crate::build_identity::compiled_runtime_build_preimage(env!("CARGO_PKG_VERSION"))
+            .expect("iroha_core build.rs emits one internally consistent build identity");
+    Hash::new(preimage)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3489,6 +3490,10 @@ mod tests {
     use super::*;
     use crate::{
         NetworkMessage,
+        build_identity::{
+            authenticated_runtime_build_preimage, authenticated_source_fingerprint,
+            authenticated_source_preimage, developer_runtime_build_preimage,
+        },
         merge_sidecar::{
             CERTIFIED_MERGE_SIDECAR_VERSION_V1, CertifiedMergeSidecarChunkV1,
             CertifiedMergeSidecarCloseV1, CertifiedMergeSidecarMessage,
@@ -3497,6 +3502,81 @@ mod tests {
         },
         sumeragi::LaneRelayMessage,
     };
+
+    #[test]
+    fn runtime_build_fingerprint_binds_authenticated_source_not_only_base_commit() {
+        const COMMIT: &str = "fd251e78e4a9b337de0b50dcbf4c345b658271a0";
+        const FIRST_TREE: &str = "e81816ad04448450caa4a96dcaa4693b323ac749";
+        const SECOND_TREE: &str = "149a25b7d8ca56a3ef1b31e01ecdd7f2d7e1d343";
+        const CARGO_LOCK_SHA256: &str =
+            "90b5c32be82b2322b5a9152ea3bbd5cb4cfb6c0ba9b5c1d396a2cfc49923d6a9";
+        const VERSION: &str = "2.0.0-rc.2.0";
+        const SOURCE_PREIMAGE_HEX: &str = concat!(
+            "0000001d69726f68613a61757468656e746963617465642d736f757263653a7631",
+            "0003000000136f6666696369616c5f6769745f636f6d6d697400000028666432",
+            "353165373865346139623333376465306235306463626634633334356236353832",
+            "373161300000000b736f757263655f747265650000002865383138313661643034",
+            "343438343530636161346139366463616134363933623332336163373439000000",
+            "11636172676f5f6c6f636b5f736861323536000000403930623563333262653832",
+            "623233323262356139313532656133626264356362346366623663306261396235",
+            "6331643339366132636663343939323364366139",
+        );
+        const SOURCE_FINGERPRINT: &str =
+            "321fabf40b912ebaf8640d0a756db8f66696a8a5f74a1854b08dda149538f350";
+        const RUNTIME_PREIMAGE_HEX: &str = concat!(
+            "0000001f69726f68613a73756d65726167692d72756e74696d652d6275696c64",
+            "3a763100030000000f7061636b6167655f76657273696f6e0000000c322e302e",
+            "302d72632e322e30000000136f6666696369616c5f6769745f636f6d6d697400",
+            "000028666432353165373865346139623333376465306235306463626634633334",
+            "3562363538323731613000000019736f757263655f66696e6765727072696e74",
+            "5f7368613235360000004033323166616266343062393132656261663836343064",
+            "306137353664623866363636393661386135663734613138353462303864646131",
+            "343935333866333530",
+        );
+        const RUNTIME_HASH_HEX: &str =
+            "7464039eddfb439fcee321e19970e1964e9ada52f098c0894aed5ca7416a8cff";
+        const RUNTIME_HASH_LITERAL: &str = concat!(
+            "hash:7464039EDDFB439FCEE321E19970E1964E9ADA52F098C0894AED5CA7416A8CFF",
+            "#81B2",
+        );
+        let first_source = authenticated_source_fingerprint(COMMIT, FIRST_TREE, CARGO_LOCK_SHA256)
+            .expect("first source identity");
+        let second_source =
+            authenticated_source_fingerprint(COMMIT, SECOND_TREE, CARGO_LOCK_SHA256)
+                .expect("second source identity");
+        let first_runtime_preimage =
+            authenticated_runtime_build_preimage(VERSION, COMMIT, &first_source)
+                .expect("first runtime identity");
+        let first = Hash::new(&first_runtime_preimage);
+        let second = Hash::new(
+            authenticated_runtime_build_preimage(VERSION, COMMIT, &second_source)
+                .expect("second runtime identity"),
+        );
+
+        assert_eq!(
+            hex::encode(
+                authenticated_source_preimage(COMMIT, FIRST_TREE, CARGO_LOCK_SHA256)
+                    .expect("authenticated source preimage")
+            ),
+            SOURCE_PREIMAGE_HEX
+        );
+        assert_eq!(first_source, SOURCE_FINGERPRINT);
+        assert_eq!(hex::encode(&first_runtime_preimage), RUNTIME_PREIMAGE_HEX);
+        // `Hash::new` is BLAKE2b-256 and canonical Iroha hashes set the final
+        // byte's marker bit. This vector is directly reproducible with
+        // `hashlib.blake2b(..., digest_size=32)` followed by `digest[-1] |= 1`.
+        assert_eq!(hex::encode(first.as_ref()), RUNTIME_HASH_HEX);
+        assert_eq!(
+            norito::literal::format("hash", &hex::encode_upper(first.as_ref())),
+            RUNTIME_HASH_LITERAL
+        );
+        assert_ne!(first_source, second_source);
+        assert_ne!(first, second);
+        assert_ne!(
+            first,
+            Hash::new(developer_runtime_build_preimage(VERSION, COMMIT))
+        );
+    }
 
     #[test]
     fn committed_lane_status_publisher_retries_revision_drift_without_publication() {

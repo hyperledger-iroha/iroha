@@ -2,9 +2,14 @@
 //!
 //! This binary is deliberately a narrow deployment boundary. It accepts only
 //! the current typed JSON schemas, pins the PK2 chain, protocol, `NPoS` mode,
-//! exact reporting-node identity, ordered validator keys, and count threshold,
-//! and delegates the complete header/context/PoP/BLS verification to
-//! `iroha_core::bridge`.
+//! exact reporting-node identity, explicitly admitted full-node runtime build,
+//! ordered validator keys, and count threshold, and delegates the complete
+//! header/context/PoP/BLS verification to `iroha_core::bridge`. The verifier's
+//! independently authenticated compatibility-source identity is artifact
+//! provenance, not an implicit claim about the node it verifies.
+//! The admitted runtime fingerprint is likewise a semantic source identity;
+//! the reset/finality authority supplying it must separately authenticate the
+//! exact node binary digest and certified build provenance.
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -39,14 +44,10 @@ use iroha_data_model::{
 use norito::{JsonDeserialize, JsonSerialize};
 use sha2::{Digest, Sha256};
 
-const LEGACY_EXPECTATIONS_SCHEMA_VERSION: u8 = 2;
-const LEGACY_RECEIPT_SCHEMA_VERSION: u8 = 3;
-const ATTESTED_EXPECTATIONS_SCHEMA_VERSION: u8 = 3;
+const ATTESTED_EXPECTATIONS_SCHEMA_VERSION: u8 = 4;
 const ATTESTED_RECEIPT_SCHEMA_VERSION: u8 = 4;
 const COMMIT_DECISION_ID_VERSION: u8 = 3;
 const PK2_CHAIN_ID: &str = "cbdc16";
-const MAX_STATUS_BYTES: u64 = 1024 * 1024;
-const MAX_PROOF_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ATTESTATION_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXPECTATIONS_BYTES: u64 = 64 * 1024;
 const MAX_SIGNED_GENESIS_BYTES: u64 = 256 * 1024 * 1024;
@@ -55,7 +56,7 @@ const CHALLENGE_BYTES: u64 = 32;
 ///
 /// The explicit `black_box` use in `main` keeps this marker reachable in both
 /// host and Linux release binaries without inventing source metadata locally.
-const BUILD_SOURCE_ID: Option<&str> = option_env!("IROHA_GIT_COMMIT_HASH");
+const BUILD_SOURCE_ID: Option<&str> = option_env!("IROHA_BUILD_SOURCE_FINGERPRINT");
 
 const HELP: &str = "\
 Verify one exact current-source PK2 bridge-finality proof.
@@ -72,19 +73,14 @@ Inherited-descriptor mode replaces each input path with its `-fd` form:
 The challenge may be supplied without argv exposure as exactly 32 raw bytes
 through --challenge-fd <fd>.
 
-Legacy standalone mode remains available and is mutually exclusive:
-  pk2_bridge_finality_verify \\
-    --status <sumeragi-v2-status.json> \\
-    --proof <bridge-finality-proof.json> \\
-    --expected-roster <expected-roster.json>
-
 The expected-roster document is strict JSON:
   {
-    \"schema_version\": 3,
+    \"schema_version\": 4,
     \"chain_id\": \"cbdc16\",
     \"protocol_version\": 3,
     \"consensus_mode\": \"npos\",
     \"expected_node_key\": \"<this port's BLS public key>\",
+    \"expected_runtime_build_fingerprint\": \"hash:<admitted full-node runtime fingerprint>#<crc16>\",
     \"validator_keys\": [\"<BLS public key>\", \"...\"],
     \"min_signers\": 3,
     \"genesis_public_key\": \"<configured [genesis].public_key>\",
@@ -93,6 +89,10 @@ The expected-roster document is strict JSON:
 
 The protocol_version example is illustrative; the binary requires the
 PROTOCOL_VERSION compiled from the same current Iroha source.
+
+The expected runtime build fingerprint is admitted only as part of the
+authenticated reset/finality authority. It identifies source/runtime semantics
+and is not, by itself, proof of exact node executable bytes.
 
 On attested success, receipt schema 4 binds the reporting-node signature and
 caller challenge, exact sealed signed-genesis SHA-256 and typed block hash,
@@ -103,18 +103,11 @@ and aggregate representation.
 ";
 
 #[derive(Debug)]
-enum Cli {
-    Attested {
-        attestation: InputSource,
-        signed_genesis: InputSource,
-        expected_roster: InputSource,
-        challenge: ChallengeSource,
-    },
-    Legacy {
-        status: InputSource,
-        proof: InputSource,
-        expected_roster: InputSource,
-    },
+struct Cli {
+    attestation: InputSource,
+    signed_genesis: InputSource,
+    expected_roster: InputSource,
+    challenge: ChallengeSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,14 +123,13 @@ enum ChallengeSource {
     InheritedFd(i32),
 }
 
-#[derive(Debug, Clone, JsonSerialize, JsonDeserialize)]
-#[norito(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 struct ExpectedRosterDocument {
-    schema_version: u8,
     chain_id: ChainId,
     protocol_version: u16,
     consensus_mode: String,
     expected_node_key: String,
+    expected_runtime_build_fingerprint: String,
     validator_keys: Vec<String>,
     min_signers: u32,
 }
@@ -150,6 +142,7 @@ struct AttestedExpectedRosterDocument {
     protocol_version: u16,
     consensus_mode: String,
     expected_node_key: String,
+    expected_runtime_build_fingerprint: String,
     validator_keys: Vec<String>,
     min_signers: u32,
     genesis_public_key: String,
@@ -171,9 +164,8 @@ struct SemanticCommitDecisionIdentity {
     execution_commitment: ExecutionCommitment,
 }
 
-#[derive(Debug, Clone, JsonSerialize)]
-struct VerificationReceipt {
-    schema_version: u8,
+#[derive(Debug, Clone)]
+struct VerifiedTip {
     status: String,
     chain_id: String,
     protocol_version: u16,
@@ -190,8 +182,6 @@ struct VerificationReceipt {
     signer_indices: Vec<u32>,
     signer_count: u32,
     signed_power: u64,
-    proof_sha256: String,
-    status_sha256: String,
 }
 
 #[derive(Debug, Clone, JsonSerialize)]
@@ -257,52 +247,35 @@ fn run() -> Result<(), String> {
 }
 
 fn run_cli(cli: Cli) -> Result<String, String> {
-    let json = match cli {
-        Cli::Attested {
-            attestation,
-            signed_genesis,
-            expected_roster,
-            challenge,
-        } => {
-            let challenge = read_challenge_source(&challenge)?;
-            let attestation_json =
-                read_bounded_source(&attestation, MAX_ATTESTATION_BYTES, "attestation")?;
-            let signed_genesis =
-                read_bounded_source(&signed_genesis, MAX_SIGNED_GENESIS_BYTES, "signed genesis")?;
-            let expectations_json =
-                read_bounded_source(&expected_roster, MAX_EXPECTATIONS_BYTES, "expected roster")?;
-            let receipt = verify_attested_json_inputs(
-                &attestation_json,
-                &signed_genesis,
-                &expectations_json,
-                challenge,
-            )?;
-            norito::json::to_json(&receipt)
-        }
-        Cli::Legacy {
-            status,
-            proof,
-            expected_roster,
-        } => {
-            let status_json = read_bounded_source(&status, MAX_STATUS_BYTES, "status")?;
-            let proof_json = read_bounded_source(&proof, MAX_PROOF_BYTES, "proof")?;
-            let expectations_json =
-                read_bounded_source(&expected_roster, MAX_EXPECTATIONS_BYTES, "expected roster")?;
-            let receipt = verify_json_inputs(&status_json, &proof_json, &expectations_json)?;
-            norito::json::to_json(&receipt)
-        }
-    }
-    .map_err(|error| format!("failed to encode verification receipt: {error}"))?;
+    let challenge = read_challenge_source(&cli.challenge)?;
+    let attestation_json =
+        read_bounded_source(&cli.attestation, MAX_ATTESTATION_BYTES, "attestation")?;
+    let signed_genesis = read_bounded_source(
+        &cli.signed_genesis,
+        MAX_SIGNED_GENESIS_BYTES,
+        "signed genesis",
+    )?;
+    let expectations_json = read_bounded_source(
+        &cli.expected_roster,
+        MAX_EXPECTATIONS_BYTES,
+        "expected roster",
+    )?;
+    let receipt = verify_attested_json_inputs(
+        &attestation_json,
+        &signed_genesis,
+        &expectations_json,
+        challenge,
+    )?;
+    let json = norito::json::to_json(&receipt)
+        .map_err(|error| format!("failed to encode verification receipt: {error}"))?;
     Ok(json)
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the mutually exclusive path/fd grammar and final descriptor-uniqueness audit form one ordered fail-closed parse"
+    reason = "the path/fd grammar and final descriptor-uniqueness audit form one ordered fail-closed parse"
 )]
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
-    let mut status = None;
-    let mut proof = None;
     let mut attestation = None;
     let mut signed_genesis = None;
     let mut expected_roster = None;
@@ -318,24 +291,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             .next()
             .ok_or_else(|| format!("missing value after {argument}"))?;
         match argument.as_str() {
-            "--status" => set_input_source(
-                &mut status,
-                InputSource::Path(PathBuf::from(value)),
-                "status",
-            )?,
-            "--status-fd" => set_input_source(
-                &mut status,
-                InputSource::InheritedFd(parse_inherited_fd(&value, "status")?),
-                "status",
-            )?,
-            "--proof" => {
-                set_input_source(&mut proof, InputSource::Path(PathBuf::from(value)), "proof")?
-            }
-            "--proof-fd" => set_input_source(
-                &mut proof,
-                InputSource::InheritedFd(parse_inherited_fd(&value, "proof")?),
-                "proof",
-            )?,
             "--attestation" => set_input_source(
                 &mut attestation,
                 InputSource::Path(PathBuf::from(value)),
@@ -387,27 +342,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
 
     let expected_roster =
         expected_roster.ok_or_else(|| "missing required expected-roster input".to_owned())?;
-    let attested_mode = attestation.is_some() || signed_genesis.is_some() || challenge.is_some();
-    let cli = if attested_mode {
-        if status.is_some() || proof.is_some() {
-            return Err(
-                "attestation mode is mutually exclusive with legacy status/proof inputs".to_owned(),
-            );
-        }
-        Cli::Attested {
-            attestation: attestation
-                .ok_or_else(|| "missing required attestation input".to_owned())?,
-            signed_genesis: signed_genesis
-                .ok_or_else(|| "missing required signed-genesis input".to_owned())?,
-            expected_roster,
-            challenge: challenge.ok_or_else(|| "missing required --challenge".to_owned())?,
-        }
-    } else {
-        Cli::Legacy {
-            status: status.ok_or_else(|| "missing required status input".to_owned())?,
-            proof: proof.ok_or_else(|| "missing required proof input".to_owned())?,
-            expected_roster,
-        }
+    let cli = Cli {
+        attestation: attestation.ok_or_else(|| "missing required attestation input".to_owned())?,
+        signed_genesis: signed_genesis
+            .ok_or_else(|| "missing required signed-genesis input".to_owned())?,
+        expected_roster,
+        challenge: challenge.ok_or_else(|| "missing required --challenge".to_owned())?,
     };
     validate_distinct_inherited_fds(&cli)?;
     Ok(cli)
@@ -478,29 +418,14 @@ fn read_challenge_source(source: &ChallengeSource) -> Result<[u8; 32], String> {
 
 fn validate_distinct_inherited_fds(cli: &Cli) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    let sources: Vec<&InputSource> = match cli {
-        Cli::Attested {
-            attestation,
-            signed_genesis,
-            expected_roster,
-            challenge,
-        } => {
-            let sources = vec![attestation, signed_genesis, expected_roster];
-            if let ChallengeSource::InheritedFd(fd) = challenge
-                && !seen.insert(*fd)
-            {
-                return Err(format!(
-                    "inherited fd {fd} is reused for multiple verifier inputs"
-                ));
-            }
-            sources
-        }
-        Cli::Legacy {
-            status,
-            proof,
-            expected_roster,
-        } => vec![status, proof, expected_roster],
-    };
+    let sources = [&cli.attestation, &cli.signed_genesis, &cli.expected_roster];
+    if let ChallengeSource::InheritedFd(fd) = &cli.challenge
+        && !seen.insert(*fd)
+    {
+        return Err(format!(
+            "inherited fd {fd} is reused for multiple verifier inputs"
+        ));
+    }
     for source in sources {
         if let InputSource::InheritedFd(fd) = source
             && !seen.insert(*fd)
@@ -668,34 +593,6 @@ fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, Str
     Ok(bytes)
 }
 
-fn verify_json_inputs(
-    status_json: &[u8],
-    proof_json: &[u8],
-    expectations_json: &[u8],
-) -> Result<VerificationReceipt, String> {
-    let status_text = std::str::from_utf8(status_json)
-        .map_err(|error| format!("status is not UTF-8 JSON: {error}"))?;
-    let proof_text = std::str::from_utf8(proof_json)
-        .map_err(|error| format!("proof is not UTF-8 JSON: {error}"))?;
-    let expectations_text = std::str::from_utf8(expectations_json)
-        .map_err(|error| format!("expected roster is not UTF-8 JSON: {error}"))?;
-
-    let status = norito::json::from_json::<SumeragiV2Status>(status_text)
-        .map_err(|error| format!("invalid current SumeragiV2Status JSON: {error}"))?;
-    let proof = norito::json::from_json::<BridgeFinalityProof>(proof_text)
-        .map_err(|error| format!("invalid current BridgeFinalityProof JSON: {error}"))?;
-    let expectations = norito::json::from_json::<ExpectedRosterDocument>(expectations_text)
-        .map_err(|error| format!("invalid expected-roster JSON: {error}"))?;
-
-    verify_decoded(
-        &status,
-        &proof,
-        &expectations,
-        sha256_hex(status_json),
-        sha256_hex(proof_json),
-    )
-}
-
 fn verify_attested_json_inputs(
     attestation_json: &[u8],
     signed_genesis: &[u8],
@@ -711,7 +608,7 @@ fn verify_attested_json_inputs(
     let expectations = norito::json::from_json::<AttestedExpectedRosterDocument>(expectations_text)
         .map_err(|error| format!("invalid attested expected-roster JSON: {error}"))?;
 
-    let legacy_expectations = validate_attested_expectations(&expectations)?;
+    let verified_expectations = validate_attested_expectations(&expectations)?;
     attestation
         .verify()
         .map_err(|error| format!("reporting-node finality attestation is invalid: {error}"))?;
@@ -750,15 +647,13 @@ fn verify_attested_json_inputs(
 
     let (genesis_height_context_id, genesis_commit_decision_id) = verify_genesis_finality_proof(
         &attestation.body.genesis_finality_proof,
-        &legacy_expectations,
+        &verified_expectations,
         &genesis,
     )?;
     let tip = verify_decoded(
         &attestation.body.status,
         &attestation.body.finality_proof,
-        &legacy_expectations,
-        String::new(),
-        String::new(),
+        &verified_expectations,
     )?;
     let genesis_execution = &attestation
         .body
@@ -774,7 +669,7 @@ fn verify_attested_json_inputs(
         protocol_version: tip.protocol_version,
         expected_node_key: tip.expected_node_key,
         node_fingerprint: tip.node_fingerprint,
-        build_fingerprint: hex::encode(attestation.body.status.build_fingerprint.as_ref()),
+        build_fingerprint: canonical_hash_literal(attestation.body.status.build_fingerprint),
         config_fingerprint: hex::encode(attestation.body.status.config_fingerprint.as_ref()),
         genesis_public_key: genesis_public_key.to_string(),
         challenge: hex::encode(challenge),
@@ -811,17 +706,17 @@ fn validate_attested_expectations(
     }
     validate_sha256_literal(&expectations.signed_genesis_sha256, "signed_genesis_sha256")?;
     parse_expected_genesis_public_key(&expectations.genesis_public_key)?;
-    let legacy = ExpectedRosterDocument {
-        schema_version: LEGACY_EXPECTATIONS_SCHEMA_VERSION,
+    let verified = ExpectedRosterDocument {
         chain_id: expectations.chain_id.clone(),
         protocol_version: expectations.protocol_version,
         consensus_mode: expectations.consensus_mode.clone(),
         expected_node_key: expectations.expected_node_key.clone(),
+        expected_runtime_build_fingerprint: expectations.expected_runtime_build_fingerprint.clone(),
         validator_keys: expectations.validator_keys.clone(),
         min_signers: expectations.min_signers,
     };
-    validate_expectations(&legacy)?;
-    Ok(legacy)
+    validate_expectations(&verified)?;
+    Ok(verified)
 }
 
 fn validate_sha256_literal(value: &str, label: &str) -> Result<(), String> {
@@ -960,9 +855,7 @@ fn verify_decoded(
     status: &SumeragiV2Status,
     proof: &BridgeFinalityProof,
     expectations: &ExpectedRosterDocument,
-    status_sha256: String,
-    proof_sha256: String,
-) -> Result<VerificationReceipt, String> {
+) -> Result<VerifiedTip, String> {
     validate_expectations(expectations)?;
     status
         .validate()
@@ -976,10 +869,11 @@ fn verify_decoded(
             status.protocol_version
         ));
     }
-    let expected_build_fingerprint = compiled_build_fingerprint();
+    let expected_build_fingerprint =
+        parse_expected_runtime_build_fingerprint(&expectations.expected_runtime_build_fingerprint)?;
     if status.build_fingerprint != expected_build_fingerprint {
         return Err(format!(
-            "status build_fingerprint {} does not match this current-source verifier build {}",
+            "status build_fingerprint {} does not match the admitted full-node runtime build {}",
             hex::encode(status.build_fingerprint.as_ref()),
             hex::encode(expected_build_fingerprint.as_ref())
         ));
@@ -1155,8 +1049,7 @@ fn verify_decoded(
         .map_err(|error| format!("cryptographic bridge finality verification failed: {error}"))?;
     let commit_decision_id = semantic_commit_decision_id(&artifact.commit_qc.as_ref())?;
 
-    Ok(VerificationReceipt {
-        schema_version: LEGACY_RECEIPT_SCHEMA_VERSION,
+    Ok(VerifiedTip {
         status: "validated".to_owned(),
         chain_id: PK2_CHAIN_ID.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -1173,18 +1066,10 @@ fn verify_decoded(
         signer_indices: artifact.commit_qc.signers.clone(),
         signer_count,
         signed_power,
-        proof_sha256,
-        status_sha256,
     })
 }
 
 fn validate_expectations(expectations: &ExpectedRosterDocument) -> Result<(), String> {
-    if expectations.schema_version != LEGACY_EXPECTATIONS_SCHEMA_VERSION {
-        return Err(format!(
-            "expected-roster schema_version {} is unsupported; expected {LEGACY_EXPECTATIONS_SCHEMA_VERSION}",
-            expectations.schema_version
-        ));
-    }
     if expectations.chain_id.as_str() != PK2_CHAIN_ID {
         return Err(format!(
             "expected-roster chain_id {} is not required PK2 chain {PK2_CHAIN_ID}",
@@ -1200,6 +1085,7 @@ fn validate_expectations(expectations: &ExpectedRosterDocument) -> Result<(), St
     if expectations.consensus_mode != "npos" {
         return Err("expected-roster consensus_mode must be exactly `npos`".to_owned());
     }
+    parse_expected_runtime_build_fingerprint(&expectations.expected_runtime_build_fingerprint)?;
     let count = u32::try_from(expectations.validator_keys.len())
         .map_err(|_| "expected validator key list is too large".to_owned())?;
     let canonical_min_signers = (count != 0).then(|| u64::from(count) * 2 / 3 + 1);
@@ -1250,6 +1136,32 @@ fn parse_expected_peer_key(key: &str, label: &str) -> Result<PeerId, String> {
     Ok(peer)
 }
 
+fn parse_expected_runtime_build_fingerprint(value: &str) -> Result<Hash, String> {
+    let body = norito::literal::parse("hash", value).map_err(|error| {
+        format!(
+            "expected_runtime_build_fingerprint is not a canonical checksummed hash literal: {error}"
+        )
+    })?;
+    if body.len() != Hash::LENGTH * 2
+        || !body
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
+        || norito::literal::format("hash", body) != value
+    {
+        return Err(
+            "expected_runtime_build_fingerprint must be one canonical checksummed uppercase Iroha hash literal"
+                .to_owned(),
+        );
+    }
+    body.parse::<Hash>().map_err(|error| {
+        format!("expected_runtime_build_fingerprint is not a canonical Iroha hash: {error}")
+    })
+}
+
+fn canonical_hash_literal(hash: Hash) -> String {
+    norito::literal::format("hash", &hex::encode_upper(hash.as_ref()))
+}
+
 fn semantic_commit_decision_id(certificate: &QuorumCertificateRef) -> Result<String, String> {
     if certificate.phase != GlobalPhase::Commit {
         return Err("semantic commit decision identity requires a CommitQC".to_owned());
@@ -1269,13 +1181,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+#[cfg(test)]
 fn compiled_build_fingerprint() -> Hash {
-    let mut preimage = env!("CARGO_PKG_VERSION").as_bytes().to_vec();
-    preimage.extend_from_slice(
-        option_env!("GIT_COMMIT_HASH")
-            .unwrap_or("unknown")
-            .as_bytes(),
-    );
+    let preimage =
+        iroha_core::build_identity::compiled_runtime_build_preimage(env!("CARGO_PKG_VERSION"))
+            .expect("compiled verifier build identity");
     Hash::new(preimage)
 }
 
@@ -1483,11 +1393,11 @@ mod tests {
             liveness: SumeragiV2LivenessStatus::default(),
         };
         let expectations = ExpectedRosterDocument {
-            schema_version: LEGACY_EXPECTATIONS_SCHEMA_VERSION,
             chain_id: PK2_CHAIN_ID.into(),
             protocol_version: PROTOCOL_VERSION,
             consensus_mode: "npos".to_owned(),
             expected_node_key: expected_node.to_string(),
+            expected_runtime_build_fingerprint: canonical_hash_literal(status.build_fingerprint),
             validator_keys: context
                 .roster
                 .iter()
@@ -1528,12 +1438,8 @@ mod tests {
         }
     }
 
-    fn verify_fixture(fixture: &Fixture) -> Result<VerificationReceipt, String> {
-        let status = norito::json::to_json(&fixture.status).expect("encode status");
-        let proof = norito::json::to_json(&fixture.proof).expect("encode proof");
-        let expectations =
-            norito::json::to_json(&fixture.expectations).expect("encode expectations");
-        verify_json_inputs(status.as_bytes(), proof.as_bytes(), expectations.as_bytes())
+    fn verify_fixture(fixture: &Fixture) -> Result<VerifiedTip, String> {
+        verify_decoded(&fixture.status, &fixture.proof, &fixture.expectations)
     }
 
     fn attested_expectations(fixture: &Fixture) -> AttestedExpectedRosterDocument {
@@ -1543,6 +1449,10 @@ mod tests {
             protocol_version: fixture.expectations.protocol_version,
             consensus_mode: fixture.expectations.consensus_mode.clone(),
             expected_node_key: fixture.expectations.expected_node_key.clone(),
+            expected_runtime_build_fingerprint: fixture
+                .expectations
+                .expected_runtime_build_fingerprint
+                .clone(),
             validator_keys: fixture.expectations.validator_keys.clone(),
             min_signers: fixture.expectations.min_signers,
             genesis_public_key: fixture.genesis_public_key.to_string(),
@@ -1650,13 +1560,34 @@ mod tests {
         assert_eq!(receipt.block_hash, receipt.genesis_block_hash);
         assert_eq!(
             receipt.build_fingerprint,
-            hex::encode(compiled_build_fingerprint().as_ref())
+            canonical_hash_literal(compiled_build_fingerprint())
         );
         assert_eq!(
             receipt.config_fingerprint,
             hex::encode(fixture.status.config_fingerprint.as_ref())
         );
         assert_eq!(receipt.attestation_sha256.len(), 64);
+    }
+
+    #[test]
+    fn verifier_accepts_an_explicitly_admitted_node_build_distinct_from_its_own() {
+        let mut fixture = fixture();
+        let admitted_node_build = Hash::new(b"independently admitted full node build");
+        assert_ne!(admitted_node_build, compiled_build_fingerprint());
+        fixture.status.build_fingerprint = admitted_node_build;
+        fixture.attestation.body.status.build_fingerprint = admitted_node_build;
+        fixture.expectations.expected_runtime_build_fingerprint =
+            canonical_hash_literal(admitted_node_build);
+        resign_attestation(&mut fixture);
+
+        verify_fixture(&fixture).expect("verify standalone proof from admitted full node");
+        let expectations = attested_expectations(&fixture);
+        let receipt = verify_attested_fixture(&fixture, &expectations, fixture.challenge)
+            .expect("verify attested proof from admitted full node");
+        assert_eq!(
+            receipt.build_fingerprint,
+            canonical_hash_literal(admitted_node_build)
+        );
     }
 
     #[test]
@@ -1692,14 +1623,12 @@ mod tests {
         let mut wrong_build = self::fixture();
         wrong_build.attestation.body.status.build_fingerprint = Hash::new(b"other build");
         resign_attestation(&mut wrong_build);
+        let expectations = attested_expectations(&wrong_build);
+        let error = verify_attested_fixture(&wrong_build, &expectations, wrong_build.challenge)
+            .expect_err("reject another build");
         assert!(
-            verify_attested_fixture(
-                &wrong_build,
-                &attested_expectations(&wrong_build),
-                wrong_build.challenge
-            )
-            .expect_err("reject another build")
-            .contains("does not match this current-source verifier build")
+            error.contains("does not match the admitted full-node runtime build"),
+            "unexpected error: {error}"
         );
     }
 
@@ -1826,7 +1755,7 @@ mod tests {
         .expect("parse attested inherited-fd mode");
         assert!(matches!(
             cli,
-            Cli::Attested {
+            Cli {
                 attestation: InputSource::InheritedFd(7),
                 signed_genesis: InputSource::InheritedFd(8),
                 expected_roster: InputSource::InheritedFd(9),
@@ -1862,7 +1791,7 @@ mod tests {
         bound_challenge_file
             .flush()
             .expect("flush bound challenge input");
-        let receipt_json = run_cli(Cli::Attested {
+        let receipt_json = run_cli(Cli {
             attestation: InputSource::InheritedFd(attestation_file.as_raw_fd()),
             signed_genesis: InputSource::InheritedFd(genesis_file.as_raw_fd()),
             expected_roster: InputSource::InheritedFd(roster_file.as_raw_fd()),
@@ -1890,11 +1819,10 @@ mod tests {
     }
 
     #[test]
-    fn valid_current_height_one_produces_bound_receipt() {
+    fn current_tip_verification_produces_bound_internal_result() {
         let fixture = fixture();
         let receipt = verify_fixture(&fixture).expect("verify current proof");
 
-        assert_eq!(receipt.schema_version, LEGACY_RECEIPT_SCHEMA_VERSION);
         assert_eq!(receipt.status, "validated");
         assert_eq!(receipt.chain_id, PK2_CHAIN_ID);
         assert_eq!(receipt.protocol_version, PROTOCOL_VERSION);
@@ -1919,8 +1847,6 @@ mod tests {
         assert_eq!(receipt.min_signers, 3);
         assert_eq!(receipt.total_power, 100);
         assert_eq!(receipt.signed_power, 90);
-        assert_eq!(receipt.status_sha256.len(), 64);
-        assert_eq!(receipt.proof_sha256.len(), 64);
     }
 
     #[test]
@@ -2076,29 +2002,75 @@ mod tests {
     }
 
     #[test]
-    fn strict_expectations_json_rejects_unknown_fields() {
+    fn strict_attested_expectations_json_rejects_unknown_fields() {
         let fixture = fixture();
-        let status = norito::json::to_json(&fixture.status).expect("encode status");
-        let proof = norito::json::to_json(&fixture.proof).expect("encode proof");
+        let attestation = norito::json::to_json(&fixture.attestation).expect("encode attestation");
         let expectations =
-            norito::json::to_json(&fixture.expectations).expect("encode expectations");
+            norito::json::to_json(&attested_expectations(&fixture)).expect("encode expectations");
         let hostile = expectations.strip_suffix('}').expect("object").to_owned()
             + ",\"legacy_fallback\":true}";
 
         assert!(
-            verify_json_inputs(status.as_bytes(), proof.as_bytes(), hostile.as_bytes())
-                .expect_err("reject unknown expectation")
-                .contains("invalid expected-roster JSON")
+            verify_attested_json_inputs(
+                attestation.as_bytes(),
+                &fixture.signed_genesis,
+                hostile.as_bytes(),
+                fixture.challenge,
+            )
+            .expect_err("reject unknown expectation")
+            .contains("invalid attested expected-roster JSON")
+        );
+    }
+
+    #[test]
+    fn retired_standalone_status_and_proof_flags_are_unknown() {
+        for flag in ["--status", "--status-fd", "--proof", "--proof-fd"] {
+            assert!(
+                parse_args([flag.to_owned(), "7".to_owned()])
+                    .expect_err("retired standalone flag must be unknown")
+                    .contains("unknown argument")
+            );
+        }
+    }
+
+    #[test]
+    fn expectations_reject_noncanonical_runtime_build_fingerprint() {
+        let mut fixture = fixture();
+        fixture.expectations.expected_runtime_build_fingerprint = "a".repeat(63);
+        assert!(
+            verify_fixture(&fixture)
+                .expect_err("reject nonliteral runtime build fingerprint")
+                .contains("checksummed hash literal")
+        );
+
+        fixture.expectations.expected_runtime_build_fingerprint =
+            norito::literal::format("hash", &"00".repeat(32));
+        assert!(
+            verify_fixture(&fixture)
+                .expect_err("reject noncanonical zero Iroha hash")
+                .contains("not a canonical Iroha hash")
+        );
+
+        fixture.expectations.expected_runtime_build_fingerprint =
+            norito::literal::format("hash", &"ab".repeat(32));
+        assert!(
+            verify_fixture(&fixture)
+                .expect_err("reject lowercase hash literal")
+                .contains("canonical checksummed uppercase")
         );
     }
 
     #[test]
     fn release_binary_references_exact_source_marker() {
         let embedded = std::hint::black_box(BUILD_SOURCE_ID);
-        assert_eq!(embedded, option_env!("IROHA_GIT_COMMIT_HASH"));
+        assert_eq!(embedded, option_env!("IROHA_BUILD_SOURCE_FINGERPRINT"));
         if let Some(source_id) = embedded {
-            assert!(!source_id.is_empty());
-            assert!(source_id.is_ascii());
+            assert_eq!(source_id.len(), 64);
+            assert!(
+                source_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
         }
     }
 }

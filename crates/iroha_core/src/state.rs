@@ -40650,6 +40650,19 @@ impl State {
             {
                 return is_stale_account_alias_scope(&permission.scope);
             }
+            if let Ok(permission) = iroha_executor_data_model::permission::smart_contract::CanManageContractAlias::try_from(permission) {
+                return match &permission.scope {
+                    iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Dataspace(
+                        dataspace,
+                    ) => !dataspace_ids.contains(dataspace),
+                    iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Domain(
+                        domain,
+                    ) => !dataspace_aliases.contains(domain.dataspace().as_ref()),
+                    iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Alias(
+                        alias,
+                    ) => !dataspace_aliases.contains(alias.dataspace_segment()),
+                };
+            }
             if let Ok(permission) =
                 iroha_executor_data_model::permission::nexus::CanPublishSpaceDirectoryManifest::try_from(
                     permission,
@@ -68999,6 +69012,7 @@ seiyaku SequentialNfts {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: vec![Hash::new("public-evidence")],
+            conditions: Vec::new(),
             created_at_ms: 1,
             accepted_at_ms: Some(2),
             payment_sent_at_ms: Some(3),

@@ -133,7 +133,7 @@ use tokio::{
 
 const NODE_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Build-time source identity embedded for release artifact validation.
-const BUILD_SOURCE_ID: Option<&str> = option_env!("IROHA_GIT_COMMIT_HASH");
+const BUILD_SOURCE_ID: Option<&str> = option_env!("IROHA_BUILD_SOURCE_FINGERPRINT");
 
 fn startup_trace_enabled() -> bool {
     env::var_os("IROHA_STARTUP_TRACE").is_some()

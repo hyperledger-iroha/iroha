@@ -11,6 +11,7 @@ import pytest
 import requests
 
 from iroha_python import (
+    AccountId,
     AccountAsset,
     AccountAssetsPage,
     AssetHolderRecord,
@@ -25,6 +26,8 @@ from iroha_python import (
     TransactionDraft,
     UaidPortfolioAsset,
     authority_fee_payment,
+    conditional_escrow_evidence_hash,
+    derive_native_multisig_account_id,
 )
 from iroha_python._privacy_backends import (
     _is_pending_production_backend_label,
@@ -2478,6 +2481,212 @@ def test_asset_lock_instruction_helpers_serialize_full_surface() -> None:
     draft_encoded = [instruction.to_json() for instruction in draft.instructions]
     assert len(draft_encoded) == 4
     assert [Instruction.from_json(payload).to_json() for payload in draft_encoded] == draft_encoded
+
+
+def test_conditional_escrow_sdk_domain_separates_external_evidence_digests() -> None:
+    asset_definition_id = "7MBRDd8cGFBZkFGdDMwV7S6FPwbw"
+    source = account_address(0x73)
+    beneficiary = account_address(0x74)
+    oracle = account_address(0x75)
+    even_lsb = bytes.fromhex("11" * 31 + "10")
+    odd_lsb = bytes.fromhex("11" * 31 + "11")
+    even_hash = conditional_escrow_evidence_hash(even_lsb)
+    odd_hash = conditional_escrow_evidence_hash(odd_lsb.hex())
+
+    assert even_hash == "0afe2cfb1c72f6a1047cbef6aa96664a3b7398f2e10d1fcd6ae1a387fa4a3c13"
+    assert odd_hash == "fe4bba8076beddbfb0edbae6cbfcb65b53bca24e794bc16428438fd924ffe0e1"
+    assert even_hash != odd_hash
+    assert len(even_hash) == len(odd_hash) == 64
+    assert int(even_hash[-1], 16) & 1 == 1
+    assert int(odd_hash[-1], 16) & 1 == 1
+
+    conditions = [
+        {
+            "kind": "Oracle",
+            "value": {
+                "id": "delivery",
+                "attestor": oracle,
+                "predicate": {
+                    "kind": "Equals",
+                    "value": {"kind": "Bool", "value": True},
+                },
+                "sequence": 1,
+            },
+        },
+        {
+            "kind": "Within",
+            "value": {"id": "window", "duration_ms": 60_000},
+        },
+    ]
+    instructions = [
+        Instruction.open_conditional_escrow(
+            "conditional-sdk-1",
+            asset_definition_id,
+            beneficiary,
+            "12.5",
+            conditions,
+            1_234_567,
+            evidence_digests=[even_lsb],
+        ),
+        Instruction.attest_escrow_condition(
+            "conditional-sdk-1",
+            "delivery",
+            {"kind": "Bool", "value": True},
+            evidence_digest=odd_lsb,
+        ),
+        Instruction.expire_conditional_escrow("conditional-sdk-1"),
+    ]
+    encoded = [instruction.to_json() for instruction in instructions]
+    assert [Instruction.from_json(payload).to_json() for payload in encoded] == encoded
+    open_wire = base64.b64decode(json.loads(encoded[0]), validate=True)
+    attestation_wire = base64.b64decode(json.loads(encoded[1]), validate=True)
+    assert bytes.fromhex(even_hash) in open_wire
+    assert bytes.fromhex(odd_hash) in attestation_wire
+
+    draft = TransactionDraft(
+        TransactionConfig(
+            chain_id="chain",
+            authority=source,
+            fee_payment=authority_fee_payment(charge_limits=[]),
+        )
+    )
+    draft.open_conditional_escrow(
+        "conditional-sdk-2",
+        asset_definition_id,
+        beneficiary,
+        Decimal("12.500"),
+        tuple(conditions),
+        1_234_567,
+        evidence_digests=(even_lsb.hex(),),
+    )
+    draft.attest_escrow_condition(
+        "conditional-sdk-2",
+        "delivery",
+        {"kind": "Bool", "value": True},
+        evidence_digest=odd_lsb.hex(),
+    )
+    draft.expire_conditional_escrow("conditional-sdk-2")
+    assert len(draft.instructions) == 3
+
+
+def test_native_multisig_sdk_derives_and_roundtrips_exact_controller_instructions() -> None:
+    signer1 = account_address(0x31, 0x0171)
+    signer2 = account_address(0x32, 0x0171)
+    signatories = [(signer1, 1), (signer2, 1)]
+    expected_account = (
+        "testmYXkｿuDｦMﾆHJﾚｱMﾏz5tｼｼMhｺMuｼﾘｵLZuｴv5YｽﾅｼﾊﾉﾗLﾋｵt8"
+        "GhｺtｽpnuhzH8o9cｻﾔﾉﾀqﾖﾜTbﾒPﾌPﾗh8ﾎSﾑTXxｵpﾌｦCCﾎｴKﾄﾏﾉE12YP8"
+    )
+    account = derive_native_multisig_account_id(
+        signatories,
+        2,
+        60_000,
+        chain_discriminant=0x0171,
+    )
+
+    assert account == expected_account
+    assert (
+        derive_native_multisig_account_id(
+            reversed(signatories),
+            2,
+            60_000,
+            chain_discriminant=0x0171,
+        )
+        == account
+    )
+    parsed = AccountId(account)
+    assert parsed.is_multisig
+    assert parsed.to_i105_for_discriminant(0x0171) == account
+
+    proposed = [Instruction.expire_conditional_escrow("proposal-escrow")]
+    instructions_hash = Instruction.multisig_instructions_hash(proposed)
+    assert instructions_hash == (
+        "bbc02f80d497220545e9d0b6f99fc10aeeb6004f3950d5687abf46f54b8f99ef"
+    )
+    instructions = [
+        Instruction.multisig_register(
+            signatories,
+            2,
+            60_000,
+            chain_discriminant=0x0171,
+            home_domain=None,
+        ),
+        Instruction.multisig_propose(
+            account,
+            proposed,
+            transaction_ttl_ms=30_000,
+        ),
+        Instruction.multisig_approve(account, instructions_hash),
+    ]
+    encoded = [instruction.to_json() for instruction in instructions]
+    assert [instruction.wire_id() for instruction in instructions] == [
+        "iroha.custom",
+        "iroha.custom",
+        "iroha.custom",
+    ]
+    assert [Instruction.from_json(payload).to_json() for payload in encoded] == encoded
+
+
+def test_native_multisig_sdk_rejects_ambiguous_or_noncanonical_inputs() -> None:
+    signer1 = account_address(0x31, 0x0171)
+    signer2 = account_address(0x32, 0x0171)
+    single_key = account_address(0x33, 0x0171)
+    signatories = [(signer1, 1), (signer2, 1)]
+    account = derive_native_multisig_account_id(
+        signatories,
+        2,
+        60_000,
+        chain_discriminant=0x0171,
+    )
+    proposed = [Instruction.expire_conditional_escrow("proposal-escrow")]
+    instructions_hash = Instruction.multisig_instructions_hash(proposed)
+
+    for invalid_signatories, quorum, ttl_ms in (
+        ([], 1, 60_000),
+        ([(signer1, 1), (signer1, 1)], 1, 60_000),
+        ([(signer1, 0)], 1, 60_000),
+        (signatories, 0, 60_000),
+        (signatories, 3, 60_000),
+        (signatories, 2, 0),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            derive_native_multisig_account_id(
+                invalid_signatories,
+                quorum,
+                ttl_ms,
+                chain_discriminant=0x0171,
+            )
+    with pytest.raises(ValueError):
+        derive_native_multisig_account_id(
+            signatories,
+            2,
+            60_000,
+            chain_discriminant=0x02F1,
+        )
+    with pytest.raises(ValueError):
+        Instruction.multisig_propose(single_key, proposed)
+    with pytest.raises(ValueError):
+        Instruction.multisig_propose(account, [])
+    with pytest.raises(ValueError):
+        Instruction.multisig_propose(account, proposed, transaction_ttl_ms=0)
+    with pytest.raises(ValueError):
+        Instruction.multisig_approve(single_key, instructions_hash)
+    for invalid_hash in (
+        "",
+        f" {instructions_hash}",
+        instructions_hash.upper(),
+        instructions_hash[:-1] + "e",
+    ):
+        with pytest.raises(ValueError):
+            Instruction.multisig_approve(account, invalid_hash)
+
+
+@pytest.mark.parametrize("digest", [b"", b"1" * 31, "11" * 31, "gg" * 32])
+def test_conditional_escrow_sdk_rejects_malformed_evidence_digest(
+    digest: object,
+) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        conditional_escrow_evidence_hash(digest)  # type: ignore[arg-type]
 
 
 def test_cancel_asset_lock_and_wait_builds_compare_and_cancel_instruction() -> None:

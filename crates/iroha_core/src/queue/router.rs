@@ -53,7 +53,7 @@ use iroha_data_model::{
         AUTOSCALE_META_MANAGED, DataSpaceCatalog, DataSpaceId, LaneCatalog, LaneId,
     },
     permission::Permission,
-    smart_contract::ContractAddress,
+    smart_contract::{ContractAddress, ContractAlias},
     transaction::{Executable, ExecutableBatchItem, signed::TransactionPayload},
 };
 use iroha_executor_data_model::isi::multisig::{
@@ -74,6 +74,7 @@ use iroha_executor_data_model::permission::{
         CanPublishSpaceDirectoryManifestForAccountDomain, CanPublishSpaceDirectoryManifestForUaid,
         CanWithdrawFeeSponsorProgram,
     },
+    smart_contract::{CanManageContractAlias, ContractAliasPermissionScope},
 };
 use mv::storage::StorageReadOnly;
 use norito::codec::{Decode, Encode};
@@ -5774,6 +5775,64 @@ fn account_alias_permission_scope_dataspace_target_with_world<W: WorldReadOnly>(
     }
 }
 
+fn contract_alias_permission_scope_dataspace_target_with_state(
+    scope: &ContractAliasPermissionScope,
+    dataspace_catalog: Option<&DataSpaceCatalog>,
+    state_view: Option<&StateView<'_>>,
+) -> Option<DataSpaceId> {
+    match scope {
+        ContractAliasPermissionScope::Dataspace(dataspace_id) => Some(*dataspace_id),
+        ContractAliasPermissionScope::Domain(domain_id) => {
+            domain_dataspace_target_with_state(domain_id, dataspace_catalog, state_view)
+        }
+        ContractAliasPermissionScope::Alias(alias) => {
+            contract_alias_dataspace_target_with_state(alias, dataspace_catalog, state_view)
+        }
+    }
+}
+
+fn contract_alias_permission_scope_dataspace_target_with_world<W: WorldReadOnly>(
+    scope: &ContractAliasPermissionScope,
+    dataspace_catalog: Option<&DataSpaceCatalog>,
+    world: &W,
+    ledger_time_ms: Option<u64>,
+) -> Option<DataSpaceId> {
+    match scope {
+        ContractAliasPermissionScope::Dataspace(dataspace_id) => Some(*dataspace_id),
+        ContractAliasPermissionScope::Domain(domain_id) => {
+            domain_dataspace_target_with_world(domain_id, dataspace_catalog, world, ledger_time_ms)
+        }
+        ContractAliasPermissionScope::Alias(alias) => contract_alias_dataspace_target_with_world(
+            alias,
+            dataspace_catalog,
+            world,
+            ledger_time_ms,
+        ),
+    }
+}
+
+fn contract_alias_dataspace_target_with_state(
+    alias: &ContractAlias,
+    dataspace_catalog: Option<&DataSpaceCatalog>,
+    state_view: Option<&StateView<'_>>,
+) -> Option<DataSpaceId> {
+    dataspace_alias_target_with_state(alias.dataspace_segment(), dataspace_catalog, state_view)
+}
+
+fn contract_alias_dataspace_target_with_world<W: WorldReadOnly>(
+    alias: &ContractAlias,
+    dataspace_catalog: Option<&DataSpaceCatalog>,
+    world: &W,
+    ledger_time_ms: Option<u64>,
+) -> Option<DataSpaceId> {
+    dataspace_alias_target_with_world(
+        alias.dataspace_segment(),
+        dataspace_catalog,
+        world,
+        ledger_time_ms,
+    )
+}
+
 fn dataspace_scoped_permission_target_needs_state(permission: &Permission) -> bool {
     match permission.name() {
         "CanMintAssetWithDefinition" => permission
@@ -5919,6 +5978,17 @@ fn dataspace_scoped_permission_target(
                 .ok()
                 .and_then(|token| {
                     account_alias_permission_scope_dataspace_target_with_state(
+                        &token.scope,
+                        dataspace_catalog,
+                        state_view,
+                    )
+                }),
+            "CanManageContractAlias" => permission
+                .payload()
+                .try_into_any_norito::<CanManageContractAlias>()
+                .ok()
+                .and_then(|token| {
+                    contract_alias_permission_scope_dataspace_target_with_state(
                         &token.scope,
                         dataspace_catalog,
                         state_view,
@@ -6104,6 +6174,18 @@ fn dataspace_scoped_permission_target_with_world<W: WorldReadOnly>(
                 .ok()
                 .and_then(|token| {
                     account_alias_permission_scope_dataspace_target_with_world(
+                        &token.scope,
+                        dataspace_catalog,
+                        world,
+                        ledger_time_ms,
+                    )
+                }),
+            "CanManageContractAlias" => permission
+                .payload()
+                .try_into_any_norito::<CanManageContractAlias>()
+                .ok()
+                .and_then(|token| {
+                    contract_alias_permission_scope_dataspace_target_with_world(
                         &token.scope,
                         dataspace_catalog,
                         world,

@@ -39636,8 +39636,8 @@ seiyaku GovernanceLifecycle {
             stx.world.add_account_permission(
                 &ALICE_ID,
                 Permission::from(
-                    iroha_executor_data_model::permission::account::CanManageAccountAlias {
-                        scope: iroha_executor_data_model::permission::account::AccountAliasPermissionScope::Dataspace(
+                    iroha_executor_data_model::permission::smart_contract::CanManageContractAlias {
+                        scope: iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Dataspace(
                             DataSpaceId::UNIVERSAL,
                         ),
                     },

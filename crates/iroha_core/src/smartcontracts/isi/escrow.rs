@@ -11,18 +11,23 @@ use iroha_data_model::{
     escrow::{
         AnonymousAssetEscrowProofRecord, AnonymousAssetEscrowRecord,
         AnonymousAssetEscrowResolution, AssetEscrowKind, AssetEscrowRecord, AssetEscrowResolution,
-        AssetEscrowStatus, EscrowId,
+        AssetEscrowStatus, ConditionalEscrowAttestation, ConditionalEscrowCondition,
+        ConditionalEscrowConditionState, ConditionalEscrowPredicate, ConditionalEscrowValue,
+        EscrowId,
     },
     events::data::{
-        escrow::{AssetEscrowDisputed, AssetEscrowResolved, EscrowEvent},
+        escrow::{
+            AssetEscrowDisputed, AssetEscrowResolved, ConditionalEscrowAttested, EscrowEvent,
+        },
         prelude::{AssetChanged, AssetEvent},
     },
     fastpq::TransferDeltaTranscript,
     isi::escrow::{
-        AcceptAnonymousAssetEscrow, AcceptAssetEscrow, CancelAnonymousAssetEscrow,
-        CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
-        MarkAnonymousEscrowPaymentSent, MarkEscrowPaymentSent, OpenAnonymousAssetEscrow,
-        OpenAnonymousEscrowDispute, OpenAssetEscrow, OpenAssetLock, OpenEscrowDispute,
+        AcceptAnonymousAssetEscrow, AcceptAssetEscrow, AttestEscrowCondition,
+        CancelAnonymousAssetEscrow, CancelAssetEscrow, CancelAssetLock, DrawdownAssetLock,
+        ExpireAssetLock, ExpireConditionalEscrow, MarkAnonymousEscrowPaymentSent,
+        MarkEscrowPaymentSent, OpenAnonymousAssetEscrow, OpenAnonymousEscrowDispute,
+        OpenAssetEscrow, OpenAssetLock, OpenConditionalEscrow, OpenEscrowDispute,
         ReleaseAnonymousAssetEscrow, ReleaseAssetEscrow, ResolveAnonymousEscrowDispute,
         ResolveEscrowDispute,
     },
@@ -113,6 +118,13 @@ fn ensure_resolution_split(
 fn ensure_asset_lock(record: &AssetEscrowRecord) -> Result<(), Error> {
     if record.kind != AssetEscrowKind::Lock {
         return Err(validation_err("escrow is not a generic asset lock"));
+    }
+    Ok(())
+}
+
+fn ensure_conditional_escrow(record: &AssetEscrowRecord) -> Result<(), Error> {
+    if record.kind != AssetEscrowKind::Conditional || record.conditions.is_empty() {
+        return Err(validation_err("escrow is not a native conditional escrow"));
     }
     Ok(())
 }
@@ -921,6 +933,7 @@ pub(crate) fn partition_orderbook_asset_lock(
         release_authority: Some(release_authority),
         expires_at_ms: Some(expires_at_ms),
         evidence_hashes: Vec::new(),
+        conditions: Vec::new(),
         created_at_ms: now_ms,
         accepted_at_ms: None,
         payment_sent_at_ms: None,
@@ -1513,6 +1526,7 @@ impl Execute for OpenAssetEscrow {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: self.evidence_hashes,
+            conditions: Vec::new(),
             created_at_ms: state_transaction.block_unix_timestamp_ms(),
             accepted_at_ms: None,
             payment_sent_at_ms: None,
@@ -1886,6 +1900,7 @@ fn execute_open_asset_lock(
         release_authority: instruction.release_authority,
         expires_at_ms: instruction.expires_at_ms,
         evidence_hashes: instruction.evidence_hashes,
+        conditions: Vec::new(),
         created_at_ms: state_transaction.block_unix_timestamp_ms(),
         accepted_at_ms: None,
         payment_sent_at_ms: None,
@@ -2078,6 +2093,405 @@ impl Execute for ExpireAssetLock {
         record.status = AssetEscrowStatus::Expired;
         record.remaining_amount = Quantity::zero();
         record.closed_at_ms = Some(state_transaction.block_unix_timestamp_ms());
+        state_transaction
+            .world
+            .insert_asset_escrow_entry(record.clone());
+        state_transaction
+            .world
+            .emit_events(Some(EscrowEvent::Expired(record)));
+        Ok(())
+    }
+}
+
+const MAX_CONDITIONAL_ESCROW_CONDITIONS: usize = 64;
+const MAX_CONDITIONAL_ESCROW_EVIDENCE_HASHES: usize = 64;
+const MAX_CONDITIONAL_ESCROW_TEXT_BYTES: usize = 1_024;
+
+fn validate_conditional_escrow_value(value: &ConditionalEscrowValue) -> Result<(), Error> {
+    if let ConditionalEscrowValue::Text(value) = value
+        && (value.is_empty() || value.len() > MAX_CONDITIONAL_ESCROW_TEXT_BYTES)
+    {
+        return Err(validation_err(
+            "conditional escrow text value must contain 1..=1024 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn conditional_escrow_predicate_matches(
+    predicate: &ConditionalEscrowPredicate,
+    value: &ConditionalEscrowValue,
+) -> bool {
+    match (predicate, value) {
+        (ConditionalEscrowPredicate::Equals(expected), actual) => expected == actual,
+        (
+            ConditionalEscrowPredicate::QuantityAtMost(maximum),
+            ConditionalEscrowValue::Quantity(actual),
+        ) => actual <= maximum,
+        _ => false,
+    }
+}
+
+impl Execute for OpenConditionalEscrow {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        reject_reserved_orderbook_escrow_id(&self.escrow_id)?;
+        if state_transaction
+            .world
+            .asset_escrows
+            .get(&self.escrow_id)
+            .is_some()
+            || state_transaction
+                .world
+                .anonymous_asset_escrows
+                .get(&self.escrow_id)
+                .is_some()
+        {
+            return Err(validation_err("escrow already exists"));
+        }
+        ensure_positive(&self.amount)?;
+        if self.conditions.is_empty() || self.conditions.len() > MAX_CONDITIONAL_ESCROW_CONDITIONS {
+            return Err(validation_err(
+                "conditional escrow must contain 1..=64 conditions",
+            ));
+        }
+        if self.evidence_hashes.len() > MAX_CONDITIONAL_ESCROW_EVIDENCE_HASHES {
+            return Err(validation_err(
+                "conditional escrow may contain at most 64 opening evidence hashes",
+            ));
+        }
+
+        let created_at_ms = state_transaction.block_unix_timestamp_ms();
+        if self.expires_at_ms <= created_at_ms {
+            return Err(validation_err(
+                "conditional escrow expiry must be later than its committed creation time",
+            ));
+        }
+
+        let mut condition_ids = BTreeSet::new();
+        let mut oracle_sequences = BTreeSet::new();
+        let mut oracle_count = 0_u32;
+        let mut within_deadline_ms = None::<u64>;
+        for condition in &self.conditions {
+            if !condition_ids.insert(condition.id().clone()) {
+                return Err(validation_err(
+                    "conditional escrow condition ids must be unique",
+                ));
+            }
+            match condition {
+                ConditionalEscrowCondition::Oracle(condition) => {
+                    oracle_count = oracle_count.checked_add(1).ok_or_else(|| {
+                        validation_err("conditional escrow oracle count overflow")
+                    })?;
+                    if !oracle_sequences.insert(condition.sequence.get()) {
+                        return Err(validation_err(
+                            "conditional escrow oracle sequences must be unique",
+                        ));
+                    }
+                    state_transaction.world.account(&condition.attestor)?;
+                    if let ConditionalEscrowPredicate::Equals(value) = &condition.predicate {
+                        validate_conditional_escrow_value(value)?;
+                    }
+                }
+                ConditionalEscrowCondition::Within(condition) => {
+                    if within_deadline_ms.is_some() {
+                        return Err(validation_err(
+                            "conditional escrow may contain at most one ledger-time window",
+                        ));
+                    }
+                    let deadline = created_at_ms
+                        .checked_add(condition.duration_ms.get())
+                        .ok_or_else(|| {
+                            validation_err("conditional escrow within deadline overflow")
+                        })?;
+                    within_deadline_ms = Some(deadline);
+                }
+            }
+        }
+        if oracle_count == 0 {
+            return Err(validation_err(
+                "conditional escrow must contain at least one oracle condition",
+            ));
+        }
+        let expected_sequences = (1..=oracle_count).collect::<BTreeSet<_>>();
+        if oracle_sequences != expected_sequences {
+            return Err(validation_err(
+                "conditional escrow oracle sequences must be contiguous starting at one",
+            ));
+        }
+
+        let effective_expiry_ms = within_deadline_ms.map_or(self.expires_at_ms, |deadline| {
+            deadline.min(self.expires_at_ms)
+        });
+        if effective_expiry_ms <= created_at_ms {
+            return Err(validation_err(
+                "conditional escrow effective expiry must be in the future",
+            ));
+        }
+
+        let spec = state_transaction
+            .numeric_spec_for(&self.asset_definition)
+            .map_err(Error::from)?;
+        assert_numeric_spec_with(self.amount.as_numeric(), spec)?;
+        state_transaction.world.account(authority)?;
+        state_transaction.world.account(&self.beneficiary)?;
+        state_transaction
+            .world
+            .asset_definition(&self.asset_definition)?;
+
+        let custody = escrow_custody_account_id(
+            state_transaction.chain_id(),
+            &self.escrow_id,
+            &self.asset_definition,
+        )?;
+        let source_asset = AssetId::new(self.asset_definition.clone(), authority.clone());
+        let custody_asset = AssetId::new(self.asset_definition.clone(), custody.clone());
+        let custody_created = ensure_custody_account(&custody, state_transaction)?;
+        let transfer_result = transfer_numeric_asset_for_escrow(
+            state_transaction,
+            &source_asset,
+            &custody_asset,
+            &self.amount,
+            NumericAssetTransferSourcePolicy::User,
+        );
+        if transfer_result.is_err() && custody_created {
+            state_transaction.world.accounts.remove(custody.clone());
+        }
+        let delta = transfer_result?;
+        state_transaction.record_transfer_transcript(authority, delta)?;
+
+        let record = AssetEscrowRecord {
+            id: self.escrow_id,
+            seller: authority.clone(),
+            buyer: Some(self.beneficiary),
+            asset_definition: self.asset_definition,
+            amount: self.amount.clone(),
+            custody,
+            status: AssetEscrowStatus::Locked,
+            kind: AssetEscrowKind::Conditional,
+            remaining_amount: self.amount,
+            release_authority: None,
+            expires_at_ms: Some(effective_expiry_ms),
+            evidence_hashes: self.evidence_hashes,
+            conditions: self
+                .conditions
+                .into_iter()
+                .map(|condition| ConditionalEscrowConditionState {
+                    condition,
+                    attestation: None,
+                    satisfied_at_ms: None,
+                })
+                .collect(),
+            created_at_ms,
+            accepted_at_ms: None,
+            payment_sent_at_ms: None,
+            disputed_at_ms: None,
+            closed_at_ms: None,
+            resolution: None,
+        };
+        state_transaction
+            .world
+            .insert_asset_escrow_entry(record.clone());
+        state_transaction
+            .world
+            .emit_events(Some(EscrowEvent::Opened(record)));
+        Ok(())
+    }
+}
+
+impl Execute for AttestEscrowCondition {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let Some(mut record) = state_transaction
+            .world
+            .asset_escrows
+            .get(&self.escrow_id)
+            .cloned()
+        else {
+            return Err(validation_err("escrow not found"));
+        };
+        ensure_conditional_escrow(&record)?;
+        if record.status != AssetEscrowStatus::Locked {
+            return Err(validation_err(
+                "only locked conditional escrows can be attested",
+            ));
+        }
+        let now_ms = state_transaction.block_unix_timestamp_ms();
+        let expires_at_ms = record
+            .expires_at_ms
+            .ok_or_else(|| validation_err("conditional escrow has no authoritative expiry"))?;
+        if now_ms >= expires_at_ms {
+            return Err(validation_err(
+                "conditional escrow attestation is at or after its expiry",
+            ));
+        }
+        validate_conditional_escrow_value(&self.value)?;
+
+        let condition_index = record
+            .conditions
+            .iter()
+            .position(|state| state.condition.id() == &self.condition_id)
+            .ok_or_else(|| validation_err("conditional escrow condition not found"))?;
+        let (attestor, predicate, sequence) =
+            match record.conditions[condition_index].condition.clone() {
+                ConditionalEscrowCondition::Oracle(condition) => (
+                    condition.attestor,
+                    condition.predicate,
+                    condition.sequence.get(),
+                ),
+                ConditionalEscrowCondition::Within(_) => {
+                    return Err(validation_err(
+                        "ledger-time conditions cannot be attested by an account",
+                    ));
+                }
+            };
+        if &attestor != authority {
+            return Err(validation_err(
+                "only the exact configured attestor may attest this condition",
+            ));
+        }
+        if record.conditions[condition_index].attestation.is_some()
+            || record.conditions[condition_index].satisfied_at_ms.is_some()
+        {
+            return Err(validation_err(
+                "conditional escrow condition is already satisfied",
+            ));
+        }
+
+        let next_sequence = record
+            .conditions
+            .iter()
+            .filter_map(|state| match &state.condition {
+                ConditionalEscrowCondition::Oracle(condition)
+                    if state.satisfied_at_ms.is_none() =>
+                {
+                    Some(condition.sequence.get())
+                }
+                _ => None,
+            })
+            .min()
+            .ok_or_else(|| validation_err("conditional escrow has no pending oracle condition"))?;
+        if sequence != next_sequence {
+            return Err(validation_err(
+                "conditional escrow conditions must be attested in exact sequence",
+            ));
+        }
+        if !conditional_escrow_predicate_matches(&predicate, &self.value) {
+            return Err(validation_err(
+                "conditional escrow attestation does not satisfy its typed predicate",
+            ));
+        }
+
+        record.conditions[condition_index].attestation = Some(ConditionalEscrowAttestation {
+            attestor: authority.clone(),
+            value: self.value,
+            evidence_hash: self.evidence_hash,
+            committed_at_ms: now_ms,
+        });
+        record.conditions[condition_index].satisfied_at_ms = Some(now_ms);
+
+        let all_oracles_satisfied = record.conditions.iter().all(|state| {
+            matches!(&state.condition, ConditionalEscrowCondition::Within(_))
+                || state.satisfied_at_ms.is_some()
+        });
+        if all_oracles_satisfied {
+            for state in &mut record.conditions {
+                if matches!(&state.condition, ConditionalEscrowCondition::Within(_)) {
+                    state.satisfied_at_ms = Some(now_ms);
+                }
+            }
+        }
+        let automatically_released = record
+            .conditions
+            .iter()
+            .all(|state| state.satisfied_at_ms.is_some());
+        if automatically_released {
+            let destination = record
+                .buyer
+                .clone()
+                .ok_or_else(|| validation_err("conditional escrow beneficiary missing"))?;
+            let custody_asset = custody_asset(&record);
+            let destination_asset = party_asset(&record, &destination);
+            let delta = transfer_numeric_asset_for_escrow(
+                state_transaction,
+                &custody_asset,
+                &destination_asset,
+                &record.remaining_amount,
+                NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+            )?;
+            state_transaction.record_transfer_transcript(authority, delta)?;
+            record.remaining_amount = Quantity::zero();
+            record.status = AssetEscrowStatus::Released;
+            record.closed_at_ms = Some(now_ms);
+        }
+
+        state_transaction
+            .world
+            .insert_asset_escrow_entry(record.clone());
+        state_transaction
+            .world
+            .emit_events(Some(EscrowEvent::Attested(ConditionalEscrowAttested {
+                escrow: record.clone(),
+                condition_id: self.condition_id,
+                attestor: authority.clone(),
+                automatically_released,
+            })));
+        if automatically_released {
+            state_transaction
+                .world
+                .emit_events(Some(EscrowEvent::Released(record)));
+        }
+        Ok(())
+    }
+}
+
+impl Execute for ExpireConditionalEscrow {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let Some(mut record) = state_transaction
+            .world
+            .asset_escrows
+            .get(&self.escrow_id)
+            .cloned()
+        else {
+            return Err(validation_err("escrow not found"));
+        };
+        ensure_conditional_escrow(&record)?;
+        if record.status != AssetEscrowStatus::Locked {
+            return Err(validation_err("only locked conditional escrows can expire"));
+        }
+        let expires_at_ms = record
+            .expires_at_ms
+            .ok_or_else(|| validation_err("conditional escrow has no authoritative expiry"))?;
+        let now_ms = state_transaction.block_unix_timestamp_ms();
+        if now_ms < expires_at_ms {
+            return Err(validation_err(
+                "conditional escrow expiry has not been reached",
+            ));
+        }
+
+        let custody_asset = custody_asset(&record);
+        let seller_asset = party_asset(&record, &record.seller);
+        let delta = transfer_numeric_asset_for_escrow(
+            state_transaction,
+            &custody_asset,
+            &seller_asset,
+            &record.remaining_amount,
+            NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+        )?;
+        state_transaction.record_transfer_transcript(authority, delta)?;
+        record.status = AssetEscrowStatus::Expired;
+        record.remaining_amount = Quantity::zero();
+        record.closed_at_ms = Some(now_ms);
         state_transaction
             .world
             .insert_asset_escrow_entry(record.clone());
@@ -2828,13 +3242,17 @@ mod tests {
             ASSET_ISSUER_USAGE_POLICY_METADATA_KEY, AssetIssuerUsagePolicyV1,
             AssetSubjectBindingV1, definition::AssetConfidentialPolicy,
         },
+        escrow::{ConditionalEscrowOracleCondition, ConditionalEscrowWithinCondition},
         events::{EventBox, data::prelude as data_pre},
         isi::SetAssetTransferFreeze,
         permission::Permissions,
     };
     use iroha_executor_data_model::permission::{Permission as _, escrow::CanResolveEscrowDispute};
     use iroha_primitives::json::Json;
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        num::{NonZeroU32, NonZeroU64},
+    };
 
     fn fixture_account(label: &str) -> AccountId {
         let seed: Vec<u8> = label.as_bytes().iter().copied().cycle().take(32).collect();
@@ -2853,6 +3271,27 @@ mod tests {
 
     fn fixture_escrow_id(label: &str) -> EscrowId {
         EscrowId::new(Hash::new(format!("native-escrow-test:{label}")))
+    }
+
+    fn oracle_condition(
+        id: &str,
+        attestor: &AccountId,
+        predicate: ConditionalEscrowPredicate,
+        sequence: u32,
+    ) -> ConditionalEscrowCondition {
+        ConditionalEscrowCondition::Oracle(ConditionalEscrowOracleCondition {
+            id: id.parse().expect("condition id"),
+            attestor: attestor.clone(),
+            predicate,
+            sequence: NonZeroU32::new(sequence).expect("non-zero condition sequence"),
+        })
+    }
+
+    fn within_condition(id: &str, duration_ms: u64) -> ConditionalEscrowCondition {
+        ConditionalEscrowCondition::Within(ConditionalEscrowWithinCondition {
+            id: id.parse().expect("condition id"),
+            duration_ms: NonZeroU64::new(duration_ms).expect("non-zero condition duration"),
+        })
     }
 
     fn block_header(timestamp_ms: u64) -> iroha_data_model::block::BlockHeader {
@@ -3053,6 +3492,7 @@ mod tests {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: Vec::new(),
+            conditions: Vec::new(),
             created_at_ms: 1,
             accepted_at_ms: None,
             payment_sent_at_ms: None,
@@ -4251,6 +4691,481 @@ mod tests {
         assert_eq!(
             escrow_record(&tx, &future_id).status,
             AssetEscrowStatus::Locked
+        );
+    }
+
+    #[test]
+    fn conditional_escrow_enforces_ordered_attestors_and_releases_atomically() {
+        let seller = fixture_account("conditional-seller");
+        let beneficiary = fixture_account("conditional-beneficiary");
+        let delivery_oracle = fixture_account("conditional-delivery-oracle");
+        let asset_definition = fixture_asset_definition_id();
+        let escrow_id = fixture_escrow_id("conditional-ordered-release");
+        let amount = Quantity::from(40_u32);
+        let state = state_with_parties(
+            &seller,
+            &beneficiary,
+            &delivery_oracle,
+            &asset_definition,
+            Quantity::from(100_u32),
+        );
+        let mut block = state.block(block_header(1_000));
+        let mut tx = block.transaction();
+        seed_test_call_hash(&mut tx, 0xD1);
+
+        OpenConditionalEscrow::new(
+            escrow_id,
+            asset_definition.clone(),
+            beneficiary.clone(),
+            amount.clone(),
+            vec![
+                oracle_condition(
+                    "delivered",
+                    &delivery_oracle,
+                    ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                    1,
+                ),
+                oracle_condition(
+                    "delay_days",
+                    &beneficiary,
+                    ConditionalEscrowPredicate::QuantityAtMost(Quantity::from(3_u32)),
+                    2,
+                ),
+                within_condition("settlement_window", 5_000),
+            ],
+            10_000,
+        )
+        .execute(&seller, &mut tx)
+        .expect("open native conditional escrow");
+
+        let opened = FindAssetEscrowById { escrow_id }
+            .execute(&tx)
+            .expect("query native conditional escrow");
+        assert_eq!(opened.kind, AssetEscrowKind::Conditional);
+        assert_eq!(opened.status, AssetEscrowStatus::Locked);
+        assert_eq!(opened.expires_at_ms, Some(6_000));
+        assert_eq!(opened.conditions.len(), 3);
+        assert_eq!(
+            balance(&tx, &seller, &asset_definition),
+            Quantity::from(60_u32)
+        );
+        assert_eq!(balance(&tx, &opened.custody, &asset_definition), amount);
+
+        let out_of_order = AttestEscrowCondition::new(
+            escrow_id,
+            "delay_days".parse().expect("condition id"),
+            ConditionalEscrowValue::Quantity(Quantity::from(2_u32)),
+            None,
+        )
+        .execute(&beneficiary, &mut tx)
+        .expect_err("second condition cannot be attested before the first");
+        assert!(out_of_order.to_string().contains("exact sequence"));
+
+        let wrong_attestor = AttestEscrowCondition::new(
+            escrow_id,
+            "delivered".parse().expect("condition id"),
+            ConditionalEscrowValue::Bool(true),
+            None,
+        )
+        .execute(&seller, &mut tx)
+        .expect_err("a different account cannot attest");
+        assert!(
+            wrong_attestor
+                .to_string()
+                .contains("exact configured attestor")
+        );
+
+        let wrong_type = AttestEscrowCondition::new(
+            escrow_id,
+            "delivered".parse().expect("condition id"),
+            ConditionalEscrowValue::Text("true".to_owned()),
+            None,
+        )
+        .execute(&delivery_oracle, &mut tx)
+        .expect_err("typed predicates reject stringly-typed truth values");
+        assert!(wrong_type.to_string().contains("typed predicate"));
+
+        let delivery_evidence = Hash::new("delivery-oracle-evidence");
+        AttestEscrowCondition::new(
+            escrow_id,
+            "delivered".parse().expect("condition id"),
+            ConditionalEscrowValue::Bool(true),
+            Some(delivery_evidence),
+        )
+        .execute(&delivery_oracle, &mut tx)
+        .expect("first exact attestor satisfies first predicate");
+
+        let intermediate = FindAssetEscrowById { escrow_id }
+            .execute(&tx)
+            .expect("query intermediate condition state");
+        assert_eq!(intermediate.status, AssetEscrowStatus::Locked);
+        assert_eq!(
+            balance(&tx, &beneficiary, &asset_definition),
+            Quantity::zero(),
+            "an intermediate attestation must never release value"
+        );
+        assert_eq!(
+            intermediate.conditions[0]
+                .attestation
+                .as_ref()
+                .expect("query exposes exact attestation")
+                .evidence_hash,
+            Some(delivery_evidence)
+        );
+        assert_eq!(intermediate.conditions[0].satisfied_at_ms, Some(1_000));
+        assert!(intermediate.conditions[1].satisfied_at_ms.is_none());
+        assert!(intermediate.conditions[2].satisfied_at_ms.is_none());
+
+        let replay = AttestEscrowCondition::new(
+            escrow_id,
+            "delivered".parse().expect("condition id"),
+            ConditionalEscrowValue::Bool(true),
+            None,
+        )
+        .execute(&delivery_oracle, &mut tx)
+        .expect_err("an attestation is exactly-once");
+        assert!(replay.to_string().contains("already satisfied"));
+
+        for bypass in [
+            DrawdownAssetLock::new(escrow_id, amount.clone(), amount.clone())
+                .execute(&beneficiary, &mut tx),
+            CancelAssetLock::new(escrow_id, amount.clone()).execute(&seller, &mut tx),
+            ExpireAssetLock::new(escrow_id).execute(&seller, &mut tx),
+        ] {
+            let error = bypass.expect_err("generic lock routes cannot bypass conditional policy");
+            assert!(error.to_string().contains("not a generic asset lock"));
+        }
+
+        AttestEscrowCondition::new(
+            escrow_id,
+            "delay_days".parse().expect("condition id"),
+            ConditionalEscrowValue::Quantity(Quantity::from(2_u32)),
+            Some(Hash::new("delivery-delay-evidence")),
+        )
+        .execute(&beneficiary, &mut tx)
+        .expect("final exact attestation releases in the same state transition");
+
+        let released = FindAssetEscrowById { escrow_id }
+            .execute(&tx)
+            .expect("query released conditional escrow");
+        assert_eq!(released.status, AssetEscrowStatus::Released);
+        assert_eq!(released.remaining_amount, Quantity::zero());
+        assert_eq!(released.closed_at_ms, Some(1_000));
+        assert!(
+            released
+                .conditions
+                .iter()
+                .all(|condition| condition.satisfied_at_ms == Some(1_000))
+        );
+        assert_eq!(
+            balance(&tx, &beneficiary, &asset_definition),
+            Quantity::from(40_u32)
+        );
+        assert_eq!(
+            balance(&tx, &released.custody, &asset_definition),
+            Quantity::zero()
+        );
+
+        let terminal_replay = AttestEscrowCondition::new(
+            escrow_id,
+            "delay_days".parse().expect("condition id"),
+            ConditionalEscrowValue::Quantity(Quantity::from(2_u32)),
+            None,
+        )
+        .execute(&beneficiary, &mut tx)
+        .expect_err("released escrow cannot be attested again");
+        assert!(terminal_replay.to_string().contains("only locked"));
+    }
+
+    #[test]
+    fn conditional_escrow_rejects_malformed_policies_without_locking_value() {
+        let seller = fixture_account("conditional-policy-seller");
+        let beneficiary = fixture_account("conditional-policy-beneficiary");
+        let oracle = fixture_account("conditional-policy-oracle");
+        let asset_definition = fixture_asset_definition_id();
+        let state = state_with_parties(
+            &seller,
+            &beneficiary,
+            &oracle,
+            &asset_definition,
+            Quantity::from(100_u32),
+        );
+        let mut block = state.block(block_header(5_000));
+        let mut tx = block.transaction();
+        seed_test_call_hash(&mut tx, 0xD2);
+
+        let cases = vec![
+            (
+                "duplicate-ids",
+                vec![
+                    oracle_condition(
+                        "same",
+                        &oracle,
+                        ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                        1,
+                    ),
+                    within_condition("same", 1_000),
+                ],
+                10_000,
+                "ids must be unique",
+            ),
+            (
+                "duplicate-sequence",
+                vec![
+                    oracle_condition(
+                        "one",
+                        &oracle,
+                        ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                        1,
+                    ),
+                    oracle_condition(
+                        "two",
+                        &beneficiary,
+                        ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                        1,
+                    ),
+                ],
+                10_000,
+                "sequences must be unique",
+            ),
+            (
+                "gapped-sequence",
+                vec![
+                    oracle_condition(
+                        "one",
+                        &oracle,
+                        ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                        1,
+                    ),
+                    oracle_condition(
+                        "three",
+                        &beneficiary,
+                        ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                        3,
+                    ),
+                ],
+                10_000,
+                "contiguous starting at one",
+            ),
+            (
+                "within-only",
+                vec![within_condition("window", 1_000)],
+                10_000,
+                "at least one oracle",
+            ),
+            (
+                "multiple-windows",
+                vec![
+                    oracle_condition(
+                        "one",
+                        &oracle,
+                        ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                        1,
+                    ),
+                    within_condition("first_window", 1_000),
+                    within_condition("second_window", 2_000),
+                ],
+                10_000,
+                "at most one ledger-time window",
+            ),
+            (
+                "expired-at-open",
+                vec![oracle_condition(
+                    "one",
+                    &oracle,
+                    ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                    1,
+                )],
+                5_000,
+                "expiry must be later",
+            ),
+            (
+                "empty-text",
+                vec![oracle_condition(
+                    "one",
+                    &oracle,
+                    ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Text(String::new())),
+                    1,
+                )],
+                10_000,
+                "1..=1024",
+            ),
+        ];
+
+        for (label, conditions, expiry, expected) in cases {
+            let escrow_id = fixture_escrow_id(label);
+            let error = OpenConditionalEscrow::new(
+                escrow_id,
+                asset_definition.clone(),
+                beneficiary.clone(),
+                Quantity::one(),
+                conditions,
+                expiry,
+            )
+            .execute(&seller, &mut tx)
+            .expect_err("malformed conditional policy must fail closed");
+            assert!(
+                error.to_string().contains(expected),
+                "case {label}: expected {expected:?}, got {error}"
+            );
+            assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
+        }
+
+        let unknown_oracle = fixture_account("conditional-policy-unknown-oracle");
+        let unknown_id = fixture_escrow_id("unknown-oracle");
+        OpenConditionalEscrow::new(
+            unknown_id,
+            asset_definition.clone(),
+            beneficiary.clone(),
+            Quantity::one(),
+            vec![oracle_condition(
+                "one",
+                &unknown_oracle,
+                ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                1,
+            )],
+            10_000,
+        )
+        .execute(&seller, &mut tx)
+        .expect_err("attestor must already exist on ledger");
+        assert!(tx.world.asset_escrows.get(&unknown_id).is_none());
+
+        let too_many_evidence_id = fixture_escrow_id("too-many-opening-evidence");
+        OpenConditionalEscrow::with_evidence_hashes(
+            too_many_evidence_id,
+            asset_definition.clone(),
+            beneficiary.clone(),
+            Quantity::one(),
+            vec![oracle_condition(
+                "one",
+                &oracle,
+                ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                1,
+            )],
+            10_000,
+            (0_u8..=64)
+                .map(|byte| Hash::new([byte]))
+                .collect::<Vec<_>>(),
+        )
+        .execute(&seller, &mut tx)
+        .expect_err("opening evidence is bounded");
+        assert!(tx.world.asset_escrows.get(&too_many_evidence_id).is_none());
+        assert_eq!(
+            balance(&tx, &seller, &asset_definition),
+            Quantity::from(100_u32),
+            "no malformed policy may move value into custody"
+        );
+    }
+
+    #[test]
+    fn conditional_escrow_refunds_exactly_at_expiry_and_rejects_late_attestation() {
+        let seller = fixture_account("conditional-expiry-seller");
+        let beneficiary = fixture_account("conditional-expiry-beneficiary");
+        let oracle = fixture_account("conditional-expiry-oracle");
+        let asset_definition = fixture_asset_definition_id();
+        let escrow_id = fixture_escrow_id("conditional-expiry");
+        let amount = Quantity::from(40_u32);
+        let state = state_with_parties(
+            &seller,
+            &beneficiary,
+            &oracle,
+            &asset_definition,
+            Quantity::from(100_u32),
+        );
+
+        {
+            let mut block = state.block(block_header(1_000));
+            let mut tx = block.transaction();
+            seed_test_call_hash(&mut tx, 0xD3);
+            OpenConditionalEscrow::new(
+                escrow_id,
+                asset_definition.clone(),
+                beneficiary.clone(),
+                amount.clone(),
+                vec![oracle_condition(
+                    "delivered",
+                    &oracle,
+                    ConditionalEscrowPredicate::Equals(ConditionalEscrowValue::Bool(true)),
+                    1,
+                )],
+                2_000,
+            )
+            .execute(&seller, &mut tx)
+            .expect("open conditional escrow before expiry");
+            tx.apply();
+            block.commit().expect("commit conditional escrow opening");
+        }
+
+        let expiry_header = iroha_data_model::block::BlockHeader::new(
+            nonzero_ext::nonzero!(2_u64),
+            None,
+            None,
+            None,
+            2_000,
+            0,
+        );
+        let mut block = state.block(expiry_header);
+        let mut tx = block.transaction();
+        seed_test_call_hash(&mut tx, 0xD4);
+
+        let late = AttestEscrowCondition::new(
+            escrow_id,
+            "delivered".parse().expect("condition id"),
+            ConditionalEscrowValue::Bool(true),
+            None,
+        )
+        .execute(&oracle, &mut tx)
+        .expect_err("attestation at the exact expiry is too late");
+        assert!(late.to_string().contains("at or after its expiry"));
+        assert_eq!(
+            escrow_record(&tx, &escrow_id).conditions[0].satisfied_at_ms,
+            None
+        );
+
+        ExpireConditionalEscrow::new(escrow_id)
+            .execute(&beneficiary, &mut tx)
+            .expect("any ledger account can finalize deterministic expiry");
+        let expired = escrow_record(&tx, &escrow_id);
+        assert_eq!(expired.status, AssetEscrowStatus::Expired);
+        assert_eq!(expired.remaining_amount, Quantity::zero());
+        assert_eq!(expired.closed_at_ms, Some(2_000));
+        assert_eq!(
+            balance(&tx, &seller, &asset_definition),
+            Quantity::from(100_u32)
+        );
+        assert_eq!(
+            balance(&tx, &beneficiary, &asset_definition),
+            Quantity::zero()
+        );
+        assert_eq!(
+            balance(&tx, &expired.custody, &asset_definition),
+            Quantity::zero()
+        );
+
+        let replay = ExpireConditionalEscrow::new(escrow_id)
+            .execute(&beneficiary, &mut tx)
+            .expect_err("expiry transition is exactly-once");
+        assert!(replay.to_string().contains("only locked"));
+
+        let manual_lock_id = fixture_escrow_id("manual-lock-dedicated-expire-bypass");
+        OpenAssetLock::with_options(
+            manual_lock_id,
+            asset_definition,
+            beneficiary,
+            Quantity::one(),
+            None,
+            Some(2_000),
+            Vec::new(),
+        )
+        .execute(&seller, &mut tx)
+        .expect("open ordinary manual lock");
+        let wrong_route = ExpireConditionalEscrow::new(manual_lock_id)
+            .execute(&seller, &mut tx)
+            .expect_err("conditional expiry route cannot operate on generic locks");
+        assert!(
+            wrong_route
+                .to_string()
+                .contains("not a native conditional escrow")
         );
     }
 

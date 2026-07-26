@@ -640,6 +640,9 @@ __all__ = [
     "PipelineTransactionStatus",
     "PipelineTransactionStatusResponse",
     "MultisigResponse",
+    "NativeMultisigSpec",
+    "NativeMultisigProposal",
+    "NativeMultisigProposalState",
     "GovernanceContractResponse",
     "BallotSubmitResult",
     "ProtectedNamespacesApplyResult",
@@ -6574,6 +6577,46 @@ class MultisigResponse:
     executed_tx_hash_hex: Optional[str]
     creation_time_ms: Optional[int]
     signing_message_b64: Optional[str]
+
+
+@dataclass(frozen=True)
+class NativeMultisigSpec:
+    """Canonical native multisig authority specification returned by Torii."""
+
+    resolved_multisig_account_id: str
+    signatories: Tuple[Tuple[str, int], ...]
+    quorum: int
+    transaction_ttl_ms: int
+
+
+@dataclass(frozen=True)
+class NativeMultisigProposal:
+    """Exact native proposal payload and its current approval set."""
+
+    instructions: Tuple[Any, ...]
+    proposed_at_ms: int
+    expires_at_ms: int
+    approvals: Tuple[str, ...]
+    is_relayed: Optional[bool]
+
+
+@dataclass(frozen=True)
+class NativeMultisigProposalState:
+    """Exact query-visible state for one account/instruction-hash proposal."""
+
+    resolved_multisig_account_id: str
+    proposal_id: str
+    instructions_hash: str
+    operation_type: str
+    intent: Any
+    proposal: NativeMultisigProposal
+    status: str
+    terminal_at_ms: Optional[int]
+    terminal_block_height: Optional[int]
+    terminal_entrypoint_account_id: Optional[str]
+    terminal_entrypoint_hash: Optional[str]
+    executed_approval_block_height: Optional[int]
+    executed_approval_tx_hash: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -13712,6 +13755,198 @@ class ToriiClient:
             context="multisig propose response",
         )
 
+    def approve_multisig(
+        self,
+        *,
+        multisig_account_id: Optional[str] = None,
+        multisig_account_alias: Optional[str] = None,
+        signer_account_id: str,
+        fee_payment: Mapping[str, Any],
+        proposal_id: Optional[str] = None,
+        instructions_hash: Optional[str] = None,
+        public_key_hex: Optional[str] = None,
+        signature_b64: Optional[str] = None,
+        creation_time_ms: Optional[int] = None,
+    ) -> MultisigResponse:
+        """Approve one exact native multisig proposal via ``POST /v1/multisig/approve``."""
+
+        has_account_id = multisig_account_id is not None
+        has_alias = multisig_account_alias is not None
+        if has_account_id == has_alias:
+            raise ValueError(
+                "approve_multisig requires exactly one of multisig_account_id or multisig_account_alias"
+            )
+        has_proposal_id = proposal_id is not None
+        has_instructions_hash = instructions_hash is not None
+        if has_proposal_id == has_instructions_hash:
+            raise ValueError(
+                "approve_multisig requires exactly one of proposal_id or instructions_hash"
+            )
+
+        request_payload: Dict[str, Any] = {
+            "signer_account_id": self._normalize_canonical_account_id(
+                signer_account_id,
+                "approve_multisig.signer_account_id",
+            ),
+            "fee_payment": self._normalize_fee_payment_intent(
+                fee_payment,
+                context="approve_multisig.fee_payment",
+            ),
+        }
+        if has_account_id:
+            request_payload["multisig_account_id"] = self._normalize_canonical_account_id(
+                multisig_account_id,
+                "approve_multisig.multisig_account_id",
+            )
+        else:
+            request_payload["multisig_account_alias"] = self._require_non_empty_string(
+                multisig_account_alias,
+                "approve_multisig.multisig_account_alias",
+            )
+
+        hash_field = "proposal_id" if has_proposal_id else "instructions_hash"
+        hash_value = proposal_id if has_proposal_id else instructions_hash
+        request_payload[hash_field] = self._require_exact_current_hash_hex(
+            hash_value,
+            context=f"approve_multisig.{hash_field}",
+        )
+        if public_key_hex is not None:
+            request_payload["public_key_hex"] = self._normalize_hex_string(
+                public_key_hex,
+                context="approve_multisig.public_key_hex",
+                expected_length=64,
+            )
+        if signature_b64 is not None:
+            request_payload["signature_b64"] = self._normalize_required_exact_base64_payload(
+                signature_b64,
+                "approve_multisig.signature_b64",
+            )
+        normalized_creation_time = self._normalize_optional_int(
+            creation_time_ms,
+            "approve_multisig.creation_time_ms",
+            allow_zero=True,
+        )
+        if normalized_creation_time is not None:
+            request_payload["creation_time_ms"] = normalized_creation_time
+
+        body = self._post_json(
+            "/v1/multisig/approve",
+            request_payload,
+            context="multisig approve response",
+        )
+        return self._parse_multisig_response(
+            body,
+            context="multisig approve response",
+        )
+
+    def get_native_multisig_spec(
+        self,
+        *,
+        multisig_account_id: str,
+    ) -> NativeMultisigSpec:
+        """Read the one canonical native multisig specification for an exact account id."""
+
+        account_id = self._require_exact_i105_account_id(
+            multisig_account_id,
+            "get_native_multisig_spec.multisig_account_id",
+        )
+        body = self._post_json(
+            "/v1/multisig/spec",
+            {"multisig_account_id": account_id},
+            context="native multisig spec response",
+        )
+        return self._parse_native_multisig_spec(
+            body,
+            context="native multisig spec response",
+        )
+
+    def resolve_native_multisig_proposal(
+        self,
+        *,
+        multisig_account_id: str,
+        proposal_id: Optional[str] = None,
+        instructions_hash: Optional[str] = None,
+    ) -> NativeMultisigProposalState:
+        """Require one proposal by exact native account and exact instruction hash."""
+
+        state = self.find_native_multisig_proposal(
+            multisig_account_id=multisig_account_id,
+            proposal_id=proposal_id,
+            instructions_hash=instructions_hash,
+        )
+        if state is None:
+            raise LookupError(
+                "native multisig proposal was not found for the exact account/hash selector"
+            )
+        return state
+
+    def find_native_multisig_proposal(
+        self,
+        *,
+        multisig_account_id: str,
+        proposal_id: Optional[str] = None,
+        instructions_hash: Optional[str] = None,
+    ) -> Optional[NativeMultisigProposalState]:
+        """Find one exact proposal, returning ``None`` only for Torii's canonical not-found.
+
+        Alias selectors intentionally are not accepted here: the public read endpoint requires
+        signed account headers for alias resolution, while this lightweight client method is an
+        unsigned canonical-id query.
+        """
+
+        has_proposal_id = proposal_id is not None
+        has_instructions_hash = instructions_hash is not None
+        if has_proposal_id == has_instructions_hash:
+            raise ValueError(
+                "resolve_native_multisig_proposal requires exactly one of proposal_id or instructions_hash"
+            )
+        selector_field = "proposal_id" if has_proposal_id else "instructions_hash"
+        selector_value = proposal_id if has_proposal_id else instructions_hash
+        payload = {
+            "multisig_account_id": self._require_exact_i105_account_id(
+                multisig_account_id,
+                "resolve_native_multisig_proposal.multisig_account_id",
+            ),
+            selector_field: self._require_exact_current_hash_hex(
+                selector_value,
+                context=f"resolve_native_multisig_proposal.{selector_field}",
+            ),
+        }
+        response = self._request(
+            "POST",
+            "/v1/multisig/proposals/resolve",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            data=json.dumps(payload).encode("utf-8"),
+        )
+        if response.status_code == 404:
+            reject_code = response.headers.get("X-Iroha-Reject-Code")
+            try:
+                error_body = response.json()
+            except ValueError:
+                error_body = None
+            if (
+                reject_code == "multisig_proposal_not_found"
+                and isinstance(error_body, Mapping)
+                and set(error_body).issubset({"code", "message", "details"})
+                and error_body.get("code") == "multisig_proposal_not_found"
+                and isinstance(error_body.get("message"), str)
+                and bool(error_body.get("message"))
+                and error_body.get("details") in (None,)
+            ):
+                return None
+        self._expect_status(response, {200})
+        body = self._ensure_mapping(
+            response.json(),
+            "native multisig proposal response",
+        )
+        return self._parse_native_multisig_proposal_state(
+            body,
+            context="native multisig proposal response",
+        )
+
     def get_governance_contract(
         self,
         contract_address: str,
@@ -18504,6 +18739,35 @@ class ToriiClient:
         return value
 
     @classmethod
+    def _require_exact_current_hash_hex(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> str:
+        normalized = cls._require_exact_lower_hex_string(
+            value,
+            context=context,
+            expected_length=64,
+        )
+        if int(normalized[-1], 16) & 1 != 1:
+            raise RuntimeError(
+                f"{context} must be a canonical current Iroha hash with its marker bit set"
+            )
+        return normalized
+
+    @classmethod
+    def _require_optional_exact_current_hash_hex(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Optional[str]:
+        if value is None:
+            return None
+        return cls._require_exact_current_hash_hex(value, context=context)
+
+    @classmethod
     def _normalize_vpn_canonical_hex_input(
         cls,
         value: Union[str, bytes, bytearray, memoryview],
@@ -19256,10 +19520,9 @@ class ToriiClient:
             raw = record.get(field)
             if raw is None:
                 return None
-            return ToriiClient._normalize_hex_string(
+            return ToriiClient._require_exact_current_hash_hex(
                 raw,
                 context=f"{context}.{field}",
-                expected_length=64,
             )
 
         creation_raw = record.get("creation_time_ms")
@@ -19278,7 +19541,7 @@ class ToriiClient:
                 f"{context}.resolved_multisig_account_id",
             ),
             submitted=submitted,
-            proposal_id=ToriiClient._coerce_optional_string(
+            proposal_id=ToriiClient._require_optional_exact_current_hash_hex(
                 record.get("proposal_id"),
                 context=f"{context}.proposal_id",
             ),
@@ -19290,6 +19553,340 @@ class ToriiClient:
                 record.get("signing_message_b64"),
                 context=f"{context}.signing_message_b64",
             ),
+        )
+
+    @staticmethod
+    def _parse_native_multisig_spec(
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> NativeMultisigSpec:
+        record = ToriiClient._ensure_mapping(payload, context)
+        ToriiClient._validate_exact_fields(
+            record,
+            {"resolved_multisig_account_id", "spec"},
+            context,
+        )
+        resolved_account = ToriiClient._require_exact_i105_account_id(
+            record.get("resolved_multisig_account_id"),
+            f"{context}.resolved_multisig_account_id",
+        )
+        spec = ToriiClient._ensure_mapping(record.get("spec"), f"{context}.spec")
+        ToriiClient._validate_exact_fields(
+            spec,
+            {"signatories", "quorum", "transaction_ttl_ms"},
+            f"{context}.spec",
+        )
+        raw_signatories = ToriiClient._ensure_mapping(
+            spec.get("signatories"),
+            f"{context}.spec.signatories",
+        )
+        if not raw_signatories:
+            raise RuntimeError(f"{context}.spec.signatories must not be empty")
+        signatories: List[Tuple[str, int]] = []
+        total_weight = 0
+        for raw_account, raw_weight in raw_signatories.items():
+            account = ToriiClient._require_exact_i105_account_id(
+                raw_account,
+                f"{context}.spec.signatories account",
+            )
+            if (
+                isinstance(raw_weight, bool)
+                or not isinstance(raw_weight, int)
+                or not 1 <= raw_weight <= 0xFF
+            ):
+                raise RuntimeError(
+                    f"{context}.spec.signatories[{account}] must be an integer in 1..=255"
+                )
+            signatories.append((account, raw_weight))
+            total_weight += raw_weight
+
+        def positive_uint(value: Any, field: str, maximum: int) -> int:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 1 <= value <= maximum
+            ):
+                raise RuntimeError(
+                    f"{context}.spec.{field} must be an integer in 1..={maximum}"
+                )
+            return value
+
+        quorum = positive_uint(spec.get("quorum"), "quorum", 0xFFFF)
+        if quorum > total_weight:
+            raise RuntimeError(
+                f"{context}.spec.quorum exceeds the total signatory weight"
+            )
+        transaction_ttl_ms = positive_uint(
+            spec.get("transaction_ttl_ms"),
+            "transaction_ttl_ms",
+            (1 << 64) - 1,
+        )
+        return NativeMultisigSpec(
+            resolved_multisig_account_id=resolved_account,
+            signatories=tuple(sorted(signatories)),
+            quorum=quorum,
+            transaction_ttl_ms=transaction_ttl_ms,
+        )
+
+    @staticmethod
+    def _parse_native_multisig_proposal_state(
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> NativeMultisigProposalState:
+        record = ToriiClient._ensure_mapping(payload, context)
+        required_fields = {
+            "resolved_multisig_account_id",
+            "proposal_id",
+            "instructions_hash",
+            "operation_type",
+            "proposal",
+            "status",
+        }
+        optional_fields = {
+            "intent",
+            "terminal_at_ms",
+            "terminal_block_height",
+            "terminal_entrypoint_account_id",
+            "terminal_entrypoint_hash",
+            "executed_approval_block_height",
+            "executed_approval_tx_hash",
+        }
+        ToriiClient._reject_unknown_fields(
+            record,
+            required_fields | optional_fields,
+            context,
+        )
+        missing = sorted(required_fields - set(record))
+        if missing:
+            raise RuntimeError(
+                f"{context} is missing required fields: {', '.join(missing)}"
+            )
+
+        resolved_account = ToriiClient._require_exact_i105_account_id(
+            record.get("resolved_multisig_account_id"),
+            f"{context}.resolved_multisig_account_id",
+        )
+        proposal_id = ToriiClient._require_exact_current_hash_hex(
+            record.get("proposal_id"),
+            context=f"{context}.proposal_id",
+        )
+        instructions_hash = ToriiClient._require_exact_current_hash_hex(
+            record.get("instructions_hash"),
+            context=f"{context}.instructions_hash",
+        )
+        if proposal_id != instructions_hash:
+            raise RuntimeError(
+                f"{context}.proposal_id must equal instructions_hash exactly"
+            )
+        operation_type = record.get("operation_type")
+        if (
+            not isinstance(operation_type, str)
+            or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", operation_type) is None
+        ):
+            raise RuntimeError(
+                f"{context}.operation_type must be a canonical uppercase operation label"
+            )
+        status = record.get("status")
+        allowed_statuses = {
+            "COLLECTING_SIGNATURES",
+            "FINALIZED",
+            "CANCELED",
+            "EXPIRED",
+        }
+        if not isinstance(status, str) or status not in allowed_statuses:
+            raise RuntimeError(
+                f"{context}.status must be one of {', '.join(sorted(allowed_statuses))}"
+            )
+
+        proposal_record = ToriiClient._ensure_mapping(
+            record.get("proposal"),
+            f"{context}.proposal",
+        )
+        proposal_required = {
+            "instructions",
+            "proposed_at_ms",
+            "expires_at_ms",
+            "approvals",
+        }
+        ToriiClient._reject_unknown_fields(
+            proposal_record,
+            proposal_required | {"is_relayed"},
+            f"{context}.proposal",
+        )
+        proposal_missing = sorted(proposal_required - set(proposal_record))
+        if proposal_missing:
+            raise RuntimeError(
+                f"{context}.proposal is missing required fields: {', '.join(proposal_missing)}"
+            )
+
+        def uint(value: Any, field_context: str, *, positive: bool = False) -> int:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < (1 if positive else 0)
+                or value > (1 << 64) - 1
+            ):
+                qualifier = "positive" if positive else "non-negative"
+                raise RuntimeError(
+                    f"{field_context} must be a {qualifier} uint64 integer"
+                )
+            return value
+
+        instructions_raw = proposal_record.get("instructions")
+        if not isinstance(instructions_raw, list):
+            raise RuntimeError(f"{context}.proposal.instructions must be a list")
+        instructions = tuple(
+            ToriiClient._clone_json_value(
+                instruction,
+                context=f"{context}.proposal.instructions[{index}]",
+            )
+            for index, instruction in enumerate(instructions_raw)
+        )
+        proposed_at_ms = uint(
+            proposal_record.get("proposed_at_ms"),
+            f"{context}.proposal.proposed_at_ms",
+        )
+        expires_at_ms = uint(
+            proposal_record.get("expires_at_ms"),
+            f"{context}.proposal.expires_at_ms",
+            positive=True,
+        )
+        if expires_at_ms <= proposed_at_ms:
+            raise RuntimeError(
+                f"{context}.proposal.expires_at_ms must be later than proposed_at_ms"
+            )
+        approvals_raw = proposal_record.get("approvals")
+        if not isinstance(approvals_raw, list):
+            raise RuntimeError(f"{context}.proposal.approvals must be a list")
+        approvals = tuple(
+            ToriiClient._require_exact_i105_account_id(
+                account,
+                f"{context}.proposal.approvals[{index}]",
+            )
+            for index, account in enumerate(approvals_raw)
+        )
+        if len(set(approvals)) != len(approvals):
+            raise RuntimeError(f"{context}.proposal.approvals must not contain duplicates")
+        is_relayed = proposal_record.get("is_relayed")
+        if is_relayed is not None:
+            if not isinstance(is_relayed, bool):
+                raise RuntimeError(f"{context}.proposal.is_relayed must be boolean or null")
+            raise RuntimeError(
+                f"{context}.proposal.is_relayed must be null for a user-visible proposal"
+            )
+
+        def optional_uint(field: str, *, positive: bool = False) -> Optional[int]:
+            value = record.get(field)
+            if value is None:
+                return None
+            return uint(value, f"{context}.{field}", positive=positive)
+
+        terminal_at_ms = optional_uint("terminal_at_ms")
+        terminal_block_height = optional_uint(
+            "terminal_block_height",
+            positive=True,
+        )
+        terminal_account_raw = record.get("terminal_entrypoint_account_id")
+        terminal_entrypoint_account_id = (
+            None
+            if terminal_account_raw is None
+            else ToriiClient._require_exact_i105_account_id(
+                terminal_account_raw,
+                f"{context}.terminal_entrypoint_account_id",
+            )
+        )
+        terminal_entrypoint_hash = ToriiClient._require_optional_exact_current_hash_hex(
+            record.get("terminal_entrypoint_hash"),
+            context=f"{context}.terminal_entrypoint_hash",
+        )
+        executed_approval_block_height = optional_uint(
+            "executed_approval_block_height",
+            positive=True,
+        )
+        executed_approval_tx_hash = ToriiClient._require_optional_exact_current_hash_hex(
+            record.get("executed_approval_tx_hash"),
+            context=f"{context}.executed_approval_tx_hash",
+        )
+
+        terminal_values = (
+            terminal_at_ms,
+            terminal_block_height,
+            terminal_entrypoint_account_id,
+            terminal_entrypoint_hash,
+        )
+        has_terminal_evidence = all(value is not None for value in terminal_values)
+        if any(value is not None for value in terminal_values) and not has_terminal_evidence:
+            raise RuntimeError(
+                f"{context} terminal evidence fields must be all present or all null"
+            )
+        if terminal_at_ms is not None and terminal_at_ms < proposed_at_ms:
+            raise RuntimeError(
+                f"{context}.terminal_at_ms precedes proposal creation"
+            )
+        if status in {"FINALIZED", "CANCELED"}:
+            if not has_terminal_evidence:
+                raise RuntimeError(f"{context}.{status} requires terminal execution evidence")
+            if terminal_at_ms is not None and terminal_at_ms >= expires_at_ms:
+                raise RuntimeError(f"{context}.{status} cannot occur at or after expiry")
+        elif status == "COLLECTING_SIGNATURES" and has_terminal_evidence:
+            raise RuntimeError(
+                f"{context}.COLLECTING_SIGNATURES cannot contain terminal evidence"
+            )
+        elif (
+            status == "EXPIRED"
+            and terminal_at_ms is not None
+            and terminal_at_ms < expires_at_ms
+        ):
+            raise RuntimeError(f"{context}.EXPIRED terminal time precedes expiry")
+
+        if status == "FINALIZED":
+            if not approvals:
+                raise RuntimeError(f"{context}.FINALIZED must contain approvals")
+            if (
+                executed_approval_block_height != terminal_block_height
+                or executed_approval_tx_hash != terminal_entrypoint_hash
+            ):
+                raise RuntimeError(
+                    f"{context}.FINALIZED executed approval evidence must equal terminal evidence"
+                )
+        elif (
+            executed_approval_block_height is not None
+            or executed_approval_tx_hash is not None
+        ):
+            raise RuntimeError(
+                f"{context}.{status} cannot contain executed approval evidence"
+            )
+
+        intent = (
+            None
+            if "intent" not in record
+            else ToriiClient._clone_json_value(
+                record.get("intent"),
+                context=f"{context}.intent",
+            )
+        )
+        return NativeMultisigProposalState(
+            resolved_multisig_account_id=resolved_account,
+            proposal_id=proposal_id,
+            instructions_hash=instructions_hash,
+            operation_type=operation_type,
+            intent=intent,
+            proposal=NativeMultisigProposal(
+                instructions=instructions,
+                proposed_at_ms=proposed_at_ms,
+                expires_at_ms=expires_at_ms,
+                approvals=approvals,
+                is_relayed=None,
+            ),
+            status=status,
+            terminal_at_ms=terminal_at_ms,
+            terminal_block_height=terminal_block_height,
+            terminal_entrypoint_account_id=terminal_entrypoint_account_id,
+            terminal_entrypoint_hash=terminal_entrypoint_hash,
+            executed_approval_block_height=executed_approval_block_height,
+            executed_approval_tx_hash=executed_approval_tx_hash,
         )
 
     @staticmethod

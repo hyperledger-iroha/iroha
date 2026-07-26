@@ -21361,9 +21361,11 @@ fn multisig_proposal_terminal_state_contract_key(
 
 #[cfg(feature = "app_api")]
 fn multisig_not_found_error() -> Error {
-    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-        iroha_data_model::query::error::QueryExecutionFail::NotFound,
-    ))
+    Error::AppNotFound {
+        code: "multisig_proposal_not_found",
+        message: "native multisig proposal was not found for the exact account/hash selector"
+            .to_owned(),
+    }
 }
 
 #[cfg(feature = "app_api")]
@@ -21771,6 +21773,15 @@ struct MultisigProposalRecord {
     proposal: iroha_executor_data_model::isi::multisig::MultisigProposalValue,
     status: MultisigProposalStatus,
     terminal_at_ms: Option<u64>,
+    terminal_execution: Option<MultisigProposalExecutionEvidence>,
+}
+
+#[cfg(feature = "app_api")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MultisigProposalExecutionEvidence {
+    entrypoint_account_id: iroha_data_model::account::AccountId,
+    block_height: u64,
+    entrypoint_hash: String,
 }
 
 #[cfg(feature = "app_api")]
@@ -21825,12 +21836,24 @@ fn validate_multisig_terminal_proposal_binding(
         || terminal_state.proposal.expires_at_ms <= terminal_state.proposal.proposed_at_ms
         || terminal_state.terminal_at_ms < terminal_state.proposal.proposed_at_ms
         || !valid_terminal_time
+        || terminal_state.terminal_block_height == 0
     {
         return Err(conversion_error(format!(
             "terminal multisig proposal state does not match account/hash/timestamp invariants for {multisig_account_id}/{instructions_hash}"
         )));
     }
     Ok(())
+}
+
+#[cfg(feature = "app_api")]
+fn multisig_terminal_execution_evidence(
+    terminal_state: &iroha_executor_data_model::isi::multisig::MultisigProposalTerminalState,
+) -> MultisigProposalExecutionEvidence {
+    MultisigProposalExecutionEvidence {
+        entrypoint_account_id: terminal_state.terminal_entrypoint_account_id.clone(),
+        block_height: terminal_state.terminal_block_height,
+        entrypoint_hash: hex::encode(terminal_state.terminal_entrypoint_hash),
+    }
 }
 
 #[cfg(feature = "app_api")]
@@ -21917,6 +21940,7 @@ fn load_multisig_proposal_record(
             proposal,
             status,
             terminal_at_ms: None,
+            terminal_execution: None,
         }));
     }
 
@@ -21944,10 +21968,19 @@ fn load_multisig_proposal_record(
             MultisigProposalStatus::Expired
         }
     };
+    if status == MultisigProposalStatus::Finalized
+        && !approvals_reach_quorum(spec, &terminal_state.proposal.approvals)
+    {
+        return Err(conversion_error(format!(
+            "finalized multisig proposal does not contain quorum approvals for {multisig_account_id}/{instructions_hash}"
+        )));
+    }
+    let terminal_execution = multisig_terminal_execution_evidence(&terminal_state);
     Ok(Some(MultisigProposalRecord {
         proposal: terminal_state.proposal,
         status,
         terminal_at_ms: Some(terminal_state.terminal_at_ms),
+        terminal_execution: Some(terminal_execution),
     }))
 }
 
@@ -22814,6 +22847,11 @@ fn query_multisig_proposals(
             proposal,
             status: status.as_str().to_owned(),
             terminal_at_ms: None,
+            terminal_block_height: None,
+            terminal_entrypoint_account_id: None,
+            terminal_entrypoint_hash: None,
+            executed_approval_block_height: None,
+            executed_approval_tx_hash: None,
         });
     }
 
@@ -22872,6 +22910,14 @@ fn query_multisig_proposals(
                 MultisigProposalStatus::Expired
             }
         };
+        if status == MultisigProposalStatus::Finalized
+            && !approvals_reach_quorum(spec, &terminal_state.proposal.approvals)
+        {
+            return Err(conversion_error(format!(
+                "finalized multisig proposal does not contain quorum approvals for {multisig_account_id}/{instructions_hash}"
+            )));
+        }
+        let execution = multisig_terminal_execution_evidence(&terminal_state);
         if !status_matches_requested_set(requested_statuses, status) {
             continue;
         }
@@ -22888,6 +22934,13 @@ fn query_multisig_proposals(
             proposal: terminal_state.proposal,
             status: status.as_str().to_owned(),
             terminal_at_ms: Some(terminal_state.terminal_at_ms),
+            terminal_block_height: Some(execution.block_height),
+            terminal_entrypoint_account_id: Some(execution.entrypoint_account_id),
+            terminal_entrypoint_hash: Some(execution.entrypoint_hash.clone()),
+            executed_approval_block_height: (status == MultisigProposalStatus::Finalized)
+                .then_some(execution.block_height),
+            executed_approval_tx_hash: (status == MultisigProposalStatus::Finalized)
+                .then_some(execution.entrypoint_hash),
         });
     }
 
@@ -24949,8 +25002,8 @@ mod multisig_selector_tests {
                 .expect("test contract dataspace");
             Grant::account_permission(
                 Permission::from(
-                    iroha_executor_data_model::permission::account::CanManageAccountAlias {
-                        scope: iroha_executor_data_model::permission::account::AccountAliasPermissionScope::Dataspace(
+                    iroha_executor_data_model::permission::smart_contract::CanManageContractAlias {
+                        scope: iroha_executor_data_model::permission::smart_contract::ContractAliasPermissionScope::Dataspace(
                             alias_dataspace,
                         ),
                     },
@@ -24970,13 +25023,6 @@ mod multisig_selector_tests {
 
         stx.apply();
         block.commit().expect("commit block");
-    }
-
-    fn expect_not_found(err: Error) {
-        match err {
-            Error::Query(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)) => {}
-            other => panic!("expected not found error, got {other:?}"),
-        }
     }
 
     fn expect_conversion(err: Error) -> String {
@@ -25313,6 +25359,9 @@ mod multisig_selector_tests {
             proposal.clone(),
             MultisigProposalTerminalStatus::Finalized,
             200,
+            account.clone(),
+            1,
+            [0xa1; 32],
         );
         assert!(
             validate_multisig_terminal_proposal_binding(
@@ -25329,6 +25378,9 @@ mod multisig_selector_tests {
             proposal.clone(),
             MultisigProposalTerminalStatus::Expired,
             199,
+            account.clone(),
+            1,
+            [0xa2; 32],
         );
         assert!(
             validate_multisig_terminal_proposal_binding(
@@ -25345,6 +25397,9 @@ mod multisig_selector_tests {
             proposal,
             MultisigProposalTerminalStatus::Canceled,
             150,
+            account.clone(),
+            1,
+            [0xa3; 32],
         );
         validate_multisig_terminal_proposal_binding(&account, &instructions_hash, &canceled)
             .expect("a cancellation between proposal creation and expiry is coherent");
@@ -26062,6 +26117,9 @@ mod multisig_selector_tests {
             ),
             MultisigProposalTerminalStatus::Canceled,
             1_700_000_000_010,
+            multisig_account_id.clone(),
+            1,
+            [0xa4; 32],
         );
         world.smart_contract_state_mut_for_testing().insert(
             multisig_proposal_terminal_state_contract_key(&multisig_account_id, &instructions_hash),
@@ -26118,6 +26176,9 @@ mod multisig_selector_tests {
                     canceled_value.clone(),
                     iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled,
                     1_700_000_000_333,
+                    multisig_account_id.clone(),
+                    17,
+                    [0xa5; 32],
                 ),
             )
             .expect("encode canceled terminal state"),
@@ -28952,6 +29013,25 @@ fn multisig_proposals_resolve_response(
         &resolved_multisig_account_id,
         &proposal_record.proposal,
     );
+    let terminal_block_height = proposal_record
+        .terminal_execution
+        .as_ref()
+        .map(|evidence| evidence.block_height);
+    let terminal_entrypoint_account_id = proposal_record
+        .terminal_execution
+        .as_ref()
+        .map(|evidence| evidence.entrypoint_account_id.clone());
+    let terminal_entrypoint_hash = proposal_record
+        .terminal_execution
+        .as_ref()
+        .map(|evidence| evidence.entrypoint_hash.clone());
+    let executed_approval_block_height = (proposal_record.status
+        == MultisigProposalStatus::Finalized)
+        .then_some(terminal_block_height)
+        .flatten();
+    let executed_approval_tx_hash = (proposal_record.status == MultisigProposalStatus::Finalized)
+        .then_some(terminal_entrypoint_hash.clone())
+        .flatten();
     Ok(MultisigProposalResolveResponseDto {
         resolved_multisig_account_id,
         proposal_id: hash_literal.clone(),
@@ -28961,6 +29041,11 @@ fn multisig_proposals_resolve_response(
         proposal: proposal_record.proposal,
         status: proposal_record.status.as_str().to_owned(),
         terminal_at_ms: proposal_record.terminal_at_ms,
+        terminal_block_height,
+        terminal_entrypoint_account_id,
+        terminal_entrypoint_hash,
+        executed_approval_block_height,
+        executed_approval_tx_hash,
     })
 }
 
@@ -31602,6 +31687,21 @@ pub struct MultisigProposalResolveResponseDto {
     pub status: String,
     #[norito(default)]
     pub terminal_at_ms: Option<u64>,
+    /// Finalized block height of the entrypoint that made this proposal terminal.
+    #[norito(default)]
+    pub terminal_block_height: Option<u64>,
+    /// Exact multisig account identifier carried by the terminal entrypoint.
+    #[norito(default)]
+    pub terminal_entrypoint_account_id: Option<iroha_data_model::account::AccountId>,
+    /// Canonical lowercase hash of the entrypoint that made this proposal terminal.
+    #[norito(default)]
+    pub terminal_entrypoint_hash: Option<String>,
+    /// Approval block height when `status` is `FINALIZED`.
+    #[norito(default)]
+    pub executed_approval_block_height: Option<u64>,
+    /// Approval transaction entrypoint hash when `status` is `FINALIZED`.
+    #[norito(default)]
+    pub executed_approval_tx_hash: Option<String>,
 }
 
 #[cfg(feature = "app_api")]
@@ -31644,6 +31744,16 @@ pub struct MultisigProposalEntryDto {
     pub status: String,
     #[norito(default)]
     pub terminal_at_ms: Option<u64>,
+    #[norito(default)]
+    pub terminal_block_height: Option<u64>,
+    #[norito(default)]
+    pub terminal_entrypoint_account_id: Option<iroha_data_model::account::AccountId>,
+    #[norito(default)]
+    pub terminal_entrypoint_hash: Option<String>,
+    #[norito(default)]
+    pub executed_approval_block_height: Option<u64>,
+    #[norito(default)]
+    pub executed_approval_tx_hash: Option<String>,
 }
 
 #[cfg(feature = "app_api")]
