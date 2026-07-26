@@ -957,7 +957,6 @@ mod tests {
                 asset_definition: asset_definition.clone(),
                 amount: Quantity::from(10_u64),
                 evidence_hashes: Vec::new(),
-                conditions: Vec::new(),
             }
         );
         assert_eq!(
@@ -1012,6 +1011,7 @@ mod tests {
                 release_authority: None,
                 expires_at_ms: None,
                 evidence_hashes: Vec::new(),
+                conditions: Vec::new(),
             }
         );
         let lock_with_options = OpenAssetLock::with_options(

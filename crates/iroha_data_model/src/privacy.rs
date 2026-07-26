@@ -7068,13 +7068,13 @@ mod tests {
         assert_eq!(decoded, publication);
         assert!(!publication.digest().expect("publication digest").is_zero());
 
-        let mut invalid = publication;
+        let mut invalid = publication.clone();
         invalid.epoch = 0;
         assert!(matches!(
             invalid.validate(),
             Err(PrivacyRootPublicationValidationError::ZeroEpoch)
         ));
-        invalid = publication;
+        invalid = publication.clone();
         invalid.root = PrivacyRootV1::new([0; 32]);
         assert!(matches!(
             invalid.validate(),

@@ -152,7 +152,8 @@ mod tests {
         for<'a> T: DecodeFromSlice<'a>,
     {
         let encoded = value.encode();
-        let decoded = T::decode_from_slice(&encoded).expect("decode");
+        let (decoded, used) = T::decode_from_slice(&encoded).expect("decode");
+        assert_eq!(used, encoded.len());
         assert_eq!(decoded, value);
     }
 
