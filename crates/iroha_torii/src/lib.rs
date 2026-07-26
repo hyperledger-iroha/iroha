@@ -14562,6 +14562,10 @@ fn ram_lfe_program_policy_summary_dto(
         backend: program_policy.commitment.backend.as_str().to_owned(),
         verification_mode: ram_lfe_verification_mode_label(program_policy.verification_mode)
             .to_owned(),
+        policy_hash: program_policy.commitment.policy_hash.to_string(),
+        commitment_public_parameters: hex::encode_upper(
+            &program_policy.commitment.public_parameters,
+        ),
         input_encryption: public_parameters.as_ref().map(|_| "bfv-v1".to_owned()),
         input_encryption_public_parameters: public_parameters
             .as_ref()
@@ -90109,6 +90113,14 @@ mod tests {
         );
         assert_eq!(dto.items[0].backend, "bfv-programmed-sha3-256-v1");
         assert_eq!(dto.items[0].verification_mode, "signed");
+        assert_eq!(
+            dto.items[0].policy_hash,
+            program_policy.commitment.policy_hash.to_string()
+        );
+        assert_eq!(
+            dto.items[0].commitment_public_parameters,
+            hex::encode_upper(&program_policy.commitment.public_parameters)
+        );
         assert!(dto.items[0].active);
         assert_eq!(dto.items[0].input_encryption.as_deref(), Some("bfv-v1"));
         assert!(dto.items[0].ram_fhe_profile.is_some());

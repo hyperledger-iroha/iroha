@@ -2851,6 +2851,10 @@ pub struct RamLfeProgramPolicySummaryDto {
     pub output_opening_public_key: String,
     pub backend: String,
     pub verification_mode: String,
+    /// Canonical lowercase hash authenticating the hidden policy commitment.
+    pub policy_hash: String,
+    /// Exact uppercase hex of the raw commitment public-parameter bytes.
+    pub commitment_public_parameters: String,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub input_encryption: Option<String>,
     #[norito(skip_serializing_if = "Option::is_none")]
