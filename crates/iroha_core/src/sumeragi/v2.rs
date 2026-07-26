@@ -192,6 +192,24 @@ pub(crate) struct LocalProposalDirective {
 }
 
 impl LocalProposalDirective {
+    /// Construct an exact directive for sibling-module unit tests.
+    #[cfg(test)]
+    pub(crate) const fn test_fixture(
+        tag: reducer::EventTag,
+        leader: wire::ValidatorIndex,
+        locked_round: Option<wire::ConsensusRound>,
+        locked_subject: Option<wire::BlockSubject>,
+        decided_subject: Option<wire::BlockSubject>,
+    ) -> Self {
+        Self {
+            tag,
+            leader,
+            locked_round,
+            locked_subject,
+            decided_subject,
+        }
+    }
+
     /// Exact height/view/generation which owns candidate work.
     pub(crate) const fn tag(self) -> reducer::EventTag {
         self.tag
