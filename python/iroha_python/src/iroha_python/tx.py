@@ -892,6 +892,112 @@ class TransactionDraft:
         )
         return self
 
+    def register_identifier_policy(
+        self,
+        policy_id: str,
+        owner: str,
+        normalization: str,
+        program_id: str,
+        *,
+        note: Optional[str] = None,
+    ) -> TransactionDraft:
+        """Append a native inactive identifier-policy registration."""
+
+        self.add_instruction(
+            Instruction.register_identifier_policy(
+                _require_exact_non_empty_string(policy_id, "policy_id"),
+                _require_exact_non_empty_string(owner, "owner"),
+                _require_exact_non_empty_string(normalization, "normalization"),
+                _require_exact_non_empty_string(program_id, "program_id"),
+                note=(
+                    _require_exact_non_empty_string(note, "note")
+                    if note is not None
+                    else None
+                ),
+            )
+        )
+        return self
+
+    def register_ram_lfe_program_policy(
+        self, policy: Mapping[str, Any]
+    ) -> TransactionDraft:
+        """Append an exact native inactive RAM-LFE program-policy registration."""
+
+        policy_payload = _normalize_mapping_payload(policy, "policy")
+        self.add_instruction(
+            Instruction.register_ram_lfe_program_policy(
+                json.dumps(
+                    policy_payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+            )
+        )
+        return self
+
+    def activate_ram_lfe_program_policy(self, program_id: str) -> TransactionDraft:
+        """Append a native RAM-LFE program-policy activation."""
+
+        self.add_instruction(
+            Instruction.activate_ram_lfe_program_policy(
+                _require_exact_non_empty_string(program_id, "program_id")
+            )
+        )
+        return self
+
+    def deactivate_ram_lfe_program_policy(self, program_id: str) -> TransactionDraft:
+        """Append a native RAM-LFE program-policy deactivation."""
+
+        self.add_instruction(
+            Instruction.deactivate_ram_lfe_program_policy(
+                _require_exact_non_empty_string(program_id, "program_id")
+            )
+        )
+        return self
+
+    def activate_identifier_policy(self, policy_id: str) -> TransactionDraft:
+        """Append a native identifier-policy activation."""
+
+        self.add_instruction(
+            Instruction.activate_identifier_policy(
+                _require_exact_non_empty_string(policy_id, "policy_id")
+            )
+        )
+        return self
+
+    def claim_identifier(
+        self,
+        account: str,
+        receipt: Mapping[str, Any],
+    ) -> TransactionDraft:
+        """Append a native receipt-bound identifier claim."""
+
+        receipt_payload = _normalize_mapping_payload(receipt, "receipt")
+        self.add_instruction(
+            Instruction.claim_identifier(
+                _require_exact_non_empty_string(account, "account"),
+                json.dumps(
+                    receipt_payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+            )
+        )
+        return self
+
+    def revoke_identifier(self, policy_id: str, opaque_id: str) -> TransactionDraft:
+        """Append a native opaque-identifier revocation."""
+
+        self.add_instruction(
+            Instruction.revoke_identifier(
+                _require_exact_non_empty_string(policy_id, "policy_id"),
+                _require_exact_non_empty_string(opaque_id, "opaque_id"),
+            )
+        )
+        return self
+
     def grant_account_permission(
         self,
         destination: str,
