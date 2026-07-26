@@ -13261,6 +13261,12 @@ pub(super) mod tests {
         )
     }
 
+    fn service_generation(value: u64) -> CertifiedMergeSidecarServiceGenerationV1 {
+        CertifiedMergeSidecarServiceGenerationV1(
+            NonZeroU64::new(value).expect("test service generation must be non-zero"),
+        )
+    }
+
     pub(in crate::sumeragi) fn changed_merge_sidecar_server_roster() -> Vec<PeerId> {
         vec![PeerId::new(KeyPair::random().public_key().clone())]
     }

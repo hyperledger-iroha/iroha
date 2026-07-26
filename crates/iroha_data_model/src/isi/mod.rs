@@ -280,6 +280,27 @@ impl From<crate::isi::asset_transfer_control::SetAssetTransferControl> for Instr
         InstructionBox(Box::new(i))
     }
 }
+impl From<crate::isi::asset_transfer_capability::RegisterAssetTransferCapabilityV1>
+    for InstructionBox
+{
+    fn from(i: crate::isi::asset_transfer_capability::RegisterAssetTransferCapabilityV1) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::asset_transfer_capability::RevokeAssetTransferCapabilityV1>
+    for InstructionBox
+{
+    fn from(i: crate::isi::asset_transfer_capability::RevokeAssetTransferCapabilityV1) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
+impl From<crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1>
+    for InstructionBox
+{
+    fn from(i: crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1) -> Self {
+        InstructionBox(Box::new(i))
+    }
+}
 
 // Allow direct boxing of ZK asset and voting instructions
 impl From<crate::isi::zk::RegisterZkAsset> for InstructionBox {
@@ -3198,6 +3219,8 @@ pub mod account_recovery;
 pub mod alias_setup;
 /// Asset-definition alias binding instructions.
 pub mod asset_alias;
+/// Exact bounded native asset-transfer capability instructions.
+pub mod asset_transfer_capability;
 /// Asset-scoped outbound transfer control instructions.
 pub mod asset_transfer_control;
 /// Confidential registry management instructions.
@@ -3271,6 +3294,7 @@ pub mod zk;
 
 pub use account_recovery::*;
 pub use asset_alias::*;
+pub use asset_transfer_capability::*;
 pub use asset_transfer_control::*;
 pub use confidential::*;
 pub use contract_alias::*;
@@ -4059,6 +4083,10 @@ pub mod prelude {
         alias_setup::{
             CompareAndSetPrimaryAccountAlias, ConfigureAliasAutoRenew, EnsureAlias,
             RebindAccountAlias, RenewAliasLease,
+        },
+        asset_transfer_capability::{
+            ExecuteAssetTransferCapabilityV1, RegisterAssetTransferCapabilityV1,
+            RevokeAssetTransferCapabilityV1,
         },
         asset_transfer_control::{
             SetAssetTransferBlacklist, SetAssetTransferControl, SetAssetTransferFreeze,
