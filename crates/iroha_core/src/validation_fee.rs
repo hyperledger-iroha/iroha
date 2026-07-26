@@ -3227,6 +3227,22 @@ fn native_instruction_ds_effect_disposition(
     reject_fee_asset_transfer_control!(iroha_data_model::isi::SetAssetTransferBlacklist);
     reject_fee_asset_transfer_control!(iroha_data_model::isi::SetAssetTransferControl);
 
+    // Registration and revocation only mutate capability bookkeeping. Execution follows the
+    // ordinary transparent transfer pipeline, so a capability targeting the validation-fee asset
+    // remains closed while DS-effect accounting is active.
+    if let Some(execute) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteAssetTransferCapabilityV1>(
+    ) {
+        return if execute.source.definition() == fee_asset_definition_id {
+            NativeInstructionDsEffectDisposition::RejectKnownDsCapable(core::any::type_name::<
+                iroha_data_model::isi::ExecuteAssetTransferCapabilityV1,
+            >())
+        } else {
+            NativeInstructionDsEffectDisposition::AuditedNoDsEffect
+        };
+    }
+
     // These families have native, state-derived balance/supply/custody effects that cannot be
     // represented faithfully as a signed transparent transfer coordinate. Keep them disabled
     // until they have an effect-plan representation covered by the user signature.
@@ -3347,6 +3363,8 @@ fn native_instruction_ds_effect_disposition(
         Upgrade,
         Log,
         iroha_data_model::isi::SetAssetDefinitionAlias,
+        iroha_data_model::isi::RegisterAssetTransferCapabilityV1,
+        iroha_data_model::isi::RevokeAssetTransferCapabilityV1,
         SetKeyValue<Trigger>,
     );
 

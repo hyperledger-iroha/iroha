@@ -522,6 +522,7 @@ mod tests {
             SingularQueryBox::FindAssetDefinitionById(_) => {}
             SingularQueryBox::FindNftById(_) => {}
             SingularQueryBox::FindAssetEscrowById(_) => {}
+            SingularQueryBox::FindAssetTransferCapabilityByIdV1(_) => {}
             SingularQueryBox::FindAnonymousAssetEscrowById(_) => {}
             SingularQueryBox::FindTriggerById(_) => {}
             SingularQueryBox::FindOracleFeedById(_) => {}

@@ -127,6 +127,21 @@ fn visit_core_instruction<V: Visit + ?Sized>(visitor: &mut V, isi: &InstructionB
         visitor.visit_set_key_value(v);
     } else if let Some(v) = isi.as_any().downcast_ref::<TransferBox>() {
         visitor.visit_transfer(v);
+    } else if let Some(v) = isi
+        .as_any()
+        .downcast_ref::<crate::isi::asset_transfer_capability::RegisterAssetTransferCapabilityV1>(
+    ) {
+        visitor.visit_register_asset_transfer_capability_v1(v);
+    } else if let Some(v) = isi
+        .as_any()
+        .downcast_ref::<crate::isi::asset_transfer_capability::RevokeAssetTransferCapabilityV1>(
+    ) {
+        visitor.visit_revoke_asset_transfer_capability_v1(v);
+    } else if let Some(v) = isi
+        .as_any()
+        .downcast_ref::<crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1>(
+    ) {
+        visitor.visit_execute_asset_transfer_capability_v1(v);
     } else if let Some(v) = isi.as_any().downcast_ref::<UnregisterBox>() {
         visitor.visit_unregister(v);
     } else if let Some(v) = isi.as_any().downcast_ref::<Upgrade>() {
@@ -521,6 +536,15 @@ macro_rules! instruction_visitors {
             visit_mint_asset_quantity(&Mint<Quantity, Asset>),
             visit_burn_asset_quantity(&Burn<Quantity, Asset>),
             visit_transfer_asset_quantity(&Transfer<Asset, Quantity, Account>),
+            visit_register_asset_transfer_capability_v1(
+                &$crate::isi::asset_transfer_capability::RegisterAssetTransferCapabilityV1
+            ),
+            visit_revoke_asset_transfer_capability_v1(
+                &$crate::isi::asset_transfer_capability::RevokeAssetTransferCapabilityV1
+            ),
+            visit_execute_asset_transfer_capability_v1(
+                &$crate::isi::asset_transfer_capability::ExecuteAssetTransferCapabilityV1
+            ),
             visit_transfer_nft(&Transfer<Account, NftId, Account>),
             visit_set_nft_key_value(&SetKeyValue<Nft>),
             visit_remove_nft_key_value(&RemoveKeyValue<Nft>),

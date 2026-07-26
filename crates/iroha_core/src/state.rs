@@ -39,6 +39,9 @@ use iroha_data_model::{
         Asset, AssetBalancePolicy, AssetBalanceScope, AssetDefinitionAlias, AssetDefinitionId,
         AssetEntry, AssetValue, Mintable, id::AssetId,
     },
+    asset_transfer_capability::{
+        AssetTransferCapabilityIdV1, AssetTransferCapabilityStatusV1, AssetTransferCapabilityV1,
+    },
     block::consensus_v2::{
         ConsensusMode, SnapshotV2BootstrapRecord, finality::verify_validator_power_roster_pops,
     },
@@ -611,6 +614,19 @@ macro_rules! build_world_block {
             asset_escrows_by_seller: $state.asset_escrows_by_seller.$method(),
             asset_escrows_by_buyer: $state.asset_escrows_by_buyer.$method(),
             asset_escrows_by_status: $state.asset_escrows_by_status.$method(),
+            asset_transfer_capabilities: $state.asset_transfer_capabilities.$method(),
+            asset_transfer_capabilities_by_grantor: $state
+                .asset_transfer_capabilities_by_grantor
+                .$method(),
+            asset_transfer_capabilities_by_delegate: $state
+                .asset_transfer_capabilities_by_delegate
+                .$method(),
+            asset_transfer_capabilities_by_source: $state
+                .asset_transfer_capabilities_by_source
+                .$method(),
+            asset_transfer_capabilities_by_status: $state
+                .asset_transfer_capabilities_by_status
+                .$method(),
             anonymous_asset_escrows: $state.anonymous_asset_escrows.$method(),
             anonymous_asset_escrows_by_seller: $state.anonymous_asset_escrows_by_seller.$method(),
             anonymous_asset_escrows_by_buyer: $state.anonymous_asset_escrows_by_buyer.$method(),
@@ -838,6 +854,19 @@ macro_rules! build_world_transaction {
             asset_escrows_by_seller: $state.asset_escrows_by_seller.transaction(),
             asset_escrows_by_buyer: $state.asset_escrows_by_buyer.transaction(),
             asset_escrows_by_status: $state.asset_escrows_by_status.transaction(),
+            asset_transfer_capabilities: $state.asset_transfer_capabilities.transaction(),
+            asset_transfer_capabilities_by_grantor: $state
+                .asset_transfer_capabilities_by_grantor
+                .transaction(),
+            asset_transfer_capabilities_by_delegate: $state
+                .asset_transfer_capabilities_by_delegate
+                .transaction(),
+            asset_transfer_capabilities_by_source: $state
+                .asset_transfer_capabilities_by_source
+                .transaction(),
+            asset_transfer_capabilities_by_status: $state
+                .asset_transfer_capabilities_by_status
+                .transaction(),
             anonymous_asset_escrows: $state.anonymous_asset_escrows.transaction(),
             anonymous_asset_escrows_by_seller: $state
                 .anonymous_asset_escrows_by_seller
@@ -3735,6 +3764,25 @@ pub struct World {
     /// Native asset escrows grouped by lifecycle status.
     #[norito(skip)]
     pub(crate) asset_escrows_by_status: Storage<AssetEscrowStatus, BTreeSet<EscrowId>>,
+    /// Exact bounded asset-transfer capabilities keyed by their intent-derived id.
+    pub(crate) asset_transfer_capabilities:
+        Storage<AssetTransferCapabilityIdV1, AssetTransferCapabilityV1>,
+    /// Capability ids grouped by source owner.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_grantor:
+        Storage<AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by the fixed delegate.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_delegate:
+        Storage<AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by exact source asset.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_source:
+        Storage<AssetId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by lifecycle status.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_status:
+        Storage<AssetTransferCapabilityStatusV1, BTreeSet<AssetTransferCapabilityIdV1>>,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows: Storage<EscrowId, AnonymousAssetEscrowRecord>,
     /// Native anonymous asset escrows grouped by seller account.
@@ -4282,6 +4330,28 @@ pub struct WorldBlock<'world> {
     /// Native asset escrows grouped by lifecycle status.
     #[norito(skip)]
     pub(crate) asset_escrows_by_status: StorageBlock<'world, AssetEscrowStatus, BTreeSet<EscrowId>>,
+    /// Exact bounded asset-transfer capabilities.
+    pub(crate) asset_transfer_capabilities:
+        StorageBlock<'world, AssetTransferCapabilityIdV1, AssetTransferCapabilityV1>,
+    /// Capability ids grouped by source owner.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_grantor:
+        StorageBlock<'world, AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by the fixed delegate.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_delegate:
+        StorageBlock<'world, AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by exact source asset.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_source:
+        StorageBlock<'world, AssetId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by lifecycle status.
+    #[norito(skip)]
+    pub(crate) asset_transfer_capabilities_by_status: StorageBlock<
+        'world,
+        AssetTransferCapabilityStatusV1,
+        BTreeSet<AssetTransferCapabilityIdV1>,
+    >,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows: StorageBlock<'world, EscrowId, AnonymousAssetEscrowRecord>,
     /// Native anonymous asset escrows grouped by seller account.
@@ -4950,6 +5020,11 @@ impl<'world> WorldBlock<'world> {
             asset_escrows_by_seller,
             asset_escrows_by_buyer,
             asset_escrows_by_status,
+            asset_transfer_capabilities,
+            asset_transfer_capabilities_by_grantor,
+            asset_transfer_capabilities_by_delegate,
+            asset_transfer_capabilities_by_source,
+            asset_transfer_capabilities_by_status,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller,
             anonymous_asset_escrows_by_buyer,
@@ -5269,6 +5344,25 @@ pub struct WorldTransaction<'block, 'world> {
     /// Native asset escrows grouped by lifecycle status.
     pub(crate) asset_escrows_by_status:
         StorageTransaction<'block, 'world, AssetEscrowStatus, BTreeSet<EscrowId>>,
+    /// Exact bounded asset-transfer capabilities.
+    pub(crate) asset_transfer_capabilities:
+        StorageTransaction<'block, 'world, AssetTransferCapabilityIdV1, AssetTransferCapabilityV1>,
+    /// Capability ids grouped by source owner.
+    pub(crate) asset_transfer_capabilities_by_grantor:
+        StorageTransaction<'block, 'world, AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by fixed delegate.
+    pub(crate) asset_transfer_capabilities_by_delegate:
+        StorageTransaction<'block, 'world, AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by exact source asset.
+    pub(crate) asset_transfer_capabilities_by_source:
+        StorageTransaction<'block, 'world, AssetId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by lifecycle status.
+    pub(crate) asset_transfer_capabilities_by_status: StorageTransaction<
+        'block,
+        'world,
+        AssetTransferCapabilityStatusV1,
+        BTreeSet<AssetTransferCapabilityIdV1>,
+    >,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows:
         StorageTransaction<'block, 'world, EscrowId, AnonymousAssetEscrowRecord>,
@@ -6323,6 +6417,101 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         previous
     }
 
+    fn track_asset_transfer_capability_index<K: MvKey>(
+        storage: &mut StorageTransaction<'block, 'world, K, BTreeSet<AssetTransferCapabilityIdV1>>,
+        key: &K,
+        capability_id: AssetTransferCapabilityIdV1,
+    ) {
+        if let Some(capabilities) = storage.get_mut(key) {
+            capabilities.insert(capability_id);
+        } else {
+            storage.insert(key.clone(), BTreeSet::from([capability_id]));
+        }
+    }
+
+    fn untrack_asset_transfer_capability_index<K: MvKey>(
+        storage: &mut StorageTransaction<'block, 'world, K, BTreeSet<AssetTransferCapabilityIdV1>>,
+        key: &K,
+        capability_id: &AssetTransferCapabilityIdV1,
+    ) {
+        let remove_entry = storage.get_mut(key).is_some_and(|capabilities| {
+            capabilities.remove(capability_id);
+            capabilities.is_empty()
+        });
+        if remove_entry {
+            storage.remove(key.clone());
+        }
+    }
+
+    /// Record an exact transfer capability in all read-side indexes.
+    pub(crate) fn track_asset_transfer_capability_indexes(
+        &mut self,
+        record: &AssetTransferCapabilityV1,
+    ) {
+        Self::track_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_grantor,
+            &record.grantor,
+            record.id,
+        );
+        Self::track_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_delegate,
+            &record.delegate,
+            record.id,
+        );
+        Self::track_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_source,
+            &record.source,
+            record.id,
+        );
+        Self::track_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_status,
+            &record.status,
+            record.id,
+        );
+    }
+
+    /// Drop an exact transfer capability from all read-side indexes.
+    pub(crate) fn untrack_asset_transfer_capability_indexes(
+        &mut self,
+        record: &AssetTransferCapabilityV1,
+    ) {
+        Self::untrack_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_grantor,
+            &record.grantor,
+            &record.id,
+        );
+        Self::untrack_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_delegate,
+            &record.delegate,
+            &record.id,
+        );
+        Self::untrack_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_source,
+            &record.source,
+            &record.id,
+        );
+        Self::untrack_asset_transfer_capability_index(
+            &mut self.asset_transfer_capabilities_by_status,
+            &record.status,
+            &record.id,
+        );
+    }
+
+    /// Insert or replace an exact transfer capability while preserving all indexes.
+    pub(crate) fn insert_asset_transfer_capability_entry(
+        &mut self,
+        record: AssetTransferCapabilityV1,
+    ) -> Option<AssetTransferCapabilityV1> {
+        let previous = self
+            .asset_transfer_capabilities
+            .insert(record.id, record.clone());
+        if let Some(previous) = previous.as_ref() {
+            self.untrack_asset_transfer_capability_indexes(previous);
+        }
+        self.track_asset_transfer_capability_indexes(&record);
+        previous
+    }
+
     /// Record an anonymous native asset escrow in all read-side indexes.
     pub(crate) fn track_anonymous_asset_escrow_indexes(
         &mut self,
@@ -6828,6 +7017,21 @@ pub struct WorldView<'world> {
     pub(crate) asset_escrows_by_buyer: StorageView<'world, AccountId, BTreeSet<EscrowId>>,
     /// Native asset escrows grouped by lifecycle status.
     pub(crate) asset_escrows_by_status: StorageView<'world, AssetEscrowStatus, BTreeSet<EscrowId>>,
+    /// Exact bounded asset-transfer capabilities.
+    pub(crate) asset_transfer_capabilities:
+        StorageView<'world, AssetTransferCapabilityIdV1, AssetTransferCapabilityV1>,
+    /// Capability ids grouped by source owner.
+    pub(crate) asset_transfer_capabilities_by_grantor:
+        StorageView<'world, AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by fixed delegate.
+    pub(crate) asset_transfer_capabilities_by_delegate:
+        StorageView<'world, AccountId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by exact source asset.
+    pub(crate) asset_transfer_capabilities_by_source:
+        StorageView<'world, AssetId, BTreeSet<AssetTransferCapabilityIdV1>>,
+    /// Capability ids grouped by lifecycle status.
+    pub(crate) asset_transfer_capabilities_by_status:
+        StorageView<'world, AssetTransferCapabilityStatusV1, BTreeSet<AssetTransferCapabilityIdV1>>,
     /// Native anonymous asset escrows keyed by escrow identifier.
     pub(crate) anonymous_asset_escrows: StorageView<'world, EscrowId, AnonymousAssetEscrowRecord>,
     /// Native anonymous asset escrows grouped by seller account.
@@ -18090,6 +18294,9 @@ impl World {
         world.rebuild_nft_owner_index();
         world.rebuild_rwa_indexes();
         world.rebuild_escrow_indexes();
+        world
+            .rebuild_asset_transfer_capability_indexes()
+            .expect("invalid asset transfer capability state in world constructor");
         world.rebuild_repo_agreement_indexes();
         world.rebuild_proof_status_index();
         world
@@ -18616,6 +18823,93 @@ impl World {
         self.anonymous_asset_escrows_by_status = anonymous_by_status.into_iter().collect();
     }
 
+    fn rebuild_asset_transfer_capability_indexes(&mut self) -> Result<(), String> {
+        let accounts = self.accounts.view();
+        let definitions = self.asset_definitions.view();
+        let contract_bindings = self.contract_subject_bindings.view();
+        let mut by_grantor = BTreeMap::<AccountId, BTreeSet<AssetTransferCapabilityIdV1>>::new();
+        let mut by_delegate = BTreeMap::<AccountId, BTreeSet<AssetTransferCapabilityIdV1>>::new();
+        let mut by_source = BTreeMap::<AssetId, BTreeSet<AssetTransferCapabilityIdV1>>::new();
+        let mut by_status = BTreeMap::<
+            AssetTransferCapabilityStatusV1,
+            BTreeSet<AssetTransferCapabilityIdV1>,
+        >::new();
+
+        for (capability_id, record) in self.asset_transfer_capabilities.view().iter() {
+            record.validate().map_err(|error| {
+                format!(
+                    "asset transfer capability {:?} is invalid: {error}",
+                    capability_id.as_hash()
+                )
+            })?;
+            if capability_id != &record.id {
+                return Err(format!(
+                    "asset transfer capability map key {:?} does not match record id {:?}",
+                    capability_id.as_hash(),
+                    record.id.as_hash()
+                ));
+            }
+            for (role, account) in [
+                ("grantor", &record.grantor),
+                ("delegate", &record.delegate),
+                ("destination", &record.destination),
+            ] {
+                if accounts.get(account).is_none() {
+                    return Err(format!(
+                        "asset transfer capability {:?} references missing {role} account {account}",
+                        capability_id.as_hash()
+                    ));
+                }
+            }
+            if definitions.get(record.source.definition()).is_none() {
+                return Err(format!(
+                    "asset transfer capability {:?} references missing definition {}",
+                    capability_id.as_hash(),
+                    record.source.definition()
+                ));
+            }
+            if let Some(scope) = &record.contract_scope {
+                let binding = contract_bindings.get(&scope.contract_address).ok_or_else(|| {
+                    format!(
+                        "asset transfer capability {:?} references an unknown contract address {}",
+                        capability_id.as_hash(),
+                        scope.contract_address
+                    )
+                })?;
+                if binding.subject != record.delegate
+                    || scope.contract_address.subject_id() != record.delegate
+                {
+                    return Err(format!(
+                        "asset transfer capability {:?} contract scope does not bind its delegate",
+                        capability_id.as_hash()
+                    ));
+                }
+            }
+            by_grantor
+                .entry(record.grantor.clone())
+                .or_default()
+                .insert(*capability_id);
+            by_delegate
+                .entry(record.delegate.clone())
+                .or_default()
+                .insert(*capability_id);
+            by_source
+                .entry(record.source.clone())
+                .or_default()
+                .insert(*capability_id);
+            by_status
+                .entry(record.status)
+                .or_default()
+                .insert(*capability_id);
+        }
+
+        self.asset_transfer_capabilities_by_grantor = by_grantor.into_iter().collect();
+        self.asset_transfer_capabilities_by_delegate = by_delegate.into_iter().collect();
+        self.asset_transfer_capabilities_by_source = by_source.into_iter().collect();
+        self.asset_transfer_capabilities_by_status = by_status.into_iter().collect();
+        Ok(())
+    }
+
     fn rebuild_repo_agreement_indexes(&mut self) {
         let mut by_initiator = BTreeMap::<AccountId, BTreeSet<RepoAgreementId>>::new();
         let mut by_counterparty = BTreeMap::<AccountId, BTreeSet<RepoAgreementId>>::new();
@@ -18831,6 +19125,19 @@ impl World {
             asset_escrows_by_seller: self.asset_escrows_by_seller.view(),
             asset_escrows_by_buyer: self.asset_escrows_by_buyer.view(),
             asset_escrows_by_status: self.asset_escrows_by_status.view(),
+            asset_transfer_capabilities: self.asset_transfer_capabilities.view(),
+            asset_transfer_capabilities_by_grantor: self
+                .asset_transfer_capabilities_by_grantor
+                .view(),
+            asset_transfer_capabilities_by_delegate: self
+                .asset_transfer_capabilities_by_delegate
+                .view(),
+            asset_transfer_capabilities_by_source: self
+                .asset_transfer_capabilities_by_source
+                .view(),
+            asset_transfer_capabilities_by_status: self
+                .asset_transfer_capabilities_by_status
+                .view(),
             anonymous_asset_escrows: self.anonymous_asset_escrows.view(),
             anonymous_asset_escrows_by_seller: self.anonymous_asset_escrows_by_seller.view(),
             anonymous_asset_escrows_by_buyer: self.anonymous_asset_escrows_by_buyer.view(),
@@ -19318,6 +19625,26 @@ pub trait WorldReadOnly {
     fn asset_escrows_by_status(
         &self,
     ) -> &impl StorageReadOnly<AssetEscrowStatus, BTreeSet<EscrowId>>;
+    /// Exact bounded asset-transfer capability records.
+    fn asset_transfer_capabilities(
+        &self,
+    ) -> &impl StorageReadOnly<AssetTransferCapabilityIdV1, AssetTransferCapabilityV1>;
+    /// Capability ids grouped by source owner.
+    fn asset_transfer_capabilities_by_grantor(
+        &self,
+    ) -> &impl StorageReadOnly<AccountId, BTreeSet<AssetTransferCapabilityIdV1>>;
+    /// Capability ids grouped by fixed delegate.
+    fn asset_transfer_capabilities_by_delegate(
+        &self,
+    ) -> &impl StorageReadOnly<AccountId, BTreeSet<AssetTransferCapabilityIdV1>>;
+    /// Capability ids grouped by exact source asset.
+    fn asset_transfer_capabilities_by_source(
+        &self,
+    ) -> &impl StorageReadOnly<AssetId, BTreeSet<AssetTransferCapabilityIdV1>>;
+    /// Capability ids grouped by lifecycle status.
+    fn asset_transfer_capabilities_by_status(
+        &self,
+    ) -> &impl StorageReadOnly<AssetTransferCapabilityStatusV1, BTreeSet<AssetTransferCapabilityIdV1>>;
     /// Native anonymous asset escrow records keyed by escrow identifier.
     fn anonymous_asset_escrows(
         &self,
@@ -20834,6 +21161,46 @@ macro_rules! impl_world_ro {
             ) -> &impl StorageReadOnly<AssetEscrowStatus, BTreeSet<EscrowId>> {
                 &self.asset_escrows_by_status
             }
+            fn asset_transfer_capabilities(
+                &self,
+            ) -> &impl StorageReadOnly<
+                AssetTransferCapabilityIdV1,
+                AssetTransferCapabilityV1,
+            > {
+                &self.asset_transfer_capabilities
+            }
+            fn asset_transfer_capabilities_by_grantor(
+                &self,
+            ) -> &impl StorageReadOnly<
+                AccountId,
+                BTreeSet<AssetTransferCapabilityIdV1>,
+            > {
+                &self.asset_transfer_capabilities_by_grantor
+            }
+            fn asset_transfer_capabilities_by_delegate(
+                &self,
+            ) -> &impl StorageReadOnly<
+                AccountId,
+                BTreeSet<AssetTransferCapabilityIdV1>,
+            > {
+                &self.asset_transfer_capabilities_by_delegate
+            }
+            fn asset_transfer_capabilities_by_source(
+                &self,
+            ) -> &impl StorageReadOnly<
+                AssetId,
+                BTreeSet<AssetTransferCapabilityIdV1>,
+            > {
+                &self.asset_transfer_capabilities_by_source
+            }
+            fn asset_transfer_capabilities_by_status(
+                &self,
+            ) -> &impl StorageReadOnly<
+                AssetTransferCapabilityStatusV1,
+                BTreeSet<AssetTransferCapabilityIdV1>,
+            > {
+                &self.asset_transfer_capabilities_by_status
+            }
             fn anonymous_asset_escrows(
                 &self,
             ) -> &impl StorageReadOnly<EscrowId, AnonymousAssetEscrowRecord> {
@@ -21611,6 +21978,11 @@ impl<'world> WorldBlock<'world> {
             asset_escrows_by_seller,
             asset_escrows_by_buyer,
             asset_escrows_by_status,
+            asset_transfer_capabilities,
+            asset_transfer_capabilities_by_grantor,
+            asset_transfer_capabilities_by_delegate,
+            asset_transfer_capabilities_by_source,
+            asset_transfer_capabilities_by_status,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller,
             anonymous_asset_escrows_by_buyer,
@@ -21866,6 +22238,11 @@ impl<'world> WorldBlock<'world> {
         asset_escrows_by_seller.commit();
         asset_escrows_by_buyer.commit();
         asset_escrows_by_status.commit();
+        asset_transfer_capabilities.commit();
+        asset_transfer_capabilities_by_grantor.commit();
+        asset_transfer_capabilities_by_delegate.commit();
+        asset_transfer_capabilities_by_source.commit();
+        asset_transfer_capabilities_by_status.commit();
         anonymous_asset_escrows.commit();
         anonymous_asset_escrows_by_seller.commit();
         anonymous_asset_escrows_by_buyer.commit();
@@ -22987,6 +23364,11 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
             asset_escrows_by_seller,
             asset_escrows_by_buyer,
             asset_escrows_by_status,
+            asset_transfer_capabilities,
+            asset_transfer_capabilities_by_grantor,
+            asset_transfer_capabilities_by_delegate,
+            asset_transfer_capabilities_by_source,
+            asset_transfer_capabilities_by_status,
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller,
             anonymous_asset_escrows_by_buyer,
@@ -23221,6 +23603,11 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         asset_escrows_by_seller.apply();
         asset_escrows_by_buyer.apply();
         asset_escrows_by_status.apply();
+        asset_transfer_capabilities.apply();
+        asset_transfer_capabilities_by_grantor.apply();
+        asset_transfer_capabilities_by_delegate.apply();
+        asset_transfer_capabilities_by_source.apply();
+        asset_transfer_capabilities_by_status.apply();
         anonymous_asset_escrows.apply();
         anonymous_asset_escrows_by_seller.apply();
         anonymous_asset_escrows_by_buyer.apply();
@@ -64221,6 +64608,8 @@ pub(crate) mod deserialize {
         let content_bundles = take_optional_default(&mut map, "content_bundles")?;
         let content_chunks = take_optional_default(&mut map, "content_chunks")?;
         let asset_escrows = take_optional_default(&mut map, "asset_escrows")?;
+        let asset_transfer_capabilities =
+            take_optional_default(&mut map, "asset_transfer_capabilities")?;
         let anonymous_asset_escrows = take_optional_default(&mut map, "anonymous_asset_escrows")?;
         let vpn_leases = take_optional_default(&mut map, "vpn_leases")?;
         let merge_hint_roots: Cell<Vec<Hash>> =
@@ -64293,6 +64682,11 @@ pub(crate) mod deserialize {
             asset_escrows_by_seller: Storage::default(),
             asset_escrows_by_buyer: Storage::default(),
             asset_escrows_by_status: Storage::default(),
+            asset_transfer_capabilities,
+            asset_transfer_capabilities_by_grantor: Storage::default(),
+            asset_transfer_capabilities_by_delegate: Storage::default(),
+            asset_transfer_capabilities_by_source: Storage::default(),
+            asset_transfer_capabilities_by_status: Storage::default(),
             anonymous_asset_escrows,
             anonymous_asset_escrows_by_seller: Storage::default(),
             anonymous_asset_escrows_by_buyer: Storage::default(),
@@ -64483,6 +64877,12 @@ pub(crate) mod deserialize {
         world.rebuild_nft_owner_index();
         world.rebuild_rwa_indexes();
         world.rebuild_escrow_indexes();
+        world
+            .rebuild_asset_transfer_capability_indexes()
+            .map_err(|message| json::Error::InvalidField {
+                field: "asset_transfer_capabilities".into(),
+                message,
+            })?;
         world.rebuild_repo_agreement_indexes();
         world.rebuild_proof_status_index();
         world

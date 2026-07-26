@@ -24736,6 +24736,10 @@ fn merge_query_batch_boxes(
             QueryOutputBatchBox::AssetEscrowRecord(right),
         ) => merge_variant!(left, right, AssetEscrowRecord),
         (
+            QueryOutputBatchBox::AssetTransferCapabilityV1(mut left),
+            QueryOutputBatchBox::AssetTransferCapabilityV1(right),
+        ) => merge_variant!(left, right, AssetTransferCapabilityV1),
+        (
             QueryOutputBatchBox::AnonymousAssetEscrowRecord(mut left),
             QueryOutputBatchBox::AnonymousAssetEscrowRecord(right),
         ) => merge_variant!(left, right, AnonymousAssetEscrowRecord),
@@ -24865,6 +24869,9 @@ fn canonicalize_query_batch_box(
         }
         QueryOutputBatchBox::AssetEscrowRecord(items) => {
             canonicalize_variant!(items, AssetEscrowRecord)
+        }
+        QueryOutputBatchBox::AssetTransferCapabilityV1(items) => {
+            canonicalize_variant!(items, AssetTransferCapabilityV1)
         }
         QueryOutputBatchBox::AnonymousAssetEscrowRecord(items) => {
             canonicalize_variant!(items, AnonymousAssetEscrowRecord)

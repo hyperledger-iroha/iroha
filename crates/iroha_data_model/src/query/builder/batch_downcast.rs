@@ -6,6 +6,7 @@ use iroha_primitives::{json::Json, numeric::Numeric};
 use crate::{
     account::{Account, AccountId},
     asset::{AssetDefinitionId, AssetId, definition::AssetDefinition, value::Asset},
+    asset_transfer_capability::AssetTransferCapabilityV1,
     block::{BlockHeader, SignedBlock},
     domain::{Domain, DomainId},
     escrow::{AnonymousAssetEscrowRecord, AssetEscrowRecord},
@@ -132,6 +133,7 @@ mod single_item {
         OracleChangeProposal,
         TwitterBindingRecord,
         AssetEscrowRecord,
+        AssetTransferCapabilityV1,
         AnonymousAssetEscrowRecord,
     );
 }

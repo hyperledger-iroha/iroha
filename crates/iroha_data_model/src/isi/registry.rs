@@ -3,10 +3,10 @@ use crate::isi::governance;
 use crate::{
     isi::{
         InstructionRegistry, account_alias_lease, account_recovery, alias_setup, asset_alias,
-        asset_transfer_control, bridge, confidential, consensus_keys, content, contract_alias,
-        defi, domain_link, endorsement, escrow, identifier, kaigi, ministry, musubi, nexus,
-        offline, oracle, ram_lfe, repo, runtime_upgrade, rwa, settlement, smart_contract_code,
-        social, soracloud, soradns, sorafs, space_directory,
+        asset_transfer_capability, asset_transfer_control, bridge, confidential, consensus_keys,
+        content, contract_alias, defi, domain_link, endorsement, escrow, identifier, kaigi,
+        ministry, musubi, nexus, offline, oracle, ram_lfe, repo, runtime_upgrade, rwa, settlement,
+        smart_contract_code, social, soracloud, soradns, sorafs, space_directory,
         transparent::{
             AddSignatory, InvalidInstruction, RemoveAssetKeyValue, RemoveSignatory,
             SetAccountQuorum, SetAssetKeyValue,
@@ -30,6 +30,13 @@ const ALL_REGISTRARS: &[Registrar] = &[
     InstructionRegistry::register_slice::<asset_transfer_control::SetAssetTransferFreeze>,
     InstructionRegistry::register_slice::<asset_transfer_control::SetAssetTransferBlacklist>,
     InstructionRegistry::register_slice::<asset_transfer_control::SetAssetTransferControl>,
+    InstructionRegistry::register_slice::<
+        asset_transfer_capability::RegisterAssetTransferCapabilityV1,
+    >,
+    InstructionRegistry::register_slice::<asset_transfer_capability::RevokeAssetTransferCapabilityV1>,
+    InstructionRegistry::register_slice::<
+        asset_transfer_capability::ExecuteAssetTransferCapabilityV1,
+    >,
     InstructionRegistry::register_slice::<rwa::RwaInstructionBox>,
     |registry| {
         registry.register_with_id::<defi::DeFiInstructionBox>(defi::DeFiInstructionBox::WIRE_ID)
@@ -684,6 +691,18 @@ fn with_identity_stable_ids(mut registry: InstructionRegistry) -> InstructionReg
     registry = registry.register_with_id_slice::<asset_transfer_control::SetAssetTransferControl>(
         asset_transfer_control::SetAssetTransferControl::WIRE_ID,
     );
+    registry = registry
+        .register_with_id_slice::<asset_transfer_capability::RegisterAssetTransferCapabilityV1>(
+            asset_transfer_capability::RegisterAssetTransferCapabilityV1::WIRE_ID,
+        );
+    registry = registry
+        .register_with_id_slice::<asset_transfer_capability::RevokeAssetTransferCapabilityV1>(
+            asset_transfer_capability::RevokeAssetTransferCapabilityV1::WIRE_ID,
+        );
+    registry = registry
+        .register_with_id_slice::<asset_transfer_capability::ExecuteAssetTransferCapabilityV1>(
+            asset_transfer_capability::ExecuteAssetTransferCapabilityV1::WIRE_ID,
+        );
     registry = registry.register_with_id_slice::<contract_alias::SetContractAlias>(
         contract_alias::SetContractAlias::WIRE_ID,
     );

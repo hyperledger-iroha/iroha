@@ -1190,6 +1190,84 @@ fn ensure_contract_runtime_permission_mutation_allowed(
     Ok(())
 }
 
+fn ensure_asset_transfer_capability_runtime_scope(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+    runtime_context: Option<&ContractRuntimeExecutionContext>,
+) -> Result<(), ValidationFail> {
+    let Some(execute) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteAssetTransferCapabilityV1>()
+    else {
+        return Ok(());
+    };
+    let Some(record) = state_transaction
+        .world
+        .asset_transfer_capabilities()
+        .get(&execute.capability_id)
+    else {
+        // The Core handler returns the canonical missing-record execution error.
+        return Ok(());
+    };
+    if &record.delegate != authority {
+        return Err(ValidationFail::NotPermitted(
+            "only the exact asset-transfer capability delegate may execute it".to_owned(),
+        ));
+    }
+
+    match (&record.contract_scope, runtime_context) {
+        (None, None) => {
+            if state_transaction
+                .world
+                .contract_subject_addresses()
+                .get(authority)
+                .is_some()
+            {
+                return Err(ValidationFail::NotPermitted(
+                    "historical contract subjects require an exact contract-scoped asset-transfer capability"
+                        .to_owned(),
+                ));
+            }
+        }
+        (None, Some(_)) => {
+            return Err(ValidationFail::NotPermitted(
+                "contract execution cannot consume an unscoped asset-transfer capability"
+                    .to_owned(),
+            ));
+        }
+        (Some(_), None) => {
+            return Err(ValidationFail::NotPermitted(
+                "contract-scoped asset-transfer capability requires proved contract execution"
+                    .to_owned(),
+            ));
+        }
+        (Some(scope), Some(context)) => {
+            let live_code_hash = state_transaction
+                .world
+                .contract_instances()
+                .get(&scope.contract_address);
+            if context.contract_subject != *authority
+                || context.contract_address != scope.contract_address
+                || context.entrypoint != scope.entrypoint
+                || scope.contract_address.subject_id() != *authority
+                || state_transaction
+                    .world
+                    .contract_subject_addresses()
+                    .get(authority)
+                    != Some(&scope.contract_address)
+                || live_code_hash != Some(&scope.code_hash)
+            {
+                return Err(ValidationFail::NotPermitted(
+                    "asset-transfer capability contract address, subject, code hash, or entrypoint mismatch"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute_contract_deployment_self_bootstrap_grant(
     authorization: &ContractDeploymentSelfBootstrapAuthorization,
     instruction_index: usize,
@@ -6819,6 +6897,12 @@ impl Executor {
             &instruction,
             contract_runtime_context,
         )?;
+        ensure_asset_transfer_capability_runtime_scope(
+            state_transaction,
+            authority,
+            &instruction,
+            contract_runtime_context,
+        )?;
         trace!("Running instruction execution");
         let instr_id = instruction.id();
 
@@ -6862,6 +6946,12 @@ impl Executor {
             instruction,
         )?;
         ensure_contract_runtime_permission_mutation_allowed(
+            authority,
+            instruction,
+            contract_runtime_context,
+        )?;
+        ensure_asset_transfer_capability_runtime_scope(
+            state_transaction,
             authority,
             instruction,
             contract_runtime_context,
@@ -9441,6 +9531,9 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::SetAssetTransferFreeze,
         iroha_data_model::isi::SetAssetTransferControl,
         iroha_data_model::isi::SetAssetTransferBlacklist,
+        iroha_data_model::isi::RegisterAssetTransferCapabilityV1,
+        iroha_data_model::isi::RevokeAssetTransferCapabilityV1,
+        iroha_data_model::isi::ExecuteAssetTransferCapabilityV1,
         iroha_data_model::isi::asset_alias::SetAssetDefinitionAlias,
         iroha_data_model::isi::asset_alias::SetAssetDefinitionBalancePolicy,
         iroha_data_model::isi::nexus::CreateFeeSponsorProgram,
