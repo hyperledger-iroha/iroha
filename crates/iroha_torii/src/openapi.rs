@@ -18921,6 +18921,96 @@ fn insert_sorafs_hedging_billing_schemas(schemas: &mut Map) {
     );
 }
 
+fn contract_state_schemas() -> Map {
+    let mut schemas = Map::new();
+    schemas.insert(
+        "ContractStateEntry".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["path", "found"],
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "found": { "type": "boolean" },
+                "value_b64": {
+                    "type": "string",
+                    "format": "byte",
+                    "description": "Base64-encoded persisted value when requested and present."
+                },
+                "value_len": { "type": "integer", "format": "uint64" },
+                "value_json": { "$ref": "#/components/schemas/JsonValue" }
+            }
+        }),
+    );
+    schemas.insert(
+        "ContractStateResponse".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": [
+                "contract_subject_account",
+                "code_hash_hex",
+                "abi_hash_hex",
+                "public_entrypoints",
+                "entries",
+                "offset",
+                "limit"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "contract_address": { "type": "string" },
+                "contract_alias": { "type": "string" },
+                "contract_subject_account": {
+                    "oneOf": [
+                        {
+                            "type": "string",
+                            "description": "Consensus-persisted deterministic non-signing authority for the exact contract address."
+                        },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; null only for unscoped global state reads."
+                },
+                "code_hash_hex": {
+                    "oneOf": [
+                        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; exact active bytecode hash."
+                },
+                "abi_hash_hex": {
+                    "oneOf": [
+                        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                        { "type": "null" }
+                    ],
+                    "description": "Required and non-null for contract-scoped reads; exact ABI hash committed by the active manifest."
+                },
+                "public_entrypoints": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,127}$"
+                    },
+                    "description": "Lexicographically sorted Kotoage and View entrypoint names from the authenticated active manifest."
+                },
+                "path": { "type": "string" },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prefix": { "type": "string" },
+                "entries": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/ContractStateEntry" }
+                },
+                "offset": { "type": "integer", "format": "uint64" },
+                "limit": { "type": "integer", "format": "uint64" },
+                "next_offset": { "type": "integer", "format": "uint64" }
+            }
+        }),
+    );
+    schemas
+}
+
 fn openapi_schemas() -> Map {
     let max_sumeragi_validators =
         u64::try_from(iroha_data_model::block::consensus_v2::MAX_VALIDATORS_PER_HEIGHT)
@@ -18930,6 +19020,7 @@ fn openapi_schemas() -> Map {
             .expect("Sumeragi Commit quorum-group bound must fit in an OpenAPI uint64");
     let mut schemas = Map::new();
     schemas.extend(sccp_schemas());
+    schemas.extend(contract_state_schemas());
     bridge_finality_schemas(&mut schemas);
     validation_fee_schemas(&mut schemas);
     subscription_schemas(&mut schemas);
@@ -19124,6 +19215,39 @@ fn openapi_schemas() -> Map {
         }),
     );
     schemas.insert(
+        "ExplorerClaimIdentifierInstructionValue".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["account", "receipt"],
+            "additionalProperties": false,
+            "properties": {
+                "account": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Canonical account that receives the identifier claim."
+                },
+                "receipt": {
+                    "$ref": "#/components/schemas/IdentifierResolveResponse"
+                }
+            },
+            "description": "Exact public fields of one native identity::ClaimIdentifier instruction."
+        }),
+    );
+    schemas.insert(
+        "ExplorerClaimIdentifierInstructionPayload".to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["variant", "value"],
+            "additionalProperties": false,
+            "properties": {
+                "variant": { "const": "ClaimIdentifier" },
+                "value": {
+                    "$ref": "#/components/schemas/ExplorerClaimIdentifierInstructionValue"
+                }
+            }
+        }),
+    );
+    schemas.insert(
         "ExplorerSccpRouteGovernanceInstructionValue".to_owned(),
         norito::json!({
             "type": "object",
@@ -19165,6 +19289,9 @@ fn openapi_schemas() -> Map {
         "ExplorerInstructionPayload".to_owned(),
         norito::json!({
             "anyOf": [
+                {
+                    "$ref": "#/components/schemas/ExplorerClaimIdentifierInstructionPayload"
+                },
                 {
                     "$ref": "#/components/schemas/ExplorerSccpRouteGovernanceInstructionPayload"
                 },
@@ -19211,7 +19338,7 @@ fn openapi_schemas() -> Map {
                                 "encoded": { "type": "string", "pattern": "^[0-9a-f]+$" },
                                 "payload": {
                                     "$ref": "#/components/schemas/ExplorerInstructionPayload",
-                                    "description": "Typed public instruction payload. ProposeSccpRouteGovernance is exposed as variant ProposeSccpRouteGovernance with the exact public action, window, and mode; signer secrets are never part of this payload."
+                                    "description": "Typed public instruction payload. ClaimIdentifier exposes the exact account and full resolver receipt; ProposeSccpRouteGovernance exposes the exact public action, window, and mode. Signer secrets are never part of this payload."
                                 }
                             }
                         }
@@ -23190,7 +23317,9 @@ fn openapi_schemas() -> Map {
                 "resolver_public_key",
                 "output_opening_public_key",
                 "backend",
-                "verification_mode"
+                "verification_mode",
+                "policy_hash",
+                "commitment_public_parameters"
             ],
             "additionalProperties": false,
             "properties": {
@@ -23221,6 +23350,16 @@ fn openapi_schemas() -> Map {
                 "verification_mode": {
                     "type": "string",
                     "description": "Receipt attestation mode (`signed` or `proof`)."
+                },
+                "policy_hash": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "Canonical lowercase hash authenticating the hidden program-policy commitment."
+                },
+                "commitment_public_parameters": {
+                    "type": "string",
+                    "pattern": "^(?:[0-9A-F]{2})*$",
+                    "description": "Exact uppercase hex encoding of the raw public-parameter bytes in the policy commitment."
                 },
                 "input_encryption": {
                     "type": "string",
@@ -32976,6 +33115,49 @@ mod tests {
     }
 
     #[test]
+    fn ram_lfe_policy_schema_authenticates_exact_commitment() {
+        let doc = generate_spec();
+        let schemas = doc
+            .get("components")
+            .and_then(Value::as_object)
+            .and_then(|components| components.get("schemas"))
+            .and_then(Value::as_object)
+            .expect("schemas section");
+        let summary = schemas
+            .get("RamLfeProgramPolicySummary")
+            .and_then(Value::as_object)
+            .expect("RAM-LFE program policy summary schema");
+        let required = summary
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("RAM-LFE program policy required fields");
+        for field in ["policy_hash", "commitment_public_parameters"] {
+            assert!(
+                required.iter().any(|value| value.as_str() == Some(field)),
+                "{field} must be required for authenticated drift detection"
+            );
+        }
+        let properties = summary
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("RAM-LFE program policy properties");
+        assert_eq!(
+            properties["policy_hash"]
+                .as_object()
+                .and_then(|field| field.get("pattern"))
+                .and_then(Value::as_str),
+            Some("^[0-9a-f]{64}$")
+        );
+        assert_eq!(
+            properties["commitment_public_parameters"]
+                .as_object()
+                .and_then(|field| field.get("pattern"))
+                .and_then(Value::as_str),
+            Some("^(?:[0-9A-F]{2})*$")
+        );
+    }
+
+    #[test]
     fn account_and_asset_list_params_include_asset_related_filters() {
         fn params_for(doc: &Value, path: &str) -> Vec<String> {
             let paths = doc
@@ -34546,6 +34728,86 @@ mod tests {
         ] {
             assert!(schemas.contains_key(key), "schema missing {key}");
         }
+    }
+
+    #[test]
+    fn claim_identifier_explorer_payload_schema_is_exact_closed_and_typed() {
+        let schemas = openapi_schemas();
+        let value = schemas
+            .get("ExplorerClaimIdentifierInstructionValue")
+            .and_then(Value::as_object)
+            .expect("ClaimIdentifier explorer value schema");
+        assert_eq!(value.get("additionalProperties"), Some(&Value::from(false)));
+        let required = value
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("ClaimIdentifier value required fields");
+        assert_eq!(
+            required,
+            &vec![Value::from("account"), Value::from("receipt")]
+        );
+        let properties = value
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("ClaimIdentifier value properties");
+        assert_eq!(
+            properties.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["account".to_owned(), "receipt".to_owned()])
+        );
+        assert_eq!(
+            properties
+                .get("receipt")
+                .and_then(Value::as_object)
+                .and_then(|schema| schema.get("$ref"))
+                .and_then(Value::as_str),
+            Some("#/components/schemas/IdentifierResolveResponse")
+        );
+
+        let payload = schemas
+            .get("ExplorerClaimIdentifierInstructionPayload")
+            .and_then(Value::as_object)
+            .expect("ClaimIdentifier explorer payload schema");
+        assert_eq!(
+            payload.get("additionalProperties"),
+            Some(&Value::from(false))
+        );
+        let payload_properties = payload
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("ClaimIdentifier payload properties");
+        assert_eq!(
+            payload_properties
+                .get("variant")
+                .and_then(Value::as_object)
+                .and_then(|schema| schema.get("const"))
+                .and_then(Value::as_str),
+            Some("ClaimIdentifier")
+        );
+        assert_eq!(
+            payload_properties
+                .get("value")
+                .and_then(Value::as_object)
+                .and_then(|schema| schema.get("$ref"))
+                .and_then(Value::as_str),
+            Some("#/components/schemas/ExplorerClaimIdentifierInstructionValue")
+        );
+
+        let explorer_payload = schemas
+            .get("ExplorerInstructionPayload")
+            .and_then(Value::as_object)
+            .and_then(|schema| schema.get("anyOf"))
+            .and_then(Value::as_array)
+            .expect("Explorer instruction payload variants");
+        assert!(
+            explorer_payload.iter().any(|schema| {
+                schema
+                    .as_object()
+                    .and_then(|schema| schema.get("$ref"))
+                    .and_then(Value::as_str)
+                    == Some("#/components/schemas/ExplorerClaimIdentifierInstructionPayload")
+            }),
+            "ExplorerInstructionPayload must admit the exact typed ClaimIdentifier projection"
+        );
     }
 
     #[test]

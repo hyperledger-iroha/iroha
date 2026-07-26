@@ -34,7 +34,7 @@ use iroha_crypto::{
 };
 use iroha_data_model::{
     account::{
-        Account,
+        Account, OpaqueAccountId,
         address::{AccountAddress, AccountAddressError},
     },
     asset::{
@@ -52,12 +52,28 @@ use iroha_data_model::{
         CertPhase, Qc, QcAggregate, VALIDATOR_SET_HASH_VERSION_V1, default_chain_order_hash,
     },
     domain::prelude::{Domain, DomainId},
-    escrow::EscrowId,
+    escrow::{
+        AssetLockAttestationValue, AssetLockCondition, AssetLockOracleCondition,
+        AssetLockPredicate, AssetLockWithinCondition, EscrowId,
+    },
     events::time::{ExecutionTime, Schedule as TimeSchedule, TimeEventFilter},
+    identifier::{
+        IdentifierNormalization, IdentifierPolicy, IdentifierPolicyId, IdentifierResolutionReceipt,
+    },
     isi::{
-        Burn, ExecuteTrigger, Grant, InstructionBox, Mint, Register, RemoveKeyValue, Revoke,
-        SetKeyValue, SetParameter, Transfer, Unregister,
-        escrow::{CancelAssetLock, DrawdownAssetLock, ExpireAssetLock, OpenAssetLock},
+        BatchMode, Burn, ExecuteTrigger, Grant, Instruction as _, InstructionBox, Mint, Register,
+        RemoveKeyValue, Revoke, SetAssetHoldingLimit, SetKeyValue, SetParameter, Transfer,
+        TransferAssetBatch, TransferAssetBatchEntry, Unregister,
+        escrow::{
+            AttestAssetLockCondition, CancelAssetLock, DrawdownAssetLock, ExpireAssetLock,
+            OpenAssetLock,
+        },
+        identifier::{
+            ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,
+        },
+        ram_lfe::{
+            ActivateRamLfeProgramPolicy, DeactivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy,
+        },
         repo::{RepoIsi, RepoMarginCallIsi, ReverseRepoIsi},
         settlement::{
             DvpIsi, PvpIsi, SettlementAtomicity, SettlementExecutionOrder, SettlementId,
@@ -83,6 +99,8 @@ use iroha_data_model::{
     permission::Permission,
     prelude::{AccountId, ChainId},
     proof::{ProofAttachment, ProofAttachmentList, ProofBox, VerifyingKeyBox, VerifyingKeyId},
+    query::{QueryRequest, SingularQueryBox, escrow::prelude::FindAssetEscrowById},
+    ram_lfe::{RamLfeProgramId, RamLfeProgramPolicy},
     repo::prelude::{RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
     rwa::{NewRwa, RwaControlPolicy, RwaId, RwaParentRef},
     smart_contract::{ContractAddress, ContractAlias},
@@ -421,6 +439,45 @@ fn require_non_blank_unpadded(value: &str, field: &str) -> PyResult<()> {
     if trimmed != value {
         return Err(PyValueError::new_err(format!(
             "{field} must not contain surrounding whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_exact_json_object_fields(
+    raw: &str,
+    context: &str,
+    required: &[&str],
+    optional: &[&str],
+) -> PyResult<()> {
+    let value = json::from_str::<json::Value>(raw)
+        .map_err(|error| PyValueError::new_err(format!("invalid {context} JSON: {error}")))?;
+    let json::Value::Object(fields) = value else {
+        return Err(PyValueError::new_err(format!(
+            "{context} JSON must be an object"
+        )));
+    };
+    let required = required.iter().copied().collect::<HashSet<_>>();
+    let allowed = required
+        .iter()
+        .copied()
+        .chain(optional.iter().copied())
+        .collect::<HashSet<_>>();
+    let observed = fields.keys().map(String::as_str).collect::<HashSet<_>>();
+    let mut unknown = observed.difference(&allowed).copied().collect::<Vec<_>>();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{context} JSON contains unknown fields: {}",
+            unknown.join(", ")
+        )));
+    }
+    let mut missing = required.difference(&observed).copied().collect::<Vec<_>>();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{context} JSON is missing required fields: {}",
+            missing.join(", ")
         )));
     }
     Ok(())
@@ -13886,6 +13943,177 @@ fn parse_escrow_id(value: &str, context: &str) -> PyResult<EscrowId> {
     Ok(EscrowId::new(Hash::new(text.as_bytes())))
 }
 
+fn json_object_string(fields: &mut json::Map, key: &str, context: &str) -> PyResult<String> {
+    let value = fields
+        .remove(key)
+        .ok_or_else(|| PyValueError::new_err(format!("{context} requires `{key}`")))?;
+    match value {
+        json::Value::String(value) if !value.is_empty() && value.trim() == value => Ok(value),
+        _ => Err(PyValueError::new_err(format!(
+            "{context}.{key} must be a non-empty unpadded string"
+        ))),
+    }
+}
+
+fn json_object_u64(fields: &mut json::Map, key: &str, context: &str) -> PyResult<u64> {
+    let value = fields
+        .remove(key)
+        .ok_or_else(|| PyValueError::new_err(format!("{context} requires `{key}`")))?;
+    value.as_u64().ok_or_else(|| {
+        PyValueError::new_err(format!("{context}.{key} must be an unsigned integer"))
+    })
+}
+
+fn parse_transfer_asset_batch_entries(
+    raw: &str,
+    source: &AccountId,
+    asset_definition: &AssetDefinitionId,
+) -> PyResult<Vec<TransferAssetBatchEntry>> {
+    let value = json::from_str::<json::Value>(raw)
+        .map_err(|error| PyValueError::new_err(format!("invalid payments JSON: {error}")))?;
+    let json::Value::Array(values) = value else {
+        return Err(PyValueError::new_err("payments JSON must be an array"));
+    };
+    if values.is_empty() {
+        return Err(PyValueError::new_err(
+            "payments must contain at least one payment",
+        ));
+    }
+    let mut leg_ids = HashSet::new();
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let json::Value::Object(mut fields) = value else {
+                return Err(PyValueError::new_err(format!(
+                    "payments[{index}] must be an object"
+                )));
+            };
+            let context = format!("payments[{index}]");
+            let leg_id = json_object_string(&mut fields, "id", &context)?;
+            if !leg_ids.insert(leg_id.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate payment id `{leg_id}`"
+                )));
+            }
+            let destination = parse_account_id(&json_object_string(&mut fields, "to", &context)?)?;
+            ensure_ed25519_account(&destination)?;
+            let amount = parse_typed_quantity(
+                &json_object_string(&mut fields, "amount", &context)?,
+                "payment amount",
+            )?;
+            if amount.is_zero() {
+                return Err(PyValueError::new_err(format!(
+                    "{context}.amount must be positive"
+                )));
+            }
+            if !fields.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "{context} contains unknown fields"
+                )));
+            }
+            Ok(TransferAssetBatchEntry::with_leg_id(
+                leg_id,
+                source.clone(),
+                destination,
+                asset_definition.clone(),
+                amount,
+            ))
+        })
+        .collect()
+}
+
+fn parse_asset_lock_conditions(raw: &str) -> PyResult<Vec<AssetLockCondition>> {
+    let value = json::from_str::<json::Value>(raw)
+        .map_err(|error| PyValueError::new_err(format!("invalid conditions JSON: {error}")))?;
+    let json::Value::Array(values) = value else {
+        return Err(PyValueError::new_err("conditions JSON must be an array"));
+    };
+    if values.is_empty() {
+        return Err(PyValueError::new_err(
+            "conditional escrow requires at least one condition",
+        ));
+    }
+    let mut ids = HashSet::new();
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let json::Value::Object(mut fields) = value else {
+                return Err(PyValueError::new_err(format!(
+                    "conditions[{index}] must be an object"
+                )));
+            };
+            let context = format!("conditions[{index}]");
+            let kind = json_object_string(&mut fields, "kind", &context)?;
+            let id = json_object_string(&mut fields, "id", &context)?;
+            if !ids.insert(id.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate condition id `{id}`"
+                )));
+            }
+            let condition = match kind.as_str() {
+                "oracle" => {
+                    let attestor =
+                        parse_account_id(&json_object_string(&mut fields, "attestor", &context)?)?;
+                    ensure_ed25519_account(&attestor)?;
+                    let sequence =
+                        u32::try_from(json_object_u64(&mut fields, "sequence", &context)?)
+                            .map_err(|_| {
+                                PyValueError::new_err(format!("{context}.sequence exceeds u32"))
+                            })?;
+                    if sequence == 0 {
+                        return Err(PyValueError::new_err(format!(
+                            "{context}.sequence must be positive"
+                        )));
+                    }
+                    let predicate_kind =
+                        json_object_string(&mut fields, "predicate_kind", &context)?;
+                    let predicate_value =
+                        json_object_string(&mut fields, "predicate_value", &context)?;
+                    let predicate = match predicate_kind.as_str() {
+                        "text_equals" => AssetLockPredicate::TextEquals(predicate_value),
+                        "quantity_at_most" => AssetLockPredicate::QuantityAtMost(
+                            parse_typed_quantity(&predicate_value, "condition predicate quantity")?,
+                        ),
+                        _ => {
+                            return Err(PyValueError::new_err(format!(
+                                "{context}.predicate_kind must be text_equals or quantity_at_most"
+                            )));
+                        }
+                    };
+                    AssetLockCondition::Oracle(AssetLockOracleCondition {
+                        id,
+                        attestor,
+                        predicate,
+                        sequence,
+                    })
+                }
+                "within" => {
+                    let duration_ms = json_object_u64(&mut fields, "duration_ms", &context)?;
+                    if duration_ms == 0 {
+                        return Err(PyValueError::new_err(format!(
+                            "{context}.duration_ms must be positive"
+                        )));
+                    }
+                    AssetLockCondition::Within(AssetLockWithinCondition { id, duration_ms })
+                }
+                _ => {
+                    return Err(PyValueError::new_err(format!(
+                        "{context}.kind must be oracle or within"
+                    )));
+                }
+            };
+            if !fields.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "{context} contains unknown fields"
+                )));
+            }
+            Ok(condition)
+        })
+        .collect()
+}
+
 fn parse_optional_hashes(value: Option<&Bound<'_, PyAny>>, context: &str) -> PyResult<Vec<Hash>> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -14491,6 +14719,60 @@ impl Instruction {
         let mut output = String::new();
         self.inner.json_serialize(&mut output);
         Ok(output)
+    }
+
+    /// Return a truthful structural projection for native BOI instructions.
+    ///
+    /// `to_json()` remains the canonical opaque `InstructionBox` encoding used
+    /// for signing and round-tripping. This method pairs the registered wire
+    /// identity with the concrete instruction payload so applications can
+    /// display auditable field names and resolved identifiers.
+    fn to_wire_json<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let instruction_ref: &dyn iroha_data_model::isi::Instruction = &*self.inner;
+        let mut payload_json = String::new();
+        if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<TransferAssetBatch>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<SetAssetHoldingLimit>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref.as_any().downcast_ref::<OpenAssetLock>() {
+            instruction.json_serialize(&mut payload_json);
+        } else if let Some(instruction) = instruction_ref
+            .as_any()
+            .downcast_ref::<AttestAssetLockCondition>()
+        {
+            instruction.json_serialize(&mut payload_json);
+        } else {
+            return Err(PyValueError::new_err(
+                "to_wire_json currently supports TransferAssetBatch, \
+                 SetAssetHoldingLimit, OpenAssetLock, and \
+                 AttestAssetLockCondition",
+            ));
+        }
+        let wire_id = iroha_data_model::isi::instruction_wire_id(&self.inner)
+            .ok_or_else(|| PyValueError::new_err("instruction is not registered"))?;
+        let payload = py.import("json")?.call_method1("loads", (payload_json,))?;
+        let projection = PyDict::new(py);
+        projection.set_item("wire_id", wire_id)?;
+        projection.set_item("payload", payload)?;
+        Ok(projection.unbind())
+    }
+
+    /// Return the stable registry identity used by canonical instruction framing.
+    fn wire_id(&self) -> PyResult<String> {
+        iroha_data_model::isi::instruction_wire_id(&self.inner)
+            .map(str::to_owned)
+            .ok_or_else(|| PyValueError::new_err("instruction is not registered"))
+    }
+
+    /// Return lowercase hex matching the Explorer `box.json.encoded` field.
+    fn encoded_hex(&self) -> String {
+        hex::encode(self.inner.dyn_encode())
     }
 
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
@@ -15203,6 +15485,61 @@ impl Instruction {
     }
 
     #[classmethod]
+    #[pyo3(signature = (source_account, asset_definition_id, payments_json, *, mode="Independent"))]
+    fn transfer_asset_batch(
+        _cls: &Bound<'_, PyType>,
+        source_account: &str,
+        asset_definition_id: &str,
+        payments_json: &str,
+        mode: &str,
+    ) -> PyResult<Self> {
+        let source = parse_account_id(source_account)?;
+        ensure_ed25519_account(&source)?;
+        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|error| {
+            PyValueError::new_err(format!(
+                "invalid asset definition id `{asset_definition_id}`: {error}"
+            ))
+        })?;
+        let entries =
+            parse_transfer_asset_batch_entries(payments_json, &source, &asset_definition)?;
+        let mode = match mode {
+            "Atomic" | "atomic" => BatchMode::Atomic,
+            "Independent" | "independent" => BatchMode::Independent,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "batch mode must be Atomic or Independent",
+                ));
+            }
+        };
+        Ok(Instruction::new(
+            TransferAssetBatch::new(entries).with_mode(mode).into(),
+        ))
+    }
+
+    #[classmethod]
+    fn set_asset_holding_limit(
+        _cls: &Bound<'_, PyType>,
+        account_id: &str,
+        asset_definition_id: &str,
+        holding_limit: Option<&str>,
+    ) -> PyResult<Self> {
+        let account_id = parse_account_id(account_id)?;
+        ensure_ed25519_account(&account_id)?;
+        let asset_definition_id: AssetDefinitionId =
+            asset_definition_id.parse().map_err(|error| {
+                PyValueError::new_err(format!(
+                    "invalid asset definition id `{asset_definition_id}`: {error}"
+                ))
+            })?;
+        let holding_limit = holding_limit
+            .map(|value| parse_typed_quantity(value, "asset holding limit"))
+            .transpose()?;
+        Ok(Instruction::new(
+            SetAssetHoldingLimit::new(account_id, asset_definition_id, holding_limit).into(),
+        ))
+    }
+
+    #[classmethod]
     #[pyo3(signature = (escrow_id, asset_definition_id, destination, amount, *, release_authority=None, expires_at_ms=None, evidence_hashes=None))]
     #[allow(clippy::too_many_arguments)]
     fn open_asset_lock<'py>(
@@ -15243,6 +15580,86 @@ impl Instruction {
             evidence_hashes,
         );
         Ok(Instruction::new(instruction.into()))
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (escrow_id, asset_definition_id, destination, amount, conditions_json, *, expires_at_ms=None, evidence_hashes=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn open_conditional_asset_lock<'py>(
+        _cls: &Bound<'py, PyType>,
+        escrow_id: &str,
+        asset_definition_id: &str,
+        destination: &str,
+        amount: &str,
+        conditions_json: &str,
+        expires_at_ms: Option<u64>,
+        evidence_hashes: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Self> {
+        let escrow_id = parse_escrow_id(escrow_id, "escrow_id")?;
+        let asset_definition: AssetDefinitionId = asset_definition_id.parse().map_err(|error| {
+            PyValueError::new_err(format!(
+                "invalid asset definition id `{asset_definition_id}`: {error}"
+            ))
+        })?;
+        let destination = parse_account_id(destination)?;
+        ensure_ed25519_account(&destination)?;
+        let amount = parse_typed_quantity(amount, "conditional escrow amount")?;
+        if amount.is_zero() {
+            return Err(PyValueError::new_err(
+                "conditional escrow amount must be positive",
+            ));
+        }
+        let conditions = parse_asset_lock_conditions(conditions_json)?;
+        let evidence_hashes = parse_optional_hashes(evidence_hashes, "evidence_hashes")?;
+        let mut instruction = OpenAssetLock::conditional(
+            escrow_id,
+            asset_definition,
+            destination,
+            amount,
+            conditions,
+            evidence_hashes,
+        );
+        instruction.expires_at_ms = expires_at_ms;
+        Ok(Instruction::new(instruction.into()))
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (escrow_id, condition_id, value_kind, value, *, evidence_hash=None))]
+    fn attest_asset_lock_condition(
+        _cls: &Bound<'_, PyType>,
+        escrow_id: &str,
+        condition_id: &str,
+        value_kind: &str,
+        value: &str,
+        evidence_hash: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(condition_id, "condition_id")?;
+        let value = match value_kind {
+            "text" => {
+                require_non_blank_unpadded(value, "attestation text")?;
+                AssetLockAttestationValue::Text(value.to_owned())
+            }
+            "quantity" => AssetLockAttestationValue::Quantity(parse_typed_quantity(
+                value,
+                "attestation quantity",
+            )?),
+            _ => {
+                return Err(PyValueError::new_err("value_kind must be text or quantity"));
+            }
+        };
+        let evidence_hash = evidence_hash
+            .filter(|value| !value.is_none())
+            .map(|value| py_fixed_array::<32>(value, "evidence_hash").map(Hash::prehashed))
+            .transpose()?;
+        Ok(Instruction::new(
+            AttestAssetLockCondition::new(
+                parse_escrow_id(escrow_id, "escrow_id")?,
+                condition_id,
+                value,
+                evidence_hash,
+            )
+            .into(),
+        ))
     }
 
     #[classmethod]
@@ -15289,6 +15706,182 @@ impl Instruction {
     fn expire_asset_lock(_cls: &Bound<'_, PyType>, escrow_id: &str) -> PyResult<Self> {
         let instruction = ExpireAssetLock::new(parse_escrow_id(escrow_id, "escrow_id")?);
         Ok(Instruction::new(instruction.into()))
+    }
+
+    /// Register one exact inactive native RAM-LFE program policy.
+    #[classmethod]
+    fn register_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        policy_json: &str,
+    ) -> PyResult<Self> {
+        ensure_exact_json_object_fields(
+            policy_json,
+            "RAM-LFE program policy",
+            &[
+                "program_id",
+                "owner",
+                "backend",
+                "verification_mode",
+                "commitment",
+                "resolver_public_key",
+                "output_opening_public_key",
+                "active",
+            ],
+            &["note"],
+        )?;
+        let policy = json::from_str::<RamLfeProgramPolicy>(policy_json).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program policy JSON: {error}"))
+        })?;
+        if policy.active {
+            return Err(PyValueError::new_err(
+                "new RAM-LFE program policy must be inactive; activate it separately",
+            ));
+        }
+        ensure_ed25519_account(&policy.owner)?;
+        Ok(Instruction::new(
+            Box::new(RegisterRamLfeProgramPolicy { policy }).into_instruction_box(),
+        ))
+    }
+
+    /// Activate one existing native RAM-LFE program policy.
+    #[classmethod]
+    fn activate_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        program_id: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(program_id, "RAM-LFE program id")?;
+        let program_id = RamLfeProgramId::from_str(program_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program id: {error}"))
+        })?;
+        Ok(Instruction::new(
+            Box::new(ActivateRamLfeProgramPolicy { program_id }).into_instruction_box(),
+        ))
+    }
+
+    /// Deactivate one existing native RAM-LFE program policy.
+    #[classmethod]
+    fn deactivate_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        program_id: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(program_id, "RAM-LFE program id")?;
+        let program_id = RamLfeProgramId::from_str(program_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program id: {error}"))
+        })?;
+        Ok(Instruction::new(
+            Box::new(DeactivateRamLfeProgramPolicy { program_id }).into_instruction_box(),
+        ))
+    }
+
+    /// Register one inactive hidden-function identifier policy.
+    #[classmethod]
+    #[pyo3(signature = (policy_id, owner, normalization, program_id, *, note=None))]
+    fn register_identifier_policy(
+        _cls: &Bound<'_, PyType>,
+        policy_id: &str,
+        owner: &str,
+        normalization: &str,
+        program_id: &str,
+        note: Option<&str>,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(policy_id, "identifier policy id")?;
+        require_non_blank_unpadded(owner, "identifier policy owner")?;
+        require_non_blank_unpadded(program_id, "RAM-LFE program id")?;
+        let policy_id = IdentifierPolicyId::from_str(policy_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid identifier policy id: {error}"))
+        })?;
+        let owner = parse_account_id(owner)?;
+        ensure_ed25519_account(&owner)?;
+        let normalization = match normalization {
+            "exact" => IdentifierNormalization::Exact,
+            "lowercase_trimmed" => IdentifierNormalization::LowercaseTrimmed,
+            "phone_e164" => IdentifierNormalization::PhoneE164,
+            "email_address" => IdentifierNormalization::EmailAddress,
+            "account_number" => IdentifierNormalization::AccountNumber,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "identifier normalization must be one of exact, lowercase_trimmed, \
+                     phone_e164, email_address, account_number",
+                ));
+            }
+        };
+        let program_id = RamLfeProgramId::from_str(program_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid RAM-LFE program id: {error}"))
+        })?;
+        let mut policy = IdentifierPolicy::new(policy_id, owner, normalization, program_id);
+        if let Some(note) = note {
+            require_non_blank_unpadded(note, "identifier policy note")?;
+            policy = policy.with_note(note);
+        }
+        Ok(Instruction::new(RegisterIdentifierPolicy { policy }.into()))
+    }
+
+    /// Activate one existing identifier policy.
+    #[classmethod]
+    fn activate_identifier_policy(_cls: &Bound<'_, PyType>, policy_id: &str) -> PyResult<Self> {
+        require_non_blank_unpadded(policy_id, "identifier policy id")?;
+        let policy_id = IdentifierPolicyId::from_str(policy_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid identifier policy id: {error}"))
+        })?;
+        Ok(Instruction::new(
+            ActivateIdentifierPolicy { policy_id }.into(),
+        ))
+    }
+
+    /// Claim an identifier using one exact native resolution receipt.
+    #[classmethod]
+    fn claim_identifier(
+        _cls: &Bound<'_, PyType>,
+        account: &str,
+        receipt_json: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(account, "identifier claim account")?;
+        let account = parse_account_id(account)?;
+        ensure_ed25519_account(&account)?;
+        ensure_exact_json_object_fields(
+            receipt_json,
+            "identifier resolution receipt",
+            &["payload", "attestation"],
+            &[],
+        )?;
+        let receipt =
+            json::from_str::<IdentifierResolutionReceipt>(receipt_json).map_err(|error| {
+                PyValueError::new_err(format!(
+                    "invalid identifier resolution receipt JSON: {error}"
+                ))
+            })?;
+        if receipt.payload.account_id != account {
+            return Err(PyValueError::new_err(
+                "identifier claim account must exactly match receipt.payload.account_id",
+            ));
+        }
+        Ok(Instruction::new(
+            ClaimIdentifier { account, receipt }.into(),
+        ))
+    }
+
+    /// Revoke one exact opaque identifier under its policy namespace.
+    #[classmethod]
+    fn revoke_identifier(
+        _cls: &Bound<'_, PyType>,
+        policy_id: &str,
+        opaque_id: &str,
+    ) -> PyResult<Self> {
+        require_non_blank_unpadded(policy_id, "identifier policy id")?;
+        require_non_blank_unpadded(opaque_id, "opaque identifier")?;
+        let policy_id = IdentifierPolicyId::from_str(policy_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid identifier policy id: {error}"))
+        })?;
+        let opaque_id = OpaqueAccountId::from_str(opaque_id).map_err(|error| {
+            PyValueError::new_err(format!("invalid opaque identifier: {error}"))
+        })?;
+        Ok(Instruction::new(
+            RevokeIdentifier {
+                policy_id,
+                opaque_id,
+            }
+            .into(),
+        ))
     }
 
     #[classmethod]
@@ -16725,6 +17318,36 @@ fn sign_py(
     let signature = Signature::try_new(&private_key, message)
         .map_err(|err| PyValueError::new_err(format!("failed to sign message: {err}")))?;
     Ok(Py::from(PyBytes::new(py, signature.payload())))
+}
+
+#[pyfunction]
+#[pyo3(name = "build_find_asset_escrow_query")]
+/// Build the exact versioned Norito signed query for one native escrow record.
+fn build_find_asset_escrow_query_py(
+    py: Python<'_>,
+    authority: &str,
+    private_key: &[u8],
+    escrow_id: &str,
+) -> PyResult<Py<PyBytes>> {
+    let authority = parse_account_id(authority)?;
+    ensure_ed25519_account(&authority)?;
+    let private = parse_private_key(private_key)?;
+    let key_pair = KeyPair::from_private_key(private).map_err(|error| {
+        PyValueError::new_err(format!("failed to reconstruct key pair: {error}"))
+    })?;
+    if key_pair.public_key() != authority.signatory() {
+        return Err(PyValueError::new_err(
+            "query private key does not match the authority account",
+        ));
+    }
+    let request = QueryRequest::Singular(SingularQueryBox::FindAssetEscrowById(
+        FindAssetEscrowById::new(parse_escrow_id(escrow_id, "escrow_id")?),
+    ));
+    let signed = request
+        .with_authority(authority)
+        .try_sign(&key_pair)
+        .map_err(|error| PyValueError::new_err(format!("query signing failed: {error}")))?;
+    Ok(Py::from(PyBytes::new(py, &signed.encode_versioned())))
 }
 
 #[pyfunction]
@@ -20051,6 +20674,7 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(derive_keypair_from_seed_py, module)?)?;
     module.add_function(wrap_pyfunction!(load_keypair_py, module)?)?;
     module.add_function(wrap_pyfunction!(sign_py, module)?)?;
+    module.add_function(wrap_pyfunction!(build_find_asset_escrow_query_py, module)?)?;
     module.add_function(wrap_pyfunction!(verify_py, module)?)?;
     module.add_function(wrap_pyfunction!(public_key_multihash_py, module)?)?;
     module.add_function(wrap_pyfunction!(private_key_multihash_py, module)?)?;

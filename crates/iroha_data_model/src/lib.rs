@@ -67,6 +67,8 @@ pub mod alias;
 pub mod alias_setup;
 /// Asset definitions, instances, and utilities.
 pub mod asset;
+/// Exact bounded native asset-transfer capabilities.
+pub mod asset_transfer_capability;
 pub use asset::{AssetDefinitionId, AssetId};
 /// Block-level data structures and helpers.
 pub mod block;
@@ -366,6 +368,7 @@ pub mod prelude {
         account::prelude::*,
         alias_setup::*,
         asset::prelude::*,
+        asset_transfer_capability::prelude::*,
         block::prelude::*,
         bridge::*,
         confidential::prelude::*,

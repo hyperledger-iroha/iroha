@@ -21808,6 +21808,41 @@ fn record_instruction_box_access(
     }
 
     {
+        use iroha_data_model::isi::asset_transfer_capability as DMCapability;
+
+        if let Some(instr) = any.downcast_ref::<DMCapability::RegisterAssetTransferCapabilityV1>() {
+            add_asset_transfer_capability_rw(access_set, &instr.capability_id);
+            add_account_r(access_set, &instr.intent.grantor);
+            add_account_r(access_set, &instr.intent.delegate);
+            add_account_r(access_set, &instr.intent.destination);
+            add_asset_def_r(access_set, instr.intent.source.definition());
+            if let Some(scope) = &instr.intent.contract_scope {
+                access_set
+                    .reads
+                    .insert(key_contract_instance(&scope.contract_address));
+                add_contract_instance_code_hash_r(access_set, &scope.code_hash);
+                add_contract_manifest_r(access_set, &scope.code_hash);
+            }
+            return Some(());
+        }
+        if let Some(instr) = any.downcast_ref::<DMCapability::RevokeAssetTransferCapabilityV1>() {
+            add_asset_transfer_capability_rw(access_set, &instr.capability_id);
+            return Some(());
+        }
+        if let Some(instr) = any.downcast_ref::<DMCapability::ExecuteAssetTransferCapabilityV1>() {
+            add_asset_transfer_capability_rw(access_set, &instr.capability_id);
+            add_asset_rw(access_set, &instr.source);
+            let destination = AssetId::with_scope(
+                instr.source.definition().clone(),
+                instr.destination.clone(),
+                instr.source.scope().clone(),
+            );
+            add_asset_rw(access_set, &destination);
+            return Some(());
+        }
+    }
+
+    {
         use iroha_data_model::isi::escrow as DMEscrow;
 
         if let Some(instr) = any.downcast_ref::<DMEscrow::OpenAssetEscrow>() {
@@ -22459,6 +22494,15 @@ fn key_anonymous_asset_escrow(id: &EscrowId) -> String {
     )
 }
 
+fn key_asset_transfer_capability(
+    id: &iroha_data_model::asset_transfer_capability::AssetTransferCapabilityIdV1,
+) -> String {
+    format!(
+        "asset_transfer_capability:{}",
+        hex::encode(id.as_hash().as_ref())
+    )
+}
+
 fn key_asset(id: &AssetId) -> String {
     format!("asset:{id}")
 }
@@ -22711,6 +22755,15 @@ fn add_asset_escrow_rw(set: &mut AccessSets, id: &EscrowId) {
 fn add_anonymous_asset_escrow_rw(set: &mut AccessSets, id: &EscrowId) {
     add_escrow_id_rw(set, id);
     let key = key_anonymous_asset_escrow(id);
+    set.reads.insert(key.clone());
+    set.writes.insert(key);
+}
+
+fn add_asset_transfer_capability_rw(
+    set: &mut AccessSets,
+    id: &iroha_data_model::asset_transfer_capability::AssetTransferCapabilityIdV1,
+) {
+    let key = key_asset_transfer_capability(id);
     set.reads.insert(key.clone());
     set.writes.insert(key);
 }

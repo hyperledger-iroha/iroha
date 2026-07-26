@@ -240,6 +240,11 @@ pub enum SingularQueryJson {
         /// Hex-encoded escrow hash identifier.
         escrow_id: String,
     },
+    /// Looks up an exact bounded asset-transfer capability by identifier.
+    FindAssetTransferCapabilityByIdV1 {
+        /// Hex-encoded capability hash identifier.
+        capability_id: String,
+    },
     /// Looks up a native anonymous asset escrow by identifier.
     FindAnonymousAssetEscrowById {
         /// Hex-encoded escrow hash identifier.
@@ -371,6 +376,12 @@ impl SingularQueryJson {
         })
     }
 
+    fn parse_asset_transfer_capability(payload: &Map) -> Result<Self, QueryJsonError> {
+        Ok(Self::FindAssetTransferCapabilityByIdV1 {
+            capability_id: payload_required_string(payload, "capability_id")?.to_owned(),
+        })
+    }
+
     fn parse_anonymous_asset_escrow(payload: &Map) -> Result<Self, QueryJsonError> {
         Ok(Self::FindAnonymousAssetEscrowById {
             escrow_id: payload_required_string(payload, "escrow_id")?.to_owned(),
@@ -465,6 +476,15 @@ impl SingularQueryJson {
             .map_err(|_| QueryJsonError::InvalidField("payload", "escrow_id"))
     }
 
+    fn decode_asset_transfer_capability_id(
+        capability_id: &str,
+    ) -> Result<crate::asset_transfer_capability::AssetTransferCapabilityIdV1, QueryJsonError> {
+        capability_id
+            .parse::<iroha_crypto::Hash>()
+            .map(crate::asset_transfer_capability::AssetTransferCapabilityIdV1::new)
+            .map_err(|_| QueryJsonError::InvalidField("payload", "capability_id"))
+    }
+
     fn to_value(&self) -> Value {
         let mut map = Map::new();
         map.insert(
@@ -517,6 +537,14 @@ impl SingularQueryJson {
             | Self::FindAnonymousAssetEscrowById { escrow_id } => {
                 let mut payload = Map::new();
                 payload.insert("escrow_id".to_owned(), Value::String(escrow_id.clone()));
+                map.insert("payload".to_owned(), Value::Object(payload));
+            }
+            Self::FindAssetTransferCapabilityByIdV1 { capability_id } => {
+                let mut payload = Map::new();
+                payload.insert(
+                    "capability_id".to_owned(),
+                    Value::String(capability_id.clone()),
+                );
                 map.insert("payload".to_owned(), Value::Object(payload));
             }
             Self::FindTriggerById { id } | Self::FindFeeSponsorProgramById { id } => {
@@ -590,6 +618,9 @@ impl SingularQueryJson {
             "FindAssetDefinitionById" => Self::parse_asset_definition(singular_payload(map)?),
             "FindNftById" => Self::parse_nft_by_id(singular_payload(map)?),
             "FindAssetEscrowById" => Self::parse_asset_escrow(singular_payload(map)?),
+            "FindAssetTransferCapabilityByIdV1" => {
+                Self::parse_asset_transfer_capability(singular_payload(map)?)
+            }
             "FindAnonymousAssetEscrowById" => {
                 Self::parse_anonymous_asset_escrow(singular_payload(map)?)
             }
@@ -625,6 +656,9 @@ impl SingularQueryJson {
             SingularQueryJson::FindAssetDefinitionById { .. } => "FindAssetDefinitionById",
             SingularQueryJson::FindNftById { .. } => "FindNftById",
             SingularQueryJson::FindAssetEscrowById { .. } => "FindAssetEscrowById",
+            SingularQueryJson::FindAssetTransferCapabilityByIdV1 { .. } => {
+                "FindAssetTransferCapabilityByIdV1"
+            }
             SingularQueryJson::FindAnonymousAssetEscrowById { .. } => {
                 "FindAnonymousAssetEscrowById"
             }
@@ -717,6 +751,12 @@ impl SingularQueryJson {
                 let id = Self::decode_escrow_id(&escrow_id)?;
                 Ok(SingularQueryBox::FindAssetEscrowById(
                     crate::query::escrow::prelude::FindAssetEscrowById::new(id),
+                ))
+            }
+            SingularQueryJson::FindAssetTransferCapabilityByIdV1 { capability_id } => {
+                let id = Self::decode_asset_transfer_capability_id(&capability_id)?;
+                Ok(SingularQueryBox::FindAssetTransferCapabilityByIdV1(
+                    crate::query::asset_transfer_capability::prelude::FindAssetTransferCapabilityByIdV1::new(id),
                 ))
             }
             SingularQueryJson::FindAnonymousAssetEscrowById { escrow_id } => {
@@ -944,6 +984,14 @@ impl IterableQueryJson {
                     Box::new(crate::query::escrow::prelude::FindAssetEscrows)
                 })
             }
+            IterableQueryKind::FindAssetTransferCapabilitiesV1 => {
+                type Item = crate::asset_transfer_capability::AssetTransferCapabilityV1;
+                self.build_for_kind::<Item, _>(params.clone(), || {
+                    Box::new(
+                        crate::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1,
+                    )
+                })
+            }
             IterableQueryKind::FindAnonymousAssetEscrows => {
                 type Item = crate::escrow::AnonymousAssetEscrowRecord;
                 self.build_for_kind::<Item, _>(params.clone(), || {
@@ -1011,6 +1059,8 @@ pub enum IterableQueryKind {
     FindAssetsDefinitions,
     /// Enumerate native asset escrows.
     FindAssetEscrows,
+    /// Enumerate exact bounded asset-transfer capabilities.
+    FindAssetTransferCapabilitiesV1,
     /// Enumerate native anonymous asset escrows.
     FindAnonymousAssetEscrows,
     /// Enumerate registered NFTs.
@@ -1038,6 +1088,7 @@ impl IterableQueryKind {
             IterableQueryKind::FindAccountIds => "FindAccountIds",
             IterableQueryKind::FindAssetsDefinitions => "FindAssetsDefinitions",
             IterableQueryKind::FindAssetEscrows => "FindAssetEscrows",
+            IterableQueryKind::FindAssetTransferCapabilitiesV1 => "FindAssetTransferCapabilitiesV1",
             IterableQueryKind::FindAnonymousAssetEscrows => "FindAnonymousAssetEscrows",
             IterableQueryKind::FindNfts => "FindNfts",
             IterableQueryKind::FindRwas => "FindRwas",
@@ -1061,6 +1112,9 @@ impl FromStr for IterableQueryKind {
             "FindAccountIds" => Ok(IterableQueryKind::FindAccountIds),
             "FindAssetsDefinitions" => Ok(IterableQueryKind::FindAssetsDefinitions),
             "FindAssetEscrows" => Ok(IterableQueryKind::FindAssetEscrows),
+            "FindAssetTransferCapabilitiesV1" => {
+                Ok(IterableQueryKind::FindAssetTransferCapabilitiesV1)
+            }
             "FindAnonymousAssetEscrows" => Ok(IterableQueryKind::FindAnonymousAssetEscrows),
             "FindNfts" => Ok(IterableQueryKind::FindNfts),
             "FindRwas" => Ok(IterableQueryKind::FindRwas),

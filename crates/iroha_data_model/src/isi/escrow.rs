@@ -196,6 +196,10 @@ impl ResolveEscrowDispute {
 
 isi! {
     /// Open a generic ledger-managed asset lock.
+    #[cfg_attr(
+        feature = "json",
+        derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+    )]
     pub struct OpenAssetLock {
         /// Caller-selected lock identifier.
         pub escrow_id: crate::escrow::EscrowId,
@@ -214,6 +218,9 @@ isi! {
         /// Evidence hashes attached when opening the lock.
         #[cfg_attr(feature = "json", norito(default))]
         pub evidence_hashes: Vec<iroha_crypto::Hash>,
+        /// Typed all-of conditions that trigger automatic full release.
+        #[cfg_attr(feature = "json", norito(default))]
+        pub conditions: Vec<crate::escrow::AssetLockCondition>,
     }
 }
 
@@ -234,6 +241,7 @@ impl OpenAssetLock {
             release_authority: None,
             expires_at_ms: None,
             evidence_hashes: Vec::new(),
+            conditions: Vec::new(),
         }
     }
 
@@ -256,6 +264,65 @@ impl OpenAssetLock {
             release_authority,
             expires_at_ms,
             evidence_hashes,
+            conditions: Vec::new(),
+        }
+    }
+
+    /// Construct a conditional lock that releases automatically when every condition is satisfied.
+    #[must_use]
+    pub fn conditional(
+        escrow_id: crate::escrow::EscrowId,
+        asset_definition: crate::asset::AssetDefinitionId,
+        destination: crate::account::AccountId,
+        amount: impl Into<iroha_primitives::numeric::Quantity>,
+        conditions: Vec<crate::escrow::AssetLockCondition>,
+        evidence_hashes: Vec<iroha_crypto::Hash>,
+    ) -> Self {
+        Self {
+            escrow_id,
+            asset_definition,
+            destination,
+            amount: amount.into(),
+            release_authority: None,
+            expires_at_ms: None,
+            evidence_hashes,
+            conditions,
+        }
+    }
+}
+
+isi! {
+    /// Attest one oracle condition on a native conditional asset lock.
+    #[cfg_attr(
+        feature = "json",
+        derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+    )]
+    pub struct AttestAssetLockCondition {
+        /// Conditional lock to update.
+        pub escrow_id: crate::escrow::EscrowId,
+        /// Exact caller-selected condition identifier.
+        pub condition_id: String,
+        /// Typed oracle value evaluated by the ledger.
+        pub value: crate::escrow::AssetLockAttestationValue,
+        /// Optional external evidence digest.
+        pub evidence_hash: Option<iroha_crypto::Hash>,
+    }
+}
+
+impl AttestAssetLockCondition {
+    /// Construct an oracle attestation instruction.
+    #[must_use]
+    pub fn new(
+        escrow_id: crate::escrow::EscrowId,
+        condition_id: impl Into<String>,
+        value: crate::escrow::AssetLockAttestationValue,
+        evidence_hash: Option<iroha_crypto::Hash>,
+    ) -> Self {
+        Self {
+            escrow_id,
+            condition_id: condition_id.into(),
+            value,
+            evidence_hash,
         }
     }
 }
@@ -631,6 +698,7 @@ impl crate::seal::Instruction for CancelAssetEscrow {}
 impl crate::seal::Instruction for OpenEscrowDispute {}
 impl crate::seal::Instruction for ResolveEscrowDispute {}
 impl crate::seal::Instruction for OpenAssetLock {}
+impl crate::seal::Instruction for AttestAssetLockCondition {}
 impl crate::seal::Instruction for DrawdownAssetLock {}
 impl crate::seal::Instruction for CancelAssetLock {}
 impl crate::seal::Instruction for ExpireAssetLock {}
@@ -679,6 +747,13 @@ impl_escrow_decode_from_slice!(OpenAssetEscrow {
     evidence_hashes: Vec<iroha_crypto::Hash>,
 });
 
+impl_escrow_decode_from_slice!(AttestAssetLockCondition {
+    escrow_id: crate::escrow::EscrowId,
+    condition_id: String,
+    value: crate::escrow::AssetLockAttestationValue,
+    evidence_hash: Option<iroha_crypto::Hash>,
+});
+
 impl_escrow_decode_from_slice!(AcceptAssetEscrow {
     escrow_id: crate::escrow::EscrowId,
 });
@@ -715,6 +790,7 @@ impl_escrow_decode_from_slice!(OpenAssetLock {
     release_authority: Option<crate::account::AccountId>,
     expires_at_ms: Option<u64>,
     evidence_hashes: Vec<iroha_crypto::Hash>,
+    conditions: Vec<crate::escrow::AssetLockCondition>,
 });
 
 impl_escrow_decode_from_slice!(DrawdownAssetLock {
@@ -881,6 +957,7 @@ mod tests {
                 asset_definition: asset_definition.clone(),
                 amount: Quantity::from(10_u64),
                 evidence_hashes: Vec::new(),
+                conditions: Vec::new(),
             }
         );
         assert_eq!(
@@ -949,6 +1026,7 @@ mod tests {
         assert_eq!(lock_with_options.release_authority, Some(release_authority));
         assert_eq!(lock_with_options.expires_at_ms, Some(12_345));
         assert_eq!(lock_with_options.evidence_hashes, evidence.clone());
+        assert!(lock_with_options.conditions.is_empty());
         assert_eq!(
             DrawdownAssetLock::new(escrow_id, Quantity::from(5_u64), Quantity::from(20_u64),)
                 .amount,
@@ -1071,6 +1149,35 @@ mod tests {
             Some(release_authority.clone()),
             Some(12_345),
             evidence.clone(),
+        ));
+        assert_slice_roundtrip(OpenAssetLock::conditional(
+            escrow_id,
+            asset_definition.clone(),
+            destination.clone(),
+            Quantity::from(20_u64),
+            vec![
+                crate::escrow::AssetLockCondition::Oracle(
+                    crate::escrow::AssetLockOracleCondition {
+                        id: "processor".to_owned(),
+                        attestor: release_authority.clone(),
+                        predicate: crate::escrow::AssetLockPredicate::TextEquals("i7".to_owned()),
+                        sequence: 1,
+                    },
+                ),
+                crate::escrow::AssetLockCondition::Within(
+                    crate::escrow::AssetLockWithinCondition {
+                        id: "deadline".to_owned(),
+                        duration_ms: 604_800_000,
+                    },
+                ),
+            ],
+            evidence.clone(),
+        ));
+        assert_slice_roundtrip(AttestAssetLockCondition::new(
+            escrow_id,
+            "processor",
+            crate::escrow::AssetLockAttestationValue::Text("i7".to_owned()),
+            Some(iroha_crypto::Hash::new("processor evidence")),
         ));
         assert_slice_roundtrip(DrawdownAssetLock::new(
             escrow_id,
@@ -1224,6 +1331,15 @@ mod tests {
                 evidence.clone(),
             ),
         );
+        assert_registry_decodes(
+            &registry,
+            AttestAssetLockCondition::new(
+                escrow_id,
+                "processor",
+                crate::escrow::AssetLockAttestationValue::Text("i7".to_owned()),
+                None,
+            ),
+        );
         assert_registry_decodes(&registry, AcceptAssetEscrow::new(escrow_id));
         assert_registry_decodes(&registry, MarkEscrowPaymentSent::new(escrow_id));
         assert_registry_decodes(&registry, ReleaseAssetEscrow::new(escrow_id));
@@ -1246,10 +1362,28 @@ mod tests {
             OpenAssetLock::with_options(
                 escrow_id,
                 asset_definition.clone(),
+                destination.clone(),
+                Quantity::from(20_u64),
+                Some(release_authority.clone()),
+                Some(12_345),
+                evidence.clone(),
+            ),
+        );
+        assert_registry_decodes(
+            &registry,
+            OpenAssetLock::conditional(
+                escrow_id,
+                asset_definition.clone(),
                 destination,
                 Quantity::from(20_u64),
-                Some(release_authority),
-                Some(12_345),
+                vec![crate::escrow::AssetLockCondition::Oracle(
+                    crate::escrow::AssetLockOracleCondition {
+                        id: "processor".to_owned(),
+                        attestor: release_authority,
+                        predicate: crate::escrow::AssetLockPredicate::TextEquals("i7".to_owned()),
+                        sequence: 1,
+                    },
+                )],
                 evidence.clone(),
             ),
         );

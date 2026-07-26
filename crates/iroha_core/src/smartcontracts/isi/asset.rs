@@ -29,10 +29,15 @@ pub mod isi {
             AssetTransferLimit, AssetTransferUsageBucket, DOMAIN_ASSET_USAGE_POLICY_METADATA_KEY,
             DomainAssetUsagePolicyV1,
         },
-        events::data::prelude::{AccountEvent, AssetEvent, MetadataChanged},
+        events::data::prelude::{
+            AccountEvent, AssetBatchTransferLegStatus, AssetBatchTransferOutcome,
+            AssetBatchTransferRejection, AssetBatchTransferRejectionCode, AssetEvent,
+            MetadataChanged,
+        },
         isi::{
-            RemoveAssetKeyValue, SetAssetKeyValue, SetAssetTransferBlacklist,
-            SetAssetTransferControl, SetAssetTransferFreeze, error::MintabilityError,
+            RemoveAssetKeyValue, SetAssetHoldingLimit, SetAssetKeyValue,
+            SetAssetTransferBlacklist, SetAssetTransferControl, SetAssetTransferFreeze,
+            error::MintabilityError,
         },
         nexus::{CapabilityRequest, DataSpaceCatalog, DataSpaceId, ManifestVerdict},
     };
@@ -125,6 +130,7 @@ pub mod isi {
                 .checked_add(amount)
                 .map_err(|_| MathError::Overflow)?;
             assert_numeric_spec_with(to_balance_after.as_numeric(), source_spec)?;
+            self.ensure_numeric_asset_holding_limit(destination_id, &to_balance_after)?;
 
             Ok(TransferDeltaTranscript {
                 from_account: source_id.account().clone(),
@@ -200,6 +206,13 @@ pub mod isi {
             let resolved_id = self.resolve_asset_id_for_current_scope(id)?;
             let spec = self.asset_definition(resolved_id.definition())?.spec();
             assert_numeric_spec_with(amount.as_numeric(), spec)?;
+            let current = self
+                .assets
+                .get(&resolved_id)
+                .map(|value| value.as_ref().clone())
+                .unwrap_or_else(Quantity::zero);
+            let candidate = current.checked_add(amount).map_err(|_| MathError::Overflow)?;
+            self.ensure_numeric_asset_holding_limit(&resolved_id, &candidate)?;
             let is_nonzero = {
                 let dst = self.asset_or_insert(&resolved_id, Quantity::zero())?;
                 let q: &mut Quantity = &mut *dst;
@@ -210,6 +223,35 @@ pub mod isi {
             };
             if is_nonzero {
                 self.track_nonzero_asset_holder(&resolved_id);
+            }
+            Ok(())
+        }
+
+        fn ensure_numeric_asset_holding_limit(
+            &self,
+            asset_id: &AssetId,
+            candidate: &Quantity,
+        ) -> Result<(), Error> {
+            let account = self.account(asset_id.account())?;
+            let store =
+                load_asset_transfer_control_store_from_account(account.id(), account.metadata())?;
+            let Some(limit) = store
+                .find(asset_id.definition())
+                .and_then(|record| record.holding_limit.as_ref())
+            else {
+                return Ok(());
+            };
+            if candidate > limit {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "HoldingLimitExceeded: account {} balance for {} would be {}, above {}",
+                        asset_id.account(),
+                        asset_id.definition(),
+                        candidate,
+                        limit
+                    )
+                    .into(),
+                ));
             }
             Ok(())
         }
@@ -2155,6 +2197,7 @@ pub mod isi {
                 asset_definition_id: self.asset_definition_id.clone(),
                 outgoing_frozen: false,
                 blacklisted: false,
+                holding_limit: None,
                 limits: Vec::new(),
                 usages: Vec::new(),
                 updated_at_ms: None,
@@ -2190,6 +2233,7 @@ pub mod isi {
                 asset_definition_id: self.asset_definition_id.clone(),
                 outgoing_frozen: false,
                 blacklisted: false,
+                holding_limit: None,
                 limits: Vec::new(),
                 usages: Vec::new(),
                 updated_at_ms: None,
@@ -2238,6 +2282,7 @@ pub mod isi {
                 asset_definition_id: self.asset_definition_id.clone(),
                 outgoing_frozen: false,
                 blacklisted: false,
+                holding_limit: None,
                 limits: Vec::new(),
                 usages: Vec::new(),
                 updated_at_ms: None,
@@ -2257,6 +2302,68 @@ pub mod isi {
         }
     }
 
+    impl Execute for SetAssetHoldingLimit {
+        fn execute(
+            self,
+            authority: &AccountId,
+            state_transaction: &mut StateTransaction<'_, '_>,
+        ) -> Result<(), Error> {
+            ensure_asset_transfer_control_authority(
+                state_transaction,
+                authority,
+                &self.account_id,
+                &self.asset_definition_id,
+                TransferControlCapability::OwnerOnly,
+            )?;
+            state_transaction.world.account(&self.account_id)?;
+            let spec = state_transaction
+                .numeric_spec_for(&self.asset_definition_id)
+                .map_err(Error::from)?;
+            if let Some(limit) = self.holding_limit.as_ref() {
+                assert_numeric_spec_with(limit.as_numeric(), spec)?;
+                let asset_id =
+                    AssetId::new(self.asset_definition_id.clone(), self.account_id.clone());
+                let resolved = state_transaction
+                    .world
+                    .resolve_asset_id_for_current_scope(&asset_id)?;
+                let current = state_transaction
+                    .world
+                    .assets
+                    .get(&resolved)
+                    .map(|asset| asset.as_ref().clone())
+                    .unwrap_or_else(Quantity::zero);
+                if current > *limit {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        format!(
+                            "holding limit {} is below current balance {} for account {} on {}",
+                            limit, current, self.account_id, self.asset_definition_id
+                        )
+                        .into(),
+                    ));
+                }
+            }
+
+            let now_ms = state_transaction.block_unix_timestamp_ms();
+            let mut record = active_control_record(
+                state_transaction,
+                &self.account_id,
+                &self.asset_definition_id,
+            )?
+            .unwrap_or(AssetTransferControlRecord {
+                asset_definition_id: self.asset_definition_id.clone(),
+                outgoing_frozen: false,
+                blacklisted: false,
+                holding_limit: None,
+                limits: Vec::new(),
+                usages: Vec::new(),
+                updated_at_ms: None,
+            });
+            record.holding_limit = self.holding_limit;
+            record.updated_at_ms = Some(now_ms);
+            update_control_record(state_transaction, &self.account_id, record)
+        }
+    }
+
     impl Execute for TransferAssetBatch {
         fn execute(
             self,
@@ -2268,8 +2375,40 @@ pub mod isi {
                     "transfer asset batch requires at least one entry".into(),
                 ));
             }
-            let mut deltas = Vec::with_capacity(self.entries().len());
+            let mut leg_ids = BTreeSet::new();
             for entry in self.entries() {
+                if entry.leg_id().trim().is_empty() || entry.leg_id().trim() != entry.leg_id() {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "transfer asset batch leg_id must be non-empty and unpadded".into(),
+                    ));
+                }
+                if !leg_ids.insert(entry.leg_id()) {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        format!(
+                            "transfer asset batch contains duplicate leg_id `{}`",
+                            entry.leg_id()
+                        )
+                        .into(),
+                    ));
+                }
+                if entry.amount().is_zero() {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        format!(
+                            "transfer asset batch leg `{}` amount must be non-zero",
+                            entry.leg_id()
+                        )
+                        .into(),
+                    ));
+                }
+                state_transaction.world.account(entry.from())?;
+                state_transaction.world.account(entry.to())?;
+                state_transaction
+                    .world
+                    .asset_definition(entry.asset_definition())?;
+            }
+
+            let mut deltas = Vec::with_capacity(self.entries().len());
+            for (index, entry) in self.entries().iter().enumerate() {
                 let source_id =
                     AssetId::new(entry.asset_definition().clone(), entry.from().clone());
                 let destination_id =
@@ -2278,10 +2417,48 @@ pub mod isi {
                 let plan = PreparedNumericTransferPlan::prepare_user(
                     state_transaction,
                     authority,
-                    source_id,
+                    source_id.clone(),
                     destination_id,
-                    amount,
-                )?;
+                    amount.clone(),
+                );
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(error) if self.mode() == &BatchMode::Independent => {
+                        let message = error.to_string();
+                        let code = if matches!(
+                            error,
+                            InstructionExecutionError::Math(MathError::NotEnoughQuantity)
+                        ) {
+                            AssetBatchTransferRejectionCode::InsufficientFunds
+                        } else if message.contains("HoldingLimitExceeded") {
+                            AssetBatchTransferRejectionCode::HoldingLimitExceeded
+                        } else if message.contains("frozen") {
+                            AssetBatchTransferRejectionCode::Frozen
+                        } else if message.contains("blacklisted") {
+                            AssetBatchTransferRejectionCode::Blacklisted
+                        } else {
+                            AssetBatchTransferRejectionCode::PolicyRejected
+                        };
+                        state_transaction.world.emit_events(Some(
+                            AssetEvent::BatchTransferOutcome(AssetBatchTransferOutcome {
+                                leg_index: u32::try_from(index).map_err(|_| {
+                                    InstructionExecutionError::InvariantViolation(
+                                        "transfer asset batch contains too many legs".into(),
+                                    )
+                                })?,
+                                leg_id: entry.leg_id().clone(),
+                                asset: source_id,
+                                destination: entry.to().clone(),
+                                amount,
+                                status: AssetBatchTransferLegStatus::Rejected(
+                                    AssetBatchTransferRejection { code, message },
+                                ),
+                            }),
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let applied = plan.apply(state_transaction)?;
                 deltas.push(applied.delta);
                 #[allow(clippy::float_arithmetic)]
@@ -2300,6 +2477,20 @@ pub mod isi {
                         amount,
                     }),
                 ]);
+                state_transaction.world.emit_events(Some(
+                    AssetEvent::BatchTransferOutcome(AssetBatchTransferOutcome {
+                        leg_index: u32::try_from(index).map_err(|_| {
+                            InstructionExecutionError::InvariantViolation(
+                                "transfer asset batch contains too many legs".into(),
+                            )
+                        })?,
+                        leg_id: entry.leg_id().clone(),
+                        asset: source_id,
+                        destination: entry.to().clone(),
+                        amount: entry.amount().clone(),
+                        status: AssetBatchTransferLegStatus::Applied,
+                    }),
+                ));
             }
             state_transaction.record_transfer_transcripts(authority, deltas)?;
             Ok(())
@@ -3479,7 +3670,7 @@ pub mod query {
         };
         use iroha_data_model::isi::{
             error::InstructionEvaluationError,
-            transfer::{TransferAssetBatch, TransferAssetBatchEntry},
+            transfer::{BatchMode, TransferAssetBatch, TransferAssetBatchEntry},
         };
         use iroha_data_model::nexus::{
             Allowance, AllowanceWindow, AssetPermissionManifest, CapabilityScope, DataSpaceId,
@@ -4560,6 +4751,61 @@ pub mod query {
             assert!(record.blacklisted);
             assert!(!record.outgoing_frozen);
             assert!(record.usages.is_empty());
+        }
+
+        #[test]
+        fn holding_limit_applies_to_every_numeric_credit_path() {
+            let (state, asset_definition_id, source_asset_id) =
+                build_asset_transfer_control_test_state(10);
+            let destination_asset_id =
+                AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
+            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+            let mut block = state.block(header);
+            let mut stx = block.transaction();
+            seed_test_call_hash(&mut stx, 0xCA);
+
+            SetAssetHoldingLimit::new(
+                BOB_ID.clone(),
+                asset_definition_id.clone(),
+                Some(Quantity::from(5_u32)),
+            )
+            .execute(&ALICE_ID, &mut stx)
+            .expect("asset owner sets destination holding limit");
+
+            Transfer::asset_quantity(source_asset_id.clone(), 5_u32, BOB_ID.clone())
+                .execute(&ALICE_ID, &mut stx)
+                .expect("credit exactly at holding limit");
+            let transfer_error =
+                Transfer::asset_quantity(source_asset_id.clone(), 1_u32, BOB_ID.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .expect_err("transfer above holding limit must fail");
+            assert!(
+                transfer_error.to_string().contains("HoldingLimitExceeded"),
+                "unexpected error: {transfer_error}"
+            );
+
+            let mint_error = Mint::asset_quantity(1_u32, destination_asset_id.clone())
+                .execute(&ALICE_ID, &mut stx)
+                .expect_err("mint above holding limit must fail");
+            assert!(
+                mint_error.to_string().contains("HoldingLimitExceeded"),
+                "unexpected error: {mint_error}"
+            );
+            assert_eq!(
+                asset_balance_or_zero(&stx, &source_asset_id),
+                Quantity::from(5_u32)
+            );
+            assert_eq!(
+                asset_balance_or_zero(&stx, &destination_asset_id),
+                Quantity::from(5_u32)
+            );
+            let store = load_asset_transfer_control_store(&stx, &BOB_ID);
+            assert_eq!(
+                store
+                    .find(&asset_definition_id)
+                    .and_then(|record| record.holding_limit.as_ref()),
+                Some(&Quantity::from(5_u32))
+            );
         }
 
         #[test]
@@ -6055,6 +6301,100 @@ pub mod query {
                 }
                 other => panic!("unexpected error: {other:?}"),
             }
+        }
+
+        #[test]
+        fn independent_transfer_batch_commits_passing_legs_in_one_instruction() {
+            let charlie_key = KeyPair::try_from_seed(vec![0xC9; 32], Algorithm::Ed25519)
+                .expect("derive third batch recipient");
+            let charlie = AccountId::new(charlie_key.public_key().clone());
+            let domain_id: DomainId =
+                DomainId::try_new("wonderland", "universal").expect("domain id");
+            let asset_definition_id =
+                AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("asset name"));
+            let source_asset_id =
+                AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
+            let world = World::with_assets(
+                [Domain::new(domain_id).build(&ALICE_ID)],
+                [
+                    Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                    Account::new(BOB_ID.clone()).build(&BOB_ID),
+                    Account::new(charlie.clone()).build(&charlie),
+                ],
+                [build_numeric_asset_definition(
+                    &asset_definition_id,
+                    &ALICE_ID,
+                )],
+                [Asset::new(source_asset_id.clone(), Quantity::from(50_u32))],
+                [],
+            );
+            let state = State::new(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
+            let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+            let mut block = state.block(header);
+            let mut stx = block.transaction();
+            seed_test_call_hash(&mut stx, 0xC9);
+
+            TransferAssetBatch::new(vec![
+                TransferAssetBatchEntry::with_leg_id(
+                    "israel",
+                    ALICE_ID.clone(),
+                    BOB_ID.clone(),
+                    asset_definition_id.clone(),
+                    20_u32,
+                ),
+                TransferAssetBatchEntry::with_leg_id(
+                    "roman",
+                    ALICE_ID.clone(),
+                    charlie.clone(),
+                    asset_definition_id.clone(),
+                    60_u32,
+                ),
+                TransferAssetBatchEntry::with_leg_id(
+                    "remainder",
+                    ALICE_ID.clone(),
+                    charlie.clone(),
+                    asset_definition_id.clone(),
+                    10_u32,
+                ),
+            ])
+            .with_mode(BatchMode::Independent)
+            .execute(&ALICE_ID, &mut stx)
+            .expect("independent batch itself commits");
+
+            assert_eq!(
+                stx.world
+                    .asset(&source_asset_id)
+                    .expect("source remains")
+                    .value()
+                    .clone()
+                    .into_inner(),
+                Quantity::from(20_u32)
+            );
+            assert_eq!(
+                stx.world
+                    .asset(&AssetId::new(
+                        asset_definition_id.clone(),
+                        BOB_ID.clone()
+                    ))
+                    .expect("first passing leg credits destination")
+                    .value()
+                    .clone()
+                    .into_inner(),
+                Quantity::from(20_u32)
+            );
+            assert_eq!(
+                stx.world
+                    .asset(&AssetId::new(asset_definition_id, charlie))
+                    .expect("later passing leg still credits destination")
+                    .value()
+                    .clone()
+                    .into_inner(),
+                Quantity::from(10_u32)
+            );
         }
 
         #[test]
