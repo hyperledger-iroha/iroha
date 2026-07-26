@@ -62,6 +62,8 @@ mod model {
         SpaceDirectory(SpaceDirectoryEventFilter),
         /// Matches native asset escrow lifecycle events
         Escrow(EscrowEventFilter),
+        /// Matches exact bounded asset-transfer capability lifecycle events.
+        AssetTransferCapability(AssetTransferCapabilityEventFilterV1),
         /// Matches oracle feed lifecycle events
         Oracle(OracleEventFilter),
         /// Matches viral incentive lifecycle events
@@ -175,6 +177,24 @@ mod model {
         pub(super) status_matcher: Option<crate::escrow::AssetEscrowStatus>,
         /// Matches only events from this set.
         pub(super) event_set: super::escrow::EscrowEventSet,
+    }
+
+    /// Filter for exact bounded asset-transfer capability lifecycle events.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Getters, Decode, Encode, IntoSchema)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    pub struct AssetTransferCapabilityEventFilterV1 {
+        /// If specified, matches only this exact capability id.
+        pub(super) capability_matcher:
+            Option<crate::asset_transfer_capability::AssetTransferCapabilityIdV1>,
+        /// If specified, matches only capabilities created by this source owner.
+        pub(super) grantor_matcher: Option<crate::account::AccountId>,
+        /// If specified, matches only capabilities assigned to this delegate.
+        pub(super) delegate_matcher: Option<crate::account::AccountId>,
+        /// If specified, matches only records in this lifecycle status.
+        pub(super) status_matcher:
+            Option<crate::asset_transfer_capability::AssetTransferCapabilityStatusV1>,
+        /// Matches only events from this set.
+        pub(super) event_set: super::asset_transfer_capability::AssetTransferCapabilityEventV1Set,
     }
 
     #[cfg(feature = "governance")]
@@ -318,6 +338,7 @@ impl_json_via_norito_bytes!(
     ConfigurationEventFilter,
     ExecutorEventFilter,
     EscrowEventFilter,
+    AssetTransferCapabilityEventFilterV1,
 );
 
 #[cfg(all(feature = "json", feature = "governance"))]
@@ -661,6 +682,70 @@ impl Default for SpaceDirectoryEventFilter {
 }
 
 impl Default for EscrowEventFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AssetTransferCapabilityEventFilterV1 {
+    /// Create a filter accepting every transfer-capability event.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            capability_matcher: None,
+            grantor_matcher: None,
+            delegate_matcher: None,
+            status_matcher: None,
+            event_set: super::asset_transfer_capability::AssetTransferCapabilityEventV1Set::all(),
+        }
+    }
+
+    /// Restrict matches to an exact capability id.
+    #[must_use]
+    pub const fn for_capability(
+        mut self,
+        capability_id: crate::asset_transfer_capability::AssetTransferCapabilityIdV1,
+    ) -> Self {
+        self.capability_matcher = Some(capability_id);
+        self
+    }
+
+    /// Restrict matches to capabilities from one source owner.
+    #[must_use]
+    pub fn for_grantor(mut self, grantor: crate::account::AccountId) -> Self {
+        self.grantor_matcher = Some(grantor);
+        self
+    }
+
+    /// Restrict matches to capabilities assigned to one delegate.
+    #[must_use]
+    pub fn for_delegate(mut self, delegate: crate::account::AccountId) -> Self {
+        self.delegate_matcher = Some(delegate);
+        self
+    }
+
+    /// Restrict matches to records in one lifecycle status.
+    #[must_use]
+    pub const fn for_status(
+        mut self,
+        status: crate::asset_transfer_capability::AssetTransferCapabilityStatusV1,
+    ) -> Self {
+        self.status_matcher = Some(status);
+        self
+    }
+
+    /// Restrict matches to an event-variant set.
+    #[must_use]
+    pub const fn for_events(
+        mut self,
+        event_set: super::asset_transfer_capability::AssetTransferCapabilityEventV1Set,
+    ) -> Self {
+        self.event_set = event_set;
+        self
+    }
+}
+
+impl Default for AssetTransferCapabilityEventFilterV1 {
     fn default() -> Self {
         Self::new()
     }
@@ -1080,6 +1165,45 @@ impl super::EventFilter for EscrowEventFilter {
             return false;
         }
 
+        true
+    }
+}
+
+#[cfg(feature = "transparent_api")]
+impl super::EventFilter for AssetTransferCapabilityEventFilterV1 {
+    type Event = super::asset_transfer_capability::AssetTransferCapabilityEventV1;
+
+    fn matches(&self, event: &Self::Event) -> bool {
+        if !self.event_set.matches(event) {
+            return false;
+        }
+        let capability = event.capability();
+        if self
+            .capability_matcher
+            .is_some_and(|expected| capability.id != expected)
+        {
+            return false;
+        }
+        if self
+            .grantor_matcher
+            .as_ref()
+            .is_some_and(|expected| &capability.grantor != expected)
+        {
+            return false;
+        }
+        if self
+            .delegate_matcher
+            .as_ref()
+            .is_some_and(|expected| &capability.delegate != expected)
+        {
+            return false;
+        }
+        if self
+            .status_matcher
+            .is_some_and(|expected| capability.status != expected)
+        {
+            return false;
+        }
         true
     }
 }
@@ -1648,6 +1772,10 @@ impl EventFilter for DataEventFilter {
             (DataEventFilter::Escrow(filter), DataEvent::Escrow(escrow_event)) => {
                 filter.matches(escrow_event)
             }
+            (
+                DataEventFilter::AssetTransferCapability(filter),
+                DataEvent::AssetTransferCapability(capability_event),
+            ) => filter.matches(capability_event),
             (DataEventFilter::Oracle(filter), DataEvent::Oracle(oracle_event)) => {
                 filter.matches(oracle_event)
             }
@@ -1715,12 +1843,12 @@ pub mod prelude {
     #[cfg(feature = "governance")]
     pub use super::GovernanceEventFilter;
     pub use super::{
-        AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter, BridgeEventFilter,
-        ConfidentialEventFilter, ConfigurationEventFilter, DataEventFilter, DomainEventFilter,
-        EscrowEventFilter, ExecutorEventFilter, NftEventFilter, OracleEventFilter, PeerEventFilter,
-        ProofEventFilter, RoleEventFilter, RwaEventFilter, SocialEventFilter,
-        SoradnsDirectoryEventFilter, SorafsGatewayEventFilter, TriggerEventFilter,
-        VerifyingKeyEventFilter,
+        AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter,
+        AssetTransferCapabilityEventFilterV1, BridgeEventFilter, ConfidentialEventFilter,
+        ConfigurationEventFilter, DataEventFilter, DomainEventFilter, EscrowEventFilter,
+        ExecutorEventFilter, NftEventFilter, OracleEventFilter, PeerEventFilter, ProofEventFilter,
+        RoleEventFilter, RwaEventFilter, SocialEventFilter, SoradnsDirectoryEventFilter,
+        SorafsGatewayEventFilter, TriggerEventFilter, VerifyingKeyEventFilter,
     };
 }
 #[cfg(test)]

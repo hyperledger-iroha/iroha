@@ -16,6 +16,7 @@ use iroha_config::parameters::{
     defaults::pipeline as pipeline_defaults,
 };
 use iroha_data_model::{
+    asset_transfer_capability::AssetTransferCapabilityV1,
     escrow::{AnonymousAssetEscrowRecord, AssetEscrowRecord},
     prelude::*,
     query::{
@@ -78,6 +79,9 @@ fn ensure_query_registry_initialized() {
         dm_query::ErasedIterQuery<dm::oracle::DefiOracleAttestation>,
         dm_query::ErasedIterQuery<dm::escrow::AssetEscrowRecord>,
         dm_query::ErasedIterQuery<dm::escrow::AnonymousAssetEscrowRecord>,
+        dm_query::ErasedIterQuery<
+            dm::asset_transfer_capability::AssetTransferCapabilityV1,
+        >,
         dm_query::ErasedIterQuery<dm::nexus::FeeSponsorProgram>,
         dm_query::ErasedIterQuery<dm::nexus::FeeSponsorProgramId>,
     ]);
@@ -810,6 +814,22 @@ impl SortableQueryOutput for AnonymousAssetEscrowRecord {
     }
 }
 
+impl SortableQueryOutput for AssetTransferCapabilityV1 {
+    type TiebreakKey = iroha_data_model::asset_transfer_capability::AssetTransferCapabilityIdV1;
+
+    fn get_metadata_sorting_key(&self, _key: &Name) -> Option<&Json> {
+        None
+    }
+
+    fn tiebreak_key(&self) -> Self::TiebreakKey {
+        self.id
+    }
+
+    fn bounded_tiebreak_key_len(&self, limit: u64) -> Result<u64, Error> {
+        bounded_bare_encoded_len(&self.id, limit)
+    }
+}
+
 trait ExecuteSingularQuery {
     fn execute(self, state: &impl StateReadOnly) -> Result<SingularQueryOutputBox, Error>;
 }
@@ -916,6 +936,14 @@ fn preflight_singular_source_materialization(
         }
         SingularQueryBox::FindAssetEscrowById(query) => {
             if let Some(record) = world.asset_escrows().get(&query.escrow_id) {
+                charge(record, &mut remaining)?;
+            }
+        }
+        SingularQueryBox::FindAssetTransferCapabilityByIdV1(query) => {
+            if let Some(record) = world
+                .asset_transfer_capabilities()
+                .get(&query.capability_id)
+            {
                 charge(record, &mut remaining)?;
             }
         }
@@ -1158,6 +1186,9 @@ impl ExecuteSingularQuery for SingularQueryBox {
                 Ok(SingularQueryOutputBox::from(q.execute(state)?))
             }
             SingularQueryBox::FindAssetEscrowById(q) => {
+                Ok(SingularQueryOutputBox::from(q.execute(state)?))
+            }
+            SingularQueryBox::FindAssetTransferCapabilityByIdV1(q) => {
                 Ok(SingularQueryOutputBox::from(q.execute(state)?))
             }
             SingularQueryBox::FindAnonymousAssetEscrowById(q) => {
@@ -1510,6 +1541,16 @@ impl ExecuteQueryBox for QueryBox<QueryOutputBatchBox> {
                 dm::query::oracle::prelude::FindDefiOracleAttestationsByKey,
             dm::query::CommittedTransaction => dm::query::transaction::prelude::FindTransactions,
             dm::escrow::AssetEscrowRecord => dm::query::escrow::prelude::FindAssetEscrows,
+            dm::asset_transfer_capability::AssetTransferCapabilityV1 =>
+                dm::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1,
+            dm::asset_transfer_capability::AssetTransferCapabilityV1 =>
+                dm::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesByGrantorV1,
+            dm::asset_transfer_capability::AssetTransferCapabilityV1 =>
+                dm::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesByDelegateV1,
+            dm::asset_transfer_capability::AssetTransferCapabilityV1 =>
+                dm::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesBySourceV1,
+            dm::asset_transfer_capability::AssetTransferCapabilityV1 =>
+                dm::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesByStatusV1,
             dm::escrow::AnonymousAssetEscrowRecord =>
                 dm::query::escrow::prelude::FindAnonymousAssetEscrows,
             dm::nexus::FeeSponsorProgram =>
@@ -4290,6 +4331,12 @@ impl ValidQueryRequest {
                                 iroha_data_model::escrow::AssetEscrowRecord,
                                 iroha_data_model::query::escrow::prelude::FindAssetEscrows
                             ),
+                            QueryItemKind::AssetTransferCapabilityV1 => {
+                                run_payload_or_default!(
+                                    iroha_data_model::asset_transfer_capability::AssetTransferCapabilityV1,
+                                    iroha_data_model::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1
+                                )
+                            }
                             QueryItemKind::AnonymousAssetEscrowRecord => {
                                 run_payload_or_default!(
                                     iroha_data_model::escrow::AnonymousAssetEscrowRecord,
@@ -4466,6 +4513,10 @@ impl ValidQueryRequest {
                             iroha_data_model::escrow::AssetEscrowRecord,
                             iroha_data_model::query::escrow::prelude::FindAssetEscrows
                         ),
+                        QueryItemKind::AssetTransferCapabilityV1 => run_unit!(
+                            iroha_data_model::asset_transfer_capability::AssetTransferCapabilityV1,
+                            iroha_data_model::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1
+                        ),
                         QueryItemKind::AnonymousAssetEscrowRecord => run_unit!(
                             iroha_data_model::escrow::AnonymousAssetEscrowRecord,
                             iroha_data_model::query::escrow::prelude::FindAnonymousAssetEscrows
@@ -4606,6 +4657,10 @@ impl ValidQueryRequest {
                         QueryItemKind::AssetEscrowRecord => run_unit!(
                             iroha_data_model::escrow::AssetEscrowRecord,
                             iroha_data_model::query::escrow::prelude::FindAssetEscrows
+                        ),
+                        QueryItemKind::AssetTransferCapabilityV1 => run_unit!(
+                            iroha_data_model::asset_transfer_capability::AssetTransferCapabilityV1,
+                            iroha_data_model::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1
                         ),
                         QueryItemKind::AnonymousAssetEscrowRecord => run_unit!(
                             iroha_data_model::escrow::AnonymousAssetEscrowRecord,
@@ -4756,6 +4811,10 @@ impl ValidQueryRequest {
                         QueryItemKind::AssetEscrowRecord => run_unit!(
                             iroha_data_model::escrow::AssetEscrowRecord,
                             iroha_data_model::query::escrow::prelude::FindAssetEscrows
+                        ),
+                        QueryItemKind::AssetTransferCapabilityV1 => run_unit!(
+                            iroha_data_model::asset_transfer_capability::AssetTransferCapabilityV1,
+                            iroha_data_model::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1
                         ),
                         QueryItemKind::AnonymousAssetEscrowRecord => run_unit!(
                             iroha_data_model::escrow::AnonymousAssetEscrowRecord,
@@ -5798,6 +5857,12 @@ impl ValidQueryRequest {
                                 iroha_data_model::escrow::AssetEscrowRecord,
                                 iroha_data_model::query::escrow::prelude::FindAssetEscrows
                             ),
+                            QueryItemKind::AssetTransferCapabilityV1 => {
+                                run_payload_or_default!(
+                                    iroha_data_model::asset_transfer_capability::AssetTransferCapabilityV1,
+                                    iroha_data_model::query::asset_transfer_capability::prelude::FindAssetTransferCapabilitiesV1
+                                )
+                            }
                             QueryItemKind::AnonymousAssetEscrowRecord => {
                                 run_payload_or_default!(
                                     iroha_data_model::escrow::AnonymousAssetEscrowRecord,

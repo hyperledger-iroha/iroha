@@ -92,6 +92,8 @@ mod model {
         SpaceDirectory(super::space_directory::SpaceDirectoryEvent),
         /// Native asset escrow lifecycle events
         Escrow(super::escrow::EscrowEvent),
+        /// Exact bounded asset-transfer capability lifecycle events.
+        AssetTransferCapability(super::asset_transfer_capability::AssetTransferCapabilityEventV1),
         /// Oracle feed aggregation lifecycle events
         Oracle(super::oracle::OracleEvent),
         #[cfg(feature = "governance")]
