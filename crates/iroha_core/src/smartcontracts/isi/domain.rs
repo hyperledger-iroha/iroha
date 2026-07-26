@@ -2142,6 +2142,28 @@ pub mod isi {
                 )
                 .into());
             }
+            if let Some((capability_id, _)) = state_transaction
+                .world
+                .asset_transfer_capabilities()
+                .iter()
+                .find(|(_, capability)| {
+                    capability.status
+                        == iroha_data_model::asset_transfer_capability::AssetTransferCapabilityStatusV1::Active
+                        && (capability.grantor == account_id
+                            || capability.delegate == account_id
+                            || capability.destination == account_id
+                            || capability.source.account() == &account_id)
+                })
+            {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "cannot unregister account {account_id}: it is referenced by active asset transfer capability {:?}; revoke or consume the capability first",
+                        capability_id.as_hash()
+                    )
+                    .into(),
+                )
+                .into());
+            }
 
             remove_account_associated_permissions(state_transaction, &account_id);
 
@@ -2537,6 +2559,25 @@ pub mod isi {
                 return Err(InstructionExecutionError::InvariantViolation(
                     format!(
                         "cannot unregister asset definition {asset_definition_id}: it has pending public-lane reward claim state (lane {lane_id}, account {claimant}, asset {asset_id}); claim or clear rewards first"
+                    )
+                    .into(),
+                )
+                .into());
+            }
+            if let Some((capability_id, _)) = state_transaction
+                .world
+                .asset_transfer_capabilities()
+                .iter()
+                .find(|(_, capability)| {
+                    capability.status
+                        == iroha_data_model::asset_transfer_capability::AssetTransferCapabilityStatusV1::Active
+                        && capability.source.definition() == &asset_definition_id
+                })
+            {
+                return Err(InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "cannot unregister asset definition {asset_definition_id}: it is referenced by active asset transfer capability {:?}; revoke or consume the capability first",
+                        capability_id.as_hash()
                     )
                     .into(),
                 )

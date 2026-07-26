@@ -974,6 +974,8 @@ mod model {
         DefiOracleAttestation(Vec<crate::oracle::DefiOracleAttestation>),
         /// Batch of native asset escrow records.
         AssetEscrowRecord(Vec<crate::escrow::AssetEscrowRecord>),
+        /// Batch of exact bounded asset-transfer capability records.
+        AssetTransferCapabilityV1(Vec<crate::asset_transfer_capability::AssetTransferCapabilityV1>),
         /// Batch of native anonymous asset escrow records.
         AnonymousAssetEscrowRecord(Vec<crate::escrow::AnonymousAssetEscrowRecord>),
         /// Batch of fee sponsor programs.
@@ -1023,6 +1025,10 @@ mod model {
         FindAssetDefinitionById(asset::prelude::FindAssetDefinitionById),
         /// Fetch a native asset escrow by identifier.
         FindAssetEscrowById(escrow::prelude::FindAssetEscrowById),
+        /// Fetch an exact bounded asset-transfer capability by identifier.
+        FindAssetTransferCapabilityByIdV1(
+            asset_transfer_capability::prelude::FindAssetTransferCapabilityByIdV1,
+        ),
         /// Fetch a native anonymous asset escrow by identifier.
         FindAnonymousAssetEscrowById(escrow::prelude::FindAnonymousAssetEscrowById),
         /// Fetch a trigger by identifier.
@@ -1229,6 +1235,8 @@ mod model {
         AssetDefinition(crate::asset::definition::AssetDefinition),
         /// Native asset escrow payload.
         AssetEscrowRecord(crate::escrow::AssetEscrowRecord),
+        /// Exact bounded asset-transfer capability payload.
+        AssetTransferCapabilityV1(crate::asset_transfer_capability::AssetTransferCapabilityV1),
         /// Native anonymous asset escrow payload.
         AnonymousAssetEscrowRecord(crate::escrow::AnonymousAssetEscrowRecord),
         /// Trigger payload.
@@ -1532,6 +1540,10 @@ mod model {
                 try_build!(crate::oracle::DefiOracleAttestation, DefiOracleAttestation);
                 try_build!(crate::escrow::AssetEscrowRecord, AssetEscrowRecord);
                 try_build!(
+                    crate::asset_transfer_capability::AssetTransferCapabilityV1,
+                    AssetTransferCapabilityV1
+                );
+                try_build!(
                     crate::escrow::AnonymousAssetEscrowRecord,
                     AnonymousAssetEscrowRecord
                 );
@@ -1644,6 +1656,8 @@ mod model {
         Permission,
         /// Native asset escrow records.
         AssetEscrowRecord,
+        /// Exact bounded asset-transfer capability records.
+        AssetTransferCapabilityV1,
         /// Native anonymous asset escrow records.
         AnonymousAssetEscrowRecord,
         /// Fee sponsor policy records.
@@ -1821,6 +1835,12 @@ mod model {
     impl ItemKindTag for crate::escrow::AssetEscrowRecord {
         fn kind() -> QueryItemKind {
             QueryItemKind::AssetEscrowRecord
+        }
+    }
+    #[cfg(feature = "fast_dsl")]
+    impl ItemKindTag for crate::asset_transfer_capability::AssetTransferCapabilityV1 {
+        fn kind() -> QueryItemKind {
+            QueryItemKind::AssetTransferCapabilityV1
         }
     }
     #[cfg(feature = "fast_dsl")]
@@ -2578,6 +2598,9 @@ impl QueryOutputBatchBox {
             (Self::TwitterBindingRecord(v1), Self::TwitterBindingRecord(v2)) => v1.extend(v2),
             (Self::DefiOracleAttestation(v1), Self::DefiOracleAttestation(v2)) => v1.extend(v2),
             (Self::AssetEscrowRecord(v1), Self::AssetEscrowRecord(v2)) => v1.extend(v2),
+            (Self::AssetTransferCapabilityV1(v1), Self::AssetTransferCapabilityV1(v2)) => {
+                v1.extend(v2)
+            }
             (Self::AnonymousAssetEscrowRecord(v1), Self::AnonymousAssetEscrowRecord(v2)) => {
                 v1.extend(v2)
             }
@@ -2636,6 +2659,7 @@ impl QueryOutputBatchBox {
             Self::TwitterBindingRecord(v) => v.len(),
             Self::DefiOracleAttestation(v) => v.len(),
             Self::AssetEscrowRecord(v) => v.len(),
+            Self::AssetTransferCapabilityV1(v) => v.len(),
             Self::AnonymousAssetEscrowRecord(v) => v.len(),
             Self::FeeSponsorProgram(v) => v.len(),
             Self::FeeSponsorProgramId(v) => v.len(),
@@ -4059,6 +4083,11 @@ impl_iter_queries! {
     escrow::FindAssetEscrowsBySeller => crate::escrow::AssetEscrowRecord,
     escrow::FindAssetEscrowsByBuyer => crate::escrow::AssetEscrowRecord,
     escrow::FindAssetEscrowsByStatus => crate::escrow::AssetEscrowRecord,
+    asset_transfer_capability::FindAssetTransferCapabilitiesV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
+    asset_transfer_capability::FindAssetTransferCapabilitiesByGrantorV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
+    asset_transfer_capability::FindAssetTransferCapabilitiesByDelegateV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
+    asset_transfer_capability::FindAssetTransferCapabilitiesBySourceV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
+    asset_transfer_capability::FindAssetTransferCapabilitiesByStatusV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
     escrow::FindAnonymousAssetEscrows => crate::escrow::AnonymousAssetEscrowRecord,
     escrow::FindAnonymousAssetEscrowsBySeller => crate::escrow::AnonymousAssetEscrowRecord,
     escrow::FindAnonymousAssetEscrowsByBuyer => crate::escrow::AnonymousAssetEscrowRecord,
@@ -4096,6 +4125,7 @@ impl_singular_queries! {
     asset::prelude::FindAssetById => crate::asset::value::Asset,
     asset::prelude::FindAssetDefinitionById => crate::asset::definition::AssetDefinition,
     escrow::prelude::FindAssetEscrowById => crate::escrow::AssetEscrowRecord,
+    asset_transfer_capability::prelude::FindAssetTransferCapabilityByIdV1 => crate::asset_transfer_capability::AssetTransferCapabilityV1,
     escrow::prelude::FindAnonymousAssetEscrowById => crate::escrow::AnonymousAssetEscrowRecord,
     trigger::prelude::FindTriggerById => crate::trigger::Trigger,
     oracle::FindTwitterBindingByHash => crate::oracle::TwitterBindingRecord,
@@ -4761,6 +4791,79 @@ pub mod escrow {
             FindAnonymousAssetEscrowsByBuyer, FindAnonymousAssetEscrowsBySeller,
             FindAnonymousAssetEscrowsByStatus, FindAssetEscrowById, FindAssetEscrows,
             FindAssetEscrowsByBuyer, FindAssetEscrowsBySeller, FindAssetEscrowsByStatus,
+        };
+    }
+}
+
+pub mod asset_transfer_capability {
+    //! Exact bounded asset-transfer capability query definitions.
+
+    use derive_more::Display;
+
+    use crate::{
+        account::AccountId,
+        asset::AssetId,
+        asset_transfer_capability::{AssetTransferCapabilityIdV1, AssetTransferCapabilityStatusV1},
+    };
+
+    queries! {
+        /// Find every exact bounded asset-transfer capability.
+        #[derive(Copy, Display)]
+        #[display("Find all asset transfer capabilities")]
+        pub struct FindAssetTransferCapabilitiesV1;
+
+        /// Find one exact bounded capability by id.
+        #[derive(Display)]
+        #[display("Find asset transfer capability `{capability_id:?}`")]
+        #[repr(transparent)]
+        pub struct FindAssetTransferCapabilityByIdV1 {
+            /// Capability identifier.
+            pub capability_id: AssetTransferCapabilityIdV1,
+        }
+
+        /// Find capabilities registered by one source owner.
+        #[derive(Display)]
+        #[display("Find asset transfer capabilities by grantor `{grantor}`")]
+        #[repr(transparent)]
+        pub struct FindAssetTransferCapabilitiesByGrantorV1 {
+            /// Source owner.
+            pub grantor: AccountId,
+        }
+
+        /// Find capabilities assigned to one fixed delegate.
+        #[derive(Display)]
+        #[display("Find asset transfer capabilities by delegate `{delegate}`")]
+        #[repr(transparent)]
+        pub struct FindAssetTransferCapabilitiesByDelegateV1 {
+            /// Fixed delegate.
+            pub delegate: AccountId,
+        }
+
+        /// Find capabilities for one exact source asset.
+        #[derive(Display)]
+        #[display("Find asset transfer capabilities by source `{source}`")]
+        #[repr(transparent)]
+        pub struct FindAssetTransferCapabilitiesBySourceV1 {
+            /// Exact source asset.
+            pub source: AssetId,
+        }
+
+        /// Find capabilities in one lifecycle status.
+        #[derive(Display)]
+        #[display("Find asset transfer capabilities by status `{status:?}`")]
+        #[repr(transparent)]
+        pub struct FindAssetTransferCapabilitiesByStatusV1 {
+            /// Lifecycle status.
+            pub status: AssetTransferCapabilityStatusV1,
+        }
+    }
+
+    /// Prelude exports for transfer-capability queries.
+    pub mod prelude {
+        pub use super::{
+            FindAssetTransferCapabilitiesByDelegateV1, FindAssetTransferCapabilitiesByGrantorV1,
+            FindAssetTransferCapabilitiesBySourceV1, FindAssetTransferCapabilitiesByStatusV1,
+            FindAssetTransferCapabilitiesV1, FindAssetTransferCapabilityByIdV1,
         };
     }
 }
@@ -6955,6 +7058,8 @@ pub mod error {
             DefiOracleAttestation(crate::oracle::DefiOracleAttestationKey),
             /// Failed to find native asset escrow: `{0:?}`
             AssetEscrow(crate::escrow::EscrowId),
+            /// Failed to find exact bounded asset-transfer capability: `{0:?}`
+            AssetTransferCapability(crate::asset_transfer_capability::AssetTransferCapabilityIdV1),
             /// Failed to find chain-authoritative `SoraFS` pin manifest: `{0:?}`
             SorafsPinManifest(crate::sorafs::pin_registry::ManifestDigest),
             /// Failed to find the active authoritative `SoraFS` orderbook policy
@@ -7030,12 +7135,13 @@ pub mod error {
 pub mod prelude {
     pub use super::{
         CertifiedMergeTransactionInclusion, CommittedTransaction, QueryBox, QueryRequest,
-        SingularQueryBox, account::prelude::*, asset::prelude::*, block::prelude::*,
-        builder::prelude::*, da::prelude::*, domain::prelude::*, dsl::prelude::*,
-        endorsement::prelude::*, escrow::prelude::*, executor::prelude::*, nft::prelude::*,
-        oracle::prelude::*, parameters::prelude::*, peer::prelude::*, permission::prelude::*,
-        role::prelude::*, rwa::prelude::*, settlement::prelude::*, sorafs::prelude::*,
-        transaction::prelude::*, trigger::prelude::*,
+        SingularQueryBox, account::prelude::*, asset::prelude::*,
+        asset_transfer_capability::prelude::*, block::prelude::*, builder::prelude::*,
+        da::prelude::*, domain::prelude::*, dsl::prelude::*, endorsement::prelude::*,
+        escrow::prelude::*, executor::prelude::*, nft::prelude::*, oracle::prelude::*,
+        parameters::prelude::*, peer::prelude::*, permission::prelude::*, role::prelude::*,
+        rwa::prelude::*, settlement::prelude::*, sorafs::prelude::*, transaction::prelude::*,
+        trigger::prelude::*,
     };
 }
 
