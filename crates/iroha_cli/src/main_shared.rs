@@ -5994,6 +5994,7 @@ mod trigger {
                         let completions = client.get_trigger_completions(
                             Some(&self.id.to_string()),
                             None,
+                            Some(&hash),
                             Some("all"),
                             Some(height),
                             Some(height),
@@ -6083,6 +6084,9 @@ mod trigger {
         /// Optional trigger ID filter.
         #[arg(long)]
         pub id: Option<TriggerId>,
+        /// Exact signed transaction whose execution invoked the trigger.
+        #[arg(long)]
+        pub source_transaction_hash: Option<HashOf<SignedTransaction>>,
         /// Optional completion outcome filter.
         #[arg(long, value_enum, default_value_t = CompletedOutcomeArg::All)]
         pub outcome: CompletedOutcomeArg,
@@ -6126,6 +6130,7 @@ mod trigger {
             let response = client.get_trigger_completions(
                 trigger_id.as_deref(),
                 None,
+                self.source_transaction_hash.as_ref(),
                 Some(self.outcome.as_str()),
                 self.from_height,
                 self.to_height,

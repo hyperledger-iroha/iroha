@@ -14830,6 +14830,7 @@ impl Client {
         &self,
         trigger_id: Option<&str>,
         entrypoint_hash: Option<&str>,
+        source_transaction_hash: Option<&HashOf<SignedTransaction>>,
         outcome: Option<&str>,
         from_height: Option<u64>,
         to_height: Option<u64>,
@@ -14845,6 +14846,12 @@ impl Client {
         }
         if let Some(entrypoint_hash) = entrypoint_hash {
             builder = builder.param("entrypoint_hash", entrypoint_hash);
+        }
+        if let Some(source_transaction_hash) = source_transaction_hash {
+            builder = builder.param(
+                "source_transaction_hash",
+                &source_transaction_hash.to_string(),
+            );
         }
         if let Some(outcome) = outcome {
             builder = builder.param("outcome", outcome);

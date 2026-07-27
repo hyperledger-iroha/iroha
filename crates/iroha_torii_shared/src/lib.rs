@@ -725,6 +725,13 @@ pub struct TriggerCompletionSummary {
     pub trigger_id: String,
     /// Entrypoint hash for this trigger execution.
     pub trigger_execution_hash: String,
+    /// Canonical signed transaction whose execution invoked this trigger.
+    ///
+    /// This is absent only for trigger categories, such as scheduled time
+    /// triggers, that do not originate in a signed transaction.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub source_transaction_hash: Option<String>,
     /// Step index within the entrypoint execution.
     pub step_index: u32,
     /// `Success` or `Failure`.

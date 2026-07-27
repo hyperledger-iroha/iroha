@@ -11,7 +11,10 @@ use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 
 pub use self::model::*;
-use crate::{transaction::TransactionEntrypoint, trigger::TriggerId};
+use crate::{
+    transaction::{SignedTransaction, TransactionEntrypoint},
+    trigger::TriggerId,
+};
 
 #[model]
 mod model {
@@ -36,6 +39,12 @@ mod model {
     pub struct TriggerCompletedEvent {
         trigger_id: TriggerId,
         trigger_execution_hash: HashOf<TransactionEntrypoint>,
+        /// Canonical signed transaction whose execution emitted the event that
+        /// invoked this trigger.
+        ///
+        /// Time and block-pipeline triggers do not originate in a signed
+        /// transaction and therefore carry `None`.
+        source_transaction_hash: Option<HashOf<SignedTransaction>>,
         step_index: u32,
         outcome: TriggerCompletedOutcome,
     }
@@ -181,6 +190,12 @@ mod tests {
         ))
     }
 
+    fn dummy_source_transaction_hash() -> HashOf<SignedTransaction> {
+        HashOf::<SignedTransaction>::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+            [1; iroha_crypto::Hash::LENGTH],
+        ))
+    }
+
     #[test]
     fn trigger_completed_events_filter() {
         let trigger_id_1: TriggerId = "trigger_1".parse().expect("Valid");
@@ -190,24 +205,28 @@ mod tests {
         let event_1_failure = TriggerCompletedEvent::new(
             trigger_id_1.clone(),
             dummy_hash,
+            None,
             0,
             TriggerCompletedOutcome::Failure("Error".to_string()),
         );
         let event_1_success = TriggerCompletedEvent::new(
             trigger_id_1.clone(),
             dummy_hash,
+            None,
             0,
             TriggerCompletedOutcome::Success,
         );
         let event_2_failure = TriggerCompletedEvent::new(
             trigger_id_2.clone(),
             dummy_hash,
+            None,
             0,
             TriggerCompletedOutcome::Failure("Error".to_string()),
         );
         let event_2_success = TriggerCompletedEvent::new(
             trigger_id_2.clone(),
             dummy_hash,
+            None,
             0,
             TriggerCompletedOutcome::Success,
         );
@@ -281,9 +300,11 @@ mod tests {
     fn trigger_completed_event_codec_roundtrip_preserves_invocation_identity() {
         let trigger_id: TriggerId = "trigger".parse().expect("Valid");
         let trigger_execution_hash = dummy_trigger_execution_hash();
+        let source_transaction_hash = dummy_source_transaction_hash();
         let event = TriggerCompletedEvent::new(
             trigger_id,
             trigger_execution_hash,
+            Some(source_transaction_hash),
             3,
             TriggerCompletedOutcome::Success,
         );
@@ -294,6 +315,10 @@ mod tests {
 
         assert_eq!(decoded, event);
         assert_eq!(decoded.trigger_execution_hash(), &trigger_execution_hash);
+        assert_eq!(
+            decoded.source_transaction_hash(),
+            &Some(source_transaction_hash)
+        );
         assert_eq!(*decoded.step_index(), 3);
     }
 
@@ -302,9 +327,11 @@ mod tests {
     fn trigger_completed_event_json_roundtrip_preserves_invocation_identity() {
         let trigger_id: TriggerId = "trigger".parse().expect("Valid");
         let trigger_execution_hash = dummy_trigger_execution_hash();
+        let source_transaction_hash = dummy_source_transaction_hash();
         let event = TriggerCompletedEvent::new(
             trigger_id,
             trigger_execution_hash,
+            Some(source_transaction_hash),
             2,
             TriggerCompletedOutcome::Failure("boom".to_owned()),
         );
@@ -314,6 +341,10 @@ mod tests {
 
         assert_eq!(decoded, event);
         assert_eq!(decoded.trigger_execution_hash(), &trigger_execution_hash);
+        assert_eq!(
+            decoded.source_transaction_hash(),
+            &Some(source_transaction_hash)
+        );
         assert_eq!(*decoded.step_index(), 2);
     }
 

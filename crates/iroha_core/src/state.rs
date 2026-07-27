@@ -51359,6 +51359,7 @@ impl<'state> StateBlock<'state> {
         let event = TriggerCompletedEvent::new(
             trg_id.clone(),
             entrypoint_hash,
+            None,
             0,
             TriggerCompletedOutcome::Failure(reason.to_string()),
         );
@@ -63277,7 +63278,13 @@ impl StateTransaction<'_, '_> {
                 |_| TriggerCompletedOutcome::Success,
             )
         });
-        let event = TriggerCompletedEvent::new(id.clone(), entrypoint_hash, step_index, outcome);
+        let event = TriggerCompletedEvent::new(
+            id.clone(),
+            entrypoint_hash,
+            self.current_tx_hash,
+            step_index,
+            outcome,
+        );
         self.world.external_event_buf.push(event.into());
 
         res.map_err(Into::into)
@@ -127444,6 +127451,80 @@ seiyaku MissingBytecodeTrigger {
                 .get(&trigger_id)
                 .is_none(),
             "malformed enabled trigger must not appear active"
+        );
+    }
+
+    #[test]
+    fn data_trigger_completion_binds_exact_source_transaction_hash() {
+        use iroha_data_model::prelude::DataEvent;
+
+        let kura = Kura::blank_kura_for_testing();
+        let query_handle = LiveQueryStore::start_test();
+        let state = State::new(World::default(), kura, query_handle);
+        let trigger_id: TriggerId = "source_bound_data_trigger".parse().unwrap();
+
+        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
+        let mut state_block = state.block(header);
+        {
+            let mut stx = state_block.transaction();
+            Register::domain(Domain::new(
+                DomainId::try_new("wonderland", "universal").unwrap(),
+            ))
+            .execute(&ALICE_ID, &mut stx)
+            .unwrap();
+            Register::account(new_sample_account(&ALICE_ID))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap();
+            Register::trigger(Trigger::new(
+                trigger_id.clone(),
+                Action::new(
+                    Vec::<InstructionBox>::new(),
+                    Repeats::Indefinitely,
+                    ALICE_ID.clone(),
+                    data_pre::DataEventFilter::Any,
+                ),
+            ))
+            .execute(&ALICE_ID, &mut stx)
+            .unwrap();
+            stx.apply();
+        }
+        state_block.commit().unwrap();
+
+        let source_transaction_hash =
+            HashOf::<iroha_data_model::transaction::SignedTransaction>::from_untyped_unchecked(
+                iroha_crypto::Hash::prehashed([0x5a; iroha_crypto::Hash::LENGTH]),
+            );
+        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
+        let mut state_block = state.block(header);
+        let mut stx = state_block.transaction();
+        stx.current_tx_hash = Some(source_transaction_hash);
+        stx.world
+            .internal_event_buf
+            .push(Arc::new(DataEvent::Domain(data_pre::DomainEvent::Created(
+                Domain::new(DomainId::try_new("alpha", "universal").unwrap()).build(&ALICE_ID),
+            ))));
+
+        let steps = stx
+            .execute_data_triggers_dfs(&ALICE_ID)
+            .expect("source-bound data trigger execution");
+        assert_eq!(steps.len(), 1);
+        let completion = stx
+            .world
+            .external_event_buf
+            .iter()
+            .find_map(|event| match event {
+                EventBox::TriggerCompleted(completion)
+                    if completion.trigger_id() == &trigger_id =>
+                {
+                    Some(completion)
+                }
+                _ => None,
+            })
+            .expect("persisted trigger completion");
+        assert_eq!(
+            completion.source_transaction_hash(),
+            &Some(source_transaction_hash),
+            "completion must bind the exact signed transaction being applied"
         );
     }
 

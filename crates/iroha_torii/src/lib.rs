@@ -46033,6 +46033,8 @@ struct TriggerCompletionQuery {
     #[norito(default)]
     entrypoint_hash: Option<String>,
     #[norito(default)]
+    source_transaction_hash: Option<String>,
+    #[norito(default)]
     outcome: Option<String>,
     #[norito(default)]
     from_height: Option<u64>,
@@ -46098,9 +46100,25 @@ fn trigger_completion_summary_from_event(
     TriggerCompletionSummary {
         trigger_id: event.trigger_id().to_string(),
         trigger_execution_hash: event.trigger_execution_hash().to_string(),
+        source_transaction_hash: event
+            .source_transaction_hash()
+            .as_ref()
+            .map(ToString::to_string),
         step_index: *event.step_index(),
         outcome: outcome.to_owned(),
         message,
+    }
+}
+
+fn trigger_completion_source_transaction_hash(
+    entrypoint: &TransactionEntrypoint,
+) -> Option<HashOf<SignedTransaction>> {
+    match entrypoint {
+        TransactionEntrypoint::External(transaction) => Some(transaction.hash()),
+        TransactionEntrypoint::SealedReveal(reveal) => Some(reveal.signed_transaction().hash()),
+        TransactionEntrypoint::SealedCommitment(_)
+        | TransactionEntrypoint::PrivateKaigi(_)
+        | TransactionEntrypoint::Time(_) => None,
     }
 }
 
@@ -46110,9 +46128,15 @@ fn trigger_completion_record_from_event(
     event: &TriggerCompletedEvent,
     source: &str,
 ) -> TriggerCompletionRecord {
+    let source_transaction_hash = *event.source_transaction_hash();
     let entrypoint_index = block
-        .entrypoint_hashes()
-        .position(|hash| hash == *event.trigger_execution_hash())
+        .entrypoints_cloned()
+        .position(|entrypoint| {
+            source_transaction_hash.is_some_and(|source_hash| {
+                trigger_completion_source_transaction_hash(&entrypoint) == Some(source_hash)
+            }) || (source_transaction_hash.is_none()
+                && entrypoint.hash() == *event.trigger_execution_hash())
+        })
         .and_then(|index| u64::try_from(index).ok());
     TriggerCompletionRecord {
         block_height,
@@ -46127,6 +46151,7 @@ fn trigger_completion_record_from_parts(
     entrypoint_index: usize,
     trigger_id: String,
     trigger_execution_hash: String,
+    source_transaction_hash: Option<String>,
     step_index: u32,
     outcome: &str,
     message: Option<String>,
@@ -46138,6 +46163,7 @@ fn trigger_completion_record_from_parts(
         completion: TriggerCompletionSummary {
             trigger_id,
             trigger_execution_hash,
+            source_transaction_hash,
             step_index,
             outcome: outcome.to_owned(),
             message,
@@ -46153,6 +46179,8 @@ fn reconstruct_trigger_completion_records(
     let mut records = Vec::new();
     for (entrypoint_index, entrypoint, result) in block.entrypoint_results() {
         let execution_hash = entrypoint.hash().to_string();
+        let source_transaction_hash =
+            trigger_completion_source_transaction_hash(&entrypoint).map(|hash| hash.to_string());
         if let TransactionEntrypoint::Time(time_entrypoint) = &entrypoint {
             match &result.0 {
                 Ok(_) => records.push(trigger_completion_record_from_parts(
@@ -46160,6 +46188,7 @@ fn reconstruct_trigger_completion_records(
                     entrypoint_index,
                     time_entrypoint.id.to_string(),
                     execution_hash.clone(),
+                    None,
                     0,
                     "Success",
                     None,
@@ -46170,6 +46199,7 @@ fn reconstruct_trigger_completion_records(
                     entrypoint_index,
                     time_entrypoint.id.to_string(),
                     execution_hash.clone(),
+                    None,
                     0,
                     "Failure",
                     Some(reason.to_string()),
@@ -46194,6 +46224,7 @@ fn reconstruct_trigger_completion_records(
                 entrypoint_index,
                 step.id.to_string(),
                 execution_hash.clone(),
+                source_transaction_hash.clone(),
                 step_index,
                 "Success",
                 None,
@@ -46208,6 +46239,7 @@ fn trigger_completion_record_matches(
     record: &TriggerCompletionRecord,
     trigger_id: Option<&str>,
     entrypoint_hash: Option<&str>,
+    source_transaction_hash: Option<&HashOf<SignedTransaction>>,
     outcome: TriggerCompletionOutcomeFilter,
 ) -> bool {
     if let Some(trigger_id) = trigger_id
@@ -46217,6 +46249,12 @@ fn trigger_completion_record_matches(
     }
     if let Some(entrypoint_hash) = entrypoint_hash
         && record.completion.trigger_execution_hash != entrypoint_hash
+    {
+        return false;
+    }
+    if let Some(source_transaction_hash) = source_transaction_hash
+        && record.completion.source_transaction_hash.as_deref()
+            != Some(source_transaction_hash.to_string().as_str())
     {
         return false;
     }
@@ -46279,6 +46317,16 @@ fn trigger_completion_query_response(
         .clamp(1, TRIGGER_COMPLETION_MAX_LIMIT);
     let include_reconstructed = query.include_reconstructed.unwrap_or(true);
     let outcome = TriggerCompletionOutcomeFilter::parse(query.outcome.as_deref())?;
+    let source_transaction_hash = query
+        .source_transaction_hash
+        .as_deref()
+        .map(str::parse::<HashOf<SignedTransaction>>)
+        .transpose()
+        .map_err(|error| {
+            conversion_error(format!(
+                "invalid source_transaction_hash query parameter: {error}"
+            ))
+        })?;
     let requested_to = query.to_height.unwrap_or(latest_height).min(latest_height);
 
     if latest_height == 0 || requested_to == 0 {
@@ -46324,6 +46372,7 @@ fn trigger_completion_query_response(
                 &record,
                 query.id.as_deref(),
                 query.entrypoint_hash.as_deref(),
+                source_transaction_hash.as_ref(),
                 outcome,
             ) {
                 continue;
@@ -46360,6 +46409,7 @@ fn trigger_completion_summaries_for_entrypoint_hash(
     let query = TriggerCompletionQuery {
         id: None,
         entrypoint_hash: Some(entrypoint_hash.to_owned()),
+        source_transaction_hash: None,
         outcome: None,
         from_height: Some(block_height),
         to_height: Some(block_height),
@@ -70395,8 +70445,18 @@ pub(crate) mod tests_runtime_handlers {
         height: u64,
         prev_hash: Option<HashOf<BlockHeader>>,
     ) -> PersistedDataTriggerCompletionBlock {
-        let keypair =
-            checked_torii_test_ed25519_keypair(0x25, "derive Torii trigger-completion fixture key");
+        make_persisted_data_trigger_completion_block_with_seed(height, prev_hash, 0x25)
+    }
+
+    fn make_persisted_data_trigger_completion_block_with_seed(
+        height: u64,
+        prev_hash: Option<HashOf<BlockHeader>>,
+        transaction_seed: u8,
+    ) -> PersistedDataTriggerCompletionBlock {
+        let keypair = checked_torii_test_ed25519_keypair(
+            transaction_seed,
+            "derive Torii trigger-completion fixture key",
+        );
         let chain: ChainId = "trigger-completion-tests".parse().expect("chain id");
         let authority = AccountId::new(keypair.public_key().clone());
         let tx = checked_torii_test_transaction(
@@ -70448,6 +70508,7 @@ pub(crate) mod tests_runtime_handlers {
         block.set_trigger_completions(vec![TriggerCompletedEvent::new(
             trigger_id.clone(),
             trigger_execution_hash,
+            Some(tx_hash),
             0,
             TriggerCompletedOutcome::Success,
         )]);
@@ -70459,6 +70520,120 @@ pub(crate) mod tests_runtime_handlers {
             trigger_execution_hash,
             trigger_id,
         }
+    }
+
+    fn make_same_block_persisted_trigger_completions(
+        height: u64,
+        prev_hash: Option<HashOf<BlockHeader>>,
+    ) -> (
+        SignedBlock,
+        TriggerId,
+        HashOf<SignedTransaction>,
+        HashOf<SignedTransaction>,
+    ) {
+        let first_keypair = checked_torii_test_ed25519_keypair(
+            0x35,
+            "derive first same-block trigger-completion transaction key",
+        );
+        let second_keypair = checked_torii_test_ed25519_keypair(
+            0x36,
+            "derive second same-block trigger-completion transaction key",
+        );
+        let block_keypair = checked_torii_test_ed25519_keypair(
+            0x37,
+            "derive same-block trigger-completion block key",
+        );
+        let chain: ChainId = "trigger-completion-tests".parse().expect("chain id");
+        let first_authority = AccountId::new(first_keypair.public_key().clone());
+        let second_authority = AccountId::new(second_keypair.public_key().clone());
+        let first_transaction = checked_torii_test_transaction(
+            TransactionBuilder::new(
+                chain.clone(),
+                first_authority,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            ),
+            &first_keypair,
+            "sign first same-block trigger-completion transaction",
+        );
+        let second_transaction = checked_torii_test_transaction(
+            TransactionBuilder::new(
+                chain,
+                second_authority,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            ),
+            &second_keypair,
+            "sign second same-block trigger-completion transaction",
+        );
+        let first_transaction_hash = first_transaction.hash();
+        let second_transaction_hash = second_transaction.hash();
+        assert_ne!(first_transaction_hash, second_transaction_hash);
+        let first_entrypoint_hash = first_transaction.hash_as_entrypoint();
+        let second_entrypoint_hash = second_transaction.hash_as_entrypoint();
+
+        let trigger_id: TriggerId = "persisted_data_trigger".parse().expect("trigger id");
+        let step = DataTriggerStep {
+            id: trigger_id.clone(),
+            instructions: ExecutionStep(ConstVec::new_empty()),
+        };
+        let trigger_execution_hash = TimeTriggerEntrypoint {
+            id: trigger_id.clone(),
+            instructions: step.instructions.clone(),
+            authority: AccountId::new(block_keypair.public_key().clone()),
+        }
+        .hash_as_entrypoint();
+
+        let header = BlockHeader::new(
+            NonZeroU64::new(height).expect("nonzero height"),
+            prev_hash,
+            None,
+            None,
+            0,
+            0,
+        );
+        let signature = checked_torii_test_block_signature(
+            0,
+            &block_keypair,
+            &header,
+            "sign same-block trigger-completion fixture block",
+        );
+        let mut block = SignedBlock::presigned(
+            signature,
+            header,
+            vec![first_transaction, second_transaction],
+        );
+        block
+            .set_transaction_results(
+                Vec::new(),
+                &[first_entrypoint_hash, second_entrypoint_hash],
+                vec![
+                    TransactionResultInner::Ok(vec![step.clone()]),
+                    TransactionResultInner::Ok(vec![step]),
+                ],
+            )
+            .expect("same-block fixture entrypoint hashes should match");
+        block.set_trigger_completions(vec![
+            TriggerCompletedEvent::new(
+                trigger_id.clone(),
+                trigger_execution_hash,
+                Some(first_transaction_hash),
+                0,
+                TriggerCompletedOutcome::Success,
+            ),
+            TriggerCompletedEvent::new(
+                trigger_id.clone(),
+                trigger_execution_hash,
+                Some(second_transaction_hash),
+                0,
+                TriggerCompletedOutcome::Success,
+            ),
+        ]);
+
+        (
+            block,
+            trigger_id,
+            first_transaction_hash,
+            second_transaction_hash,
+        )
     }
 
     fn make_sealed_reveal_block(
@@ -72141,6 +72316,25 @@ pub(crate) mod tests_runtime_handlers {
     }
 
     #[test]
+    fn trigger_completion_source_hash_survives_block_snapshot_roundtrip() {
+        let sample = make_persisted_data_trigger_completion_block(1, None);
+        let encoded = norito::to_bytes(&sample.block).expect("encode completion-bearing block");
+        let decoded: SignedBlock =
+            norito::decode_from_bytes(&encoded).expect("decode completion-bearing block");
+        let completion = decoded
+            .trigger_completions()
+            .expect("block result")
+            .first()
+            .expect("persisted trigger completion");
+
+        assert_eq!(
+            completion.source_transaction_hash(),
+            &Some(sample.tx_hash),
+            "block snapshot must retain exact source transaction provenance"
+        );
+    }
+
+    #[test]
     fn trigger_completion_query_falls_back_to_reconstructed_entrypoint_hash() {
         let app = mk_app_state_for_tests();
         let sample = make_persisted_data_trigger_completion_block(1, None);
@@ -72153,6 +72347,7 @@ pub(crate) mod tests_runtime_handlers {
             &TriggerCompletionQuery {
                 id: None,
                 entrypoint_hash: Some(sample.entrypoint_hash.to_string()),
+                source_transaction_hash: None,
                 outcome: None,
                 from_height: Some(1),
                 to_height: Some(1),
@@ -72170,6 +72365,10 @@ pub(crate) mod tests_runtime_handlers {
         assert_eq!(record.entrypoint_index, Some(0));
         assert_eq!(record.completion.trigger_id, sample.trigger_id.to_string());
         assert_eq!(
+            record.completion.source_transaction_hash.as_deref(),
+            Some(sample.tx_hash.to_string().as_str())
+        );
+        assert_eq!(
             record.completion.trigger_execution_hash,
             sample.entrypoint_hash.to_string()
         );
@@ -72179,6 +72378,7 @@ pub(crate) mod tests_runtime_handlers {
             &TriggerCompletionQuery {
                 id: None,
                 entrypoint_hash: Some(sample.entrypoint_hash.to_string()),
+                source_transaction_hash: None,
                 outcome: None,
                 from_height: Some(1),
                 to_height: Some(1),
@@ -72195,6 +72395,7 @@ pub(crate) mod tests_runtime_handlers {
             &TriggerCompletionQuery {
                 id: None,
                 entrypoint_hash: Some(sample.trigger_execution_hash.to_string()),
+                source_transaction_hash: None,
                 outcome: None,
                 from_height: Some(1),
                 to_height: Some(1),
@@ -72208,10 +72409,153 @@ pub(crate) mod tests_runtime_handlers {
         assert_eq!(persisted_response.completions.len(), 1);
         let persisted = persisted_response.completions.first().expect("completion");
         assert_eq!(persisted.source, "block_result");
+        assert_eq!(persisted.entrypoint_index, Some(0));
+        assert_eq!(
+            persisted.completion.source_transaction_hash.as_deref(),
+            Some(sample.tx_hash.to_string().as_str())
+        );
         assert_eq!(
             persisted.completion.trigger_execution_hash,
             sample.trigger_execution_hash.to_string()
         );
+
+        let source_bound_response = super::trigger_completion_query_response(
+            &app,
+            &TriggerCompletionQuery {
+                id: Some(sample.trigger_id.to_string()),
+                entrypoint_hash: None,
+                source_transaction_hash: Some(sample.tx_hash.to_string()),
+                outcome: Some("success".to_owned()),
+                from_height: Some(1),
+                to_height: Some(1),
+                limit: Some(10),
+                scan_limit_blocks: Some(1),
+                include_reconstructed: Some(false),
+            },
+        )
+        .expect("source-bound query response");
+        assert_eq!(source_bound_response.completions.len(), 1);
+        assert_eq!(
+            source_bound_response.completions[0]
+                .completion
+                .source_transaction_hash
+                .as_deref(),
+            Some(sample.tx_hash.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn trigger_completion_query_rejects_same_block_different_transaction_substitution() {
+        let app = mk_app_state_for_tests();
+        let (block, trigger_id, first_hash, second_hash) =
+            make_same_block_persisted_trigger_completions(1, None);
+        let header = block.header();
+        let block_hash = store_block(&app, block);
+        record_committed_block_hash_for_test(&app, header, block_hash);
+
+        let query_for = |source_transaction_hash: HashOf<SignedTransaction>| {
+            super::trigger_completion_query_response(
+                &app,
+                &TriggerCompletionQuery {
+                    id: Some(trigger_id.to_string()),
+                    entrypoint_hash: None,
+                    source_transaction_hash: Some(source_transaction_hash.to_string()),
+                    outcome: Some("success".to_owned()),
+                    from_height: Some(1),
+                    to_height: Some(1),
+                    limit: Some(10),
+                    scan_limit_blocks: Some(1),
+                    include_reconstructed: Some(false),
+                },
+            )
+            .expect("same-block source-bound query")
+        };
+
+        let first = query_for(first_hash);
+        assert_eq!(first.completions.len(), 1);
+        assert_eq!(first.completions[0].entrypoint_index, Some(0));
+        assert_eq!(
+            first.completions[0]
+                .completion
+                .source_transaction_hash
+                .as_deref(),
+            Some(first_hash.to_string().as_str())
+        );
+
+        let second = query_for(second_hash);
+        assert_eq!(second.completions.len(), 1);
+        assert_eq!(second.completions[0].entrypoint_index, Some(1));
+        assert_eq!(
+            second.completions[0]
+                .completion
+                .source_transaction_hash
+                .as_deref(),
+            Some(second_hash.to_string().as_str())
+        );
+        assert_ne!(
+            first.completions[0].completion.source_transaction_hash,
+            second.completions[0].completion.source_transaction_hash,
+            "same trigger, block, and outcome must not collapse distinct source transactions"
+        );
+    }
+
+    #[test]
+    fn trigger_completion_query_rejects_later_block_transaction_substitution() {
+        let app = mk_app_state_for_tests();
+        let first = make_persisted_data_trigger_completion_block_with_seed(1, None, 0x45);
+        let first_header = first.block.header();
+        let first_block_hash = store_block(&app, first.block);
+        record_committed_block_hash_for_test(&app, first_header, first_block_hash);
+
+        let second =
+            make_persisted_data_trigger_completion_block_with_seed(2, Some(first_block_hash), 0x46);
+        assert_ne!(first.tx_hash, second.tx_hash);
+        let second_header = second.block.header();
+        let second_block_hash = store_block(&app, second.block);
+        record_committed_block_hash_for_test(&app, second_header, second_block_hash);
+
+        let first_bound = super::trigger_completion_query_response(
+            &app,
+            &TriggerCompletionQuery {
+                id: Some(first.trigger_id.to_string()),
+                entrypoint_hash: None,
+                source_transaction_hash: Some(first.tx_hash.to_string()),
+                outcome: Some("success".to_owned()),
+                from_height: Some(1),
+                to_height: Some(2),
+                limit: Some(10),
+                scan_limit_blocks: Some(2),
+                include_reconstructed: Some(false),
+            },
+        )
+        .expect("earlier source-bound query");
+        assert_eq!(first_bound.completions.len(), 1);
+        assert_eq!(first_bound.completions[0].block_height, 1);
+        assert_eq!(
+            first_bound.completions[0]
+                .completion
+                .source_transaction_hash
+                .as_deref(),
+            Some(first.tx_hash.to_string().as_str())
+        );
+
+        let second_bound = super::trigger_completion_query_response(
+            &app,
+            &TriggerCompletionQuery {
+                id: Some(second.trigger_id.to_string()),
+                entrypoint_hash: None,
+                source_transaction_hash: Some(second.tx_hash.to_string()),
+                outcome: Some("success".to_owned()),
+                from_height: Some(1),
+                to_height: Some(2),
+                limit: Some(10),
+                scan_limit_blocks: Some(2),
+                include_reconstructed: Some(false),
+            },
+        )
+        .expect("later source-bound query");
+        assert_eq!(second_bound.completions.len(), 1);
+        assert_eq!(second_bound.completions[0].block_height, 2);
     }
 
     #[test]
@@ -72239,6 +72583,7 @@ pub(crate) mod tests_runtime_handlers {
             &TriggerCompletionQuery {
                 id: Some(sample.trigger_id.to_string()),
                 entrypoint_hash: None,
+                source_transaction_hash: None,
                 outcome: None,
                 from_height: None,
                 to_height: Some(4),
@@ -72257,6 +72602,7 @@ pub(crate) mod tests_runtime_handlers {
             &TriggerCompletionQuery {
                 id: Some(sample.trigger_id.to_string()),
                 entrypoint_hash: None,
+                source_transaction_hash: None,
                 outcome: None,
                 from_height: Some(1),
                 to_height: Some(4),
@@ -72374,7 +72720,7 @@ pub(crate) mod tests_runtime_handlers {
             .await
             .expect("body");
         let payload: PipelineTransactionStatusResponse =
-            norito::json::from_slice(&bytes).expect("json");
+            norito::decode_from_bytes(&bytes).expect("typed norito response");
 
         assert_eq!(payload.status.kind, "Applied");
         assert_eq!(payload.trigger_completions.len(), 1);
@@ -72383,6 +72729,10 @@ pub(crate) mod tests_runtime_handlers {
         assert_eq!(
             completion.trigger_execution_hash,
             sample.entrypoint_hash.to_string()
+        );
+        assert_eq!(
+            completion.source_transaction_hash.as_deref(),
+            Some(sample.tx_hash.to_string().as_str())
         );
     }
 
