@@ -24732,6 +24732,104 @@ impl LaneConsensusLifecycleSnapshot {
     }
 }
 
+/// Release expired governance bonds through one prepared numeric transfer.
+///
+/// A failed release deliberately leaves both the escrow balance and lock obligation intact so a
+/// later block can retry after the underlying account, balance, or policy problem is corrected.
+fn sweep_expired_governance_locks(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    now_height: u64,
+    min_bond_amount: &Quantity,
+    voting_asset_id: &AssetDefinitionId,
+    bond_escrow_account: &AccountId,
+) {
+    let referendum_ids: Vec<String> = state_transaction
+        .world
+        .governance_locks
+        .iter()
+        .map(|(referendum_id, _)| referendum_id.clone())
+        .collect();
+    let mut swept_in_block = false;
+
+    for referendum_id in referendum_ids {
+        let Some(mut locks) = state_transaction
+            .world
+            .governance_locks
+            .get(&referendum_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let mut released_owners = Vec::new();
+        for (owner, record) in &locks.locks {
+            if record.expiry_height >= now_height {
+                continue;
+            }
+
+            if !min_bond_amount.is_zero() {
+                if let Err(error) = state_transaction.world.account(owner) {
+                    warn!(
+                        %referendum_id,
+                        %owner,
+                        %error,
+                        "governance bond release retained because its owner account is unavailable"
+                    );
+                    continue;
+                }
+                let escrow_asset_id =
+                    AssetId::new(voting_asset_id.clone(), bond_escrow_account.clone());
+                if let Err(error) =
+                    crate::smartcontracts::isi::asset::isi::execute_native_authorized_numeric_asset_transfer(
+                        state_transaction,
+                        bond_escrow_account,
+                        escrow_asset_id,
+                        owner.clone(),
+                        record.amount.clone(),
+                    )
+                {
+                    warn!(
+                        %referendum_id,
+                        %owner,
+                        %error,
+                        "governance bond release failed atomically; retaining the lock obligation"
+                    );
+                    continue;
+                }
+            }
+
+            state_transaction.world.emit_events(Some(
+                iroha_data_model::events::data::governance::GovernanceEvent::LockUnlocked(
+                    iroha_data_model::events::data::governance::GovernanceLockUnlocked {
+                        referendum_id: referendum_id.clone(),
+                        owner: owner.clone(),
+                        amount: record.amount.clone(),
+                    },
+                ),
+            ));
+            released_owners.push(owner.clone());
+        }
+
+        if released_owners.is_empty() {
+            continue;
+        }
+        for owner in released_owners {
+            locks.locks.remove(&owner);
+        }
+        state_transaction
+            .world
+            .governance_locks
+            .insert(referendum_id, locks);
+        swept_in_block = true;
+    }
+
+    if swept_in_block {
+        *state_transaction
+            .world
+            .governance_last_unlock_sweep_height
+            .get_mut() = now_height;
+    }
+}
+
 impl State {
     /// Return the authenticated Sumeragi-v2 snapshot bootstrap trust root, if this state was
     /// restored from an explicitly authorized audited snapshot boundary.
@@ -28946,66 +29044,6 @@ impl State {
                     }
                 }
             }
-            // Sweep expired locks: unlock those with expiry_height < now_h
-            let lock_ids: Vec<String> = wtx
-                .governance_locks
-                .iter()
-                .map(|(rid, _)| rid.clone())
-                .collect();
-            let mut swept_in_block = false;
-            for rid in lock_ids {
-                if let Some(mut locks) = wtx.governance_locks.get(&rid).cloned() {
-                    // Collect owners to remove
-                    let mut to_remove: Vec<iroha_data_model::account::AccountId> = Vec::new();
-                    for (owner, rec) in &locks.locks {
-                        if rec.expiry_height < now_h {
-                            if !sb.gov.min_bond_amount.is_zero() {
-                                let def_id = sb.gov.voting_asset_id.clone();
-                                let owner_asset_id = iroha_data_model::asset::AssetId::new(
-                                    def_id.clone(),
-                                    owner.clone(),
-                                );
-                                let escrow_asset_id = iroha_data_model::asset::AssetId::new(
-                                    def_id,
-                                    sb.gov.bond_escrow_account.clone(),
-                                );
-                                let amount = rec.amount.clone();
-                                if let Err(err) =
-                                    wtx.withdraw_numeric_asset(&escrow_asset_id, &amount)
-                                {
-                                    warn!(%rid, owner=%owner, error=%err, "failed to withdraw governance bond from escrow");
-                                }
-                                if let Err(err) =
-                                    wtx.deposit_numeric_asset(&owner_asset_id, &amount)
-                                {
-                                    warn!(%rid, owner=%owner, error=%err, "failed to return governance bond to voter");
-                                }
-                            }
-                            // Emit unlock event
-                            wtx.emit_events(Some(
-                                iroha_data_model::events::data::governance::GovernanceEvent::LockUnlocked(
-                                    iroha_data_model::events::data::governance::GovernanceLockUnlocked {
-                                        referendum_id: rid.clone(),
-                                        owner: owner.clone(),
-                                        amount: rec.amount.clone(),
-                                    },
-                                ),
-                            ));
-                            to_remove.push(owner.clone());
-                        }
-                    }
-                    if !to_remove.is_empty() {
-                        for owner in to_remove {
-                            locks.locks.remove(&owner);
-                        }
-                        wtx.governance_locks.insert(rid.clone(), locks);
-                        swept_in_block = true;
-                    }
-                }
-            }
-            if swept_in_block {
-                *wtx.governance_last_unlock_sweep_height.get_mut() = now_h;
-            }
             update_governance_pipeline_slas(&mut wtx, now_h, &sb.gov);
             update_oracle_change_pipeline(&mut wtx, now_h, &sb.oracle.governance);
             crate::smartcontracts::ivm::active_runtime_abi_hash(&wtx, now_h).unwrap_or_else(
@@ -29016,6 +29054,20 @@ impl State {
                 },
             );
             wtx.apply();
+        }
+        {
+            let min_bond_amount = sb.gov.min_bond_amount.clone();
+            let voting_asset_id = sb.gov.voting_asset_id.clone();
+            let bond_escrow_account = sb.gov.bond_escrow_account.clone();
+            let mut state_transaction = sb.transaction();
+            sweep_expired_governance_locks(
+                &mut state_transaction,
+                now_h,
+                &min_bond_amount,
+                &voting_asset_id,
+                &bond_escrow_account,
+            );
+            state_transaction.apply();
         }
         {
             let pending_assets: Vec<_> = sb
@@ -117677,7 +117729,7 @@ seiyaku SequentialNfts {
     }
 
     #[test]
-    fn block_sweeps_expired_governance_locks_and_records_height() {
+    fn block_retains_expired_governance_lock_when_atomic_bond_release_fails() {
         let kura = Kura::blank_kura_for_testing();
         let query = LiveQueryStore::start_test();
         let state = State::new_for_testing(World::default(), kura, query);
@@ -117711,8 +117763,8 @@ seiyaku SequentialNfts {
 
         let recorded_height = *block.world.governance_last_unlock_sweep_height;
         assert_eq!(
-            recorded_height, 10,
-            "sweep height must match current block height"
+            recorded_height, 1,
+            "a failed release must not advance the successful sweep height"
         );
         let locks_after = block
             .world
@@ -117720,8 +117772,88 @@ seiyaku SequentialNfts {
             .get(&referendum_id)
             .expect("referendum entry should remain present");
         assert!(
-            locks_after.locks.is_empty(),
-            "expired locks must be removed during sweep"
+            locks_after.locks.contains_key(&voter),
+            "the on-chain obligation must remain retryable when escrow release fails"
+        );
+    }
+
+    #[test]
+    fn block_atomically_releases_expired_governance_bond_and_removes_obligation() {
+        let voting_asset_id: AssetDefinitionId =
+            iroha_config::parameters::defaults::governance::voting_asset_id()
+                .parse()
+                .expect("default voting asset id");
+        let bond_escrow_account =
+            iroha_config::parameters::defaults::governance::bond_escrow_account_id();
+        let governance_domain = DomainId::try_new("sora", "universal").expect("governance domain");
+        let world = World::with_assets(
+            [Domain::new(governance_domain).build(&ALICE_ID)],
+            [
+                Account::new(BOB_ID.clone()).build(&ALICE_ID),
+                Account::new(bond_escrow_account.clone()).build(&ALICE_ID),
+            ],
+            [AssetDefinition::numeric(voting_asset_id.clone()).build(&ALICE_ID)],
+            [Asset::new(
+                AssetId::new(voting_asset_id.clone(), bond_escrow_account.clone()),
+                Quantity::from(42_u32),
+            )],
+            [],
+        );
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let referendum_id = "0xfeedface".to_owned();
+        {
+            let mut world_block = state.world.block();
+            let mut locks = GovernanceLocksForReferendum::default();
+            locks.locks.insert(
+                BOB_ID.clone(),
+                GovernanceLockRecord {
+                    owner: BOB_ID.clone(),
+                    amount: Quantity::from(42_u32),
+                    slashed: Quantity::zero(),
+                    expiry_height: 5,
+                    direction: 0,
+                    duration_blocks: 0,
+                },
+            );
+            world_block
+                .governance_locks
+                .insert(referendum_id.clone(), locks);
+            *world_block.governance_last_unlock_sweep_height.get_mut() = 1;
+            world_block.commit();
+        }
+
+        let header = BlockHeader::new(nonzero!(10_u64), None, None, None, 0, 0);
+        let block = state.block(header);
+        assert_eq!(*block.world.governance_last_unlock_sweep_height, 10);
+        assert!(
+            block
+                .world
+                .governance_locks
+                .get(&referendum_id)
+                .expect("referendum lock container")
+                .locks
+                .is_empty(),
+            "a successful release must discharge the obligation"
+        );
+        assert!(
+            block
+                .world
+                .assets
+                .get(&AssetId::new(voting_asset_id.clone(), bond_escrow_account))
+                .is_none(),
+            "escrow source should be fully debited"
+        );
+        assert_eq!(
+            **block
+                .world
+                .assets
+                .get(&AssetId::new(voting_asset_id, BOB_ID.clone()))
+                .expect("released voter balance"),
+            Quantity::from(42_u32)
         );
     }
 

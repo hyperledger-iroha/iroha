@@ -17,7 +17,11 @@ use iroha_primitives::numeric::{Numeric, NumericSpec, Quantity, RoundingMode};
 
 use super::prelude::*;
 use crate::{
-    smartcontracts::isi::asset::isi::assert_numeric_spec_with,
+    smartcontracts::isi::asset::isi::{
+        NumericAssetTransferLeg, assert_numeric_spec_with,
+        ensure_exact_numeric_asset_debit_authorized,
+        execute_pre_authorized_numeric_asset_transfer_pair,
+    },
     state::{StateTransaction, WorldReadOnly},
 };
 
@@ -275,25 +279,54 @@ impl Execute for RepoIsi {
             .map_err(Error::from)?;
         assert_numeric_spec_with(collateral_leg.quantity().as_numeric(), collateral_spec)?;
 
-        let cash_source = AssetId::new(cash_def_id.clone(), counterparty.clone());
-        let cash_destination = AssetId::new(cash_def_id.clone(), initiator.clone());
-        state_transaction
-            .world
-            .withdraw_numeric_asset(&cash_source, cash_leg.quantity())?;
-        state_transaction
-            .world
-            .deposit_numeric_asset(&cash_destination, cash_leg.quantity())?;
-
         let collateral_holder_account = custodian.clone().unwrap_or_else(|| counterparty.clone());
-        let collateral_source = AssetId::new(collateral_def_id.clone(), initiator.clone());
-        let collateral_destination =
-            AssetId::new(collateral_def_id.clone(), collateral_holder_account.clone());
-        state_transaction
-            .world
-            .withdraw_numeric_asset(&collateral_source, collateral_leg.quantity())?;
-        state_transaction
-            .world
-            .deposit_numeric_asset(&collateral_destination, collateral_leg.quantity())?;
+        let cash_source =
+            state_transaction
+                .world
+                .resolve_asset_id_for_current_scope(&AssetId::new(
+                    cash_def_id.clone(),
+                    counterparty.clone(),
+                ))?;
+        let cash_destination =
+            AssetId::with_scope(cash_def_id, initiator.clone(), cash_source.scope().clone());
+        let collateral_source =
+            state_transaction
+                .world
+                .resolve_asset_id_for_current_scope(&AssetId::new(
+                    collateral_def_id.clone(),
+                    initiator.clone(),
+                ))?;
+        let collateral_destination = AssetId::with_scope(
+            collateral_def_id,
+            collateral_holder_account.clone(),
+            collateral_source.scope().clone(),
+        );
+        ensure_exact_numeric_asset_debit_authorized(
+            state_transaction,
+            authority,
+            &cash_source,
+            "repo cash leg",
+        )?;
+        ensure_exact_numeric_asset_debit_authorized(
+            state_transaction,
+            authority,
+            &collateral_source,
+            "repo collateral leg",
+        )?;
+        execute_pre_authorized_numeric_asset_transfer_pair(
+            state_transaction,
+            authority,
+            NumericAssetTransferLeg::new(
+                cash_source,
+                cash_destination,
+                cash_leg.quantity().clone(),
+            ),
+            NumericAssetTransferLeg::new(
+                collateral_source,
+                collateral_destination,
+                collateral_leg.quantity().clone(),
+            ),
+        )?;
 
         let agreement = RepoAgreement::new(
             agreement_id.clone(),
@@ -499,24 +532,58 @@ impl Execute for ReverseRepoIsi {
             }
         }
 
-        let cash_source = AssetId::new(cash_def_id.clone(), initiator.clone());
-        let cash_destination = AssetId::new(cash_def_id.clone(), counterparty.clone());
-        state_transaction
-            .world
-            .withdraw_numeric_asset(&cash_source, cash_leg.quantity())?;
-        state_transaction
-            .world
-            .deposit_numeric_asset(&cash_destination, cash_leg.quantity())?;
-
+        let cash_source =
+            state_transaction
+                .world
+                .resolve_asset_id_for_current_scope(&AssetId::new(
+                    cash_def_id.clone(),
+                    initiator.clone(),
+                ))?;
+        let cash_destination = AssetId::with_scope(
+            cash_def_id,
+            counterparty.clone(),
+            cash_source.scope().clone(),
+        );
         let collateral_source =
-            AssetId::new(collateral_def_id.clone(), collateral_holder_account.clone());
-        let collateral_destination = AssetId::new(collateral_def_id.clone(), initiator.clone());
-        state_transaction
-            .world
-            .withdraw_numeric_asset(&collateral_source, collateral_leg.quantity())?;
-        state_transaction
-            .world
-            .deposit_numeric_asset(&collateral_destination, collateral_leg.quantity())?;
+            state_transaction
+                .world
+                .resolve_asset_id_for_current_scope(&AssetId::new(
+                    collateral_def_id.clone(),
+                    collateral_holder_account.clone(),
+                ))?;
+        let collateral_destination = AssetId::with_scope(
+            collateral_def_id,
+            initiator.clone(),
+            collateral_source.scope().clone(),
+        );
+        ensure_exact_numeric_asset_debit_authorized(
+            state_transaction,
+            authority,
+            &cash_source,
+            "reverse repo cash leg",
+        )?;
+        if collateral_differs {
+            ensure_exact_numeric_asset_debit_authorized(
+                state_transaction,
+                authority,
+                &collateral_source,
+                "reverse repo substituted collateral leg",
+            )?;
+        }
+        execute_pre_authorized_numeric_asset_transfer_pair(
+            state_transaction,
+            authority,
+            NumericAssetTransferLeg::new(
+                cash_source,
+                cash_destination,
+                cash_leg.quantity().clone(),
+            ),
+            NumericAssetTransferLeg::new(
+                collateral_source,
+                collateral_destination,
+                collateral_leg.quantity().clone(),
+            ),
+        )?;
 
         state_transaction
             .world
@@ -880,12 +947,15 @@ mod tests {
         events::data::prelude::{
             AccountEvent, DataEvent, DomainEvent, RepoAccountEvent, RepoAccountRole,
         },
-        isi::{InstructionBox, repo::RepoInstructionBox},
+        isi::{InstructionBox, SetAssetTransferFreeze, repo::RepoInstructionBox},
+        permission::Permission,
         query::{dsl::CompoundPredicate, repo::prelude::FindRepoAgreements},
         repo::{RepoAgreement, RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
     };
+    use iroha_executor_data_model::permission::asset::CanTransferAsset;
     use iroha_primitives::numeric::{Numeric, Quantity};
     use iroha_test_samples::{ALICE_ID, BOB_ID};
+    use mv::storage::StorageReadOnly;
     use nonzero_ext::nonzero;
     use norito::json::{Map, Number, Value};
 
@@ -898,6 +968,19 @@ mod tests {
     fn checked_account_id() -> AccountId {
         let key_pair = KeyPair::try_random().expect("repo fixture key generation should succeed");
         AccountId::new(key_pair.public_key().clone())
+    }
+
+    fn grant_exact_repo_debit(world: &mut World, source: AssetId) {
+        let mut permissions = world
+            .account_permissions
+            .view()
+            .get(&*ALICE_ID)
+            .cloned()
+            .unwrap_or_default();
+        permissions.insert(Permission::from(CanTransferAsset { asset: source }));
+        world
+            .account_permissions
+            .insert(ALICE_ID.clone(), permissions);
     }
 
     #[test]
@@ -956,12 +1039,20 @@ mod tests {
             Quantity::from(1_500u32),
         );
 
-        let world = World::with_assets(
+        let mut world = World::with_assets(
             [domain],
             [alice_account, bob_account],
             [cash_def, collateral_def],
             [bob_cash, alice_collateral],
             [],
+        );
+        grant_exact_repo_debit(
+            &mut world,
+            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
+        );
+        grant_exact_repo_debit(
+            &mut world,
+            AssetId::new(collateral_def_id.clone(), BOB_ID.clone()),
         );
 
         let kura = Kura::blank_kura_for_testing();
@@ -1031,12 +1122,24 @@ mod tests {
             Quantity::from(2_000u32),
         );
 
-        let world = World::with_assets(
+        let mut world = World::with_assets(
             [domain],
             [alice_account, bob_account],
             [cash_def, collateral_def, alt_collateral_def],
             [bob_cash, alice_collateral, bob_alt_collateral],
             [],
+        );
+        grant_exact_repo_debit(
+            &mut world,
+            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
+        );
+        grant_exact_repo_debit(
+            &mut world,
+            AssetId::new(collateral_def_id.clone(), BOB_ID.clone()),
+        );
+        grant_exact_repo_debit(
+            &mut world,
+            AssetId::new(alt_collateral_def_id.clone(), BOB_ID.clone()),
         );
 
         let kura = Kura::blank_kura_for_testing();
@@ -1100,12 +1203,16 @@ mod tests {
             Quantity::from(1_500u32),
         );
 
-        let world = World::with_assets(
+        let mut world = World::with_assets(
             [domain],
             [alice_account, bob_account, custodian_account],
             [cash_def, collateral_def],
             [bob_cash, alice_collateral],
             [],
+        );
+        grant_exact_repo_debit(
+            &mut world,
+            AssetId::new(cash_def_id.clone(), BOB_ID.clone()),
         );
 
         let kura = Kura::blank_kura_for_testing();
@@ -1231,6 +1338,141 @@ mod tests {
 
         let view = state.view();
         assert!(view.world.repo_agreements().get(&agreement_id).is_some());
+    }
+
+    #[test]
+    fn repo_rejects_unsigned_counterparty_cash_debit_without_exact_permission() {
+        let (state, agreement_id, cash_definition, collateral_definition) = setup_state();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut state_transaction = block.transaction();
+        state_transaction
+            .world
+            .account_permissions
+            .remove(ALICE_ID.clone());
+
+        let cash_source = AssetId::new(cash_definition.clone(), BOB_ID.clone());
+        let collateral_source = AssetId::new(collateral_definition.clone(), ALICE_ID.clone());
+        let cash_before = state_transaction
+            .world
+            .assets
+            .get(&cash_source)
+            .expect("counterparty cash")
+            .as_ref()
+            .clone();
+        let collateral_before = state_transaction
+            .world
+            .assets
+            .get(&collateral_source)
+            .expect("initiator collateral")
+            .as_ref()
+            .clone();
+
+        let error = repo_setup_instruction(&agreement_id, &cash_definition, &collateral_definition)
+            .execute(&ALICE_ID, &mut state_transaction)
+            .expect_err("unsigned counterparty cash must not fund a repo");
+        assert!(
+            matches!(
+                error,
+                InstructionExecutionError::InvariantViolation(ref message)
+                    if message.contains("repo cash leg debit authorization requirement")
+                        && message.contains("CanTransferAsset")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&cash_source)
+                .expect("counterparty cash after rejection")
+                .as_ref(),
+            &cash_before
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&collateral_source)
+                .expect("initiator collateral after rejection")
+                .as_ref(),
+            &collateral_before
+        );
+        assert!(
+            state_transaction
+                .world
+                .repo_agreements
+                .get(&agreement_id)
+                .is_none(),
+            "a rejected repo must not create an agreement"
+        );
+    }
+
+    #[test]
+    fn repo_second_leg_policy_failure_leaves_cash_and_collateral_unchanged() {
+        let (state, agreement_id, cash_definition, collateral_definition) = setup_state();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut state_transaction = block.transaction();
+        SetAssetTransferFreeze::new(
+            ALICE_ID.clone(),
+            collateral_definition.clone(),
+            true,
+            Some("adversarial repo hold".to_owned()),
+        )
+        .execute(&ALICE_ID, &mut state_transaction)
+        .expect("asset owner may freeze the collateral source");
+
+        let cash_source = AssetId::new(cash_definition.clone(), BOB_ID.clone());
+        let collateral_source = AssetId::new(collateral_definition.clone(), ALICE_ID.clone());
+        let cash_before = state_transaction
+            .world
+            .assets
+            .get(&cash_source)
+            .expect("counterparty cash")
+            .as_ref()
+            .clone();
+        let collateral_before = state_transaction
+            .world
+            .assets
+            .get(&collateral_source)
+            .expect("initiator collateral")
+            .as_ref()
+            .clone();
+
+        let error = repo_setup_instruction(&agreement_id, &cash_definition, &collateral_definition)
+            .execute(&ALICE_ID, &mut state_transaction)
+            .expect_err("a frozen collateral leg must reject the complete repo pair");
+        assert!(
+            error.to_string().contains("frozen"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&cash_source)
+                .expect("counterparty cash after rejection")
+                .as_ref(),
+            &cash_before
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&collateral_source)
+                .expect("initiator collateral after rejection")
+                .as_ref(),
+            &collateral_before
+        );
+        assert!(
+            state_transaction
+                .world
+                .repo_agreements
+                .get(&agreement_id)
+                .is_none(),
+            "a rejected repo must not create an agreement"
+        );
     }
 
     #[test]
@@ -1542,6 +1784,17 @@ mod tests {
         let header = BlockHeader::new(nonzero!(2_u64), None, None, None, settlement_ms, 0);
         let mut block = state.block(header);
         let mut stx = block.transaction();
+        let recorded_custody_permission = Permission::from(CanTransferAsset {
+            asset: AssetId::new(collateral_def_id.clone(), BOB_ID.clone()),
+        });
+        assert!(
+            stx.world
+                .account_permissions
+                .get_mut(&ALICE_ID)
+                .expect("repo fixture transfer permissions")
+                .remove(&recorded_custody_permission),
+            "the exact-custody unwind test must not rely on a counterparty transfer permission"
+        );
         let cash_spec = stx
             .numeric_spec_for(&cash_def_id)
             .expect("cash spec for settlement");

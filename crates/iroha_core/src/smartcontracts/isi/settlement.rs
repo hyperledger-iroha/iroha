@@ -14,7 +14,6 @@ use iroha_data_model::{
         },
     },
     prelude::*,
-    query::error::FindError,
 };
 use iroha_executor_data_model::permission::settlement::{
     CanManageFxCorridors, CanSetFxCorridorPolicy, CanSettleFxCorridor,
@@ -26,10 +25,10 @@ use iroha_primitives::{
 
 use super::*;
 use crate::smartcontracts::isi::asset::isi::{
-    assert_numeric_spec_with, execute_native_fx_numeric_asset_pair,
+    NumericAssetTransferLeg, assert_numeric_spec_with, ensure_exact_numeric_asset_debit_authorized,
+    execute_native_fx_numeric_asset_pair, execute_pre_authorized_numeric_asset_transfer_pair,
     validate_native_fx_numeric_asset_pair,
 };
-use crate::smartcontracts::isi::error::MathError;
 #[cfg(feature = "telemetry")]
 use crate::sumeragi::status::SettlementOutcomeKind;
 
@@ -60,7 +59,9 @@ fn settlement_failure_reason(err: &Error) -> &'static str {
     match err {
         InstructionExecutionError::InvariantViolation(message) => {
             let msg = message.as_ref();
-            if msg.contains("non-zero") {
+            if msg.contains("SettlementAtomicity::AllOrNothing") {
+                "unsupported_policy"
+            } else if msg.contains("non-zero") {
                 "zero_quantity"
             } else if msg.contains("reciprocal") {
                 "counterparty_mismatch"
@@ -401,68 +402,6 @@ fn numeric_spec_for_leg(
         .map_err(Error::from)
 }
 
-fn apply_settlement_leg(
-    stx: &mut StateTransaction<'_, '_>,
-    leg: &SettlementLeg,
-    spec: NumericSpec,
-) -> Result<(), Error> {
-    assert_numeric_spec_with(leg.quantity().as_numeric(), spec)?;
-    let (withdraw, deposit) = resolve_settlement_leg_asset_ids(stx, leg)?;
-    withdraw_numeric_asset_exact(stx, &withdraw, leg.quantity())?;
-    deposit_numeric_asset_exact(stx, &deposit, leg.quantity())?;
-    Ok(())
-}
-
-fn rollback_settlement_leg(
-    stx: &mut StateTransaction<'_, '_>,
-    leg: &SettlementLeg,
-) -> Result<(), Error> {
-    let (source, destination) = resolve_settlement_leg_asset_ids(stx, leg)?;
-    withdraw_numeric_asset_exact(stx, &destination, leg.quantity())?;
-    deposit_numeric_asset_exact(stx, &source, leg.quantity())?;
-    Ok(())
-}
-
-fn withdraw_numeric_asset_exact(
-    stx: &mut StateTransaction<'_, '_>,
-    id: &AssetId,
-    amount: &Quantity,
-) -> Result<(), Error> {
-    let asset = stx
-        .world
-        .assets
-        .get_mut(id)
-        .ok_or_else(|| FindError::Asset(id.clone().into()))?;
-    let quantity: &mut Quantity = &mut *asset;
-    let candidate = quantity
-        .checked_sub(amount)
-        .map_err(|_| MathError::NotEnoughQuantity)?;
-    *quantity = candidate;
-    if (**asset).is_zero() {
-        assert!(stx.world.remove_asset_and_metadata(id).is_some());
-    }
-    Ok(())
-}
-
-fn deposit_numeric_asset_exact(
-    stx: &mut StateTransaction<'_, '_>,
-    id: &AssetId,
-    amount: &Quantity,
-) -> Result<(), Error> {
-    let is_nonzero = {
-        let dst = stx.world.asset_or_insert_exact(id, Quantity::zero())?;
-        let quantity: &mut Quantity = &mut *dst;
-        *quantity = quantity
-            .checked_add(amount)
-            .map_err(|_| MathError::Overflow)?;
-        !quantity.is_zero()
-    };
-    if is_nonzero {
-        stx.world.track_nonzero_asset_holder(id);
-    }
-    Ok(())
-}
-
 fn scoped_fx_leg_asset_ids(leg: &SettlementLeg, dataspace: DataSpaceId) -> (AssetId, AssetId) {
     let scope = AssetBalanceScope::Dataspace(dataspace);
     (
@@ -475,19 +414,13 @@ fn scoped_fx_leg_asset_ids(leg: &SettlementLeg, dataspace: DataSpaceId) -> (Asse
     )
 }
 
-fn enforce_atomicity(plan: SettlementPlan) {
-    match plan.atomicity() {
-        SettlementAtomicity::AllOrNothing
-        | SettlementAtomicity::CommitFirstLeg
-        | SettlementAtomicity::CommitSecondLeg => {}
+fn enforce_atomicity(plan: SettlementPlan) -> Result<(), Error> {
+    if plan.atomicity() != SettlementAtomicity::AllOrNothing {
+        return Err(InstructionExecutionError::InvariantViolation(
+            "settlement v1 requires SettlementAtomicity::AllOrNothing".into(),
+        ));
     }
-}
-
-fn log_atomicity_warning(stage: &str, rollback_err: &Error) {
-    iroha_logger::warn!(
-        error = %rollback_err,
-        "failed to rollback {stage} settlement leg after error"
-    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -548,36 +481,41 @@ fn pvp_committed(plan: SettlementPlan, outcome: &SettlementPairOutcome) -> (bool
 
 fn execute_settlement_pair(
     stx: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
     first: (&SettlementLeg, NumericSpec),
     second: (&SettlementLeg, NumericSpec),
     plan: SettlementPlan,
 ) -> Result<SettlementPairOutcome, SettlementPairError> {
-    enforce_atomicity(plan);
+    enforce_atomicity(plan)
+        .map_err(|err| SettlementPairError::new(SettlementPairOutcome::default(), err))?;
+    debug_assert!(
+        first.1.check(first.0.quantity().as_numeric()).is_ok(),
+        "first settlement leg must retain its validated numeric specification"
+    );
+    debug_assert!(
+        second.1.check(second.0.quantity().as_numeric()).is_ok(),
+        "second settlement leg must retain its validated numeric specification"
+    );
 
-    let mut outcome = SettlementPairOutcome::default();
+    let (first_source, first_destination) = resolve_settlement_leg_asset_ids(stx, first.0)
+        .map_err(|err| SettlementPairError::new(SettlementPairOutcome::default(), err))?;
+    let (second_source, second_destination) = resolve_settlement_leg_asset_ids(stx, second.0)
+        .map_err(|err| SettlementPairError::new(SettlementPairOutcome::default(), err))?;
+    let first =
+        NumericAssetTransferLeg::new(first_source, first_destination, first.0.quantity().clone());
+    let second = NumericAssetTransferLeg::new(
+        second_source,
+        second_destination,
+        second.0.quantity().clone(),
+    );
+    execute_pre_authorized_numeric_asset_transfer_pair(stx, authority, first, second)
+        .map_err(|err| SettlementPairError::new(SettlementPairOutcome::default(), err))?;
 
-    if let Err(err) = apply_settlement_leg(stx, first.0, first.1) {
-        return Err(SettlementPairError::new(outcome, err));
-    }
-    outcome.first_committed = true;
-
-    if let Err(err) = apply_settlement_leg(stx, second.0, second.1) {
-        match plan.atomicity() {
-            SettlementAtomicity::AllOrNothing | SettlementAtomicity::CommitSecondLeg => {
-                if let Err(rollback_err) = rollback_settlement_leg(stx, first.0) {
-                    log_atomicity_warning("first", &rollback_err);
-                } else {
-                    outcome.first_committed = false;
-                }
-            }
-            SettlementAtomicity::CommitFirstLeg => {
-                // nothing to roll back; first leg intentionally committed
-            }
-        }
-        return Err(SettlementPairError::new(outcome, err));
-    }
-    outcome.second_committed = true;
-    Ok(outcome)
+    Ok(SettlementPairOutcome {
+        first_committed: true,
+        second_committed: true,
+        fx_window_ms: None,
+    })
 }
 
 fn exact_fx_destination_amount(
@@ -611,6 +549,7 @@ fn validate_dvp_preconditions(
     payment_leg: &SettlementLeg,
     plan: SettlementPlan,
 ) -> Result<(NumericSpec, NumericSpec), Error> {
+    enforce_atomicity(plan)?;
     if delivery_leg.from() != authority {
         return Err(InstructionExecutionError::InvariantViolation(
             "DvP delivery leg must be authorised by the delivering account".into(),
@@ -629,9 +568,23 @@ fn validate_dvp_preconditions(
     let delivery_spec = numeric_spec_for_leg(stx, delivery_leg)?;
     let payment_spec = numeric_spec_for_leg(stx, payment_leg)?;
     assert_numeric_spec_with(delivery_leg.quantity().as_numeric(), delivery_spec)?;
+    assert_numeric_spec_with(payment_leg.quantity().as_numeric(), payment_spec)?;
     ensure_leg_funding(stx, delivery_leg)?;
     ensure_leg_funding(stx, payment_leg)?;
-    enforce_atomicity(plan);
+    let delivery_source = resolve_settlement_leg_source_asset_id(stx, delivery_leg)?;
+    let payment_source = resolve_settlement_leg_source_asset_id(stx, payment_leg)?;
+    ensure_exact_numeric_asset_debit_authorized(
+        stx,
+        authority,
+        &delivery_source,
+        "DvP delivery leg",
+    )?;
+    ensure_exact_numeric_asset_debit_authorized(
+        stx,
+        authority,
+        &payment_source,
+        "DvP payment leg",
+    )?;
 
     Ok((delivery_spec, payment_spec))
 }
@@ -643,6 +596,7 @@ fn validate_pvp_preconditions(
     counter_leg: &SettlementLeg,
     plan: SettlementPlan,
 ) -> Result<(NumericSpec, NumericSpec), Error> {
+    enforce_atomicity(plan)?;
     if primary_leg.from() != authority {
         return Err(InstructionExecutionError::InvariantViolation(
             "PvP primary leg must be authorised by the initiating account".into(),
@@ -664,7 +618,20 @@ fn validate_pvp_preconditions(
     assert_numeric_spec_with(counter_leg.quantity().as_numeric(), counter_spec)?;
     ensure_leg_funding(stx, primary_leg)?;
     ensure_leg_funding(stx, counter_leg)?;
-    enforce_atomicity(plan);
+    let primary_source = resolve_settlement_leg_source_asset_id(stx, primary_leg)?;
+    let counter_source = resolve_settlement_leg_source_asset_id(stx, counter_leg)?;
+    ensure_exact_numeric_asset_debit_authorized(
+        stx,
+        authority,
+        &primary_source,
+        "PvP primary leg",
+    )?;
+    ensure_exact_numeric_asset_debit_authorized(
+        stx,
+        authority,
+        &counter_source,
+        "PvP counter leg",
+    )?;
 
     Ok((primary_spec, counter_spec))
 }
@@ -1074,7 +1041,7 @@ impl Execute for DvpIsi {
             SettlementExecutionOrder::PaymentThenDelivery => (&delivery_leg, delivery_spec),
         };
 
-        match execute_settlement_pair(stx, first, second, plan) {
+        match execute_settlement_pair(stx, authority, first, second, plan) {
             Ok(outcome) => {
                 #[cfg(feature = "telemetry")]
                 {
@@ -1220,7 +1187,7 @@ impl Execute for PvpIsi {
             SettlementExecutionOrder::PaymentThenDelivery => (&primary_leg, primary_spec),
         };
 
-        match execute_settlement_pair(stx, first, second, plan) {
+        match execute_settlement_pair(stx, authority, first, second, plan) {
             Ok(outcome) => {
                 #[cfg(feature = "telemetry")]
                 {
@@ -1317,11 +1284,12 @@ mod tests {
         block::BlockHeader,
         common::Owned,
         domain::{Domain, DomainId},
-        isi::error::InstructionEvaluationError,
+        isi::error::MathError,
         metadata::Metadata,
         nexus::{DataSpaceCatalog, DataSpaceMetadata},
         sns::{NameControllerV1, NameRecordV1},
     };
+    use iroha_executor_data_model::permission::asset::CanTransferAsset;
     use iroha_primitives::numeric::{Numeric, NumericSpec, Quantity};
     use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID, SAMPLE_GENESIS_ACCOUNT_ID};
     use nonzero_ext::nonzero;
@@ -1349,15 +1317,29 @@ mod tests {
     }
 
     #[test]
-    fn enforce_atomicity_accepts_commit_variants() {
-        for atomicity in [
+    fn settlement_v1_rejects_partial_commit_atomicity() {
+        let all_or_nothing = SettlementPlan::new(
+            SettlementExecutionOrder::DeliveryThenPayment,
             SettlementAtomicity::AllOrNothing,
+        );
+        super::enforce_atomicity(all_or_nothing).expect("v1 atomic plan");
+
+        for atomicity in [
             SettlementAtomicity::CommitFirstLeg,
             SettlementAtomicity::CommitSecondLeg,
         ] {
             let plan =
                 SettlementPlan::new(SettlementExecutionOrder::DeliveryThenPayment, atomicity);
-            super::enforce_atomicity(plan);
+            let error = super::enforce_atomicity(plan)
+                .expect_err("partial-commit settlement modes must fail closed in v1");
+            assert!(
+                matches!(
+                    error,
+                    InstructionExecutionError::InvariantViolation(ref message)
+                        if message.contains("AllOrNothing")
+                ),
+                "unexpected error: {error:?}"
+            );
         }
     }
 
@@ -2086,18 +2068,70 @@ mod tests {
             payment_balance,
         );
 
-        let world = World::with_assets(
+        let mut world = World::with_assets(
             [domain],
             [alice, bob],
             [delivery_def, payment_def],
             [alice_delivery, bob_payment],
             [],
         );
+        world.account_permissions.insert(
+            ALICE_ID.clone(),
+            BTreeSet::from([Permission::from(CanTransferAsset {
+                asset: AssetId::new(payment_asset_id.clone(), BOB_ID.clone()),
+            })]),
+        );
 
         let kura = Kura::blank_kura_for_testing();
         let query = LiveQueryStore::start_test();
         let state = State::new(world, kura, query);
 
+        (state, delivery_asset_id, payment_asset_id)
+    }
+
+    fn settlement_state_with_dataspace_balances(
+        dataspace: DataSpaceId,
+        delivery_balance: Quantity,
+        payment_balance: Quantity,
+    ) -> (State, AssetDefinitionId, AssetDefinitionId) {
+        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
+        let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
+        let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+        let bob = Account::new(BOB_ID.clone()).build(&ALICE_ID);
+        let delivery_asset_id = AssetDefinitionId::new(domain_id.clone(), "bond".parse().unwrap());
+        let payment_asset_id = AssetDefinitionId::new(domain_id, "usd".parse().unwrap());
+        let delivery_def = AssetDefinition::numeric(delivery_asset_id.clone())
+            .with_balance_scope_policy(AssetBalancePolicy::DataspaceRestricted)
+            .build(&ALICE_ID);
+        let payment_def = AssetDefinition::numeric(payment_asset_id.clone())
+            .with_balance_scope_policy(AssetBalancePolicy::DataspaceRestricted)
+            .build(&ALICE_ID);
+        let scope = AssetBalanceScope::Dataspace(dataspace);
+        let alice_delivery_id =
+            AssetId::with_scope(delivery_asset_id.clone(), ALICE_ID.clone(), scope.clone());
+        let bob_payment_id =
+            AssetId::with_scope(payment_asset_id.clone(), BOB_ID.clone(), scope.clone());
+        let mut world = World::with_assets(
+            [domain],
+            [alice, bob],
+            [delivery_def, payment_def],
+            [
+                Asset::new(alice_delivery_id, delivery_balance),
+                Asset::new(bob_payment_id.clone(), payment_balance),
+            ],
+            [],
+        );
+        world.account_permissions.insert(
+            ALICE_ID.clone(),
+            BTreeSet::from([Permission::from(CanTransferAsset {
+                asset: bob_payment_id,
+            })]),
+        );
+        let state = State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
         (state, delivery_asset_id, payment_asset_id)
     }
 
@@ -2133,12 +2167,18 @@ mod tests {
             Quantity::from(2_u32),
         );
 
-        let world = World::with_assets(
+        let mut world = World::with_assets(
             [domain],
             [alice, bob],
             [delivery_def, payment_def],
             [alice_delivery, bob_payment],
             [],
+        );
+        world.account_permissions.insert(
+            ALICE_ID.clone(),
+            BTreeSet::from([Permission::from(CanTransferAsset {
+                asset: AssetId::new(payment_asset_id.clone(), BOB_ID.clone()),
+            })]),
         );
 
         let kura = Kura::blank_kura_for_testing();
@@ -2240,12 +2280,168 @@ mod tests {
     }
 
     #[test]
+    fn dvp_rejects_unsigned_counterparty_debit_without_exact_permission() {
+        let (state, delivery_definition, payment_definition) = settlement_state();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut state_transaction = block.transaction();
+        state_transaction
+            .world
+            .account_permissions
+            .remove(ALICE_ID.clone());
+
+        let delivery_source = AssetId::new(delivery_definition.clone(), ALICE_ID.clone());
+        let payment_source = AssetId::new(payment_definition.clone(), BOB_ID.clone());
+        let delivery_before = state_transaction
+            .world
+            .assets
+            .get(&delivery_source)
+            .expect("delivery source")
+            .as_ref()
+            .clone();
+        let payment_before = state_transaction
+            .world
+            .assets
+            .get(&payment_source)
+            .expect("payment source")
+            .as_ref()
+            .clone();
+
+        let error = DvpIsi {
+            settlement_id: "dvp_missing_counterparty_authority".parse().unwrap(),
+            delivery_leg: SettlementLeg::new(
+                delivery_definition,
+                Quantity::from(5_u32),
+                ALICE_ID.clone(),
+                BOB_ID.clone(),
+            ),
+            payment_leg: SettlementLeg::new(
+                payment_definition,
+                Quantity::from(500_u32),
+                BOB_ID.clone(),
+                ALICE_ID.clone(),
+            ),
+            plan: SettlementPlan::default(),
+            metadata: Metadata::default(),
+        }
+        .execute(&ALICE_ID, &mut state_transaction)
+        .expect_err("an unsigned counterparty debit must fail closed");
+
+        assert!(
+            matches!(
+                error,
+                InstructionExecutionError::InvariantViolation(ref message)
+                    if message.contains("debit authorization requirement")
+                        && message.contains("CanTransferAsset")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&delivery_source)
+                .expect("delivery source after rejection")
+                .as_ref(),
+            &delivery_before
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&payment_source)
+                .expect("payment source after rejection")
+                .as_ref(),
+            &payment_before
+        );
+    }
+
+    #[test]
+    fn dvp_second_leg_policy_failure_leaves_both_balances_unchanged() {
+        let (state, delivery_definition, payment_definition) = settlement_state();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut state_transaction = block.transaction();
+        SetAssetTransferFreeze::new(
+            BOB_ID.clone(),
+            payment_definition.clone(),
+            true,
+            Some("adversarial settlement hold".to_owned()),
+        )
+        .execute(&ALICE_ID, &mut state_transaction)
+        .expect("asset owner may freeze the payment source");
+
+        let delivery_source = AssetId::new(delivery_definition.clone(), ALICE_ID.clone());
+        let payment_source = AssetId::new(payment_definition.clone(), BOB_ID.clone());
+        let delivery_before = state_transaction
+            .world
+            .assets
+            .get(&delivery_source)
+            .expect("delivery source")
+            .as_ref()
+            .clone();
+        let payment_before = state_transaction
+            .world
+            .assets
+            .get(&payment_source)
+            .expect("payment source")
+            .as_ref()
+            .clone();
+
+        let error = DvpIsi {
+            settlement_id: "dvp_second_leg_frozen".parse().unwrap(),
+            delivery_leg: SettlementLeg::new(
+                delivery_definition,
+                Quantity::from(5_u32),
+                ALICE_ID.clone(),
+                BOB_ID.clone(),
+            ),
+            payment_leg: SettlementLeg::new(
+                payment_definition,
+                Quantity::from(500_u32),
+                BOB_ID.clone(),
+                ALICE_ID.clone(),
+            ),
+            plan: SettlementPlan::default(),
+            metadata: Metadata::default(),
+        }
+        .execute(&ALICE_ID, &mut state_transaction)
+        .expect_err("a frozen second source must reject the complete pair");
+        assert!(
+            error.to_string().contains("frozen"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&delivery_source)
+                .expect("delivery source after rejection")
+                .as_ref(),
+            &delivery_before
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&payment_source)
+                .expect("payment source after rejection")
+                .as_ref(),
+            &payment_before
+        );
+    }
+
+    #[test]
     fn dvp_persists_balances_after_commit_in_dataspace_context() {
-        let (state, delivery_def_id, payment_def_id) = settlement_state();
+        let dataspace = DataSpaceId::new(7);
+        let (state, delivery_def_id, payment_def_id) = settlement_state_with_dataspace_balances(
+            dataspace,
+            Quantity::from(10_u32),
+            Quantity::from(1_000_u32),
+        );
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut state_block = state.block(header);
         let mut stx = state_block.transaction();
-        let dataspace = DataSpaceId::new(7);
         stx.current_dataspace_id = Some(dataspace);
         stx.world.current_dataspace_id = Some(dataspace);
 
@@ -2278,10 +2474,13 @@ mod tests {
         let view = state.view();
         let world = view.world();
 
-        let alice_bond = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
-        let bob_bond = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
-        let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
+        let scope = AssetBalanceScope::Dataspace(dataspace);
+        let alice_bond =
+            AssetId::with_scope(delivery_def_id.clone(), ALICE_ID.clone(), scope.clone());
+        let bob_bond = AssetId::with_scope(delivery_def_id.clone(), BOB_ID.clone(), scope.clone());
+        let alice_cash =
+            AssetId::with_scope(payment_def_id.clone(), ALICE_ID.clone(), scope.clone());
+        let bob_cash = AssetId::with_scope(payment_def_id.clone(), BOB_ID.clone(), scope);
 
         assert!(
             world.asset(&alice_bond).is_err(),
@@ -2313,13 +2512,17 @@ mod tests {
 
     #[test]
     fn dvp_persists_partial_debits_after_commit() {
-        let (state, delivery_def_id, payment_def_id) =
-            settlement_state_with_balances(Quantity::from(100u32), Quantity::from(200u32));
+        let dataspace = DataSpaceId::new(7);
+        let (state, delivery_def_id, payment_def_id) = settlement_state_with_dataspace_balances(
+            dataspace,
+            Quantity::from(100_u32),
+            Quantity::from(200_u32),
+        );
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut state_block = state.block(header);
         let mut stx = state_block.transaction();
-        stx.current_dataspace_id = Some(DataSpaceId::new(7));
-        stx.world.current_dataspace_id = Some(DataSpaceId::new(7));
+        stx.current_dataspace_id = Some(dataspace);
+        stx.world.current_dataspace_id = Some(dataspace);
 
         DvpIsi {
             settlement_id: "dvp_partial_commit".parse().unwrap(),
@@ -2350,10 +2553,13 @@ mod tests {
         let view = state.view();
         let world = view.world();
 
-        let alice_bond = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
-        let bob_bond = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
-        let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
+        let scope = AssetBalanceScope::Dataspace(dataspace);
+        let alice_bond =
+            AssetId::with_scope(delivery_def_id.clone(), ALICE_ID.clone(), scope.clone());
+        let bob_bond = AssetId::with_scope(delivery_def_id.clone(), BOB_ID.clone(), scope.clone());
+        let alice_cash =
+            AssetId::with_scope(payment_def_id.clone(), ALICE_ID.clone(), scope.clone());
+        let bob_cash = AssetId::with_scope(payment_def_id.clone(), BOB_ID.clone(), scope);
 
         assert_eq!(
             world
@@ -2394,7 +2600,7 @@ mod tests {
     }
 
     #[test]
-    fn dvp_uses_scoped_source_buckets_for_cross_dataspace_legs() {
+    fn dvp_rejects_cross_dataspace_legs_without_universal_coordination() {
         let ds1 = DataSpaceId::new(7);
         let ds2 = DataSpaceId::new(11);
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -2441,12 +2647,22 @@ mod tests {
             Quantity::from(1_000_u32),
         );
 
-        let world = World::with_assets(
+        let mut world = World::with_assets(
             [domain],
             [alice, bob],
             [delivery_def, payment_def],
             [alice_delivery, bob_payment],
             [],
+        );
+        world.account_permissions.insert(
+            ALICE_ID.clone(),
+            BTreeSet::from([Permission::from(CanTransferAsset {
+                asset: AssetId::with_scope(
+                    payment_def_id.clone(),
+                    BOB_ID.clone(),
+                    AssetBalanceScope::Dataspace(ds2),
+                ),
+            })]),
         );
         let kura = Kura::blank_kura_for_testing();
         let query = LiveQueryStore::start_test();
@@ -2458,7 +2674,7 @@ mod tests {
         stx.current_dataspace_id = Some(ds1);
         stx.world.current_dataspace_id = Some(ds1);
 
-        DvpIsi {
+        let error = DvpIsi {
             settlement_id: "dvp_cross_scope".parse().unwrap(),
             delivery_leg: SettlementLeg::new(
                 delivery_def_id.clone(),
@@ -2479,7 +2695,11 @@ mod tests {
             metadata: Metadata::default(),
         }
         .execute(&ALICE_ID, &mut stx)
-        .expect("cross-dataspace DvP should resolve each leg against its source bucket");
+        .expect_err("single-dataspace execution must not debit a second dataspace");
+        assert!(
+            error.to_string().contains("scope must match"),
+            "unexpected error: {error:?}"
+        );
 
         let alice_delivery_ds1 = AssetId::with_scope(
             delivery_def_id.clone(),
@@ -2502,36 +2722,36 @@ mod tests {
             iroha_data_model::asset::AssetBalanceScope::Dataspace(ds2),
         );
 
-        assert!(
-            stx.world.asset(&alice_delivery_ds1).is_err(),
-            "delivery source bucket should be debited in its original dataspace"
-        );
         assert_eq!(
             stx.world
-                .asset(&bob_delivery_ds1)
-                .expect("delivery destination bucket")
+                .asset(&alice_delivery_ds1)
+                .expect("delivery source bucket")
                 .value()
                 .as_ref()
                 .clone(),
             Quantity::from(10_u32),
         );
+        assert!(
+            stx.world.asset(&bob_delivery_ds1).is_err(),
+            "delivery destination must remain empty"
+        );
         assert_eq!(
             stx.world
-                .asset(&alice_payment_ds2)
-                .expect("payment destination bucket")
+                .asset(&bob_payment_ds2)
+                .expect("payment source bucket")
                 .value()
                 .as_ref()
                 .clone(),
             Quantity::from(1_000_u32),
         );
         assert!(
-            stx.world.asset(&bob_payment_ds2).is_err(),
-            "payment source bucket should be debited in its original dataspace"
+            stx.world.asset(&alice_payment_ds2).is_err(),
+            "payment destination must remain empty"
         );
     }
 
     #[test]
-    fn dvp_commit_first_keeps_delivery_on_payment_spec_error() {
+    fn dvp_commit_first_mode_is_rejected_without_mutation() {
         let (state, delivery_def_id, payment_def_id) =
             settlement_state_with_payment_spec(NumericSpec::fractional(2));
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
@@ -2563,29 +2783,30 @@ mod tests {
 
         let err = instruction
             .execute(&ALICE_ID, &mut stx)
-            .expect_err("scale violation should fail payment leg");
+            .expect_err("partial-commit mode must be rejected before either leg");
         assert!(
             matches!(
                 err,
-                InstructionExecutionError::Evaluate(InstructionEvaluationError::Type(_))
+                InstructionExecutionError::InvariantViolation(ref message)
+                    if message.contains("AllOrNothing")
             ),
             "unexpected error: {err:?}"
         );
 
         let alice_delivery = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
         let bob_delivery = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        assert!(
-            stx.world.assets.get(&alice_delivery).is_none(),
-            "delivery leg should remain debited from seller"
-        );
         assert_eq!(
             **stx
                 .world
                 .assets
-                .get(&bob_delivery)
-                .expect("buyer delivery balance"),
+                .get(&alice_delivery)
+                .expect("seller delivery balance"),
             Quantity::from(5_u32),
-            "buyer should retain delivered asset"
+            "seller delivery balance must remain unchanged"
+        );
+        assert!(
+            stx.world.assets.get(&bob_delivery).is_none(),
+            "buyer must not receive the delivery leg"
         );
 
         let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
@@ -2608,7 +2829,9 @@ mod tests {
             .expect("ledger entry recorded");
         let entry = ledger.entries.last().expect("latest settlement entry");
         match &entry.outcome {
-            SettlementOutcomeRecord::Failure(failure) => assert_eq!(&failure.reason, "type_error"),
+            SettlementOutcomeRecord::Failure(failure) => {
+                assert_eq!(&failure.reason, "unsupported_policy");
+            }
             other => panic!("expected failure outcome, found {other:?}"),
         }
         assert_eq!(entry.kind, SettlementKind::Dvp);
@@ -2620,7 +2843,7 @@ mod tests {
                 .map(|leg| (leg.role, leg.committed))
                 .collect::<Vec<_>>(),
             vec![
-                (SettlementLegRole::Delivery, true),
+                (SettlementLegRole::Delivery, false),
                 (SettlementLegRole::Payment, false)
             ]
         );
@@ -2628,7 +2851,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn dvp_commit_second_rolls_back_on_payment_spec_error() {
+    fn dvp_commit_second_mode_is_rejected_without_mutation() {
         let (state, delivery_def_id, payment_def_id) =
             settlement_state_with_payment_spec(NumericSpec::fractional(2));
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
@@ -2685,11 +2908,12 @@ mod tests {
 
         let err = instruction
             .execute(&ALICE_ID, &mut stx)
-            .expect_err("scale violation should fail payment leg");
+            .expect_err("partial-commit mode must be rejected before either leg");
         assert!(
             matches!(
                 err,
-                InstructionExecutionError::Evaluate(InstructionEvaluationError::Type(_))
+                InstructionExecutionError::InvariantViolation(ref message)
+                    if message.contains("AllOrNothing")
             ),
             "unexpected error: {err:?}"
         );
@@ -2735,7 +2959,9 @@ mod tests {
             .expect("ledger entry recorded");
         let entry = ledger.entries.last().expect("latest settlement entry");
         match &entry.outcome {
-            SettlementOutcomeRecord::Failure(failure) => assert_eq!(&failure.reason, "type_error"),
+            SettlementOutcomeRecord::Failure(failure) => {
+                assert_eq!(&failure.reason, "unsupported_policy");
+            }
             other => panic!("expected failure outcome, found {other:?}"),
         }
         assert_eq!(
@@ -2948,6 +3174,84 @@ mod tests {
                 .get(&bob_counter)
                 .expect("counterparty residual balance"),
             Quantity::from(900_u32)
+        );
+    }
+
+    #[test]
+    fn pvp_rejects_counter_leg_permission_for_the_wrong_asset() {
+        let (state, primary_definition, counter_definition) = settlement_state();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut state_transaction = block.transaction();
+        state_transaction.world.account_permissions.insert(
+            ALICE_ID.clone(),
+            BTreeSet::from([Permission::from(CanTransferAsset {
+                asset: AssetId::new(primary_definition.clone(), BOB_ID.clone()),
+            })]),
+        );
+
+        let primary_source = AssetId::new(primary_definition.clone(), ALICE_ID.clone());
+        let counter_source = AssetId::new(counter_definition.clone(), BOB_ID.clone());
+        let primary_before = state_transaction
+            .world
+            .assets
+            .get(&primary_source)
+            .expect("primary source")
+            .as_ref()
+            .clone();
+        let counter_before = state_transaction
+            .world
+            .assets
+            .get(&counter_source)
+            .expect("counter source")
+            .as_ref()
+            .clone();
+
+        let error = PvpIsi {
+            settlement_id: "pvp_wrong_counter_permission".parse().unwrap(),
+            primary_leg: SettlementLeg::new(
+                primary_definition,
+                Quantity::from(5_u32),
+                ALICE_ID.clone(),
+                BOB_ID.clone(),
+            ),
+            counter_leg: SettlementLeg::new(
+                counter_definition,
+                Quantity::from(500_u32),
+                BOB_ID.clone(),
+                ALICE_ID.clone(),
+            ),
+            plan: SettlementPlan::default(),
+            metadata: Metadata::default(),
+        }
+        .execute(&ALICE_ID, &mut state_transaction)
+        .expect_err("a permission for a different exact asset must not authorize the counter leg");
+
+        assert!(
+            matches!(
+                error,
+                InstructionExecutionError::InvariantViolation(ref message)
+                    if message.contains("PvP counter leg debit authorization requirement")
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&primary_source)
+                .expect("primary source after rejection")
+                .as_ref(),
+            &primary_before
+        );
+        assert_eq!(
+            state_transaction
+                .world
+                .assets
+                .get(&counter_source)
+                .expect("counter source after rejection")
+                .as_ref(),
+            &counter_before
         );
     }
 
@@ -3181,19 +3485,6 @@ mod tests {
 
         super::admission_validate_pvp(&ALICE_ID, &mut stx, &instruction)
             .expect("admission guard should allow funded FX settlements");
-    }
-
-    #[test]
-    fn enforce_atomicity_accepts_commit_variants_for_pvp() {
-        for atomicity in [
-            SettlementAtomicity::AllOrNothing,
-            SettlementAtomicity::CommitFirstLeg,
-            SettlementAtomicity::CommitSecondLeg,
-        ] {
-            let plan =
-                SettlementPlan::new(SettlementExecutionOrder::DeliveryThenPayment, atomicity);
-            super::enforce_atomicity(plan);
-        }
     }
 
     #[test]

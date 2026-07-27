@@ -35,12 +35,12 @@ pub mod isi {
             MetadataChanged,
         },
         isi::{
-            RemoveAssetKeyValue, SetAssetHoldingLimit, SetAssetKeyValue,
-            SetAssetTransferBlacklist, SetAssetTransferControl, SetAssetTransferFreeze,
-            error::MintabilityError,
+            RemoveAssetKeyValue, SetAssetHoldingLimit, SetAssetKeyValue, SetAssetTransferBlacklist,
+            SetAssetTransferControl, SetAssetTransferFreeze, error::MintabilityError,
         },
         nexus::{CapabilityRequest, DataSpaceCatalog, DataSpaceId, ManifestVerdict},
     };
+    use iroha_executor_data_model::permission::asset::CanTransferAsset;
     use iroha_primitives::numeric::NumericSpec;
     use iroha_primitives::{
         json::Json,
@@ -211,7 +211,9 @@ pub mod isi {
                 .get(&resolved_id)
                 .map(|value| value.as_ref().clone())
                 .unwrap_or_else(Quantity::zero);
-            let candidate = current.checked_add(amount).map_err(|_| MathError::Overflow)?;
+            let candidate = current
+                .checked_add(amount)
+                .map_err(|_| MathError::Overflow)?;
             self.ensure_numeric_asset_holding_limit(&resolved_id, &candidate)?;
             let is_nonzero = {
                 let dst = self.asset_or_insert(&resolved_id, Quantity::zero())?;
@@ -1230,6 +1232,75 @@ pub mod isi {
         Ok(())
     }
 
+    /// Require independent on-chain authority for one exact numeric-asset debit source.
+    ///
+    /// The signed transaction authority may debit its own balance. A different source owner must
+    /// have granted that authority the exact [`CanTransferAsset`] permission for the fully scoped
+    /// source asset. Definition-wide transfer permissions are deliberately insufficient for
+    /// atomic settlement because they are not bound to the exact balance being debited.
+    pub(crate) fn ensure_exact_numeric_asset_debit_authorized(
+        state_transaction: &StateTransaction<'_, '_>,
+        authority: &AccountId,
+        source_id: &AssetId,
+        operation: &str,
+    ) -> Result<(), Error> {
+        if source_id.account() == authority {
+            return Ok(());
+        }
+
+        let required: Permission = CanTransferAsset {
+            asset: source_id.clone(),
+        }
+        .into();
+        let has_exact_permission = state_transaction
+            .world
+            .account_permissions_iter(authority)
+            .is_ok_and(|permissions| permissions.into_iter().any(|actual| actual == &required))
+            || state_transaction
+                .world
+                .account_roles_iter(authority)
+                .any(|role_id| {
+                    state_transaction
+                        .world
+                        .roles
+                        .get(role_id)
+                        .is_some_and(|role| role.permissions().any(|actual| actual == &required))
+                });
+        if has_exact_permission {
+            return Ok(());
+        }
+
+        Err(InstructionExecutionError::InvariantViolation(
+            format!(
+                "{operation} debit authorization requirement: transaction authority {authority} must either own exact source asset {source_id} or hold its exact CanTransferAsset permission"
+            )
+            .into(),
+        )
+        .into())
+    }
+
+    /// One fully specified leg of a prepared numeric-asset transfer pair.
+    #[derive(Debug)]
+    pub(crate) struct NumericAssetTransferLeg {
+        /// Exact source balance, including its resolved balance scope.
+        pub source_id: AssetId,
+        /// Exact destination balance, using the same balance scope as the source.
+        pub destination_id: AssetId,
+        /// Exact quantity transferred.
+        pub amount: Quantity,
+    }
+
+    impl NumericAssetTransferLeg {
+        /// Construct a fully specified numeric-asset transfer leg.
+        pub(crate) fn new(source_id: AssetId, destination_id: AssetId, amount: Quantity) -> Self {
+            Self {
+                source_id,
+                destination_id,
+                amount,
+            }
+        }
+    }
+
     struct PreparedNumericTransferPlan {
         source_id: AssetId,
         destination_id: AssetId,
@@ -1385,6 +1456,75 @@ pub mod isi {
                 delta: self.prechecked_delta,
             })
         }
+    }
+
+    /// Execute two independently authorized numeric transfers as one prepared pair.
+    ///
+    /// Callers must establish the authorization for every debit source before invoking this
+    /// helper. Both legs pass through the ordinary routing, transfer-control, holding-limit, and
+    /// asset-policy pipeline and are fully prepared before either balance changes. Distinct asset
+    /// definitions make the two exact balance deltas independent after preparation.
+    pub(crate) fn execute_pre_authorized_numeric_asset_transfer_pair(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        submitting_authority: &AccountId,
+        first: NumericAssetTransferLeg,
+        second: NumericAssetTransferLeg,
+    ) -> Result<(), Error> {
+        if first.source_id.definition() == second.source_id.definition() {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "atomic numeric transfer pair requires distinct asset definitions".into(),
+            )
+            .into());
+        }
+
+        let first = PreparedNumericTransferPlan::prepare_user(
+            state_transaction,
+            submitting_authority,
+            first.source_id,
+            first.destination_id,
+            first.amount,
+        )?;
+        let second = PreparedNumericTransferPlan::prepare_user(
+            state_transaction,
+            submitting_authority,
+            second.source_id,
+            second.destination_id,
+            second.amount,
+        )?;
+
+        let first = first.apply(state_transaction)?;
+        let second = second.apply(state_transaction)?;
+
+        #[allow(clippy::float_arithmetic)]
+        #[cfg(feature = "telemetry")]
+        {
+            state_transaction
+                .telemetry
+                .observe_tx_amount(first.amount.as_numeric().clone().to_f64_lossy());
+            state_transaction
+                .telemetry
+                .observe_tx_amount(second.amount.as_numeric().clone().to_f64_lossy());
+        }
+
+        state_transaction.world.emit_events([
+            AssetEvent::Removed(AssetChanged {
+                asset: first.source_id,
+                amount: first.amount.clone(),
+            }),
+            AssetEvent::Added(AssetChanged {
+                asset: first.destination_id,
+                amount: first.amount,
+            }),
+            AssetEvent::Removed(AssetChanged {
+                asset: second.source_id,
+                amount: second.amount.clone(),
+            }),
+            AssetEvent::Added(AssetChanged {
+                asset: second.destination_id,
+                amount: second.amount,
+            }),
+        ]);
+        Ok(())
     }
 
     struct PreparedNativeFxTransferPair {
@@ -2477,20 +2617,22 @@ pub mod isi {
                         amount,
                     }),
                 ]);
-                state_transaction.world.emit_events(Some(
-                    AssetEvent::BatchTransferOutcome(AssetBatchTransferOutcome {
-                        leg_index: u32::try_from(index).map_err(|_| {
-                            InstructionExecutionError::InvariantViolation(
-                                "transfer asset batch contains too many legs".into(),
-                            )
-                        })?,
-                        leg_id: entry.leg_id().clone(),
-                        asset: source_id,
-                        destination: entry.to().clone(),
-                        amount: entry.amount().clone(),
-                        status: AssetBatchTransferLegStatus::Applied,
-                    }),
-                ));
+                state_transaction
+                    .world
+                    .emit_events(Some(AssetEvent::BatchTransferOutcome(
+                        AssetBatchTransferOutcome {
+                            leg_index: u32::try_from(index).map_err(|_| {
+                                InstructionExecutionError::InvariantViolation(
+                                    "transfer asset batch contains too many legs".into(),
+                                )
+                            })?,
+                            leg_id: entry.leg_id().clone(),
+                            asset: source_id,
+                            destination: entry.to().clone(),
+                            amount: entry.amount().clone(),
+                            status: AssetBatchTransferLegStatus::Applied,
+                        },
+                    )));
             }
             state_transaction.record_transfer_transcripts(authority, deltas)?;
             Ok(())
@@ -4757,8 +4899,7 @@ pub mod query {
         fn holding_limit_applies_to_every_numeric_credit_path() {
             let (state, asset_definition_id, source_asset_id) =
                 build_asset_transfer_control_test_state(10);
-            let destination_asset_id =
-                AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
+            let destination_asset_id = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
             let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
             let mut block = state.block(header);
             let mut stx = block.transaction();
@@ -6312,8 +6453,7 @@ pub mod query {
                 DomainId::try_new("wonderland", "universal").expect("domain id");
             let asset_definition_id =
                 AssetDefinitionId::new(domain_id.clone(), "rose".parse().expect("asset name"));
-            let source_asset_id =
-                AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
+            let source_asset_id = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
             let world = World::with_assets(
                 [Domain::new(domain_id).build(&ALICE_ID)],
                 [
@@ -6376,10 +6516,7 @@ pub mod query {
             );
             assert_eq!(
                 stx.world
-                    .asset(&AssetId::new(
-                        asset_definition_id.clone(),
-                        BOB_ID.clone()
-                    ))
+                    .asset(&AssetId::new(asset_definition_id.clone(), BOB_ID.clone()))
                     .expect("first passing leg credits destination")
                     .value()
                     .clone()

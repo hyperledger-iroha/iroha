@@ -2,7 +2,7 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 #![allow(clippy::unwrap_used)]
 
-use std::str::FromStr as _;
+use std::{collections::BTreeSet, str::FromStr as _};
 
 use iroha_core::{
     kura::Kura,
@@ -21,15 +21,17 @@ use iroha_data_model::{
     domain::{Domain, DomainId},
     isi::{
         InstructionBox,
-        error::{InstructionEvaluationError, InstructionExecutionError, TypeError},
+        error::InstructionExecutionError,
         settlement::{
             DvpIsi, PvpIsi, SettlementAtomicity, SettlementExecutionOrder, SettlementLeg,
             SettlementPlan,
         },
     },
     metadata::Metadata,
+    permission::Permission,
     prelude::{AccountId, NumericSpec, Quantity, ValidationFail},
 };
+use iroha_executor_data_model::permission::asset::CanTransferAsset;
 use iroha_test_samples::{ALICE_ID, BOB_ID};
 use mv::storage::StorageReadOnly;
 use nonzero_ext::nonzero;
@@ -62,12 +64,18 @@ fn settlement_state() -> (State, AssetDefinitionId, AssetDefinitionId) {
         Quantity::from(1_000u32),
     );
 
-    let world = World::with_assets(
+    let mut world = World::with_assets(
         [domain],
         [alice, bob],
         [delivery_def, payment_def],
         [alice_delivery, bob_payment],
         [],
+    );
+    world.account_permissions_mut_for_testing().insert(
+        ALICE_ID.clone(),
+        BTreeSet::from([Permission::from(CanTransferAsset {
+            asset: AssetId::new(payment_def_id.clone(), BOB_ID.clone()),
+        })]),
     );
 
     let kura = Kura::blank_kura_for_testing();
@@ -108,12 +116,18 @@ fn settlement_state_with_payment_spec(
         Quantity::from(2u32),
     );
 
-    let world = World::with_assets(
+    let mut world = World::with_assets(
         [domain],
         [alice, bob],
         [delivery_def, payment_def],
         [alice_delivery, bob_payment],
         [],
+    );
+    world.account_permissions_mut_for_testing().insert(
+        ALICE_ID.clone(),
+        BTreeSet::from([Permission::from(CanTransferAsset {
+            asset: AssetId::new(payment_def_id.clone(), BOB_ID.clone()),
+        })]),
     );
 
     let kura = Kura::blank_kura_for_testing();
@@ -238,7 +252,68 @@ fn pvp_overlay_executes_when_funded() {
 }
 
 #[test]
-fn dvp_overlay_commit_first_keeps_delivery_on_payment_failure() {
+fn dvp_overlay_rejects_unsigned_counterparty_debit_without_exact_permission() {
+    let (state, delivery_def_id, payment_def_id) = settlement_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+    let mut block = state.block(header);
+    let mut stx = block.transaction();
+    let permission = Permission::from(CanTransferAsset {
+        asset: AssetId::new(payment_def_id.clone(), BOB_ID.clone()),
+    });
+    assert!(
+        stx.world.remove_account_permission(&ALICE_ID, &permission),
+        "fixture must remove the exact counterparty debit permission"
+    );
+
+    let instruction = DvpIsi {
+        settlement_id: "dvp_overlay_unsigned_counterparty".parse().unwrap(),
+        delivery_leg: SettlementLeg::new(
+            delivery_def_id.clone(),
+            Quantity::from(10_u32),
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+        ),
+        payment_leg: SettlementLeg::new(
+            payment_def_id.clone(),
+            Quantity::from(1_000_u32),
+            BOB_ID.clone(),
+            ALICE_ID.clone(),
+        ),
+        plan: SettlementPlan::default(),
+        metadata: Metadata::default(),
+    };
+
+    let err = apply_overlay(&mut stx, &ALICE_ID, vec![InstructionBox::from(instruction)])
+        .expect_err("counterparty debit without exact permission must fail admission");
+    match err {
+        ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
+            message,
+        )) if message.contains("debit authorization requirement")
+            && message.contains("CanTransferAsset") => {}
+        ValidationFail::InstructionFailed(exec_err) => panic!("unexpected error: {exec_err:?}"),
+        other => panic!("unexpected validation error: {other:?}"),
+    }
+
+    assert_eq!(
+        asset_balance(&stx, &delivery_def_id, &ALICE_ID),
+        Quantity::from(10_u32)
+    );
+    assert_eq!(
+        asset_balance(&stx, &payment_def_id, &BOB_ID),
+        Quantity::from(1_000_u32)
+    );
+    assert_eq!(
+        asset_balance(&stx, &delivery_def_id, &BOB_ID),
+        Quantity::zero()
+    );
+    assert_eq!(
+        asset_balance(&stx, &payment_def_id, &ALICE_ID),
+        Quantity::zero()
+    );
+}
+
+#[test]
+fn dvp_overlay_rejects_commit_first_before_balance_mutation() {
     let (state, delivery_def_id, payment_def_id) =
         settlement_state_with_payment_spec(NumericSpec::fractional(2));
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
@@ -267,11 +342,11 @@ fn dvp_overlay_commit_first_keeps_delivery_on_payment_failure() {
     };
 
     let err = apply_overlay(&mut stx, &ALICE_ID, vec![InstructionBox::from(instruction)])
-        .expect_err("scale violation should fail payment leg");
+        .expect_err("partial-commit mode must fail admission");
     match err {
-        ValidationFail::InstructionFailed(InstructionExecutionError::Evaluate(
-            InstructionEvaluationError::Type(TypeError::AssetNumericSpec(_)),
-        )) => {}
+        ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
+            message,
+        )) if message.contains("AllOrNothing") => {}
         ValidationFail::InstructionFailed(exec_err) => panic!("unexpected error: {exec_err:?}"),
         other => panic!("unexpected validation error: {other:?}"),
     }
@@ -281,17 +356,14 @@ fn dvp_overlay_commit_first_keeps_delivery_on_payment_failure() {
     let alice_cash = asset_balance(&stx, &payment_def_id, &ALICE_ID);
     let bob_cash = asset_balance(&stx, &payment_def_id, &BOB_ID);
 
-    assert!(
-        alice_delivery.is_zero(),
-        "seller delivery leg should remain debited"
-    );
-    assert_eq!(bob_delivery, Quantity::from(5u32));
+    assert_eq!(alice_delivery, Quantity::from(5u32));
+    assert_eq!(bob_delivery, Quantity::zero());
     assert_eq!(alice_cash, Quantity::zero());
     assert_eq!(bob_cash, Quantity::from(2u32));
 }
 
 #[test]
-fn dvp_overlay_commit_second_rolls_back_on_payment_failure() {
+fn dvp_overlay_rejects_commit_second_before_balance_mutation() {
     let (state, delivery_def_id, payment_def_id) =
         settlement_state_with_payment_spec(NumericSpec::fractional(2));
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
@@ -324,11 +396,11 @@ fn dvp_overlay_commit_second_rolls_back_on_payment_failure() {
     };
 
     let err = apply_overlay(&mut stx, &ALICE_ID, vec![InstructionBox::from(instruction)])
-        .expect_err("scale violation should fail payment leg");
+        .expect_err("partial-commit mode must fail admission");
     match err {
-        ValidationFail::InstructionFailed(InstructionExecutionError::Evaluate(
-            InstructionEvaluationError::Type(TypeError::AssetNumericSpec(_)),
-        )) => {}
+        ValidationFail::InstructionFailed(InstructionExecutionError::InvariantViolation(
+            message,
+        )) if message.contains("AllOrNothing") => {}
         ValidationFail::InstructionFailed(exec_err) => panic!("unexpected error: {exec_err:?}"),
         other => panic!("unexpected validation error: {other:?}"),
     }
