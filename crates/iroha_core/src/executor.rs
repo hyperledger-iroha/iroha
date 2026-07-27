@@ -17601,6 +17601,203 @@ mod tests {
     }
 
     #[test]
+    fn contract_transfer_mandate_rejects_same_contract_wrong_declared_entrypoint_for_all_executors()
+    {
+        use iroha_data_model::{
+            contract_asset_transfer_mandate::{
+                ContractAssetTransferMandateIntentV1, ContractAssetTransferMandateV1,
+            },
+            smart_contract::{
+                ContractEntrypointScopeV1,
+                manifest::{ContractManifest, EntryPointKind, EntrypointDescriptor},
+            },
+        };
+
+        let grantor = checked_account_id();
+        let deployer = checked_account_id();
+        let destination = checked_account_id();
+        let contract_address = ContractAddress::derive(
+            iroha_data_model::account::address::chain_discriminant(),
+            &deployer,
+            812,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("mandate contract address");
+        let contract_subject = contract_address.subject_id();
+        let code_hash = Hash::new(b"exact-mandate-entrypoint-code");
+        let authorized_entrypoint = "execute_order";
+        let wrong_entrypoint = "cancel_order";
+        let asset_definition_id = AssetDefinitionId::from_uuid_bytes([
+            0xb4, 0xb4, 0xb4, 0xb4, 0xb4, 0xb4, 0x44, 0xb4, 0xb4, 0xb4, 0xb4, 0xb4, 0xb4, 0xb4,
+            0xb4, 0xb4,
+        ])
+        .expect("opaque mandate asset definition");
+        let source = AssetId::new(asset_definition_id.clone(), grantor.clone());
+        let mut world = World::with_assets(
+            [],
+            [
+                Account::new(grantor.clone()).build(&grantor),
+                Account::new(deployer.clone()).build(&deployer),
+                Account::new(destination.clone()).build(&destination),
+                Account::new(contract_subject.clone()).build(&contract_subject),
+            ],
+            [AssetDefinition::numeric(asset_definition_id)
+                .with_name("mandated asset".to_owned())
+                .build(&grantor)],
+            [Asset::new(source.clone(), Quantity::from(10_u32))],
+            [],
+        );
+        world
+            .contract_instances
+            .insert(contract_address.clone(), code_hash);
+        world.contract_subject_bindings.insert(
+            contract_address.clone(),
+            crate::smartcontracts::code::ContractSubjectBinding::new(&contract_address),
+        );
+        world
+            .contract_subject_addresses
+            .insert(contract_subject.clone(), contract_address.clone());
+        let descriptor = |name: &str| EntrypointDescriptor {
+            name: name.to_owned(),
+            kind: EntryPointKind::Kotoage,
+            params: Vec::new(),
+            argument_schema: None,
+            return_type: None,
+            return_schema: None,
+            permission: None,
+            read_keys: Vec::new(),
+            write_keys: Vec::new(),
+            access_hints_complete: Some(false),
+            access_hints_skipped: Vec::new(),
+            triggers: Vec::new(),
+        };
+        world.contract_manifests.insert(
+            code_hash,
+            ContractManifest {
+                seiyaku_name: Some("ExactMandateEntrypointFixture".to_owned()),
+                code_hash: Some(code_hash),
+                abi_hash: Some(Hash::prehashed(ivm::syscalls::compute_abi_hash(
+                    ivm::SyscallPolicy::AbiV1,
+                ))),
+                compiler_fingerprint: None,
+                features_bitmap: None,
+                access_set_hints: None,
+                entrypoints: Some(vec![
+                    descriptor(authorized_entrypoint),
+                    descriptor(wrong_entrypoint),
+                ]),
+                states: None,
+                error_codes: None,
+                kotoba: None,
+                provenance: None,
+            },
+        );
+
+        let intent = ContractAssetTransferMandateIntentV1 {
+            grantor: grantor.clone(),
+            source: source.clone(),
+            contract_scope: ContractEntrypointScopeV1 {
+                contract_address: contract_address.clone(),
+                code_hash,
+                entrypoint: authorized_entrypoint.to_owned(),
+            },
+            allowed_destinations: BTreeSet::from([destination.clone()]),
+            per_use_limit: Quantity::from(5_u32),
+            aggregate_limit: Quantity::from(5_u32),
+            initial_uses: 1,
+            valid_from_ms: 0,
+            expires_at_ms: 1_000,
+            authorization_digest: Hash::new(b"exact-entrypoint-user-authorization"),
+            nonce: 1,
+        };
+        let record = ContractAssetTransferMandateV1::from_intent(intent, 0);
+        let instruction: InstructionBox =
+            iroha_data_model::isi::ExecuteContractAssetTransferMandateV1::new(
+                record.id,
+                source.clone(),
+                destination.clone(),
+                Quantity::one(),
+                Hash::new(b"wrong-entrypoint-attempt"),
+                record.revision,
+            )
+            .into();
+        world
+            .contract_asset_transfer_mandates
+            .insert(record.id, record.clone());
+
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 100, 0));
+        let mut transaction = block.transaction();
+        transaction.tx_call_hash = Some(Hash::new(b"wrong-entrypoint-mandate-test"));
+        let wrong_context = ContractRuntimeExecutionContext {
+            contract_address,
+            contract_subject: contract_subject.clone(),
+            contract_alias: None,
+            entrypoint: wrong_entrypoint.to_owned(),
+        };
+        let custom_executor = super::Executor::UserProvided(
+            super::LoadedExecutor::load(data_model_executor::Executor::new(
+                IvmBytecode::from_compiled(generate_ok_program()),
+            ))
+            .expect("load allow-all executor fixture"),
+        );
+
+        for (label, executor) in [
+            ("initial executor", super::Executor::Initial),
+            ("user-provided executor", custom_executor),
+        ] {
+            let error = executor
+                .execute_instruction_with_contract_runtime_context(
+                    &mut transaction,
+                    &contract_subject,
+                    instruction.clone(),
+                    Some(&wrong_context),
+                )
+                .expect_err("a different declared entrypoint must not consume the mandate");
+            assert!(
+                matches!(
+                    error,
+                    ValidationFail::NotPermitted(ref message)
+                        if message.contains("entrypoint mismatch")
+                ),
+                "{label} returned an unexpected exact-frame rejection: {error:?}",
+            );
+            assert_eq!(
+                transaction
+                    .world
+                    .assets
+                    .get(&source)
+                    .map(|value| value.as_ref().clone()),
+                Some(Quantity::from(10_u32)),
+                "{label} must not debit the grantor",
+            );
+            assert!(
+                transaction
+                    .world
+                    .assets
+                    .get(&AssetId::new(
+                        source.definition().clone(),
+                        destination.clone()
+                    ))
+                    .is_none(),
+                "{label} must not credit the destination",
+            );
+            assert_eq!(
+                transaction
+                    .world
+                    .contract_asset_transfer_mandates
+                    .get(&record.id),
+                Some(&record),
+                "{label} must not consume budget or revision",
+            );
+        }
+    }
+
+    #[test]
     fn contract_runtime_context_alias_does_not_bypass_asset_transfer_authorization() {
         let alice_id = ALICE_ID.clone();
         let users_domain_id: DomainId =
