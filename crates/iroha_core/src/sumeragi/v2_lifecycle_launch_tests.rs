@@ -480,6 +480,7 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
     let adjacent_store_source = include_str!("serviced_candidate_store.rs");
     let worker_source = concat!(
         include_str!("v2_worker.rs"),
+        include_str!("v2_worker_services_impl.rs"),
         include_str!("v2_worker/effect_services_impl.rs")
     );
     let effects_source = include_str!("v2_effects.rs");
@@ -517,10 +518,18 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
         bound_launch,
         &[
             "impl BoundRecoveredCompleteTipSuccessorOwnerV1",
+            "fn launch_with_post_construction_check(",
+            "let authoritative_output_guard = inputs.authoritative_output_guard();",
+            "let Self {\n            owner,\n            mut retirement,\n        } = self;",
+            "let mut launched = owner.launch(inputs)?;",
+            "let launch_operation = authoritative_output_guard\n            .begin_fail_stop_operation()",
+            "post_construction(&mut launched, &mut retirement);",
+            "if let Err(error) = launched.reauthenticate_recovered_complete_tip_successor(\n            &mut retirement,\n            &authoritative_output_guard,",
+            "drop(launch_operation);\n            drop(launched);\n            return Err(error);",
+            "let sealed = Box::new(LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {\n            launched,\n            retirement,",
+            "launch_operation.complete();",
             "pub(in crate::sumeragi) fn launch(",
-            "let Self { owner, retirement } = self;",
-            "let launched = owner.launch(inputs)?;",
-            "LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {\n            launched,\n            retirement,",
+            "self.launch_with_post_construction_check(inputs, |_, _| {})",
             "struct LaunchedRecoveredCompleteTipSuccessorLifecycleV1",
             "impl LaunchedRecoveredCompleteTipSuccessorLifecycleV1",
             "self.launched.with_runner_setup(runner, operation)",
@@ -554,6 +563,15 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
         ],
     );
     assert_source_token_count(bound_launch, "owner.launch(inputs)?", 1);
+    assert_source_token_count(bound_launch, "drop(launch_operation);", 1);
+    assert_source_token_count(bound_launch, "drop(launched);", 1);
+    assert_forbidden_source_tokens(bound_launch, &["match owner.launch(inputs)"]);
+    assert_source_token_count(
+        bound_launch,
+        "if let Err(error) = launched.reauthenticate_recovered_complete_tip_successor(\n            &mut retirement,\n            &authoritative_output_guard,",
+        1,
+    );
+    assert_source_token_count(bound_launch, "launch_operation.complete();", 1);
 
     assert!(source.contains("authenticated_genesis: Option<AuthenticatedGenesisBodyV1>,"));
     assert_eq!(
@@ -592,7 +610,7 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
 
     let launch = source_region(
         &source,
-        "pub(in crate::sumeragi) fn launch(",
+        "fn launch_with_post_service_check(",
         "\n}\n\n#[cfg(test)]",
     );
     assert!(!source.contains("publish_status("));
@@ -627,6 +645,12 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
             "ProductionLeaderWireIngressBindingV1::bind(",
             ".body_store\n            .take()",
             ".into_serialized_runtime(",
+            "post_service(&mut services);",
+            "services.allow_clean_shutdown();\n            drop(construction);\n            return Err(ProductionLifecycleLaunchErrorV1::OwnershipMismatch);",
+            "self.body_store_identity = Some(body_store_identity);",
+            "construction.complete();",
+            "settle_one_recovered_lifecycle_output(",
+            "services.allow_clean_shutdown();\n                    return Err(ProductionLifecycleLaunchErrorV1::Executor(error));",
         ],
     );
     assert_source_tokens_in_order(
@@ -640,13 +664,15 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
     let take_apply = source_token_position(launch, ".apply_service\n            .take()");
     assert_eq!(
         launch.matches("inputs.auxiliary_io_capacity,").count(),
-        2,
-        "lifecycle restore and service startup must share the exact auxiliary capacity"
+        1,
+        "service startup must receive the exact auxiliary capacity once"
     );
     let identity = launch
         .rfind("self.body_store_identity = Some(body_store_identity)")
         .unwrap();
     let complete = launch.rfind("construction.complete()").unwrap();
+    let recovered_output_settlement =
+        source_token_position(launch, "settle_one_recovered_lifecycle_output(");
     assert!(take <= take_apply);
     let gate_open = source_region(
         &adapter_source,
@@ -806,7 +832,7 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
         ],
     );
     let worker = source_token_position(launch, "ProductionV2Services::start_with_apply_service(");
-    assert!(worker < identity && identity < complete);
+    assert!(worker < identity && identity < complete && complete < recovered_output_settlement);
     assert_source_tokens_in_order(
         launch,
         &[
@@ -833,7 +859,7 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
             "services: ProductionV2Services",
             "pending_kura_apply_replay:",
             "recovered_local_proposal_attempt:",
-            "recovered_lifecycle_sign_completion: Option<PreparedRecoveredLifecycleSignCompletionV1>",
+            "pending_lifecycle_completion: Option<PendingLifecycleCompletionV1>",
             "leader_wire_ingress_binding: ProductionLeaderWireIngressBindingV1",
         ],
     );
@@ -1355,7 +1381,7 @@ fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
             "executor.ready_to_finish()",
             "if !ready_to_finish || producer_turn.is_some()",
             "schedule_local_proposal(",
-            "let finalization_ready = ready_to_finish",
+            "let finalization_ready =",
             "activated.ready_for_finalized_rollover(&mut active_runner)",
             "let rollover_ready = if finalization_ready",
             "preflight_finalized_lane_rollover(",

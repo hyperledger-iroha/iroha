@@ -41,6 +41,99 @@ impl Kura {
                 },
             );
     }
+
+    /// Install one exact archived finality envelope for a raw canonical block
+    /// fixture whose historical certified-merge sidecar was not acquired.
+    ///
+    /// This test-only corridor authenticates the archived envelope, the exact
+    /// durable block/header/wire identity, and the compact merge-reference hash.
+    /// It deliberately does not synthesize the omitted merge entry or grant
+    /// merge-execution authority.
+    pub(crate) fn install_archived_v2_finality_record_for_test(
+        &self,
+        block: &Arc<SignedBlock>,
+        bytes: &[u8],
+    ) -> Result<(BlockHeader, V2FinalityArtifact)> {
+        let mut cursor = bytes;
+        let record = KuraV2FinalityRecord::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
+        if record.encode() != bytes {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "archived Kura v2 finality record is not canonically encoded",
+                ),
+                PathBuf::from("archived-v2-finality-record.norito"),
+            ));
+        }
+        let height = block.header().height().get();
+        let block_hash = block.hash();
+        Self::validate_v2_finality_record_at(
+            Path::new("archived-v2-finality-record.norito"),
+            height,
+            block_hash,
+            &record,
+        )?;
+        record.artifact.verify()?;
+        if record.block_header != block.header() || record.artifact.block_hash != block_hash {
+            return Err(Error::MergeCarrierConflict(
+                "archived finality differs from the exact canonical block fixture".to_owned(),
+            ));
+        }
+        self.ensure_durable_block_at_height(height, block_hash)?;
+        let expected_merge_carrier = Self::block_merge_reference(block.as_ref()).map(|reference| {
+            iroha_data_model::block::consensus_v2::MergeCarrierCommitmentV1::new(
+                reference.entry_hash,
+            )
+        });
+        if record.artifact.commit_qc.execution_commitment.merge_carrier != expected_merge_carrier {
+            return Err(Error::MergeCarrierConflict(
+                "archived finality does not bind the block's compact merge reference".to_owned(),
+            ));
+        }
+
+        let blocks_dir = self.active_blocks_dir.lock().clone();
+        self.persist_retained_block_record(&blocks_dir, block_hash, block.as_ref())?;
+        let directory = Self::v2_finality_artifact_dir_for(&blocks_dir);
+        let path = Self::v2_finality_artifact_path_for(&blocks_dir, height);
+        create_dir_all_with_context(&directory)?;
+        if let Some(parent) = directory.parent() {
+            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        }
+        let accounting_mutation = self.begin_total_disk_usage_mutation();
+        let created = self.write_atomic_synced_noclobber(&path, bytes)?;
+        if created {
+            self.add_total_disk_usage_bytes(u64::try_from(bytes.len())?);
+        }
+        accounting_mutation.finish();
+        let snapshot = self
+            .read_regular_sidecar_snapshot(&path, &directory, MAX_KURA_V2_FINALITY_RECORD_BYTES)?
+            .ok_or_else(|| {
+                Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "archived v2 finality disappeared after installation",
+                    ),
+                    path.clone(),
+                )
+            })?;
+        if snapshot.bytes != bytes {
+            return Err(Error::ConflictingV2FinalityArtifact { height });
+        }
+        let (installed_header, installed_artifact) = self
+            .v2_finality_artifact_with_header(height)?
+            .ok_or(Error::V2FinalityCanonicalHeaderUnavailable { height })?;
+        if installed_header != record.block_header || installed_artifact != record.artifact {
+            return Err(Error::ConflictingV2FinalityArtifact { height });
+        }
+        Ok((installed_header, installed_artifact))
+    }
+
+    /// Publish the durable commit marker after a raw archived-block fixture
+    /// has appended its complete contiguous prefix.
+    pub(crate) fn flush_archived_block_fixture_for_test(&self) -> Result<()> {
+        let _write_guard = self.block_store_write_lock.lock();
+        self.block_store.lock().flush_pending_fsync(true)
+    }
 }
 #[cfg(any(test, feature = "bench", feature = "iroha-core-tests"))]
 impl Kura {

@@ -2541,6 +2541,22 @@ pub(in crate::sumeragi) fn production_empty_genesis_complete_tip_fixture_for_tes
     tests::production_empty_genesis_complete_tip_fixture()
 }
 
+/// Build the same production CompleteTip boundary with one authenticated
+/// direct Broadcast already retained by predecessor retirement.
+#[cfg(all(test, feature = "bls"))]
+pub(in crate::sumeragi) fn production_direct_broadcast_genesis_complete_tip_fixture_for_test() -> (
+    std::sync::Arc<crate::kura::Kura>,
+    std::sync::Arc<crate::state::State>,
+    crate::sumeragi::v2::VerifiedHeightContext,
+    crate::sumeragi::v2::RecoveredLifecycleStorageAuthorityV1,
+    iroha_crypto::KeyPair,
+    crate::sumeragi::v2_lifecycle_coordinator::RetiredRecoveredCompleteTipActivationAuthorityV1,
+    u128,
+    crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+) {
+    tests::production_direct_broadcast_genesis_complete_tip_fixture()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3027,13 +3043,19 @@ mod tests {
             .expect("persist authenticated v2 finality");
     }
     #[cfg(feature = "bls")]
-    pub(super) fn production_empty_genesis_complete_tip_fixture() -> (
+    fn production_genesis_complete_tip_fixture(
+        retained_broadcast_marker: Option<u8>,
+    ) -> (
         Arc<Kura>,
         Arc<State>,
         VerifiedHeightContext,
         RecoveredLifecycleStorageAuthorityV1,
         KeyPair,
         crate::sumeragi::v2_lifecycle_coordinator::RetiredRecoveredCompleteTipActivationAuthorityV1,
+        Option<(
+            u128,
+            crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+        )>,
     ) {
         let (verified_genesis, keys) = verified_context();
         let context = verified_genesis.context().clone();
@@ -3086,12 +3108,27 @@ mod tests {
             !predecessor_frame.exists(),
             "the production-shaped predecessor lifecycle must begin genuinely empty"
         );
+        let retained_broadcast = retained_broadcast_marker.map(|marker| {
+            crate::sumeragi::v2_lifecycle_coordinator::seed_authenticated_direct_broadcast_for_test(
+                &complete_tip.lifecycle_storage.successor.root,
+                &verified_successor,
+                &keys[0],
+                marker,
+            )
+        });
         let retirement = complete_tip
             .into_canonical_predecessor_storage(&keys[0])
             .and_then(
                 crate::sumeragi::v2_lifecycle_coordinator::AuthenticatedCompleteTipPredecessorStorageV1::retire,
             )
             .expect("retire the empty signed-genesis predecessor");
+        if let Some((_ordinal, frame)) = retained_broadcast {
+            assert_eq!(
+                retirement.successor_frame_identity_for_test(),
+                frame,
+                "predecessor retirement must freeze the exact seeded Broadcast frame"
+            );
+        }
         (
             kura,
             state,
@@ -3099,6 +3136,42 @@ mod tests {
             lifecycle_storage,
             keys[0].clone(),
             retirement,
+            retained_broadcast,
+        )
+    }
+
+    #[cfg(feature = "bls")]
+    pub(super) fn production_empty_genesis_complete_tip_fixture() -> (
+        Arc<Kura>,
+        Arc<State>,
+        VerifiedHeightContext,
+        RecoveredLifecycleStorageAuthorityV1,
+        KeyPair,
+        crate::sumeragi::v2_lifecycle_coordinator::RetiredRecoveredCompleteTipActivationAuthorityV1,
+    ) {
+        let (kura, state, verified, storage, signer, retirement, retained_broadcast) =
+            production_genesis_complete_tip_fixture(None);
+        assert!(retained_broadcast.is_none());
+        (kura, state, verified, storage, signer, retirement)
+    }
+
+    #[cfg(feature = "bls")]
+    pub(super) fn production_direct_broadcast_genesis_complete_tip_fixture() -> (
+        Arc<Kura>,
+        Arc<State>,
+        VerifiedHeightContext,
+        RecoveredLifecycleStorageAuthorityV1,
+        KeyPair,
+        crate::sumeragi::v2_lifecycle_coordinator::RetiredRecoveredCompleteTipActivationAuthorityV1,
+        u128,
+        crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+    ) {
+        let (kura, state, verified, storage, signer, retirement, retained_broadcast) =
+            production_genesis_complete_tip_fixture(Some(0xB7));
+        let (ordinal, frame) = retained_broadcast
+            .expect("the direct-Broadcast CompleteTip fixture retains its seeded successor");
+        (
+            kura, state, verified, storage, signer, retirement, ordinal, frame,
         )
     }
     fn hash_only_snapshot_boundary(
@@ -3881,7 +3954,10 @@ mod tests {
     }
     const STARTUP_FINALITY_PLANNER_CHILD_ENV: &str =
         "IROHA_STARTUP_FINALITY_PLANNER_DEADLOCK_CHILD";
-    const STARTUP_FINALITY_PLANNER_TIMEOUT: Duration = Duration::from_secs(30);
+    // Full test-state construction can exceed thirty seconds on the release
+    // runner before the planner is reached. Keep a finite deadlock bound while
+    // allowing that CPU-bound setup to complete.
+    const STARTUP_FINALITY_PLANNER_TIMEOUT: Duration = Duration::from_secs(120);
 
     fn run_startup_finality_planner_deadlock_child() {
         let keys = verified_keys();
@@ -3999,7 +4075,7 @@ mod tests {
                 let kill_result = child.kill();
                 let wait_result = child.wait();
                 panic!(
-                    "startup planner deadlocked for thirty seconds; kill={kill_result:?}, wait={wait_result:?}"
+                    "startup planner child did not exit within 120 seconds; kill={kill_result:?}, wait={wait_result:?}"
                 );
             }
             thread::sleep(Duration::from_millis(10));

@@ -309,8 +309,7 @@ fn queue_plan_pending_obligation_for_test(
 }
 fn persist_merge_carrier_finality_chain_for_state_test(
     state: &State,
-    parent: &SignedBlock,
-    carrier: &SignedBlock,
+    blocks: &[SignedBlock],
     keypairs: &[KeyPair],
 ) {
     use iroha_data_model::block::consensus_v2::{
@@ -447,16 +446,16 @@ fn persist_merge_carrier_finality_chain_for_state_test(
         artifact.verify().expect("fixture finality verifies");
         artifact
     }
-    let parent_finality = artifact_for_block(state, parent, None, keypairs);
-    let _ = state
-        .kura
-        .store_v2_finality_artifact(&parent_finality)
-        .expect("persist exact parent finality");
-    let carrier_finality = artifact_for_block(state, carrier, Some(&parent_finality), keypairs);
-    let _ = state
-        .kura
-        .store_v2_finality_artifact(&carrier_finality)
-        .expect("persist exact merge-carrier finality");
+    assert!(!blocks.is_empty(), "finality fixture requires a block chain");
+    let mut parent_finality = None;
+    for block in blocks {
+        let artifact = artifact_for_block(state, block, parent_finality.as_ref(), keypairs);
+        let _ = state
+            .kura
+            .store_v2_finality_artifact(&artifact)
+            .expect("persist exact merge-carrier finality chain");
+        parent_finality = Some(artifact);
+    }
 }
 #[expect(
     clippy::too_many_lines,
@@ -786,8 +785,7 @@ fn autonomous_merge_commit_authorization_fixture_inner(
         .expect("persist exact autonomous execution carrier");
     persist_merge_carrier_finality_chain_for_state_test(
         &state,
-        &parent,
-        &carrier,
+        &[parent.clone(), carrier.clone()],
         &validator_keypairs,
     );
     (state, entry, carrier, expired_axt_replay_key)

@@ -506,12 +506,29 @@ fn production_lifecycle_owner_factory_binds_the_exact_kura_storage_layout() {
 
 #[cfg(feature = "bls")]
 #[test]
-#[allow(clippy::too_many_lines)]
 fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
+    run_complete_tip_real_stack_test(
+        "complete-tip-control-repair-launch",
+        production_empty_genesis_complete_tip_adopts_control_repair_and_launches_impl,
+    );
+}
+
+#[cfg(feature = "bls")]
+#[allow(clippy::too_many_lines)]
+fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches_impl() {
     let _status_guard = crate::sumeragi::status::rbc_status_test_guard();
     crate::sumeragi::status::clear_v2_status();
-    let (kura, state, verified, storage_authority, local_signer, retirement) =
-        super::super::v2_recovery::production_empty_genesis_complete_tip_fixture_for_test();
+    let (
+        kura,
+        state,
+        verified,
+        storage_authority,
+        local_signer,
+        retirement,
+        recovered_broadcast_ordinal,
+        seeded_successor_frame,
+    ) = super::super::v2_recovery::
+        production_direct_broadcast_genesis_complete_tip_fixture_for_test();
     let context = verified.context().clone();
     let local_peer = PeerId::new(local_signer.public_key().clone());
     let local_validator = context
@@ -528,8 +545,14 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
         .join("lifecycle-v1")
         .join(hex::encode(context.id().0.as_ref()))
         .join("lifecycle-ledger-v1.norito");
-    let empty_successor = std::fs::read(&successor_ledger_path)
-        .expect("read the retirement-time empty successor frame");
+    let successor_root = successor_ledger_path
+        .parent()
+        .expect("CompleteTip successor ledger has a parent root");
+    let seeded_successor = std::fs::read(&successor_ledger_path)
+        .expect("read the seeded direct-Broadcast successor frame");
+    let recovered_control_first_ordinal = recovered_broadcast_ordinal
+        .checked_add(1)
+        .expect("recovered control ordinal remains representable");
     let (mut adapter, effects) = SumeragiV2Adapter::open_with_aggregator(
         wal_path.clone(),
         verified.clone(),
@@ -538,7 +561,7 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
         [0x4D; 32],
         fingerprints(),
         Box::new(TestAggregator),
-        deferred_admission_ordinals(),
+        DeferredAdmissionOrdinalSource::new(recovered_control_first_ordinal),
     )
     .expect("open production-shaped H+1 adapter");
     assert!(effects.is_empty());
@@ -563,7 +586,7 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
         [0x4D; 32],
         fingerprints(),
         Box::new(TestAggregator),
-        deferred_admission_ordinals(),
+        DeferredAdmissionOrdinalSource::new(recovered_control_first_ordinal),
     )
     .expect("open sealed empty H+1 adapter startup")
     .authenticate_final_wal_startup_authority()
@@ -595,11 +618,15 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
             body_store,
         )
         .unwrap_or_else(|error| panic!("open CompleteTip H+1 lifecycle owner: {error}"));
+    assert!(
+        owner.has_control_append_successor_for_test(),
+        "nonempty owner-open recovered-control CAS must retain its one-shot CompleteTip join proof"
+    );
     let repaired_successor = std::fs::read(&successor_ledger_path)
         .expect("read the owner-open recovered-control successor frame");
     assert_ne!(
-        repaired_successor, empty_successor,
-        "owner startup must reproduce the production empty-to-control-repair publication"
+        repaired_successor, seeded_successor,
+        "owner startup must preserve the direct Broadcast while publishing the recovered-control repair"
     );
     let ingress = Arc::new(
         crate::sumeragi::FairV2Ingress::new_with_source_geometry_and_transport_frame_caps(
@@ -667,8 +694,9 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
             Arc::clone(&ingress),
             kura_replica_advert_refresh,
             exact_output_handoff_owner,
-        );
-    let (mut activated, setup_context) =
+        )
+        .with_accepting_exact_output_for_test();
+    let (mut activated, setup_context, complete_tip_successor_frames) =
         super::super::v2_runner::lifecycle_run_inner::launch_non_pending_lifecycle_height_and_activate_for_test(
             owner,
             launch_inputs,
@@ -678,6 +706,26 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
         )
         .unwrap_or_else(|error| panic!("launch sealed CompleteTip H+1 owner: {error}"));
     assert_eq!(setup_context, context.id());
+    let (refrozen_successor_frame, persisted_successor_frame) = complete_tip_successor_frames
+        .expect("CompleteTip launch retains its exact post-settlement frame identities");
+    let settled_broadcast_frame = super::super::v2_lifecycle_coordinator::
+        authenticated_settled_direct_broadcast_frame_for_test(
+            successor_root,
+            &verified,
+            recovered_broadcast_ordinal,
+        );
+    assert_ne!(
+        settled_broadcast_frame, seeded_successor_frame,
+        "real launch must advance the nonterminal direct Broadcast frame"
+    );
+    assert_eq!(
+        refrozen_successor_frame, settled_broadcast_frame,
+        "CompleteTip reauthentication must refreeze the exact Advanced Broadcast frame"
+    );
+    assert_eq!(
+        persisted_successor_frame, settled_broadcast_frame,
+        "the refrozen authority and canonical ledger must name identical post-settlement bytes"
+    );
 
     let mut active_runner =
         super::super::v2_runner::ProductionLifecycleActiveRunnerBorrowV1::for_test();
@@ -784,6 +832,547 @@ fn production_empty_genesis_complete_tip_adopts_control_repair_and_launches() {
     assert!(crate::sumeragi::status::v2_status().is_some());
     crate::sumeragi::status::clear_v2_status();
     assert!(crate::sumeragi::status::v2_status().is_none());
+}
+
+#[cfg(feature = "bls")]
+fn run_complete_tip_real_stack_test(name: &str, test: fn()) {
+    let handle = std::thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(test)
+        .expect("spawn production-shaped CompleteTip test");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(feature = "bls")]
+#[test]
+fn complete_tip_post_launch_guard_mismatch_fails_closed_before_status_publication() {
+    run_complete_tip_real_stack_test(
+        "complete-tip-foreign-service-guard",
+        complete_tip_post_launch_guard_mismatch_fails_closed_before_status_publication_impl,
+    );
+}
+
+#[cfg(feature = "bls")]
+#[allow(clippy::too_many_lines)]
+fn complete_tip_post_launch_guard_mismatch_fails_closed_before_status_publication_impl() {
+    let _status_guard = crate::sumeragi::status::rbc_status_test_guard();
+    crate::sumeragi::status::clear_v2_status();
+    let (kura, state, verified, storage_authority, local_signer, retirement) =
+        super::super::v2_recovery::production_empty_genesis_complete_tip_fixture_for_test();
+    let context = verified.context().clone();
+    let local_peer = PeerId::new(local_signer.public_key().clone());
+    let local_validator = context
+        .roster
+        .iter()
+        .position(|entry| entry.validator == local_peer)
+        .and_then(|position| u32::try_from(position).ok())
+        .expect("CompleteTip mismatch signer belongs to the H+1 roster");
+    let storage_root = kura.sumeragi_v2_storage_root();
+    let wal_path = storage_root
+        .join("wal")
+        .join(format!("{:020}.wal", context.height));
+    let (mut adapter, effects) = SumeragiV2Adapter::open_with_aggregator(
+        wal_path.clone(),
+        verified.clone(),
+        Some(local_validator),
+        reducer::Generation::new(1),
+        [0x4E; 32],
+        fingerprints(),
+        Box::new(TestAggregator),
+        deferred_admission_ordinals(),
+    )
+    .expect("open mismatch CompleteTip H+1 adapter");
+    assert!(effects.is_empty());
+    let timeout = adapter
+        .timeout_elapsed(adapter.current_tag())
+        .expect("persist the mismatch H+1 TimeoutIntent")
+        .into_effects();
+    assert!(matches!(
+        timeout.as_slice(),
+        [AdapterEffect::Sign {
+            request: SignRequest::TimeoutVote(_),
+            ..
+        }]
+    ));
+    drop(adapter);
+    // The live adapter above belongs to the pre-crash process and publishes
+    // status by design. Model the process restart before reopening the sealed
+    // startup so the assertion below observes only the CompleteTip launch.
+    crate::sumeragi::status::clear_v2_status();
+    let authenticated = SumeragiV2Adapter::open_recovered_startup_with_aggregator(
+        wal_path,
+        verified.clone(),
+        Some(local_validator),
+        reducer::Generation::new(1),
+        [0x4E; 32],
+        fingerprints(),
+        Box::new(TestAggregator),
+        deferred_admission_ordinals(),
+    )
+    .expect("open sealed mismatch CompleteTip startup")
+    .authenticate_final_wal_startup_authority()
+    .unwrap_or_else(|(error, _startup)| {
+        panic!("authenticate mismatch CompleteTip TimeoutIntent: {error}")
+    });
+    assert!(authenticated.has_recovered_control_sign_for_test());
+    let body_store = super::super::v2_body_store::V2BodyStore::open_with_policy(
+        storage_root.join("bodies"),
+        context.clone(),
+        super::super::v2_body_store::BlockSignaturePolicy::RotatingLeader,
+    )
+    .expect("open mismatch CompleteTip body store");
+    let body_store = quarantined_lifecycle_body_store_for_test(body_store);
+    let factory_inputs = try_lifecycle_factory_inputs_for_test(
+        &authenticated,
+        storage_authority,
+        Arc::clone(&state),
+        Arc::clone(&kura),
+        &local_signer,
+    )
+    .unwrap_or_else(|error| panic!("bind mismatch CompleteTip lifecycle inputs: {error}"));
+    let owner = authenticated
+        .open_production_lifecycle_owner_v1(
+            &lifecycle_owner_config(),
+            4,
+            factory_inputs,
+            body_store,
+        )
+        .unwrap_or_else(|error| panic!("open mismatch CompleteTip lifecycle owner: {error}"));
+    let ingress = Arc::new(
+        crate::sumeragi::FairV2Ingress::new_with_source_geometry_and_transport_frame_caps(
+            64,
+            640 * 1024 * 1024,
+            128 * 1024 * 1024,
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            None,
+        ),
+    );
+    ingress
+        .configure_roster_for_context(
+            context.roster.iter().map(|entry| entry.validator.clone()),
+            &context.network_id,
+            context.da_layout,
+        )
+        .expect("configure mismatch CompleteTip ingress");
+    ingress.require_leader_wire_lifecycle_gate();
+    let authoritative_output_guard = super::super::output_guard::ConsensusOutputGuard::isolated();
+    let foreign_service_guard = super::super::output_guard::ConsensusOutputGuard::isolated();
+    let launched_at = Instant::now();
+    let kura_replica_advert_refresh = Arc::new(
+        super::super::v2_worker::KuraReplicaAdvertRefreshOwner::from_kura(
+            kura.as_ref(),
+            launched_at,
+        )
+        .expect("bind mismatch CompleteTip Kura advert source"),
+    );
+    let (exact_output_handoff_owner, _transport_owner) =
+        super::super::v2_worker::durable_exact_output_handoff_owner_pair();
+    let launch_inputs =
+        super::super::v2_lifecycle_coordinator::ProductionLifecycleLaunchInputsV1::new(
+            launched_at,
+            Duration::from_secs(10),
+            super::super::v2_runtime::RuntimeQueueConfig::default(),
+            super::super::v2_effects::EffectQueueConfig::default(),
+            local_peer,
+            Some(local_validator),
+            local_signer,
+            crate::IrohaNetwork::closed_for_tests(),
+            state,
+            Arc::clone(&kura),
+            None,
+            64,
+            64,
+            64,
+            Arc::clone(&authoritative_output_guard),
+            Arc::clone(&ingress),
+            kura_replica_advert_refresh,
+            exact_output_handoff_owner,
+        );
+    let predecessor = retirement.predecessor();
+    let bound = retirement
+        .bind_successor_owner(owner)
+        .unwrap_or_else(|_| panic!("bind exact mismatch CompleteTip successor: {predecessor:?}"));
+    let error = match bound.launch_with_foreign_service_output_guard_for_test(
+        launch_inputs,
+        Arc::clone(&foreign_service_guard),
+    ) {
+        Ok(_launched) => panic!("a foreign launched service guard must fail closed"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        super::super::v2_lifecycle_coordinator::ProductionLifecycleLaunchErrorV1::OwnershipMismatch
+    ));
+    assert!(authoritative_output_guard.restart_required());
+    assert!(authoritative_output_guard.acquire().is_none());
+    assert!(foreign_service_guard.restart_required());
+    assert!(foreign_service_guard.acquire().is_none());
+    let ingress_state = ingress.state.lock();
+    assert!(!ingress_state.open);
+    assert!(ingress_state.leader_wire_lifecycle_gate.is_none());
+    drop(ingress_state);
+    assert!(crate::sumeragi::status::v2_status().is_none());
+    crate::sumeragi::status::clear_v2_status();
+}
+
+#[cfg(feature = "bls")]
+#[test]
+fn complete_tip_post_launch_retirement_frame_mismatch_returns_fail_closed() {
+    run_complete_tip_real_stack_test(
+        "complete-tip-retirement-frame-mismatch",
+        complete_tip_post_launch_retirement_frame_mismatch_returns_fail_closed_impl,
+    );
+}
+
+#[cfg(feature = "bls")]
+#[allow(clippy::too_many_lines)]
+fn complete_tip_post_launch_retirement_frame_mismatch_returns_fail_closed_impl() {
+    let _status_guard = crate::sumeragi::status::rbc_status_test_guard();
+    crate::sumeragi::status::clear_v2_status();
+    let (kura, state, verified, storage_authority, local_signer, retirement) =
+        super::super::v2_recovery::production_empty_genesis_complete_tip_fixture_for_test();
+    let context = verified.context().clone();
+    let local_peer = PeerId::new(local_signer.public_key().clone());
+    let local_validator = context
+        .roster
+        .iter()
+        .position(|entry| entry.validator == local_peer)
+        .and_then(|position| u32::try_from(position).ok())
+        .expect("CompleteTip frame-mismatch signer belongs to the H+1 roster");
+    let storage_root = kura.sumeragi_v2_storage_root();
+    let wal_path = storage_root
+        .join("wal")
+        .join(format!("{:020}.wal", context.height));
+    let (mut adapter, effects) = SumeragiV2Adapter::open_with_aggregator(
+        wal_path.clone(),
+        verified.clone(),
+        Some(local_validator),
+        reducer::Generation::new(1),
+        [0x4F; 32],
+        fingerprints(),
+        Box::new(TestAggregator),
+        deferred_admission_ordinals(),
+    )
+    .expect("open frame-mismatch CompleteTip H+1 adapter");
+    assert!(effects.is_empty());
+    let timeout = adapter
+        .timeout_elapsed(adapter.current_tag())
+        .expect("persist the frame-mismatch H+1 TimeoutIntent")
+        .into_effects();
+    assert!(matches!(
+        timeout.as_slice(),
+        [AdapterEffect::Sign {
+            request: SignRequest::TimeoutVote(_),
+            ..
+        }]
+    ));
+    drop(adapter);
+    // The live adapter above belongs to the pre-crash process and publishes
+    // status by design. Model the process restart before reopening the sealed
+    // startup so the assertion below observes only the CompleteTip launch.
+    crate::sumeragi::status::clear_v2_status();
+    let authenticated = SumeragiV2Adapter::open_recovered_startup_with_aggregator(
+        wal_path,
+        verified,
+        Some(local_validator),
+        reducer::Generation::new(1),
+        [0x4F; 32],
+        fingerprints(),
+        Box::new(TestAggregator),
+        deferred_admission_ordinals(),
+    )
+    .expect("open sealed frame-mismatch CompleteTip startup")
+    .authenticate_final_wal_startup_authority()
+    .unwrap_or_else(|(error, _startup)| {
+        panic!("authenticate frame-mismatch CompleteTip TimeoutIntent: {error}")
+    });
+    assert!(authenticated.has_recovered_control_sign_for_test());
+    let body_store = super::super::v2_body_store::V2BodyStore::open_with_policy(
+        storage_root.join("bodies"),
+        context.clone(),
+        super::super::v2_body_store::BlockSignaturePolicy::RotatingLeader,
+    )
+    .expect("open frame-mismatch CompleteTip body store");
+    let body_store = quarantined_lifecycle_body_store_for_test(body_store);
+    let factory_inputs = try_lifecycle_factory_inputs_for_test(
+        &authenticated,
+        storage_authority,
+        Arc::clone(&state),
+        Arc::clone(&kura),
+        &local_signer,
+    )
+    .unwrap_or_else(|error| panic!("bind frame-mismatch CompleteTip inputs: {error}"));
+    let owner = authenticated
+        .open_production_lifecycle_owner_v1(
+            &lifecycle_owner_config(),
+            4,
+            factory_inputs,
+            body_store,
+        )
+        .unwrap_or_else(|error| panic!("open frame-mismatch CompleteTip owner: {error}"));
+    let ingress = Arc::new(
+        crate::sumeragi::FairV2Ingress::new_with_source_geometry_and_transport_frame_caps(
+            64,
+            640 * 1024 * 1024,
+            128 * 1024 * 1024,
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            None,
+        ),
+    );
+    ingress
+        .configure_roster_for_context(
+            context.roster.iter().map(|entry| entry.validator.clone()),
+            &context.network_id,
+            context.da_layout,
+        )
+        .expect("configure frame-mismatch CompleteTip ingress");
+    ingress.require_leader_wire_lifecycle_gate();
+    let authoritative_output_guard = super::super::output_guard::ConsensusOutputGuard::isolated();
+    let launched_at = Instant::now();
+    let kura_replica_advert_refresh = Arc::new(
+        super::super::v2_worker::KuraReplicaAdvertRefreshOwner::from_kura(
+            kura.as_ref(),
+            launched_at,
+        )
+        .expect("bind frame-mismatch CompleteTip Kura advert source"),
+    );
+    let (exact_output_handoff_owner, _transport_owner) =
+        super::super::v2_worker::durable_exact_output_handoff_owner_pair();
+    let launch_inputs =
+        super::super::v2_lifecycle_coordinator::ProductionLifecycleLaunchInputsV1::new(
+            launched_at,
+            Duration::from_secs(10),
+            super::super::v2_runtime::RuntimeQueueConfig::default(),
+            super::super::v2_effects::EffectQueueConfig::default(),
+            local_peer,
+            Some(local_validator),
+            local_signer,
+            crate::IrohaNetwork::closed_for_tests(),
+            state,
+            Arc::clone(&kura),
+            None,
+            64,
+            64,
+            64,
+            Arc::clone(&authoritative_output_guard),
+            Arc::clone(&ingress),
+            kura_replica_advert_refresh,
+            exact_output_handoff_owner,
+        );
+    let predecessor = retirement.predecessor();
+    let bound = retirement.bind_successor_owner(owner).unwrap_or_else(|_| {
+        panic!("bind exact frame-mismatch CompleteTip successor: {predecessor:?}")
+    });
+    let started = Instant::now();
+    let error = match bound.launch_with_retirement_frame_mismatch_for_test(launch_inputs) {
+        Ok(_launched) => panic!("a changed retirement frame identity must fail closed"),
+        Err(error) => error,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "retirement reauthentication failure must return without a teardown deadlock"
+    );
+    assert!(matches!(
+        error,
+        super::super::v2_lifecycle_coordinator::ProductionLifecycleLaunchErrorV1::OwnershipMismatch
+    ));
+    assert!(authoritative_output_guard.restart_required());
+    assert!(authoritative_output_guard.acquire().is_none());
+    let ingress_state = ingress.state.lock();
+    assert!(!ingress_state.open);
+    assert!(ingress_state.leader_wire_lifecycle_gate.is_none());
+    drop(ingress_state);
+    assert!(crate::sumeragi::status::v2_status().is_none());
+    crate::sumeragi::status::clear_v2_status();
+}
+
+#[cfg(feature = "bls")]
+#[test]
+fn lifecycle_post_service_identity_mismatch_returns_without_guard_deadlock() {
+    run_complete_tip_real_stack_test(
+        "lifecycle-post-service-identity-mismatch",
+        lifecycle_post_service_identity_mismatch_returns_without_guard_deadlock_impl,
+    );
+}
+
+#[cfg(feature = "bls")]
+#[allow(clippy::too_many_lines)]
+fn lifecycle_post_service_identity_mismatch_returns_without_guard_deadlock_impl() {
+    let _status_guard = crate::sumeragi::status::rbc_status_test_guard();
+    crate::sumeragi::status::clear_v2_status();
+    let (kura, state, verified, storage_authority, local_signer, retirement) =
+        super::super::v2_recovery::production_empty_genesis_complete_tip_fixture_for_test();
+    drop(retirement);
+    let context = verified.context().clone();
+    let local_peer = PeerId::new(local_signer.public_key().clone());
+    let local_validator = context
+        .roster
+        .iter()
+        .position(|entry| entry.validator == local_peer)
+        .and_then(|position| u32::try_from(position).ok())
+        .expect("post-service mismatch signer belongs to the H+1 roster");
+    let storage_root = kura.sumeragi_v2_storage_root();
+    let wal_path = storage_root
+        .join("wal")
+        .join(format!("{:020}.wal", context.height));
+    let (mut adapter, effects) = SumeragiV2Adapter::open_with_aggregator(
+        wal_path.clone(),
+        verified.clone(),
+        Some(local_validator),
+        reducer::Generation::new(1),
+        [0x50; 32],
+        fingerprints(),
+        Box::new(TestAggregator),
+        deferred_admission_ordinals(),
+    )
+    .expect("open post-service mismatch H+1 adapter");
+    assert!(effects.is_empty());
+    let timeout = adapter
+        .timeout_elapsed(adapter.current_tag())
+        .expect("persist the post-service mismatch H+1 TimeoutIntent")
+        .into_effects();
+    assert!(matches!(
+        timeout.as_slice(),
+        [AdapterEffect::Sign {
+            request: SignRequest::TimeoutVote(_),
+            ..
+        }]
+    ));
+    drop(adapter);
+    // The live adapter above belongs to the pre-crash process and publishes
+    // status by design. Model the process restart before reopening the sealed
+    // startup so the assertion below observes only the lifecycle launch.
+    crate::sumeragi::status::clear_v2_status();
+    let authenticated = SumeragiV2Adapter::open_recovered_startup_with_aggregator(
+        wal_path,
+        verified,
+        Some(local_validator),
+        reducer::Generation::new(1),
+        [0x50; 32],
+        fingerprints(),
+        Box::new(TestAggregator),
+        deferred_admission_ordinals(),
+    )
+    .expect("open sealed post-service mismatch startup")
+    .authenticate_final_wal_startup_authority()
+    .unwrap_or_else(|(error, _startup)| {
+        panic!("authenticate post-service mismatch TimeoutIntent: {error}")
+    });
+    assert!(authenticated.has_recovered_control_sign_for_test());
+    let body_store = super::super::v2_body_store::V2BodyStore::open_with_policy(
+        storage_root.join("bodies"),
+        context.clone(),
+        super::super::v2_body_store::BlockSignaturePolicy::RotatingLeader,
+    )
+    .expect("open post-service mismatch body store");
+    let body_store = quarantined_lifecycle_body_store_for_test(body_store);
+    let factory_inputs = try_lifecycle_factory_inputs_for_test(
+        &authenticated,
+        storage_authority,
+        Arc::clone(&state),
+        Arc::clone(&kura),
+        &local_signer,
+    )
+    .unwrap_or_else(|error| panic!("bind post-service mismatch inputs: {error}"));
+    let owner = authenticated
+        .open_production_lifecycle_owner_v1(
+            &lifecycle_owner_config(),
+            4,
+            factory_inputs,
+            body_store,
+        )
+        .unwrap_or_else(|error| panic!("open post-service mismatch owner: {error}"));
+    let ingress = Arc::new(
+        crate::sumeragi::FairV2Ingress::new_with_source_geometry_and_transport_frame_caps(
+            64,
+            640 * 1024 * 1024,
+            128 * 1024 * 1024,
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            32 * 1024 * 1024,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            None,
+        ),
+    );
+    ingress
+        .configure_roster_for_context(
+            context.roster.iter().map(|entry| entry.validator.clone()),
+            &context.network_id,
+            context.da_layout,
+        )
+        .expect("configure post-service mismatch ingress");
+    ingress.require_leader_wire_lifecycle_gate();
+    let output_guard = super::super::output_guard::ConsensusOutputGuard::isolated();
+    let launched_at = Instant::now();
+    let kura_replica_advert_refresh = Arc::new(
+        super::super::v2_worker::KuraReplicaAdvertRefreshOwner::from_kura(
+            kura.as_ref(),
+            launched_at,
+        )
+        .expect("bind post-service mismatch Kura advert source"),
+    );
+    let (exact_output_handoff_owner, _transport_owner) =
+        super::super::v2_worker::durable_exact_output_handoff_owner_pair();
+    let launch_inputs =
+        super::super::v2_lifecycle_coordinator::ProductionLifecycleLaunchInputsV1::new(
+            launched_at,
+            Duration::from_secs(10),
+            super::super::v2_runtime::RuntimeQueueConfig::default(),
+            super::super::v2_effects::EffectQueueConfig::default(),
+            local_peer,
+            Some(local_validator),
+            local_signer,
+            crate::IrohaNetwork::closed_for_tests(),
+            state,
+            Arc::clone(&kura),
+            None,
+            64,
+            64,
+            64,
+            Arc::clone(&output_guard),
+            Arc::clone(&ingress),
+            kura_replica_advert_refresh,
+            exact_output_handoff_owner,
+        );
+    let started = Instant::now();
+    let error = match owner.launch_with_post_service_identity_mismatch_for_test(launch_inputs) {
+        Ok(_launched) => panic!("a post-service identity mismatch must fail closed"),
+        Err(error) => error,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "post-service launch failure must return without a guard deadlock"
+    );
+    assert!(matches!(
+        error,
+        super::super::v2_lifecycle_coordinator::ProductionLifecycleLaunchErrorV1::OwnershipMismatch
+    ));
+    assert!(output_guard.restart_required());
+    assert!(output_guard.acquire().is_none());
+    let ingress_state = ingress.state.lock();
+    assert!(!ingress_state.open);
+    assert!(ingress_state.leader_wire_lifecycle_gate.is_none());
+    drop(ingress_state);
+    assert!(crate::sumeragi::status::v2_status().is_none());
+    crate::sumeragi::status::clear_v2_status();
 }
 
 #[test]

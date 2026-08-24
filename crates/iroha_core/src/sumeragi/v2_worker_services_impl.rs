@@ -1421,6 +1421,19 @@ impl ProductionV2Services {
     pub(in crate::sumeragi) fn lifecycle_output_guard(&self) -> Arc<ConsensusOutputGuard> {
         Arc::clone(&self.output_guard)
     }
+    /// Replace only the service-side guard for a post-construction ownership test.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn install_foreign_lifecycle_output_guard_for_test(
+        &mut self,
+        foreign: Arc<ConsensusOutputGuard>,
+    ) {
+        self.output_guard = foreign;
+    }
+    /// Invalidate only the post-construction payload-store identity.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn invalidate_lifecycle_payload_store_identity_for_test(&mut self) {
+        self.lifecycle_payload_store_identity = None;
+    }
     fn commit_exact_body_fetch_owner_removal(
         &mut self,
         task: &BodyFetchTask,

@@ -1804,6 +1804,80 @@ impl AuthenticatedRecoveredTimeoutSupersessionSuccessorV1 {
         self
     }
 }
+/// Move-only proof of one exact recovered-control Sign appended at owner open.
+///
+/// This proof is distinct from timeout supersession: it authenticates the
+/// exact CAS which appends a roster- and WAL-authenticated control Sign to an
+/// already nonempty successor frame. It is minted only after exact reload and
+/// remains sealed inside the production lifecycle owner until CompleteTip
+/// binding consumes it.
+#[must_use = "a recovered-control append successor proof must be consumed by owner binding"]
+pub(super) struct AuthenticatedRecoveredControlAppendSuccessorV1 {
+    store: LifecycleLedgerStoreV1,
+    context: LifecycleContext,
+    predecessor_frame_identity: LifecycleDigest,
+    successor_frame_identity: LifecycleDigest,
+}
+impl AuthenticatedRecoveredControlAppendSuccessorV1 {
+    fn authorizes_complete_tip_owner_join(
+        &self,
+        retirement_store: &LifecycleLedgerStoreV1,
+        owner_store: &LifecycleLedgerStoreV1,
+        frozen: &LifecycleLedgerV1,
+        loaded: &LifecycleLedgerV1,
+        coordinator: &LifecycleLedgerV1,
+    ) -> bool {
+        self.store.same_publication_target(retirement_store)
+            && self.store.same_publication_target(owner_store)
+            && self.context == retirement_store.context
+            && self.context == owner_store.context
+            && frozen.context() == self.context
+            && loaded.context() == self.context
+            && coordinator.context() == self.context
+            && frozen.frame_identity() == self.predecessor_frame_identity
+            && loaded.frame_identity() == self.successor_frame_identity
+            && coordinator.frame_identity() == self.successor_frame_identity
+            && retirement_store.load().ok().as_ref() == Some(loaded)
+            && owner_store.load().ok().as_ref() == Some(loaded)
+            && self.store.load().ok().as_ref() == Some(loaded)
+    }
+}
+/// The sole move-only owner-open successor exception retained by an owner.
+///
+/// A single enum makes timeout supersession and nonempty recovered-control
+/// append structurally exclusive while preserving their distinct CAS proofs.
+#[must_use = "an authenticated owner-open successor proof must be consumed by owner binding"]
+pub(super) enum AuthenticatedRecoveredControlOwnerOpenSuccessorV1 {
+    TimeoutSupersession(AuthenticatedRecoveredTimeoutSupersessionSuccessorV1),
+    ControlAppend(AuthenticatedRecoveredControlAppendSuccessorV1),
+}
+impl AuthenticatedRecoveredControlOwnerOpenSuccessorV1 {
+    fn authorizes_complete_tip_owner_join(
+        &self,
+        retirement_store: &LifecycleLedgerStoreV1,
+        owner_store: &LifecycleLedgerStoreV1,
+        frozen: &LifecycleLedgerV1,
+        loaded: &LifecycleLedgerV1,
+        coordinator: &LifecycleLedgerV1,
+    ) -> bool {
+        match self {
+            Self::TimeoutSupersession(successor) => successor.authorizes_complete_tip_owner_join(
+                retirement_store,
+                owner_store,
+                frozen,
+                loaded,
+                coordinator,
+            ),
+            Self::ControlAppend(successor) => successor.authorizes_complete_tip_owner_join(
+                retirement_store,
+                owner_store,
+                frozen,
+                loaded,
+                coordinator,
+            ),
+        }
+    }
+}
 /// Complete durable proof that one canonical CompleteTip predecessor retired.
 ///
 /// This token is minted only after the exact predecessor frame is fully
@@ -1884,8 +1958,9 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
     /// adoption is deliberately one-way and narrow: only the exact initialized
     /// empty frame can move, and every row in the replacement must begin above
     /// the predecessor's retained ordinal floor. A nonempty retirement-time
-    /// frame remains frozen here; `bind_successor_owner` admits only the
-    /// separate move-only proof of an exact timeout-supersession owner-open CAS.
+    /// frame remains frozen here; `bind_successor_owner` admits only a separate
+    /// move-only proof of an exact timeout-supersession or recovered-control
+    /// append owner-open CAS.
     fn authorizes_owner_open_successor(&self, successor: &LifecycleLedgerV1) -> bool {
         if successor == &self.successor_ledger {
             return self.successor_descends_from_retirement();
@@ -2006,6 +2081,114 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
         self.successor_descends_from_retirement()
             && self.matches_successor_owner_ledger(owner, &self.successor_ledger)
     }
+    fn matches_launched_successor_owner_ledger(
+        &self,
+        owner: &mut ProductionLifecycleOwnerV1,
+        successor_ledger: &LifecycleLedgerV1,
+    ) -> bool {
+        let Some(successor_root) = self.successor_store.path.parent() else {
+            return false;
+        };
+        let Some(owner_store) = owner.coordinator.ledger_store.as_ref() else {
+            return false;
+        };
+        if owner.body_store.is_some()
+            || owner.body_store_identity.is_none()
+            || owner.apply_service.is_some()
+            || owner.adapter_startup.is_some()
+            || owner.recovered_control_owner_open_successor.is_some()
+            || owner.coordinator.fault.is_some()
+            || owner.coordinator.active_lease.is_some()
+            || !self.predecessor_remains_exact()
+            || !self
+                .complete_tip
+                .authorizes_successor_kura(owner.kura_binding.as_ref())
+            || !self
+                .complete_tip
+                .authorizes_verified_successor(&owner.verified)
+            || !self
+                .complete_tip
+                .authorizes_successor_lifecycle_target(successor_root, successor_ledger.context())
+            || !owner
+                .payload_store
+                .matches_lifecycle_storage_root(successor_root, owner.verified.context())
+            || owner
+                .payload_store
+                .validate_authenticated_cut(&owner.serve_payloads)
+                .is_err()
+            || !super::open::authenticated_serve_payloads_match_ledger(
+                successor_ledger,
+                &owner.serve_payloads,
+            )
+            || !owner_store.same_publication_target(&self.successor_store)
+            || self.successor_store.load().ok().as_ref() != Some(successor_ledger)
+            || owner_store.load().ok().as_ref() != Some(successor_ledger)
+            || LifecycleLedgerV1::from_coordinator(&owner.coordinator)
+                .ok()
+                .as_ref()
+                != Some(successor_ledger)
+        {
+            return false;
+        }
+        let Some(owner_held_outputs) = owner.exact_lifecycle_output_ordinals_for_registry_census()
+        else {
+            return false;
+        };
+        let registry = owner.registry.registry_mut();
+        registry.exactly_covers_recovered_ready_work_with_owner_held_outputs(
+            &owner.coordinator,
+            &owner_held_outputs,
+        ) || registry.exactly_covers_recovered_ready_work_and_wal_authority_with_owner_held_outputs(
+            &owner.coordinator,
+            &owner_held_outputs,
+        )
+    }
+    /// Reauthenticate and refreeze the successor after generic launch settlement.
+    ///
+    /// Generic launch may durably settle owner-held recovered output after the
+    /// initial CompleteTip owner join. Reload the exact canonical target and
+    /// admit that newer frame only while it remains above the retained
+    /// predecessor floor and exactly matches the still-sealed launched owner.
+    pub(super) fn reauthenticate_launched_successor_owner(
+        &mut self,
+        owner: &mut ProductionLifecycleOwnerV1,
+    ) -> Result<(), CompleteTipSuccessorOwnerBindErrorV1> {
+        let Ok(successor_ledger) = self.successor_store.load() else {
+            return Err(CompleteTipSuccessorOwnerBindErrorV1);
+        };
+        if !self.frame_descends_from_retained_floor(&successor_ledger)
+            || !self.matches_launched_successor_owner_ledger(owner, &successor_ledger)
+        {
+            return Err(CompleteTipSuccessorOwnerBindErrorV1);
+        }
+        self.successor_frame_identity = successor_ledger.frame_identity();
+        self.successor_ledger = successor_ledger;
+        if !self.successor_descends_from_retirement()
+            || !self.matches_launched_successor_owner_ledger(owner, &self.successor_ledger)
+        {
+            return Err(CompleteTipSuccessorOwnerBindErrorV1);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn successor_frame_identity_for_test(&self) -> LifecycleDigest {
+        self.successor_frame_identity
+    }
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn persisted_successor_frame_identity_for_test(
+        &self,
+    ) -> LifecycleDigest {
+        self.successor_store
+            .load()
+            .expect("load CompleteTip successor fixture")
+            .frame_identity()
+    }
+    #[cfg(test)]
+    fn invalidate_predecessor_frame_identity_for_test(&mut self) {
+        let mut bytes = *self.predecessor_frame_identity.as_bytes();
+        bytes[0] ^= 1;
+        self.predecessor_frame_identity = LifecycleDigest::new(bytes);
+    }
     /// Consume retirement and the exact unlaunched H+1 owner into one seal.
     ///
     /// The join reopens the retained Kura-derived LedgerV1 target, compares the
@@ -2023,7 +2206,7 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
             return Err(CompleteTipSuccessorOwnerBindErrorV1);
         };
         let retirement_frame_authorizes = self.authorizes_owner_open_successor(&successor_ledger);
-        let timeout_supersession_authorizes = if retirement_frame_authorizes {
+        let owner_open_successor_authorizes = if retirement_frame_authorizes {
             false
         } else if !self.successor_descends_from_retirement()
             || !self.frame_descends_from_retained_floor(&successor_ledger)
@@ -2039,7 +2222,7 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
                 return Err(CompleteTipSuccessorOwnerBindErrorV1);
             };
             owner
-                .timeout_supersession_successor
+                .recovered_control_owner_open_successor
                 .as_ref()
                 .is_some_and(|successor| {
                     successor.authorizes_complete_tip_owner_join(
@@ -2051,23 +2234,26 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
                     )
                 })
         };
-        if (retirement_frame_authorizes && owner.timeout_supersession_successor.is_some())
-            || (!retirement_frame_authorizes && !timeout_supersession_authorizes)
+        if (retirement_frame_authorizes && owner.recovered_control_owner_open_successor.is_some())
+            || (!retirement_frame_authorizes && !owner_open_successor_authorizes)
             || !self.matches_successor_owner_ledger(&mut owner, &successor_ledger)
         {
             return Err(CompleteTipSuccessorOwnerBindErrorV1);
         }
-        if timeout_supersession_authorizes {
+        if owner_open_successor_authorizes {
             drop(
                 owner
-                    .timeout_supersession_successor
+                    .recovered_control_owner_open_successor
                     .take()
-                    .expect("authenticated timeout supersession was observed above"),
+                    .expect("authenticated owner-open successor was observed above"),
             );
         }
+        if owner.recovered_control_owner_open_successor.is_some() {
+            return Err(CompleteTipSuccessorOwnerBindErrorV1);
+        }
         // Freeze the owner-authenticated publication, not the retirement-time
-        // snapshot. The sole nonempty replacement path consumed the exact
-        // owner-open timeout-supersession witness above. Every later
+        // snapshot. A nonempty replacement consumed its exact typed
+        // timeout-supersession or recovered-control append witness above. Every later
         // runner/status check is strict against this new frame and therefore
         // still rejects post-bind drift.
         self.successor_frame_identity = successor_ledger.frame_identity();
@@ -2081,6 +2267,7 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
         })
     }
 }
+
 /// Fail-stop rejection of a CompleteTip/H+1 lifecycle-owner join.
 #[derive(Debug, Error)]
 #[error("retired CompleteTip authority does not match the exact canonical H+1 lifecycle owner")]
@@ -2103,6 +2290,45 @@ pub(in crate::sumeragi) struct BoundRecoveredCompleteTipSuccessorOwnerV1 {
 }
 // COMPLETE_TIP_BOUND_SUCCESSOR_LAUNCH_BEGIN
 impl BoundRecoveredCompleteTipSuccessorOwnerV1 {
+    fn launch_with_post_construction_check(
+        self,
+        inputs: super::launch::ProductionLifecycleLaunchInputsV1,
+        post_construction: impl FnOnce(
+            &mut super::launch::LaunchedProductionLifecycleV1,
+            &mut RetiredRecoveredCompleteTipActivationAuthorityV1,
+        ),
+    ) -> Result<
+        Box<LaunchedRecoveredCompleteTipSuccessorLifecycleV1>,
+        super::launch::ProductionLifecycleLaunchErrorV1,
+    > {
+        let authoritative_output_guard = inputs.authoritative_output_guard();
+        let Self {
+            owner,
+            mut retirement,
+        } = self;
+        let mut launched = owner.launch(inputs)?;
+        let launch_operation = authoritative_output_guard
+            .begin_fail_stop_operation()
+            .ok_or(super::launch::ProductionLifecycleLaunchErrorV1::OutputClosed)?;
+        post_construction(&mut launched, &mut retirement);
+        if let Err(error) = launched.reauthenticate_recovered_complete_tip_successor(
+            &mut retirement,
+            &authoritative_output_guard,
+        ) {
+            // Release the authoritative read permit before the launched
+            // services run their blocking fail-stop teardown.
+            drop(launch_operation);
+            drop(launched);
+            return Err(error);
+        }
+        let sealed = Box::new(LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {
+            launched,
+            retirement,
+        });
+        launch_operation.complete();
+        Ok(sealed)
+    }
+
     /// Consume the exact H+1 owner into the generic launch transaction while
     /// keeping its retired-H authority sealed for final runner activation.
     ///
@@ -2118,12 +2344,38 @@ impl BoundRecoveredCompleteTipSuccessorOwnerV1 {
         Box<LaunchedRecoveredCompleteTipSuccessorLifecycleV1>,
         super::launch::ProductionLifecycleLaunchErrorV1,
     > {
-        let Self { owner, retirement } = self;
-        let launched = owner.launch(inputs)?;
-        Ok(Box::new(LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {
-            launched,
-            retirement,
-        }))
+        self.launch_with_post_construction_check(inputs, |_, _| {})
+    }
+
+    /// Launch the real stack, then introduce one foreign service guard before
+    /// the production CompleteTip reauthentication tail.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn launch_with_foreign_service_output_guard_for_test(
+        self,
+        inputs: super::launch::ProductionLifecycleLaunchInputsV1,
+        foreign: std::sync::Arc<crate::sumeragi::output_guard::ConsensusOutputGuard>,
+    ) -> Result<
+        Box<LaunchedRecoveredCompleteTipSuccessorLifecycleV1>,
+        super::launch::ProductionLifecycleLaunchErrorV1,
+    > {
+        self.launch_with_post_construction_check(inputs, move |launched, _retirement| {
+            launched.install_foreign_service_output_guard_for_test(foreign);
+        })
+    }
+
+    /// Launch the real stack, then invalidate only the sealed predecessor
+    /// frame identity before production CompleteTip reauthentication.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn launch_with_retirement_frame_mismatch_for_test(
+        self,
+        inputs: super::launch::ProductionLifecycleLaunchInputsV1,
+    ) -> Result<
+        Box<LaunchedRecoveredCompleteTipSuccessorLifecycleV1>,
+        super::launch::ProductionLifecycleLaunchErrorV1,
+    > {
+        self.launch_with_post_construction_check(inputs, |_launched, retirement| {
+            retirement.invalidate_predecessor_frame_identity_for_test();
+        })
     }
 }
 /// Opaque running H+1 lifecycle stack joined to its retired-H authority.
@@ -2140,6 +2392,17 @@ pub(in crate::sumeragi) struct LaunchedRecoveredCompleteTipSuccessorLifecycleV1 
 }
 
 impl LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn successor_frame_identities_for_test(
+        &self,
+    ) -> (LifecycleDigest, LifecycleDigest) {
+        (
+            self.retirement.successor_frame_identity_for_test(),
+            self.retirement
+                .persisted_successor_frame_identity_for_test(),
+        )
+    }
+
     /// Borrow the sealed H+1 executor and services while ingress stays closed.
     ///
     /// The retired-H authority remains inside this wrapper for the whole
@@ -2766,7 +3029,7 @@ impl AuthenticatedDurableCertifiedBodyPipelineStorageRecoveryCutV1 {
             kura_binding: None,
             apply_service: None,
             adapter_startup: Some(adapter_startup),
-            timeout_supersession_successor: None,
+            recovered_control_owner_open_successor: None,
         })
     }
     #[cfg(test)]
@@ -3103,7 +3366,7 @@ impl ProductionLifecycleOwnerV1 {
                     kura_binding: None,
                     apply_service: None,
                     adapter_startup: Some(adapter_startup),
-                    timeout_supersession_successor: None,
+                    recovered_control_owner_open_successor: None,
                 });
             }
             let adapter_authority = projection
@@ -3199,7 +3462,7 @@ impl ProductionLifecycleOwnerV1 {
                 kura_binding: None,
                 apply_service: None,
                 adapter_startup: Some(adapter_startup),
-                timeout_supersession_successor: None,
+                recovered_control_owner_open_successor: None,
             })
         }
         if let Ok((broadcast, parent_ordinal, child_ordinal)) =
@@ -3254,10 +3517,11 @@ impl ProductionLifecycleOwnerV1 {
                         "recovered control durable row is absent-or-exact invariant failed",
                     )
                 })?;
-            let timeout_supersession_successor = if let Some(staged_supersession) =
+            let recovered_control_owner_open_successor = if let Some(staged_supersession) =
                 staged_timeout_supersession
             {
                 Some(
+                    AuthenticatedRecoveredControlOwnerOpenSuccessorV1::TimeoutSupersession(
                         ledger_store
                             .persist_recovered_timeout_supersession_successor(
                                 staged_supersession,
@@ -3272,7 +3536,25 @@ impl ProductionLifecycleOwnerV1 {
                                     "recovered control timeout supersession successor publication failed",
                                 )
                             })?,
-                    )
+                    ),
+                )
+            } else if staged && (!opened.records.is_empty() || !opened.producer_debts.is_empty()) {
+                Some(
+                    AuthenticatedRecoveredControlOwnerOpenSuccessorV1::ControlAppend(
+                        ledger_store
+                            .persist_recovered_control_append_successor(
+                                &opened,
+                                &repaired,
+                                &projection,
+                                ordinal,
+                            )
+                            .map_err(|_error| {
+                                ProductionRecoveredWalControlStartupErrorV1::new(
+                                    "recovered control append successor publication failed",
+                                )
+                            })?,
+                    ),
+                )
             } else {
                 if staged {
                     ledger_store
@@ -3355,7 +3637,7 @@ impl ProductionLifecycleOwnerV1 {
                 kura_binding: None,
                 apply_service: None,
                 adapter_startup: Some(adapter_startup),
-                timeout_supersession_successor,
+                recovered_control_owner_open_successor,
             })
         }
         open_recovered_control_sign_startup(
@@ -3518,7 +3800,7 @@ impl ProductionLifecycleOwnerV1 {
             kura_binding: None,
             apply_service: None,
             adapter_startup: Some(adapter_startup),
-            timeout_supersession_successor: None,
+            recovered_control_owner_open_successor: None,
         })
     }
     #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -3631,7 +3913,7 @@ impl ProductionLifecycleOwnerV1 {
             kura_binding: None,
             apply_service: None,
             adapter_startup: Some(adapter_startup),
-            timeout_supersession_successor: None,
+            recovered_control_owner_open_successor: None,
         })
     }
     /// Publish or exactly coalesce one recovered Decision body fast-forward.
@@ -3757,7 +4039,7 @@ impl ProductionLifecycleOwnerV1 {
             kura_binding: None,
             apply_service: None,
             adapter_startup: Some(adapter_startup),
-            timeout_supersession_successor: None,
+            recovered_control_owner_open_successor: None,
         })
     }
     /// Bind one paired recovered-WAL open and adapter startup to exact owners.
@@ -3833,7 +4115,7 @@ impl ProductionLifecycleOwnerV1 {
             kura_binding: None,
             apply_service: None,
             adapter_startup: Some(adapter_startup),
-            timeout_supersession_successor: None,
+            recovered_control_owner_open_successor: None,
         })
     }
 }
@@ -3841,7 +4123,18 @@ impl ProductionLifecycleOwnerV1 {
 impl ProductionLifecycleOwnerV1 {
     /// Whether owner-open retained the one-shot timeout-supersession successor proof.
     pub(in crate::sumeragi) fn has_timeout_supersession_successor_for_test(&self) -> bool {
-        self.timeout_supersession_successor.is_some()
+        matches!(
+            self.recovered_control_owner_open_successor.as_ref(),
+            Some(AuthenticatedRecoveredControlOwnerOpenSuccessorV1::TimeoutSupersession(_))
+        )
+    }
+
+    /// Whether owner-open retained the one-shot recovered-control append proof.
+    pub(in crate::sumeragi) fn has_control_append_successor_for_test(&self) -> bool {
+        matches!(
+            self.recovered_control_owner_open_successor.as_ref(),
+            Some(AuthenticatedRecoveredControlOwnerOpenSuccessorV1::ControlAppend(_))
+        )
     }
 
     pub(in crate::sumeragi) fn exact_recovered_body_pipeline_join_for_test(&mut self) -> bool {

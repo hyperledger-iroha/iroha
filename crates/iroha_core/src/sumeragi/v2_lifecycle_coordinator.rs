@@ -38,6 +38,11 @@ mod launch;
 mod ledger;
 #[path = "v2_lifecycle_open.rs"]
 mod open;
+#[cfg(all(test, feature = "bls"))]
+pub(in crate::sumeragi) use open::{
+    authenticated_settled_direct_broadcast_frame_for_test,
+    seed_authenticated_direct_broadcast_for_test,
+};
 #[path = "v2_lifecycle_projection.rs"]
 mod projection;
 pub(in crate::sumeragi) use projection::reducer_fence_wait_source;
@@ -389,8 +394,8 @@ pub(crate) struct ProductionLifecycleOwnerV1 {
     kura_binding: Option<crate::sumeragi::v2::RecoveredLifecycleOwnerKuraBindingV1>,
     apply_service: Option<crate::sumeragi::v2_apply::V2ApplyService>,
     adapter_startup: Option<crate::sumeragi::v2::ProductionLifecycleAdapterStartupV1>,
-    timeout_supersession_successor:
-        Option<ledger::AuthenticatedRecoveredTimeoutSupersessionSuccessorV1>,
+    recovered_control_owner_open_successor:
+        Option<ledger::AuthenticatedRecoveredControlOwnerOpenSuccessorV1>,
 }
 // PRODUCTION_LIFECYCLE_OWNER_DECLARATION_END
 /// Move-only permit for transferring the recovery-replay Apply service.

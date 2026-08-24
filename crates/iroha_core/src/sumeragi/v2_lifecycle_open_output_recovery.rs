@@ -403,6 +403,167 @@ fn unique_invalid_body_validate_parent<'ledger>(
 }
 
 #[cfg(all(test, feature = "bls"))]
+fn authenticated_direct_broadcast_record_for_test(
+    verified: &VerifiedHeightContext,
+    signer: &iroha_crypto::KeyPair,
+    marker: u8,
+    ordinal: u128,
+) -> LifecycleLedgerRecordV1 {
+    use crate::sumeragi::{
+        v2::AdapterEffect,
+        v2_core::{EventTag, Generation},
+        v2_runtime::{RuntimeEffectOwnership, bind_adapter_effect_batch_ownership},
+    };
+    use iroha_crypto::{Hash, HashOf, Signature};
+    use iroha_data_model::{block::consensus_v2 as wire, peer::PeerId};
+
+    let signer_peer = PeerId::new(signer.public_key().clone());
+    let signer_index = verified
+        .context()
+        .roster
+        .iter()
+        .position(|entry| entry.validator == signer_peer)
+        .and_then(|position| u32::try_from(position).ok())
+        .expect("direct Broadcast signer belongs to the verified roster");
+    let round = wire::ConsensusRound {
+        context_id: verified.context().id(),
+        height: verified.context().height,
+        view: 0,
+    };
+    let subject = wire::BlockSubject {
+        parent_block_hash: verified
+            .context()
+            .parent_commit_qc
+            .as_ref()
+            .map(|certificate| certificate.subject.block_hash),
+        block_hash: HashOf::from_untyped_unchecked(Hash::new([marker, 1])),
+        payload_hash: Hash::new([marker, 2]),
+    };
+    let mut vote = wire::Vote {
+        round,
+        proposal_round: round,
+        phase: wire::GlobalPhase::Prepare,
+        subject,
+        execution_commitment: wire::ExecutionCommitment::without_topups_or_merge_carrier(
+            Hash::new([marker, 3]),
+            Hash::new([marker, 4]),
+            Hash::new([marker, 5]),
+            1,
+            Hash::new([marker, 6]),
+        ),
+        signer: signer_index,
+        signature: Vec::new(),
+    };
+    vote.signature = Signature::new(signer.private_key(), &vote.signature_preimage())
+        .payload()
+        .to_vec();
+    let effect = AdapterEffect::Broadcast(wire::ConsensusMessageV2::new(
+        wire::ConsensusMessageV2Payload::Vote(vote),
+    ));
+    let context = super::projection::lifecycle_context(verified.context());
+    let tag = EventTag::new(verified.context().height, 0, Generation::new(0));
+    let ownership = bind_adapter_effect_batch_ownership(
+        std::slice::from_ref(&effect),
+        vec![RuntimeEffectOwnership::fresh_for_test(tag, ordinal)],
+    )
+    .expect("bind direct Broadcast output")
+    .pop()
+    .expect("one direct Broadcast output owner");
+    let pending = ownership
+        .exact_pending_adapter_effect_binding(&effect)
+        .expect("derive pending direct Broadcast output");
+    let prepared = super::work_registry::PreparedLifecycleAdmissionV1::direct_signed(
+        context, verified, effect, pending,
+    )
+    .unwrap_or_else(|_| panic!("prepare authenticated direct Broadcast output"));
+    let candidate = prepared.candidate().clone();
+    let owner = super::OwnerId::new(candidate.causal_root, ordinal);
+    LifecycleLedgerRecordV1::new(
+        candidate.key,
+        owner,
+        ordinal,
+        candidate.work_class,
+        candidate.stage,
+        None,
+        candidate.reconstruction_source,
+        candidate.payload,
+        candidate.replay_authority,
+        DurableContinuation::None,
+    )
+    .expect("construct authenticated direct Broadcast row")
+}
+
+/// Seed one authentic nonterminal direct Broadcast in a CompleteTip successor.
+#[cfg(all(test, feature = "bls"))]
+pub(in crate::sumeragi) fn seed_authenticated_direct_broadcast_for_test(
+    successor_root: &Path,
+    verified: &VerifiedHeightContext,
+    signer: &iroha_crypto::KeyPair,
+    marker: u8,
+) -> (u128, LifecycleDigest) {
+    let context = super::projection::lifecycle_context(verified.context());
+    let (store, current) = LifecycleLedgerStoreV1::open(successor_root, context)
+        .expect("open canonical CompleteTip successor before Broadcast seeding");
+    assert!(
+        current.records().is_empty() && current.producer_debts().is_empty(),
+        "the direct Broadcast fixture begins from the empty retired successor"
+    );
+    let ordinal = current
+        .high_water()
+        .checked_add(1)
+        .expect("direct Broadcast fixture ordinal remains representable");
+    let record =
+        authenticated_direct_broadcast_record_for_test(verified, signer, marker, ordinal);
+    let successor = LifecycleLedgerV1::new(
+        context,
+        ordinal,
+        vec![record],
+        BTreeMap::new(),
+    )
+    .expect("construct direct Broadcast CompleteTip successor");
+    PreparedLifecycleOutputRecoveryV1::assemble(
+        &successor,
+        verified,
+        RecoveredWalStartupProjectionV1::None,
+    )
+    .expect("authenticate the seeded direct Broadcast carrier");
+    store
+        .persist_exact_successor(&current, &successor)
+        .expect("persist the direct Broadcast CompleteTip successor");
+    assert_eq!(
+        store
+            .load()
+            .expect("reload the direct Broadcast CompleteTip successor"),
+        successor
+    );
+    (ordinal, successor.frame_identity())
+}
+
+/// Authenticate the exact settled direct Broadcast row and return its frame.
+#[cfg(all(test, feature = "bls"))]
+pub(in crate::sumeragi) fn authenticated_settled_direct_broadcast_frame_for_test(
+    successor_root: &Path,
+    verified: &VerifiedHeightContext,
+    ordinal: u128,
+) -> LifecycleDigest {
+    let context = super::projection::lifecycle_context(verified.context());
+    let (_store, ledger) = LifecycleLedgerStoreV1::open(successor_root, context)
+        .expect("open settled CompleteTip successor");
+    let record = ledger
+        .records()
+        .iter()
+        .find(|record| record.ordinal() == ordinal)
+        .expect("settled CompleteTip successor retains the direct Broadcast row");
+    assert_eq!(record.work_class(), Some(LifecycleWorkClass::Broadcast));
+    assert_eq!(
+        record.terminal(),
+        Some(Some(TerminalOutcome::Advanced)),
+        "real launch settlement must terminalize the exact Broadcast ordinal as Advanced"
+    );
+    ledger.frame_identity()
+}
+
+#[cfg(all(test, feature = "bls"))]
 mod output_recovery_tests {
     use super::*;
     use crate::sumeragi::{

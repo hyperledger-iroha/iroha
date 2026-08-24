@@ -14904,6 +14904,31 @@ impl Kura {
             .validate_for_header(&record.block_header)
             .map_err(Error::from)
     }
+    /// Decode one archived canonical Kura finality record for an exact-state test.
+    #[cfg(test)]
+    pub(crate) fn decode_v2_finality_record_bytes_for_test(
+        bytes: &[u8],
+    ) -> Result<(BlockHeader, V2FinalityArtifact)> {
+        let mut cursor = bytes;
+        let record = KuraV2FinalityRecord::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
+        if record.encode() != bytes {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "archived Kura v2 finality record is not canonically encoded",
+                ),
+                PathBuf::from("taira-reset11-h7-v2-finality-record.norito"),
+            ));
+        }
+        Self::validate_v2_finality_record_at(
+            Path::new("taira-reset11-h7-v2-finality-record.norito"),
+            record.artifact.height,
+            record.block_header.hash(),
+            &record,
+        )?;
+        record.artifact.verify()?;
+        Ok((record.block_header, record.artifact))
+    }
     /// Read and cryptographically validate a v2 finality artifact for a durable block.
     ///
     /// A missing final path returns `Ok(None)`. Incomplete temporary files left

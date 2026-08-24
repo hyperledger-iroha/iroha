@@ -30,6 +30,412 @@ const TAIRA_RESET11_H4_LANE0_DESCRIPTOR_HASH: [u8; Hash::LENGTH] = [
     0xec, 0xe9, 0xd0, 0xb3, 0x96, 0x7b, 0x36, 0xba, 0x4f, 0x92, 0x69, 0xcf, 0x36, 0x21, 0xc2, 0x3b,
 ];
 
+const TAIRA_RESET11_H7_LANE2_DESCRIPTOR_HASH: [u8; Hash::LENGTH] = [
+    0x43, 0xcd, 0x25, 0xec, 0x05, 0x7a, 0x61, 0x4c, 0x06, 0xbc, 0x45, 0x72, 0xdb, 0xb5, 0x64, 0xbd,
+    0xee, 0x13, 0x44, 0x0a, 0xea, 0xe2, 0x4a, 0x9c, 0x8a, 0xcb, 0x23, 0x9a, 0xf6, 0x02, 0x91, 0xf1,
+];
+
+fn is_exact_taira_pre_release_projection_gap_identity(
+    descriptor_hash: Hash,
+    proposal_height: u64,
+    lane_id: LaneId,
+) -> bool {
+    (descriptor_hash == Hash::prehashed(TAIRA_RESET11_H4_LANE0_DESCRIPTOR_HASH)
+        && proposal_height == 4
+        && lane_id == LaneId::SINGLE)
+        || (descriptor_hash == Hash::prehashed(TAIRA_RESET11_H7_LANE2_DESCRIPTOR_HASH)
+            && proposal_height == 7
+            && lane_id == LaneId::new(2))
+}
+
+fn is_exact_taira_pre_release_projection_gap(descriptor: &LaneBlockDescriptorV1) -> bool {
+    is_exact_taira_pre_release_projection_gap_identity(
+        descriptor.descriptor_hash,
+        descriptor.proposal_height,
+        descriptor.lane_id,
+    ) && descriptor.dataspace_id == DataSpaceId::UNIVERSAL
+        && descriptor.previous_lane_block_height == 0
+        && descriptor.previous_lane_block_descriptor_hash.is_none()
+        && descriptor.lane_block_height == 1
+        && descriptor.lane_block_view == 0
+}
+
+#[cfg(test)]
+mod taira_pre_release_projection_gap_tests {
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    use iroha_crypto::{HashOf, PublicKey};
+    use iroha_data_model::{
+        ChainId,
+        block::{BlockHeader, decode_framed_signed_block},
+    };
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::{kura::Kura, query::store::LiveQueryStore, state::World};
+
+    const RESET11_BLOCK_SLICES: [(usize, usize, &str, &str); 7] = [
+        (
+            0,
+            30_839,
+            "4d985221196a12032a6d82d4209d46070a3a4f5994a73593e14eab380b220af4",
+            "1e8819ab7b55a4e7e41ea3eb8e42aee66d77cc07461ba3b70181428425809231",
+        ),
+        (
+            30_839,
+            1_963,
+            "3699cb51920af49bfc783bfab230895159762bed1945527f33632128f4369da4",
+            "220f9f62721e4a09e8d271363fb3c764b0bba46963a86fee5a7d4d74630961e3",
+        ),
+        (
+            32_802,
+            2_180,
+            "266ecf0033f874f2917cce81745c7db8bf2f0315d6d15bb50e93150a75b709d9",
+            "8282822e96f1a2a0e9186fbe0e5ccc89b2ba4266d69c15e0d394ca793998df75",
+        ),
+        (
+            34_982,
+            3_546,
+            "2eb0dc89e29b5c0e417129d1aa07104eff97369829dde6c3b43b2b7dda47892b",
+            "4c77b61878f46f1b2f9c276ae5a562c989f1c2879a34486bb8d5fc2db273e6bb",
+        ),
+        (
+            38_528,
+            2_115,
+            "4c4b78a860536903ffdb8a170d27d77ec47d76fbbca1e1dc1a5a686730c463be",
+            "8f28750b1acdbfa4e38d2609602729c049df9bbf0bc1763302aef98f1c8db651",
+        ),
+        (
+            40_643,
+            2_180,
+            "2cc2720d32bd3330120b060c8108cbb2950a99e4eb212b18289022af6838e333",
+            "1bbc30547138ed635466ca5e08a25543bc29e105619c4f0b761be4ccafe489b1",
+        ),
+        (
+            42_823,
+            69_172,
+            "18dba830d6a13bf61ce58e9071dd6c74448153e2abb9bbc236fe05d396346e95",
+            "0e3a0e86b8119d40b58954db7fbd0262c1d445cb08e00712cdc0fb6f34144a0f",
+        ),
+    ];
+
+    fn archived_fixture(compressed_hex: &str, expected_sha256: &str) -> Vec<u8> {
+        let compressed = hex::decode(compressed_hex.lines().collect::<String>())
+            .expect("decode archived reset-11 fixture hex");
+        let bytes = zstd::stream::decode_all(compressed.as_slice())
+            .expect("decompress archived reset-11 fixture");
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            expected_sha256,
+            "archived reset-11 public evidence changed"
+        );
+        bytes
+    }
+
+    fn archived_reset11_blocks() -> Vec<u8> {
+        archived_fixture(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/taira_reset11_h7/blocks_h1_h7.zst.hex"
+            )),
+            "c7900654c6199ecf650e07ba3e5cdda461c50ffa655c5d8792de053b30fab288",
+        )
+    }
+
+    fn archived_reset11_h7_finality_record() -> Vec<u8> {
+        archived_fixture(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/taira_reset11_h7/h7_v2_finality_record.zst.hex"
+            )),
+            "8af0c444ad280484e82d579635e410abc736c23c83b4ec348a357ac7264f1fdd",
+        )
+    }
+
+    fn archived_reset11_lane2_certified_block() -> crate::kura::CertifiedLaneBlockArtifact {
+        let bytes = archived_fixture(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/taira_reset11_h7/lane2_certified_block.zst.hex"
+            )),
+            "c78abe37a3a5977144559cad9a4798fd3fb62d96acbf60f7f14a4b02198e330e",
+        );
+        let artifact = norito::decode_canonical(&bytes)
+            .expect("decode archived reset-11 lane-2 certified block");
+        Kura::validate_certified_lane_block_artifact(&artifact)
+            .expect("authenticate archived reset-11 lane-2 certificate");
+        artifact
+    }
+
+    fn reset11_hash(encoded: &str) -> Hash {
+        encoded.parse().expect("parse archived reset-11 hash")
+    }
+
+    fn reset11_height6_h7_lane2_descriptor() -> LaneBlockDescriptorV1 {
+        let validator_set = [
+            "ea01308F5F05CC7275265B1CFC6F00F749274AB486549C333B9C959067EBD15524565D2399039149D1E021DFAC4B858458F1C5",
+            "ea0130AD2315DE61804983BEA7E56275CBF56D790455C71A57842D6052F6E51FB92C5BF3F96C4C09D7F2F840F3284371478B9F",
+            "ea0130B30D4B49DCAC7892CB6DD0B44F4694150EAA0F07DEEE51BE881E7B41C4A15A18EF356F56C7C9B8DCC3D40DA98CBF956E",
+            "ea0130B77C1EE42203B058E1173B6757AD93ADF643EAA3D6253FF7D1205C4D42D4705E4989D3786A8295FDECD9640DE156E136",
+        ]
+        .into_iter()
+        .map(|encoded| {
+            PeerId::new(
+                encoded
+                    .parse::<PublicKey>()
+                    .expect("parse archived reset-11 validator key"),
+            )
+        })
+        .collect::<Vec<_>>();
+        LaneBlockDescriptorV1 {
+            lane_id: LaneId::new(2),
+            dataspace_id: DataSpaceId::UNIVERSAL,
+            lane_incarnation: reset11_hash(
+                "bc3d417d0d1c34969179097db3616a2fc04f65ed86ce3b1ef09ceef529613981",
+            ),
+            proposal_height: 7,
+            previous_lane_block_height: 0,
+            previous_lane_block_descriptor_hash: None,
+            lane_block_height: 1,
+            lane_block_view: 0,
+            subject_hash: reset11_hash(
+                "b813e27b35e347713f7a08b00c7443b00980c7d71a43858c63745359e442aa99",
+            ),
+            payload_ownership_hash: reset11_hash(
+                "270d15a49d15df549896f0dbbac0ab378350d1a8c2c5ef1b95b6333983217b49",
+            ),
+            rbc_instance_hash: reset11_hash(
+                "7290d907c36cb658fd0e460eba6443051671af259b6776524a9ea6a812ed9777",
+            ),
+            accepted_candidate_indices: vec![0],
+            accepted_transaction_hashes: vec![reset11_hash(
+                "f256cb09f7b4c32217f681fcd05a9bd0b9d3d7772e52ebca9f7ac363caec50d9",
+            )],
+            validator_set_hash_version: 1,
+            validator_set_hash: HashOf::from_untyped_unchecked(reset11_hash(
+                "14ef1c0debcfd3ade363e60a83d5e1834c4ca3468a6b71140528d6d5441c39ab",
+            )),
+            validator_set,
+            validator_count: 4,
+            min_quorum: 3,
+            qc_mode_tag: "iroha2-consensus::npos-sumeragi@v2::height-context:81b45f8c742478d5cbe4a40927f88b6f3f62b25b800eef49cf9a529e388fa0a3::epoch:0::lane-relay:v1:0:2".to_owned(),
+            descriptor_hash: Hash::prehashed(TAIRA_RESET11_H7_LANE2_DESCRIPTOR_HASH),
+        }
+    }
+
+    #[test]
+    fn archived_height6_h7_lane2_descriptor_recomputes_both_canonical_hashes() {
+        let descriptor = reset11_height6_h7_lane2_descriptor();
+
+        assert_eq!(
+            descriptor.computed_validator_set_hash(),
+            descriptor.validator_set_hash
+        );
+        assert_eq!(
+            descriptor.computed_descriptor_hash(),
+            Hash::prehashed(TAIRA_RESET11_H7_LANE2_DESCRIPTOR_HASH)
+        );
+        assert_eq!(
+            descriptor.computed_descriptor_hash(),
+            descriptor.descriptor_hash
+        );
+    }
+
+    /// Provenance: reset-11 validator-1 public Kura evidence acquired under
+    /// receipt SHA-256 0ae3805485274233e097786bd001de037ade27be61bad9106c82d86b1c884536.
+    #[cfg(feature = "bls")]
+    #[test]
+    fn archived_height6_h7_lane2_authenticates_exact_finality_committee() {
+        let blocks = archived_reset11_blocks();
+        let network_id =
+            NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+                reset11_hash("1e8819ab7b55a4e7e41ea3eb8e42aee66d77cc07461ba3b70181428425809231"),
+            ));
+        let kura = Kura::blank_kura_for_testing();
+        let state = State::try_new_with_chain_and_network_id_with_default_telemetry(
+            World::default(),
+            Arc::clone(&kura),
+            LiveQueryStore::start_test(),
+            ChainId::from("taira-reset11-h7-authenticated-committee"),
+            network_id,
+        )
+        .expect("construct exact-network reset-11 state");
+        let mut h7 = None;
+        let mut previous_hash = None;
+        let mut committed_hashes = state.block_hashes.block();
+        for (index, (offset, length, slice_sha256, block_hash)) in
+            RESET11_BLOCK_SLICES.into_iter().enumerate()
+        {
+            let slice = &blocks[offset..offset + length];
+            assert_eq!(hex::encode(Sha256::digest(slice)), slice_sha256);
+            let block = decode_framed_signed_block(slice)
+                .expect("decode canonical archived reset-11 block frame");
+            let height = index + 1;
+            assert_eq!(block.header().height().get(), height as u64);
+            assert_eq!(block.header().prev_block_hash(), previous_hash);
+            assert_eq!(
+                block.hash(),
+                HashOf::from_untyped_unchecked(reset11_hash(block_hash))
+            );
+            previous_hash = Some(block.hash());
+            // The authorized public evidence subset contains the exact canonical
+            // block log but not every historical certified-merge sidecar. Install
+            // those already authenticated bytes through Kura's test-only raw
+            // canonical path; do not synthesize sidecar authority or rewrite the
+            // archived carriers.
+            let block = Arc::new(block);
+            kura.persist_block_immediate_for_bench(&block)
+                .expect("persist exact archived reset-11 block bytes");
+            kura.append_pending_block_for_bench(Arc::clone(&block));
+            committed_hashes.push_for_tests(block.hash());
+            if height == 7 {
+                h7 = Some(Arc::clone(&block));
+            }
+        }
+        committed_hashes.commit();
+        kura.flush_archived_block_fixture_for_test()
+            .expect("publish the archived reset-11 H1-H7 durable marker");
+        assert_eq!(
+            kura.exact_durable_blocks_count()
+                .expect("count archived reset-11 blocks"),
+            7
+        );
+        let h7 = h7.expect("archived chain contains H7");
+        assert!(
+            h7.execution_context()
+                .expect("archived H7 execution context")
+                .lane_payload_ownerships
+                .is_empty(),
+            "reset-11 H7 predates the global lane-ownership projection"
+        );
+
+        let finality_bytes = archived_reset11_h7_finality_record();
+        let (finalized_header, finality) =
+            Kura::decode_v2_finality_record_bytes_for_test(&finality_bytes)
+                .expect("decode and verify archived reset-11 H7 finality");
+        assert_eq!(finalized_header, h7.header());
+        assert_eq!(finality.block_hash, h7.hash());
+        assert_eq!(finality.height_context.network_id, network_id);
+        assert_eq!(finality.height_context.height, 7);
+        assert_eq!(finality.height_context.roster.len(), 4);
+        assert_eq!(finality.height_context.quorum.min_signers, 3);
+        assert_eq!(finality.height_context.quorum.total_power, 4);
+
+        let mut roster_drift = finality.clone();
+        roster_drift.height_context.roster.swap(0, 1);
+        assert!(roster_drift.verify().is_err());
+        assert!(kura.store_v2_finality_artifact(&roster_drift).is_err());
+        let (installed_header, installed_finality) = kura
+            .install_archived_v2_finality_record_for_test(&h7, &finality_bytes)
+            .expect("install exact archived reset-11 H7 finality envelope");
+        assert_eq!(installed_header, finalized_header);
+        assert_eq!(installed_finality, finality);
+
+        let certified = archived_reset11_lane2_certified_block();
+        let descriptor = certified.proposal.descriptor;
+        assert_eq!(descriptor, reset11_height6_h7_lane2_descriptor());
+        assert_eq!(
+            descriptor.computed_descriptor_hash(),
+            Hash::prehashed(TAIRA_RESET11_H7_LANE2_DESCRIPTOR_HASH)
+        );
+        let committee = authenticated_committee_for_descriptor(&state, &descriptor)
+            .expect("recover authenticated reset-11 H7 lane-2 committee");
+        assert_eq!(committee, descriptor.validator_set);
+        assert_eq!(
+            committee,
+            finality
+                .height_context
+                .roster
+                .iter()
+                .map(|entry| entry.validator.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let mut field_drift = descriptor;
+        field_drift.subject_hash =
+            reset11_hash("b913e27b35e347713f7a08b00c7443b00980c7d71a43858c63745359e442aa99");
+        field_drift.descriptor_hash = field_drift.computed_descriptor_hash();
+        assert_eq!(
+            field_drift.computed_descriptor_hash(),
+            field_drift.descriptor_hash
+        );
+        assert_eq!(
+            authenticated_committee_for_descriptor(&state, &field_drift),
+            Err("finalized proposal-height block does not bind this lane descriptor")
+        );
+        assert!(
+            state
+                .block_by_height(NonZeroUsize::new(7).expect("H7 is non-zero"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn accepts_only_the_two_exact_descriptor_identities() {
+        let lane0 = Hash::prehashed(TAIRA_RESET11_H4_LANE0_DESCRIPTOR_HASH);
+        let lane2 = Hash::prehashed(TAIRA_RESET11_H7_LANE2_DESCRIPTOR_HASH);
+
+        assert!(is_exact_taira_pre_release_projection_gap_identity(
+            lane0,
+            4,
+            LaneId::SINGLE
+        ));
+        assert!(is_exact_taira_pre_release_projection_gap_identity(
+            lane2,
+            7,
+            LaneId::new(2)
+        ));
+        assert!(!is_exact_taira_pre_release_projection_gap_identity(
+            lane2,
+            6,
+            LaneId::new(2)
+        ));
+        assert!(!is_exact_taira_pre_release_projection_gap_identity(
+            lane2,
+            7,
+            LaneId::new(1)
+        ));
+        assert!(!is_exact_taira_pre_release_projection_gap_identity(
+            lane0,
+            7,
+            LaneId::new(2)
+        ));
+    }
+
+    #[test]
+    fn accepts_only_the_exact_height6_h7_lane2_recovery_shape() {
+        let descriptor = reset11_height6_h7_lane2_descriptor();
+        assert!(is_exact_taira_pre_release_projection_gap(&descriptor));
+
+        let mut wrong_dataspace = descriptor.clone();
+        wrong_dataspace.dataspace_id = DataSpaceId::new(1);
+        assert!(!is_exact_taira_pre_release_projection_gap(&wrong_dataspace));
+
+        let mut wrong_predecessor_height = descriptor.clone();
+        wrong_predecessor_height.previous_lane_block_height = 1;
+        assert!(!is_exact_taira_pre_release_projection_gap(
+            &wrong_predecessor_height
+        ));
+
+        let mut unexpected_predecessor_hash = descriptor.clone();
+        unexpected_predecessor_hash.previous_lane_block_descriptor_hash =
+            Some(Hash::prehashed([0x15; Hash::LENGTH]));
+        assert!(!is_exact_taira_pre_release_projection_gap(
+            &unexpected_predecessor_hash
+        ));
+
+        let mut wrong_lane_height = descriptor.clone();
+        wrong_lane_height.lane_block_height = 2;
+        assert!(!is_exact_taira_pre_release_projection_gap(
+            &wrong_lane_height
+        ));
+
+        let mut wrong_lane_view = descriptor;
+        wrong_lane_view.lane_block_view = 1;
+        assert!(!is_exact_taira_pre_release_projection_gap(&wrong_lane_view));
+    }
+}
+
 /// Exact lane/dataspace route whose consensus authority is being resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneAuthorityRoute {
@@ -673,21 +1079,16 @@ pub(super) fn authenticated_committee_for_descriptor(
     let mut ownerships = ownerships.take(2);
     let Some(ownership) = ownerships.next() else {
         // Reset-11 was produced before global blocks persisted the complete
-        // lane-payload ownership projection.  Its one certified lane-zero
-        // block was nevertheless authorized with the producer's canonical
-        // proposal-height committee.  Retain that exact, narrow recovery
-        // corridor only for the exact authenticated descriptor emitted by the
-        // reset producer.  The live State height may already expose a staged
-        // successor while this source is selected, so height is not a stable
-        // discriminator here; the immutable descriptor and H4 finality are.
+        // lane-payload ownership projection. Its two certified lane blocks
+        // were nevertheless authorized with the producer's canonical
+        // proposal-height committees. Retain that exact, narrow recovery
+        // corridor only for the two authenticated descriptors emitted by the
+        // reset producer. The live State height may already expose a staged
+        // successor while this source is selected, so it is not a stable
+        // discriminator here; the immutable descriptor and proposal-height
+        // finality are.
         if crate::sumeragi::v2_context::uses_pre_release_taira_nexus_projection(&state.network_id)
-            && descriptor.descriptor_hash == Hash::prehashed(TAIRA_RESET11_H4_LANE0_DESCRIPTOR_HASH)
-            && descriptor.proposal_height == 4
-            && descriptor.lane_id == LaneId::SINGLE
-            && descriptor.dataspace_id == DataSpaceId::UNIVERSAL
-            && descriptor.previous_lane_block_height == 0
-            && descriptor.previous_lane_block_descriptor_hash.is_none()
-            && descriptor.lane_block_height == 1
+            && is_exact_taira_pre_release_projection_gap(descriptor)
         {
             let committee = finality
                 .height_context

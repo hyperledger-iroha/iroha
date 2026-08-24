@@ -229,18 +229,11 @@ fn assert_autonomous_batch_transfer_carrier_roundtrip(mode: QueuePlanTransferFix
             .expect("committed marker lookup"),
         "batch effects and receipt-bound execution must have one applied marker set"
     );
-    match state.block_with_certified_merge_entry(carrier.header().clone(), &entry) {
-        Err(MergeLedgerCommitError::NonMonotonicEpoch {
-            expected,
-            attempted,
-        }) => {
-            assert_eq!(expected, 2);
-            assert_eq!(attempted, 1);
-        }
-        Err(MergeLedgerCommitError::ExecutionMarkerConflict(_)) => {}
-        Err(error) => panic!("unexpected autonomous batch replay rejection: {error:?}"),
-        Ok(_) => panic!("committed autonomous batch replay must fail closed"),
-    }
+    assert!(matches!(
+        state.block_with_certified_merge_entry(carrier.header().clone(), &entry),
+        Err(MergeLedgerCommitError::ExecutionMarkerConflict(message))
+            if message.contains("exact canonical merge execution carrier is already applied")
+    ));
     assert_eq!(balance(&source_asset), Quantity::from(13_u32));
     assert_eq!(balance(&destination_assets[0]), Quantity::from(3_u32));
     assert_eq!(balance(&destination_assets[1]), Quantity::from(4_u32));
@@ -252,6 +245,792 @@ fn autonomous_atomic_batch_receipts_survive_production_carrier_validation_and_ap
 #[test]
 fn autonomous_independent_batch_receipts_and_fastpq_survive_production_carrier_once() {
     assert_autonomous_batch_transfer_carrier_roundtrip(QueuePlanTransferFixture::IndependentBatch);
+}
+#[expect(
+    clippy::too_many_lines,
+    reason = "the reset-15 regression authenticates one two-entrypoint autonomous lane payload"
+)]
+fn reset15_two_queue_plan_source_for_state_test(
+    state: &State,
+    bindings: [&crate::torii_proxy::QueuePlanAdmissionBindingV2; 2],
+    reservations: &[crate::queue::LaneReservedTransaction],
+    activation_validator_keypairs: &[KeyPair],
+) -> MergeExecutionSource {
+    assert_eq!(
+        reservations.len(),
+        2,
+        "reset-15 recovery must hand exactly two durable QueuePlan owners to the lane"
+    );
+    let entrypoints = reservations
+        .iter()
+        .map(|reservation| reservation.clone_accepted().entrypoint().clone())
+        .collect::<Vec<_>>();
+    let routing_plans = reservations
+        .iter()
+        .map(|reservation| reservation.routing_plan().clone())
+        .collect::<Vec<_>>();
+    let reservation_keys = reservations
+        .iter()
+        .map(|reservation| *reservation.key())
+        .collect::<Vec<_>>();
+    let base = autonomous_merge_source_for_queue_plan_admission_test(
+        state,
+        bindings[0],
+        entrypoints[0].clone(),
+        routing_plans[0].clone(),
+        activation_validator_keypairs,
+    );
+    let mut proposal = base.origin_proposal;
+    proposal.descriptor.accepted_candidate_indices = vec![0, 1];
+    proposal.descriptor.accepted_transaction_hashes = entrypoints
+        .iter()
+        .map(|entrypoint| Hash::from(entrypoint.hash()))
+        .collect();
+    proposal.descriptor.descriptor_hash = proposal.descriptor.computed_descriptor_hash();
+    proposal.proposal_hash = proposal.computed_proposal_hash();
+
+    let validator_set = proposal.descriptor.validator_set.clone();
+    let validator_count = validator_set.len();
+    let min_quorum = crate::sumeragi::network_topology::commit_quorum_from_len(validator_count);
+    let producer = crate::lane_consensus::deterministic_lane_author(
+        &validator_set,
+        proposal.descriptor.lane_block_height,
+    )
+    .cloned()
+    .expect("reset-15 fixture has a deterministic lane producer");
+    let producer_keypair = activation_validator_keypairs
+        .iter()
+        .find(|keypair| keypair.public_key() == producer.public_key())
+        .expect("reset-15 fixture retains the lane producer key");
+    for (index, ((binding, entrypoint), reservation)) in bindings
+        .iter()
+        .zip(&entrypoints)
+        .zip(&reservation_keys)
+        .enumerate()
+    {
+        assert_eq!(
+            reservation.entrypoint_hash,
+            entrypoint.hash(),
+            "recovered reservation {index} must own its exact Queue entrypoint"
+        );
+        assert_eq!(
+            reservation.queue_plan_admission_binding_hash,
+            binding.canonical_hash(),
+            "recovered reservation {index} must retain its ingress-authored binding"
+        );
+        assert_eq!(
+            reservation.routing_plan_digest,
+            routing_plans[index].digest(),
+            "recovered reservation {index} must retain its admitted routing plan"
+        );
+        assert_eq!(reservation.lane_id, proposal.descriptor.lane_id);
+        assert_eq!(reservation.dataspace_id, proposal.descriptor.dataspace_id);
+        assert_eq!(
+            reservation.lane_incarnation,
+            proposal.descriptor.lane_incarnation
+        );
+        assert_eq!(
+            reservation.proposal_height,
+            proposal.descriptor.proposal_height
+        );
+        assert_eq!(
+            reservation.lane_block_height,
+            proposal.descriptor.lane_block_height
+        );
+        assert_eq!(
+            reservation.lane_block_view,
+            proposal.descriptor.lane_block_view
+        );
+    }
+    let native_amx_receipts = vec![None; entrypoints.len()];
+    let network_id = *state.network_id_ref();
+    let epoch = crate::sumeragi::epoch_for_height_from_world(
+        &state.world.view(),
+        proposal.descriptor.proposal_height,
+    );
+    let payload = crate::lane_consensus::LaneExecutablePayloadV1::new_signed_with_reservations(
+        network_id,
+        epoch,
+        proposal.clone(),
+        entrypoints.clone(),
+        reservation_keys,
+        routing_plans,
+        native_amx_receipts,
+        producer,
+        producer_keypair.private_key(),
+    )
+    .expect("reset-15 two-QueuePlan payload is canonical");
+
+    let validator_pops = validator_set
+        .iter()
+        .map(|validator| {
+            let keypair = activation_validator_keypairs
+                .iter()
+                .find(|keypair| keypair.public_key() == validator.public_key())
+                .expect("reset-15 fixture retains every lane validator key");
+            iroha_crypto::bls_normal_pop_prove(keypair.private_key())
+                .expect("reset-15 lane validator PoP")
+        })
+        .collect::<Vec<_>>();
+    let selected_keypairs = validator_set
+        .iter()
+        .take(min_quorum)
+        .map(|validator| {
+            activation_validator_keypairs
+                .iter()
+                .find(|keypair| keypair.public_key() == validator.public_key())
+                .expect("reset-15 fixture retains every selected lane validator key")
+        })
+        .collect::<Vec<_>>();
+    let prepare_body = proposal.vote_body(CertPhase::Prepare);
+    let availability_body = crate::lane_consensus::lane_payload_availability_body(
+        &payload, &proposal, network_id, epoch,
+    )
+    .expect("reset-15 payload availability body");
+    let prepare_votes = selected_keypairs
+        .iter()
+        .map(|keypair| {
+            let availability_vote =
+                crate::lane_consensus::LanePayloadAvailabilityVoteV1::new_signed(
+                    availability_body.clone(),
+                    PeerId::new(keypair.public_key().clone()),
+                    validator_pops.clone(),
+                    keypair.private_key(),
+                )
+                .expect("reset-15 payload availability vote");
+            crate::lane_consensus::LaneBlockVoteV1 {
+                body: prepare_body.clone(),
+                signer: PeerId::new(keypair.public_key().clone()),
+                bls_signature: Signature::try_new(
+                    keypair.private_key(),
+                    &prepare_body.signature_preimage(),
+                )
+                .expect("reset-15 prepare signature")
+                .payload()
+                .to_vec(),
+                payload_availability_vote: Some(availability_vote),
+            }
+        })
+        .collect::<Vec<_>>();
+    let prepare_qc = crate::lane_consensus::aggregate_lane_block_votes_to_qc(
+        prepare_body,
+        validator_set.clone(),
+        &prepare_votes,
+    )
+    .expect("reset-15 availability-certified PrepareQC");
+    let commit_votes = selected_keypairs
+        .iter()
+        .map(|keypair| signed_lane_block_vote_for_state_test(&proposal, CertPhase::Commit, keypair))
+        .collect::<Vec<_>>();
+    let commit_qc = crate::lane_consensus::aggregate_lane_block_votes_to_qc(
+        proposal.vote_body(CertPhase::Commit),
+        validator_set,
+        &commit_votes,
+    )
+    .expect("reset-15 CommitQC");
+    let signer_pops = selected_keypairs
+        .iter()
+        .map(|keypair| {
+            (
+                keypair.public_key().clone(),
+                iroha_crypto::bls_normal_pop_prove(keypair.private_key())
+                    .expect("reset-15 selected signer PoP"),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let certified = crate::kura::CertifiedLaneBlockArtifact::new(
+        crate::lane_consensus::CommittedLaneBlockSession {
+            proposal: proposal.clone(),
+            prepare_qc: prepare_qc.clone(),
+            commit_qc,
+        },
+        signer_pops,
+    );
+    let autonomous = crate::kura::AutonomousLaneBlockArtifact {
+        format: crate::kura::AutonomousLaneBlockArtifactFormat::Current,
+        executable_payload: payload.clone(),
+        availability_certificate: Some(
+            crate::lane_consensus::DurableLanePayloadAvailabilityCertificateV1 {
+                certificate: prepare_qc,
+            },
+        ),
+        view_checkpoint: None,
+        new_view_certificates: Vec::new(),
+    };
+    let bundle = crate::kura::AutonomousLaneMergeBundleV1 {
+        version: crate::kura::AutonomousLaneMergeBundleV1::VERSION,
+        autonomous,
+        certified: certified.clone(),
+    };
+    let source_bundle = bundle
+        .encode_framed()
+        .expect("reset-15 autonomous bundle encoding");
+    crate::kura::Kura::validate_autonomous_lane_merge_bundle(&bundle, network_id, epoch)
+        .expect("reset-15 autonomous bundle validation");
+    let input =
+        crate::kura::LaneBlockExecutionInputArtifact::new(crate::kura::RecoveredLaneBlockPayload {
+            proposal: proposal.clone(),
+            source: crate::kura::LaneBlockExecutionSourceV1::autonomous_lane(
+                network_id,
+                epoch,
+                payload.payload_hash,
+            ),
+            entrypoints: payload.entrypoints.clone(),
+            reservation_keys: payload.reservation_keys.clone(),
+            routing_plans: payload.routing_plans.clone(),
+            native_amx_receipts: payload.native_amx_receipts.clone(),
+        });
+    MergeExecutionSource {
+        bundle_hash: merge_execution_source_bundle_hash(&source_bundle),
+        source_bundle,
+        origin_proposal: proposal,
+        certified,
+        input,
+    }
+}
+#[expect(
+    clippy::too_many_lines,
+    reason = "the reset-15 regression crosses real admission, inflight, restart, and reservation seams"
+)]
+fn reset15_h5_q2_two_queue_plan_carrier_fixture() -> (State, MergeLedgerEntry, SignedBlock) {
+    let (state, validator_keypairs, commit_keypairs, mut parent) =
+        configured_single_lane_merge_state();
+    let mut finality_chain = vec![parent.clone()];
+    for expected_height in 2..=5 {
+        let block = empty_global_block_after(Some(&parent));
+        assert_eq!(block.header().height().get(), expected_height);
+        state
+            .kura
+            .store_block(Arc::new(block.clone()))
+            .expect("persist reset-15 pre-carrier block");
+        commit_block_metadata_to_state(&state, &block);
+        finality_chain.push(block.clone());
+        parent = block;
+    }
+    assert_eq!(state.committed_height(), 5);
+
+    let routing_plan = crate::queue::RoutingPlan::single(crate::queue::RoutingDecision::new(
+        LaneId::SINGLE,
+        DataSpaceId::UNIVERSAL,
+    ));
+    let entrypoints = [
+        queue_plan_transfer_entrypoint_for_state_test(
+            &state,
+            0x6A,
+            QueuePlanTransferFixture::Single,
+        ),
+        queue_plan_transfer_entrypoint_for_state_test(
+            &state,
+            0x6B,
+            QueuePlanTransferFixture::Single,
+        ),
+    ];
+    let journal_dir = tempfile::tempdir().expect("reset-15 Queue recovery journal directory");
+    let plan_journal_path = journal_dir.path().join("queue-plans.norito");
+    let reservation_journal_path = journal_dir.path().join("lane-reservations.norito");
+    let (_time_handle, time_source) =
+        iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(1));
+    let source_queue = Arc::new(crate::queue::Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time_source,
+    ));
+    assert_eq!(
+        source_queue
+            .install_plan_journal(&plan_journal_path, 1024 * 1024, true)
+            .expect("install reset-15 source QueuePlan journal"),
+        0
+    );
+    let accepted = entrypoints
+        .iter()
+        .cloned()
+        .map(|entrypoint| {
+            crate::tx::AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(entrypoint))
+        })
+        .collect::<Vec<_>>();
+    let mut bindings = Vec::with_capacity(2);
+    for transaction in &accepted {
+        let admitted_plan = source_queue
+            .route_plan_with_state(transaction, &state)
+            .expect("resolve reset-15 QueuePlan route through production admission");
+        assert_eq!(admitted_plan, routing_plan);
+        let admission_context = source_queue
+            .plan_admission_context_with_state(&state, &admitted_plan)
+            .expect("capture reset-15 QueuePlan lifecycle context");
+        assert_eq!(admission_context.authority_height, 5);
+        assert_eq!(admission_context.proposal_height, 6);
+        let binding = crate::torii_proxy::QueuePlanAdmissionBindingV2::new(
+            state.network_id_ref(),
+            transaction.entrypoint(),
+            &admitted_plan,
+            admission_context,
+            source_queue.queue_plan_admission_timestamp_ms(),
+        )
+        .expect("build reset-15 ingress-authored QueuePlan binding");
+        let admission = source_queue
+            .push_with_lane_with_state_and_routing_plan_strict_global_admission_claim(
+                transaction.clone(),
+                &state,
+                admitted_plan,
+                &binding,
+            )
+            .expect("durably admit reset-15 QueuePlan carrier through production Queue");
+        assert_eq!(
+            crate::torii_proxy::QueuePlanAdmissionBindingV2::try_from_durable_admission(&admission),
+            Ok(binding.clone())
+        );
+        bindings.push(binding);
+    }
+    assert_eq!(source_queue.active_len(), 2, "reset-15 must retain Q2");
+    assert_eq!(
+        source_queue.queued_len(),
+        2,
+        "both accepted faucet-shaped carriers start in the production FIFO"
+    );
+    for binding in &bindings {
+        let certificate =
+            queue_plan_admission_certificate_bytes_for_state_test(binding, &validator_keypairs);
+        seed_exact_queue_plan_admission_state_for_test(&state, &certificate);
+    }
+
+    let mut selected = Vec::new();
+    source_queue.get_transactions_for_block_with_state(
+        &state,
+        NonZeroUsize::new(1).expect("one reset-15 inflight guard"),
+        &mut selected,
+    );
+    assert_eq!(selected.len(), 1);
+    assert_eq!(source_queue.active_len(), 2);
+    assert_eq!(
+        source_queue.queued_len(),
+        1,
+        "the preserved reset-15 shape has one selected owner and one queued owner"
+    );
+    let crashed_hash = selected[0].as_ref().hash_as_entrypoint();
+    assert!(
+        accepted
+            .iter()
+            .any(|transaction| transaction.hash_as_entrypoint() == crashed_hash)
+    );
+    let _crashed_inflight = core::mem::ManuallyDrop::new(
+        selected
+            .pop()
+            .expect("reset-15 crash image retains one real Queue guard"),
+    );
+    drop(selected);
+    drop(source_queue);
+
+    let recovered_queue = Arc::new(crate::queue::Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time_source,
+    ));
+    assert_eq!(
+        recovered_queue
+            .install_lane_reservation_journal(&reservation_journal_path, 1024 * 1024)
+            .expect("install reset-15 reservation recovery journal"),
+        crate::queue::LaneQueueReservationReplaySummary::default()
+    );
+    assert_eq!(
+        recovered_queue
+            .install_plan_journal(&plan_journal_path, 1024 * 1024, true)
+            .expect("reopen reset-15 QueuePlan journal"),
+        2,
+        "both durable Q2 claims must survive the inflight crash image"
+    );
+    let replay = recovered_queue
+        .replay_plan_journal(&state)
+        .expect("recover reset-15 H5/Q2 through the production startup replay");
+    assert_eq!(replay.records, 2);
+    assert_eq!(replay.replayed, 2);
+    assert_eq!(replay.tombstoned_committed, 0);
+    assert_eq!(replay.tombstoned_expired, 0);
+    assert_eq!(replay.tombstoned_conflicting_global_admission, 0);
+    assert_eq!(recovered_queue.active_len(), 2);
+    assert_eq!(
+        recovered_queue.queued_len(),
+        2,
+        "startup replay must restore the selected crash owner and FIFO sibling exactly once"
+    );
+
+    let coordinator = bindings[0]
+        .admission_context
+        .route_incarnations
+        .first()
+        .expect("reset-15 binding has a coordinator");
+    assert!(bindings.iter().all(|binding| {
+        binding
+            .admission_context
+            .route_incarnations
+            .first()
+            .is_some_and(|route| route == coordinator)
+    }));
+    let reservations = recovered_queue
+        .reserve_transactions_for_lane(
+            &state,
+            crate::queue::LaneQueueReservationScopeV1 {
+                lane_id: coordinator.leg.route.lane_id,
+                dataspace_id: coordinator.leg.route.dataspace_id,
+                lane_incarnation: coordinator.lane_incarnation,
+                proposal_height: 6,
+                lane_block_height: 1,
+                lane_block_view: 0,
+                reservation_owner_hash: Hash::new(b"reset-15:h5:q2:recovered-owner"),
+                proposal_identity_hash: Hash::new(b"reset-15:h5:q2:recovered-slot"),
+            },
+            NonZeroUsize::new(2).expect("two reset-15 reservations"),
+        )
+        .expect("transfer recovered Q2 ownership through the production reservation journal");
+    assert_eq!(reservations.len(), 2);
+    assert_eq!(recovered_queue.active_len(), 2);
+    assert_eq!(
+        recovered_queue.queued_len(),
+        0,
+        "both recovered transactions are now durably inflight under one lane slot"
+    );
+    let mut expected_live_reservations = reservations
+        .iter()
+        .map(|reservation| *reservation.key())
+        .collect::<Vec<_>>();
+    expected_live_reservations.sort_by_key(crate::queue::LaneQueueReservationKeyV2::digest);
+    assert_eq!(
+        recovered_queue.live_lane_reservations(),
+        expected_live_reservations
+    );
+    let source = reset15_two_queue_plan_source_for_state_test(
+        &state,
+        [&bindings[0], &bindings[1]],
+        &reservations,
+        &validator_keypairs,
+    );
+    let application_header = BlockHeader::new(
+        nonzero!(6_u64),
+        Some(parent.hash()),
+        None,
+        None,
+        u64::try_from(parent.header().creation_time().as_millis())
+            .expect("reset-15 parent time fits u64")
+            .saturating_add(1),
+        0,
+    );
+    let batch = state
+        .build_merge_execution_batch_from_source_prefix(1, application_header, vec![source])
+        .expect("recovered reset-15 H5/Q2 sources produce one bound H6 execution batch");
+    let lifecycle = state.lane_consensus_lifecycle_snapshot();
+    let active_lanes = lifecycle
+        .nexus
+        .lane_catalog
+        .lanes()
+        .iter()
+        .map(|lane| MergeLaneBinding {
+            lane_id: lane.id,
+            dataspace_id: lane.dataspace_id,
+            lane_config_hash: merge_lane_config_hash(lane),
+            incarnation: lifecycle.incarnations[&lane.id],
+            activation_height: lifecycle.activation_heights[&lane.id].saturating_add(1),
+        })
+        .collect::<Vec<_>>();
+    let incarnation_entries = active_lanes
+        .iter()
+        .map(
+            |lane| iroha_data_model::nexus::LaneLifecycleIncarnationEntry {
+                lane_id: lane.lane_id,
+                incarnation: lane.incarnation,
+            },
+        )
+        .collect::<Vec<_>>();
+    let candidate = crate::merge::MergeLedgerCandidate {
+        version: crate::merge::MergeLedgerCandidate::VERSION,
+        epoch_id: 1,
+        view: 0,
+        carrier_height: 6,
+        carrier_parent_hash: parent.hash(),
+        lane_catalog_hash: merge_lane_catalog_hash(&lifecycle.nexus.lane_catalog),
+        incarnation_root: LaneLifecycleParameterV1::incarnation_root(&incarnation_entries),
+        activation_root: crate::merge::merge_activation_root(&active_lanes),
+        active_lanes,
+        lane_snapshots: Vec::new(),
+        execution_batch: Some(batch),
+        lane_drain_certificates: Vec::new(),
+        global_state_root: crate::merge::reduce_merge_hint_roots(&[]),
+    };
+    state
+        .validate_merge_candidate_for_global_round(&candidate, &parent.header(), 0)
+        .expect("reset-15 H6 candidate is valid on the recovered H5 WSV overlay");
+    let qc = merge_qc_for_candidate(&state, &candidate, &commit_keypairs, &[0]);
+    let entry = merge_entry_from_candidate(candidate, qc);
+    let mut carrier = certified_merge_carrier_after(&parent, &entry);
+    carrier.set_committed_fragment_count(4);
+    state
+        .kura
+        .store_block_with_merge_entry(Arc::new(carrier.clone()), &entry)
+        .expect("persist exact reset-15 H6 autonomous execution carrier");
+    finality_chain.push(carrier.clone());
+    persist_merge_carrier_finality_chain_for_state_test(
+        &state,
+        &finality_chain,
+        &validator_keypairs,
+    );
+    (state, entry, carrier)
+}
+#[test]
+fn reset15_h5_q2_queue_restart_binds_two_carriers_to_wsv_and_applies_once() {
+    let (state, entry, carrier) = reset15_h5_q2_two_queue_plan_carrier_fixture();
+    let batch = entry
+        .execution_batch
+        .as_ref()
+        .expect("reset-15 carrier includes autonomous execution");
+    let lane = batch
+        .lanes
+        .first()
+        .expect("reset-15 carrier includes one lane");
+    assert_eq!(batch.base_state_height, 5);
+    assert_eq!(carrier.header().height().get(), 6);
+    assert_eq!(lane.entrypoints.len(), 2);
+    assert_eq!(lane.results.len(), 2);
+    assert_eq!(lane.fastpq_transcripts.len(), 2);
+
+    let transfers = lane
+        .fastpq_transcripts
+        .iter()
+        .map(|bundle| {
+            let delta = bundle
+                .transcripts
+                .first()
+                .and_then(|transcript| transcript.deltas.first())
+                .expect("each reset-15 QueuePlan transfer has one bound FASTPQ delta");
+            (
+                AssetId::new(delta.asset_definition.clone(), delta.from_account.clone()),
+                AssetId::new(delta.asset_definition.clone(), delta.to_account.clone()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let balance = |asset_id: &AssetId| {
+        state
+            .world
+            .view()
+            .assets()
+            .get(asset_id)
+            .map(|value| value.as_ref().clone())
+            .unwrap_or_else(Quantity::zero)
+    };
+    let obligation_keys = lane
+        .entrypoints
+        .iter()
+        .map(|entrypoint| {
+            State::queue_plan_pending_obligation_marker_key(
+                crate::torii_proxy::queue_plan_admission_network_id_digest(state.network_id_ref()),
+                entrypoint.hash(),
+            )
+            .expect("reset-15 pending-obligation key")
+        })
+        .collect::<Vec<_>>();
+    for ((source_asset, destination_asset), obligation_key) in
+        transfers.iter().zip(&obligation_keys)
+    {
+        assert_eq!(balance(source_asset), Quantity::from(10_u32));
+        assert_eq!(balance(destination_asset), Quantity::zero());
+        assert!(
+            state
+                .world
+                .view()
+                .smart_contract_state()
+                .get(obligation_key)
+                .is_some(),
+            "both H5/Q2 obligations are pending before carrier application"
+        );
+    }
+
+    let state_block = production_validated_autonomous_merge_commit_block(&state, &entry, &carrier);
+    assert!(
+        state_block
+            .canonical_wsv_merge_commit_authorization
+            .is_some(),
+        "the two-carrier execution must remain bound to its exact WSV overlay"
+    );
+    state_block
+        .validate_merge_execution_commit_surface(MergeExecutionCommitSurface::FinalizedCarrier {
+            carrier_height: 6,
+            carrier_hash: &carrier.hash(),
+        })
+        .expect("the reset-15 H6 carrier leaves no effect outside the bound WSV overlay");
+    commit_staged_autonomous_for_test(state_block)
+        .expect("the exact reset-15 H6 carrier commits once");
+    assert_eq!(state.committed_height(), 6);
+    assert!(
+        state
+            .merge_execution_already_applied(&entry, batch)
+            .expect("reset-15 committed marker lookup")
+    );
+    for ((source_asset, destination_asset), obligation_key) in
+        transfers.iter().zip(&obligation_keys)
+    {
+        assert_eq!(balance(source_asset), Quantity::from(7_u32));
+        assert_eq!(balance(destination_asset), Quantity::from(3_u32));
+        assert!(
+            state
+                .world
+                .view()
+                .smart_contract_state()
+                .get(obligation_key)
+                .is_none(),
+            "canonical application resolves each H5/Q2 QueuePlan obligation"
+        );
+    }
+
+    for (source_asset, destination_asset) in &transfers {
+        assert_eq!(balance(source_asset), Quantity::from(7_u32));
+        assert_eq!(balance(destination_asset), Quantity::from(3_u32));
+    }
+}
+#[derive(Clone, Copy, Debug)]
+enum CanonicalReplayMarkerShape {
+    Full,
+    Absent,
+    Partial,
+    Conflicting,
+    FrontierConflicting,
+}
+fn assert_exact_canonical_replay_marker_shape_is_conflict(shape: CanonicalReplayMarkerShape) {
+    let (state, entry, carrier, _) = autonomous_merge_commit_authorization_fixture(false, false);
+    let batch = entry
+        .execution_batch
+        .as_ref()
+        .expect("canonical replay fixture carries execution");
+    let expected_markers = State::expected_merge_execution_marker_payloads(&entry, batch)
+        .expect("canonical replay marker projection");
+    assert!(
+        expected_markers.len() > 1,
+        "fixture must carry batch and lane markers"
+    );
+    if matches!(shape, CanonicalReplayMarkerShape::Absent) {
+        commit_block_metadata_to_state(&state, &carrier);
+    } else {
+        commit_staged_autonomous_for_test(staged_autonomous_merge_commit_block(
+            &state, &entry, &carrier,
+        ))
+        .expect("canonical replay fixture commits once");
+    }
+    match shape {
+        CanonicalReplayMarkerShape::Full | CanonicalReplayMarkerShape::Absent => {}
+        CanonicalReplayMarkerShape::Partial => {
+            let mut world = state.world.block();
+            world
+                .smart_contract_state
+                .remove(expected_markers[0].0.clone());
+            world.commit();
+        }
+        CanonicalReplayMarkerShape::Conflicting => {
+            let mut world = state.world.block();
+            world
+                .smart_contract_state
+                .insert(expected_markers[0].0.clone(), vec![0xFF]);
+            world.commit();
+        }
+        CanonicalReplayMarkerShape::FrontierConflicting => {
+            let descriptor = &batch.lanes[0].proposal.descriptor;
+            let frontier_key = State::merge_lane_frontier_marker_key(
+                descriptor.lane_id,
+                descriptor.dataspace_id,
+                descriptor.lane_incarnation,
+            )
+            .expect("canonical replay frontier key");
+            let mut world = state.world.block();
+            world.smart_contract_state.insert(frontier_key, vec![0xFF]);
+            world.commit();
+        }
+    }
+    assert!(matches!(
+        state.block_with_certified_merge_entry(carrier.header().clone(), &entry),
+        Err(MergeLedgerCommitError::ExecutionMarkerConflict(_))
+    ));
+}
+#[test]
+fn exact_canonical_replay_maps_every_marker_state_to_execution_marker_conflict() {
+    for shape in [
+        CanonicalReplayMarkerShape::Full,
+        CanonicalReplayMarkerShape::Absent,
+        CanonicalReplayMarkerShape::Partial,
+        CanonicalReplayMarkerShape::Conflicting,
+        CanonicalReplayMarkerShape::FrontierConflicting,
+    ] {
+        assert_exact_canonical_replay_marker_shape_is_conflict(shape);
+    }
+}
+fn assert_noncanonical_replay_uses_existing_validation(
+    label: &str,
+    result: Result<StateBlock<'_>, MergeLedgerCommitError>,
+) {
+    match result {
+        Err(MergeLedgerCommitError::ExecutionMarkerConflict(message)) => {
+            panic!("{label} incorrectly entered the canonical replay fast path: {message}")
+        }
+        Err(_) => {}
+        Ok(_) => panic!("{label} unexpectedly passed live merge admission"),
+    }
+}
+#[test]
+fn replay_fast_path_rejects_only_the_exact_state_and_kura_carrier_identity() {
+    let (state, entry, carrier, _) = autonomous_merge_commit_authorization_fixture(false, false);
+    commit_staged_autonomous_for_test(staged_autonomous_merge_commit_block(
+        &state, &entry, &carrier,
+    ))
+    .expect("canonical replay control commits once");
+
+    let mut malformed_entry = entry.clone();
+    malformed_entry.version = malformed_entry.version.saturating_add(1);
+    assert!(matches!(
+        state.block_with_certified_merge_entry(carrier.header().clone(), &malformed_entry),
+        Err(MergeLedgerCommitError::ExecutionBatchInvalid(message))
+            if message.contains("unsupported merge ledger entry version")
+    ));
+
+    let mut foreign_entry = entry.clone();
+    foreign_entry.merge_qc.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"foreign-replay-network")),
+    );
+    assert_noncanonical_replay_uses_existing_validation(
+        "foreign entry",
+        state.block_with_certified_merge_entry(carrier.header().clone(), &foreign_entry),
+    );
+
+    let application_header = entry
+        .execution_batch
+        .as_ref()
+        .expect("canonical replay control carries execution")
+        .application_block_header
+        .clone();
+    let foreign_header = BlockHeader::new(
+        application_header.height(),
+        application_header.prev_block_hash(),
+        None,
+        None,
+        u64::try_from(application_header.creation_time().as_millis())
+            .expect("fixture ledger time fits u64")
+            .saturating_add(1),
+        application_header.view_change_index(),
+    );
+    assert_ne!(foreign_header.hash(), carrier.hash());
+    assert_noncanonical_replay_uses_existing_validation(
+        "foreign carrier header",
+        state.block_with_certified_merge_entry(foreign_header, &entry),
+    );
+
+    let mut wrong_base_entry = entry.clone();
+    wrong_base_entry
+        .execution_batch
+        .as_mut()
+        .expect("canonical replay control carries execution")
+        .base_state_hash = HashOf::from_untyped_unchecked(Hash::new(b"foreign-replay-base"));
+    assert_noncanonical_replay_uses_existing_validation(
+        "foreign execution base",
+        state.block_with_certified_merge_entry(carrier.header().clone(), &wrong_base_entry),
+    );
+
+    let mut noncanonical_entry = entry.clone();
+    noncanonical_entry.global_state_root = Hash::new(b"noncanonical-replay-entry");
+    assert_noncanonical_replay_uses_existing_validation(
+        "noncanonical entry",
+        state.block_with_certified_merge_entry(carrier.header().clone(), &noncanonical_entry),
+    );
 }
 fn rebind_mutated_fastpq_batch(batch: &mut MergeExecutionBatch) {
     batch.execution_root = crate::merge::merge_execution_root(&batch.lanes);

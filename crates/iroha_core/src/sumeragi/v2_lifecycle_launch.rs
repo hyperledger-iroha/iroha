@@ -111,6 +111,8 @@ pub(in crate::sumeragi) struct ProductionLifecycleLaunchInputsV1 {
     leader_wire_ingress: Arc<FairV2Ingress>,
     kura_replica_advert_refresh: Arc<KuraReplicaAdvertRefreshOwner>,
     exact_output_handoff_owner: DurableExactOutputServiceOwner,
+    #[cfg(test)]
+    accept_exact_output_for_test: bool,
 }
 impl ProductionLifecycleLaunchInputsV1 {
     /// Bind the runner-owned service dependencies for one consuming launch.
@@ -154,7 +156,21 @@ impl ProductionLifecycleLaunchInputsV1 {
             leader_wire_ingress,
             kura_replica_advert_refresh,
             exact_output_handoff_owner,
+            #[cfg(test)]
+            accept_exact_output_for_test: false,
         }
+    }
+
+    /// Clone the process-authoritative output guard before consuming launch inputs.
+    pub(super) fn authoritative_output_guard(&self) -> Arc<ConsensusOutputGuard> {
+        Arc::clone(&self.output_guard)
+    }
+
+    /// Replace only the network actor admission boundary in a launch-path test.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn with_accepting_exact_output_for_test(mut self) -> Self {
+        self.accept_exact_output_for_test = true;
+        self
     }
 }
 /// RAII owner of the exact durable leader-wire ingress gate for this launch.
@@ -1885,6 +1901,49 @@ impl ProductionLifecycleOwnerV1 {
 }
 
 impl LaunchedProductionLifecycleV1 {
+    /// Reauthenticate a CompleteTip successor after recovered-output launch settlement.
+    pub(super) fn reauthenticate_recovered_complete_tip_successor(
+        &mut self,
+        retirement: &mut super::ledger::RetiredRecoveredCompleteTipActivationAuthorityV1,
+        authoritative_output_guard: &Arc<ConsensusOutputGuard>,
+    ) -> Result<(), ProductionLifecycleLaunchErrorV1> {
+        let launched_output_guard = self.services.lifecycle_output_guard();
+        if !Arc::ptr_eq(&launched_output_guard, authoritative_output_guard)
+            || !self
+                .executor
+                .matches_lifecycle_output_guard(authoritative_output_guard)
+            || !self
+                .services
+                .matches_lifecycle_executor_output_guard(&self.executor)
+            || !self
+                .owner
+                .body_store_identity
+                .as_ref()
+                .is_some_and(|identity| self.services.matches_lifecycle_body_store(identity))
+            || !self
+                .services
+                .matches_lifecycle_payload_store(&self.owner.payload_store.instance_identity())
+        {
+            return Err(ProductionLifecycleLaunchErrorV1::OwnershipMismatch);
+        }
+        retirement
+            .reauthenticate_launched_successor_owner(&mut self.owner)
+            .map_err(|_| ProductionLifecycleLaunchErrorV1::OwnershipMismatch)
+    }
+
+    /// Replace only the service-side guard after real stack construction.
+    ///
+    /// This creates a process-identity mismatch for the CompleteTip fail-stop
+    /// regression without bypassing runtime, executor, or worker launch.
+    #[cfg(test)]
+    pub(super) fn install_foreign_service_output_guard_for_test(
+        &mut self,
+        foreign: Arc<ConsensusOutputGuard>,
+    ) {
+        self.services
+            .install_foreign_lifecycle_output_guard_for_test(foreign);
+    }
+
     fn finish_clean_shutdown(
         mut self,
         operation: Option<crate::sumeragi::output_guard::ConsensusFailStopOperation<'_>>,
@@ -2354,7 +2413,7 @@ impl ProductionLifecyclePostOutputHandoffV1 {
             kura_binding,
             apply_service,
             adapter_startup,
-            timeout_supersession_successor: _,
+            recovered_control_owner_open_successor: _,
         } = owner;
         debug_assert!(
             recovered_lifecycle_outputs
@@ -2453,9 +2512,10 @@ impl ProductionLifecycleOwnerV1 {
     /// the lifecycle owner. This transition never publishes adapter status.
     #[allow(clippy::result_large_err)]
     #[inline(never)]
-    pub(in crate::sumeragi) fn launch(
+    fn launch_with_post_service_check(
         mut self,
         inputs: ProductionLifecycleLaunchInputsV1,
+        post_service: impl FnOnce(&mut ProductionV2Services),
     ) -> Result<Box<LaunchedProductionLifecycleV1>, ProductionLifecycleLaunchErrorV1> {
         let construction_guard = Arc::clone(&inputs.output_guard);
         let construction = construction_guard
@@ -2647,24 +2707,43 @@ impl ProductionLifecycleOwnerV1 {
             inputs.exact_output_handoff_owner,
         )
         .map_err(ProductionLifecycleLaunchErrorV1::Services)?;
+        #[cfg(test)]
+        if inputs.accept_exact_output_for_test {
+            services.set_exact_output_admission_hook(|_post, _ticket| Ok(()));
+        }
+        post_service(&mut services);
         if !services.matches_lifecycle_executor_output_guard(&executor)
             || !services.matches_lifecycle_body_store(&body_store_identity)
             || !services.matches_lifecycle_payload_store(&payload_store_identity)
         {
+            // The construction operation and a CompleteTip wrapper may still
+            // hold read permits. Let those operations close admission after
+            // this service owner tears down without a blocking activation.
+            services.allow_clean_shutdown();
+            drop(construction);
             return Err(ProductionLifecycleLaunchErrorV1::OwnershipMismatch);
         }
+        self.body_store_identity = Some(body_store_identity);
+        construction.complete();
         loop {
-            match settle_one_recovered_lifecycle_output(&mut self, &mut executor, &mut services)
-                .map_err(ProductionLifecycleLaunchErrorV1::Executor)?
-            {
+            let settlement = match settle_one_recovered_lifecycle_output(
+                &mut self,
+                &mut executor,
+                &mut services,
+            ) {
+                Ok(settlement) => settlement,
+                Err(error) => {
+                    services.allow_clean_shutdown();
+                    return Err(ProductionLifecycleLaunchErrorV1::Executor(error));
+                }
+            };
+            match settlement {
                 super::RecoveredLifecycleOutputSettlementV1::Completed => {}
                 super::RecoveredLifecycleOutputSettlementV1::Empty
                 | super::RecoveredLifecycleOutputSettlementV1::Deferred
                 | super::RecoveredLifecycleOutputSettlementV1::SourceRetained => break,
             }
         }
-        self.body_store_identity = Some(body_store_identity);
-        construction.complete();
         Ok(Box::new(LaunchedProductionLifecycleV1 {
             owner: self,
             executor,
@@ -2681,6 +2760,26 @@ impl ProductionLifecycleOwnerV1 {
             ),
             leader_wire_ingress_binding,
         }))
+    }
+
+    /// Consume the sealed adapter and exact body store into one running stack.
+    pub(in crate::sumeragi) fn launch(
+        self,
+        inputs: ProductionLifecycleLaunchInputsV1,
+    ) -> Result<Box<LaunchedProductionLifecycleV1>, ProductionLifecycleLaunchErrorV1> {
+        self.launch_with_post_service_check(inputs, |_| {})
+    }
+
+    /// Exercise the real post-service construction failure corridor without
+    /// changing the authoritative output-guard identity.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn launch_with_post_service_identity_mismatch_for_test(
+        self,
+        inputs: ProductionLifecycleLaunchInputsV1,
+    ) -> Result<Box<LaunchedProductionLifecycleV1>, ProductionLifecycleLaunchErrorV1> {
+        self.launch_with_post_service_check(inputs, |services| {
+            services.invalidate_lifecycle_payload_store_identity_for_test();
+        })
     }
 }
 

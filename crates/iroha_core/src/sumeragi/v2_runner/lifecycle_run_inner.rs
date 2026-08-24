@@ -194,6 +194,21 @@ enum ProductionLifecyclePreActivationHeightV1 {
 }
 
 impl ProductionLifecyclePreActivationHeightV1 {
+    #[cfg(test)]
+    fn complete_tip_successor_frame_identities_for_test(
+        &self,
+    ) -> Option<(
+        crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+        crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+    )> {
+        match self {
+            Self::CompleteTip { launched, .. } => {
+                Some(launched.successor_frame_identities_for_test())
+            }
+            Self::Ordinary { .. } => None,
+        }
+    }
+
     fn with_runner_setup<R>(
         &mut self,
         runner: &mut ProductionLifecyclePreActivationRunnerBorrowV1,
@@ -445,7 +460,17 @@ pub(in crate::sumeragi) fn launch_non_pending_lifecycle_height_and_activate_for_
     complete_tip: Option<RetiredRecoveredCompleteTipActivationAuthorityV1>,
     ingress_ready: &Arc<AtomicBool>,
     block_ingress: &Arc<FairV2Ingress>,
-) -> Result<(ActivatedProductionLifecycleV1, wire::HeightContextId), V2RunnerError> {
+) -> Result<
+    (
+        ActivatedProductionLifecycleV1,
+        wire::HeightContextId,
+        Option<(
+            crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+            crate::sumeragi::v2_lifecycle_coordinator::LifecycleDigest,
+        )>,
+    ),
+    V2RunnerError,
+> {
     let activation = complete_tip
         .map(|authority| PendingSuccessorActivation::RecoveredCompleteTip { authority });
     let mut preactivation = launch_non_pending_lifecycle_height(
@@ -462,10 +487,12 @@ pub(in crate::sumeragi) fn launch_non_pending_lifecycle_height_and_activate_for_
         }
         Ok(executor.context().id())
     })?;
+    let complete_tip_successor_frames =
+        preactivation.complete_tip_successor_frame_identities_for_test();
     let (_directive, local_proposal) =
         preactivation.initialize_recovered_local_proposal(setup_runner)?;
     let activated = preactivation.activate(Instant::now(), local_proposal)?;
-    Ok((activated, context_id))
+    Ok((activated, context_id, complete_tip_successor_frames))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

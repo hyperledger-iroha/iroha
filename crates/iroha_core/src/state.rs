@@ -46674,6 +46674,63 @@ impl<'state> StateBlock<'state> {
         }
         self.stage_certified_merge_entry(&entry)
     }
+    /// Reject an exact execution carrier that is already part of committed State and Kura.
+    ///
+    /// This is a reject-only replay classifier. A caller that does not reproduce both the
+    /// committed block-hash journal identity and Kura's complete carried entry receives no
+    /// authority from this check and continues through ordinary live merge admission below.
+    fn reject_exact_canonical_merge_execution_replay(
+        &self,
+        entry: &MergeLedgerEntry,
+    ) -> Result<(), MergeLedgerCommitError> {
+        let carrier_height = entry.merge_qc.carrier_height;
+        let carrier_hash = self._curr_block.hash();
+        let committed_carrier_hash = usize::try_from(carrier_height)
+            .ok()
+            .and_then(|height| height.checked_sub(1))
+            .and_then(|index| self.state_ref.block_hashes.view().get(index).copied());
+        if committed_carrier_hash != Some(carrier_hash) {
+            return Ok(());
+        }
+        let Some(durable_entry) = self
+            .kura
+            .merge_entry_for_carrier(carrier_height, carrier_hash)?
+        else {
+            return Ok(());
+        };
+        if durable_entry != *entry {
+            return Ok(());
+        }
+        let Some(batch) = entry.execution_batch.as_ref() else {
+            // Control-only carrier replays retain their existing admission classification.
+            return Ok(());
+        };
+        if crate::merge::merge_application_header_from_carrier(&self._curr_block)
+            != batch.application_block_header
+        {
+            return Err(MergeLedgerCommitError::ExecutionBatchInvalid(
+                "carrier height, parent, ledger time, or view differs from the certified application context"
+                    .to_owned(),
+            ));
+        }
+        if !crate::merge::merge_execution_batch_commitments_match(batch) {
+            return Err(MergeLedgerCommitError::ExecutionBatchInvalid(
+                "execution root, write-set root, post-state hash, or batch hash mismatch"
+                    .to_owned(),
+            ));
+        }
+        match self.state_ref.merge_execution_already_applied(entry, batch) {
+            Ok(true) => Err(MergeLedgerCommitError::ExecutionMarkerConflict(
+                "exact canonical merge execution carrier is already applied".to_owned(),
+            )),
+            Ok(false) => Err(MergeLedgerCommitError::ExecutionMarkerConflict(
+                "exact canonical merge execution carrier has no complete applied marker set"
+                    .to_owned(),
+            )),
+            Err(error @ MergeLedgerCommitError::ExecutionMarkerConflict(_)) => Err(error),
+            Err(error) => Err(error),
+        }
+    }
     /// Re-execute and stage a caller-resolved certified merge entry before any
     /// lifecycle, policy, or ordinary transaction effect is applied.
     pub(crate) fn stage_certified_merge_entry(
@@ -46689,6 +46746,7 @@ impl<'state> StateBlock<'state> {
                 "merge entry QC is bound to a different carrier height, parent, or view".to_owned(),
             ));
         }
+        self.reject_exact_canonical_merge_execution_replay(entry)?;
         self.state_ref
             .validate_certified_merge_entry_for_global_order(entry)?;
         let Some(batch) = entry.execution_batch.as_ref() else {

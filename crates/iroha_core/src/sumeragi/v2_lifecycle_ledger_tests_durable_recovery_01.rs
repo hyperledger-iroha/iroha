@@ -1339,7 +1339,7 @@ fn empty_successor_owner_for_complete_tip(
         kura_binding: Some(RecoveredLifecycleOwnerKuraBindingV1::for_test(kura, None)),
         apply_service: None,
         adapter_startup: Some(ProductionLifecycleAdapterStartupV1::fixture_for_test()),
-        timeout_supersession_successor: None,
+        recovered_control_owner_open_successor: None,
     }
 }
 
@@ -2690,11 +2690,13 @@ fn complete_tip_nonempty_successor_consumes_only_the_exact_owner_open_witness() 
         .persist_exact_successor(&frozen, &post)
         .expect("publish exact simulated owner-open successor");
     let mut exact_owner = open_post_owner();
-    exact_owner.timeout_supersession_successor = Some(
-        AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
-            &successor_store,
-            &frozen,
-            &post,
+    exact_owner.recovered_control_owner_open_successor = Some(
+        AuthenticatedRecoveredControlOwnerOpenSuccessorV1::TimeoutSupersession(
+            AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
+                &successor_store,
+                &frozen,
+                &post,
+            ),
         ),
     );
     let mut bound = retirement
@@ -2763,11 +2765,13 @@ fn complete_tip_nonempty_successor_consumes_only_the_exact_owner_open_witness() 
         .persist_exact_successor(&foreign_empty, &post)
         .expect("copy post frame to foreign witness target");
     let mut foreign_owner = open_post_owner();
-    foreign_owner.timeout_supersession_successor = Some(
-        AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
-            &foreign_store,
-            &frozen,
-            &post,
+    foreign_owner.recovered_control_owner_open_successor = Some(
+        AuthenticatedRecoveredControlOwnerOpenSuccessorV1::TimeoutSupersession(
+            AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
+                &foreign_store,
+                &frozen,
+                &post,
+            ),
         ),
     );
     assert!(
@@ -2785,16 +2789,18 @@ fn complete_tip_nonempty_successor_consumes_only_the_exact_owner_open_witness() 
         .persist_exact_successor(&frozen, &post)
         .expect("republish post frame for foreign-context rejection");
     let mut context_owner = open_post_owner();
-    context_owner.timeout_supersession_successor = Some(
-        AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
-            &successor_store,
-            &frozen,
-            &post,
-        )
-        .with_context_for_test(LifecycleContext::new(
-            LifecycleDigest::new([0x59; 32]),
-            successor_context.height(),
-        )),
+    context_owner.recovered_control_owner_open_successor = Some(
+        AuthenticatedRecoveredControlOwnerOpenSuccessorV1::TimeoutSupersession(
+            AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
+                &successor_store,
+                &frozen,
+                &post,
+            )
+            .with_context_for_test(LifecycleContext::new(
+                LifecycleDigest::new([0x59; 32]),
+                successor_context.height(),
+            )),
+        ),
     );
     assert!(
         context_retirement
@@ -2811,11 +2817,13 @@ fn complete_tip_nonempty_successor_consumes_only_the_exact_owner_open_witness() 
         .persist_exact_successor(&frozen, &post)
         .expect("republish exact witnessed post frame");
     let mut drift_owner = open_post_owner();
-    drift_owner.timeout_supersession_successor = Some(
-        AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
-            &successor_store,
-            &frozen,
-            &post,
+    drift_owner.recovered_control_owner_open_successor = Some(
+        AuthenticatedRecoveredControlOwnerOpenSuccessorV1::TimeoutSupersession(
+            AuthenticatedRecoveredTimeoutSupersessionSuccessorV1::for_exact_store_successor_test(
+                &successor_store,
+                &frozen,
+                &post,
+            ),
         ),
     );
     successor_store

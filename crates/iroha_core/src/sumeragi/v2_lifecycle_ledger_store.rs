@@ -200,6 +200,52 @@ impl LifecycleLedgerStoreV1 {
         }
         Ok(staged.into_authenticated(self, successor))
     }
+    /// Publish one exact recovered-control append to a nonempty successor.
+    ///
+    /// The method rederives the authenticated Sign staging operation before
+    /// the CAS and mints the CompleteTip join proof only after exact reload.
+    /// This keeps an unrelated intermediate rewrite from being laundered as a
+    /// legitimate owner-open successor.
+    fn persist_recovered_control_append_successor(
+        &self,
+        opened: &LifecycleLedgerV1,
+        successor: &LifecycleLedgerV1,
+        projection: &AuthenticatedRecoveredWalControlProjection,
+        control_ordinal: u128,
+    ) -> Result<AuthenticatedRecoveredControlAppendSuccessorV1, LifecycleLedgerError> {
+        let Ok((expected, expected_ordinal, staged)) =
+            opened.stage_authenticated_wal_control_sign(projection)
+        else {
+            return Err(LifecycleLedgerError::InvalidLedger(
+                "recovered-control append successor cannot be rederived".to_owned(),
+            ));
+        };
+        if !staged
+            || (opened.records.is_empty() && opened.producer_debts.is_empty())
+            || opened.context() != successor.context()
+            || opened.frame_identity() == successor.frame_identity()
+            || expected != *successor
+            || expected_ordinal != control_ordinal
+            || !projection.exactly_matches_ledger_at(successor, control_ordinal)
+            || self.context != opened.context()
+        {
+            return Err(LifecycleLedgerError::InvalidLedger(
+                "recovered-control append successor changed before exact publication".to_owned(),
+            ));
+        }
+        self.persist_exact_successor(opened, successor)?;
+        if self.load()? != *successor {
+            return Err(LifecycleLedgerError::InvalidLedger(
+                "recovered-control append successor changed after exact publication".to_owned(),
+            ));
+        }
+        Ok(AuthenticatedRecoveredControlAppendSuccessorV1 {
+            store: self.clone(),
+            context: opened.context(),
+            predecessor_frame_identity: opened.frame_identity(),
+            successor_frame_identity: successor.frame_identity(),
+        })
+    }
     /// Open a height-local ledger under the coordinator's sealed size bounds.
     pub(in crate::sumeragi) fn open(
         root: &Path,
