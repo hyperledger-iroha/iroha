@@ -1371,6 +1371,96 @@ impl RecoveredDecisionApplyCandidateLineageV1 {
         .ok()?;
         Some([store, validate, apply])
     }
+    /// Compare the exact durable crash cut after Store advanced to live Validate.
+    pub(super) fn exactly_matches_live_validate_records(
+        &self,
+        owner: OwnerId,
+        store: &LifecycleLedgerRecordV1,
+        validate: &LifecycleLedgerRecordV1,
+    ) -> bool {
+        store.ordinal() < validate.ordinal()
+            && Self::candidate_matches_record(
+                &self.store,
+                store,
+                owner,
+                Some(TerminalOutcome::Advanced),
+                super::schema::DurableContinuation::successor(
+                    super::schema::DurableContinuationEdge::StoreToValidate,
+                    validate.ordinal(),
+                ),
+            )
+            && Self::candidate_matches_record(
+                &self.validate,
+                validate,
+                owner,
+                None,
+                super::schema::DurableContinuation::None,
+            )
+    }
+    /// Advance one exact live Validate and append its recovered Decision Apply child.
+    ///
+    /// Unrelated rows may occupy ordinals between either predecessor and the
+    /// new Apply. The typed continuations, owner, body frame, and WAL lineage
+    /// authenticate the chain rather than physical adjacency.
+    pub(super) fn successor_records_after_live_validate(
+        &self,
+        owner: OwnerId,
+        store: &LifecycleLedgerRecordV1,
+        validate: &LifecycleLedgerRecordV1,
+        apply_ordinal: u128,
+    ) -> Option<[LifecycleLedgerRecordV1; 3]> {
+        if !self.exactly_matches_live_validate_records(owner, store, validate)
+            || validate.ordinal() >= apply_ordinal
+        {
+            return None;
+        }
+        let store = LifecycleLedgerRecordV1::new(
+            self.store.key,
+            owner,
+            store.ordinal(),
+            self.store.work_class,
+            self.store.stage,
+            Some(TerminalOutcome::Advanced),
+            self.store.reconstruction_source,
+            self.store.payload,
+            self.store.replay_authority.clone(),
+            super::schema::DurableContinuation::successor(
+                super::schema::DurableContinuationEdge::StoreToValidate,
+                validate.ordinal(),
+            ),
+        )
+        .ok()?;
+        let validate = LifecycleLedgerRecordV1::new(
+            self.validate.key,
+            owner,
+            validate.ordinal(),
+            self.validate.work_class,
+            self.validate.stage,
+            Some(TerminalOutcome::Advanced),
+            self.validate.reconstruction_source,
+            self.validate.payload,
+            self.validate.replay_authority.clone(),
+            super::schema::DurableContinuation::successor(
+                super::schema::DurableContinuationEdge::ValidateToApply,
+                apply_ordinal,
+            ),
+        )
+        .ok()?;
+        let apply = LifecycleLedgerRecordV1::new(
+            self.apply.key,
+            owner,
+            apply_ordinal,
+            self.apply.work_class,
+            self.apply.stage,
+            None,
+            self.apply.reconstruction_source,
+            self.apply.payload,
+            self.apply.replay_authority.clone(),
+            super::schema::DurableContinuation::None,
+        )
+        .ok()?;
+        Some([store, validate, apply])
+    }
     /// Compare the exact crash-cut Store before its validation successor exists.
     pub(super) fn exactly_matches_live_store_record(
         &self,

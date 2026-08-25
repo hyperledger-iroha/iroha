@@ -2000,6 +2000,45 @@ impl LifecycleLedgerV1 {
                 "recovered Decision body chain is a partial durable prefix".to_owned(),
             ));
         };
+        if lineage.exactly_matches_live_validate_records(owner, store, validate) {
+            if owner_records.len() != 3 {
+                return Err(LifecycleLedgerError::InvalidLedger(
+                    "live recovered Decision Validate owner names foreign lifecycle history"
+                        .to_owned(),
+                ));
+            }
+            let apply_ordinal = self.high_water.checked_add(1).ok_or_else(|| {
+                LifecycleLedgerError::InvalidLedger(
+                    "recovered Decision Apply ordinal exhausted after Validate restart"
+                        .to_owned(),
+                )
+            })?;
+            let [advanced_store, advanced_validate, apply] = lineage
+                .successor_records_after_live_validate(owner, store, validate, apply_ordinal)
+                .ok_or_else(|| {
+                    LifecycleLedgerError::InvalidLedger(
+                        "recovered Decision Validate restart lost exact body lineage".to_owned(),
+                    )
+                })?;
+            let mut staged = self.clone();
+            let store_index = staged
+                .records
+                .iter()
+                .position(|record| record.ordinal() == store_ordinal)
+                .expect("the exact advanced Store belongs to the cloned ledger");
+            let validate_index = staged
+                .records
+                .iter()
+                .position(|record| record.ordinal() == validate_ordinal)
+                .expect("the exact live Validate belongs to the cloned ledger");
+            staged.records[store_index] = advanced_store;
+            staged.records[validate_index] = advanced_validate;
+            staged.records.push(apply);
+            staged.records.sort_by_key(LifecycleLedgerRecordV1::ordinal);
+            staged.high_water = apply_ordinal;
+            staged.validate(MAX_LIFECYCLE_RECORDS_PER_HEIGHT)?;
+            return Ok((staged, apply_ordinal, true));
+        }
         let Some((DurableContinuationEdge::ValidateToApply, apply_ordinal)) = validate
             .continuation()
             .and_then(DurableContinuation::successor_parts)
