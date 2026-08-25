@@ -1644,6 +1644,12 @@ pub(super) struct PreparedSealedValidateApplyTransition<'coordinator, 'registry,
     child_slot: PhysicalSlotId,
     child_digest: super::LifecycleDigest,
 }
+impl PreparedSealedValidateApplyTransition<'_, '_, '_> {
+    /// Return the actor-global ordinal reserved for the exact live Apply child.
+    pub(super) const fn child_ordinal(&self) -> u128 {
+        self.child_ordinal
+    }
+}
 #[allow(dead_code, variant_size_differences, clippy::large_enum_variant)]
 enum SealedValidateApplyTransitionFailure {
     MissingLedgerStore,

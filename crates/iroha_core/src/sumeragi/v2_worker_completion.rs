@@ -110,11 +110,11 @@ impl GuardedCertifiedFetchBodyPersistenceCompletion {
         completion
     }
 }
-struct RecoveredDecisionApplyCompletionDropGuardV1 {
+struct LifecycleDecisionApplyCompletionDropGuardV1 {
     output_guard: Arc<ConsensusOutputGuard>,
     armed: bool,
 }
-impl RecoveredDecisionApplyCompletionDropGuardV1 {
+impl LifecycleDecisionApplyCompletionDropGuardV1 {
     fn new(output_guard: Arc<ConsensusOutputGuard>) -> Self {
         Self {
             output_guard,
@@ -125,16 +125,16 @@ impl RecoveredDecisionApplyCompletionDropGuardV1 {
         self.armed = false;
     }
 }
-impl Drop for RecoveredDecisionApplyCompletionDropGuardV1 {
+impl Drop for LifecycleDecisionApplyCompletionDropGuardV1 {
     fn drop(&mut self) {
         if self.armed {
             self.output_guard.close_admission_for_restart();
         }
     }
 }
-struct GuardedRecoveredDecisionApplyWorkerResultV1 {
-    result: Option<RecoveredDecisionApplyWorkerResultV1>,
-    drop_guard: RecoveredDecisionApplyCompletionDropGuardV1,
+struct GuardedLifecycleDecisionApplyWorkerResultV1 {
+    result: Option<LifecycleDecisionApplyWorkerResultV1>,
+    drop_guard: LifecycleDecisionApplyCompletionDropGuardV1,
 }
 struct RecoveredLifecycleSignCompletionDropGuardV1 {
     output_guard: Arc<ConsensusOutputGuard>,
@@ -179,22 +179,22 @@ impl GuardedRecoveredLifecycleSignWorkerResultV1 {
         self.drop_guard.disarm();
     }
 }
-impl GuardedRecoveredDecisionApplyWorkerResultV1 {
+impl GuardedLifecycleDecisionApplyWorkerResultV1 {
     fn new(
-        result: RecoveredDecisionApplyWorkerResultV1,
+        result: LifecycleDecisionApplyWorkerResultV1,
         output_guard: Arc<ConsensusOutputGuard>,
     ) -> Self {
         Self {
             result: Some(result),
-            drop_guard: RecoveredDecisionApplyCompletionDropGuardV1::new(output_guard),
+            drop_guard: LifecycleDecisionApplyCompletionDropGuardV1::new(output_guard),
         }
     }
-    fn result(&self) -> &RecoveredDecisionApplyWorkerResultV1 {
+    fn result(&self) -> &LifecycleDecisionApplyWorkerResultV1 {
         self.result
             .as_ref()
             .expect("armed recovered Decision Apply completion retains its result")
     }
-    fn into_result(mut self) -> RecoveredDecisionApplyWorkerResultV1 {
+    fn into_result(mut self) -> LifecycleDecisionApplyWorkerResultV1 {
         let result = self
             .result
             .take()
@@ -205,8 +205,8 @@ impl GuardedRecoveredDecisionApplyWorkerResultV1 {
     fn into_retry_parts(
         self,
     ) -> (
-        RecoveredDecisionApplyWorkerResultV1,
-        RecoveredDecisionApplyCompletionDropGuardV1,
+        LifecycleDecisionApplyWorkerResultV1,
+        LifecycleDecisionApplyCompletionDropGuardV1,
     ) {
         let Self { result, drop_guard } = self;
         (
@@ -215,8 +215,8 @@ impl GuardedRecoveredDecisionApplyWorkerResultV1 {
         )
     }
     fn from_retry_parts(
-        result: RecoveredDecisionApplyWorkerResultV1,
-        drop_guard: RecoveredDecisionApplyCompletionDropGuardV1,
+        result: LifecycleDecisionApplyWorkerResultV1,
+        drop_guard: LifecycleDecisionApplyCompletionDropGuardV1,
     ) -> Self {
         Self {
             result: Some(result),
@@ -230,7 +230,7 @@ impl GuardedRecoveredDecisionApplyWorkerResultV1 {
 struct RecoveredDecisionApplyWorkAckV1 {
     queue: Arc<V2IoCommandQueue>,
     output_guard: Arc<ConsensusOutputGuard>,
-    key: RecoveredDecisionApplyDispatchKeyV1,
+    key: LifecycleDecisionApplyDispatchKeyV1,
     armed: bool,
 }
 impl RecoveredDecisionApplyWorkAckV1 {
@@ -254,8 +254,8 @@ impl Drop for RecoveredDecisionApplyWorkAckV1 {
 }
 /// Guarded worker result which can be consumed only after lifecycle settlement.
 #[must_use = "the recovered Decision Apply result still requires owner settlement"]
-pub(in crate::sumeragi) struct PreparedRecoveredDecisionApplyCompletionV1 {
-    guarded: Box<GuardedRecoveredDecisionApplyWorkerResultV1>,
+pub(in crate::sumeragi) struct PreparedLifecycleDecisionApplyCompletionV1 {
+    guarded: Box<GuardedLifecycleDecisionApplyWorkerResultV1>,
     work_ack: RecoveredDecisionApplyWorkAckV1,
 }
 /// Guarded recovered-Sign completion with only a fixed adapter-private preview;
@@ -561,11 +561,11 @@ pub(in crate::sumeragi) enum RecoveredDecisionApplyDeferredRetryV1 {
     /// The same dispatch key and task were republished to the dedicated worker queue.
     Requeued,
     /// Consensus queue capacity is unavailable; the complete guarded result remains owned.
-    Unavailable(PreparedRecoveredDecisionApplyCompletionV1),
+    Unavailable(PreparedLifecycleDecisionApplyCompletionV1),
     /// The dedicated queue index no longer matched the retained completion.
     RestartRequired,
 }
-impl PreparedRecoveredDecisionApplyCompletionV1 {
+impl PreparedLifecycleDecisionApplyCompletionV1 {
     /// Compare service queue, output guard, and recovery owner without releasing
     /// guarded completion or process-local dependencies.
     pub(in crate::sumeragi) fn authorizes_sidecar_owner(
@@ -578,7 +578,7 @@ impl PreparedRecoveredDecisionApplyCompletionV1 {
             && services.matches_lifecycle_lane_work(lane_work)
     }
     /// Borrow the exact Applied/Deferred result while the command remains indexed.
-    pub(in crate::sumeragi) fn result(&self) -> &RecoveredDecisionApplyWorkerResultV1 {
+    pub(in crate::sumeragi) fn result(&self) -> &LifecycleDecisionApplyWorkerResultV1 {
         self.guarded.result()
     }
     /// Release the dedicated queue index after the owner durably settled this result.
@@ -587,7 +587,7 @@ impl PreparedRecoveredDecisionApplyCompletionV1 {
     /// caller is the recovered Decision Apply owner settlement transaction.
     pub(in crate::sumeragi) fn acknowledge_after_owner_settlement(
         self,
-    ) -> RecoveredDecisionApplyWorkerResultV1 {
+    ) -> LifecycleDecisionApplyWorkerResultV1 {
         let Self { guarded, work_ack } = self;
         work_ack.acknowledge();
         (*guarded).into_result()
@@ -598,7 +598,7 @@ impl PreparedRecoveredDecisionApplyCompletionV1 {
     pub(in crate::sumeragi) fn retry_deferred(self) -> RecoveredDecisionApplyDeferredRetryV1 {
         let Self { guarded, work_ack } = self;
         let (result, mut completion_guard) = (*guarded).into_retry_parts();
-        let RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference } = result else {
+        let LifecycleDecisionApplyWorkerResultV1::Deferred { task, reference } = result else {
             drop(work_ack);
             drop(completion_guard);
             return RecoveredDecisionApplyDeferredRetryV1::RestartRequired;
@@ -612,8 +612,8 @@ impl PreparedRecoveredDecisionApplyCompletionV1 {
             Err(RecoveredDecisionApplyRetryQueueErrorV1::Unavailable(task)) => {
                 RecoveredDecisionApplyDeferredRetryV1::Unavailable(Self {
                     guarded: Box::new(
-                        GuardedRecoveredDecisionApplyWorkerResultV1::from_retry_parts(
-                            RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference },
+                        GuardedLifecycleDecisionApplyWorkerResultV1::from_retry_parts(
+                            LifecycleDecisionApplyWorkerResultV1::Deferred { task, reference },
                             completion_guard,
                         ),
                     ),
@@ -762,7 +762,7 @@ enum V2IoCompletion {
         Box<GuardedRecoveredDecisionFetchBodyPersistenceCompletionV1>,
     ),
     Applied(Box<DurableApplyCompletion>),
-    RecoveredDecisionApply(Box<GuardedRecoveredDecisionApplyWorkerResultV1>),
+    LifecycleDecisionApply(Box<GuardedLifecycleDecisionApplyWorkerResultV1>),
     RecoveredLifecycleSign(Box<GuardedRecoveredLifecycleSignWorkerResultV1>),
     LifecycleValidate(Box<GuardedLifecycleValidateWorkerResultV1>),
     LifecycleCertifiedServe(Box<GuardedLifecycleCertifiedServeWorkerResultV1>),
@@ -788,9 +788,9 @@ enum V2IoCompletion {
     Failed(String),
 }
 impl V2IoCompletion {
-    fn recovered_decision_apply_key(&self) -> Option<RecoveredDecisionApplyDispatchKeyV1> {
+    fn recovered_decision_apply_key(&self) -> Option<LifecycleDecisionApplyDispatchKeyV1> {
         match self {
-            Self::RecoveredDecisionApply(guarded) => Some(guarded.result().dispatch_key()),
+            Self::LifecycleDecisionApply(guarded) => Some(guarded.result().dispatch_key()),
             _ => None,
         }
     }
@@ -830,7 +830,7 @@ impl V2IoCompletion {
             Self::Signature { .. }
                 | Self::Stored(_)
                 | Self::Applied(_)
-                | Self::RecoveredDecisionApply(_)
+                | Self::LifecycleDecisionApply(_)
                 | Self::RecoveredLifecycleSign(_)
         )
     }
@@ -847,7 +847,7 @@ impl V2IoCompletion {
                 V2IoCompletionAcknowledgement::RecoveredDecisionFetchRetained
             }
             Self::Applied(completion) => V2IoCompletionAcknowledgement::Work(completion.work_id()),
-            Self::RecoveredDecisionApply(_) => {
+            Self::LifecycleDecisionApply(_) => {
                 V2IoCompletionAcknowledgement::RecoveredDecisionApplyRetained
             }
             Self::RecoveredLifecycleSign(_) => {
@@ -982,7 +982,7 @@ pub(in crate::sumeragi) enum LifecycleCompletionTakeV1 {
     /// The exact persisted ordinary certified-Fetch body left the FIFO owner.
     CertifiedFetch(PreparedCertifiedFetchBodyPersistenceCompletion),
     /// The exact recovered Decision Apply completion left the FIFO owner.
-    Apply(PreparedRecoveredDecisionApplyCompletionV1),
+    Apply(PreparedLifecycleDecisionApplyCompletionV1),
     /// The exact recovered Sign completion left the FIFO owner.
     Sign(PreparedRecoveredLifecycleSignCompletionV1),
     /// The exact persisted recovered Decision Fetch body left the FIFO owner.
@@ -1413,8 +1413,8 @@ impl V2IoHandle {
                                         }
                                         Err(error) => Err(error.to_string()),
                                     },
-                                    V2IoCommand::RecoveredDecisionApply(task) => apply_service
-                                        .execute_recovered_decision_apply(
+                                    V2IoCommand::LifecycleDecisionApply(task) => apply_service
+                                        .execute_lifecycle_decision_apply(
                                             &context,
                                             body_store
                                                 .as_mut()
@@ -1422,8 +1422,8 @@ impl V2IoHandle {
                                             task,
                                         )
                                         .map(|result| {
-                                            V2IoCompletion::RecoveredDecisionApply(
-                                                Box::new(GuardedRecoveredDecisionApplyWorkerResultV1::new(
+                                            V2IoCompletion::LifecycleDecisionApply(
+                                                Box::new(GuardedLifecycleDecisionApplyWorkerResultV1::new(
                                                     result,
                                                     Arc::clone(&output_guard),
                                                 )),
@@ -1509,7 +1509,7 @@ impl V2IoHandle {
                                         command_rx.complete_work(work_id);
                                     }
                                     let seal_result = match &completion {
-                                        V2IoCompletion::RecoveredDecisionApply(guarded) => {
+                                        V2IoCompletion::LifecycleDecisionApply(guarded) => {
                                             recovered_decision_apply_key.map_or_else(
                                                 || {
                                                     Err("recovered Decision Apply completion lost its command key"
@@ -1706,7 +1706,7 @@ impl V2IoHandle {
     }
     fn prepare_recovered_decision_apply_ack(
         &self,
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
         output_guard: Arc<ConsensusOutputGuard>,
     ) -> Result<RecoveredDecisionApplyWorkAckV1, String> {
         self.command_tx

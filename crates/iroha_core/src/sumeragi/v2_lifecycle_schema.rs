@@ -1760,7 +1760,7 @@ impl SchedulerReadyInputs {
         record: &LifecycleRecord,
         validate_attestation: Option<AttestedReadyValidateDemand>,
         recovered_apply_attestation: Option<
-            super::work_registry::ReadyRecoveredDecisionApplyAttestation,
+            super::work_registry::ReadyLifecycleDecisionApplyAttestationV1,
         >,
         recovered_sign_attestation: Option<
             super::work_registry::ReadyRecoveredLifecycleSignAttestationV1,
@@ -1867,7 +1867,7 @@ impl SchedulerReadyInputs {
         record: &LifecycleRecord,
         validate_attestation: Option<AttestedReadyValidateDemand>,
         recovered_apply_attestation: Option<
-            super::work_registry::ReadyRecoveredDecisionApplyAttestation,
+            super::work_registry::ReadyLifecycleDecisionApplyAttestationV1,
         >,
         recovered_sign_attestation: Option<
             super::work_registry::ReadyRecoveredLifecycleSignAttestationV1,

@@ -1784,7 +1784,7 @@ fn bls_decision_fetch_repairs_and_coalesces_without_rewrite() {
         super::super::v2_worker::tests::install_local_signer_for_test(&mut services, &keys[0]);
         assert_eq!(
             first
-                .dispatch_completion_for_test(&services, &mut executor, 0)
+                .dispatch_completion_for_test(&mut services, &mut executor, 0)
                 .expect("rank the genuine WAL-backed Sign beside recovered Fetch"),
             super::super::v2_lifecycle_coordinator::ProductionCompletionDispatchV1::SignQueued {
                 ordinal: mixed_sign_ordinal,
@@ -1906,7 +1906,7 @@ fn bls_decision_fetch_repairs_and_coalesces_without_rewrite() {
         super::super::v2_worker::tests::install_local_signer_for_test(&mut services, &keys[0]);
         assert_eq!(
             reopened
-                .dispatch_completion_for_test(&services, &mut executor, 0)
+                .dispatch_completion_for_test(&mut services, &mut executor, 0)
                 .expect("dispatch the genuine WAL-backed recovered Fetch"),
             super::super::v2_lifecycle_coordinator::ProductionCompletionDispatchV1::FetchDispatched {
                 ordinal: first_summary.0,
@@ -2060,7 +2060,7 @@ fn bls_decision_fetch_repairs_and_coalesces_without_rewrite() {
         );
         super::super::v2_worker::tests::install_local_signer_for_test(&mut services, &keys[0]);
         assert_eq!(
-            cold.dispatch_completion_for_test(&services, &mut executor, 0)
+            cold.dispatch_completion_for_test(&mut services, &mut executor, 0)
                 .expect("redispatch the cold-opened recovered Fetch"),
             super::super::v2_lifecycle_coordinator::ProductionCompletionDispatchV1::FetchDispatched {
                 ordinal: first_summary.0,

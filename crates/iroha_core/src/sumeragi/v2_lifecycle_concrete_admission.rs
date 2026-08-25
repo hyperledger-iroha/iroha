@@ -15,16 +15,16 @@ use super::{
         DurableValidateCompletionPublication, DurableValidateCompletionPublicationError,
         DurableValidateDispatch, DurableValidateExecutionError,
         DurableValidateRegistryPublicationErrorV1, ExecutedDurableValidateDispatch,
-        LifecycleOutputRegistryJoinV1, LiveWalRegistryPublicationErrorV1,
+        LifecycleDecisionApplyDispatchProjectionErrorV1, LifecycleOutputRegistryJoinV1,
+        LiveLifecycleDecisionApplyReconciliationAuthorityV1, LiveWalRegistryPublicationErrorV1,
         OpenedRecoveredWalValidateLedger, PendingDurableValidateAdmissionV1,
         PendingLifecycleOutputAdmissionV1, PendingLiveWalSignAdmissionV1,
         PreparedLifecycleAdmissionErrorV1, PreparedLifecycleAdmissionOwnerV1,
-        PreparedLifecycleAdmissionV1, PreparedLifecycleOutputExecutionV1,
-        PreparedLifecycleOutputRegistryRetirementV1, PreparedRecoveredDecisionApplyDispatch,
-        PublishedDurableValidateCompletion, ReadyRecoveredDecisionApplyAttestation,
-        ReadyRecoveredDecisionApplyAttestationError, ReadyValidateCarrierError,
-        RecoveredDecisionApplyDispatchProjectionError, RecoveredWalParentFactoryError,
-        RegistryError, reconstruct_recovered_wal_validate_parent,
+        PreparedLifecycleAdmissionV1, PreparedLifecycleDecisionApplyDispatchV1,
+        PreparedLifecycleOutputExecutionV1, PreparedLifecycleOutputRegistryRetirementV1,
+        PublishedDurableValidateCompletion, ReadyLifecycleDecisionApplyAttestationErrorV1,
+        ReadyLifecycleDecisionApplyAttestationV1, ReadyValidateCarrierError,
+        RecoveredWalParentFactoryError, RegistryError, reconstruct_recovered_wal_validate_parent,
     },
 };
 use crate::sumeragi::{
@@ -95,29 +95,43 @@ impl LifecycleWorkRegistryHolder {
     ///
     /// The holder exposes neither its registry nor the carrier. The returned
     /// attestation contains only the registry-authenticated service demand.
-    pub(super) fn attest_ready_recovered_decision_apply(
+    pub(super) fn attest_ready_lifecycle_decision_apply(
         &self,
         coordinator: &LifecycleCoordinator,
         ordinal: u128,
-    ) -> Result<ReadyRecoveredDecisionApplyAttestation, ReadyRecoveredDecisionApplyAttestationError>
-    {
+    ) -> Result<
+        ReadyLifecycleDecisionApplyAttestationV1,
+        ReadyLifecycleDecisionApplyAttestationErrorV1,
+    > {
         self.registry
-            .attest_ready_recovered_decision_apply(coordinator, ordinal)
+            .attest_ready_lifecycle_decision_apply(coordinator, ordinal)
+    }
+    /// Project a Ready live Apply into queue-inert executor cleanup authority.
+    pub(super) fn prepare_ready_live_decision_apply_reconciliation(
+        &self,
+        coordinator: &LifecycleCoordinator,
+        ordinal: u128,
+    ) -> Result<
+        Option<LiveLifecycleDecisionApplyReconciliationAuthorityV1>,
+        ReadyLifecycleDecisionApplyAttestationErrorV1,
+    > {
+        self.registry
+            .prepare_ready_live_decision_apply_reconciliation(coordinator, ordinal)
     }
     /// Project the exact claimed recovered Decision Apply into its dedicated worker task.
     ///
     /// The holder keeps the concrete registry private and returns only the
     /// move-only task emitted by the registry's fixed carrier projection.
-    pub(super) fn prepare_recovered_decision_apply_dispatch(
+    pub(super) fn prepare_lifecycle_decision_apply_dispatch(
         &mut self,
         coordinator: &LifecycleCoordinator,
         lease: &TurnLease,
     ) -> Result<
-        PreparedRecoveredDecisionApplyDispatch<'_>,
-        RecoveredDecisionApplyDispatchProjectionError,
+        PreparedLifecycleDecisionApplyDispatchV1<'_>,
+        LifecycleDecisionApplyDispatchProjectionErrorV1,
     > {
         self.registry
-            .prepare_recovered_decision_apply_dispatch(coordinator, lease)
+            .prepare_lifecycle_decision_apply_dispatch(coordinator, lease)
     }
     /// Return whether one recovered Broadcast declares a paired next Vote.
     pub(super) fn recovered_lifecycle_signed_broadcast_declares_next_vote(
@@ -212,29 +226,29 @@ impl LifecycleWorkRegistryHolder {
             .attest_ready_recovered_decision_fetch(coordinator, ordinal)
     }
     /// Bind one guarded worker completion to the exact claimed Apply carrier.
-    pub(super) fn prepare_recovered_decision_apply_terminal_transition(
+    pub(super) fn prepare_lifecycle_decision_apply_terminal_transition(
         &self,
         coordinator: &LifecycleCoordinator,
         lease: &TurnLease,
-        completion: &crate::sumeragi::v2_apply::RecoveredDecisionApplyCompletionV1,
+        completion: &crate::sumeragi::v2_apply::LifecycleDecisionApplyCompletionV1,
     ) -> Option<(
-        super::work_registry::PreparedRecoveredDecisionApplyTerminalTransitionV1,
-        crate::sumeragi::v2::RecoveredDecisionApplyAdapterCompletionAuthorityV1,
+        super::work_registry::PreparedLifecycleDecisionApplyTerminalTransitionV1,
+        crate::sumeragi::v2::LifecycleDecisionApplyAdapterCompletionAuthorityV1,
     )> {
         self.registry
-            .prepare_recovered_decision_apply_terminal_transition(coordinator, lease, completion)
+            .prepare_lifecycle_decision_apply_terminal_transition(coordinator, lease, completion)
     }
     /// Publish one recovered Apply terminal and remove its carrier after fsync.
-    pub(super) fn publish_recovered_decision_apply_terminal_transition<T, E>(
+    pub(super) fn publish_lifecycle_decision_apply_terminal_transition<T, E>(
         &mut self,
-        prepared: super::work_registry::PreparedRecoveredDecisionApplyTerminalTransitionV1,
+        prepared: super::work_registry::PreparedLifecycleDecisionApplyTerminalTransitionV1,
         current: &LifecycleCoordinator,
         staged: &LifecycleCoordinator,
         lease: &TurnLease,
         publish: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, super::work_registry::RecoveredDecisionApplyTerminalPublicationError<E>> {
+    ) -> Result<T, super::work_registry::LifecycleDecisionApplyTerminalPublicationErrorV1<E>> {
         self.registry
-            .publish_recovered_decision_apply_terminal_transition(
+            .publish_lifecycle_decision_apply_terminal_transition(
                 prepared, current, staged, lease, publish,
             )
     }

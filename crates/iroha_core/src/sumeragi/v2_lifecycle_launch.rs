@@ -52,7 +52,7 @@ use super::{
     ProductionRecoveredLifecycleSignedBroadcastRefanoutV1,
     RegisteredLifecycleValidateSidecarWaitV1,
     ingress_position::{FairIngressTurnContextCut, FairIngressTurnCut},
-    work_registry::RecoveredDecisionApplyTerminalPublicationError,
+    work_registry::LifecycleDecisionApplyTerminalPublicationErrorV1,
 };
 use crate::sumeragi::v2_runner::LifecycleCurrentRunnerTurn;
 #[cfg(test)]
@@ -65,7 +65,7 @@ use crate::{
         FairV2Ingress, FairV2IngressDequeueDisposition, InboundBlockMessage,
         output_guard::ConsensusOutputGuard,
         serviced_candidate_store::{LeaderWireLifecycleRestore, LeaderWireLifecycleStoreGate},
-        v2_apply::RecoveredDecisionApplyWorkerResultV1,
+        v2_apply::LifecycleDecisionApplyWorkerResultV1,
         v2_context::AuthenticatedGenesisBodyV1,
         v2_effects::{
             EffectExecutorError, EffectQueueConfig, PostFinalityCleanupOutcome, V2EffectExecutor,
@@ -78,8 +78,8 @@ use crate::{
         v2_worker::{
             DurableExactOutputServiceOwner, KuraReplicaAdvertRefreshOwner,
             LifecycleCompletionTakeV1, PreparedCertifiedFetchBodyPersistenceCompletion,
-            PreparedDeferredLifecycleValidateCompletionV1, PreparedLifecycleValidateCompletionV1,
-            PreparedRecoveredDecisionApplyCompletionV1,
+            PreparedDeferredLifecycleValidateCompletionV1,
+            PreparedLifecycleDecisionApplyCompletionV1, PreparedLifecycleValidateCompletionV1,
             PreparedRecoveredDecisionFetchBodyCompletionV1,
             PreparedRecoveredLifecycleSignCompletionV1, ProductionV2Services,
             RecoveredDecisionApplyDeferredRetryV1, RecoveredLifecycleProposalExactOutputCaptureV1,
@@ -359,7 +359,7 @@ enum PendingIngressCapacityKindV1 {
 /// Result of draining one dedicated recovered Apply worker completion.
 #[allow(variant_size_differences)]
 #[must_use = "a deferred recovered Apply completion must remain retained"]
-pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyCompletionV1 {
+pub(in crate::sumeragi) enum ProductionLifecycleDecisionApplyCompletionV1 {
     /// Kura, LedgerV1, coordinator, registry, adapter, executor, and worker ack advanced.
     Applied,
     /// A guarded missing-sidecar result awaits exact fetch progress or queue re-entry.
@@ -462,7 +462,7 @@ pub(in crate::sumeragi) enum ProductionRecoveredDecisionFetchStoreSettlementFail
 /// or returns this complete guarded owner when capacity remains unavailable.
 #[must_use = "deferred recovered Apply remains the sole retry owner"]
 pub(in crate::sumeragi) struct RetainedRecoveredDecisionApplyDeferredV1 {
-    completion: PreparedRecoveredDecisionApplyCompletionV1,
+    completion: PreparedLifecycleDecisionApplyCompletionV1,
     sidecar: RecoveredDecisionApplySidecarWaitV1,
 }
 struct RecoveredDecisionApplySidecarWaitV1 {
@@ -485,7 +485,7 @@ impl RecoveredDecisionApplySidecarWaitV1 {
 /// Result of retrying one exact recovered Apply after its merge sidecar arrives.
 #[allow(variant_size_differences)]
 #[must_use = "an unavailable retry still owns the recovered Apply completion"]
-pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyRetryV1 {
+pub(in crate::sumeragi) enum ProductionLifecycleDecisionApplyRetryV1 {
     /// The unchanged task was atomically returned to the dedicated worker FIFO.
     Requeued,
     /// Sidecar fetch progress or Consensus I/O capacity is pending; ownership is unchanged.
@@ -499,30 +499,30 @@ impl RetainedRecoveredDecisionApplyDeferredV1 {
     /// Re-registering the sealed wait is idempotent. `Fetching` and
     /// `RetryLater` retain this complete owner; only `Available`, which
     /// reauthenticates the referenced Kura entry, may republish the task.
-    fn retry_after_available(self) -> ProductionRecoveredDecisionApplyRetryV1 {
+    fn retry_after_available(self) -> ProductionLifecycleDecisionApplyRetryV1 {
         let Self {
             completion,
             sidecar,
         } = self;
         match completion.retry_deferred() {
             RecoveredDecisionApplyDeferredRetryV1::Requeued => {
-                ProductionRecoveredDecisionApplyRetryV1::Requeued
+                ProductionLifecycleDecisionApplyRetryV1::Requeued
             }
             RecoveredDecisionApplyDeferredRetryV1::Unavailable(completion) => {
-                ProductionRecoveredDecisionApplyRetryV1::Unavailable(Self {
+                ProductionLifecycleDecisionApplyRetryV1::Unavailable(Self {
                     completion,
                     sidecar,
                 })
             }
             RecoveredDecisionApplyDeferredRetryV1::RestartRequired => {
-                ProductionRecoveredDecisionApplyRetryV1::RestartRequired
+                ProductionLifecycleDecisionApplyRetryV1::RestartRequired
             }
         }
     }
 }
 /// Fail-stop class while durably terminalizing a recovered Apply completion.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyCompletionErrorV1 {
+pub(in crate::sumeragi) enum ProductionLifecycleDecisionApplyCompletionErrorV1 {
     /// The owner had no exact active recovered Apply lease and carrier.
     #[error("recovered Apply completion lost its exact lifecycle owner")]
     Owner,
@@ -1374,13 +1374,13 @@ impl LaunchedProductionLifecycleV1 {
         &mut self,
         deferred: RetainedRecoveredDecisionApplyDeferredV1,
         lane_work: &mut V2LaneWorkAdapter,
-    ) -> ProductionRecoveredDecisionApplyRetryV1 {
+    ) -> ProductionLifecycleDecisionApplyRetryV1 {
         if !deferred
             .completion
             .authorizes_sidecar_owner(&self.services, lane_work)
         {
             drop(deferred);
-            return ProductionRecoveredDecisionApplyRetryV1::RestartRequired;
+            return ProductionLifecycleDecisionApplyRetryV1::RestartRequired;
         }
         match deferred.sidecar.register(lane_work) {
             Ok(MergeSidecarDeferralDisposition::Available) => deferred.retry_after_available(),
@@ -1393,17 +1393,17 @@ impl LaunchedProductionLifecycleV1 {
                     .is_err()
                 {
                     drop(deferred);
-                    ProductionRecoveredDecisionApplyRetryV1::RestartRequired
+                    ProductionLifecycleDecisionApplyRetryV1::RestartRequired
                 } else {
-                    ProductionRecoveredDecisionApplyRetryV1::Unavailable(deferred)
+                    ProductionLifecycleDecisionApplyRetryV1::Unavailable(deferred)
                 }
             }
             Ok(MergeSidecarDeferralDisposition::RetryLater) => {
-                ProductionRecoveredDecisionApplyRetryV1::Unavailable(deferred)
+                ProductionLifecycleDecisionApplyRetryV1::Unavailable(deferred)
             }
             Ok(MergeSidecarDeferralDisposition::Rejected(_)) | Err(_) => {
                 drop(deferred);
-                ProductionRecoveredDecisionApplyRetryV1::RestartRequired
+                ProductionLifecycleDecisionApplyRetryV1::RestartRequired
             }
         }
     }
@@ -1413,11 +1413,11 @@ impl LaunchedProductionLifecycleV1 {
     /// supply this guarded token without probing the physical FIFO again.
     fn settle_recovered_decision_apply_completion_owner(
         &mut self,
-        completion: PreparedRecoveredDecisionApplyCompletionV1,
+        completion: PreparedLifecycleDecisionApplyCompletionV1,
         lane_work: &mut V2LaneWorkAdapter,
     ) -> Result<
-        ProductionRecoveredDecisionApplyCompletionV1,
-        ProductionRecoveredDecisionApplyCompletionErrorV1,
+        ProductionLifecycleDecisionApplyCompletionV1,
+        ProductionLifecycleDecisionApplyCompletionErrorV1,
     > {
         let owner = &mut self.owner;
         let executor = &mut self.executor;
@@ -1428,12 +1428,12 @@ impl LaunchedProductionLifecycleV1 {
                 return Err($failure);
             }};
         }
-        if let RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference } =
+        if let LifecycleDecisionApplyWorkerResultV1::Deferred { task, reference } =
             completion.result()
         {
             if !completion.authorizes_sidecar_owner(services, lane_work) {
                 drop(completion);
-                restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Sidecar);
+                restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Sidecar);
             }
             let sidecar = RecoveredDecisionApplySidecarWaitV1 {
                 round: task.validated_receipt().durable().round(),
@@ -1446,7 +1446,7 @@ impl LaunchedProductionLifecycleV1 {
                     | MergeSidecarDeferralDisposition::Available
                     | MergeSidecarDeferralDisposition::RetryLater,
                 ) => {
-                    return Ok(ProductionRecoveredDecisionApplyCompletionV1::Deferred(
+                    return Ok(ProductionLifecycleDecisionApplyCompletionV1::Deferred(
                         RetainedRecoveredDecisionApplyDeferredV1 {
                             completion,
                             sidecar,
@@ -1455,41 +1455,41 @@ impl LaunchedProductionLifecycleV1 {
                 }
                 Ok(MergeSidecarDeferralDisposition::Rejected(_)) | Err(_) => {
                     drop(completion);
-                    restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Sidecar);
+                    restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Sidecar);
                 }
             }
         }
-        let RecoveredDecisionApplyWorkerResultV1::Applied(applied) = completion.result() else {
+        let LifecycleDecisionApplyWorkerResultV1::Applied(applied) = completion.result() else {
             unreachable!("recovered Apply result variants are exhausted above")
         };
         if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
-            restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Owner);
+            restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Owner);
         }
         let Some(lease) = owner.coordinator.active_lease.clone() else {
-            restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Owner);
+            restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Owner);
         };
         let Some((transition, authority)) = owner
             .registry
-            .prepare_recovered_decision_apply_terminal_transition(
+            .prepare_lifecycle_decision_apply_terminal_transition(
                 &owner.coordinator,
                 &lease,
                 applied,
             )
         else {
-            restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Completion);
+            restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Completion);
         };
-        let adapter = match executor.prepare_recovered_decision_apply_completion(authority) {
+        let adapter = match executor.prepare_lifecycle_decision_apply_completion(authority) {
             Ok(adapter) => adapter,
-            Err(_) => restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Executor),
+            Err(_) => restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Executor),
         };
         let mut staged = owner.coordinator.stage_durable_transaction();
         staged.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None);
         if staged.fault.is_some() {
-            restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Registry);
+            restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Registry);
         }
         let published = owner
             .registry
-            .publish_recovered_decision_apply_terminal_transition(
+            .publish_lifecycle_decision_apply_terminal_transition(
                 transition,
                 &owner.coordinator,
                 &staged,
@@ -1498,30 +1498,33 @@ impl LaunchedProductionLifecycleV1 {
             );
         match published {
             Ok(()) => {}
-            Err(RecoveredDecisionApplyTerminalPublicationError::Preflight(transition)) => {
+            Err(LifecycleDecisionApplyTerminalPublicationErrorV1::Preflight(transition)) => {
                 iroha_logger::error!("recovered Apply terminal registry preflight failed closed");
                 drop(transition);
-                restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Registry);
+                restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Registry);
             }
-            Err(RecoveredDecisionApplyTerminalPublicationError::Publication(error, transition)) => {
+            Err(LifecycleDecisionApplyTerminalPublicationErrorV1::Publication(
+                error,
+                transition,
+            )) => {
                 iroha_logger::error!(
                     %error,
                     "recovered Apply terminal LedgerV1 publication failed closed"
                 );
                 drop(transition);
-                restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Ledger);
+                restart!(ProductionLifecycleDecisionApplyCompletionErrorV1::Ledger);
             }
         }
         owner.coordinator = staged;
         let finality = adapter.commit_after_durable_settlement();
-        let status = executor.commit_recovered_decision_apply_finality(finality);
+        let status = executor.commit_lifecycle_decision_apply_finality(finality);
         let settled = completion.acknowledge_after_owner_settlement();
         assert!(
-            matches!(settled, RecoveredDecisionApplyWorkerResultV1::Applied(_)),
+            matches!(settled, LifecycleDecisionApplyWorkerResultV1::Applied(_)),
             "borrowed recovered Apply result cannot change before acknowledgement"
         );
         super::super::status::set_v2_status(status);
-        Ok(ProductionRecoveredDecisionApplyCompletionV1::Applied)
+        Ok(ProductionLifecycleDecisionApplyCompletionV1::Applied)
     }
 }
 /// Fail-stop failure while consuming the recovered lifecycle owner into I/O.

@@ -3,11 +3,11 @@ type CompletionOwnerSnapshot = (
     u64,
     bool,
     Option<u128>,
-    Option<RecoveredDecisionApplyDispatchKeyV1>,
+    Option<LifecycleDecisionApplyDispatchKeyV1>,
 );
 fn completion_owner_snapshot(
     admission: &V2IoAdmission,
-    excluding: Option<RecoveredDecisionApplyDispatchKeyV1>,
+    excluding: Option<LifecycleDecisionApplyDispatchKeyV1>,
 ) -> Vec<CompletionOwnerSnapshot> {
     admission
         .completion_state
@@ -79,7 +79,7 @@ fn receiver_teardown_preserves_completion_pending_lifecycle_serve() {
 #[test]
 fn recovered_decision_apply_completion_drop_is_fail_stop() {
     let output_guard = ConsensusOutputGuard::isolated();
-    drop(RecoveredDecisionApplyCompletionDropGuardV1::new(
+    drop(LifecycleDecisionApplyCompletionDropGuardV1::new(
         Arc::clone(&output_guard),
     ));
     assert!(output_guard.restart_required());
@@ -87,7 +87,7 @@ fn recovered_decision_apply_completion_drop_is_fail_stop() {
 #[test]
 fn settled_recovered_decision_apply_completion_disarms_drop_guard() {
     let output_guard = ConsensusOutputGuard::isolated();
-    let mut guard = RecoveredDecisionApplyCompletionDropGuardV1::new(Arc::clone(&output_guard));
+    let mut guard = LifecycleDecisionApplyCompletionDropGuardV1::new(Arc::clone(&output_guard));
     guard.disarm();
     drop(guard);
     assert!(!output_guard.restart_required());
@@ -109,7 +109,7 @@ fn recovered_completion_capacity_census_selects_once_and_drops_fail_stop() {
         identity,
         2,
     );
-    let apply = RecoveredDecisionApplyDispatchKeyV1::for_height_context_test(&context, 10, 0x41);
+    let apply = LifecycleDecisionApplyDispatchKeyV1::for_height_context_test(&context, 10, 0x41);
     let sign = RecoveredLifecycleSignDispatchKeyV1::for_height_context_test(
         &context,
         11,
@@ -121,6 +121,7 @@ fn recovered_completion_capacity_census_selects_once_and_drops_fail_stop() {
             RecoveredCompletionCapacityProbeV1::Apply {
                 ordinal: 10,
                 key: apply,
+                executor_available: true,
             },
             RecoveredCompletionCapacityProbeV1::Sign {
                 ordinal: 11,
@@ -193,6 +194,7 @@ fn recovered_completion_capacity_census_selects_once_and_drops_fail_stop() {
             RecoveredCompletionCapacityProbeV1::Apply {
                 ordinal: 10,
                 key: apply,
+                executor_available: true,
             },
             RecoveredCompletionCapacityProbeV1::Sign {
                 ordinal: 11,
@@ -222,13 +224,14 @@ fn recovered_completion_capacity_census_selects_once_and_drops_fail_stop() {
         1,
     );
     let dropped_key =
-        RecoveredDecisionApplyDispatchKeyV1::for_height_context_test(&dropped_context, 12, 0x43);
+        LifecycleDecisionApplyDispatchKeyV1::for_height_context_test(&dropped_context, 12, 0x43);
     drop(
         dropped_service
             .capture_recovered_completion_capacity_census(vec![
                 RecoveredCompletionCapacityProbeV1::Apply {
                     ordinal: 12,
                     key: dropped_key,
+                    executor_available: true,
                 },
             ])
             .expect("arm one census before abandoning it"),
@@ -241,10 +244,10 @@ fn recovered_completion_capacity_census_selects_once_and_drops_fail_stop() {
 fn recovered_decision_apply_source_stays_outside_generic_effect_ownership() {
     let apply_source = include_str!("../v2_apply.rs");
     let task_source = apply_source
-        .split_once("pub(in crate::sumeragi) struct RecoveredDecisionApplyTaskV1")
+        .split_once("pub(in crate::sumeragi) struct LifecycleDecisionApplyTaskV1")
         .expect("recovered Apply task remains declared")
         .1
-        .split_once("pub(in crate::sumeragi) struct RecoveredDecisionApplyCompletionV1")
+        .split_once("pub(in crate::sumeragi) struct LifecycleDecisionApplyCompletionV1")
         .expect("recovered Apply completion follows its task")
         .0;
     for forbidden in [
@@ -259,7 +262,7 @@ fn recovered_decision_apply_source_stays_outside_generic_effect_ownership() {
         );
     }
     let recovered_execute = apply_source
-        .split_once("fn execute_recovered_decision_apply(")
+        .split_once("fn execute_lifecycle_decision_apply(")
         .expect("dedicated recovered Apply executor remains present")
         .1
         .split_once("fn execute_exact_apply(")
@@ -279,7 +282,7 @@ fn recovered_decision_apply_source_stays_outside_generic_effect_ownership() {
         crate::sumeragi::v2_lifecycle_coordinator::reviewed_v2_adapter_source_for_test();
     assert_eq!(
         carrier_source
-            .matches("RecoveredDecisionApplyTaskV1::from_registry_projection")
+            .matches("LifecycleDecisionApplyTaskV1::from_registry_projection")
             .count(),
         1,
         "only the fixed recovered carrier projection may mint the worker task"
@@ -291,8 +294,8 @@ crate::sumeragi::v2_lifecycle_coordinator::source_contract_test!(
 #[test]
 fn recovered_decision_apply_completion_accounting_is_stable_by_exact_key() {
     let admission = V2IoAdmission::new(2, 2).expect("construct bounded I/O admission");
-    let key = RecoveredDecisionApplyDispatchKeyV1::for_test(7, 1);
-    let same_ordinal_foreign = RecoveredDecisionApplyDispatchKeyV1::for_test(7, 2);
+    let key = LifecycleDecisionApplyDispatchKeyV1::for_test(7, 1);
+    let same_ordinal_foreign = LifecycleDecisionApplyDispatchKeyV1::for_test(7, 2);
     admission.retain_completion(Instant::now(), false, None, None, None, None, None, None);
     admission.retain_completion(
         Instant::now(),
@@ -328,8 +331,8 @@ fn recovered_decision_apply_retry_requeues_exact_key_and_preserves_foreign_compl
     let admission = Arc::new(V2IoAdmission::new(2, 2).expect("bounded retry admission"));
     let (command_tx, _command_rx) =
         v2_io_command_channel(admission.capacity(), 1, 1, 1, Arc::clone(&admission));
-    let key = RecoveredDecisionApplyDispatchKeyV1::for_test(7, 1);
-    let same_ordinal_foreign = RecoveredDecisionApplyDispatchKeyV1::for_test(7, 2);
+    let key = LifecycleDecisionApplyDispatchKeyV1::for_test(7, 1);
+    let same_ordinal_foreign = LifecycleDecisionApplyDispatchKeyV1::for_test(7, 2);
     admission.retain_completion(Instant::now(), false, None, None, None, None, None, None);
     admission.retain_completion(
         Instant::now(),
@@ -353,7 +356,7 @@ fn recovered_decision_apply_retry_requeues_exact_key_and_preserves_foreign_compl
     );
     command_tx.queue.lock().recovered_decision_applies.insert(
         key,
-        V2IoTrackedRecoveredDecisionApplyV1 {
+        V2IoTrackedLifecycleDecisionApplyV1 {
             state: V2IoWorkState::CompletionPending,
         },
     );
@@ -392,7 +395,7 @@ fn recovered_decision_apply_retry_unavailable_preserves_pending_owner() {
     command_tx
         .try_send(V2IoCommand::Shutdown)
         .expect("fill the sole physical queue position");
-    let key = RecoveredDecisionApplyDispatchKeyV1::for_test(11, 3);
+    let key = LifecycleDecisionApplyDispatchKeyV1::for_test(11, 3);
     admission.retain_completion(
         Instant::now(),
         true,
@@ -405,7 +408,7 @@ fn recovered_decision_apply_retry_unavailable_preserves_pending_owner() {
     );
     command_tx.queue.lock().recovered_decision_applies.insert(
         key,
-        V2IoTrackedRecoveredDecisionApplyV1 {
+        V2IoTrackedLifecycleDecisionApplyV1 {
             state: V2IoWorkState::CompletionPending,
         },
     );

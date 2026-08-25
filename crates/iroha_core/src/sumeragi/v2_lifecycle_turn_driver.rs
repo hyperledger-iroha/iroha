@@ -1035,10 +1035,10 @@ impl LaunchedProductionLifecycleV1 {
             let selected = match pending {
                 PendingLifecycleCompletionV1::RecoveredDecisionApplyDeferred(deferred) => {
                     match self.drive_recovered_decision_apply_deferred(deferred, lane_work) {
-                        ProductionRecoveredDecisionApplyRetryV1::Requeued => {
+                        ProductionLifecycleDecisionApplyRetryV1::Requeued => {
                             ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyRequeued
                         }
-                        ProductionRecoveredDecisionApplyRetryV1::Unavailable(deferred) => {
+                        ProductionLifecycleDecisionApplyRetryV1::Unavailable(deferred) => {
                             assert!(self.pending_lifecycle_completion.is_none());
                             self.pending_lifecycle_completion = Some(
                                 PendingLifecycleCompletionV1::RecoveredDecisionApplyDeferred(
@@ -1047,7 +1047,7 @@ impl LaunchedProductionLifecycleV1 {
                             );
                             ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyDeferred
                         }
-                        ProductionRecoveredDecisionApplyRetryV1::RestartRequired => {
+                        ProductionLifecycleDecisionApplyRetryV1::RestartRequired => {
                             ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyRestartRequired
                         }
                     }
@@ -1102,10 +1102,10 @@ impl LaunchedProductionLifecycleV1 {
                 let selected = match self
                     .settle_recovered_decision_apply_completion_owner(completion, lane_work)
                 {
-                    Ok(ProductionRecoveredDecisionApplyCompletionV1::Applied) => {
+                    Ok(ProductionLifecycleDecisionApplyCompletionV1::Applied) => {
                         ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyApplied
                     }
-                    Ok(ProductionRecoveredDecisionApplyCompletionV1::Deferred(deferred)) => {
+                    Ok(ProductionLifecycleDecisionApplyCompletionV1::Deferred(deferred)) => {
                         assert!(self.pending_lifecycle_completion.is_none());
                         self.pending_lifecycle_completion = Some(
                             PendingLifecycleCompletionV1::RecoveredDecisionApplyDeferred(deferred),

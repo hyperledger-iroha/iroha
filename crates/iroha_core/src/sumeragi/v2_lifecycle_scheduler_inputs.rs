@@ -11,7 +11,7 @@ use super::{
         ClaimedCertifiedServeDispatchErrorV1, ClaimedCertifiedServeDispatchV1,
         ClaimedProducerTurnErrorV1, ClaimedProducerTurnV1, ConcreteLifecycleWorkRegistry,
         ReadyCertifiedServeAttestationV1, ReadyLifecycleBroadcastCarrierV1,
-        ReadyProducerTurnCensusAttestationErrorV1, ReadyRecoveredDecisionApplyDemand,
+        ReadyLifecycleDecisionApplyDemandV1, ReadyProducerTurnCensusAttestationErrorV1,
         ReadyRetainedDirectBroadcastAttestationV1,
     },
 };
@@ -20,7 +20,8 @@ use crate::sumeragi::v2_runner::LifecycleRunnerRankSnapshot;
 use crate::sumeragi::{
     v2::VerifiedHeightContext,
     v2_effects::{
-        LifecycleModeRankSnapshot, RecoveredDecisionFetchRequestRegistrationErrorV1,
+        EffectExecutorError, LifecycleModeRankSnapshot,
+        RecoveredDecisionFetchRequestRegistrationErrorV1,
         RecoveredDecisionFetchResponseClaimErrorV1, V2EffectExecutor,
     },
     v2_runner::{LifecycleCurrentRunnerTurn, LifecycleRunnerRankTarget},
@@ -69,7 +70,7 @@ fn authenticated_ready_row(
     record: &super::LifecycleRecord,
     validate_attestation: Option<AttestedReadyValidateDemand>,
     recovered_apply_attestation: Option<
-        super::work_registry::ReadyRecoveredDecisionApplyAttestation,
+        super::work_registry::ReadyLifecycleDecisionApplyAttestationV1,
     >,
     recovered_sign_attestation: Option<
         super::work_registry::ReadyRecoveredLifecycleSignAttestationV1,
@@ -145,7 +146,7 @@ fn authenticated_ready_row_with_physical_capacity(
     record: &super::LifecycleRecord,
     validate_attestation: Option<AttestedReadyValidateDemand>,
     recovered_apply_attestation: Option<
-        super::work_registry::ReadyRecoveredDecisionApplyAttestation,
+        super::work_registry::ReadyLifecycleDecisionApplyAttestationV1,
     >,
     recovered_sign_attestation: Option<
         super::work_registry::ReadyRecoveredLifecycleSignAttestationV1,
@@ -680,6 +681,8 @@ pub(in crate::sumeragi) enum ProductionCompletionDispatchErrorV1 {
     Service(String),
     /// A Fetch executor owner conflicted with the exact request catalogs.
     Executor(RecoveredDecisionFetchRequestRegistrationErrorV1),
+    /// Live or recovered Apply executor ownership changed at a closed boundary.
+    LiveApplyReconciliation(EffectExecutorError),
     /// Planning selected no authenticated physical row or another work class.
     UnexpectedPlan,
     /// The selected claimed carrier could not project its exact task.
@@ -706,7 +709,7 @@ pub(crate) enum ProductionCompletionReadyWorkV1 {
 }
 enum AuthenticatedRecoveredCompletionReadyV1 {
     Validate(AttestedReadyValidateDemand),
-    Apply(super::work_registry::ReadyRecoveredDecisionApplyAttestation),
+    Apply(super::work_registry::ReadyLifecycleDecisionApplyAttestationV1),
     Sign(super::work_registry::ReadyRecoveredLifecycleSignAttestationV1),
     Fetch(super::work_registry::ReadyRecoveredDecisionFetchAttestationV1),
     CertifiedBody(super::work_registry::ReadyCertifiedBodyPipelineAttestationV1),
@@ -1038,13 +1041,13 @@ fn direct_registry_scheduler_inputs(
             }
             LifecycleWorkClass::Apply => {
                 let attestation = registry
-                    .attest_ready_recovered_decision_apply(coordinator, *ordinal)
+                    .attest_ready_lifecycle_decision_apply(coordinator, *ordinal)
                     .map_err(|_| {
                         ProductionSchedulerInputsError::InvalidRecoveredDecisionApplyCarrier {
                             ordinal: *ordinal,
                         }
                     })?;
-                let ReadyRecoveredDecisionApplyDemand::BoundedIo = attestation.demand();
+                let ReadyLifecycleDecisionApplyDemandV1::BoundedIo = attestation.demand();
                 return Err(
                     ProductionSchedulerInputsError::IoCapacityObservationRequired {
                         ordinal: *ordinal,
@@ -1252,6 +1255,7 @@ impl ProductionLifecycleOwnerV1 {
     }
     fn publish_ready_validate_outcome(
         &mut self,
+        services: &mut ProductionV2Services,
         executor: &mut V2EffectExecutor<SerializedV2Runtime>,
         lease: super::TurnLease,
     ) -> Result<ProductionCompletionDispatchV1, ProductionCompletionDispatchErrorV1> {
@@ -1440,12 +1444,32 @@ impl ProductionLifecycleOwnerV1 {
                         return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
                     }
                 };
+                let child_ordinal = transition.child_ordinal();
                 if transition.persist_and_publish().is_err() {
                     iroha_logger::error!(
                         ordinal,
                         "Ready Validate-to-Apply transaction publication failed"
                     );
                     return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
+                }
+                let authority = self
+                    .registry
+                    .prepare_ready_live_decision_apply_reconciliation(
+                        &self.coordinator,
+                        child_ordinal,
+                    )
+                    .map_err(|_| ProductionCompletionDispatchErrorV1::InvalidCarrier)?
+                    .ok_or(ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
+                if authority.dispatch_key().lifecycle_ordinal() != child_ordinal {
+                    return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+                }
+                if let Err(error) =
+                    executor.reconcile_live_lifecycle_decision_apply(authority, services)
+                {
+                    self.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+                    return Err(
+                        ProductionCompletionDispatchErrorV1::LiveApplyReconciliation(error),
+                    );
                 }
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
@@ -1705,7 +1729,7 @@ impl ProductionLifecycleOwnerV1 {
     /// can probe a wrong class or reobserve capacity after selection.
     pub(super) fn dispatch_completion_with_runner_debt(
         &mut self,
-        services: &ProductionV2Services,
+        services: &mut ProductionV2Services,
         executor: &mut V2EffectExecutor<SerializedV2Runtime>,
         runner_debt: u64,
     ) -> Result<ProductionCompletionDispatchV1, ProductionCompletionDispatchErrorV1> {
@@ -1745,6 +1769,34 @@ impl ProductionLifecycleOwnerV1 {
         let context = self.verified.context();
         if mode.height() != context.height || mode.context_id() != context.id() {
             return Err(ProductionCompletionDispatchErrorV1::ForeignServiceOwner);
+        }
+        let live_apply_ordinals = current_ready
+            .iter()
+            .copied()
+            .filter(|ordinal| {
+                self.coordinator
+                    .records
+                    .get(ordinal)
+                    .is_some_and(|record| record.work_class == LifecycleWorkClass::Apply)
+            })
+            .collect::<Vec<_>>();
+        let mut protected_live_apply_ordinal = None;
+        for ordinal in live_apply_ordinals {
+            let authority = self
+                .registry
+                .prepare_ready_live_decision_apply_reconciliation(&self.coordinator, ordinal)
+                .map_err(|_| ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
+            if let Some(authority) = authority {
+                let protected_ordinal = authority.dispatch_key().lifecycle_ordinal();
+                if protected_ordinal != ordinal
+                    || protected_live_apply_ordinal
+                        .replace(protected_ordinal)
+                        .is_some()
+                    || !executor.exactly_owns_live_lifecycle_decision_apply(&authority)
+                {
+                    return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+                }
+            }
         }
         let fence = executor.lifecycle_reducer_fence_observation();
         let mut exact_ready = current_ready;
@@ -1799,19 +1851,23 @@ impl ProductionLifecycleOwnerV1 {
                 LifecycleWorkClass::Apply => {
                     let attestation = self
                         .registry
-                        .attest_ready_recovered_decision_apply(&self.coordinator, *ordinal)
+                        .attest_ready_lifecycle_decision_apply(&self.coordinator, *ordinal)
                         .map_err(|_| ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
-                    if attestation.demand() != ReadyRecoveredDecisionApplyDemand::BoundedIo
+                    if attestation.demand() != ReadyLifecycleDecisionApplyDemandV1::BoundedIo
                         || !attestation.dispatch_key().matches_height_context(context)
                     {
                         return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
                     }
                     let key = attestation.dispatch_key();
+                    let executor_available = executor
+                        .lifecycle_decision_apply_dispatch_available()
+                        .map_err(ProductionCompletionDispatchErrorV1::LiveApplyReconciliation)?;
                     (
                         AuthenticatedRecoveredCompletionReadyV1::Apply(attestation),
                         Some(RecoveredCompletionCapacityProbeV1::Apply {
                             ordinal: *ordinal,
                             key,
+                            executor_available,
                         }),
                     )
                 }
@@ -1940,7 +1996,7 @@ impl ProductionLifecycleOwnerV1 {
                 probes.push(probe);
             }
         }
-        let census = (!probes.is_empty())
+        let mut census = (!probes.is_empty())
             .then(|| services.capture_recovered_completion_capacity_census(probes))
             .transpose()
             .map_err(ProductionCompletionDispatchErrorV1::Service)?;
@@ -2084,10 +2140,12 @@ impl ProductionLifecycleOwnerV1 {
         match expected_class {
             LifecycleWorkClass::Validate => {
                 if !validate_io.contains(&ordinal) {
-                    if let Some(census) = census {
-                        census.complete_without_selection();
+                    match census.take() {
+                        Some(census) => census.complete_without_selection(),
+                        None => {}
                     }
-                    return self.publish_ready_validate_outcome(executor, lease);
+                    drop(census);
+                    return self.publish_ready_validate_outcome(services, executor, lease);
                 }
                 let census = census.ok_or(ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
                 let reservation = census
@@ -2110,12 +2168,15 @@ impl ProductionLifecycleOwnerV1 {
                     .map_err(|_| ProductionCompletionDispatchErrorV1::ReservedOwnerMismatch)?;
                 let prepared = self
                     .registry
-                    .prepare_recovered_decision_apply_dispatch(&self.coordinator, &lease)
+                    .prepare_lifecycle_decision_apply_dispatch(&self.coordinator, &lease)
                     .map_err(|_| ProductionCompletionDispatchErrorV1::DispatchProjection)?;
                 if !reservation.preflight(&prepared) {
                     return Err(ProductionCompletionDispatchErrorV1::ReservedOwnerMismatch);
                 }
-                reservation.commit(prepared);
+                let executor_dispatch = executor
+                    .prepare_lifecycle_decision_apply_executor_dispatch(&prepared)
+                    .map_err(ProductionCompletionDispatchErrorV1::LiveApplyReconciliation)?;
+                reservation.commit(prepared, executor_dispatch);
                 Ok(ProductionCompletionDispatchV1::ApplyQueued { ordinal })
             }
             LifecycleWorkClass::SignVote
@@ -2648,7 +2709,7 @@ impl ProductionLifecycleOwnerV1 {
                 LifecycleWorkClass::Apply => {
                     let attestation = self
                         .registry
-                        .attest_ready_recovered_decision_apply(
+                        .attest_ready_lifecycle_decision_apply(
                             &self.coordinator,
                             *ready_ordinal,
                         )
@@ -3514,7 +3575,7 @@ mod recovered_sign_capacity_tests {
 
         assert_eq!(
             owner
-                .dispatch_completion_with_runner_debt(&services, &mut executor, 0,)
+                .dispatch_completion_with_runner_debt(&mut services, &mut executor, 0,)
                 .expect("the joint physical census dispatches one exact Sign"),
             ProductionCompletionDispatchV1::SignQueued { ordinal: paired }
         );
@@ -3573,7 +3634,7 @@ mod recovered_sign_capacity_tests {
 
             assert_eq!(
                 owner
-                    .dispatch_completion_with_runner_debt(&services, &mut executor, 0)
+                    .dispatch_completion_with_runner_debt(&mut services, &mut executor, 0)
                     .expect("the exact completion census retains direct output passively"),
                 ProductionCompletionDispatchV1::SignQueued { ordinal: paired }
             );
@@ -3626,7 +3687,7 @@ mod recovered_sign_capacity_tests {
 
         assert_eq!(
             owner
-                .dispatch_completion_with_runner_debt(&services, &mut executor, 0,)
+                .dispatch_completion_with_runner_debt(&mut services, &mut executor, 0,)
                 .expect("a saturated joint census is a typed unavailable turn"),
             ProductionCompletionDispatchV1::CapacityUnavailable
         );
@@ -4380,7 +4441,7 @@ impl ProductionLifecycleOwnerV1 {
     /// forgeable runner snapshot.
     pub(in crate::sumeragi) fn dispatch_completion_for_test(
         &mut self,
-        services: &ProductionV2Services,
+        services: &mut ProductionV2Services,
         executor: &mut crate::sumeragi::v2_effects::V2EffectExecutor<
             crate::sumeragi::v2_runtime::SerializedV2Runtime,
         >,

@@ -55,10 +55,10 @@ use super::{
         AdapterEffect, AdapterError, AuthenticatedConsensusMessage, BodyPipelineCompletionEvidence,
         DecisionLocalProposalDisposition, DeferredAdmissionOrdinalSource, DeferredEventKind,
         DeferredOccurrenceOwnershipEvidence, DeferredRuntimeOwnershipSeal, DeferredServiceEvidence,
-        LiveProposalIntentWalSignHandoffV1, LiveWalFrameIdentity, PersistedWalFrameLocatorV1,
-        PreparedRecoveredDecisionApplyAdapterCompletionV1, ProducerContinuationHandoffEvidence,
-        ReadyDurableValidateAdapterPublicationKind,
-        RecoveredDecisionApplyAdapterCompletionAuthorityV1, RecoveredWalControlSign,
+        LifecycleDecisionApplyAdapterCompletionAuthorityV1, LiveProposalIntentWalSignHandoffV1,
+        LiveWalFrameIdentity, PersistedWalFrameLocatorV1,
+        PreparedLifecycleDecisionApplyAdapterCompletionV1, ProducerContinuationHandoffEvidence,
+        ReadyDurableValidateAdapterPublicationKind, RecoveredWalControlSign,
         RecoveredWalDecisionFetch, RecoveredWalFrameIdentity, RecoveredWalVoteSign,
         RegisteredPrepareInvalidBodyReportCapability, RegisteredPrepareValidateSignCapability,
         SignRequest, SumeragiV2Adapter, VerifiedHeightContext, classify_decided_local_proposal,
@@ -75,8 +75,8 @@ use super::{
         AuthenticatedRecoveredWalValidateLedgerParent, AuthenticatedRecoveredWalVoteProjection,
         DurableCertifiedFetchPendingMintPermit, DurableLifecycleOutputPendingMintPermit,
         DurableStandaloneValidatePendingMintPermit, DurableValidateReplayEvidenceV1,
-        PreparedReadyDurableValidateAdapterPreview, PreparedReadyDurableValidateExecution,
-        ReadyDurableValidateAdapterPreviewError,
+        LifecycleDecisionApplyLineageV1, PreparedReadyDurableValidateAdapterPreview,
+        PreparedReadyDurableValidateExecution, ReadyDurableValidateAdapterPreviewError,
         RecoveredLifecycleNextWalVoteCandidateProjectionV1, RecoveredLifecycleNextWalVoteSealV1,
         RecoveredWalVoteReplayEvidenceV1, RuntimeLifecycleOrdinalAuthority,
         runtime_lifecycle_ordinal_authority_after_high_watermark,
@@ -14937,13 +14937,22 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
         self.driver
             .prepare_recovered_decision_fetch_store(authority)
     }
+    /// Return whether a typed lifecycle Apply may freeze reducer mutation.
+    pub(in crate::sumeragi) fn lifecycle_decision_apply_dispatch_available(&self) -> bool {
+        !self.fail_closed
+            && self.pending_effect_ownership.is_none()
+            && self.last_scheduler_ownership.is_none()
+            && self.pending_leader_wire_terminals.is_empty()
+    }
     /// Freeze the serialized shell around one registry-owned Apply completion.
-    pub(in crate::sumeragi) fn prepare_recovered_decision_apply_completion(
+    pub(in crate::sumeragi) fn prepare_lifecycle_decision_apply_completion(
         &mut self,
-        authority: RecoveredDecisionApplyAdapterCompletionAuthorityV1,
-    ) -> Result<PreparedRecoveredDecisionApplyAdapterCompletionV1<'_>, AdapterError> {
+        authority: LifecycleDecisionApplyAdapterCompletionAuthorityV1,
+    ) -> Result<PreparedLifecycleDecisionApplyAdapterCompletionV1<'_>, AdapterError> {
+        let recovered_requires_empty_ingress =
+            authority.lineage() == LifecycleDecisionApplyLineageV1::Recovered;
         if self.fail_closed
-            || self.ingress.len() != 0
+            || (recovered_requires_empty_ingress && self.ingress.len() != 0)
             || self.pending_effect_ownership.is_some()
             || self.last_scheduler_ownership.is_some()
             || !self.pending_leader_wire_terminals.is_empty()
@@ -14951,7 +14960,7 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
             return Err(AdapterError::RecoveredDecisionApplyCompletionMismatch);
         }
         self.driver
-            .prepare_recovered_decision_apply_completion(authority)
+            .prepare_lifecycle_decision_apply_completion(authority)
     }
     fn timeout_vote_recovery_candidate_from_fair(
         &self,

@@ -196,7 +196,7 @@ pub(in crate::sumeragi) struct LiveValidateApplyRegistryReservation<'registry> {
     parent_address: ConcreteWorkAddress,
     child_address: ConcreteWorkAddress,
     child_digest: LifecycleDigest,
-    _detached_parent: ConcreteLifecycleWork,
+    work: ConcreteLifecycleWork,
 }
 /// Pre-fsync Apply publication retaining the reservation and staged adapter.
 #[must_use = "a live Validate-to-Apply registry publication awaits LedgerV1 fsync"]
@@ -943,7 +943,7 @@ impl<'registry, 'adapter> PreparedReadyDurableValidateApplyPreAdmission<'registr
         let child_address = ConcreteWorkAddress::new(lease.owner(), child_ordinal, child_slot);
         let receipt = registry
             .validated_completion()
-            .map(|completion| completion.incumbent.durable_receipt.clone());
+            .and_then(|completion| completion.outcome.validated_receipt().cloned());
         let coordinates_are_exact = registry.matches_exact_lease(lease)
             && registry.outcome_kind == ReadyDurableValidateOutcomeKind::Validated
             && registry.registry.entries.contains_key(&registry.address)
@@ -961,8 +961,8 @@ impl<'registry, 'adapter> PreparedReadyDurableValidateApplyPreAdmission<'registr
                 _adapter: adapter,
             });
         }
-        let receipt = receipt.expect("validated Apply preflight retains its durable body");
-        let adapter = match adapter.prepare_registry_work(
+        let receipt = receipt.expect("validated Apply preflight retains its full body receipt");
+        let mut adapter = match adapter.prepare_registry_work(
             LiveValidateApplyWorkProjectionPermit::new(admission_candidate),
             &receipt,
         ) {
@@ -984,22 +984,68 @@ impl<'registry, 'adapter> PreparedReadyDurableValidateApplyPreAdmission<'registr
         let PreparedReadyDurableValidateExecution {
             registry,
             address: parent_address,
-            outcome_kind: _,
-            lease: _,
-            validated_catalog_authority: _,
+            outcome_kind,
+            lease: prepared_lease,
+            validated_catalog_authority,
         } = registry;
         let detached_parent = registry
             .entries
             .remove(&parent_address)
             .expect("prechecked validated Validate parent remains installed");
         debug_assert!(detached_parent.validates_at(parent_address));
+        let Some(prepared_work) = adapter.take_registry_work() else {
+            assert!(
+                registry
+                    .entries
+                    .insert(parent_address, detached_parent)
+                    .is_none(),
+                "failed Apply extraction restores the sole Validate parent"
+            );
+            return Err(LiveValidateApplyRegistryPublicationError {
+                _registry: PreparedReadyDurableValidateExecution {
+                    registry,
+                    address: parent_address,
+                    outcome_kind,
+                    lease: prepared_lease,
+                    validated_catalog_authority,
+                },
+                _adapter: adapter,
+            });
+        };
+        let work = match prepared_work.into_typed_concrete(
+            detached_parent,
+            child_address,
+            child_digest,
+        ) {
+            Ok(work) => work,
+            Err((prepared_work, detached_parent)) => {
+                assert!(
+                    registry
+                        .entries
+                        .insert(parent_address, detached_parent)
+                        .is_none(),
+                    "failed typed Apply join restores the sole Validate parent"
+                );
+                adapter.restore_registry_work(prepared_work);
+                return Err(LiveValidateApplyRegistryPublicationError {
+                    _registry: PreparedReadyDurableValidateExecution {
+                        registry,
+                        address: parent_address,
+                        outcome_kind,
+                        lease: prepared_lease,
+                        validated_catalog_authority,
+                    },
+                    _adapter: adapter,
+                });
+            }
+        };
         Ok(PreparedLiveValidateApplyRegistryPublication {
             reservation: LiveValidateApplyRegistryReservation {
                 registry,
                 parent_address,
                 child_address,
                 child_digest,
-                _detached_parent: detached_parent,
+                work,
             },
             adapter,
         })
@@ -1013,14 +1059,14 @@ impl PreparedLiveValidateApplyRegistryPublication<'_, '_> {
     }
 }
 impl LiveValidateApplyRegistryReservation<'_> {
-    /// Install prechecked ordinary Apply work at the reserved child address.
-    fn install_live_apply(self, work: ConcreteLifecycleWork) {
+    /// Install the prechecked typed live Apply at the reserved child address.
+    pub(in crate::sumeragi) fn install_live_apply(self) {
         let Self {
             registry,
             parent_address,
             child_address,
             child_digest,
-            _detached_parent: _,
+            work,
         } = self;
         debug_assert_ne!(parent_address, child_address);
         debug_assert!(!registry.entries.contains_key(&parent_address));

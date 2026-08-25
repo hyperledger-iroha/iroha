@@ -772,14 +772,14 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyRegistryProjectionPermit {
 /// Only the concrete registry can mint this permit after joining the active
 /// lease, installed carrier, and in-flight dispatch key. The adapter therefore
 /// never accepts a detached worker receipt or finality artifact.
-pub(in crate::sumeragi) struct RecoveredDecisionApplyCompletionProjectionPermit {
+pub(in crate::sumeragi) struct LifecycleDecisionApplyCompletionProjectionPermitV1 {
     _linearity: RecoveredDecisionApplyCompletionProjectionLinearity,
 }
 struct RecoveredDecisionApplyCompletionProjectionLinearity;
 impl Drop for RecoveredDecisionApplyCompletionProjectionLinearity {
     fn drop(&mut self) {}
 }
-impl RecoveredDecisionApplyCompletionProjectionPermit {
+impl LifecycleDecisionApplyCompletionProjectionPermitV1 {
     fn new() -> Self {
         Self {
             _linearity: RecoveredDecisionApplyCompletionProjectionLinearity,
@@ -824,7 +824,7 @@ impl RecoveredLifecycleBroadcastAndSignRegistryCommitPermitV1 {
 /// Digest-only indexing is intentionally forbidden: two logical body stages
 /// may retain the same physical carrier while inheriting different authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ConcreteWorkAddress {
+pub(in crate::sumeragi) struct ConcreteWorkAddress {
     pub(super) owner: OwnerId,
     pub(super) ordinal: u128,
     pub(super) slot: PhysicalSlotId,
@@ -885,25 +885,36 @@ impl ConcreteWorkAddress {
         })
     }
 }
-/// Copyable queue key for one exact recovered Decision Apply dispatch.
+/// Closed lineage of one lifecycle-owned Decision Apply dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::sumeragi) enum LifecycleDecisionApplyLineageV1 {
+    /// Apply admitted directly from the live Validate-to-Apply transaction.
+    Live,
+    /// Apply reconstructed from the authenticated recovered Decision chain.
+    Recovered,
+}
+
+/// Copyable queue key for one exact lifecycle Decision Apply dispatch.
 ///
 /// The key is process-local ownership metadata, never a runtime effect work id.
 /// It binds the immutable lifecycle context, logical owner, ordinal, physical
 /// slot, and installed carrier digest used by the dedicated worker queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::sumeragi) struct RecoveredDecisionApplyDispatchKeyV1 {
+pub(in crate::sumeragi) struct LifecycleDecisionApplyDispatchKeyV1 {
     context: LifecycleDigest,
     height: u64,
     owner: OwnerId,
     ordinal: u128,
     slot: PhysicalSlotId,
     digest: LifecycleDigest,
+    lineage: LifecycleDecisionApplyLineageV1,
 }
-impl RecoveredDecisionApplyDispatchKeyV1 {
+impl LifecycleDecisionApplyDispatchKeyV1 {
     const fn new(
         context: LifecycleContext,
         address: ConcreteWorkAddress,
         digest: LifecycleDigest,
+        lineage: LifecycleDecisionApplyLineageV1,
     ) -> Self {
         Self {
             context: context.id(),
@@ -912,6 +923,7 @@ impl RecoveredDecisionApplyDispatchKeyV1 {
             ordinal: address.ordinal,
             slot: address.slot,
             digest,
+            lineage,
         }
     }
     /// Return the immutable actor-global lifecycle ordinal.
@@ -931,6 +943,7 @@ impl RecoveredDecisionApplyDispatchKeyV1 {
             ordinal,
             slot: PhysicalSlotId::for_capacity(CapacityClass::Effect, 0),
             digest: LifecycleDigest::new([discriminator.wrapping_add(2); 32]),
+            lineage: LifecycleDecisionApplyLineageV1::Recovered,
         }
     }
     /// Build an exact queue key bound to one real fixture height context.
@@ -951,7 +964,12 @@ impl RecoveredDecisionApplyDispatchKeyV1 {
             ordinal,
             slot: PhysicalSlotId::for_capacity(CapacityClass::Effect, 0),
             digest: LifecycleDigest::new([discriminator.wrapping_add(2); 32]),
+            lineage: LifecycleDecisionApplyLineageV1::Recovered,
         }
+    }
+    /// Return the immutable live/recovered carrier lineage.
+    pub(in crate::sumeragi) const fn lineage(self) -> LifecycleDecisionApplyLineageV1 {
+        self.lineage
     }
     /// Recheck the exact wire height context owning this queue position.
     pub(in crate::sumeragi) fn matches_height_context(self, context: &wire::HeightContext) -> bool {
@@ -959,13 +977,15 @@ impl RecoveredDecisionApplyDispatchKeyV1 {
         context_id.copy_from_slice(context.id().0.as_ref());
         self.context == LifecycleDigest::new(context_id) && self.height == context.height
     }
-    /// Recheck the immutable context and digest retained by a closed carrier.
+    /// Recheck every immutable coordinate retained by a closed carrier.
     pub(in crate::sumeragi) fn matches_carrier(
         self,
         context: LifecycleContext,
+        address: ConcreteWorkAddress,
         digest: LifecycleDigest,
+        lineage: LifecycleDecisionApplyLineageV1,
     ) -> bool {
-        self.context == context.id() && self.height == context.height() && self.digest == digest
+        self.matches(context, address, digest, lineage)
     }
     /// Return whether this key still names the exact installed carrier.
     fn matches(
@@ -973,6 +993,7 @@ impl RecoveredDecisionApplyDispatchKeyV1 {
         context: LifecycleContext,
         address: ConcreteWorkAddress,
         digest: LifecycleDigest,
+        lineage: LifecycleDecisionApplyLineageV1,
     ) -> bool {
         self.context == context.id()
             && self.height == context.height()
@@ -980,52 +1001,57 @@ impl RecoveredDecisionApplyDispatchKeyV1 {
             && self.ordinal == address.ordinal
             && self.slot == address.slot
             && self.digest == digest
+            && self.lineage == lineage
     }
 }
-/// Move-only authority for one exact recovered Decision Apply worker dispatch.
+/// Move-only authority for one exact lifecycle Decision Apply worker dispatch.
 ///
 /// Only the concrete registry can mint this identity after joining a claimed
 /// lease to its unchanged closed carrier. The worker may project only its
 /// copyable queue key; no effect, pending binding, receipt, or candidate parts
 /// are exposed.
-#[must_use = "a recovered Decision Apply dispatch must enter the dedicated worker"]
-pub(in crate::sumeragi) struct RecoveredDecisionApplyDispatchIdentityV1 {
-    key: RecoveredDecisionApplyDispatchKeyV1,
-    _linearity: RecoveredDecisionApplyDispatchLinearity,
+#[must_use = "a lifecycle Decision Apply dispatch must enter the dedicated worker"]
+pub(in crate::sumeragi) struct LifecycleDecisionApplyDispatchIdentityV1 {
+    key: LifecycleDecisionApplyDispatchKeyV1,
+    _linearity: LifecycleDecisionApplyDispatchLinearity,
 }
-struct RecoveredDecisionApplyDispatchLinearity;
-impl Drop for RecoveredDecisionApplyDispatchLinearity {
+struct LifecycleDecisionApplyDispatchLinearity;
+impl Drop for LifecycleDecisionApplyDispatchLinearity {
     fn drop(&mut self) {}
 }
-impl RecoveredDecisionApplyDispatchIdentityV1 {
+impl LifecycleDecisionApplyDispatchIdentityV1 {
     fn new(
         context: LifecycleContext,
         address: ConcreteWorkAddress,
         digest: LifecycleDigest,
+        lineage: LifecycleDecisionApplyLineageV1,
     ) -> Self {
         Self {
-            key: RecoveredDecisionApplyDispatchKeyV1::new(context, address, digest),
-            _linearity: RecoveredDecisionApplyDispatchLinearity,
+            key: LifecycleDecisionApplyDispatchKeyV1::new(context, address, digest, lineage),
+            _linearity: LifecycleDecisionApplyDispatchLinearity,
         }
     }
     /// Return the closed copyable worker-queue key.
-    pub(in crate::sumeragi) const fn key(&self) -> RecoveredDecisionApplyDispatchKeyV1 {
+    pub(in crate::sumeragi) const fn key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
         self.key
     }
-    /// Recheck the immutable context and digest retained by the closed carrier.
+    /// Recheck every immutable coordinate retained by the closed carrier.
     pub(in crate::sumeragi) fn matches_carrier(
         &self,
         context: LifecycleContext,
+        address: ConcreteWorkAddress,
         digest: LifecycleDigest,
+        lineage: LifecycleDecisionApplyLineageV1,
     ) -> bool {
-        self.key.matches_carrier(context, digest)
+        self.key.matches_carrier(context, address, digest, lineage)
     }
     /// Recheck the exact wire height context selected by the storage worker.
     pub(in crate::sumeragi) fn matches_height_context(
         &self,
         context: &wire::HeightContext,
     ) -> bool {
-        self.key.matches_height_context(context)
+        self.key.lineage() == LifecycleDecisionApplyLineageV1::Recovered
+            && self.key.matches_height_context(context)
     }
 }
 /// Closed semantic class of one lifecycle-owned recovered signing command.
@@ -2497,7 +2523,7 @@ impl DurableRecoveredDecisionStoreWork {
 struct DurableRecoveredDecisionApplyWork {
     carrier: RecoveredDecisionApplyRegistryCarrierV1,
     address: ConcreteWorkAddress,
-    dispatch_key: Option<RecoveredDecisionApplyDispatchKeyV1>,
+    dispatch_key: Option<LifecycleDecisionApplyDispatchKeyV1>,
 }
 impl fmt::Debug for DurableRecoveredDecisionApplyWork {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2620,41 +2646,46 @@ impl DurableRecoveredDecisionApplyWork {
             && !coordinator.ready_index.contains(&record.ordinal)
     }
 }
-/// Closed service demand authenticated for one Ready recovered Decision Apply.
+/// Closed service demand authenticated for one Ready lifecycle Decision Apply.
 ///
 /// The classifier has exactly one first-release outcome: execution must enter
 /// the bounded height-local I/O worker before the coordinator may claim the
 /// Apply. Keeping this as a typed outcome prevents callers from supplying an
 /// unbound boolean capacity hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReadyRecoveredDecisionApplyDemand {
+pub(super) enum ReadyLifecycleDecisionApplyDemandV1 {
     /// Reserve one bounded I/O command position before claiming the Apply.
     BoundedIo,
 }
-/// Opaque proof that one Ready row is the exact recovered Decision Apply carrier.
+/// Opaque proof that one Ready row is an exact live or recovered Apply carrier.
 ///
 /// Construction is private to the concrete registry classifier. The retained
 /// carrier, body receipt, effect, pending binding, address, and digest never
 /// leave the registry; the scheduler can inspect only the typed service demand
 /// and an opaque key for reserving the exact worker position.
-#[must_use = "a Ready recovered Decision Apply attestation must enter scheduler classification"]
-pub(super) struct ReadyRecoveredDecisionApplyAttestation {
-    demand: ReadyRecoveredDecisionApplyDemand,
-    dispatch_key: RecoveredDecisionApplyDispatchKeyV1,
-    _seal: ReadyRecoveredDecisionApplyAttestationSeal,
+#[must_use = "a Ready lifecycle Decision Apply attestation must enter scheduler classification"]
+pub(super) struct ReadyLifecycleDecisionApplyAttestationV1 {
+    demand: ReadyLifecycleDecisionApplyDemandV1,
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
+    lineage: LifecycleDecisionApplyLineageV1,
+    _seal: ReadyLifecycleDecisionApplyAttestationSealV1,
 }
-struct ReadyRecoveredDecisionApplyAttestationSeal;
-impl Drop for ReadyRecoveredDecisionApplyAttestationSeal {
+struct ReadyLifecycleDecisionApplyAttestationSealV1;
+impl Drop for ReadyLifecycleDecisionApplyAttestationSealV1 {
     fn drop(&mut self) {}
 }
-impl ReadyRecoveredDecisionApplyAttestation {
+impl ReadyLifecycleDecisionApplyAttestationV1 {
     /// Return the sole typed service demand without exposing carrier parts.
-    pub(super) const fn demand(&self) -> ReadyRecoveredDecisionApplyDemand {
+    pub(super) const fn demand(&self) -> ReadyLifecycleDecisionApplyDemandV1 {
         self.demand
     }
     /// Return the queue key derived from the exact Ready carrier location.
-    pub(super) const fn dispatch_key(&self) -> RecoveredDecisionApplyDispatchKeyV1 {
+    pub(super) const fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
         self.dispatch_key
+    }
+    /// Return the closed carrier lineage selected by registry attestation.
+    pub(super) const fn lineage(&self) -> LifecycleDecisionApplyLineageV1 {
+        self.lineage
     }
     /// Recheck that this attestation still belongs to the exact Ready row.
     pub(super) fn matches_ready_record(&self, record: &super::LifecycleRecord) -> bool {
@@ -2679,6 +2710,75 @@ impl ReadyRecoveredDecisionApplyAttestation {
                         && self.dispatch_key.slot == address.slot
                         && self.dispatch_key.digest == digest
                 })
+    }
+}
+/// Move-only authority for one live Apply's pre-dispatch executor cleanup.
+///
+/// Only the exact Ready dedicated live carrier can mint this value. It carries
+/// no queue reservation or dispatch identity, so consuming it cannot arm the
+/// worker corridor before executor cleanup succeeds.
+#[must_use = "live Apply decision cleanup must complete before capacity capture"]
+pub(in crate::sumeragi) struct LiveLifecycleDecisionApplyReconciliationAuthorityV1 {
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
+    tag: EventTag,
+    subject: wire::BlockSubject,
+    certificate: wire::QuorumCertificate,
+    validated_receipt: ValidatedBodyReceipt,
+    pending_causal_key: Hash,
+    pending_effect_identity: Hash,
+    pending_candidate_statement: Option<RuntimeCandidateSemanticStatement>,
+    _seal: LiveLifecycleDecisionApplyReconciliationAuthoritySealV1,
+}
+struct LiveLifecycleDecisionApplyReconciliationAuthoritySealV1;
+impl Drop for LiveLifecycleDecisionApplyReconciliationAuthoritySealV1 {
+    fn drop(&mut self) {}
+}
+impl LiveLifecycleDecisionApplyReconciliationAuthorityV1 {
+    /// Return the immutable full-coordinate live carrier key.
+    pub(in crate::sumeragi) const fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
+        self.dispatch_key
+    }
+    /// Return the reducer incarnation which admitted the live Apply.
+    pub(in crate::sumeragi) const fn tag(&self) -> EventTag {
+        self.tag
+    }
+    /// Return the exact decided subject retained by the carrier.
+    pub(in crate::sumeragi) const fn subject(&self) -> wire::BlockSubject {
+        self.subject
+    }
+    /// Borrow the complete CommitQC retained by the carrier.
+    pub(in crate::sumeragi) const fn certificate(&self) -> &wire::QuorumCertificate {
+        &self.certificate
+    }
+    /// Borrow the full durable validation receipt retained by the carrier.
+    pub(in crate::sumeragi) const fn validated_receipt(&self) -> &ValidatedBodyReceipt {
+        &self.validated_receipt
+    }
+
+    /// Recheck the reducer-owned Apply against the carrier's pending binding.
+    pub(in crate::sumeragi) fn exactly_matches_owned_apply(
+        &self,
+        effect: &AdapterEffect,
+        ownership: &RuntimeEffectOwnership,
+    ) -> bool {
+        let AdapterEffect::Apply {
+            tag,
+            subject,
+            certificate,
+        } = effect
+        else {
+            return false;
+        };
+        let Ok(pending) = ownership.exact_pending_adapter_effect_binding(effect) else {
+            return false;
+        };
+        *tag == self.tag
+            && *subject == self.subject
+            && *certificate == self.certificate
+            && pending.exactly_binds_adapter_effect(effect)
+            && pending.causal_lifecycle_key() == &self.pending_causal_key
+            && pending.exact_effect_identity() == &self.pending_effect_identity
+            && pending.candidate_statement() == self.pending_candidate_statement
     }
 }
 /// Closed service demand authenticated for one Ready recovered Sign carrier.
@@ -2992,83 +3092,113 @@ impl PreparedRecoveredDecisionFetchDispatchV1<'_> {
         self.key
     }
 }
-/// Closed failure while attesting one Ready recovered Decision Apply carrier.
+/// Closed failure while attesting one Ready lifecycle Decision Apply carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReadyRecoveredDecisionApplyAttestationError {
+pub(super) enum ReadyLifecycleDecisionApplyAttestationErrorV1 {
     /// The logical row, durable metadata, or reverse index is not exact and Ready.
     InvalidCoordinatorIndex,
     /// The process-local address or installed digest is absent or corrupt.
     Registry(RegistryError),
     /// The exact address contains another closed carrier class.
     WrongWorkKind,
-    /// The recovered Apply carrier no longer matches its immutable logical row.
+    /// The Apply carrier no longer matches its immutable logical row.
     InvalidCarrier,
 }
-/// Closed failure while projecting one claimed recovered Decision Apply dispatch.
+/// Closed failure while projecting one claimed lifecycle Decision Apply dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecoveredDecisionApplyDispatchProjectionError {
+pub(super) enum LifecycleDecisionApplyDispatchProjectionErrorV1 {
     /// The active lease does not name one exact claimed Apply row and slot.
     InvalidLease,
     /// The process-local address or installed digest is absent or corrupt.
     Registry(RegistryError),
     /// The exact address contains another concrete carrier class.
     WrongWorkKind,
-    /// The closed recovered Apply carrier no longer matches the claimed row.
+    /// The closed Apply carrier no longer matches the claimed row.
     InvalidCarrier,
     /// The exact carrier already owns a queued, active, or completion-pending dispatch.
     AlreadyDispatched,
 }
-/// Borrow-bound one-shot projection of a claimed recovered Decision Apply.
+/// Exact live/recovered carrier retained beneath a claimed Decision Apply dispatch.
+enum PreparedLifecycleDecisionApplyCarrierV1<'registry> {
+    Live(&'registry mut DurableLiveWalApplyWork),
+    Recovered(&'registry mut DurableRecoveredDecisionApplyWork),
+}
+
+/// Borrow-bound one-shot projection of a claimed lifecycle Decision Apply.
 ///
 /// Dropping this value before queue publication leaves the closed registry
 /// carrier unchanged. The dedicated worker reservation consumes it while
 /// holding the queue cut; only that infallible commit arms the carrier's
 /// in-flight key and releases the exact worker task.
-#[must_use = "a prepared recovered Decision Apply dispatch must enter its reserved queue"]
-pub(in crate::sumeragi) struct PreparedRecoveredDecisionApplyDispatch<'registry> {
-    work: &'registry mut DurableRecoveredDecisionApplyWork,
-    task: Option<crate::sumeragi::v2_apply::RecoveredDecisionApplyTaskV1>,
-    key: RecoveredDecisionApplyDispatchKeyV1,
+#[must_use = "a prepared lifecycle Decision Apply dispatch must enter its reserved queue"]
+pub(in crate::sumeragi) struct PreparedLifecycleDecisionApplyDispatchV1<'registry> {
+    carrier: PreparedLifecycleDecisionApplyCarrierV1<'registry>,
+    task: Option<crate::sumeragi::v2_apply::LifecycleDecisionApplyTaskV1>,
+    key: LifecycleDecisionApplyDispatchKeyV1,
 }
 /// Exact claimed Apply carrier and completion authority before LedgerV1.
 ///
 /// This token retains no mutable registry borrow. The current carrier is
 /// revalidated again by the publication method immediately before fsync.
-#[must_use = "recovered Apply completion has not reached its durable terminal"]
-pub(super) struct PreparedRecoveredDecisionApplyTerminalTransitionV1 {
+#[must_use = "lifecycle Apply completion has not reached its durable terminal"]
+pub(super) struct PreparedLifecycleDecisionApplyTerminalTransitionV1 {
     address: ConcreteWorkAddress,
     digest: LifecycleDigest,
-    dispatch_key: RecoveredDecisionApplyDispatchKeyV1,
-    _linearity: RecoveredDecisionApplyTerminalTransitionLinearity,
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
+    lineage: LifecycleDecisionApplyLineageV1,
+    _linearity: LifecycleDecisionApplyTerminalTransitionLinearityV1,
 }
-struct RecoveredDecisionApplyTerminalTransitionLinearity;
-impl Drop for RecoveredDecisionApplyTerminalTransitionLinearity {
+struct LifecycleDecisionApplyTerminalTransitionLinearityV1;
+impl Drop for LifecycleDecisionApplyTerminalTransitionLinearityV1 {
     fn drop(&mut self) {}
 }
-/// Failure from the recovered Apply carrier-before-Ledger publication cut.
-pub(super) enum RecoveredDecisionApplyTerminalPublicationError<E> {
+/// Failure from the lifecycle Apply carrier-before-Ledger publication cut.
+pub(super) enum LifecycleDecisionApplyTerminalPublicationErrorV1<E> {
     /// Current or staged coordinator/registry state failed exact preflight.
-    Preflight(PreparedRecoveredDecisionApplyTerminalTransitionV1),
+    Preflight(PreparedLifecycleDecisionApplyTerminalTransitionV1),
     /// LedgerV1 publication failed while the incumbent carrier stayed installed.
-    Publication(E, PreparedRecoveredDecisionApplyTerminalTransitionV1),
+    Publication(E, PreparedLifecycleDecisionApplyTerminalTransitionV1),
 }
-impl PreparedRecoveredDecisionApplyDispatch<'_> {
+impl PreparedLifecycleDecisionApplyDispatchV1<'_> {
     /// Return the immutable queue key without releasing the worker task.
-    pub(in crate::sumeragi) const fn dispatch_key(&self) -> RecoveredDecisionApplyDispatchKeyV1 {
+    pub(in crate::sumeragi) const fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
         self.key
+    }
+    /// Check the still-owned task against one authenticated interrupted-tip replay.
+    pub(in crate::sumeragi) fn exactly_matches_pending_kura_recovery(
+        &self,
+        context: &wire::HeightContext,
+        tag: EventTag,
+        subject: wire::BlockSubject,
+        certificate: &wire::QuorumCertificate,
+        validated_receipt: &ValidatedBodyReceipt,
+    ) -> bool {
+        self.key.lineage() == LifecycleDecisionApplyLineageV1::Recovered
+            && self.key.matches_height_context(context)
+            && self.task.as_ref().is_some_and(|task| {
+                task.dispatch_key() == self.key
+                    && task.exact_tag() == tag
+                    && task.subject() == subject
+                    && task.certificate() == certificate
+                    && task.validated_receipt() == validated_receipt
+            })
     }
     /// Arm the exact carrier and release its task under the reserved queue cut.
     pub(in crate::sumeragi) fn commit_for_worker(
         mut self,
-    ) -> crate::sumeragi::v2_apply::RecoveredDecisionApplyTaskV1 {
+    ) -> crate::sumeragi::v2_apply::LifecycleDecisionApplyTaskV1 {
+        let dispatch_key = match &mut self.carrier {
+            PreparedLifecycleDecisionApplyCarrierV1::Live(work) => &mut work.dispatch_key,
+            PreparedLifecycleDecisionApplyCarrierV1::Recovered(work) => &mut work.dispatch_key,
+        };
         assert!(
-            self.work.dispatch_key.is_none(),
-            "prepared recovered Decision Apply remains the sole dispatch owner"
+            dispatch_key.is_none(),
+            "prepared lifecycle Decision Apply remains the sole dispatch owner"
         );
-        self.work.dispatch_key = Some(self.key);
+        *dispatch_key = Some(self.key);
         self.task
             .take()
-            .expect("prepared recovered Decision Apply retains its worker task")
+            .expect("prepared lifecycle Decision Apply retains its worker task")
     }
 }
 impl fmt::Debug for DurableRecoveredWalDecisionFetchWork {
@@ -3324,6 +3454,7 @@ enum ConcreteLifecycleWorkKind {
     DurableStoreBody(DurableStoreBody),
     DurableValidateBody(DurableValidateBody),
     DurableValidateCompletion(DurableValidateCompletion),
+    DurableLiveWalApply(DurableLiveWalApplyWork),
     DurableLiveWalSign(DurableLiveWalSignWork),
     DurableRecoveredWalSign(DurableRecoveredWalSignWork),
     DurableRecoveredLifecycleNextWalVoteSign(DurableRecoveredLifecycleNextWalVoteSignWork),
@@ -3483,6 +3614,9 @@ impl ConcreteLifecycleWork {
             ConcreteLifecycleWorkKind::DurableValidateCompletion(completion) => {
                 completion.validates(self.digest)
             }
+            ConcreteLifecycleWorkKind::DurableLiveWalApply(apply) => {
+                apply.validates_at(apply.address, self.digest)
+            }
             ConcreteLifecycleWorkKind::DurableLiveWalSign(sign) => {
                 sign.validates_at(sign.address, self.digest)
             }
@@ -3526,6 +3660,9 @@ impl ConcreteLifecycleWork {
                 }
                 ConcreteLifecycleWorkKind::DurableValidateCompletion(completion) => {
                     completion.address == address
+                }
+                ConcreteLifecycleWorkKind::DurableLiveWalApply(apply) => {
+                    apply.validates_at(address, self.digest)
                 }
                 ConcreteLifecycleWorkKind::DurableLiveWalSign(sign) => {
                     sign.validates_at(address, self.digest)
@@ -3572,6 +3709,9 @@ impl ConcreteLifecycleWork {
             }
             ConcreteLifecycleWorkKind::DurableValidateCompletion(completion) => {
                 completion.address.owner.causal_root()
+            }
+            ConcreteLifecycleWorkKind::DurableLiveWalApply(apply) => {
+                apply.address.owner.causal_root()
             }
             ConcreteLifecycleWorkKind::DurableLiveWalSign(sign) => sign.causal_root(),
             ConcreteLifecycleWorkKind::DurableRecoveredWalSign(sign) => {
@@ -3634,7 +3774,8 @@ impl ConcreteLifecycleWork {
             ConcreteLifecycleWorkKind::DurableRecoveredWalSign(sign) => {
                 sign.repair.installed_child_effect()
             }
-            ConcreteLifecycleWorkKind::DurableLiveWalSign(_)
+            ConcreteLifecycleWorkKind::DurableLiveWalApply(_)
+            | ConcreteLifecycleWorkKind::DurableLiveWalSign(_)
             | ConcreteLifecycleWorkKind::DurableRecoveredLifecycleNextWalVoteSign(_)
             | ConcreteLifecycleWorkKind::DurableRecoveredWalControlSign(_)
             | ConcreteLifecycleWorkKind::DurableRecoveredLifecycleSignedBroadcast(_)

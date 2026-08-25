@@ -457,7 +457,11 @@ impl ProductionV2Services {
                         },
                     )
                 }
-                RecoveredCompletionCapacityProbeV1::Apply { ordinal, key } => {
+                RecoveredCompletionCapacityProbeV1::Apply {
+                    ordinal,
+                    key,
+                    executor_available,
+                } => {
                     if !key.matches_height_context(&self.context) || !apply_keys.insert(key) {
                         return Err(
                             "recovered Completion census changed an Apply dispatch key".to_owned()
@@ -467,7 +471,7 @@ impl ProductionV2Services {
                         ordinal,
                         RecoveredCompletionPreparedCapacityV1::Apply {
                             key,
-                            available: false,
+                            available: executor_available,
                         },
                     )
                 }
@@ -576,10 +580,11 @@ impl ProductionV2Services {
                     if state.recovered_decision_applies.contains_key(key) {
                         return Err("recovered Completion Apply is already worker-owned".to_owned());
                     }
-                    *available = io
-                        .command_tx
-                        .queue
-                        .recovered_completion_worker_capacity(state);
+                    *available = *available
+                        && io
+                            .command_tx
+                            .queue
+                            .recovered_completion_worker_capacity(state);
                 }
                 RecoveredCompletionPreparedCapacityV1::Sign { key, available } => {
                     if state.recovered_lifecycle_signs.contains_key(key) {
@@ -2294,7 +2299,7 @@ impl ProductionV2Services {
         if self.held_io_completion.as_ref().is_some_and(|completion| {
             matches!(
                 completion,
-                V2IoCompletion::RecoveredDecisionApply(_)
+                V2IoCompletion::LifecycleDecisionApply(_)
                     | V2IoCompletion::RecoveredLifecycleSign(_)
                     | V2IoCompletion::RecoveredDecisionFetchBodyPersisted(_)
                     | V2IoCompletion::LifecycleValidate(_)
@@ -2347,7 +2352,7 @@ impl ProductionV2Services {
         };
         if matches!(
             &completion,
-            V2IoCompletion::RecoveredDecisionApply(_)
+            V2IoCompletion::LifecycleDecisionApply(_)
                 | V2IoCompletion::RecoveredLifecycleSign(_)
                 | V2IoCompletion::RecoveredDecisionFetchBodyPersisted(_)
                 | V2IoCompletion::LifecycleValidate(_)
@@ -2588,7 +2593,7 @@ impl ProductionV2Services {
                     },
                 ))
             }
-            V2IoCompletion::RecoveredDecisionApply(guarded) => {
+            V2IoCompletion::LifecycleDecisionApply(guarded) => {
                 let key = guarded.result().dispatch_key();
                 let work_ack = match self.io.as_ref().ok_or_else(|| {
                     "recovered Decision Apply completion lost its I/O service owner".to_owned()
@@ -2599,19 +2604,19 @@ impl ProductionV2Services {
                         Ok(work_ack) => work_ack,
                         Err(error) => {
                             self.held_io_completion =
-                                Some(V2IoCompletion::RecoveredDecisionApply(guarded));
+                                Some(V2IoCompletion::LifecycleDecisionApply(guarded));
                             return Err(error);
                         }
                     },
                     Err(error) => {
                         self.held_io_completion =
-                            Some(V2IoCompletion::RecoveredDecisionApply(guarded));
+                            Some(V2IoCompletion::LifecycleDecisionApply(guarded));
                         return Err(error);
                     }
                 };
                 self.next_completion_source = CompletionSource::Local;
                 Ok(LifecycleCompletionTakeV1::Apply(
-                    PreparedRecoveredDecisionApplyCompletionV1 { guarded, work_ack },
+                    PreparedLifecycleDecisionApplyCompletionV1 { guarded, work_ack },
                 ))
             }
             V2IoCompletion::RecoveredLifecycleSign(guarded) => {
@@ -2919,7 +2924,7 @@ impl ProductionV2Services {
                         }
                     }
                     PendingServiceCompletion::Io {
-                        completion: V2IoCompletion::RecoveredDecisionApply(_),
+                        completion: V2IoCompletion::LifecycleDecisionApply(_),
                         ..
                     } => {
                         return Err(executor.external_service_failed(

@@ -56,8 +56,11 @@ use super::{
         AuthenticatedRecoveredWalValidateLifecycleRepair, CandidateAdmission,
         DurableValidateReplayEvidenceV1, ExactStoreRecoveredWalPersistError,
         ExactStoreRecoveredWalSignInstallError, InstalledRecoveredWalSignStorage,
-        InvalidBodyReportReplayEvidenceV1, LifecycleContext, LifecycleDigest, LifecycleLedgerError,
-        LifecycleLedgerV1, LifecycleWorkRegistryHolder, LiveValidateApplyRegistryReservation,
+        InvalidBodyReportReplayEvidenceV1, LifecycleContext,
+        LifecycleDecisionApplyCompletionProjectionPermitV1,
+        LifecycleDecisionApplyDispatchIdentityV1, LifecycleDecisionApplyDispatchKeyV1,
+        LifecycleDecisionApplyLineageV1, LifecycleDigest, LifecycleLedgerError, LifecycleLedgerV1,
+        LifecycleWorkRegistryHolder, LiveValidateApplyRegistryReservation,
         LiveValidateApplyWorkProjectionPermit, LiveValidateReportRegistryReservation,
         LiveValidateReportWorkProjectionPermit, LiveValidateSignRegistryReservation,
         LiveValidateSignWorkProjectionPermit, LocalProposalIntentReplayEvidenceV1,
@@ -68,15 +71,13 @@ use super::{
         ProductionRecoveredWalStorageError, PublishedFinalizedLifecycleRetainedFloorV1,
         ReadyRejectedAdapterAuthority, ReadyValidateApplyPredecessorAuthority,
         ReadyValidateSignPredecessorAuthority, ReadyValidatedAdapterAuthority,
-        RecoveredDecisionApplyCandidateLineageV1, RecoveredDecisionApplyCompletionProjectionPermit,
-        RecoveredDecisionApplyDispatchIdentityV1, RecoveredDecisionApplyDispatchKeyV1,
-        RecoveredDecisionApplyPendingLineageV1, RecoveredDecisionApplyRegistryProjectionPermit,
-        RecoveredDecisionFetchStoreProjectionV1, RecoveredLifecycleNextWalVoteSealV1,
-        RecoveredWalControlReplayEvidenceV1, RecoveredWalDecisionFetchReplayEvidenceV1,
-        RecoveredWalParentFactoryError, RecoveredWalProductionOwnerOpenV1,
-        RecoveredWalVoteReplayEvidenceV1, SealedInvalidBodyReportProjectionPermit,
-        SealedLiveWalPersistedEffectV1, SealedValidateApplyProjectionPermit,
-        SealedValidateSignProjectionPermit,
+        RecoveredDecisionApplyCandidateLineageV1, RecoveredDecisionApplyPendingLineageV1,
+        RecoveredDecisionApplyRegistryProjectionPermit, RecoveredDecisionFetchStoreProjectionV1,
+        RecoveredLifecycleNextWalVoteSealV1, RecoveredWalControlReplayEvidenceV1,
+        RecoveredWalDecisionFetchReplayEvidenceV1, RecoveredWalParentFactoryError,
+        RecoveredWalProductionOwnerOpenV1, RecoveredWalVoteReplayEvidenceV1,
+        SealedInvalidBodyReportProjectionPermit, SealedLiveWalPersistedEffectV1,
+        SealedValidateApplyProjectionPermit, SealedValidateSignProjectionPermit,
     },
     v2_runtime::{
         PendingRuntimeEffectBinding, RecoveredWalCandidateProjectionPermit,
@@ -2133,7 +2134,7 @@ enum ProductionLifecycleOwnerStartupErrorKindV1 {
     #[error("recovered WAL Decision body preflight failed: {0}")]
     RecoveredDecisionBody(#[source] super::v2_body_store::RecoveredDecisionApplyBodyCutError),
     #[error("recovered WAL Decision Apply startup is unavailable: {0}")]
-    RecoveredDecisionApply(&'static str),
+    LifecycleDecisionApply(&'static str),
 }
 impl ProductionLifecycleOwnerStartupErrorV1 {
     fn new(kind: ProductionLifecycleOwnerStartupErrorKindV1) -> Self {
@@ -3959,12 +3960,63 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyRegistryCarrierV1 {
 /// Exact recovered Apply completion projected by the installed registry carrier.
 /// Finality remains bound to the exact Apply tag and dispatch key.
 #[must_use = "recovered Apply completion authority must enter the adapter preview"]
-pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterCompletionAuthorityV1 {
+pub(in crate::sumeragi) struct LifecycleDecisionApplyAdapterCompletionAuthorityV1 {
     tag: reducer::EventTag,
     subject: wire::BlockSubject,
-    dispatch_key: RecoveredDecisionApplyDispatchKeyV1,
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
     receipt: KuraV2CommitReceipt,
     artifact: wire::finality::V2FinalityArtifact,
+}
+impl LifecycleDecisionApplyAdapterCompletionAuthorityV1 {
+    /// Immutable registry lineage retained by the completion.
+    pub(in crate::sumeragi) const fn lineage(&self) -> LifecycleDecisionApplyLineageV1 {
+        self.dispatch_key.lineage()
+    }
+    /// Complete immutable worker/registry ownership key.
+    pub(in crate::sumeragi) const fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
+        self.dispatch_key
+    }
+    /// Reducer incarnation authorized by the installed carrier.
+    pub(in crate::sumeragi) const fn tag(&self) -> reducer::EventTag {
+        self.tag
+    }
+    /// Exact decided block subject.
+    pub(in crate::sumeragi) const fn subject(&self) -> wire::BlockSubject {
+        self.subject
+    }
+    /// Kura receipt checked against the installed carrier.
+    pub(in crate::sumeragi) const fn receipt(&self) -> &KuraV2CommitReceipt {
+        &self.receipt
+    }
+    /// Finality artifact checked against the installed carrier.
+    pub(in crate::sumeragi) const fn artifact(&self) -> &wire::finality::V2FinalityArtifact {
+        &self.artifact
+    }
+    /// Check this guarded completion against the exact dispatched interrupted tip.
+    pub(in crate::sumeragi) fn exactly_matches_pending_kura_recovery(
+        &self,
+        context: &wire::HeightContext,
+        evidence: &super::v2_effects::PendingKuraApplyRecoveryEvidence,
+    ) -> bool {
+        self.lineage() == LifecycleDecisionApplyLineageV1::Recovered
+            && evidence.stage()
+                == super::v2_effects::PendingKuraApplyRecoveryStage::ApplicationDispatched
+            && evidence.is_exact(context)
+            && self.tag == evidence.replay_tag()
+            && self.subject == evidence.commit_subject()
+            && evidence.recovered_apply_ordinal() == Some(self.dispatch_key.lifecycle_ordinal())
+            && self.dispatch_key.matches_height_context(context)
+            && self.artifact.validate().is_ok()
+            && self.artifact.height_context == *context
+            && self.artifact.subject == evidence.commit_subject()
+            && &self.artifact.commit_qc == evidence.commit_qc()
+            && self.receipt.height() == evidence.frozen_height()
+            && self.receipt.context_id() == evidence.frozen_context_id()
+            && self.receipt.block_hash() == evidence.commit_subject().block_hash
+            && self.receipt.subject() == evidence.commit_subject()
+            && self.receipt.certificate() == evidence.commit_qc().as_ref()
+            && self.receipt.artifact_hash() == HashOf::new(&self.artifact)
+    }
 }
 /// Adapter-private one-shot permit for unpacking a guarded recovered Sign result.
 ///
@@ -5742,33 +5794,33 @@ impl PreparedRecoveredLifecycleSignAdapterCompletionV1<'_> {
 /// registry state. The exact state and precomputed status remain inert until
 /// LedgerV1 and the concrete registry terminal transition have committed.
 #[must_use = "prepared recovered Apply completion has not crossed LedgerV1"]
-pub(in crate::sumeragi) struct PreparedRecoveredDecisionApplyAdapterCompletionV1<'a> {
+pub(in crate::sumeragi) struct PreparedLifecycleDecisionApplyAdapterCompletionV1<'a> {
     adapter: &'a mut SumeragiV2Adapter,
     next_reducer: reducer::Reducer,
     next_registry: WireRegistry,
     event: reducer::Event,
     next_fence_generation: u64,
-    dispatch_key: RecoveredDecisionApplyDispatchKeyV1,
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
     receipt: KuraV2CommitReceipt,
     artifact: wire::finality::V2FinalityArtifact,
     committed_status: wire::SumeragiV2Status,
 }
 /// Post-Ledger finality values emitted only by the fixed adapter commit.
 #[must_use = "recovered Apply finality must be installed in the exact executor"]
-pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterFinalityV1 {
-    dispatch_key: RecoveredDecisionApplyDispatchKeyV1,
+pub(in crate::sumeragi) struct LifecycleDecisionApplyAdapterFinalityV1 {
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
     tag: reducer::EventTag,
     receipt: KuraV2CommitReceipt,
     artifact: wire::finality::V2FinalityArtifact,
     committed_status: wire::SumeragiV2Status,
 }
-impl RecoveredDecisionApplyAdapterFinalityV1 {
+impl LifecycleDecisionApplyAdapterFinalityV1 {
     /// Consume this terminal only for the exact executor-owned finality install.
     pub(in crate::sumeragi) fn consume_for_executor(
         self,
-        _permit: super::v2_effects::RecoveredDecisionApplyExecutorFinalityPermitV1,
+        _permit: super::v2_effects::LifecycleDecisionApplyExecutorFinalityPermitV1,
     ) -> (
-        RecoveredDecisionApplyDispatchKeyV1,
+        LifecycleDecisionApplyDispatchKeyV1,
         reducer::EventTag,
         KuraV2CommitReceipt,
         wire::finality::V2FinalityArtifact,
@@ -6098,28 +6150,33 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
     /// Project a registry identity and exact Apply material into the worker task.
     pub(in crate::sumeragi) fn project_recovered_apply_task(
         &self,
-        identity: RecoveredDecisionApplyDispatchIdentityV1,
-    ) -> Option<super::v2_apply::RecoveredDecisionApplyTaskV1> {
+        identity: LifecycleDecisionApplyDispatchIdentityV1,
+        address: super::v2_lifecycle_coordinator::ConcreteWorkAddress,
+    ) -> Option<super::v2_apply::LifecycleDecisionApplyTaskV1> {
         if !self.exact_body_binding()
-            || !identity.matches_carrier(self.context, self.installed_digest())
+            || !identity.matches_carrier(
+                self.context,
+                address,
+                self.installed_digest(),
+                LifecycleDecisionApplyLineageV1::Recovered,
+            )
         {
             return None;
         }
         let AdapterEffect::Apply {
+            tag,
             subject,
             certificate,
-            ..
         } = &self.apply_effect
         else {
             return None;
         };
-        Some(
-            super::v2_apply::RecoveredDecisionApplyTaskV1::from_registry_projection(
-                identity,
-                *subject,
-                certificate.clone(),
-                self.validated_receipt.clone(),
-            ),
+        super::v2_apply::LifecycleDecisionApplyTaskV1::from_recovered_registry_projection(
+            identity,
+            *tag,
+            *subject,
+            certificate.clone(),
+            self.validated_receipt.clone(),
         )
     }
     /// Bind one applied worker result back to this exact installed carrier.
@@ -6129,9 +6186,10 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
     /// Kura receipt, and finality artifact before any adapter state is staged.
     pub(in crate::sumeragi) fn project_recovered_apply_completion(
         &self,
-        _permit: RecoveredDecisionApplyCompletionProjectionPermit,
-        completion: &super::v2_apply::RecoveredDecisionApplyCompletionV1,
-    ) -> Option<RecoveredDecisionApplyAdapterCompletionAuthorityV1> {
+        _permit: LifecycleDecisionApplyCompletionProjectionPermitV1,
+        address: super::v2_lifecycle_coordinator::ConcreteWorkAddress,
+        completion: &super::v2_apply::LifecycleDecisionApplyCompletionV1,
+    ) -> Option<LifecycleDecisionApplyAdapterCompletionAuthorityV1> {
         let AdapterEffect::Apply {
             tag,
             subject,
@@ -6144,7 +6202,12 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
         let artifact = completion.artifact();
         let receipt = completion.receipt();
         if !self.exact_body_binding()
-            || !key.matches_carrier(self.context, self.installed_digest())
+            || !key.matches_carrier(
+                self.context,
+                address,
+                self.installed_digest(),
+                LifecycleDecisionApplyLineageV1::Recovered,
+            )
             || completion.subject() != *subject
             || completion.certificate() != certificate
             || completion.validated_receipt() != &self.validated_receipt
@@ -6161,7 +6224,7 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
         {
             return None;
         }
-        Some(RecoveredDecisionApplyAdapterCompletionAuthorityV1 {
+        Some(LifecycleDecisionApplyAdapterCompletionAuthorityV1 {
             tag: *tag,
             subject: *subject,
             dispatch_key: key,
@@ -6170,7 +6233,58 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
         })
     }
 }
-impl PreparedRecoveredDecisionApplyAdapterCompletionV1<'_> {
+
+/// Bind a live Apply worker result back to its exact installed WAL carrier.
+pub(in crate::sumeragi) fn project_live_decision_apply_completion(
+    _permit: LifecycleDecisionApplyCompletionProjectionPermitV1,
+    context: LifecycleContext,
+    address: super::v2_lifecycle_coordinator::ConcreteWorkAddress,
+    digest: LifecycleDigest,
+    effect: &AdapterEffect,
+    validated_receipt: &ValidatedBodyReceipt,
+    completion: &super::v2_apply::LifecycleDecisionApplyCompletionV1,
+) -> Option<LifecycleDecisionApplyAdapterCompletionAuthorityV1> {
+    let AdapterEffect::Apply {
+        tag,
+        subject,
+        certificate,
+    } = effect
+    else {
+        return None;
+    };
+    let key = completion.dispatch_key();
+    let artifact = completion.artifact();
+    let receipt = completion.receipt();
+    if !key.matches_carrier(
+        context,
+        address,
+        digest,
+        LifecycleDecisionApplyLineageV1::Live,
+    ) || completion.subject() != *subject
+        || completion.certificate() != certificate
+        || completion.validated_receipt() != validated_receipt
+        || artifact.validate().is_err()
+        || !key.matches_height_context(&artifact.height_context)
+        || artifact.subject != *subject
+        || &artifact.commit_qc != certificate
+        || receipt.height() != artifact.height_context.height
+        || receipt.context_id() != artifact.height_context.id()
+        || receipt.block_hash() != subject.block_hash
+        || receipt.subject() != *subject
+        || receipt.certificate() != certificate.as_ref()
+        || receipt.artifact_hash() != HashOf::new(artifact)
+    {
+        return None;
+    }
+    Some(LifecycleDecisionApplyAdapterCompletionAuthorityV1 {
+        tag: *tag,
+        subject: *subject,
+        dispatch_key: key,
+        receipt: receipt.clone(),
+        artifact: artifact.clone(),
+    })
+}
+impl PreparedLifecycleDecisionApplyAdapterCompletionV1<'_> {
     /// Install the already-checked reducer successor after durable settlement.
     ///
     /// This method contains only infallible moves and accounting. It returns a
@@ -6178,7 +6292,7 @@ impl PreparedRecoveredDecisionApplyAdapterCompletionV1<'_> {
     /// synthesizing `RuntimeEffectOwnership` or an `EffectWorkId`.
     pub(in crate::sumeragi) fn commit_after_durable_settlement(
         self,
-    ) -> RecoveredDecisionApplyAdapterFinalityV1 {
+    ) -> LifecycleDecisionApplyAdapterFinalityV1 {
         let Self {
             adapter,
             next_reducer,
@@ -6199,7 +6313,7 @@ impl PreparedRecoveredDecisionApplyAdapterCompletionV1<'_> {
         adapter.reducer_fence_generation = next_fence_generation;
         adapter.record_reducer_outcome(&event, reducer::StepDisposition::Applied, &[]);
         adapter.log_body_progress(&event, reducer::StepDisposition::Applied, 0);
-        RecoveredDecisionApplyAdapterFinalityV1 {
+        LifecycleDecisionApplyAdapterFinalityV1 {
             dispatch_key,
             tag,
             receipt,
@@ -14054,12 +14168,12 @@ impl SumeragiV2Adapter {
     /// The adapter transition runs on cloned reducer and registry state. The
     /// returned token keeps the exclusive adapter borrow and can install that
     /// exact state only after lifecycle LedgerV1 publication succeeds.
-    pub(in crate::sumeragi) fn prepare_recovered_decision_apply_completion(
+    pub(in crate::sumeragi) fn prepare_lifecycle_decision_apply_completion(
         &mut self,
-        authority: RecoveredDecisionApplyAdapterCompletionAuthorityV1,
-    ) -> Result<PreparedRecoveredDecisionApplyAdapterCompletionV1<'_>, AdapterError> {
+        authority: LifecycleDecisionApplyAdapterCompletionAuthorityV1,
+    ) -> Result<PreparedLifecycleDecisionApplyAdapterCompletionV1<'_>, AdapterError> {
         self.ensure_ingress()?;
-        let RecoveredDecisionApplyAdapterCompletionAuthorityV1 {
+        let LifecycleDecisionApplyAdapterCompletionAuthorityV1 {
             tag,
             subject,
             dispatch_key,
@@ -14124,7 +14238,7 @@ impl SumeragiV2Adapter {
         core::mem::swap(&mut self.registry, &mut next_registry);
         core::mem::swap(&mut self.reducer, &mut next_reducer);
         let committed_status = committed_status?;
-        Ok(PreparedRecoveredDecisionApplyAdapterCompletionV1 {
+        Ok(PreparedLifecycleDecisionApplyAdapterCompletionV1 {
             adapter: self,
             next_reducer,
             next_registry,

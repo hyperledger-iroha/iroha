@@ -92,11 +92,11 @@ use super::{
     message::BlockMessage,
     output_guard::ConsensusOutputGuard,
     v2::{
-        AdapterEffect, AdapterError, LiveProposalIntentWalSignHandoffV1,
-        PreparedRecoveredDecisionApplyAdapterCompletionV1,
-        RecoveredDecisionApplyAdapterCompletionAuthorityV1,
-        RecoveredDecisionApplyAdapterFinalityV1, RecoveredLifecycleNextVoteBodyAuthorityV1,
-        RecoveredLifecycleNextVoteBodyLookupV1, SignRequest,
+        AdapterEffect, AdapterError, LifecycleDecisionApplyAdapterCompletionAuthorityV1,
+        LifecycleDecisionApplyAdapterFinalityV1, LiveProposalIntentWalSignHandoffV1,
+        PreparedLifecycleDecisionApplyAdapterCompletionV1,
+        RecoveredLifecycleNextVoteBodyAuthorityV1, RecoveredLifecycleNextVoteBodyLookupV1,
+        SignRequest,
     },
     v2_body_store::{
         BodyStoreCompletion, DurableBodyReceipt, V2BodyStore, V2BodyStoreInstanceIdentity,
@@ -108,12 +108,15 @@ use super::{
     },
     v2_lifecycle_coordinator::{
         AdmissionDecision, InstalledAuthenticatedGenesisReplayAuthorityV1,
+        LifecycleDecisionApplyDispatchKeyV1, LifecycleDecisionApplyLineageV1,
         LifecycleOutputAdmissionKeyV1, LifecycleOutputServiceDispositionV1,
-        PendingDurableValidateAdmissionV1, PendingLifecycleOutputAdmissionV1,
-        PendingLiveWalSignAdmissionV1, PreparedAuthenticatedGenesisFetchReplayPreAdmission,
+        LiveLifecycleDecisionApplyReconciliationAuthorityV1, PendingDurableValidateAdmissionV1,
+        PendingLifecycleOutputAdmissionV1, PendingLiveWalSignAdmissionV1,
+        PreparedAuthenticatedGenesisFetchReplayPreAdmission,
         PreparedAuthenticatedGenesisStoreReplayPreAdmission,
         PreparedAuthenticatedGenesisStoredReplayPreAdmission,
-        PreparedLocalBodyValidateReplayPreAdmission, PreparedRemoteProposalFetchReplayPreAdmission,
+        PreparedLifecycleDecisionApplyDispatchV1, PreparedLocalBodyValidateReplayPreAdmission,
+        PreparedRemoteProposalFetchReplayPreAdmission,
         PreparedRemoteProposalStoreReplayPreAdmission,
         PreparedRemoteProposalStoredReplayPreAdmission,
         ProductionDurableValidateAdmissionSettlementV1,
@@ -121,7 +124,6 @@ use super::{
         ProductionLifecycleOutputAdmissionFailureV1,
         ProductionLifecycleOutputAdmissionSettlementV1, ProductionLifecycleOwnerV1,
         ProductionLiveWalSignAdmissionFailureV1, ProductionLiveWalSignAdmissionSettlementV1,
-        RecoveredDecisionApplyDispatchKeyV1,
     },
     v2_recovery::PendingKuraApply,
     v2_runtime::{
@@ -313,10 +315,11 @@ impl VerifiedPendingGenesisNexusAmxContext {
 }
 /// Exact closed-ingress stage of an interrupted canonical-tip recovery.
 ///
-/// Each variant names the sole reducer effect which may be dispatched next.
-/// `ApplicationDispatched` and `Completed` are terminal with respect to
-/// reducer effects: only the matching typed Kura completion may cross the
-/// former boundary, and no height-local work may cross the latter.
+/// The first three variants name the sole reducer effect which may dispatch
+/// next. `Apply` is instead the lifecycle worker-queue boundary;
+/// `ApplicationDispatched` and `Completed` are terminal with respect to reducer
+/// effects. Only the matching typed Kura completion may cross the former, and
+/// no height-local work may cross the latter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub(crate) enum PendingKuraApplyRecoveryStage {
@@ -326,7 +329,7 @@ pub(crate) enum PendingKuraApplyRecoveryStage {
     DurableStore,
     /// The durable validation marker must cross deterministic validation.
     DeterministicValidation,
-    /// The exact replayed CommitQC must dispatch application.
+    /// The exact recovered Apply carrier may enter its lifecycle worker queue.
     Apply,
     /// The unique matching Apply is owned by the durable I/O worker.
     ApplicationDispatched,
@@ -473,6 +476,7 @@ pub(crate) struct PendingKuraApplyRecoveryEvidence {
     durable_receipt: DurableBodyReceipt,
     durable_frame_hash: Hash,
     validated_receipt: ValidatedBodyReceipt,
+    recovered_apply_ordinal: Option<u128>,
     stage: PendingKuraApplyRecoveryStage,
 }
 impl PendingKuraApplyRecoveryEvidence {
@@ -571,6 +575,10 @@ impl PendingKuraApplyRecoveryEvidence {
     /// Deterministic execution result carried by the validation marker.
     pub(crate) const fn validated_execution_commitment(&self) -> wire::ExecutionCommitment {
         self.validated_receipt.execution_commitment()
+    }
+    /// Lifecycle ordinal installed atomically with the recovered Apply worker command.
+    pub(crate) const fn recovered_apply_ordinal(&self) -> Option<u128> {
+        self.recovered_apply_ordinal
     }
     /// Sole closed-ingress recovery stage currently authorized.
     pub(crate) const fn stage(&self) -> PendingKuraApplyRecoveryStage {
@@ -679,6 +687,16 @@ impl PendingKuraApplyRecoveryEvidence {
             && self.durable_subject() == self.commit_subject()
             && self.durable_receipt().frame_hash() == self.durable_frame_hash()
             && self.validated_receipt().durable() == self.durable_receipt()
+            && match self.stage() {
+                PendingKuraApplyRecoveryStage::CertifiedFetch
+                | PendingKuraApplyRecoveryStage::DurableStore
+                | PendingKuraApplyRecoveryStage::DeterministicValidation
+                | PendingKuraApplyRecoveryStage::Apply => self.recovered_apply_ordinal().is_none(),
+                PendingKuraApplyRecoveryStage::ApplicationDispatched
+                | PendingKuraApplyRecoveryStage::Completed => self
+                    .recovered_apply_ordinal()
+                    .is_some_and(|ordinal| ordinal != 0),
+            }
     }
     fn transition_for_effect(
         &self,
@@ -727,19 +745,6 @@ impl PendingKuraApplyRecoveryEvidence {
                 },
             ) if exact_tag(*tag) && exact_body_key(*round, *subject) => {
                 Some(PendingKuraApplyRecoveryStage::Apply)
-            }
-            (
-                PendingKuraApplyRecoveryStage::Apply,
-                AdapterEffect::Apply {
-                    tag,
-                    subject,
-                    certificate,
-                },
-            ) if exact_tag(*tag)
-                && *subject == self.commit_qc.subject
-                && certificate == &self.commit_qc =>
-            {
-                Some(PendingKuraApplyRecoveryStage::ApplicationDispatched)
             }
             _ => None,
         };
@@ -2367,21 +2372,52 @@ struct FinalityCompletion {
 #[derive(Debug)]
 enum FinalityCompletionOwner {
     Runtime(RuntimeEffectOwnership),
-    RecoveredDecisionApply(RecoveredDecisionApplyDispatchKeyV1),
+    LifecycleDecisionApply(LifecycleDecisionApplyDispatchKeyV1),
 }
-/// One-shot permit for moving a post-Ledger recovered Apply finality into the executor.
-pub(in crate::sumeragi) struct RecoveredDecisionApplyExecutorFinalityPermitV1 {
-    _linearity: RecoveredDecisionApplyExecutorFinalityLinearity,
+/// One-shot permit for moving post-Ledger lifecycle Apply finality into the executor.
+pub(in crate::sumeragi) struct LifecycleDecisionApplyExecutorFinalityPermitV1 {
+    _linearity: LifecycleDecisionApplyExecutorFinalityLinearity,
 }
-struct RecoveredDecisionApplyExecutorFinalityLinearity;
-impl Drop for RecoveredDecisionApplyExecutorFinalityLinearity {
+struct LifecycleDecisionApplyExecutorFinalityLinearity;
+impl Drop for LifecycleDecisionApplyExecutorFinalityLinearity {
     fn drop(&mut self) {}
 }
-impl RecoveredDecisionApplyExecutorFinalityPermitV1 {
+impl LifecycleDecisionApplyExecutorFinalityPermitV1 {
     fn new() -> Self {
         Self {
-            _linearity: RecoveredDecisionApplyExecutorFinalityLinearity,
+            _linearity: LifecycleDecisionApplyExecutorFinalityLinearity,
         }
+    }
+}
+/// Preflighted executor transition paired with one lifecycle Apply queue cut.
+///
+/// Live dispatches carry an inert token. Interrupted-tip recovery exclusively
+/// borrows the evidence until the worker index and command are both installed.
+#[must_use = "the executor Apply-dispatch transition must commit with its worker reservation"]
+pub(in crate::sumeragi) struct PreparedLifecycleDecisionApplyExecutorDispatchV1<'executor> {
+    pending: Option<PendingKuraApplyDispatchTransitionV1<'executor>>,
+}
+struct PendingKuraApplyDispatchTransitionV1<'executor> {
+    evidence: &'executor mut PendingKuraApplyRecoveryEvidence,
+    ordinal: u128,
+}
+impl PreparedLifecycleDecisionApplyExecutorDispatchV1<'_> {
+    /// Advance the exact pending-Kura owner only after physical worker ownership exists.
+    pub(in crate::sumeragi) fn commit_after_worker_dispatch(self) {
+        let Some(pending) = self.pending else {
+            return;
+        };
+        assert_eq!(
+            pending.evidence.stage,
+            PendingKuraApplyRecoveryStage::Apply,
+            "preflighted pending-Kura Apply remains at its dispatch boundary"
+        );
+        assert!(
+            pending.evidence.recovered_apply_ordinal.is_none() && pending.ordinal != 0,
+            "pending-Kura Apply retains one unclaimed nonzero lifecycle ordinal"
+        );
+        pending.evidence.recovered_apply_ordinal = Some(pending.ordinal);
+        pending.evidence.stage = PendingKuraApplyRecoveryStage::ApplicationDispatched;
     }
 }
 /// Executor-authenticated global application-mode debt for lifecycle planning.
@@ -2453,6 +2489,76 @@ type DurableDecision = (
     wire::BlockSubject,
     wire::ExecutionCommitment,
 );
+/// Exact executor-retained owner for one live lifecycle Apply corridor.
+///
+/// Physical execution belongs to the lifecycle registry and worker. The
+/// executor retains this immutable decision only to reject cross-lineage
+/// retransmits and to prove terminal completion consumes the same live owner.
+struct LiveLifecycleDecisionApplyOwnerV1 {
+    dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
+    tag: EventTag,
+    subject: wire::BlockSubject,
+    certificate: wire::QuorumCertificate,
+    validated_receipt: ValidatedBodyReceipt,
+    decision: DurableDecision,
+}
+impl LiveLifecycleDecisionApplyOwnerV1 {
+    fn exactly_matches(
+        &self,
+        dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
+        tag: EventTag,
+        subject: wire::BlockSubject,
+        certificate: &wire::QuorumCertificate,
+        validated_receipt: &ValidatedBodyReceipt,
+        decision: DurableDecision,
+    ) -> bool {
+        self.dispatch_key == dispatch_key
+            && dispatch_key.lineage() == LifecycleDecisionApplyLineageV1::Live
+            && self.tag == tag
+            && self.subject == subject
+            && self.certificate == *certificate
+            && self.validated_receipt == *validated_receipt
+            && self.decision == decision
+    }
+    fn exactly_matches_retransmit(
+        &self,
+        tag: EventTag,
+        subject: wire::BlockSubject,
+        certificate: &wire::QuorumCertificate,
+    ) -> bool {
+        self.tag == tag
+            && self.subject == subject
+            && self.certificate == *certificate
+            && self.decision
+                == (
+                    certificate.round,
+                    certificate.proposal_round,
+                    subject,
+                    certificate.execution_commitment,
+                )
+            && self.validated_receipt.execution_commitment() == certificate.execution_commitment
+    }
+    fn exactly_matches_completion(
+        &self,
+        dispatch_key: LifecycleDecisionApplyDispatchKeyV1,
+        tag: EventTag,
+        subject: wire::BlockSubject,
+        receipt: &KuraV2CommitReceipt,
+        artifact: &wire::finality::V2FinalityArtifact,
+    ) -> bool {
+        self.dispatch_key == dispatch_key
+            && dispatch_key.lineage() == LifecycleDecisionApplyLineageV1::Live
+            && self.tag == tag
+            && self.subject == subject
+            && artifact.subject == subject
+            && artifact.commit_qc.as_ref() == self.certificate.as_ref()
+            && self.validated_receipt.execution_commitment()
+                == self.certificate.execution_commitment
+            && receipt.subject() == subject
+            && receipt.certificate() == self.certificate.as_ref()
+            && receipt.artifact_hash() == HashOf::new(artifact)
+    }
+}
 /// One atomic read of reducer state which can retire executor-owned work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RuntimeReconciliationFrontier {
@@ -3236,6 +3342,8 @@ pub(crate) struct V2EffectExecutor<R = SerializedV2Runtime> {
     reconciled_tag: Option<EventTag>,
     protected_lock: Option<(wire::ConsensusRound, wire::BlockSubject)>,
     protected_decision: Option<DurableDecision>,
+    /// Exact live lifecycle Apply owner retained until terminal finality commits.
+    live_lifecycle_decision_apply: Option<LiveLifecycleDecisionApplyOwnerV1>,
     pending_tip_recovery: Option<PendingKuraApplyRecoveryEvidence>,
     pending_tip_recovery_attempts: u64,
     pending_tip_recovery_last_result: Option<PendingTipRecoveryAttemptResult>,
@@ -3862,39 +3970,307 @@ impl V2EffectExecutor<SerializedV2Runtime> {
         !self.runtime.lifecycle_live_clocks_are_armed()
     }
 
-    /// Freeze the exact executor/runtime around one lifecycle-owned Apply completion.
-    pub(in crate::sumeragi) fn prepare_recovered_decision_apply_completion(
-        &mut self,
-        authority: RecoveredDecisionApplyAdapterCompletionAuthorityV1,
-    ) -> Result<PreparedRecoveredDecisionApplyAdapterCompletionV1<'_>, EffectExecutorError> {
+    /// Return whether one typed lifecycle Apply can enter its terminal worker barrier.
+    pub(in crate::sumeragi) fn lifecycle_decision_apply_dispatch_available(
+        &self,
+    ) -> Result<bool, EffectExecutorError> {
         self.ensure_open()?;
-        if self.pending_work() != 0
+        let queued_ingress_is_allowed =
+            self.pending_tip_recovery.is_none() || self.runtime.queued_commands() == 0;
+        Ok(self.pending_work() == 0
+            && self.recovered_decision_fetch_request_index_is_exact_and_empty()
+            && self.retained_effect_batch.is_none()
+            && self.parked_effect_batch.is_none()
+            && self.finality_completion.is_none()
+            && queued_ingress_is_allowed
+            && self.runtime.lifecycle_decision_apply_dispatch_available())
+    }
+
+    /// Bind lifecycle Apply queue publication to interrupted-tip stage ownership.
+    pub(in crate::sumeragi) fn prepare_lifecycle_decision_apply_executor_dispatch<'executor>(
+        &'executor mut self,
+        prepared: &PreparedLifecycleDecisionApplyDispatchV1<'_>,
+    ) -> Result<PreparedLifecycleDecisionApplyExecutorDispatchV1<'executor>, EffectExecutorError>
+    {
+        self.ensure_open()?;
+        if !self.lifecycle_decision_apply_dispatch_available()? {
+            return Err(EffectExecutorError::Contract(
+                "lifecycle Apply dispatch overtook retained executor work".to_owned(),
+            ));
+        }
+        let Some(evidence) = self.pending_tip_recovery.as_ref() else {
+            return Ok(PreparedLifecycleDecisionApplyExecutorDispatchV1 { pending: None });
+        };
+        let ordinal = prepared.dispatch_key().lifecycle_ordinal();
+        let exact = evidence.stage() == PendingKuraApplyRecoveryStage::Apply
+            && evidence.is_exact(&self.context)
+            && evidence.replay_tag() == self.current_tag()
+            && evidence.recovered_apply_ordinal().is_none()
+            && ordinal != 0
+            && prepared.exactly_matches_pending_kura_recovery(
+                &self.context,
+                evidence.replay_tag(),
+                evidence.commit_subject(),
+                evidence.commit_qc(),
+                evidence.validated_receipt(),
+            );
+        if !exact {
+            return Err(EffectExecutorError::Contract(
+                "pending-Kura lifecycle Apply dispatch changed its exact recovery owner".to_owned(),
+            ));
+        }
+        let evidence = self
+            .pending_tip_recovery
+            .as_mut()
+            .expect("pending-Kura dispatch preflight retained exact evidence");
+        Ok(PreparedLifecycleDecisionApplyExecutorDispatchV1 {
+            pending: Some(PendingKuraApplyDispatchTransitionV1 { evidence, ordinal }),
+        })
+    }
+
+    /// Reconcile competing executor work and retain the exact live Apply owner.
+    pub(in crate::sumeragi) fn reconcile_live_lifecycle_decision_apply<S: V2EffectServices>(
+        &mut self,
+        authority: LiveLifecycleDecisionApplyReconciliationAuthorityV1,
+        services: &mut S,
+    ) -> Result<(), EffectExecutorError> {
+        self.ensure_open()?;
+        let dispatch_key = authority.dispatch_key();
+        let tag = authority.tag();
+        let subject = authority.subject();
+        let certificate = authority.certificate().clone();
+        let validated_receipt = authority.validated_receipt().clone();
+        let durable_receipt = validated_receipt.durable();
+        let decision = (
+            certificate.round,
+            certificate.proposal_round,
+            subject,
+            certificate.execution_commitment,
+        );
+        let body_key = (certificate.proposal_round, subject);
+        let existing_is_exact =
+            self.live_lifecycle_decision_apply
+                .as_ref()
+                .is_some_and(|existing| {
+                    existing.exactly_matches(
+                        dispatch_key,
+                        tag,
+                        subject,
+                        &certificate,
+                        &validated_receipt,
+                        decision,
+                    )
+                });
+        let retained_is_absent_or_exact = self.retained_effect_batch.as_ref().is_none_or(|batch| {
+            batch.effects.len() == 1
+                && batch.effects.front().is_some_and(|owned| {
+                    authority.exactly_matches_owned_apply(&owned.effect, &owned.ownership)
+                })
+        });
+        let runtime_decision = match self.runtime.decided_body() {
+            Ok(decision) => decision,
+            Err(error) => {
+                return Err(self.close(EffectExecutorError::Runtime(error), services));
+            }
+        };
+        if dispatch_key.lineage() != LifecycleDecisionApplyLineageV1::Live
+            || !dispatch_key.matches_height_context(&self.context)
+            || dispatch_key.lifecycle_ordinal() == 0
+            || tag.height() != self.context.height
+            || self.runtime.authoritative_tag() != Some(tag)
+            || (!existing_is_exact && !retained_is_absent_or_exact)
+            || (existing_is_exact && self.retained_effect_batch.is_some())
+            || self.parked_effect_batch.is_some()
+            || self.pending_tip_recovery.is_some()
+            || self.finality_completion.is_some()
+            || certificate.validate(&self.context).is_err()
+            || certificate.phase != wire::GlobalPhase::Commit
+            || certificate.round.context_id != self.context.id()
+            || certificate.round.height != self.context.height
+            || certificate.subject != subject
+            || durable_receipt.context_id() != self.context.id()
+            || durable_receipt.round() != certificate.proposal_round
+            || durable_receipt.subject() != subject
+            || validated_receipt.execution_commitment() != certificate.execution_commitment
+            || self.durable_bodies.get(&body_key) != Some(durable_receipt)
+            || self.validated_bodies.get(&body_key) != Some(&validated_receipt)
+            || runtime_decision != Some(decision)
+            || self.protected_decision != Some(decision)
+            || self.live_lifecycle_decision_apply.is_some() && !existing_is_exact
+        {
+            return Err(self.close(
+                EffectExecutorError::Contract(
+                    "live lifecycle Apply authority differs from the exact decided body".to_owned(),
+                ),
+                services,
+            ));
+        }
+        if existing_is_exact {
+            return Ok(());
+        }
+        if let Err(error) = self.reconcile_decision_work(decision, true, services) {
+            return Err(self.close(error, services));
+        }
+        let retained_is_absent_or_exact = self.retained_effect_batch.as_ref().is_none_or(|batch| {
+            batch.effects.len() == 1
+                && batch.effects.front().is_some_and(|owned| {
+                    authority.exactly_matches_owned_apply(&owned.effect, &owned.ownership)
+                })
+        });
+        if !retained_is_absent_or_exact {
+            return Err(self.close(
+                EffectExecutorError::Contract(
+                    "live lifecycle Apply lost its exact retained reducer authority".to_owned(),
+                ),
+                services,
+            ));
+        }
+        if self.retained_effect_batch.is_some() {
+            self.retained_effect_batch = None;
+        }
+        if self.protected_decision != Some(decision)
+            || !self.decision_body_drained
+            || self.pending_work() != 0
             || !self.recovered_decision_fetch_request_index_is_exact_and_empty()
+            || !self.certified_work.is_empty()
+            || !self.outstanding_requests.is_empty()
             || self.retained_effect_batch.is_some()
             || self.parked_effect_batch.is_some()
             || self.pending_tip_recovery.is_some()
             || self.finality_completion.is_some()
-            || self.runtime.queued_commands() != 0
+            || self.durable_bodies.get(&body_key) != Some(durable_receipt)
+            || self.validated_bodies.get(&body_key) != Some(&validated_receipt)
+        {
+            return Err(self.close(
+                EffectExecutorError::Contract(
+                    "live lifecycle Apply cleanup left competing or changed ownership".to_owned(),
+                ),
+                services,
+            ));
+        }
+        self.live_lifecycle_decision_apply = Some(LiveLifecycleDecisionApplyOwnerV1 {
+            dispatch_key,
+            tag,
+            subject,
+            certificate,
+            validated_receipt,
+            decision,
+        });
+        Ok(())
+    }
+
+    /// Prove a Ready live Apply is protected by the exact post-publication owner.
+    pub(in crate::sumeragi) fn exactly_owns_live_lifecycle_decision_apply(
+        &self,
+        authority: &LiveLifecycleDecisionApplyReconciliationAuthorityV1,
+    ) -> bool {
+        let certificate = authority.certificate();
+        let subject = authority.subject();
+        self.live_lifecycle_decision_apply
+            .as_ref()
+            .is_some_and(|owner| {
+                owner.exactly_matches(
+                    authority.dispatch_key(),
+                    authority.tag(),
+                    subject,
+                    certificate,
+                    authority.validated_receipt(),
+                    (
+                        certificate.round,
+                        certificate.proposal_round,
+                        subject,
+                        certificate.execution_commitment,
+                    ),
+                )
+            })
+    }
+
+    /// Freeze the exact executor/runtime around one lifecycle-owned Apply completion.
+    pub(in crate::sumeragi) fn prepare_lifecycle_decision_apply_completion(
+        &mut self,
+        authority: LifecycleDecisionApplyAdapterCompletionAuthorityV1,
+    ) -> Result<PreparedLifecycleDecisionApplyAdapterCompletionV1<'_>, EffectExecutorError> {
+        self.ensure_open()?;
+        let lineage = authority.lineage();
+        let live_owner_is_exact = match lineage {
+            LifecycleDecisionApplyLineageV1::Live => self
+                .live_lifecycle_decision_apply
+                .as_ref()
+                .is_some_and(|owner| {
+                    owner.exactly_matches_completion(
+                        authority.dispatch_key(),
+                        authority.tag(),
+                        authority.subject(),
+                        authority.receipt(),
+                        authority.artifact(),
+                    )
+                }),
+            LifecycleDecisionApplyLineageV1::Recovered => {
+                self.live_lifecycle_decision_apply.is_none()
+            }
+        };
+        let pending_recovery_is_exact = self.pending_tip_recovery.as_ref().is_none_or(|evidence| {
+            authority.exactly_matches_pending_kura_recovery(&self.context, evidence)
+        });
+        let recovered_requires_empty_ingress =
+            lineage == LifecycleDecisionApplyLineageV1::Recovered;
+        if self.pending_work() != 0
+            || !self.recovered_decision_fetch_request_index_is_exact_and_empty()
+            || self.retained_effect_batch.is_some()
+            || self.parked_effect_batch.is_some()
+            || self.finality_completion.is_some()
+            || (recovered_requires_empty_ingress && self.runtime.queued_commands() != 0)
+            || !live_owner_is_exact
+            || !pending_recovery_is_exact
         {
             return Err(EffectExecutorError::Contract(
-                "recovered Decision Apply completion overtook retained executor work".to_owned(),
+                "lifecycle Decision Apply completion changed its exact executor owner".to_owned(),
             ));
         }
         self.runtime
-            .prepare_recovered_decision_apply_completion(authority)
+            .prepare_lifecycle_decision_apply_completion(authority)
             .map_err(|error| EffectExecutorError::Runtime(error.to_string()))
     }
-    /// Install post-Ledger recovered Apply finality with no fallible tail.
-    pub(in crate::sumeragi) fn commit_recovered_decision_apply_finality(
+    /// Install post-Ledger lifecycle Apply finality with no fallible tail.
+    pub(in crate::sumeragi) fn commit_lifecycle_decision_apply_finality(
         &mut self,
-        finality: RecoveredDecisionApplyAdapterFinalityV1,
+        finality: LifecycleDecisionApplyAdapterFinalityV1,
     ) -> wire::SumeragiV2Status {
         let (dispatch_key, tag, receipt, artifact, committed_status) =
-            finality.consume_for_executor(RecoveredDecisionApplyExecutorFinalityPermitV1::new());
+            finality.consume_for_executor(LifecycleDecisionApplyExecutorFinalityPermitV1::new());
+        let live_owner_is_exact = match dispatch_key.lineage() {
+            LifecycleDecisionApplyLineageV1::Live => self
+                .live_lifecycle_decision_apply
+                .as_ref()
+                .is_some_and(|owner| {
+                    owner.exactly_matches_completion(
+                        dispatch_key,
+                        tag,
+                        receipt.subject(),
+                        &receipt,
+                        &artifact,
+                    )
+                }),
+            LifecycleDecisionApplyLineageV1::Recovered => {
+                self.live_lifecycle_decision_apply.is_none()
+            }
+        };
+        let pending_recovery_is_exact = self.pending_tip_recovery.as_ref().is_none_or(|evidence| {
+            dispatch_key.lineage() == LifecycleDecisionApplyLineageV1::Recovered
+                && evidence.stage() == PendingKuraApplyRecoveryStage::ApplicationDispatched
+                && evidence.is_exact(&self.context)
+                && evidence.replay_tag() == tag
+                && evidence.commit_subject() == receipt.subject()
+                && evidence.recovered_apply_ordinal() == Some(dispatch_key.lifecycle_ordinal())
+                && evidence.commit_qc().as_ref() == receipt.certificate()
+                && artifact.commit_qc == *evidence.commit_qc()
+        });
         assert!(
             self.finality_completion.is_none()
                 && self.pending_work() == 0
                 && self.recovered_decision_fetch_request_index_is_exact_and_empty()
+                && live_owner_is_exact
+                && pending_recovery_is_exact
                 && dispatch_key.matches_height_context(&self.context)
                 && artifact.height_context == self.context
                 && artifact.subject == receipt.subject()
@@ -3902,13 +4278,19 @@ impl V2EffectExecutor<SerializedV2Runtime> {
                 && receipt.height() == self.context.height
                 && receipt.artifact_hash() == HashOf::new(&artifact)
                 && self.runtime.driver().ready_to_finish(),
-            "pre-Ledger recovered Apply finality proof remains exact"
+            "pre-Ledger lifecycle Apply finality proof remains exact"
         );
+        if dispatch_key.lineage() == LifecycleDecisionApplyLineageV1::Live {
+            self.live_lifecycle_decision_apply = None;
+        }
+        if let Some(evidence) = self.pending_tip_recovery.as_mut() {
+            evidence.stage = PendingKuraApplyRecoveryStage::Completed;
+        }
         self.finality_completion = Some(FinalityCompletion {
             tag,
             receipt,
             artifact,
-            ownership: FinalityCompletionOwner::RecoveredDecisionApply(dispatch_key),
+            ownership: FinalityCompletionOwner::LifecycleDecisionApply(dispatch_key),
         });
         committed_status
     }
@@ -4136,6 +4518,7 @@ impl V2EffectExecutor<SerializedV2Runtime> {
             && self.pending_live_wal_sign_admission.is_none()
             && self.pending_lifecycle_output_admissions.is_empty()
             && self.recovered_decision_fetch_request_index_is_exact_and_empty()
+            && self.live_lifecycle_decision_apply.is_none()
             && self.runtime.queued_commands() == 0
             && self.runtime.driver().ready_to_finish()
     }
@@ -4554,6 +4937,7 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             reconciled_tag,
             protected_lock: None,
             protected_decision: None,
+            live_lifecycle_decision_apply: None,
             pending_tip_recovery: None,
             pending_tip_recovery_attempts: 0,
             pending_tip_recovery_last_result: None,
@@ -5462,9 +5846,9 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
         if let Some(finality) = &self.finality_completion {
             match &finality.ownership {
                 FinalityCompletionOwner::Runtime(ownership) => insert(ownership)?,
-                FinalityCompletionOwner::RecoveredDecisionApply(key)
+                FinalityCompletionOwner::LifecycleDecisionApply(key)
                     if key.matches_height_context(&self.context) => {}
-                FinalityCompletionOwner::RecoveredDecisionApply(_) => {
+                FinalityCompletionOwner::LifecycleDecisionApply(_) => {
                     return Err(EffectExecutorError::Contract(
                         "recovered Apply finality changed its height context".to_owned(),
                     ));
@@ -11208,6 +11592,14 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
                 "Apply is not authorized by the frozen height's exact CommitQC".to_owned(),
             ));
         }
+        if let Some(owner) = self.live_lifecycle_decision_apply.as_ref() {
+            if owner.exactly_matches_retransmit(tag, subject, &certificate) {
+                return Ok(());
+            }
+            return Err(EffectExecutorError::Contract(
+                "conflicting Apply retransmission against the live lifecycle owner".to_owned(),
+            ));
+        }
         if let Some(existing) = self.pending_applications.values().next() {
             let same_decision = existing.task.tag == tag
                 && existing.task.subject == subject
@@ -12690,6 +13082,7 @@ fn verify_pending_kura_apply_parts(
         durable_frame_hash: durable.frame_hash(),
         durable_receipt: durable,
         validated_receipt: validated,
+        recovered_apply_ordinal: None,
         stage: PendingKuraApplyRecoveryStage::CertifiedFetch,
     };
     if !evidence.is_exact(context) {

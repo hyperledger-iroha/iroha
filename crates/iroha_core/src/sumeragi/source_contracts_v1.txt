@@ -1979,13 +1979,13 @@ required|binding|durable_body.manifest_hash()|durable Fetch binding omitted {req
 required|binding|fetch_effect_matches_manifest|durable Fetch binding omitted {required}
 end
 case|recovered_decision_apply_scheduler_attestation_stays_closed_and_io_bounded
-region|declaration|registry|after|pub(super) struct ReadyRecoveredDecisionApplyAttestation|before|impl ReadyRecoveredDecisionApplyAttestation
+region|declaration|registry|after|pub(super) struct ReadyLifecycleDecisionApplyAttestationV1|before|impl ReadyLifecycleDecisionApplyAttestationV1
 region|registry|registry|begin|-|end|-
-region|classifier|registry_recovery_impl|after|pub(super) fn attest_ready_recovered_decision_apply(|before|/// Project one exact claimed recovered Decision Apply
-region|dispatch|registry_recovery_impl|after|pub(super) fn prepare_recovered_decision_apply_dispatch(|before|/// Bind one guarded Applied worker result
+region|classifier|registry_recovery_impl|after|pub(super) fn attest_ready_lifecycle_decision_apply(|before|/// Project one exact claimed recovered Decision Apply
+region|dispatch|registry_recovery_impl|after|pub(super) fn prepare_lifecycle_decision_apply_dispatch(|before|/// Bind one guarded Applied worker result
 region|candidate_oracle|adapter|after|pub(in crate::sumeragi) fn exactly_matches_candidate(|before|#[cfg_attr(not(test), allow(dead_code))]
 region|body_binding|adapter|after|fn exact_body_binding(&self) -> bool {|before|/// Recheck the immutable WAL/body lineage and final effect binding.
-region|holder|concrete_admission|after|pub(super) fn attest_ready_recovered_decision_apply(|before|/// Reconstruct one storage-authenticated recovered Validate parent
+region|holder|concrete_admission|after|pub(super) fn attest_ready_lifecycle_decision_apply(|before|/// Reconstruct one storage-authenticated recovered Validate parent
 region|apply_branch|scheduler_inputs|after|LifecycleWorkClass::Apply =>|before|_ =>
 forbidden|declaration|AdapterEffect|recovered Apply attestation exposed AdapterEffect
 forbidden|declaration|ValidatedBodyReceipt|recovered Apply attestation exposed ValidatedBodyReceipt
@@ -1994,11 +1994,11 @@ forbidden|declaration|ConcreteWorkAddress|recovered Apply attestation exposed Co
 forbidden|declaration|LifecycleDigest|recovered Apply attestation exposed LifecycleDigest
 forbidden|declaration|pub demand:|recovered Apply attestation exposed pub demand:
 forbidden|declaration|pub dispatch_key:|recovered Apply attestation exposed pub dispatch_key:
-required|declaration|demand: ReadyRecoveredDecisionApplyDemand|recovered Apply attestation lost its typed demand
-required|declaration|dispatch_key: RecoveredDecisionApplyDispatchKeyV1|recovered Apply attestation lost its dispatch key
+required|declaration|demand: ReadyLifecycleDecisionApplyDemandV1|recovered Apply attestation lost its typed demand
+required|declaration|dispatch_key: LifecycleDecisionApplyDispatchKeyV1|recovered Apply attestation lost its dispatch key
 required|registry|pub(super) const fn demand(&self)|recovered Apply attestation registry surface omitted pub(super) const fn demand(&self)
 required|registry|pub(super) const fn dispatch_key(&self)|recovered Apply attestation registry surface omitted pub(super) const fn dispatch_key(&self)
-required|registry|impl Drop for ReadyRecoveredDecisionApplyAttestationSeal|recovered Apply attestation registry surface omitted impl Drop for ReadyRecoveredDecisionApplyAttestationSeal
+required|registry|impl Drop for ReadyLifecycleDecisionApplyAttestationSealV1|recovered Apply attestation registry surface omitted impl Drop for ReadyLifecycleDecisionApplyAttestationSealV1
 forbidden|registry|recovered_decision_apply_carrier_parts|registry exposed recovered Decision Apply carrier parts
 required|classifier|exact_single_record_slot(record, LifecycleWorkClass::Apply.capacity_class())|recovered Apply classifier omitted exact_single_record_slot(record, LifecycleWorkClass::Apply.capacity_class())
 required|classifier|record.key.phase() != LifecyclePhase::Apply|recovered Apply classifier omitted record.key.phase() != LifecyclePhase::Apply
@@ -2006,12 +2006,12 @@ required|classifier|record.stage.kind() != LifecycleStageKind::ApplyDecision|rec
 required|classifier|metadata.continuation != super::schema::DurableContinuation::None|recovered Apply classifier omitted metadata.continuation != super::schema::DurableContinuation::None
 required|classifier|ConcreteLifecycleWorkKind::DurableRecoveredDecisionApply(apply)|recovered Apply classifier omitted ConcreteLifecycleWorkKind::DurableRecoveredDecisionApply(apply)
 required|classifier|apply.matches_current_ready_record(address, digest, coordinator)|recovered Apply classifier omitted apply.matches_current_ready_record(address, digest, coordinator)
-required|classifier|ReadyRecoveredDecisionApplyDemand::BoundedIo|recovered Apply classifier omitted ReadyRecoveredDecisionApplyDemand::BoundedIo
+required|classifier|ReadyLifecycleDecisionApplyDemandV1::BoundedIo|recovered Apply classifier omitted ReadyLifecycleDecisionApplyDemandV1::BoundedIo
 required|dispatch|apply.matches_claimed_record(address, digest, coordinator, lease)|recovered Apply dispatch projection omitted apply.matches_claimed_record(address, digest, coordinator, lease)
 required|dispatch|apply.dispatch_key.is_some()|recovered Apply dispatch projection omitted apply.dispatch_key.is_some()
-required|dispatch|RecoveredDecisionApplyDispatchIdentityV1::new(|recovered Apply dispatch projection omitted RecoveredDecisionApplyDispatchIdentityV1::new(
+required|dispatch|LifecycleDecisionApplyDispatchIdentityV1::new(|recovered Apply dispatch projection omitted LifecycleDecisionApplyDispatchIdentityV1::new(
 required|dispatch|.project_recovered_apply_task(identity)|recovered Apply dispatch projection omitted .project_recovered_apply_task(identity)
-required|dispatch|PreparedRecoveredDecisionApplyDispatch|recovered Apply dispatch projection omitted PreparedRecoveredDecisionApplyDispatch
+required|dispatch|PreparedLifecycleDecisionApplyDispatchV1|recovered Apply dispatch projection omitted PreparedLifecycleDecisionApplyDispatchV1
 forbidden|dispatch|into_pair(|recovered Apply dispatch reopened legacy authority into_pair(
 forbidden|dispatch|validated_receipt(|recovered Apply dispatch reopened legacy authority validated_receipt(
 forbidden|dispatch|apply_effect(|recovered Apply dispatch reopened legacy authority apply_effect(
@@ -2026,16 +2026,16 @@ forbidden|classifier|into_pair(|recovered Apply classifier opened raw surface in
 forbidden|classifier|take_for_lease(|recovered Apply classifier opened raw surface take_for_lease(
 forbidden|classifier|validated_receipt(|recovered Apply classifier opened raw surface validated_receipt(
 forbidden|classifier|apply_effect(|recovered Apply classifier opened raw surface apply_effect(
-required|holder|.attest_ready_recovered_decision_apply(coordinator, ordinal)|holder lost its closed recovered Apply attestation delegation
+required|holder|.attest_ready_lifecycle_decision_apply(coordinator, ordinal)|holder lost its closed recovered Apply attestation delegation
 forbidden|holder|registry_mut|holder delegation exposed mutable registry access
-order|apply_branch|3|attest_ready_recovered_decision_apply|ReadyRecoveredDecisionApplyDemand::BoundedIo|ProductionSchedulerInputsError::IoCapacityObservationRequired|recovered Apply attestation, bounded I/O demand, and rejection must remain ordered
+order|apply_branch|3|attest_ready_lifecycle_decision_apply|ReadyLifecycleDecisionApplyDemandV1::BoundedIo|ProductionSchedulerInputsError::IoCapacityObservationRequired|recovered Apply attestation, bounded I/O demand, and rejection must remain ordered
 forbidden|apply_branch|Some(attestation)|scheduler Apply branch reopened optional attestation
 end
 case|recovered_decision_apply_terminal_settlement_is_exact_and_post_fsync_infallible
-region|completion_projection|adapter|after|pub(in crate::sumeragi) fn project_recovered_apply_completion(|before|impl PreparedRecoveredDecisionApplyAdapterCompletionV1
-region|prepare|registry_recovery_impl|after|pub(super) fn prepare_recovered_decision_apply_terminal_transition(|before|/// Publish one exact recovered Apply terminal
-region|publication|registry_recovery_impl|after|pub(super) fn publish_recovered_decision_apply_terminal_transition|before|/// Prepare execution of one exact Ready durable Validate completion.
-region|adapter_preview|adapter|after|pub(in crate::sumeragi) fn prepare_recovered_decision_apply_completion(|before|pub(crate) fn preflight_runtime_command_admission(
+region|completion_projection|adapter|after|pub(in crate::sumeragi) fn project_recovered_apply_completion(|before|impl PreparedLifecycleDecisionApplyAdapterCompletionV1
+region|prepare|registry_recovery_impl|after|pub(super) fn prepare_lifecycle_decision_apply_terminal_transition(|before|/// Publish one exact recovered Apply terminal
+region|publication|registry_recovery_impl|after|pub(super) fn publish_lifecycle_decision_apply_terminal_transition|before|/// Prepare execution of one exact Ready durable Validate completion.
+region|adapter_preview|adapter|after|pub(in crate::sumeragi) fn prepare_lifecycle_decision_apply_completion(|before|pub(crate) fn preflight_runtime_command_admission(
 region|runtime|runtime|begin|-|end|-
 region|executor|effects|begin|-|end|-
 region|settlement|launch|after|fn settle_recovered_decision_apply_completion_owner(|before|/// Fail-stop failure while consuming the recovered lifecycle owner
@@ -2043,6 +2043,8 @@ region|completion_dispatch|turn_driver|at|match self.services.take_next_lifecycl
 region|deferred_retry|launch|after|impl RetainedRecoveredDecisionApplyDeferredV1|before|/// Fail-stop class while durably terminalizing
 region|drive|launch|after|fn drive_recovered_decision_apply_deferred(|before|/// Settle one already-classified recovered Apply completion.
 region|exact_request|lane_work|after|fn dispatch_next_recovered_apply_sidecar_request(|before|#[cfg(test)]
+region|scheduler|scheduler_inputs|begin|-|end|-
+region|worker|worker|begin|-|end|-
 required|completion_projection|self.exact_body_binding()|completion projection omitted self.exact_body_binding()
 required|completion_projection|key.matches_carrier(self.context, self.installed_digest())|completion projection omitted key.matches_carrier(self.context, self.installed_digest())
 required|completion_projection|completion.subject()|completion projection omitted completion.subject()
@@ -2054,7 +2056,7 @@ required|prepare|coordinator.active_lease.as_ref() != Some(lease)|completion rej
 required|prepare|apply.matches_claimed_record(address, digest, coordinator, lease)|completion rejoin omitted apply.matches_claimed_record(address, digest, coordinator, lease)
 required|prepare|apply.dispatch_key != Some(dispatch_key)|completion rejoin omitted apply.dispatch_key != Some(dispatch_key)
 required|prepare|dispatch_key.matches(coordinator.active_context, address, digest)|completion rejoin omitted dispatch_key.matches(coordinator.active_context, address, digest)
-required|prepare|RecoveredDecisionApplyCompletionProjectionPermit::new()|completion rejoin omitted RecoveredDecisionApplyCompletionProjectionPermit::new()
+required|prepare|LifecycleDecisionApplyCompletionProjectionPermitV1::new()|completion rejoin omitted LifecycleDecisionApplyCompletionProjectionPermitV1::new()
 required|prepare|.project_recovered_apply_completion(|completion rejoin omitted .project_recovered_apply_completion(
 required|publication|let exact_current =|publication omitted let exact_current =
 required|publication|let mut expected = current.stage_durable_transaction()|publication omitted let mut expected = current.stage_durable_transaction()
@@ -2083,23 +2085,35 @@ required|adapter_preview|core::mem::swap(&mut self.reducer, &mut next_reducer)|a
 required|adapter_preview|let committed_status = self.status()|adapter preview omitted let committed_status = self.status()
 required|adapter_preview|self.last_progress = prior_last_progress|adapter preview omitted self.last_progress = prior_last_progress
 forbidden|adapter_preview|self.step(|adapter preview reopened direct reducer stepping
-required|runtime|fn prepare_recovered_decision_apply_completion(|runtime lost recovered Decision Apply completion preparation
-required|executor|fn commit_recovered_decision_apply_finality(|executor lost recovered Decision Apply finality commit
+required|runtime|fn prepare_lifecycle_decision_apply_completion(|runtime lost recovered Decision Apply completion preparation
+required|executor|fn commit_lifecycle_decision_apply_finality(|executor lost lifecycle Decision Apply finality commit
+required|executor|fn reconcile_live_lifecycle_decision_apply|executor lost live lifecycle Apply reconciliation
+required|executor|fn exactly_owns_live_lifecycle_decision_apply|executor lost live lifecycle Apply ownership proof
+required|executor|fn lifecycle_decision_apply_dispatch_available(|executor lost lifecycle Apply dispatch availability
+required|executor|fn prepare_lifecycle_decision_apply_executor_dispatch|executor lost pending-Kura Apply dispatch transition
+required|scheduler|executor.reconcile_live_lifecycle_decision_apply(authority, services)|scheduler omitted post-publication live Apply reconciliation
+required|scheduler|executor.exactly_owns_live_lifecycle_decision_apply(&authority)|scheduler omitted read-only live Apply owner proof
+required|scheduler|prepare_lifecycle_decision_apply_executor_dispatch(&prepared)|scheduler omitted pending-Kura Apply dispatch preparation
+required|worker|executor_dispatch.commit_after_worker_dispatch()|worker omitted post-queue pending-Kura stage commit
+order|worker|2|.push_back(V2IoCommand::LifecycleDecisionApply(task))|executor_dispatch.commit_after_worker_dispatch()|worker command ownership must precede pending-Kura stage publication
+order|scheduler|4|let child_ordinal = transition.child_ordinal()|if transition.persist_and_publish().is_err()|prepare_ready_live_decision_apply_reconciliation(|executor.reconcile_live_lifecycle_decision_apply(authority, services)|live Apply child publication, authority mint, and executor reconciliation must remain ordered
+order|scheduler|3|let live_apply_ordinals = current_ready|executor.exactly_owns_live_lifecycle_decision_apply(&authority)|let fence = executor.lifecycle_reducer_fence_observation()|live Apply owner proof must precede physical census capture
+order|scheduler|3|prepare_lifecycle_decision_apply_executor_dispatch(&prepared)|reservation.commit(prepared, executor_dispatch)|ProductionCompletionDispatchV1::ApplyQueued|executor stage preparation, atomic worker publication, and queued result must remain ordered
 order|completion_dispatch|3|self.services.take_next_lifecycle_completion()|LifecycleCompletionTakeV1::Apply(completion)|settle_recovered_decision_apply_completion_owner(completion, lane_work)|unified completion classification must transfer recovered Apply ownership directly to settlement
-required|settlement|RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference }|settlement omitted RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference }
+required|settlement|LifecycleDecisionApplyWorkerResultV1::Deferred { task, reference }|settlement omitted LifecycleDecisionApplyWorkerResultV1::Deferred { task, reference }
 required|settlement|completion.authorizes_sidecar_owner(services, lane_work)|settlement omitted completion.authorizes_sidecar_owner(services, lane_work)
 required|settlement|sidecar.register(lane_work)|settlement omitted sidecar.register(lane_work)
 required|settlement|MergeSidecarDeferralDisposition::Fetching|settlement omitted MergeSidecarDeferralDisposition::Fetching
 required|settlement|MergeSidecarDeferralDisposition::RetryLater|settlement omitted MergeSidecarDeferralDisposition::RetryLater
-required|settlement|RecoveredDecisionApplyWorkerResultV1::Applied(applied)|settlement omitted RecoveredDecisionApplyWorkerResultV1::Applied(applied)
-required|settlement|prepare_recovered_decision_apply_terminal_transition(|settlement omitted prepare_recovered_decision_apply_terminal_transition(
-required|settlement|executor.prepare_recovered_decision_apply_completion(authority)|settlement omitted executor.prepare_recovered_decision_apply_completion(authority)
+required|settlement|LifecycleDecisionApplyWorkerResultV1::Applied(applied)|settlement omitted LifecycleDecisionApplyWorkerResultV1::Applied(applied)
+required|settlement|prepare_lifecycle_decision_apply_terminal_transition(|settlement omitted prepare_lifecycle_decision_apply_terminal_transition(
+required|settlement|executor.prepare_lifecycle_decision_apply_completion(authority)|settlement omitted executor.prepare_lifecycle_decision_apply_completion(authority)
 required|settlement|staged.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None)|settlement omitted staged.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None)
-required|settlement|publish_recovered_decision_apply_terminal_transition(|settlement omitted publish_recovered_decision_apply_terminal_transition(
+required|settlement|publish_lifecycle_decision_apply_terminal_transition(|settlement omitted publish_lifecycle_decision_apply_terminal_transition(
 required|settlement|persist_exact_staged_successor(&staged)|settlement omitted persist_exact_staged_successor(&staged)
 required|settlement|owner.coordinator = staged|settlement omitted owner.coordinator = staged
 required|settlement|adapter.commit_after_durable_settlement()|settlement omitted adapter.commit_after_durable_settlement()
-required|settlement|executor.commit_recovered_decision_apply_finality(finality)|settlement omitted executor.commit_recovered_decision_apply_finality(finality)
+required|settlement|executor.commit_lifecycle_decision_apply_finality(finality)|settlement omitted executor.commit_lifecycle_decision_apply_finality(finality)
 required|settlement|completion.acknowledge_after_owner_settlement()|settlement omitted completion.acknowledge_after_owner_settlement()
 required|settlement|status::set_v2_status(status)|settlement omitted status::set_v2_status(status)
 required|deferred_retry|completion.retry_deferred()|deferred Apply retry lost its retained completion
@@ -2125,7 +2139,7 @@ required|exact_request|self.requeue_effect(|exact sidecar request dispatch omitt
 order|exact_request|4|let Some(next) = self.next_effect()|.can_retain_lane_work_effect(&next)|let Some(drained) = self.drain_effects(1).pop()|.post_certified_merge_sidecar_with_reply_routes(|exact sidecar request peek, preflight, drain, and post must remain ordered
 forbidden|exact_request|dispatch_lane_work_effects(|exact sidecar request reopened broad lane dispatch
 forbidden|exact_request|for _ in|exact sidecar request acquired a broad dispatch loop
-order|settlement|6|publish_recovered_decision_apply_terminal_transition(|owner.coordinator = staged|adapter.commit_after_durable_settlement()|executor.commit_recovered_decision_apply_finality(finality)|completion.acknowledge_after_owner_settlement()|status::set_v2_status(status)|terminal publication, coordinator install, adapter commit, executor finality, acknowledgement, and status must remain ordered
+order|settlement|6|publish_lifecycle_decision_apply_terminal_transition(|owner.coordinator = staged|adapter.commit_after_durable_settlement()|executor.commit_lifecycle_decision_apply_finality(finality)|completion.acknowledge_after_owner_settlement()|status::set_v2_status(status)|terminal publication, coordinator install, adapter commit, executor finality, acknowledgement, and status must remain ordered
 forbidden|settlement|complete_application(|terminal settlement reopened complete_application(
 forbidden|settlement|EffectWorkId|terminal settlement reopened EffectWorkId
 forbidden|settlement|RuntimeEffectOwnership|terminal settlement reopened RuntimeEffectOwnership
@@ -2232,7 +2246,7 @@ end
 case|recovered_decision_apply_worker_source_keeps_a_separate_owner_corridor
 region|whole|worker|begin|-|end|-
 region|enqueue|worker|after|fn try_send_as(|before|fn cancel(
-region|reservation|worker|after|impl RecoveredDecisionApplyCapacityReservationV1<'_>|before|impl Drop for RecoveredDecisionApplyCapacityReservationV1
+region|reservation|worker|after|impl LifecycleDecisionApplyCapacityReservationV1<'_>|before|impl Drop for LifecycleDecisionApplyCapacityReservationV1
 region|completion|worker|after|struct RecoveredDecisionApplyWorkAckV1|before|enum V2IoCompletion
 region|retry|worker|after|fn retry_recovered_decision_apply<|before|fn acknowledge_completion(
 region|generic_take|worker|after|fn take_io_completion(|before|fn take_recovered_lifecycle_sign_completion(
@@ -2241,7 +2255,7 @@ region|unified_take|worker|after|pub(in crate::sumeragi) fn take_next_lifecycle_
 region|runtime_capacity|worker|after|const fn requires_runtime_capacity(&self) -> bool|before|fn acknowledgement(&self)
 required|enqueue|UnreservedRecoveredDecisionApply|generic queue lost the unreserved recovered Apply classification
 required|reservation|prepared.commit_for_worker()|recovered Apply reservation lost its worker commit
-required|reservation|V2IoCommand::RecoveredDecisionApply(task)|recovered Apply reservation lost its dedicated command
+required|reservation|V2IoCommand::LifecycleDecisionApply(task)|recovered Apply reservation lost its dedicated command
 required|census|fn authenticated_capacity(|recovered Completion census lost authenticated capacity projection
 required|census|self.worker_predecessor_debt|recovered Completion census lost frozen worker predecessor debt
 required|census|fn select_apply(|recovered Completion census lost exact Apply selection
@@ -2251,13 +2265,13 @@ required|completion|fn retry_deferred(|recovered Apply deferred retry is missing
 required|completion|retry_recovered_decision_apply(task)|recovered Apply acknowledgement no longer retries the retained task
 required|completion|acknowledge_recovered_decision_apply_completion(self.key)|recovered Apply completion acknowledgement is missing
 order|retry|5|V2IoWorkState::CompletionPending|try_reserve(V2IoAdmissionClass::Consensus)|transfer_recovered_decision_apply_completion(key)|V2IoWorkState::Queued|task.into_command()|deferred retry must transfer completion ownership before queue publication
-required|generic_take|V2IoCompletion::RecoveredDecisionApply(_)|generic completion take lost recovered Apply retention
+required|generic_take|V2IoCompletion::LifecycleDecisionApply(_)|generic completion take lost recovered Apply retention
 required|generic_take|IoCompletionTake::retained_runtime()|generic completion take must retain recovered Apply runtime ownership
-required|runtime_capacity|Self::RecoveredDecisionApply(_)|recovered Apply completion lost runtime capacity classification
-required|unified_take|V2IoCompletion::RecoveredDecisionApply(guarded)|unified completion classifier lost recovered Apply ownership
+required|runtime_capacity|Self::LifecycleDecisionApply(_)|recovered Apply completion lost runtime capacity classification
+required|unified_take|V2IoCompletion::LifecycleDecisionApply(guarded)|unified completion classifier lost recovered Apply ownership
 required|unified_take|prepare_recovered_decision_apply_ack|unified completion classifier lost recovered Apply acknowledgement preparation
 required|unified_take|LifecycleCompletionTakeV1::Apply(|unified completion classifier lost its typed Apply result
-required|unified_take|PreparedRecoveredDecisionApplyCompletionV1 { guarded, work_ack }|unified completion classifier lost its guarded Apply handoff
+required|unified_take|PreparedLifecycleDecisionApplyCompletionV1 { guarded, work_ack }|unified completion classifier lost its guarded Apply handoff
 required|whole|fn authorizes_sidecar_owner(|recovered Apply sidecar owner oracle is missing
 forbidden|whole|_services: &'services mut ProductionV2Services|worker recovered Apply corridor must not borrow production services
 forbidden|whole|complete_application(*guarded|worker recovered Apply corridor must not call the legacy guarded completion

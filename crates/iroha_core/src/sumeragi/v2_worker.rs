@@ -31,7 +31,7 @@ use super::{
     },
     output_guard::{ConsensusFailStopOperation, ConsensusOutputGuard, ConsensusOutputPermit},
     v2_apply::{
-        RecoveredDecisionApplyTaskV1, RecoveredDecisionApplyWorkerResultV1, V2ApplyService,
+        LifecycleDecisionApplyTaskV1, LifecycleDecisionApplyWorkerResultV1, V2ApplyService,
     },
     v2_body_store::{
         BodyStoreCompletion, DurableBodyReceipt, DurableCertifiedServeBodyReadbackV1,
@@ -48,7 +48,7 @@ use super::{
         DurableApplyCompletion, EffectExecutorError, EffectExecutorStatus, EffectRuntime,
         EffectTransportError, EffectWorkId, PayloadChunkLifecycleDisposition,
         PendingTipRecoveryAttemptResult, PostFinalityCleanupOutcome, PostFinalityCleanupTarget,
-        V2EffectExecutor, V2EffectServices,
+        PreparedLifecycleDecisionApplyExecutorDispatchV1, V2EffectExecutor, V2EffectServices,
     },
     v2_lane_work::{
         DurableLaneRolloverAuthority, V2LaneWorkAdapter, V2LaneWorkEffect,
@@ -60,11 +60,12 @@ use super::{
         CertifiedFetchBodyPersistenceId, CertifiedFetchBodyPersistenceTask,
         CertifiedServeTerminalReplayAuthorizationV1, ClaimedCertifiedServeDispatchV1,
         DeferredDurableValidateDispatch, DurableValidateDispatch, ExecutedDurableValidateDispatch,
-        LifecycleIngressIoTargetKind, LifecycleIngressIoTargetSeal, LifecycleValidateDispatchKeyV1,
-        PreparedLifecycleIngressSelector, PreparedRecoveredDecisionApplyDispatch,
+        LifecycleDecisionApplyDispatchKeyV1, LifecycleIngressIoTargetKind,
+        LifecycleIngressIoTargetSeal, LifecycleValidateDispatchKeyV1,
+        PreparedLifecycleDecisionApplyDispatchV1, PreparedLifecycleIngressSelector,
         PreparedRecoveredLifecycleSignDispatch,
         ProductionLifecycleServeRetirementAuthenticationPermitV1,
-        ProductionV2CompletionObserverActivationPermitV1, RecoveredDecisionApplyDispatchKeyV1,
+        ProductionV2CompletionObserverActivationPermitV1,
         RecoveredDecisionFetchBodyPersistenceCompletionV1,
         RecoveredDecisionFetchBodyPersistenceTaskV1, RecoveredDecisionFetchDispatchKeyV1,
         RecoveredLifecycleSignDispatchIdentityV1, RecoveredLifecycleSignDispatchKeyV1, TurnLease,
@@ -794,10 +795,10 @@ enum V2IoCommand {
     PersistRecoveredDecisionFetchBody(RecoveredDecisionFetchBodyPersistenceTaskV1),
     LifecycleValidate(LifecycleValidateTaskV1),
     Apply(ApplyTask),
-    RecoveredDecisionApply(RecoveredDecisionApplyTaskV1),
+    LifecycleDecisionApply(LifecycleDecisionApplyTaskV1),
     RecoveredLifecycleSign(RecoveredLifecycleSignTaskV1),
     #[cfg(test)]
-    RecoveredDecisionApplyFixture(RecoveredDecisionApplyDispatchKeyV1),
+    RecoveredDecisionApplyFixture(LifecycleDecisionApplyDispatchKeyV1),
     LifecycleCertifiedServe(LifecycleCertifiedServeTaskV1),
     LoadCandidate {
         acquisition_id: LockedCandidateAcquisitionId,
@@ -828,7 +829,7 @@ impl V2IoCommand {
             | Self::PersistRecoveredDecisionFetchBody(_)
             | Self::LifecycleValidate(_)
             | Self::Apply(_)
-            | Self::RecoveredDecisionApply(_)
+            | Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_) => V2IoAdmissionClass::Consensus,
             #[cfg(test)]
             Self::RecoveredDecisionApplyFixture(_) => V2IoAdmissionClass::Consensus,
@@ -843,7 +844,7 @@ impl V2IoCommand {
             Self::Store(task) => Some(task.id()),
             Self::PersistCertifiedFetchBody(task) => Some(task.work_id()),
             Self::Apply(task) => Some(task.id()),
-            Self::RecoveredDecisionApply(_)
+            Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_)
             | Self::PersistRecoveredDecisionFetchBody(_)
             | Self::LifecycleValidate(_)
@@ -861,7 +862,7 @@ impl V2IoCommand {
             Self::Sign { task, .. } => Some(task.lifecycle_ordinal()),
             Self::Store(task) => Some(task.lifecycle_ordinal()),
             Self::Apply(task) => Some(task.lifecycle_ordinal()),
-            Self::RecoveredDecisionApply(task) => Some(task.dispatch_key().lifecycle_ordinal()),
+            Self::LifecycleDecisionApply(task) => Some(task.dispatch_key().lifecycle_ordinal()),
             Self::RecoveredLifecycleSign(task) => Some(task.dispatch_key().lifecycle_ordinal()),
             Self::PersistRecoveredDecisionFetchBody(task) => {
                 Some(task.dispatch_key().lifecycle_ordinal())
@@ -885,7 +886,7 @@ impl V2IoCommand {
             | Self::PersistRecoveredDecisionFetchBody(_)
             | Self::LifecycleValidate(_)
             | Self::Apply(_)
-            | Self::RecoveredDecisionApply(_)
+            | Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_)
             | Self::LoadCandidate { .. }
             | Self::Retire(_)
@@ -899,7 +900,7 @@ impl V2IoCommand {
             Self::Sign { .. } => Some(V2IoCancellableKind::Sign),
             Self::Store(_) => Some(V2IoCancellableKind::Store),
             Self::Apply(_)
-            | Self::RecoveredDecisionApply(_)
+            | Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_)
             | Self::PersistCertifiedFetchBody(_)
             | Self::PersistRecoveredDecisionFetchBody(_)
@@ -950,7 +951,7 @@ impl V2IoCommand {
                     validated_receipt: task.validated_receipt().clone(),
                 },
             )),
-            Self::RecoveredDecisionApply(_)
+            Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_)
             | Self::PersistRecoveredDecisionFetchBody(_)
             | Self::LifecycleValidate(_)
@@ -962,9 +963,9 @@ impl V2IoCommand {
             Self::RecoveredDecisionApplyFixture(_) => None,
         }
     }
-    const fn recovered_decision_apply_key(&self) -> Option<RecoveredDecisionApplyDispatchKeyV1> {
+    const fn recovered_decision_apply_key(&self) -> Option<LifecycleDecisionApplyDispatchKeyV1> {
         match self {
-            Self::RecoveredDecisionApply(task) => Some(task.dispatch_key()),
+            Self::LifecycleDecisionApply(task) => Some(task.dispatch_key()),
             #[cfg(test)]
             Self::RecoveredDecisionApplyFixture(key) => Some(*key),
             Self::Sign { .. }
@@ -989,7 +990,7 @@ impl V2IoCommand {
             | Self::PersistRecoveredDecisionFetchBody(_)
             | Self::LifecycleValidate(_)
             | Self::Apply(_)
-            | Self::RecoveredDecisionApply(_)
+            | Self::LifecycleDecisionApply(_)
             | Self::LifecycleCertifiedServe(_)
             | Self::LoadCandidate { .. }
             | Self::Retire(_)
@@ -1006,7 +1007,7 @@ impl V2IoCommand {
             | Self::PersistCertifiedFetchBody(_)
             | Self::LifecycleValidate(_)
             | Self::Apply(_)
-            | Self::RecoveredDecisionApply(_)
+            | Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_)
             | Self::LifecycleCertifiedServe(_)
             | Self::LoadCandidate { .. }
@@ -1024,7 +1025,7 @@ impl V2IoCommand {
             | Self::PersistCertifiedFetchBody(_)
             | Self::PersistRecoveredDecisionFetchBody(_)
             | Self::Apply(_)
-            | Self::RecoveredDecisionApply(_)
+            | Self::LifecycleDecisionApply(_)
             | Self::RecoveredLifecycleSign(_)
             | Self::LifecycleCertifiedServe(_)
             | Self::LoadCandidate { .. }
@@ -1091,7 +1092,7 @@ struct V2IoCompletionOwnership {
     service_debt: u64,
     requires_runtime_capacity: bool,
     runtime_lifecycle_ordinal: Option<u128>,
-    recovered_decision_apply: Option<RecoveredDecisionApplyDispatchKeyV1>,
+    recovered_decision_apply: Option<LifecycleDecisionApplyDispatchKeyV1>,
     recovered_lifecycle_sign: Option<RecoveredLifecycleSignDispatchKeyV1>,
     recovered_decision_fetch: Option<RecoveredDecisionFetchDispatchKeyV1>,
     lifecycle_validate: Option<LifecycleValidateDispatchKeyV1>,
@@ -1193,7 +1194,7 @@ impl V2IoAdmission {
         retained_at: Instant,
         requires_runtime_capacity: bool,
         runtime_lifecycle_ordinal: Option<u128>,
-        recovered_decision_apply: Option<RecoveredDecisionApplyDispatchKeyV1>,
+        recovered_decision_apply: Option<LifecycleDecisionApplyDispatchKeyV1>,
         recovered_lifecycle_sign: Option<RecoveredLifecycleSignDispatchKeyV1>,
         recovered_decision_fetch: Option<RecoveredDecisionFetchDispatchKeyV1>,
         lifecycle_validate: Option<LifecycleValidateDispatchKeyV1>,
@@ -1240,7 +1241,7 @@ impl V2IoAdmission {
     }
     fn recovered_decision_apply_completion_is_exact(
         &self,
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
     ) -> bool {
         let state = self
             .completion_state
@@ -1363,7 +1364,7 @@ impl V2IoAdmission {
     }
     fn transfer_recovered_decision_apply_completion(
         &self,
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
     ) -> bool {
         let mut state = self
             .completion_state
@@ -1389,7 +1390,7 @@ impl V2IoAdmission {
     }
     fn acknowledge_recovered_decision_apply_completion(
         &self,
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
     ) {
         assert!(
             self.transfer_recovered_decision_apply_completion(key),
@@ -1454,7 +1455,7 @@ struct V2IoTrackedWork {
     state: V2IoWorkState,
 }
 #[derive(Debug)]
-struct V2IoTrackedRecoveredDecisionApplyV1 {
+struct V2IoTrackedLifecycleDecisionApplyV1 {
     state: V2IoWorkState,
 }
 #[derive(Debug)]
@@ -1472,22 +1473,22 @@ enum RecoveredDecisionApplyRetryQueueErrorV1<T> {
     InvalidOwner(T),
 }
 trait RecoveredDecisionApplyRetryTaskV1 {
-    fn dispatch_key(&self) -> RecoveredDecisionApplyDispatchKeyV1;
+    fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1;
     fn into_command(self) -> V2IoCommand;
 }
-impl RecoveredDecisionApplyRetryTaskV1 for RecoveredDecisionApplyTaskV1 {
-    fn dispatch_key(&self) -> RecoveredDecisionApplyDispatchKeyV1 {
-        RecoveredDecisionApplyTaskV1::dispatch_key(self)
+impl RecoveredDecisionApplyRetryTaskV1 for LifecycleDecisionApplyTaskV1 {
+    fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
+        LifecycleDecisionApplyTaskV1::dispatch_key(self)
     }
     fn into_command(self) -> V2IoCommand {
-        V2IoCommand::RecoveredDecisionApply(self)
+        V2IoCommand::LifecycleDecisionApply(self)
     }
 }
 #[cfg(test)]
-struct RecoveredDecisionApplyRetryTaskFixtureV1(RecoveredDecisionApplyDispatchKeyV1);
+struct RecoveredDecisionApplyRetryTaskFixtureV1(LifecycleDecisionApplyDispatchKeyV1);
 #[cfg(test)]
 impl RecoveredDecisionApplyRetryTaskV1 for RecoveredDecisionApplyRetryTaskFixtureV1 {
-    fn dispatch_key(&self) -> RecoveredDecisionApplyDispatchKeyV1 {
+    fn dispatch_key(&self) -> LifecycleDecisionApplyDispatchKeyV1 {
         self.0
     }
     fn into_command(self) -> V2IoCommand {
@@ -1507,7 +1508,7 @@ struct V2IoCommandQueueState {
     commands: VecDeque<V2IoCommand>,
     work: BTreeMap<EffectWorkId, V2IoTrackedWork>,
     recovered_decision_applies:
-        BTreeMap<RecoveredDecisionApplyDispatchKeyV1, V2IoTrackedRecoveredDecisionApplyV1>,
+        BTreeMap<LifecycleDecisionApplyDispatchKeyV1, V2IoTrackedLifecycleDecisionApplyV1>,
     recovered_lifecycle_signs:
         BTreeMap<RecoveredLifecycleSignDispatchKeyV1, V2IoTrackedRecoveredLifecycleSignV1>,
     recovered_decision_fetch_bodies:
@@ -1986,17 +1987,17 @@ impl Drop for LifecycleValidateCapacityReservationV1<'_> {
 }
 /// Locked Consensus capacity until a recovered Apply dispatch enters FIFO.
 #[must_use = "the recovered Decision Apply reservation must commit its prepared dispatch"]
-pub(in crate::sumeragi) struct RecoveredDecisionApplyCapacityReservationV1<'a> {
+pub(in crate::sumeragi) struct LifecycleDecisionApplyCapacityReservationV1<'a> {
     queue: &'a V2IoCommandQueue,
     state: Option<std::sync::MutexGuard<'a, V2IoCommandQueueState>>,
     operation: Option<ConsensusFailStopOperation<'a>>,
-    key: RecoveredDecisionApplyDispatchKeyV1,
+    key: LifecycleDecisionApplyDispatchKeyV1,
 }
-impl RecoveredDecisionApplyCapacityReservationV1<'_> {
+impl LifecycleDecisionApplyCapacityReservationV1<'_> {
     /// Recheck that the claimed registry projection names this exact reservation.
     pub(in crate::sumeragi) fn preflight(
         &self,
-        prepared: &PreparedRecoveredDecisionApplyDispatch<'_>,
+        prepared: &PreparedLifecycleDecisionApplyDispatchV1<'_>,
     ) -> bool {
         let state = self
             .state
@@ -2008,7 +2009,8 @@ impl RecoveredDecisionApplyCapacityReservationV1<'_> {
     /// Atomically arm the registry dispatch and publish its dedicated worker command.
     pub(in crate::sumeragi) fn commit(
         mut self,
-        prepared: PreparedRecoveredDecisionApplyDispatch<'_>,
+        prepared: PreparedLifecycleDecisionApplyDispatchV1<'_>,
+        executor_dispatch: PreparedLifecycleDecisionApplyExecutorDispatchV1<'_>,
     ) {
         assert!(
             self.preflight(&prepared),
@@ -2032,7 +2034,7 @@ impl RecoveredDecisionApplyCapacityReservationV1<'_> {
             .expect("committed recovered Apply retains its fail-stop operation");
         let replaced = state.recovered_decision_applies.insert(
             self.key,
-            V2IoTrackedRecoveredDecisionApplyV1 {
+            V2IoTrackedLifecycleDecisionApplyV1 {
                 state: V2IoWorkState::Queued,
             },
         );
@@ -2042,13 +2044,14 @@ impl RecoveredDecisionApplyCapacityReservationV1<'_> {
         );
         state
             .commands
-            .push_back(V2IoCommand::RecoveredDecisionApply(task));
+            .push_back(V2IoCommand::LifecycleDecisionApply(task));
+        executor_dispatch.commit_after_worker_dispatch();
         drop(state);
         self.queue.ready.notify_all();
         operation.complete();
     }
 }
-impl Drop for RecoveredDecisionApplyCapacityReservationV1<'_> {
+impl Drop for LifecycleDecisionApplyCapacityReservationV1<'_> {
     fn drop(&mut self) {
         drop(self.operation.take());
         if let Some(state) = self.state.take() {
@@ -2189,7 +2192,9 @@ pub(in crate::sumeragi) enum RecoveredCompletionCapacityProbeV1 {
         /// Exact logical Ready ordinal.
         ordinal: u128,
         /// Closed worker dispatch key retained by the registry attestation.
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
+        /// Exact executor quiescence observed before the service queue is frozen.
+        executor_available: bool,
     },
     /// One recovered lifecycle Sign bound to its dedicated worker key.
     Sign {
@@ -2215,7 +2220,7 @@ enum RecoveredCompletionPreparedCapacityV1 {
         available: bool,
     },
     Apply {
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
         available: bool,
     },
     Sign {
@@ -2339,7 +2344,7 @@ impl<'service> RecoveredCompletionCapacityCensusV1<'service> {
     pub(in crate::sumeragi) fn select_apply(
         mut self,
         ordinal: u128,
-    ) -> Result<RecoveredDecisionApplyCapacityReservationV1<'service>, Self> {
+    ) -> Result<LifecycleDecisionApplyCapacityReservationV1<'service>, Self> {
         let Some(RecoveredCompletionPreparedCapacityV1::Apply {
             key,
             available: true,
@@ -2364,7 +2369,7 @@ impl<'service> RecoveredCompletionCapacityCensusV1<'service> {
             "frozen recovered Apply capacity changed before selection"
         );
         drop(self.pending.take());
-        Ok(RecoveredDecisionApplyCapacityReservationV1 {
+        Ok(LifecycleDecisionApplyCapacityReservationV1 {
             queue: self.queue,
             state: Some(state),
             operation: Some(operation),
@@ -2595,7 +2600,7 @@ enum V2IoTrySendError {
         command: V2IoCommand,
     },
     UnreservedRecoveredDecisionApply {
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
         command: V2IoCommand,
     },
 }
@@ -3005,8 +3010,8 @@ impl V2IoCommandQueue {
     }
     fn complete_recovered_decision_apply(
         &self,
-        key: RecoveredDecisionApplyDispatchKeyV1,
-        result: &RecoveredDecisionApplyWorkerResultV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
+        result: &LifecycleDecisionApplyWorkerResultV1,
     ) -> Result<(), String> {
         let mut state = self.lock();
         let tracked = state
@@ -3169,7 +3174,7 @@ impl V2IoCommandQueue {
     }
     fn prepare_recovered_decision_apply_ack(
         self: &Arc<Self>,
-        key: RecoveredDecisionApplyDispatchKeyV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
         output_guard: Arc<ConsensusOutputGuard>,
     ) -> Result<RecoveredDecisionApplyWorkAckV1, String> {
         let state = self.lock();
@@ -3214,7 +3219,7 @@ impl V2IoCommandQueue {
         self.admission
             .transfer_recovered_lifecycle_sign_completion_at(key, ownership_position)
     }
-    fn acknowledge_recovered_decision_apply(&self, key: RecoveredDecisionApplyDispatchKeyV1) {
+    fn acknowledge_recovered_decision_apply(&self, key: LifecycleDecisionApplyDispatchKeyV1) {
         let mut state = self.lock();
         let tracked = state
             .recovered_decision_applies
@@ -3449,8 +3454,8 @@ impl V2IoCommandReceiver {
     }
     fn complete_recovered_decision_apply(
         &self,
-        key: RecoveredDecisionApplyDispatchKeyV1,
-        result: &RecoveredDecisionApplyWorkerResultV1,
+        key: LifecycleDecisionApplyDispatchKeyV1,
+        result: &LifecycleDecisionApplyWorkerResultV1,
     ) -> Result<(), String> {
         self.queue.complete_recovered_decision_apply(key, result)
     }

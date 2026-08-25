@@ -458,7 +458,7 @@ impl AuthenticatedRecoveredAdapterStartup {
             })?;
         if !body.exactly_matches_decision(&fetch) {
             return Err(ProductionLifecycleOwnerStartupErrorV1::new(
-                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                ProductionLifecycleOwnerStartupErrorKindV1::LifecycleDecisionApply(
                     "detached Decision body lost its exact same-store binding",
                 ),
             ));
@@ -467,7 +467,7 @@ impl AuthenticatedRecoveredAdapterStartup {
             .prepare_replay_lineage(verified, &fetch)
             .ok_or_else(|| {
                 ProductionLifecycleOwnerStartupErrorV1::new(
-                    ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                    ProductionLifecycleOwnerStartupErrorKindV1::LifecycleDecisionApply(
                         "Decision body replay lineage is inconsistent",
                     ),
                 )
@@ -477,21 +477,21 @@ impl AuthenticatedRecoveredAdapterStartup {
             .map_err(|error| {
                 let _ = error.reason();
                 ProductionLifecycleOwnerStartupErrorV1::new(
-                    ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                    ProductionLifecycleOwnerStartupErrorKindV1::LifecycleDecisionApply(
                         "Decision body reducer fast-forward is inconsistent",
                     ),
                 )
             })?;
         let storage = preview.into_storage_preview(verified).map_err(|_error| {
             ProductionLifecycleOwnerStartupErrorV1::new(
-                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                ProductionLifecycleOwnerStartupErrorKindV1::LifecycleDecisionApply(
                     "Decision body storage lineage is inconsistent",
                 ),
             )
         })?;
         if !storage.validates(verified) {
             return Err(ProductionLifecycleOwnerStartupErrorV1::new(
-                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                ProductionLifecycleOwnerStartupErrorKindV1::LifecycleDecisionApply(
                     "Decision body storage projection lost its same-store binding",
                 ),
             ));
@@ -553,7 +553,7 @@ impl AuthenticatedRecoveredAdapterStartup {
         )
         .map_err(|error| {
             ProductionLifecycleOwnerStartupErrorV1::new(
-                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(error.reason()),
+                ProductionLifecycleOwnerStartupErrorKindV1::LifecycleDecisionApply(error.reason()),
             )
         })
     }
