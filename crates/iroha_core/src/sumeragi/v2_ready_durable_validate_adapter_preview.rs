@@ -575,6 +575,17 @@ impl PreparedInvalidBodyReportAdapterPublication<'_> {
     }
 }
 impl PreparedReadyDurableValidateApplyPublication<'_> {
+    /// Substitute only the sealed Apply certificate for a fail-closed test.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn replace_apply_certificate_for_test(
+        &mut self,
+        replacement: wire::QuorumCertificate,
+    ) -> bool {
+        self.persisted_apply.as_mut().is_some_and(|persisted| {
+            persisted.replace_apply_certificate_for_test(replacement)
+        })
+    }
+
     /// Project the exact body-frame-completed WAL Apply candidate.
     pub(in crate::sumeragi) fn project_validate_apply_candidate(
         &self,

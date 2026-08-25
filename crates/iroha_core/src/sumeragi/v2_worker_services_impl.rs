@@ -615,6 +615,39 @@ impl ProductionV2Services {
     ) -> bool {
         executor.matches_lifecycle_output_guard(&self.output_guard)
     }
+    /// Return whether the worker service owns this exact frozen height context.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn matches_lifecycle_height_context_for_test(
+        &self,
+        context: &wire::HeightContext,
+    ) -> bool {
+        self.context == *context
+    }
+    /// Return whether the bounded I/O owner retains this exact Apply lineage.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn exactly_tracks_lifecycle_decision_apply_for_test(
+        &self,
+        key: LifecycleDecisionApplyDispatchKeyV1,
+    ) -> bool {
+        self.io.as_ref().is_some_and(|io| {
+            io.command_tx
+                .queue
+                .lock()
+                .recovered_decision_applies
+                .contains_key(&key)
+        })
+    }
+    /// Return whether no lifecycle Decision-Apply command is queued, active, or awaiting ack.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn has_no_lifecycle_decision_apply_for_test(&self) -> bool {
+        self.io.as_ref().is_some_and(|io| {
+            io.command_tx
+                .queue
+                .lock()
+                .recovered_decision_applies
+                .is_empty()
+        })
+    }
     /// Return whether one lane adapter shares this exact height and storage owner.
     pub(in crate::sumeragi) fn matches_lifecycle_lane_work(
         &self,

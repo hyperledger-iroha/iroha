@@ -359,3 +359,67 @@ fn install_live_lifecycle_cursor_for_apply_test(
 include!("tests/v2_apply_unsealed_00.rs");
 include!("tests/v2_apply_unsealed_01.rs");
 include!("tests/v2_apply_unsealed_02.rs");
+
+/// Canonical height-one material for a production lifecycle Validate-to-Apply test.
+pub(in crate::sumeragi) struct ProductionRecoveredDecisionApplyFixtureV1 {
+    pub(in crate::sumeragi) verified: VerifiedHeightContext,
+    pub(in crate::sumeragi) manifest: wire::PayloadManifest,
+    pub(in crate::sumeragi) body_store: V2BodyStore,
+    pub(in crate::sumeragi) validated: ValidatedBodyReceipt,
+    pub(in crate::sumeragi) durable: DurableBodyReceipt,
+    pub(in crate::sumeragi) commit_qc: wire::QuorumCertificate,
+    pub(in crate::sumeragi) apply_service: V2ApplyService,
+    pub(in crate::sumeragi) state: Arc<State>,
+    pub(in crate::sumeragi) kura: Arc<Kura>,
+    pub(in crate::sumeragi) validator_keys: Vec<KeyPair>,
+    pub(in crate::sumeragi) directory: tempfile::TempDir,
+}
+
+/// Build a real signed genesis, validation marker, and aggregate CommitQC.
+pub(in crate::sumeragi) fn production_recovered_decision_apply_fixture_v1()
+-> ProductionRecoveredDecisionApplyFixtureV1 {
+    let fixture = ApplyFixture::new_for_production_recovered_decision_apply();
+    assert!(fixture.state.matches_kura_instance(&fixture.kura));
+    assert!(fixture.service.matches_lifecycle_launch(
+        &fixture.state,
+        &fixture.kura,
+        &fixture.context,
+        &fixture.service.validator_set_pops,
+    ));
+    let mut body_store = fixture.reopen_body_store();
+    body_store
+        .revalidate_recovered_markers(|body| {
+            fixture.service.validate_candidate(&fixture.context, body)
+        })
+        .expect("semantically revalidate the production lifecycle body marker");
+    let validated = fixture.task.validated_receipt().clone();
+    let durable = validated.durable().clone();
+    let commit_qc = fixture.task.certificate().clone();
+    let verified = VerifiedHeightContext::genesis(
+        fixture.context.clone(),
+        fixture.service.validator_set_pops.clone(),
+    )
+    .expect("verify production lifecycle fixture height context");
+    let state = Arc::clone(&fixture.state);
+    let kura = Arc::clone(&fixture.kura);
+    let ApplyFixture {
+        manifest,
+        service: apply_service,
+        body_root: directory,
+        validator_keys,
+        ..
+    } = fixture;
+    ProductionRecoveredDecisionApplyFixtureV1 {
+        verified,
+        manifest,
+        body_store,
+        validated,
+        durable,
+        commit_qc,
+        apply_service,
+        state,
+        kura,
+        validator_keys,
+        directory,
+    }
+}

@@ -27,6 +27,8 @@ use crate::sumeragi::{
     v2_body_store::{DurableBodyReceipt, ValidatedBodyReceipt},
     v2_runtime::PendingRuntimeEffectBinding,
 };
+#[cfg(test)]
+use iroha_data_model::block::consensus_v2 as wire;
 impl DurableContinuationEdge {
     const fn parent(self) -> (LifecycleWorkClass, LifecyclePhase, LifecycleStageKind) {
         match self {
@@ -1650,6 +1652,65 @@ impl PreparedSealedValidateApplyTransition<'_, '_, '_> {
         self.child_ordinal
     }
 }
+
+#[cfg(test)]
+std::thread_local! {
+    static TAMPER_NEXT_APPLY_BODY_FRAME_FOR_TEST: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+    static TAMPER_NEXT_APPLY_COMMIT_QC_FOR_TEST:
+        std::cell::RefCell<Option<wire::QuorumCertificate>> = const {
+            std::cell::RefCell::new(None)
+        };
+}
+
+#[cfg(test)]
+pub(in crate::sumeragi) fn tamper_next_apply_body_frame_for_current_thread_for_test() {
+    TAMPER_NEXT_APPLY_BODY_FRAME_FOR_TEST.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "Apply BodyFrame tamper hook was already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+pub(in crate::sumeragi) fn tamper_next_apply_commit_qc_for_current_thread_for_test(
+    replacement: wire::QuorumCertificate,
+) {
+    TAMPER_NEXT_APPLY_COMMIT_QC_FOR_TEST.with(|armed| {
+        assert!(
+            armed.borrow_mut().replace(replacement).is_none(),
+            "Apply CommitQC tamper hook was already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn take_apply_body_frame_tamper_for_test() -> bool {
+    TAMPER_NEXT_APPLY_BODY_FRAME_FOR_TEST.with(|armed| armed.replace(false))
+}
+
+#[cfg(test)]
+fn take_apply_commit_qc_tamper_for_test() -> Option<wire::QuorumCertificate> {
+    TAMPER_NEXT_APPLY_COMMIT_QC_FOR_TEST.with(|armed| armed.borrow_mut().take())
+}
+
+#[cfg(test)]
+fn tamper_apply_body_frame_candidate_for_test(candidate: &mut CandidateAdmission) -> bool {
+    let DurablePayloadReference::BodyFrame(mut frame) = candidate.payload else {
+        return false;
+    };
+    let first = super::LifecycleDigest::new([0xA5; 32]);
+    frame.frame = if frame.frame == first {
+        super::LifecycleDigest::new([0x5A; 32])
+    } else {
+        first
+    };
+    candidate.payload = DurablePayloadReference::BodyFrame(frame);
+    true
+}
+
 #[allow(dead_code, variant_size_differences, clippy::large_enum_variant)]
 enum SealedValidateApplyTransitionFailure {
     MissingLedgerStore,
@@ -2145,6 +2206,12 @@ impl LifecycleCoordinator {
                 _failure: SealedValidateApplyTransitionFailure::MissingLedgerStore,
             });
         }
+        #[cfg(test)]
+        let mut publication = publication;
+        #[cfg(test)]
+        if let Some(replacement) = take_apply_commit_qc_tamper_for_test() {
+            assert!(publication.replace_apply_certificate_for_test(replacement));
+        }
         let projection = match publication.project_for_body_transition(
             SealedValidateApplyProjectionPermit::new(),
             lease,
@@ -2266,7 +2333,7 @@ impl<'coordinator, 'registry, 'adapter>
             coordinator,
             publication,
             staged,
-            admission_candidate,
+            mut admission_candidate,
             lease,
             parent_ordinal,
             child_ordinal,
@@ -2274,6 +2341,12 @@ impl<'coordinator, 'registry, 'adapter>
             child_digest,
         } = self;
         debug_assert_eq!(lease.ordinal(), parent_ordinal);
+        #[cfg(test)]
+        if take_apply_body_frame_tamper_for_test() {
+            assert!(tamper_apply_body_frame_candidate_for_test(
+                &mut admission_candidate
+            ));
+        }
         let registry = match publication.prepare_registry_publication(
             &lease,
             child_ordinal,

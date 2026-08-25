@@ -805,6 +805,7 @@ struct RecoveredDecisionStageProjectionFixture {
     live_fetch: LifecycleLedgerRecordV1,
     lineage: RecoveredDecisionApplyCandidateLineageV1,
     collision_validate: LifecycleLedgerRecordV1,
+    validate_crash_prefix: LifecycleLedgerV1,
 }
 
 impl RecoveredDecisionApplyStageProjectionV1 for RecoveredDecisionStageProjectionFixture {
@@ -939,7 +940,7 @@ fn recovered_decision_store_crash_prefix_fixture(
         None,
         collision_root.digest(),
         validate_case.payload,
-        validate_case.authority,
+        validate_case.authority.clone(),
         DurableContinuation::None,
     )
     .expect("construct exact-key recovered Decision Validate collision");
@@ -947,6 +948,44 @@ fn recovered_decision_store_crash_prefix_fixture(
         *Hash::new(b"unrelated row after recovered Decision Store").as_ref(),
     ));
     let unrelated = unrelated_live_record(context, OwnerId::new(unrelated_root, 3), 3, 0xD8);
+    let advanced_store = LifecycleLedgerRecordV1::new(
+        store_case.key,
+        owner,
+        2,
+        store_case.work_class,
+        store_case.stage,
+        Some(TerminalOutcome::Advanced),
+        causal_root.digest(),
+        store_case.payload,
+        store_case.authority,
+        DurableContinuation::successor(DurableContinuationEdge::StoreToValidate, 4),
+    )
+    .expect("construct advanced recovered Decision Store fixture");
+    let live_validate = LifecycleLedgerRecordV1::new(
+        validate_case.key,
+        owner,
+        4,
+        validate_case.work_class,
+        validate_case.stage,
+        None,
+        causal_root.digest(),
+        validate_case.payload,
+        validate_case.authority.clone(),
+        DurableContinuation::None,
+    )
+    .expect("construct recovered Decision Validate crash cut");
+    let validate_crash_prefix = LifecycleLedgerV1::new(
+        context,
+        4,
+        vec![
+            advanced_fetch.clone(),
+            advanced_store,
+            unrelated.clone(),
+            live_validate,
+        ],
+        BTreeMap::new(),
+    )
+    .expect("construct exact Validate crash prefix beside unrelated history");
     let ledger = LifecycleLedgerV1::new(
         context,
         3,
@@ -961,6 +1000,7 @@ fn recovered_decision_store_crash_prefix_fixture(
             live_fetch,
             lineage,
             collision_validate,
+            validate_crash_prefix,
         },
     )
 }
@@ -1436,6 +1476,141 @@ fn recovered_decision_store_crash_prefix_restarts_once_then_stutters() {
     assert!(!stutter_changed);
     assert_eq!(stutter_apply, apply_ordinal);
     assert_eq!(stutter, successor);
+}
+
+#[test]
+fn reset16_fresh_h1_recovered_decision_validate_crash_prefix_restarts_once_then_stutters() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let fixture = RecoveryFixture::new("decision-validate-restart-stutter", 0x35);
+    let (_, projection) = recovered_decision_store_crash_prefix_fixture(&fixture);
+    let prefix = projection.validate_crash_prefix.clone();
+    let ledger_directory = TempDir::new().expect("owner-only Validate crash-prefix ledger root");
+    #[cfg(unix)]
+    {
+        fs::set_permissions(
+            ledger_directory.path(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("enforce owner-only Validate crash-prefix ledger root");
+        assert_eq!(
+            fs::metadata(ledger_directory.path())
+                .expect("stat owner-only Validate crash-prefix ledger root")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    let (prefix_store, empty) = LifecycleLedgerStoreV1::open(
+        ledger_directory.path(),
+        fixture.lifecycle_context(),
+    )
+    .expect("open empty persisted Validate crash-prefix store");
+    assert!(empty.records().is_empty());
+    prefix_store
+        .persist_exact_successor(&empty, &prefix)
+        .expect("persist the exact three-stage Validate crash prefix");
+    let prefix_files = snapshot_files(ledger_directory.path());
+    assert_eq!(prefix.records().len(), 4, "three lineage rows plus unrelated history");
+    assert_eq!(prefix.high_water(), 4);
+    #[cfg(unix)]
+    let prefix_inode = fs::metadata(ledger_directory.path().join(LEDGER_FILE))
+        .expect("stat persisted Validate crash-prefix frame")
+        .ino();
+    drop(prefix_store);
+
+    let (successor_store, reopened_prefix) = LifecycleLedgerStoreV1::open(
+        ledger_directory.path(),
+        fixture.lifecycle_context(),
+    )
+    .expect("cold-reopen the persisted Validate crash prefix");
+    assert_eq!(reopened_prefix, prefix);
+    assert_eq!(snapshot_files(ledger_directory.path()), prefix_files);
+
+    let (successor, apply_ordinal, changed) = reopened_prefix
+        .stage_recovered_decision_apply_projection(&projection)
+        .expect("advance the cold-reopened Fetch/Store/Validate crash prefix");
+    assert!(changed);
+    assert_eq!(apply_ordinal, 5);
+    assert_eq!(successor.high_water(), 5);
+    assert_eq!(successor.records().len(), 5);
+    let store = successor
+        .records()
+        .iter()
+        .find(|record| record.ordinal() == 2)
+        .expect("retain exact advanced Store");
+    let validate = successor
+        .records()
+        .iter()
+        .find(|record| record.ordinal() == 4)
+        .expect("retain exact advanced Validate");
+    assert_eq!(
+        store.continuation(),
+        Some(DurableContinuation::successor(
+            DurableContinuationEdge::StoreToValidate,
+            4,
+        ))
+    );
+    assert_eq!(validate.terminal(), Some(Some(TerminalOutcome::Advanced)));
+    assert_eq!(
+        validate.continuation(),
+        Some(DurableContinuation::successor(
+            DurableContinuationEdge::ValidateToApply,
+            apply_ordinal,
+        ))
+    );
+    successor_store
+        .persist_exact_successor(&reopened_prefix, &successor)
+        .expect("persist the unique repaired five-row successor");
+    let successor_files = snapshot_files(ledger_directory.path());
+    assert_ne!(successor_files, prefix_files);
+    #[cfg(unix)]
+    let successor_inode = fs::metadata(ledger_directory.path().join(LEDGER_FILE))
+        .expect("stat persisted recovered-Apply successor frame")
+        .ino();
+    #[cfg(unix)]
+    assert_ne!(successor_inode, prefix_inode);
+    drop(successor_store);
+
+    let (stutter_store, reopened_successor) = LifecycleLedgerStoreV1::open(
+        ledger_directory.path(),
+        fixture.lifecycle_context(),
+    )
+    .expect("cold-reopen the persisted recovered-Apply successor");
+    assert_eq!(reopened_successor, successor);
+    assert_eq!(snapshot_files(ledger_directory.path()), successor_files);
+    let (stutter, stutter_apply, stutter_changed) = reopened_successor
+        .stage_recovered_decision_apply_projection(&projection)
+        .expect("stutter the cold-reopened recovered Decision chain");
+    assert!(!stutter_changed);
+    assert_eq!(stutter_apply, apply_ordinal);
+    assert_eq!(stutter, reopened_successor);
+    assert_eq!(stutter.high_water(), 5);
+    assert_eq!(stutter.records().len(), 5);
+    stutter_store
+        .persist_exact_successor(&reopened_successor, &stutter)
+        .expect("persist the byte-exact recovered-Apply stutter");
+    assert_eq!(snapshot_files(ledger_directory.path()), successor_files);
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(ledger_directory.path().join(LEDGER_FILE))
+            .expect("stat byte-stuttered recovered-Apply successor frame")
+            .ino(),
+        successor_inode,
+        "the second startup must not replace the exact durable frame"
+    );
+    drop(stutter_store);
+
+    let (_, second_reopen) = LifecycleLedgerStoreV1::open(
+        ledger_directory.path(),
+        fixture.lifecycle_context(),
+    )
+    .expect("reopen after the exact recovered-Apply stutter");
+    assert_eq!(second_reopen, successor);
+    assert_eq!(second_reopen.high_water(), apply_ordinal);
+    assert_eq!(second_reopen.records().len(), 5);
 }
 
 #[test]

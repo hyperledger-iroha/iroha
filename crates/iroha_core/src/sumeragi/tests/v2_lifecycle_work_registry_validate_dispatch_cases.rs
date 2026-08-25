@@ -8,7 +8,7 @@ use std::{
 use std::num::NonZeroU64;
 
 #[cfg(feature = "bls")]
-use iroha_crypto::{Algorithm, KeyPair, SignatureOf};
+use iroha_crypto::{Algorithm, KeyPair, Signature, SignatureOf};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::block::consensus_v2 as wire;
 #[cfg(feature = "bls")]

@@ -858,6 +858,16 @@ impl LiveValidateReportRegistryReservation<'_> {
     }
 }
 impl PreparedReadyDurableValidateApplyPreAdmission<'_, '_> {
+    /// Substitute only the adapter-retained Apply certificate in a negative test.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn replace_apply_certificate_for_test(
+        &mut self,
+        replacement: wire::QuorumCertificate,
+    ) -> bool {
+        self.adapter
+            .replace_apply_certificate_for_test(replacement)
+    }
+
     /// Project the exact live-WAL Apply child while its predecessor and body
     /// frame remain nested in the fixed registry/adapter join.
     pub(super) fn project_for_body_transition(

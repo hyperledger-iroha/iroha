@@ -4827,4 +4827,7 @@ include!("v2_apply/error_recovery.rs");
 #[path = "v2_apply_tests.rs"]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::install_historical_autonomous_lane_recovery;
+pub(in crate::sumeragi) use tests::{
+    ProductionRecoveredDecisionApplyFixtureV1, install_historical_autonomous_lane_recovery,
+    production_recovered_decision_apply_fixture_v1,
+};

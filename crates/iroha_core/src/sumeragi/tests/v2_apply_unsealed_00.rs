@@ -362,11 +362,29 @@ impl ApplyFixture {
     fn new_with_native_lane_lifecycle() -> Self {
         Self::new_with_options(false, false, true, true)
     }
+    fn new_for_production_recovered_decision_apply() -> Self {
+        Self::new_with_options_and_network(false, false, false, false, true)
+    }
     fn new_with_options(
         include_lane_payload: bool,
         include_projection_policies: bool,
         include_lane_lifecycle: bool,
         include_native_lane: bool,
+    ) -> Self {
+        Self::new_with_options_and_network(
+            include_lane_payload,
+            include_projection_policies,
+            include_lane_lifecycle,
+            include_native_lane,
+            false,
+        )
+    }
+    fn new_with_options_and_network(
+        include_lane_payload: bool,
+        include_projection_policies: bool,
+        include_lane_lifecycle: bool,
+        include_native_lane: bool,
+        match_context_network: bool,
     ) -> Self {
         let chain_id: ChainId = "sumeragi-v2-apply-crash-test".into();
         let mut keys = (1_u8..=4)
@@ -424,12 +442,22 @@ impl ApplyFixture {
             include_projection_policies,
             include_native_lane,
         );
-        let mut state = State::new_with_chain_for_testing(
-            world,
-            Arc::clone(&kura),
-            LiveQueryStore::start_test(),
-            chain_id.clone(),
-        );
+        let mut state = if match_context_network {
+            State::new_with_chain_and_network_id_for_testing(
+                world,
+                Arc::clone(&kura),
+                LiveQueryStore::start_test(),
+                chain_id.clone(),
+                context.network_id,
+            )
+        } else {
+            State::new_with_chain_for_testing(
+                world,
+                Arc::clone(&kura),
+                LiveQueryStore::start_test(),
+                chain_id.clone(),
+            )
+        };
         let validator_set_pops = keys
             .iter()
             .map(|key| {
@@ -440,6 +468,10 @@ impl ApplyFixture {
         install_fixture_validator_authority(&state, &context, &validator_set_pops);
         if include_native_lane {
             install_fixture_native_lane(&mut state, &mut context);
+        }
+        if match_context_network {
+            context.nexus_amx_context_hash =
+                crate::sumeragi::v2_recovery::committed_nexus_amx_context_hash(&state);
         }
         context.execution_policy_hash =
             crate::sumeragi::v2_recovery::committed_execution_policy_hash(&state)

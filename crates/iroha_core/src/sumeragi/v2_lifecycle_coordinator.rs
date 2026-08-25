@@ -428,6 +428,36 @@ impl ProductionLifecycleOwnerV1 {
         self.apply_service = Some(apply_service);
         self
     }
+
+    /// Assemble one otherwise production-shaped Ready Validate owner for a launch-path test.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::sumeragi) fn ready_validate_launch_fixture_for_test(
+        verified: crate::sumeragi::v2::VerifiedHeightContext,
+        coordinator: LifecycleCoordinator,
+        registry: LifecycleWorkRegistryHolder,
+        payload_store: crate::sumeragi::v2_certified_serve_payload_store::CertifiedServePayloadStoreV1,
+        serve_payloads: crate::sumeragi::v2_certified_serve_payload_store::AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: crate::sumeragi::v2_body_store::V2BodyStore,
+        kura_binding: crate::sumeragi::v2::RecoveredLifecycleOwnerKuraBindingV1,
+        apply_service: crate::sumeragi::v2_apply::V2ApplyService,
+        adapter_startup: crate::sumeragi::v2::ProductionLifecycleAdapterStartupV1,
+    ) -> Self {
+        Self {
+            verified,
+            coordinator,
+            registry,
+            recovered_lifecycle_outputs: None,
+            payload_store,
+            serve_payloads,
+            body_store: Some(body_store),
+            body_store_identity: None,
+            kura_binding: Some(kura_binding),
+            apply_service: Some(apply_service),
+            adapter_startup: Some(adapter_startup),
+            recovered_control_owner_open_successor: None,
+        }
+    }
 }
 impl LifecycleCoordinator {
     #[cfg(test)]

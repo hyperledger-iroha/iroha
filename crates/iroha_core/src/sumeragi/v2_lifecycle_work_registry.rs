@@ -1050,8 +1050,7 @@ impl LifecycleDecisionApplyDispatchIdentityV1 {
         &self,
         context: &wire::HeightContext,
     ) -> bool {
-        self.key.lineage() == LifecycleDecisionApplyLineageV1::Recovered
-            && self.key.matches_height_context(context)
+        self.key.matches_height_context(context)
     }
 }
 /// Closed semantic class of one lifecycle-owned recovered signing command.

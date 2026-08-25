@@ -41,6 +41,19 @@ enum LiveWalPersistedPendingV1 {
     ApplyBound(PendingRuntimeEffectBinding),
 }
 impl SealedLiveWalPersistedEffectV1 {
+    /// Substitute only the retained Apply certificate for a fail-closed test.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn replace_apply_certificate_for_test(
+        &mut self,
+        replacement: wire::QuorumCertificate,
+    ) -> bool {
+        let AdapterEffect::Apply { certificate, .. } = &mut self.effect else {
+            return false;
+        };
+        *certificate = replacement;
+        true
+    }
+
     /// Consume the adapter's one record-checked live continuation cause.
     pub(in crate::sumeragi) fn from_exact_live_append(
         cause: ExactLiveWalPersistedContinuationCause,

@@ -4185,6 +4185,26 @@ impl V2EffectExecutor<SerializedV2Runtime> {
             })
     }
 
+    /// Inspect only the exact live lifecycle Apply dispatch identity in tests.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn live_lifecycle_decision_apply_key_for_test(
+        &self,
+    ) -> Option<LifecycleDecisionApplyDispatchKeyV1> {
+        self.live_lifecycle_decision_apply
+            .as_ref()
+            .map(|owner| owner.dispatch_key)
+    }
+
+    /// Prove the serialized runtime's current Decision has crossed the executor fence.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn current_runtime_decision_is_protected_for_test(&self) -> bool {
+        self.runtime
+            .decided_body()
+            .ok()
+            .flatten()
+            .is_some_and(|decision| self.protected_decision == Some(decision))
+    }
+
     /// Freeze the exact executor/runtime around one lifecycle-owned Apply completion.
     pub(in crate::sumeragi) fn prepare_lifecycle_decision_apply_completion(
         &mut self,

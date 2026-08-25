@@ -1904,6 +1904,71 @@ impl ProductionLifecycleOwnerV1 {
 }
 
 impl LaunchedProductionLifecycleV1 {
+    /// Reauthenticate the sole Ready live Apply across registry and executor ownership.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn live_decision_apply_identity_for_test(
+        &self,
+    ) -> Option<super::super::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1> {
+        let mut ready = self
+            .owner
+            .coordinator
+            .records
+            .iter()
+            .filter_map(|(ordinal, record)| {
+                (record.state == super::LifecycleState::Ready
+                    && record.work_class == super::LifecycleWorkClass::Apply)
+                    .then_some(*ordinal)
+            });
+        let ordinal = ready.next()?;
+        if ready.next().is_some() {
+            return None;
+        }
+        let authority = self
+            .owner
+            .registry
+            .prepare_ready_live_decision_apply_reconciliation(&self.owner.coordinator, ordinal)
+            .ok()??;
+        self.executor
+            .exactly_owns_live_lifecycle_decision_apply(&authority)
+            .then_some(authority.dispatch_key())
+    }
+
+    /// Snapshot the exact live-Apply executor, worker, finality, lease, and registry cut.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn live_decision_apply_pipeline_for_test(
+        &self,
+        key: super::LifecycleDecisionApplyDispatchKeyV1,
+    ) -> (
+        Option<super::LifecycleDecisionApplyDispatchKeyV1>,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) {
+        (
+            self.executor.live_lifecycle_decision_apply_key_for_test(),
+            self.services
+                .exactly_tracks_lifecycle_decision_apply_for_test(key),
+            self.executor.durable_finality().is_some(),
+            self.owner.coordinator.active_lease.is_some(),
+            self.owner.registry.registry().is_empty(),
+        )
+    }
+
+    /// Prove a failed Ready-Validate publication minted no Apply authority anywhere.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn failed_validate_apply_pipeline_is_empty_for_test(&self) -> bool {
+        self.executor
+            .live_lifecycle_decision_apply_key_for_test()
+            .is_none()
+            && self.services.has_no_lifecycle_decision_apply_for_test()
+            && self.executor.durable_finality().is_none()
+            && self.owner.coordinator.records.values().all(|record| {
+                record.work_class != super::LifecycleWorkClass::Apply
+                    && !matches!(record.state, super::LifecycleState::Terminal(_))
+            })
+    }
+
     /// Reauthenticate a CompleteTip successor after recovered-output launch settlement.
     pub(super) fn reauthenticate_recovered_complete_tip_successor(
         &mut self,

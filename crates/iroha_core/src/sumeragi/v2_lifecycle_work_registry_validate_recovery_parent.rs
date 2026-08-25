@@ -775,21 +775,21 @@ impl super::concrete_admission::LifecycleWorkRegistryHolder {
         true
     }
 
-    /// Assemble and install a genuine ordinary-Proposal validated completion.
+    /// Assemble and install a genuine ordinary-Proposal Validate carrier.
     ///
     /// The retained signed Proposal enters the same authenticated fair-ingress
-    /// replay mint as production dispatch. This helper then projects its exact
-    /// Fetch-to-Store-to-Validate lineage, installs the closed completion, and
-    /// returns only its exact scheduler coordinates. Callers must still enter
-    /// the production Ready preparation path to borrow or detach the carrier.
+    /// replay mint as production dispatch. The caller selects either the live
+    /// Validate body accepted by launch census or the already-executed
+    /// completion used by lower-level publication tests.
     #[allow(clippy::too_many_lines)]
-    fn install_remote_proposal_validate_completion_for_test(
+    fn install_remote_proposal_validate_fixture_for_test(
         &mut self,
         verified: &VerifiedHeightContext,
         tag: EventTag,
         proposal: wire::Proposal,
         manifest: wire::PayloadManifest,
         validated_receipt: ValidatedBodyReceipt,
+        completed: bool,
     ) -> (TurnLease, PhysicalSlotId, CandidateAdmission) {
         assert_eq!(proposal.manifest, manifest);
         let fetch_effect = AdapterEffect::FetchBody {
@@ -887,30 +887,43 @@ impl super::concrete_admission::LifecycleWorkRegistryHolder {
             replay_evidence,
         };
         assert!(validate_validated_receipt_authority(&incumbent, &validated_receipt).is_ok());
-        let outcome = DurableBodyValidationOutcome::validated_for_test(validated_receipt);
-        let replacement_digest =
-            durable_validate_completion_digest(incumbent_digest, expected_manifest_hash, &outcome)
-                .expect("validated recovered-WAL completion has one digest");
-        assert_ne!(replacement_digest, incumbent_digest);
-        let work = ConcreteLifecycleWork {
-            digest: replacement_digest,
-            kind: ConcreteLifecycleWorkKind::DurableValidateCompletion(DurableValidateCompletion {
-                address,
-                incumbent,
+        let (ready_digest, kind) = if completed {
+            let outcome = DurableBodyValidationOutcome::validated_for_test(validated_receipt);
+            let replacement_digest = durable_validate_completion_digest(
                 incumbent_digest,
-                outcome,
-            }),
+                expected_manifest_hash,
+                &outcome,
+            )
+            .expect("validated recovered-WAL completion has one digest");
+            assert_ne!(replacement_digest, incumbent_digest);
+            (
+                replacement_digest,
+                ConcreteLifecycleWorkKind::DurableValidateCompletion(
+                    DurableValidateCompletion {
+                        address,
+                        incumbent,
+                        incumbent_digest,
+                        outcome,
+                    },
+                ),
+            )
+        } else {
+            (
+                incumbent_digest,
+                ConcreteLifecycleWorkKind::DurableValidateBody(incumbent),
+            )
+        };
+        let work = ConcreteLifecycleWork {
+            digest: ready_digest,
+            kind,
         };
         self.registry_for_test_mut()
-            .install(address, replacement_digest, work)
+            .install(address, ready_digest, work)
             .unwrap_or_else(|(error, _work)| {
                 panic!("install recovered-WAL Validate fixture: {error:?}")
             });
         let mut ready_slots = physical_slots;
-        assert_eq!(
-            ready_slots.insert(slot, replacement_digest),
-            Some(incumbent_digest)
-        );
+        assert_eq!(ready_slots.insert(slot, ready_digest), Some(incumbent_digest));
         let lease = TurnLease {
             id: LeaseId(1),
             ordinal,
@@ -923,6 +936,42 @@ impl super::concrete_admission::LifecycleWorkRegistryHolder {
             output_reservation: None,
         };
         (lease, slot, coordinator_candidate)
+    }
+    /// Install the exact live Validate carrier admitted by production launch census.
+    fn install_remote_proposal_validate_body_for_launch_for_test(
+        &mut self,
+        verified: &VerifiedHeightContext,
+        tag: EventTag,
+        proposal: wire::Proposal,
+        manifest: wire::PayloadManifest,
+        validated_receipt: ValidatedBodyReceipt,
+    ) -> (TurnLease, PhysicalSlotId, CandidateAdmission) {
+        self.install_remote_proposal_validate_fixture_for_test(
+            verified,
+            tag,
+            proposal,
+            manifest,
+            validated_receipt,
+            false,
+        )
+    }
+    /// Install the exact already-executed Validate carrier used by publication tests.
+    fn install_remote_proposal_validate_completion_for_test(
+        &mut self,
+        verified: &VerifiedHeightContext,
+        tag: EventTag,
+        proposal: wire::Proposal,
+        manifest: wire::PayloadManifest,
+        validated_receipt: ValidatedBodyReceipt,
+    ) -> (TurnLease, PhysicalSlotId, CandidateAdmission) {
+        self.install_remote_proposal_validate_fixture_for_test(
+            verified,
+            tag,
+            proposal,
+            manifest,
+            validated_receipt,
+            true,
+        )
     }
     /// Assemble and install a genuine validated completion fixture, then reach
     /// the recovered-WAL cut through the production Ready preparation and

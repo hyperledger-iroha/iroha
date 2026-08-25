@@ -1296,6 +1296,12 @@ impl ProductionLifecycleAdapterStartupV1 {
         }
     }
 
+    /// Seal an already-replayed adapter for a production launch-path regression.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn recovered_for_test(adapter: SumeragiV2Adapter) -> Self {
+        Self::recovered(adapter, Vec::new())
+    }
+
     fn recovered_with_local_proposal_attempt(
         adapter: SumeragiV2Adapter,
         effects: Vec<AdapterEffect>,
