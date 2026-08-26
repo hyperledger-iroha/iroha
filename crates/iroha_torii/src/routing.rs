@@ -53443,7 +53443,7 @@ pub async fn handle_v1_accounts_onboard_apply(
             disposition,
         };
         let response = infallible_pretty_json_response(&payload, "{}");
-        return Ok((StatusCode::OK, response));
+        return Ok((StatusCode::OK, response).into_response());
     }
     let mut builder = TransactionBuilder::new(
         *app.state.network_id_ref(),
@@ -53469,13 +53469,7 @@ pub async fn handle_v1_accounts_onboard_apply(
     )
     .await?;
     if submission.status() != StatusCode::ACCEPTED {
-        return Err(Error::AppServiceUnavailable {
-            code: "account_onboarding_queue_plan_admission_failed",
-            message: format!(
-                "queue-plan-certified onboarding admission returned HTTP {}",
-                submission.status()
-            ),
-        });
+        return Ok(submission);
     }
     let payload = AccountOnboardingResponseDto {
         account_id: normalized.account_id.to_string(),
@@ -53489,7 +53483,7 @@ pub async fn handle_v1_accounts_onboard_apply(
         disposition,
     };
     let response = infallible_pretty_json_response(&payload, "{}");
-    Ok((StatusCode::ACCEPTED, response))
+    Ok((StatusCode::ACCEPTED, response).into_response())
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_accounts_faucet_puzzle(
@@ -53620,13 +53614,7 @@ pub async fn handle_v1_accounts_faucet(
     )
     .await?;
     if submission.status() != StatusCode::ACCEPTED {
-        return Err(Error::AppServiceUnavailable {
-            code: "faucet_queue_plan_admission_failed",
-            message: format!(
-                "queue-plan-certified faucet admission returned HTTP {}",
-                submission.status()
-            ),
-        });
+        return Ok(submission);
     }
     let response = AccountFaucetResponseDto {
         account_id: account_id.to_string(),
@@ -53643,7 +53631,7 @@ pub async fn handle_v1_accounts_faucet(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    Ok((StatusCode::ACCEPTED, resp))
+    Ok((StatusCode::ACCEPTED, resp).into_response())
 }
 pub async fn handle_v1_account_aliases(
     app: crate::SharedAppState,
