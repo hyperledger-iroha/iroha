@@ -963,7 +963,9 @@ where
             }
         }
         BodyPipelineOriginV1::Certified { .. } => {
-            if !authenticated_genesis_standalone_source(verified, &source.source) {
+            if !authenticated_genesis_standalone_source(verified, &source.source)
+                && !authenticated_refined_proposal_standalone_source(verified, &source.source)
+            {
                 return Ok(None);
             }
         }
@@ -1269,7 +1271,16 @@ impl RecoveredStandaloneValidateReplayEvidenceV1 {
 impl RecoveredStandaloneValidateSourceV1 {
     /// Return whether this recovered source requires the private genesis body-store policy.
     pub(super) fn requires_genesis_authority_body_store(&self) -> bool {
-        matches!(&self.source.origin, BodyPipelineOriginV1::Certified { .. })
+        match &self.source.origin {
+            BodyPipelineOriginV1::Certified {
+                fetch_manifest_present,
+                certified_sources,
+                ..
+            } => !*fetch_manifest_present || !certified_sources.is_empty(),
+            BodyPipelineOriginV1::Proposal(_)
+            | BodyPipelineOriginV1::LocalBody(_)
+            | BodyPipelineOriginV1::RecoveredDecision { .. } => false,
+        }
     }
 
     pub(super) fn exactly_matches_recovered_body_frame(
@@ -1328,6 +1339,43 @@ fn authenticated_genesis_standalone_source(
         && certificate.validate(context).is_ok()
         && manifest.validate(context).is_ok()
         && certified_sources == &expected_sources
+        && verified.verify_quorum_certificate(certificate).is_ok()
+}
+
+/// Authenticate the durable marker used when a signed-Proposal Validate
+/// acquires Prepare/Commit authority after its physical body pipeline began.
+///
+/// An empty source list is not a valid certified Fetch (which must name the
+/// complete roster); together with an already-present Proposal manifest it is
+/// the closed persisted discriminator minted by
+/// `exact_remote_proposal_validate_source`. The complete QC is sufficient
+/// restart authority, but must be verified again against the frozen context.
+fn authenticated_refined_proposal_standalone_source(
+    verified: &VerifiedHeightContext,
+    source: &BodyPipelineReplaySourceV1,
+) -> bool {
+    let BodyPipelineOriginV1::Certified {
+        certificate,
+        manifest,
+        fetch_manifest_present,
+        certified_sources,
+    } = &source.origin
+    else {
+        return false;
+    };
+    let context = verified.context();
+    *fetch_manifest_present
+        && certified_sources.is_empty()
+        && certificate.round.context_id == context.id()
+        && certificate.round.height == context.height
+        && certificate.proposal_round == manifest.round
+        && certificate.subject == manifest.subject
+        && matches!(
+            certificate.phase,
+            wire::GlobalPhase::Prepare | wire::GlobalPhase::Commit
+        )
+        && certificate.validate(context).is_ok()
+        && manifest.validate(context).is_ok()
         && verified.verify_quorum_certificate(certificate).is_ok()
 }
 fn standalone_validate_effect(source: &BodyPipelineReplaySourceV1) -> Option<AdapterEffect> {
@@ -1588,7 +1636,7 @@ impl DurableValidateReplayEvidenceV1 {
                 {
                     return Err(AdapterEffectAdmissionError::InvalidCarrier);
                 }
-                evidence.family.source.clone()
+                evidence.validate_source.clone()
             }
             Self::LocalBody(evidence) => {
                 let (source, body_frame) = evidence.family.source_and_frame();

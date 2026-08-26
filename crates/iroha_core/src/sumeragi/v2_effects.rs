@@ -2765,6 +2765,17 @@ pub(crate) trait EffectRuntime {
         )>,
         String,
     >;
+    /// Return the complete durable Prepare/Commit QC behind a refined body owner.
+    ///
+    /// Synthetic runtimes which never refine body authority may retain the
+    /// default. Production returns the reducer-authenticated certificate so a
+    /// lifecycle replay row never treats an opaque runtime statement as
+    /// independently durable authority.
+    fn durable_body_authority_certificate(
+        &self,
+    ) -> Result<Option<wire::QuorumCertificate>, String> {
+        Ok(None)
+    }
     /// Reserve an exact body completion without exposing it to the reducer.
     fn reserve_body_available(
         &mut self,
@@ -3090,6 +3101,12 @@ impl EffectRuntime for SerializedV2Runtime {
         String,
     > {
         self.replayed_decision_key()
+            .map_err(|error| error.to_string())
+    }
+    fn durable_body_authority_certificate(
+        &self,
+    ) -> Result<Option<wire::QuorumCertificate>, String> {
+        self.replayed_body_authority_certificate()
             .map_err(|error| error.to_string())
     }
     fn reserve_body_available(

@@ -10957,6 +10957,26 @@ impl SumeragiV2Adapter {
             })
             .transpose()
     }
+    /// Return the strongest complete body certificate retained by durable reducer state.
+    ///
+    /// A body stage may be physically retained from an authenticated Proposal
+    /// while the reducer monotonically refines its semantic owner to Prepare or
+    /// Commit. Lifecycle replay must retain that complete QC, rather than only
+    /// the route-neutral statement derived from it, before publishing the
+    /// refined Store or Validate row.
+    pub(crate) fn replayed_body_authority_certificate(
+        &self,
+    ) -> Result<Option<wire::QuorumCertificate>, AdapterError> {
+        let durable = self.reducer.durable_state();
+        let certificate = durable.decision().or_else(|| durable.locked());
+        let Some(certificate) = certificate else {
+            return Ok(None);
+        };
+        let mut registry = self.registry.clone();
+        registry
+            .qc_to_wire(certificate, self.aggregator.as_ref())
+            .map(Some)
+    }
     /// Return whether WAL replay completed and authenticated ingress may open.
     pub(crate) const fn ingress_ready(&self) -> bool {
         self.replay_complete && !self.fail_closed

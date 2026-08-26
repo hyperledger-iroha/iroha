@@ -1791,6 +1791,7 @@ impl PreparedRemoteProposalStoredReplayPreAdmission {
         self,
         effect: AdapterEffect,
         ownership: RuntimeEffectOwnership,
+        authority_certificate: Option<&wire::QuorumCertificate>,
     ) -> Result<
         PreparedRemoteProposalValidateReplayPreAdmission,
         RemoteProposalValidateReplayPreAdmissionError,
@@ -1813,6 +1814,7 @@ impl PreparedRemoteProposalStoredReplayPreAdmission {
             &durable_receipt,
             &effect,
             &pending,
+            authority_certificate,
         ) {
             Ok(replay_evidence) => {
                 let validate = PreparedRemoteProposalValidateReplayPreAdmission {
@@ -1843,10 +1845,7 @@ impl PreparedRemoteProposalStoredReplayPreAdmission {
         self,
         effect: AdapterEffect,
         ownership: RuntimeEffectOwnership,
-        decision_round: wire::ConsensusRound,
-        proposal_round: wire::ConsensusRound,
-        subject: wire::BlockSubject,
-        execution_commitment: wire::ExecutionCommitment,
+        decision_certificate: &wire::QuorumCertificate,
     ) -> Result<
         PreparedRemoteProposalValidateReplayPreAdmission,
         RemoteProposalValidateReplayPreAdmissionError,
@@ -1859,10 +1858,10 @@ impl PreparedRemoteProposalStoredReplayPreAdmission {
             });
         };
         if !ownership.binds_durable_decision_authority(
-            decision_round,
-            proposal_round,
-            subject,
-            execution_commitment,
+            decision_certificate.round,
+            decision_certificate.proposal_round,
+            decision_certificate.subject,
+            decision_certificate.execution_commitment,
         ) {
             return Err(RemoteProposalValidateReplayPreAdmissionError {
                 _stored: self,
@@ -1881,6 +1880,7 @@ impl PreparedRemoteProposalStoredReplayPreAdmission {
             &durable_receipt,
             &effect,
             &pending,
+            decision_certificate,
         ) {
             Ok(replay_evidence) => {
                 let validate = PreparedRemoteProposalValidateReplayPreAdmission {
@@ -1924,7 +1924,10 @@ impl PreparedRemoteProposalValidateReplayPreAdmission {
             &self.effect,
             &self.pending,
             &self.durable_receipt,
-            candidate.replay_authority.is_remote_proposal_origin(),
+            self.replay_evidence.exactly_authorizes_admission_authority(
+                active_context,
+                &candidate.replay_authority,
+            ),
             active_context,
             candidate,
         )

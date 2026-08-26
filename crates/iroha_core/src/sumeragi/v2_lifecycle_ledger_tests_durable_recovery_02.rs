@@ -173,7 +173,7 @@ fn standalone_validate_record(
             .unwrap_or_else(|_| panic!("project standalone remote Store pre-admission"))
             .bind_durable_body(durable_receipt)
             .unwrap_or_else(|_| panic!("bind standalone remote durable body"))
-            .project_validate(validate_effect, validate_ownership)
+            .project_validate(validate_effect, validate_ownership, None)
             .unwrap_or_else(|_| panic!("project standalone remote Validate pre-admission"))
             .prepare_lifecycle_admission(fixture.lifecycle_context(), &fixture.verified)
             .unwrap_or_else(|_| panic!("prepare standalone remote Validate admission"))

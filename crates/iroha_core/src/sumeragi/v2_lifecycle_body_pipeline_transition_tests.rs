@@ -410,6 +410,7 @@ mod tests {
                             &durable_receipt,
                             &validate_effect,
                             &validate_pending,
+                            None,
                         )
                         .expect("certified Store evidence projects exact Validate evidence"),
                 );

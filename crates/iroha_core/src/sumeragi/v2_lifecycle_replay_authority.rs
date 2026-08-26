@@ -2931,6 +2931,13 @@ impl core::fmt::Debug for RemoteProposalStoredReplayEvidenceV1 {
 #[must_use = "remote Proposal Validate replay evidence must remain attached through completion"]
 pub(in crate::sumeragi) struct RemoteProposalValidateReplayEvidenceV1 {
     family: RemoteProposalBodyPipelineReplayFamilyV1,
+    /// Canonical authority for the installed Validate row.
+    ///
+    /// This remains the signed Proposal source for an ordinary body owner. If
+    /// the reducer has monotonically refined that owner to Prepare or Commit,
+    /// it is the complete authenticated QC plus the Proposal manifest instead;
+    /// the process-local candidate statement alone is never replay authority.
+    validate_source: BodyPipelineReplaySourceV1,
     validate_pending: Arc<PendingRuntimeEffectBinding>,
 }
 impl core::fmt::Debug for RemoteProposalValidateReplayEvidenceV1 {
@@ -3241,7 +3248,15 @@ impl RemoteProposalStoredReplayEvidenceV1 {
         receipt: &DurableBodyReceipt,
         validate_effect: &AdapterEffect,
         validate_pending: &PendingRuntimeEffectBinding,
+        authority_certificate: Option<&wire::QuorumCertificate>,
     ) -> Result<RemoteProposalValidateReplayEvidenceV1, Self> {
+        let Some(validate_source) = exact_remote_proposal_validate_source(
+            &self.family.source,
+            validate_pending,
+            authority_certificate,
+        ) else {
+            return Err(self);
+        };
         if !self.exactly_matches_store(store_effect, receipt)
             || !remote_proposal_body_stage_matches(
                 &self.family,
@@ -3272,6 +3287,7 @@ impl RemoteProposalStoredReplayEvidenceV1 {
         debug_assert_eq!(&projected, validate_pending);
         Ok(RemoteProposalValidateReplayEvidenceV1 {
             family: self.family,
+            validate_source,
             validate_pending: Arc::new(projected),
         })
     }
@@ -3284,7 +3300,18 @@ impl RemoteProposalStoredReplayEvidenceV1 {
         receipt: &DurableBodyReceipt,
         validate_effect: &AdapterEffect,
         validate_pending: &PendingRuntimeEffectBinding,
+        decision_certificate: &wire::QuorumCertificate,
     ) -> Result<RemoteProposalValidateReplayEvidenceV1, Self> {
+        let Some(validate_source) = exact_remote_proposal_validate_source(
+            &self.family.source,
+            validate_pending,
+            Some(decision_certificate),
+        ) else {
+            return Err(self);
+        };
+        if decision_certificate.phase != wire::GlobalPhase::Commit {
+            return Err(self);
+        }
         if !self.exactly_matches_store(store_effect, receipt)
             || !remote_proposal_body_stage_matches(
                 &self.family,
@@ -3315,6 +3342,7 @@ impl RemoteProposalStoredReplayEvidenceV1 {
         debug_assert_eq!(&projected, validate_pending);
         Ok(RemoteProposalValidateReplayEvidenceV1 {
             family: self.family,
+            validate_source,
             validate_pending: Arc::new(projected),
         })
     }
@@ -3327,6 +3355,11 @@ impl RemoteProposalValidateReplayEvidenceV1 {
         receipt: &DurableBodyReceipt,
     ) -> bool {
         self.validate_pending.exactly_binds_adapter_effect(effect)
+            && exact_remote_proposal_validate_source_from_retained(
+                &self.family.source,
+                &self.validate_source,
+                &self.validate_pending,
+            )
             && remote_proposal_body_stage_matches(
                 &self.family,
                 effect,
@@ -3343,6 +3376,99 @@ impl RemoteProposalValidateReplayEvidenceV1 {
     ) -> bool {
         self.exactly_matches_validate(effect, receipt) && self.validate_pending.as_ref() == pending
     }
+
+    /// Match the canonical Validate authority retained by this Proposal lineage.
+    ///
+    /// An ordinary Proposal remains the persisted source until its runtime
+    /// statement acquires Prepare/Commit authority. The refined form carries
+    /// the complete QC as a `Certified` source, so checking only the outer
+    /// source variant would reject the exact authority this evidence projected.
+    pub(super) fn exactly_authorizes_admission_authority(
+        &self,
+        active_context: LifecycleContext,
+        authority: &LifecycleReplayAuthorityV1,
+    ) -> bool {
+        exact_remote_proposal_validate_source_from_retained(
+            &self.family.source,
+            &self.validate_source,
+            &self.validate_pending,
+        ) && canonical_replay_authority(
+            active_context,
+            LifecycleReplaySourceV1::BodyPipeline(self.validate_source.clone()),
+            LifecycleStageKind::ValidateBody,
+            ReplayPayloadBindingV1::BodyFrame(self.family.body_frame),
+        )
+        .as_ref()
+            == Some(authority)
+    }
+}
+
+/// Bind one ordinary signed-Proposal body lineage to its exact Validate authority.
+///
+/// The runtime statement may refine monotonically, but it is process-local and
+/// cannot authorize restart. A refined row therefore carries the complete
+/// durable Prepare/Commit QC. Supplying no certificate is accepted only for an
+/// unchanged ordinary statement.
+fn exact_remote_proposal_validate_source(
+    source: &BodyPipelineReplaySourceV1,
+    pending: &PendingRuntimeEffectBinding,
+    authority_certificate: Option<&wire::QuorumCertificate>,
+) -> Option<BodyPipelineReplaySourceV1> {
+    let BodyPipelineOriginV1::Proposal(proposal) = &source.origin else {
+        return None;
+    };
+    let statement = pending.candidate_statement()?;
+    if statement.context_id() != proposal.round.context_id
+        || statement.proposal_round() != proposal.round
+        || statement.subject() != Some(proposal.subject)
+    {
+        return None;
+    }
+    match authority_certificate {
+        None if statement.round() == proposal.round
+            && statement.phase().is_none()
+            && statement.execution_commitment().is_none() =>
+        {
+            Some(source.clone())
+        }
+        Some(certificate)
+            if matches!(
+                certificate.phase,
+                wire::GlobalPhase::Prepare | wire::GlobalPhase::Commit
+            ) && certificate.round == statement.round()
+                && certificate.proposal_round == proposal.round
+                && certificate.subject == proposal.subject
+                && statement.phase() == Some(certificate.phase)
+                && statement.execution_commitment() == Some(certificate.execution_commitment) =>
+        {
+            Some(BodyPipelineReplaySourceV1 {
+                tag: source.tag,
+                origin: BodyPipelineOriginV1::Certified {
+                    certificate: certificate.clone(),
+                    manifest: proposal.manifest.clone(),
+                    fetch_manifest_present: true,
+                    certified_sources: Vec::new(),
+                },
+            })
+        }
+        None | Some(_) => None,
+    }
+}
+
+fn exact_remote_proposal_validate_source_from_retained(
+    proposal_source: &BodyPipelineReplaySourceV1,
+    validate_source: &BodyPipelineReplaySourceV1,
+    pending: &PendingRuntimeEffectBinding,
+) -> bool {
+    let certificate = match &validate_source.origin {
+        BodyPipelineOriginV1::Proposal(_) => None,
+        BodyPipelineOriginV1::Certified { certificate, .. } => Some(certificate),
+        BodyPipelineOriginV1::LocalBody(_) | BodyPipelineOriginV1::RecoveredDecision { .. } => {
+            return false;
+        }
+    };
+    exact_remote_proposal_validate_source(proposal_source, pending, certificate).as_ref()
+        == Some(validate_source)
 }
 fn exact_remote_proposal_fetch<'a>(
     authenticated: &'a crate::sumeragi::v2::AuthenticatedConsensusMessage,

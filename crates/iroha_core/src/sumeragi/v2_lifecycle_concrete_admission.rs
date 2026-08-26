@@ -2175,7 +2175,7 @@ mod tests {
                     .unwrap_or_else(|_| panic!("project remote Store pre-admission"))
                     .bind_durable_body(durable_receipt)
                     .unwrap_or_else(|_| panic!("bind remote durable body"))
-                    .project_validate(validate_effect.clone(), validate_ownership)
+                    .project_validate(validate_effect.clone(), validate_ownership, None)
                     .unwrap_or_else(|_| panic!("project remote Validate pre-admission"))
                     .into_pending_durable_validate_admission()
                 }

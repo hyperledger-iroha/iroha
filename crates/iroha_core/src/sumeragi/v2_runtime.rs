@@ -15860,6 +15860,12 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
     > {
         self.driver.replayed_decision_key()
     }
+    /// Return the complete durable Prepare/Commit authority for the retained body.
+    pub(crate) fn replayed_body_authority_certificate(
+        &self,
+    ) -> Result<Option<wire::QuorumCertificate>, AdapterError> {
+        self.driver.replayed_body_authority_certificate()
+    }
     /// Rebind one independently durable validation marker before replayed
     /// startup effects are dispatched.
     pub(crate) fn recover_validated_body(

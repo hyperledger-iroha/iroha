@@ -828,6 +828,91 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
         })
     }
 
+    /// Rejoin a refined Proposal body owner to the complete durable QC behind it.
+    ///
+    /// Runtime candidate statements are intentionally process-local. They may
+    /// prove positional refinement, but only the reducer-authenticated QC may
+    /// become replay authority in a published lifecycle row.
+    fn exact_remote_proposal_validate_authority_certificate(
+        &self,
+        effect: &AdapterEffect,
+        ownership: &RuntimeEffectOwnership,
+    ) -> Result<Option<wire::QuorumCertificate>, EffectExecutorError> {
+        let pending = ownership
+            .exact_pending_adapter_effect_binding(effect)
+            .map_err(|_| {
+                EffectExecutorError::Contract(
+                    "Proposal Validate lost its exact runtime binding before replay refinement"
+                        .to_owned(),
+                )
+            })?;
+        let statement = pending.candidate_statement().ok_or_else(|| {
+            EffectExecutorError::Contract(
+                "Proposal Validate omitted its route-neutral candidate statement".to_owned(),
+            )
+        })?;
+        let Some(phase) = statement.phase() else {
+            return statement
+                .execution_commitment()
+                .is_none()
+                .then_some(None)
+                .ok_or_else(|| {
+                    EffectExecutorError::Contract(
+                        "ordinary Proposal Validate carried a commitment without quorum authority"
+                            .to_owned(),
+                    )
+                });
+        };
+        let certificate = self
+            .runtime
+            .durable_body_authority_certificate()
+            .map_err(EffectExecutorError::Runtime)?
+            .ok_or_else(|| {
+                EffectExecutorError::Contract(
+                    "authority-refined Proposal Validate omitted its durable QC".to_owned(),
+                )
+            })?;
+        self.runtime
+            .verify_certificate(&self.context, &certificate)
+            .map_err(|reason| {
+                EffectExecutorError::Contract(format!(
+                    "authority-refined Proposal Validate carried an invalid durable QC: {reason}"
+                ))
+            })?;
+        if certificate.phase != phase
+            || certificate.round != statement.round()
+            || certificate.proposal_round != statement.proposal_round()
+            || certificate.subject != statement.subject().expect("body statement has one subject")
+            || Some(certificate.execution_commitment) != statement.execution_commitment()
+        {
+            return Err(EffectExecutorError::Contract(
+                "authority-refined Proposal Validate changed its durable QC coordinates".to_owned(),
+            ));
+        }
+        let protected = match phase {
+            wire::GlobalPhase::Prepare => {
+                self.protected_decision.is_none()
+                    && self.protected_lock
+                        == Some((certificate.proposal_round, certificate.subject))
+            }
+            wire::GlobalPhase::Commit => {
+                self.protected_decision
+                    == Some((
+                        certificate.round,
+                        certificate.proposal_round,
+                        certificate.subject,
+                        certificate.execution_commitment,
+                    ))
+            }
+        };
+        if !protected {
+            return Err(EffectExecutorError::Contract(
+                "authority-refined Proposal Validate is not the protected durable body".to_owned(),
+            ));
+        }
+        Ok(Some(certificate))
+    }
+
     fn preflight_authenticated_genesis_store_completion(
         &self,
         key: (wire::ConsensusRound, wire::BlockSubject),
@@ -1319,6 +1404,8 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
                 ));
             }
         }
+        let authority_certificate =
+            self.exact_remote_proposal_validate_authority_certificate(&effect, &ownership)?;
         let Some(RemoteProposalReplayStageV1::Stored {
             replay: stored,
             ownership: store_ownership,
@@ -1331,17 +1418,38 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             Some((decision_round, proposal_round, decision_subject, execution_commitment))
                 if proposal_round == round && decision_subject == subject =>
             {
+                let decision_certificate = authority_certificate.as_ref().filter(|certificate| {
+                    certificate.phase == wire::GlobalPhase::Commit
+                        && certificate.round == decision_round
+                        && certificate.proposal_round == proposal_round
+                        && certificate.subject == decision_subject
+                        && certificate.execution_commitment == execution_commitment
+                });
+                let Some(decision_certificate) = decision_certificate else {
+                    let previous = self.remote_proposal_replay.insert(
+                        key,
+                        RemoteProposalReplayStageV1::Stored {
+                            replay: stored,
+                            ownership: store_ownership,
+                        },
+                    );
+                    debug_assert!(previous.is_none());
+                    return Err(EffectExecutorError::Contract(
+                        "Decision-refined Proposal Validate lost its exact CommitQC".to_owned(),
+                    ));
+                };
                 stored.project_validate_after_durable_decision(
                     effect.clone(),
                     validate_ownership.clone(),
-                    decision_round,
-                    proposal_round,
-                    decision_subject,
-                    execution_commitment,
+                    decision_certificate,
                 )
             }
             Some(_) => unreachable!("a retained Decision Validate has the protected body key"),
-            None => stored.project_validate(effect.clone(), validate_ownership.clone()),
+            None => stored.project_validate(
+                effect.clone(),
+                validate_ownership.clone(),
+                authority_certificate.as_ref(),
+            ),
         };
         let validate = match validate {
             Ok(validate) => validate,
