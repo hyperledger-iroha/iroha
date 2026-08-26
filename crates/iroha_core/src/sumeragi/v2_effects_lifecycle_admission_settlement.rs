@@ -108,6 +108,7 @@ enum AuthenticatedGenesisStoreReplayDispositionV1 {
 struct DurableValidateRetrySealV1 {
     effect: AdapterEffect,
     ownership: RuntimeEffectOwnership,
+    lifecycle_ordinal: Option<u128>,
 }
 
 impl DurableValidateRetrySealV1 {
@@ -122,7 +123,40 @@ impl DurableValidateRetrySealV1 {
         Some(Self {
             effect: effect.clone(),
             ownership: ownership.clone(),
+            lifecycle_ordinal: None,
         })
+    }
+
+    /// Return the exact logical row still owned by this retry authority.
+    const fn lifecycle_ordinal(&self) -> Option<u128> {
+        self.lifecycle_ordinal
+    }
+
+    /// Bind a just-committed registry row without permitting a retry to
+    /// switch logical ownership.
+    fn bind_lifecycle_ordinal(&mut self, ordinal: u128) -> Result<(), String> {
+        if ordinal == 0 {
+            return Err("durable Validate retry received a zero lifecycle ordinal".to_owned());
+        }
+        match self.lifecycle_ordinal {
+            Some(existing) if existing != ordinal => {
+                Err("durable Validate retry changed its exact lifecycle ordinal".to_owned())
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.lifecycle_ordinal = Some(ordinal);
+                Ok(())
+            }
+        }
+    }
+
+    /// Convert the exact resolved row into an inert retransmit tombstone.
+    fn release_lifecycle_ordinal(&mut self, ordinal: u128) -> Result<(), String> {
+        if self.lifecycle_ordinal != Some(ordinal) {
+            return Err("resolved durable Validate changed its exact lifecycle ordinal".to_owned());
+        }
+        self.lifecycle_ordinal = None;
+        Ok(())
     }
 
     fn project_retry(
@@ -166,19 +200,403 @@ impl DurableValidateRetrySealV1 {
         Ok(Self {
             effect: effect.clone(),
             ownership,
+            lifecycle_ordinal: self.lifecycle_ordinal,
         })
     }
 }
 
+/// Inert fingerprint for one Validate row published by the direct lifecycle
+/// Store-to-Validate transaction.
+///
+/// The lifecycle registry owns the executable pending binding. This marker
+/// owns no service work and exists only so periodic reducer retransmission can
+/// prove that the same physical Validate stage is already durable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedLifecycleValidateRetryMarkerV1 {
+    effect: AdapterEffect,
+    statement: RuntimeCandidateSemanticStatement,
+    durable_receipt: DurableBodyReceipt,
+    lifecycle_ordinal: Option<u128>,
+}
+
+impl PublishedLifecycleValidateRetryMarkerV1 {
+    fn prepare(
+        effect: &AdapterEffect,
+        durable_receipt: &DurableBodyReceipt,
+        pending: &PendingRuntimeEffectBinding,
+    ) -> Option<Self> {
+        let AdapterEffect::ValidateBody {
+            tag,
+            round,
+            subject,
+        } = effect
+        else {
+            return None;
+        };
+        let statement = pending.candidate_statement()?;
+        if !pending.exactly_binds_adapter_effect(effect)
+            || tag.height() != round.height
+            || durable_receipt.context_id() != round.context_id
+            || durable_receipt.round() != *round
+            || durable_receipt.subject() != *subject
+            || statement.context_id() != round.context_id
+            || statement.proposal_round() != *round
+            || statement.subject() != Some(*subject)
+        {
+            return None;
+        }
+        Some(Self {
+            effect: effect.clone(),
+            statement,
+            durable_receipt: durable_receipt.clone(),
+            lifecycle_ordinal: None,
+        })
+    }
+
+    /// Return whether the concrete registry still owns this Validate row.
+    const fn owns_live_lifecycle_row(&self) -> bool {
+        self.lifecycle_ordinal.is_some()
+    }
+
+    fn bind_lifecycle_ordinal(&mut self, ordinal: u128) -> Result<(), String> {
+        if ordinal == 0 {
+            return Err("published lifecycle Validate received a zero ordinal".to_owned());
+        }
+        match self.lifecycle_ordinal {
+            Some(existing) if existing != ordinal => {
+                Err("published lifecycle Validate changed its exact lifecycle ordinal".to_owned())
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.lifecycle_ordinal = Some(ordinal);
+                Ok(())
+            }
+        }
+    }
+
+    fn release_lifecycle_ordinal(&mut self, ordinal: u128) -> Result<(), String> {
+        if self.lifecycle_ordinal != Some(ordinal) {
+            return Err(
+                "resolved published lifecycle Validate changed its exact ordinal".to_owned(),
+            );
+        }
+        self.lifecycle_ordinal = None;
+        Ok(())
+    }
+
+    fn project_retry(
+        &self,
+        effect: &AdapterEffect,
+        incoming: &RuntimeEffectOwnership,
+    ) -> Result<Self, String> {
+        let (
+            AdapterEffect::ValidateBody {
+                tag: incumbent_tag,
+                round: incumbent_round,
+                subject: incumbent_subject,
+            },
+            AdapterEffect::ValidateBody {
+                tag: incoming_tag,
+                round: incoming_round,
+                subject: incoming_subject,
+            },
+        ) = (&self.effect, effect)
+        else {
+            return Err(
+                "published lifecycle Validate marker received another effect stage".to_owned(),
+            );
+        };
+        if (incoming_tag != incumbent_tag && !incoming_tag.strictly_advances(*incumbent_tag))
+            || incoming_round != incumbent_round
+            || incoming_subject != incumbent_subject
+            || self.durable_receipt.round() != *incumbent_round
+            || self.durable_receipt.subject() != *incumbent_subject
+        {
+            return Err(
+                "published lifecycle Validate retry changed its exact body or regressed its tag"
+                    .to_owned(),
+            );
+        }
+        let pending = incoming
+            .exact_pending_adapter_effect_binding(effect)
+            .map_err(|_| {
+                "published lifecycle Validate retry lost its exact runtime binding".to_owned()
+            })?;
+        let incoming_statement = pending.candidate_statement().ok_or_else(|| {
+            "published lifecycle Validate retry omitted its candidate statement".to_owned()
+        })?;
+        let relation = self
+            .statement
+            .body_stage_authority_relation_to(incoming_statement)
+            .ok_or_else(|| {
+                "published lifecycle Validate retry changed its body or authority commitment"
+                    .to_owned()
+            })?;
+        let statement = match relation {
+            RuntimeFetchAuthorityRelation::Upgrade => incoming_statement,
+            RuntimeFetchAuthorityRelation::Same | RuntimeFetchAuthorityRelation::Stale => {
+                self.statement
+            }
+        };
+        Ok(Self {
+            effect: effect.clone(),
+            statement,
+            durable_receipt: self.durable_receipt.clone(),
+            lifecycle_ordinal: self.lifecycle_ordinal,
+        })
+    }
+}
+
+/// Move-only preflight for installing one direct lifecycle Validate marker
+/// after its LedgerV1 successor is durable.
+#[must_use = "the direct lifecycle Validate marker has not crossed publication"]
+pub(in crate::sumeragi) struct PreparedPublishedLifecycleValidateRetryMarkerV1 {
+    durable_receipt: DurableBodyReceipt,
+    marker: Option<PublishedLifecycleValidateRetryMarkerV1>,
+}
+
+impl PreparedPublishedLifecycleValidateRetryMarkerV1 {
+    /// Bind the preflighted executor catalog slot to the exact Validate
+    /// successor sealed by the registry after the adapter preview.
+    pub(in crate::sumeragi) fn bind_validate_successor(
+        mut self,
+        effect: &AdapterEffect,
+        pending: &PendingRuntimeEffectBinding,
+    ) -> Result<Self, String> {
+        let marker = PublishedLifecycleValidateRetryMarkerV1::prepare(
+            effect,
+            &self.durable_receipt,
+            pending,
+        )
+        .ok_or_else(|| {
+            "direct lifecycle Validate marker changed its exact Store successor".to_owned()
+        })?;
+        self.marker = Some(marker);
+        Ok(self)
+    }
+}
+
 impl<R: EffectRuntime> V2EffectExecutor<R> {
+    /// Reauthenticate one published lifecycle Validate marker without exposing
+    /// its inert retry authority to a test caller.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn published_lifecycle_validate_retry_ordinal_for_test(
+        &self,
+        effect: &AdapterEffect,
+        statement: RuntimeCandidateSemanticStatement,
+        durable_receipt: &DurableBodyReceipt,
+    ) -> Option<Option<u128>> {
+        let key = (durable_receipt.round(), durable_receipt.subject());
+        let marker = self.published_lifecycle_validate_retry_markers.get(&key)?;
+        (marker.effect == *effect
+            && marker.statement == statement
+            && marker.durable_receipt == *durable_receipt)
+            .then_some(marker.lifecycle_ordinal)
+    }
+
+    /// Exercise the exact retained-effect seam used by periodic Validate
+    /// retransmission without exposing the marker or its mutable authority.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn coalesce_published_lifecycle_validate_retry_for_test(
+        &mut self,
+        effect: AdapterEffect,
+        ownership: RuntimeEffectOwnership,
+    ) -> Result<(), EffectExecutorError> {
+        self.retain_effect_batch(vec![effect], vec![ownership])
+    }
+
+    /// Prove that a foreign lifecycle ordinal cannot release the retained
+    /// published-Validate marker and that the attempted check is non-mutating.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn published_lifecycle_validate_rejects_ordinal_for_test(
+        &self,
+        key: (wire::ConsensusRound, wire::BlockSubject),
+        foreign_ordinal: u128,
+    ) -> bool {
+        let Some(marker) = self.published_lifecycle_validate_retry_markers.get(&key) else {
+            return false;
+        };
+        let mut attempted = marker.clone();
+        let before = attempted.clone();
+        attempted.release_lifecycle_ordinal(foreign_ordinal).is_err()
+            && attempted == before
+            && self.published_lifecycle_validate_retry_markers.get(&key) == Some(marker)
+    }
+
+    /// Exercise one malformed periodic retry against a selected published
+    /// marker and prove the projection rejects without mutating that catalog.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn published_lifecycle_validate_rejects_retry_for_test(
+        &self,
+        key: (wire::ConsensusRound, wire::BlockSubject),
+        effect: &AdapterEffect,
+        ownership: &RuntimeEffectOwnership,
+    ) -> bool {
+        let Some(marker) = self.published_lifecycle_validate_retry_markers.get(&key) else {
+            return false;
+        };
+        let before = marker.clone();
+        marker.project_retry(effect, ownership).is_err()
+            && self.published_lifecycle_validate_retry_markers.get(&key) == Some(&before)
+    }
+
+    /// Count all executor work which a coalesced retry must leave absent.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn pending_work_for_test(&self) -> usize {
+        self.pending_work()
+    }
+
     /// Return whether every inert Validate retry tombstone is scoped to the
     /// sole decided body which may survive until this per-height executor is
     /// consumed at rollover.
     fn durable_validate_retry_seals_are_finalization_inert(&self) -> bool {
-        self.durable_validate_retry_seals.keys().all(|key| {
-            self.protected_decision
-                .is_some_and(|(_, round, subject, _)| *key == (round, subject))
+        self.durable_validate_retry_seals.iter().all(|(key, seal)| {
+            seal.lifecycle_ordinal().is_none()
+                && self
+                    .protected_decision
+                    .is_some_and(|(_, round, subject, _)| *key == (round, subject))
+        }) && self
+            .published_lifecycle_validate_retry_markers
+            .iter()
+            .all(|(key, marker)| {
+                !marker.owns_live_lifecycle_row()
+                    && self
+                        .protected_decision
+                        .is_some_and(|(_, round, subject, _)| *key == (round, subject))
+            })
+    }
+
+    /// Preflight one inert retry marker before the direct Store-to-Validate
+    /// transaction takes the runtime borrow and publishes its Ledger row.
+    pub(in crate::sumeragi) fn prepare_published_lifecycle_validate_retry_marker(
+        &self,
+        durable_receipt: &DurableBodyReceipt,
+    ) -> Result<PreparedPublishedLifecycleValidateRetryMarkerV1, EffectExecutorError> {
+        let key = (durable_receipt.round(), durable_receipt.subject());
+        let retained_body_is_exact =
+            self.recovered_bodies
+                .get(&key)
+                .is_some_and(|(manifest, retained)| {
+                    retained == durable_receipt
+                        && manifest.round == durable_receipt.round()
+                        && manifest.subject == durable_receipt.subject()
+                        && HashOf::new(manifest) == durable_receipt.manifest_hash()
+                });
+        if !retained_body_is_exact
+            || self.durable_bodies.get(&key) != Some(durable_receipt)
+            || self.pending_durable_validate_admissions.contains_key(&key)
+            || self.durable_validate_retry_seals.contains_key(&key)
+            || self
+                .published_lifecycle_validate_retry_markers
+                .contains_key(&key)
+        {
+            return Err(EffectExecutorError::Contract(
+                "direct lifecycle Validate marker overlaps a foreign executor body owner"
+                    .to_owned(),
+            ));
+        }
+        Ok(PreparedPublishedLifecycleValidateRetryMarkerV1 {
+            durable_receipt: durable_receipt.clone(),
+            marker: None,
         })
+    }
+
+    /// Install the preflighted marker after the direct successor and reducer
+    /// transition have both crossed durable publication.
+    pub(in crate::sumeragi) fn commit_published_lifecycle_validate_retry_marker(
+        &mut self,
+        prepared: PreparedPublishedLifecycleValidateRetryMarkerV1,
+        lifecycle_ordinal: u128,
+    ) {
+        let mut marker = prepared
+            .marker
+            .expect("published direct lifecycle Validate retains its sealed marker");
+        marker
+            .bind_lifecycle_ordinal(lifecycle_ordinal)
+            .expect("published direct lifecycle Validate binds its committed child ordinal");
+        assert_eq!(marker.durable_receipt, prepared.durable_receipt);
+        let key = (
+            marker.durable_receipt.round(),
+            marker.durable_receipt.subject(),
+        );
+        assert_eq!(self.durable_bodies.get(&key), Some(&marker.durable_receipt));
+        assert!(!self.pending_durable_validate_admissions.contains_key(&key));
+        assert!(!self.durable_validate_retry_seals.contains_key(&key));
+        let previous = self
+            .published_lifecycle_validate_retry_markers
+            .insert(key, marker);
+        assert!(previous.is_none());
+    }
+
+    /// Reinstall the same inert marker from any authenticated recovered
+    /// durable Validate row before live clocks are armed.
+    pub(in crate::sumeragi) fn install_recovered_published_lifecycle_validate_retry_marker(
+        &mut self,
+        effect: &AdapterEffect,
+        pending: &PendingRuntimeEffectBinding,
+        durable_receipt: &DurableBodyReceipt,
+        lifecycle_ordinal: u128,
+    ) -> Result<(), EffectExecutorError> {
+        self.ensure_open()?;
+        if self.runtime.lifecycle_live_clocks_are_armed() {
+            return Err(EffectExecutorError::Contract(
+                "recovered lifecycle Validate marker installation followed live clock activation"
+                    .to_owned(),
+            ));
+        }
+        let prepared = self
+            .prepare_published_lifecycle_validate_retry_marker(durable_receipt)?
+            .bind_validate_successor(effect, pending)
+            .map_err(EffectExecutorError::Contract)?;
+        self.commit_published_lifecycle_validate_retry_marker(prepared, lifecycle_ordinal);
+        Ok(())
+    }
+
+    /// Release only the retry authority bound to the lifecycle row that just
+    /// durably terminalized or advanced to its successor.
+    pub(in crate::sumeragi) fn release_validate_retry_lifecycle_ordinal(
+        &mut self,
+        key: (wire::ConsensusRound, wire::BlockSubject),
+        lifecycle_ordinal: u128,
+    ) -> Result<bool, EffectExecutorError> {
+        let has_seal = self.durable_validate_retry_seals.contains_key(&key);
+        let has_marker = self
+            .published_lifecycle_validate_retry_markers
+            .contains_key(&key);
+        if has_seal && has_marker {
+            return Err(EffectExecutorError::Contract(
+                "resolved Validate retained two retry authorities".to_owned(),
+            ));
+        }
+        let selected_body = self
+            .protected_decision
+            .map(|(_, round, subject, _)| (round, subject));
+        let discard =
+            selected_body.is_some_and(|selected| self.decision_body_drained || selected != key);
+        if has_seal {
+            self.durable_validate_retry_seals
+                .get_mut(&key)
+                .expect("checked Validate seal remains serialized")
+                .release_lifecycle_ordinal(lifecycle_ordinal)
+                .map_err(EffectExecutorError::Contract)?;
+            if discard {
+                self.durable_validate_retry_seals.remove(&key);
+            }
+            return Ok(true);
+        }
+        if has_marker {
+            self.published_lifecycle_validate_retry_markers
+                .get_mut(&key)
+                .expect("checked published Validate marker remains serialized")
+                .release_lifecycle_ordinal(lifecycle_ordinal)
+                .map_err(EffectExecutorError::Contract)?;
+            if discard {
+                self.published_lifecycle_validate_retry_markers
+                    .remove(&key);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Exact carrier block hashes still owned by retained missing-sidecar work.
@@ -282,6 +700,9 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
     ) -> Result<(), EffectExecutorError> {
         if self.pending_durable_validate_admissions.contains_key(&key)
             || self.durable_validate_retry_seals.contains_key(&key)
+            || self
+                .published_lifecycle_validate_retry_markers
+                .contains_key(&key)
         {
             return Err(EffectExecutorError::Contract(
                 "durable Validate duplicated its exact lifecycle admission owner".to_owned(),
@@ -302,6 +723,22 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
         let previous = self.durable_validate_retry_seals.insert(key, seal);
         debug_assert!(previous.is_none());
         Ok(())
+    }
+
+    fn bind_validate_retry_lifecycle_ordinal(
+        &mut self,
+        key: (wire::ConsensusRound, wire::BlockSubject),
+        lifecycle_ordinal: u128,
+    ) -> Result<(), EffectExecutorError> {
+        self.durable_validate_retry_seals
+            .get_mut(&key)
+            .ok_or_else(|| {
+                EffectExecutorError::Contract(
+                    "committed Validate admission lost its retry authority".to_owned(),
+                )
+            })?
+            .bind_lifecycle_ordinal(lifecycle_ordinal)
+            .map_err(EffectExecutorError::Contract)
     }
 
     /// Execute the exact output service callback after lifecycle ordering grants the row.
@@ -649,11 +1086,14 @@ impl V2EffectExecutor<SerializedV2Runtime> {
             };
             match owner.settle_durable_validate_admission(pending) {
                 ProductionDurableValidateAdmissionSettlementV1::Admitted(
-                    AdmissionDecision::Admitted { .. },
+                    AdmissionDecision::Admitted { ordinal, .. },
                 )
                 | ProductionDurableValidateAdmissionSettlementV1::Rebound(
-                    AdmissionDecision::Retry { .. },
+                    AdmissionDecision::Retry { ordinal, .. },
                 ) => {
+                    if let Err(error) = self.bind_validate_retry_lifecycle_ordinal(key, ordinal) {
+                        return Err(self.close(error, services));
+                    }
                     made_ready = made_ready.saturating_add(1);
                 }
                 ProductionDurableValidateAdmissionSettlementV1::Admitted(decision)
@@ -675,12 +1115,29 @@ impl V2EffectExecutor<SerializedV2Runtime> {
                     debug_assert!(previous.is_none());
                 }
                 ProductionDurableValidateAdmissionSettlementV1::Returned {
+                    decision: AdmissionDecision::Retry { ordinal, .. },
+                    pending: _,
+                } => {
+                    if let Err(error) = self.bind_validate_retry_lifecycle_ordinal(key, ordinal) {
+                        return Err(self.close(error, services));
+                    }
+                }
+                ProductionDurableValidateAdmissionSettlementV1::Returned {
                     decision:
-                        AdmissionDecision::Retry { .. }
-                        | AdmissionDecision::ReplayTerminal { .. }
+                        AdmissionDecision::ReplayTerminal { .. }
                         | AdmissionDecision::StutterTerminal { .. },
                     pending: _,
-                } => {}
+                } => {
+                    if self.durable_validate_retry_seals.remove(&key).is_none() {
+                        return Err(self.close(
+                            EffectExecutorError::Contract(
+                                "terminal Validate admission lost its transient retry authority"
+                                    .to_owned(),
+                            ),
+                            services,
+                        ));
+                    }
+                }
                 ProductionDurableValidateAdmissionSettlementV1::Returned { decision, pending } => {
                     let previous = self
                         .pending_durable_validate_admissions
@@ -1267,6 +1724,15 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
                     "ValidateBody retry changed its exact pending lifecycle owner".to_owned(),
                 ));
             }
+            return Ok(());
+        }
+        if let Some(marker) = self
+            .published_lifecycle_validate_retry_markers
+            .get_mut(&key)
+        {
+            *marker = marker
+                .project_retry(&effect, &ownership)
+                .map_err(EffectExecutorError::Contract)?;
             return Ok(());
         }
         if let Some(seal) = self.durable_validate_retry_seals.get_mut(&key) {

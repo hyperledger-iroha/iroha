@@ -488,6 +488,396 @@ fn pending_autonomous_lane_output(
     pending
 }
 
+fn autonomous_winning_carrier_handoff_fixture(
+    attempt: &crate::kura::tests::AutonomousLaneAttemptFixture,
+    base_context: &wire::HeightContext,
+    validators: &[KeyPair],
+) -> (
+    ProductionV2Services,
+    wire::finality::V2FinalityArtifact,
+    LaneBlockProposalPayloadHintV1,
+) {
+    let mut context = base_context.clone();
+    context.network_id = attempt.payload.network_id;
+    context.epoch = attempt.payload.epoch;
+    context.height = attempt.payload.origin_proposal.descriptor.proposal_height;
+    context.parent_commit_qc = None;
+    context
+        .validate()
+        .expect("winning autonomous handoff context is valid");
+    let mut service = service_for_history_context(
+        Arc::clone(&attempt.kura),
+        context.clone(),
+        validators,
+    );
+    let expected_nexus = crate::kura::tests::startup_two_lane_nexus();
+    Arc::get_mut(&mut service.state)
+        .expect("autonomous handoff fixture owns its unopened State")
+        .install_pre_genesis_nexus_for_testing(expected_nexus.clone());
+    let installed_nexus = service.state.nexus_snapshot();
+    assert_eq!(
+        installed_nexus.lane_catalog, expected_nexus.lane_catalog,
+        "autonomous handoff State must retain the exact two-lane catalog"
+    );
+    assert!(
+        installed_nexus.lane_config.entry(LaneId::new(1)).is_some(),
+        "autonomous handoff State must expose the configured autonomous lane"
+    );
+    let descriptor = &attempt.payload.origin_proposal.descriptor;
+    service
+        .kura
+        .read_autonomous_lane_block_artifact(
+            descriptor.lane_id,
+            descriptor.lane_block_height,
+            attempt.payload.network_id,
+            attempt.payload.epoch,
+        )
+        .expect("autonomous handoff Kura must expose the same two-lane geometry");
+    let envelope = crate::lane_consensus::autonomous_lane_payload_envelope(
+        &attempt.payload,
+        attempt.payload.network_id,
+        attempt.payload.epoch,
+    )
+    .expect("encode the hint-free autonomous payload into its global carrier");
+    let header = BlockHeader::new(
+        NonZeroU64::new(context.height).expect("autonomous fixture height is non-zero"),
+        None,
+        None,
+        None,
+        context.height,
+        0,
+    );
+    let mut builder = iroha_data_model::block::builder::BlockBuilder::new(header);
+    builder.set_execution_context(Some(
+        iroha_data_model::block::BlockExecutionContextBundle::new(Vec::new())
+            .with_autonomous_lane_payloads(vec![envelope]),
+    ));
+    let block = builder.build_with_signature(0, validators[0].private_key());
+    let header = block.header();
+    let hint = LaneBlockProposalPayloadHintV1 {
+        proposal_height: context.height,
+        proposal_view: header.view_change_index(),
+        proposal_block_hash: block.hash(),
+    };
+    attempt
+        .kura
+        .store_block(block.clone())
+        .expect("persist the canonical hinted autonomous carrier");
+    let subject = wire::BlockSubject {
+        parent_block_hash: None,
+        block_hash: block.hash(),
+        payload_hash: Hash::new(b"hinted canonical autonomous carrier"),
+    };
+    let execution_commitment = wire::ExecutionCommitment::without_topups_or_merge_carrier(
+        Hash::new(b"hinted autonomous handoff parent state"),
+        Hash::new(b"hinted autonomous handoff post state"),
+        Hash::new(b"hinted autonomous handoff ordinary writes"),
+        1,
+        Hash::new(b"hinted autonomous handoff executed block wire"),
+    );
+    let artifact = signed_worker_finality_artifact(
+        &context,
+        validators,
+        header.view_change_index(),
+        subject,
+        execution_commitment,
+        [
+            "aggregate hinted autonomous handoff CommitQC",
+            "hinted autonomous handoff validator PoP",
+            "valid hinted autonomous handoff finality artifact",
+        ],
+    );
+    artifact
+        .validate_for_header(&header)
+        .expect("hinted autonomous handoff artifact matches its canonical carrier");
+    artifact
+        .verify()
+        .expect("verify hinted autonomous handoff finality proof");
+    (service, artifact, hint)
+}
+
+fn handoff_one_autonomous_payload(
+    service: &ProductionV2Services,
+    artifact: &wire::finality::V2FinalityArtifact,
+    kura: &Kura,
+    payload: crate::lane_consensus::LaneExecutablePayloadV1,
+) -> (Result<usize, String>, PendingExactOutput) {
+    let proposal_hash = payload.origin_proposal.proposal_hash;
+    let message = BlockMessage::LaneExecutablePayload(payload);
+    let authority =
+        DurableLaneRolloverAuthority::missing_winning_witness_for_test(artifact, proposal_hash);
+    let mut pending = pending_autonomous_lane_output(service, [message]);
+    let result = pending.handoff_applied_height_to_durable_reconstruction(
+        artifact,
+        Some(&authority),
+        Some(kura),
+    );
+    (result, pending)
+}
+
+#[test]
+fn autonomous_pending_hint_free_payload_handoff_accepts_only_exact_hinted_kura_carrier() {
+    let (base_service, validators) = fixture();
+    let attempt =
+        crate::kura::tests::hint_free_unretired_autonomous_lane_attempt_fixture(&validators[0]);
+    assert!(
+        attempt
+            .payload
+            .origin_proposal
+            .payload_block_hint
+            .is_none(),
+        "pending exact output must retain the producer-authenticated pre-finality form"
+    );
+    let descriptor = &attempt.payload.origin_proposal.descriptor;
+    assert!(
+        attempt
+            .kura
+            .read_autonomous_lane_block_artifact(
+                descriptor.lane_id,
+                descriptor.lane_block_height,
+                attempt.payload.network_id,
+                attempt.payload.epoch,
+            )
+            .expect("read the durable hint-free local payload")
+            .executable_payload
+            .origin_proposal
+            .payload_block_hint
+            .is_none(),
+        "the durable pre-finality sidecar must also remain hint-free"
+    );
+    let (service, artifact, canonical_hint) = autonomous_winning_carrier_handoff_fixture(
+        &attempt,
+        &base_service.context,
+        &validators,
+    );
+    let canonical = attempt
+        .payload
+        .attach_global_hint_exact(
+            canonical_hint,
+            attempt.payload.network_id,
+            attempt.payload.epoch,
+        )
+        .expect("derive the authenticated post-finality carrier form");
+    assert!(autonomous_payload_matches_canonical_carrier(
+        &attempt.payload,
+        &canonical,
+        attempt.payload.network_id,
+        attempt.payload.epoch,
+    ));
+    assert_eq!(
+        attempt
+            .kura
+            .persist_lane_executable_payload(
+                &canonical,
+                attempt.payload.network_id,
+                attempt.payload.epoch,
+            )
+            .expect("promote the durable sidecar to the exact canonical carrier hint"),
+        crate::kura::LaneBlockAuxiliaryPersistenceOutcome::Persisted,
+    );
+    assert_eq!(
+        attempt
+            .kura
+            .read_autonomous_lane_block_artifact(
+                descriptor.lane_id,
+                descriptor.lane_block_height,
+                attempt.payload.network_id,
+                attempt.payload.epoch,
+            )
+            .expect("reread the promoted canonical durable sidecar")
+            .executable_payload,
+        canonical,
+    );
+
+    let (result, pending) = handoff_one_autonomous_payload(
+        &service,
+        &artifact,
+        attempt.kura.as_ref(),
+        attempt.payload.clone(),
+    );
+    assert_eq!(result, Ok(1));
+    assert!(!pending.is_pending());
+
+    let sidecar_drift =
+        crate::kura::tests::hint_free_unretired_autonomous_lane_attempt_fixture(&validators[0]);
+    let durable_drift_hint = LaneBlockProposalPayloadHintV1 {
+        proposal_height: sidecar_drift
+            .payload
+            .origin_proposal
+            .descriptor
+            .proposal_height,
+        proposal_view: 91,
+        proposal_block_hash: HashOf::from_untyped_unchecked(Hash::new(
+            b"independently authenticated durable-sidecar drift",
+        )),
+    };
+    let durable_drift = sidecar_drift
+        .payload
+        .attach_global_hint_exact(
+            durable_drift_hint,
+            sidecar_drift.payload.network_id,
+            sidecar_drift.payload.epoch,
+        )
+        .expect("authenticate the conflicting durable-sidecar carrier");
+    durable_drift
+        .validate(sidecar_drift.payload.network_id, sidecar_drift.payload.epoch)
+        .expect("the independently authenticated conflicting durable carrier is valid");
+    sidecar_drift
+        .kura
+        .persist_lane_executable_payload(
+            &durable_drift,
+            sidecar_drift.payload.network_id,
+            sidecar_drift.payload.epoch,
+        )
+        .expect("promote only the durable sidecar to the conflicting carrier");
+    let descriptor = &sidecar_drift.payload.origin_proposal.descriptor;
+    let durable_before = sidecar_drift
+        .kura
+        .read_autonomous_lane_block_artifact(
+            descriptor.lane_id,
+            descriptor.lane_block_height,
+            sidecar_drift.payload.network_id,
+            sidecar_drift.payload.epoch,
+        )
+        .expect("read the independently authenticated conflicting durable carrier")
+        .executable_payload;
+    assert_eq!(durable_before, durable_drift);
+    let (drift_service, drift_artifact, _canonical_hint) =
+        autonomous_winning_carrier_handoff_fixture(
+            &sidecar_drift,
+            &base_service.context,
+            &validators,
+        );
+    let message = BlockMessage::LaneExecutablePayload(sidecar_drift.payload.clone());
+    let authority = DurableLaneRolloverAuthority::missing_winning_witness_for_test(
+        &drift_artifact,
+        sidecar_drift.payload.origin_proposal.proposal_hash,
+    );
+    let mut pending = pending_autonomous_lane_output(&drift_service, [message]);
+    let pending_before = format!("{pending:#?}");
+    let result = pending.handoff_applied_height_to_durable_reconstruction(
+        &drift_artifact,
+        Some(&authority),
+        Some(sidecar_drift.kura.as_ref()),
+    );
+    assert!(
+        result
+            .expect_err("a cryptographically valid but foreign durable sidecar must fail closed")
+            .contains("durable reconstruction artifact")
+    );
+    assert!(
+        pending.is_pending(),
+        "durable-sidecar drift must not retire the authenticated pending output"
+    );
+    assert_eq!(
+        format!("{pending:#?}"),
+        pending_before,
+        "durable-sidecar drift must leave every volatile cursor, route, FIFO, and reservation owner unchanged"
+    );
+    let durable_after = sidecar_drift
+        .kura
+        .read_autonomous_lane_block_artifact(
+            descriptor.lane_id,
+            descriptor.lane_block_height,
+            sidecar_drift.payload.network_id,
+            sidecar_drift.payload.epoch,
+        )
+        .expect("reread the independently authenticated conflicting durable carrier")
+        .executable_payload;
+    assert_eq!(durable_after, durable_before);
+
+    let conflicting_hint = LaneBlockProposalPayloadHintV1 {
+        proposal_view: canonical_hint.proposal_view.saturating_add(1),
+        proposal_block_hash: HashOf::from_untyped_unchecked(Hash::new(
+            b"conflicting autonomous carrier hint",
+        )),
+        ..canonical_hint
+    };
+    let conflicting = attempt
+        .payload
+        .attach_global_hint_exact(
+            conflicting_hint,
+            attempt.payload.network_id,
+            attempt.payload.epoch,
+        )
+        .expect("construct an independently authenticated conflicting hint");
+    let (result, pending) = handoff_one_autonomous_payload(
+        &service,
+        &artifact,
+        attempt.kura.as_ref(),
+        conflicting,
+    );
+    assert!(
+        result
+            .expect_err("a conflicting existing hint must fail closed")
+            .contains("local retransmit authority")
+    );
+    assert!(pending.is_pending());
+
+    let mut changed_content = attempt.payload.clone();
+    changed_content.payload_hash = Hash::new(b"changed autonomous payload content");
+    let (result, pending) = handoff_one_autonomous_payload(
+        &service,
+        &artifact,
+        attempt.kura.as_ref(),
+        changed_content,
+    );
+    assert!(result.is_err());
+    assert!(pending.is_pending());
+
+    let mut changed_signature = attempt.payload.clone();
+    changed_signature.producer_signature[0] ^= 1;
+    let (result, pending) = handoff_one_autonomous_payload(
+        &service,
+        &artifact,
+        attempt.kura.as_ref(),
+        changed_signature,
+    );
+    assert!(result.is_err());
+    assert!(pending.is_pending());
+
+    let foreign_service = service_for_history_context_with_local_validator(
+        Arc::clone(&attempt.kura),
+        artifact.height_context.clone(),
+        &validators,
+        1,
+    );
+    let (result, pending) = handoff_one_autonomous_payload(
+        &foreign_service,
+        &artifact,
+        attempt.kura.as_ref(),
+        attempt.payload.clone(),
+    );
+    assert!(
+        result
+            .expect_err("a foreign local peer cannot inherit producer retransmit authority")
+            .contains("local retransmit authority")
+    );
+    assert!(pending.is_pending());
+
+    let message = BlockMessage::LaneExecutablePayload(attempt.payload.clone());
+    let authority = DurableLaneRolloverAuthority::missing_winning_witness_for_test(
+        &artifact,
+        attempt.payload.origin_proposal.proposal_hash,
+    );
+    let mut wrong_height = pending_autonomous_lane_output(&service, [message]);
+    wrong_height.fanouts[0].rollover_claim = ExactOutputRolloverClaim::AutonomousLane {
+        scope: service.exact_output_scope(),
+        local_peer: service.local_peer.clone(),
+        proposal_height: service.context.height.saturating_add(1),
+    };
+    assert!(
+        wrong_height
+            .handoff_applied_height_to_durable_reconstruction(
+                &artifact,
+                Some(&authority),
+                Some(attempt.kura.as_ref()),
+            )
+            .is_err()
+    );
+    assert!(wrong_height.is_pending());
+}
+
 #[test]
 fn applied_height_handoff_retires_only_exact_same_finality_nonwinning_autonomous_outputs_atomically()
  {

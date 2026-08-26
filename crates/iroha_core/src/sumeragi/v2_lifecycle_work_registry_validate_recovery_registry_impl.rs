@@ -625,6 +625,245 @@ impl ConcreteLifecycleWorkRegistry {
             key,
         })
     }
+    /// Bind one authenticated but certified-progress-superseded Sign result to
+    /// its exact claimed registry carrier before durable cancellation.
+    pub(super) fn prepare_recovered_lifecycle_sign_cancellation(
+        &self,
+        coordinator: &LifecycleCoordinator,
+        lease: &TurnLease,
+        key: RecoveredLifecycleSignDispatchKeyV1,
+    ) -> Option<PreparedRecoveredLifecycleSignCancellationV1> {
+        if coordinator.fault.is_some()
+            || coordinator.active_lease.as_ref() != Some(lease)
+            || lease.stage().predecessor_scope() != PredecessorScope::Independent
+            || lease.physical_slots().len() != 1
+        {
+            return None;
+        }
+        let class = match lease.work_class() {
+            LifecycleWorkClass::SignVote
+                if matches!(
+                    (lease.key().phase(), lease.stage().kind()),
+                    (LifecyclePhase::Prepare, LifecycleStageKind::SignPrepareVote)
+                        | (LifecyclePhase::Commit, LifecycleStageKind::SignCommitVote)
+                ) =>
+            {
+                RecoveredLifecycleSignClassV1::PhaseVote
+            }
+            LifecycleWorkClass::SignProposal
+                if lease.key().phase() == LifecyclePhase::Proposal
+                    && lease.stage().kind() == LifecycleStageKind::SignProposal =>
+            {
+                RecoveredLifecycleSignClassV1::ControlProposal
+            }
+            LifecycleWorkClass::SignTimeout
+                if lease.key().phase() == LifecyclePhase::Timeout
+                    && lease.stage().kind() == LifecycleStageKind::SignTimeoutVote =>
+            {
+                RecoveredLifecycleSignClassV1::ControlTimeout
+            }
+            _ => return None,
+        };
+        let (&slot, &digest) = lease.physical_slots().first_key_value()?;
+        if slot != PhysicalSlotId::for_capacity(CapacityClass::Effect, 0) {
+            return None;
+        }
+        let address = ConcreteWorkAddress::new(lease.owner(), lease.ordinal(), slot)?;
+        let work = self.entries.get(&address)?;
+        if work.digest != digest
+            || !work.validates_at(address)
+            || !key.matches(coordinator.active_context, address, digest, class)
+        {
+            return None;
+        }
+        let exact_carrier = match (&work.kind, class) {
+            (ConcreteLifecycleWorkKind::DurableLiveWalSign(sign), class)
+                if sign.class() == Some(class) =>
+            {
+                sign.dispatch_key == Some(key)
+                    && sign.matches_claimed_record(address, digest, coordinator, lease)
+            }
+            (
+                ConcreteLifecycleWorkKind::DurableRecoveredWalSign(sign),
+                RecoveredLifecycleSignClassV1::PhaseVote,
+            ) => {
+                sign.dispatch_key == Some(key)
+                    && sign.matches_claimed_record(address, digest, coordinator, lease)
+            }
+            (
+                ConcreteLifecycleWorkKind::DurableRecoveredLifecycleNextWalVoteSign(sign),
+                RecoveredLifecycleSignClassV1::PhaseVote,
+            ) => {
+                sign.dispatch_key == Some(key)
+                    && sign.matches_current_claimed_record(address, digest, coordinator, lease)
+            }
+            (
+                ConcreteLifecycleWorkKind::DurableRecoveredWalControlSign(sign),
+                RecoveredLifecycleSignClassV1::ControlProposal
+                | RecoveredLifecycleSignClassV1::ControlTimeout,
+            ) => {
+                sign.dispatch_key == Some(key)
+                    && sign.carrier.matches_claimed_record(coordinator, lease)
+            }
+            _ => false,
+        };
+        exact_carrier.then_some(PreparedRecoveredLifecycleSignCancellationV1 {
+            address,
+            digest,
+            dispatch_key: key,
+            _linearity: RecoveredLifecycleSignCancellationLinearityV1,
+        })
+    }
+    /// Publish one exact superseded Sign cancellation around LedgerV1 fsync.
+    ///
+    /// Every logical and physical check precedes `publish`. Success is followed
+    /// only by infallible removal of the prevalidated concrete carrier.
+    pub(super) fn publish_recovered_lifecycle_sign_cancellation<T, E>(
+        &mut self,
+        prepared: PreparedRecoveredLifecycleSignCancellationV1,
+        current: &LifecycleCoordinator,
+        staged: &LifecycleCoordinator,
+        lease: &TurnLease,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, RecoveredLifecycleSignCancellationPublicationError<E>> {
+        let Some(work) = self.entries.get(&prepared.address) else {
+            return Err(RecoveredLifecycleSignCancellationPublicationError::Preflight(prepared));
+        };
+        let class = match lease.work_class() {
+            LifecycleWorkClass::SignVote
+                if matches!(
+                    (lease.key().phase(), lease.stage().kind()),
+                    (LifecyclePhase::Prepare, LifecycleStageKind::SignPrepareVote)
+                        | (LifecyclePhase::Commit, LifecycleStageKind::SignCommitVote)
+                ) =>
+            {
+                Some(RecoveredLifecycleSignClassV1::PhaseVote)
+            }
+            LifecycleWorkClass::SignProposal
+                if lease.key().phase() == LifecyclePhase::Proposal
+                    && lease.stage().kind() == LifecycleStageKind::SignProposal =>
+            {
+                Some(RecoveredLifecycleSignClassV1::ControlProposal)
+            }
+            LifecycleWorkClass::SignTimeout
+                if lease.key().phase() == LifecyclePhase::Timeout
+                    && lease.stage().kind() == LifecycleStageKind::SignTimeoutVote =>
+            {
+                Some(RecoveredLifecycleSignClassV1::ControlTimeout)
+            }
+            _ => None,
+        };
+        let exact_current = class.is_some_and(|class| {
+            current.fault.is_none()
+                && current.active_lease.as_ref() == Some(lease)
+                && lease.stage().predecessor_scope() == PredecessorScope::Independent
+                && lease.physical_slots().len() == 1
+                && work.digest == prepared.digest
+                && work.validates_at(prepared.address)
+                && prepared.dispatch_key.matches(
+                    current.active_context,
+                    prepared.address,
+                    prepared.digest,
+                    class,
+                )
+                && match (&work.kind, class) {
+                    (ConcreteLifecycleWorkKind::DurableLiveWalSign(sign), class)
+                        if sign.class() == Some(class) =>
+                    {
+                        sign.dispatch_key == Some(prepared.dispatch_key)
+                            && sign.matches_claimed_record(
+                                prepared.address,
+                                prepared.digest,
+                                current,
+                                lease,
+                            )
+                    }
+                    (
+                        ConcreteLifecycleWorkKind::DurableRecoveredWalSign(sign),
+                        RecoveredLifecycleSignClassV1::PhaseVote,
+                    ) => {
+                        sign.dispatch_key == Some(prepared.dispatch_key)
+                            && sign.matches_claimed_record(
+                                prepared.address,
+                                prepared.digest,
+                                current,
+                                lease,
+                            )
+                    }
+                    (
+                        ConcreteLifecycleWorkKind::DurableRecoveredLifecycleNextWalVoteSign(sign),
+                        RecoveredLifecycleSignClassV1::PhaseVote,
+                    ) => {
+                        sign.dispatch_key == Some(prepared.dispatch_key)
+                            && sign.matches_current_claimed_record(
+                                prepared.address,
+                                prepared.digest,
+                                current,
+                                lease,
+                            )
+                    }
+                    (
+                        ConcreteLifecycleWorkKind::DurableRecoveredWalControlSign(sign),
+                        RecoveredLifecycleSignClassV1::ControlProposal
+                        | RecoveredLifecycleSignClassV1::ControlTimeout,
+                    ) => {
+                        sign.dispatch_key == Some(prepared.dispatch_key)
+                            && sign.carrier.matches_claimed_record(current, lease)
+                    }
+                    _ => false,
+                }
+        });
+        let mut expected = current.stage_durable_transaction();
+        expected.reduce_cancel_superseded_sign(lease.clone());
+        let same_ledger_target = matches!(
+            (&expected.ledger_store, &staged.ledger_store),
+            (Some(expected_store), Some(staged_store))
+                if expected_store.same_publication_target(staged_store)
+        );
+        let exact_staged = expected.episode_authority == staged.episode_authority
+            && expected.active_context == staged.active_context
+            && expected.records == staged.records
+            && expected.key_index == staged.key_index
+            && expected.owner_index == staged.owner_index
+            && expected.ready_index == staged.ready_index
+            && expected.admission_waits == staged.admission_waits
+            && expected.active_lease == staged.active_lease
+            && expected.high_water == staged.high_water
+            && expected.next_lease == staged.next_lease
+            && expected.durable_records == staged.durable_records
+            && expected.capacity_geometry == staged.capacity_geometry
+            && expected.capacity_used == staged.capacity_used
+            && expected.capacity_generation == staged.capacity_generation
+            && expected.observed_generation == staged.observed_generation
+            && expected.producer_debts == staged.producer_debts
+            && expected.fault == staged.fault
+            && same_ledger_target
+            && staged.fault.is_none()
+            && staged.active_lease.is_none()
+            && staged
+                .records
+                .get(&prepared.address.ordinal)
+                .is_some_and(|record| {
+                    record.state
+                        == super::LifecycleState::Terminal(super::TerminalOutcome::Cancelled)
+                });
+        if !exact_current || !exact_staged {
+            return Err(RecoveredLifecycleSignCancellationPublicationError::Preflight(prepared));
+        }
+        match publish() {
+            Ok(value) => {
+                drop(
+                    self.entries
+                        .remove(&prepared.address)
+                        .expect("recovered Sign cancellation retained the exact carrier"),
+                );
+                Ok(value)
+            }
+            Err(error) => Err(
+                RecoveredLifecycleSignCancellationPublicationError::Publication(error, prepared),
+            ),
+        }
+    }
     /// Attest one exact ordinary Fetch or Store in the current Completion census.
     ///
     /// A row may already be Ready or may be prospectively woken by the exact

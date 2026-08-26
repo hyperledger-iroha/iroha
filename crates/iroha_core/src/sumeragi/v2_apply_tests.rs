@@ -372,6 +372,7 @@ pub(in crate::sumeragi) struct ProductionRecoveredDecisionApplyFixtureV1 {
     pub(in crate::sumeragi) state: Arc<State>,
     pub(in crate::sumeragi) kura: Arc<Kura>,
     pub(in crate::sumeragi) validator_keys: Vec<KeyPair>,
+    pub(in crate::sumeragi) genesis_authority: iroha_crypto::PublicKey,
     pub(in crate::sumeragi) directory: tempfile::TempDir,
 }
 
@@ -402,6 +403,11 @@ pub(in crate::sumeragi) fn production_recovered_decision_apply_fixture_v1()
     .expect("verify production lifecycle fixture height context");
     let state = Arc::clone(&fixture.state);
     let kura = Arc::clone(&fixture.kura);
+    let genesis_authority = fixture
+        .service
+        .genesis_account
+        .expect_single_signatory()
+        .clone();
     let ApplyFixture {
         manifest,
         service: apply_service,
@@ -420,6 +426,7 @@ pub(in crate::sumeragi) fn production_recovered_decision_apply_fixture_v1()
         state,
         kura,
         validator_keys,
+        genesis_authority,
         directory,
     }
 }

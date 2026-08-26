@@ -4595,6 +4595,29 @@ impl AuthenticatedRecoveredDurableCertifiedValidateV1 {
 }
 impl AuthenticatedRecoveredDurableStandaloneValidateV1 {
     fn is_exact(&self) -> bool {
+        let expected_sequence: &[u8] = match &self.candidate.replay_authority.source {
+            LifecycleReplaySourceV1::BodyPipeline(BodyPipelineReplaySourceV1 {
+                origin: BodyPipelineOriginV1::Proposal(_),
+                ..
+            }) => &[0, 1, 2],
+            LifecycleReplaySourceV1::BodyPipeline(BodyPipelineReplaySourceV1 {
+                origin: BodyPipelineOriginV1::Certified { .. },
+                ..
+            }) => &[1, 2],
+            LifecycleReplaySourceV1::BodyPipeline(BodyPipelineReplaySourceV1 {
+                origin: BodyPipelineOriginV1::LocalBody(_),
+                ..
+            }) => &[2],
+            LifecycleReplaySourceV1::BodyPipeline(BodyPipelineReplaySourceV1 {
+                origin: BodyPipelineOriginV1::RecoveredDecision { .. },
+                ..
+            })
+            | LifecycleReplaySourceV1::Wal(_)
+            | LifecycleReplaySourceV1::ConsensusBroadcast(_)
+            | LifecycleReplaySourceV1::Equivocation(_)
+            | LifecycleReplaySourceV1::InvalidCertifiedBody(_)
+            | LifecycleReplaySourceV1::CertifiedServeStorage(_) => &[],
+        };
         recovered_body_startup_candidate_is_exact(
             &self.candidate,
             self.carrier.address(),
@@ -4602,11 +4625,16 @@ impl AuthenticatedRecoveredDurableStandaloneValidateV1 {
             LifecycleWorkClass::Validate,
             LifecycleStageKind::ValidateBody,
         ) && self.carrier.validates(self.carrier.ready_digest())
-            && matches!(self.replay_steps.as_slice(), [_] | [_, _])
+            && self.replay_steps.len() == expected_sequence.len()
             && self
                 .replay_steps
                 .iter()
                 .all(|step| step.ordinal() == self.carrier.address().ordinal)
+            && self
+                .replay_steps
+                .iter()
+                .map(|step| step.order_key().1)
+                .eq(expected_sequence.iter().copied())
     }
 }
 fn recovered_body_startup_candidate_is_exact(

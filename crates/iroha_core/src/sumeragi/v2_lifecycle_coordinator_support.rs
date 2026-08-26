@@ -259,6 +259,11 @@ pub(crate) fn reviewed_v2_worker_source_for_test() -> &'static str {
                     1,
                 )
                 .replacen(
+                    "include!(\"v2_worker/autonomous_lane_output_reconstruction.rs\");\n",
+                    include_str!("v2_worker/autonomous_lane_output_reconstruction.rs"),
+                    1,
+                )
+                .replacen(
                     "include!(\"v2_worker_services.rs\");\n",
                     include_str!("v2_worker_services.rs"),
                     1,

@@ -31,6 +31,11 @@ pub(in crate::sumeragi) enum ProductionRecoveredLifecycleSignCompletionSelection
     VoteBroadcastAndSign(ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1),
     /// A WAL-ahead Proposal produced its Broadcast and adjacent Prepare Sign.
     ProposalBroadcastAndSign(ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1),
+    /// Certified progress superseded the exact old signer fence and its
+    /// claimed lifecycle row was durably cancelled.
+    Superseded,
+    /// Active serialized-runtime mutation debt retained the guarded completion.
+    Retry,
     /// The parked completion could not be classified without changing owner.
     RestartRequired,
 }
@@ -55,9 +60,17 @@ impl ProductionRecoveredLifecycleSignCompletionSelectionV1 {
                 ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::None
                     | ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::RestartRequired
             ),
+            Self::Superseded | Self::Retry => false,
             Self::RestartRequired => true,
         }
     }
+}
+
+enum ParkedRecoveredLifecycleSignCompletionClassV1 {
+    Settlement(crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1),
+    Superseded,
+    Retry,
+    RestartRequired,
 }
 
 /// Closed diagnostic for one lifecycle-selected Completion turn.
@@ -1153,6 +1166,18 @@ impl LaunchedProductionLifecycleV1 {
         runner: LifecycleCurrentRunnerTurn<'cursor>,
         lane_work: &mut V2LaneWorkAdapter,
     ) -> ProductionLifecycleCompletionPreGateV1<'cursor> {
+        self.drive_completion_pre_gate_with_applied_observer(runner, lane_work, |_| {})
+    }
+
+    fn drive_completion_pre_gate_with_applied_observer<'cursor, O>(
+        &mut self,
+        runner: LifecycleCurrentRunnerTurn<'cursor>,
+        lane_work: &mut V2LaneWorkAdapter,
+        mut observe_applied: O,
+    ) -> ProductionLifecycleCompletionPreGateV1<'cursor>
+    where
+        O: FnMut(crate::sumeragi::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1),
+    {
         if !self.runner_turn_matches(
             &runner,
             crate::sumeragi::v2_runner::LifecycleRunnerRankTarget::Completion,
@@ -1231,10 +1256,12 @@ impl LaunchedProductionLifecycleV1 {
                 return ProductionLifecycleCompletionPreGateV1::Selected(selected);
             }
             Ok(LifecycleCompletionTakeV1::Apply(completion)) => {
+                let dispatch_key = completion.result().dispatch_key();
                 let selected = match self
                     .settle_recovered_decision_apply_completion_owner(completion, lane_work)
                 {
                     Ok(ProductionLifecycleDecisionApplyCompletionV1::Applied) => {
+                        observe_applied(dispatch_key);
                         ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyApplied
                     }
                     Ok(ProductionLifecycleDecisionApplyCompletionV1::Deferred(deferred)) => {
@@ -1961,27 +1988,46 @@ impl LaunchedProductionLifecycleV1 {
     fn settle_parked_recovered_sign_completion(
         &mut self,
     ) -> ProductionRecoveredLifecycleSignCompletionSelectionV1 {
-        let Some(class) = self.classify_parked_recovered_sign_completion() else {
-            self.close_output_for_restart();
-            return ProductionRecoveredLifecycleSignCompletionSelectionV1::RestartRequired;
-        };
-        match class {
-            crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::Broadcast => {
+        match self.classify_parked_recovered_sign_completion() {
+            ParkedRecoveredLifecycleSignCompletionClassV1::Superseded => {
+                if self.settle_superseded_recovered_lifecycle_sign() {
+                    ProductionRecoveredLifecycleSignCompletionSelectionV1::Superseded
+                } else {
+                    self.close_output_for_restart();
+                    ProductionRecoveredLifecycleSignCompletionSelectionV1::RestartRequired
+                }
+            }
+            ParkedRecoveredLifecycleSignCompletionClassV1::Retry => {
+                ProductionRecoveredLifecycleSignCompletionSelectionV1::Retry
+            }
+            ParkedRecoveredLifecycleSignCompletionClassV1::RestartRequired => {
+                self.close_output_for_restart();
+                ProductionRecoveredLifecycleSignCompletionSelectionV1::RestartRequired
+            }
+            ParkedRecoveredLifecycleSignCompletionClassV1::Settlement(
+                crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::Broadcast,
+            ) => {
                 ProductionRecoveredLifecycleSignCompletionSelectionV1::Broadcast(
                     self.settle_recovered_lifecycle_sign_broadcast(),
                 )
             }
-            crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::ProposalPrepareWal => {
+            ParkedRecoveredLifecycleSignCompletionClassV1::Settlement(
+                crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::ProposalPrepareWal,
+            ) => {
                 ProductionRecoveredLifecycleSignCompletionSelectionV1::ProposalPrepareWal(
                     self.settle_recovered_lifecycle_proposal_prepare_wal(),
                 )
             }
-            crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::VoteBroadcastAndSign => {
+            ParkedRecoveredLifecycleSignCompletionClassV1::Settlement(
+                crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::VoteBroadcastAndSign,
+            ) => {
                 ProductionRecoveredLifecycleSignCompletionSelectionV1::VoteBroadcastAndSign(
                     self.settle_recovered_lifecycle_vote_broadcast_and_sign(),
                 )
             }
-            crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::ProposalBroadcastAndSign => {
+            ParkedRecoveredLifecycleSignCompletionClassV1::Settlement(
+                crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1::ProposalBroadcastAndSign,
+            ) => {
                 ProductionRecoveredLifecycleSignCompletionSelectionV1::ProposalBroadcastAndSign(
                     self.settle_recovered_lifecycle_proposal_broadcast_and_sign(),
                 )
@@ -1991,19 +2037,53 @@ impl LaunchedProductionLifecycleV1 {
 
     fn classify_parked_recovered_sign_completion(
         &mut self,
-    ) -> Option<crate::sumeragi::v2::RecoveredLifecycleSignAdapterSettlementFamilyV1> {
-        let completion = self
+    ) -> ParkedRecoveredLifecycleSignCompletionClassV1 {
+        let Some(completion) = self
             .pending_lifecycle_completion
-            .as_ref()?
-            .recovered_sign()?;
-        let authority = completion.project_adapter_completion_authority()?;
-        let preview = self
+            .as_ref()
+            .and_then(PendingLifecycleCompletionV1::recovered_sign)
+        else {
+            iroha_logger::error!("recovered Sign classifier lost its parked completion");
+            return ParkedRecoveredLifecycleSignCompletionClassV1::RestartRequired;
+        };
+        let Some(authority) = completion.project_adapter_completion_authority() else {
+            iroha_logger::error!(
+                ordinal = completion.dispatch_key().lifecycle_ordinal(),
+                "recovered Sign classifier rejected an inexact guarded worker result"
+            );
+            return ParkedRecoveredLifecycleSignCompletionClassV1::RestartRequired;
+        };
+        let preview = match self
             .executor
             .prepare_recovered_lifecycle_sign_completion(authority)
-            .ok()?;
-        let class = preview.settlement_family();
+        {
+            Ok(preview) => preview,
+            Err(crate::sumeragi::v2::AdapterError::RecoveredLifecycleSignCompletionSuperseded) => {
+                return ParkedRecoveredLifecycleSignCompletionClassV1::Superseded;
+            }
+            Err(crate::sumeragi::v2::AdapterError::RecoveredLifecycleSignCompletionRuntimeDebt) => {
+                return ParkedRecoveredLifecycleSignCompletionClassV1::Retry;
+            }
+            Err(error) => {
+                iroha_logger::error!(
+                    %error,
+                    ordinal = completion.dispatch_key().lifecycle_ordinal(),
+                    "recovered Sign adapter classification failed closed"
+                );
+                return ParkedRecoveredLifecycleSignCompletionClassV1::RestartRequired;
+            }
+        };
+        let class = preview
+            .settlement_family()
+            .map(ParkedRecoveredLifecycleSignCompletionClassV1::Settlement);
         drop(preview);
-        class
+        class.unwrap_or_else(|| {
+            iroha_logger::error!(
+                ordinal = completion.dispatch_key().lifecycle_ordinal(),
+                "recovered Sign adapter preview had no closed settlement family"
+            );
+            ParkedRecoveredLifecycleSignCompletionClassV1::RestartRequired
+        })
     }
 
     fn runner_turn_matches(
@@ -2092,6 +2172,20 @@ impl ActivatedProductionLifecycleV1 {
         lane_work: &mut V2LaneWorkAdapter,
     ) -> ProductionLifecycleCompletionPreGateV1<'cursor> {
         self.launched.drive_completion_pre_gate(runner, lane_work)
+    }
+
+    /// Classify Completion while observing only an acknowledged Apply terminal in tests.
+    pub(in crate::sumeragi) fn drive_completion_pre_gate_with_applied_observer<'cursor, O>(
+        &mut self,
+        runner: LifecycleCurrentRunnerTurn<'cursor>,
+        lane_work: &mut V2LaneWorkAdapter,
+        observe_applied: O,
+    ) -> ProductionLifecycleCompletionPreGateV1<'cursor>
+    where
+        O: FnMut(crate::sumeragi::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1),
+    {
+        self.launched
+            .drive_completion_pre_gate_with_applied_observer(runner, lane_work, observe_applied)
     }
 
     /// Consume a physically empty Completion cursor through fresh Ready dispatch.

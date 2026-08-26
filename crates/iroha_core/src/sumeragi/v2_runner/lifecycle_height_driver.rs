@@ -397,6 +397,10 @@ impl LifecycleProducerClaimDispositionV1 {
             )
             | (
                 Self::AwaitingCompletion,
+                Completion::RecoveredLifecycleSignCompletion(SignCompletion::Retry),
+            )
+            | (
+                Self::AwaitingCompletion,
                 Completion::RecoveredLifecycleSignCompletion(
                     SignCompletion::ProposalPrepareWal(
                         ProposalSettlement::Retry | ProposalSettlement::CapacityUnavailable,
@@ -415,6 +419,10 @@ impl LifecycleProducerClaimDispositionV1 {
                 Ok(Self::ApplyTerminalSettled)
             }
             (
+                Self::AwaitingCompletion,
+                Completion::RecoveredLifecycleSignCompletion(SignCompletion::Superseded),
+            )
+            | (
                 Self::AwaitingCompletion,
                 Completion::RecoveredLifecycleSignCompletion(SignCompletion::Broadcast(
                     SignSettlement::Applied,
@@ -514,6 +522,13 @@ impl LifecycleV2IngressDrainDispositionV1 {
             retry_before_producer: false,
             terminal_settlement_stops_runtime: false,
         }
+    }
+
+    /// Resume the exact production post-drain tail after a focused fixture
+    /// consumed one authenticated ordinary Ingress turn directly.
+    #[cfg(test)]
+    pub(in crate::sumeragi) const fn after_authenticated_ingress_for_test() -> Self {
+        Self::ready(LifecycleProducerClaimDispositionV1::initial())
     }
 
     const fn after_terminal_settlement(
@@ -616,8 +631,83 @@ pub(in crate::sumeragi) fn drain_lifecycle_v2_ingress(
     block_sync_request: &mut Option<HashOf<wire::CommitCertificateRequest>>,
     npos_vrf: &mut V2NposVrfLifecycle,
     limit: usize,
-    mut producer_claim: LifecycleProducerClaimDispositionV1,
+    producer_claim: LifecycleProducerClaimDispositionV1,
 ) -> Result<LifecycleV2IngressDrainDispositionV1, V2RunnerError> {
+    drain_lifecycle_v2_ingress_with_completion_observer(
+        activated,
+        runner,
+        receiver,
+        lane_work,
+        kura,
+        local_key,
+        block_sync_server,
+        block_sync,
+        block_sync_request,
+        npos_vrf,
+        limit,
+        producer_claim,
+        |_| {},
+    )
+}
+
+/// Drive the production ingress batch while exposing authenticated completion
+/// transitions to the bounded fresh-H1 regression.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(in crate::sumeragi) fn drain_lifecycle_v2_ingress_observing_completions_for_test<O>(
+    activated: &mut super::super::v2_lifecycle_coordinator::ActivatedProductionLifecycleV1,
+    runner: &mut ProductionLifecycleActiveRunnerBorrowV1,
+    receiver: &Arc<FairV2Ingress>,
+    lane_work: &mut V2LaneWorkAdapter,
+    kura: &Kura,
+    local_key: &KeyPair,
+    block_sync_server: &mut V2BlockSyncServer,
+    block_sync: &mut V2BlockSyncDiscovery,
+    block_sync_request: &mut Option<HashOf<wire::CommitCertificateRequest>>,
+    npos_vrf: &mut V2NposVrfLifecycle,
+    limit: usize,
+    producer_claim: LifecycleProducerClaimDispositionV1,
+    observe_applied: O,
+) -> Result<LifecycleV2IngressDrainDispositionV1, V2RunnerError>
+where
+    O: FnMut(super::super::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1),
+{
+    drain_lifecycle_v2_ingress_with_completion_observer(
+        activated,
+        runner,
+        receiver,
+        lane_work,
+        kura,
+        local_key,
+        block_sync_server,
+        block_sync,
+        block_sync_request,
+        npos_vrf,
+        limit,
+        producer_claim,
+        observe_applied,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn drain_lifecycle_v2_ingress_with_completion_observer<O>(
+    activated: &mut super::super::v2_lifecycle_coordinator::ActivatedProductionLifecycleV1,
+    runner: &mut ProductionLifecycleActiveRunnerBorrowV1,
+    receiver: &Arc<FairV2Ingress>,
+    lane_work: &mut V2LaneWorkAdapter,
+    kura: &Kura,
+    local_key: &KeyPair,
+    block_sync_server: &mut V2BlockSyncServer,
+    block_sync: &mut V2BlockSyncDiscovery,
+    block_sync_request: &mut Option<HashOf<wire::CommitCertificateRequest>>,
+    npos_vrf: &mut V2NposVrfLifecycle,
+    limit: usize,
+    mut producer_claim: LifecycleProducerClaimDispositionV1,
+    mut observe_applied: O,
+) -> Result<LifecycleV2IngressDrainDispositionV1, V2RunnerError>
+where
+    O: FnMut(super::super::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1),
+{
     if producer_claim.apply_terminal_settled() {
         // Make an expired lower direct-output row visible to the cold-output
         // order check before it can service a higher recovered Broadcast.
@@ -702,7 +792,17 @@ pub(in crate::sumeragi) fn drain_lifecycle_v2_ingress(
                     ProductionLifecycleCompletionPreGateV1 as PreGate,
                     ProductionLifecycleCompletionTurnV1 as CompletionTurn,
                 };
-                let selected = match activated.drive_completion_pre_gate(current_turn, lane_work) {
+                let mut applied_key = None;
+                let selected = match activated.drive_completion_pre_gate_with_applied_observer(
+                    current_turn,
+                    lane_work,
+                    |key| {
+                        assert!(
+                            applied_key.replace(key).is_none(),
+                            "one physical Completion turn cannot settle two Apply keys"
+                        );
+                    },
+                ) {
                     PreGate::Ordinary(ordinary_turn) => {
                         activated.with_runner_runtime(
                             runner,
@@ -768,6 +868,23 @@ pub(in crate::sumeragi) fn drain_lifecycle_v2_ingress(
                     producer_claim = producer_claim
                         .observe_completion(&selected)
                         .map_err(|error| producer_claim_transition_error(&output_guard, error))?;
+                    match (&selected, applied_key.take()) {
+                        (
+                            super::super::v2_lifecycle_coordinator::ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyApplied,
+                            Some(key),
+                        ) => observe_applied(key),
+                        (
+                            super::super::v2_lifecycle_coordinator::ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyApplied,
+                            None,
+                        )
+                        | (_, Some(_)) => {
+                            return Err(producer_claim_transition_error(
+                                &output_guard,
+                                LifecycleProducerClaimTransitionErrorV1::Completion,
+                            ));
+                        }
+                        (_, None) => {}
+                    }
                     if completion_selection_retries_before_runtime(&selected) {
                         // The exact move-only successor is parked ahead of
                         // physical FIFO classification. Retry Completion before
@@ -837,7 +954,7 @@ pub(in crate::sumeragi) fn drain_lifecycle_v2_ingress(
                     super::super::v2_lifecycle_coordinator::ProductionLifecycleIngressTurnV1::Ordinary(
                         ordinary,
                     ) => {
-                        let consumed = activated.consume_prepared_ordinary_ingress_turn(
+                        activated.consume_prepared_ordinary_ingress_turn(
                             runner,
                             ordinary,
                             lane_work,
@@ -847,14 +964,7 @@ pub(in crate::sumeragi) fn drain_lifecycle_v2_ingress(
                             block_sync,
                             block_sync_request,
                             npos_vrf,
-                        );
-                        if let Err(error) = consumed {
-                            iroha_logger::error!(
-                                %error,
-                                "Sumeragi v2 ordinary ingress consumption failed closed"
-                            );
-                            return Err(error);
-                        }
+                        )?;
                     }
                     super::super::v2_lifecycle_coordinator::ProductionLifecycleIngressTurnV1::Selected(
                         selected,

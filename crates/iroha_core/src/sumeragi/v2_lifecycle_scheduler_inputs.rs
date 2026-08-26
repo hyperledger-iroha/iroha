@@ -38,6 +38,7 @@ use crate::sumeragi::{
         RecoveredLifecycleSignCapacityCaptureErrorV1, RecoveredLifecycleSignCapacityCaptureV1,
     },
 };
+use iroha_data_model::block::consensus_v2 as wire;
 use std::collections::{BTreeMap, BTreeSet};
 /// Capability proving that raw planner rows are assembled only inside this
 /// production factory.
@@ -1503,6 +1504,11 @@ impl ProductionLifecycleOwnerV1 {
                 return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
             }
         };
+        let Some(validate_retry_key) = execution.validate_retry_key() else {
+            drop(execution);
+            self.rollback_ready_validate_publication(&lease);
+            return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+        };
         let preview = match executor.prepare_ready_durable_validate_adapter_preview(execution) {
             Ok(preview) => preview,
             Err(error) => {
@@ -1561,6 +1567,11 @@ impl ProductionLifecycleOwnerV1 {
                     );
                     return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
                 }
+                Self::release_ready_validate_retry_authority(
+                    executor,
+                    validate_retry_key,
+                    ordinal,
+                )?;
                 Ok(ProductionCompletionDispatchV1::ValidateNoSuccessor { ordinal })
             }
             Kind::ValidatedPersist => {
@@ -1597,6 +1608,11 @@ impl ProductionLifecycleOwnerV1 {
                     );
                     return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
                 }
+                Self::release_ready_validate_retry_authority(
+                    executor,
+                    validate_retry_key,
+                    ordinal,
+                )?;
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
                     child_ordinal,
@@ -1640,6 +1656,11 @@ impl ProductionLifecycleOwnerV1 {
                     );
                     return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
                 }
+                Self::release_ready_validate_retry_authority(
+                    executor,
+                    validate_retry_key,
+                    ordinal,
+                )?;
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
                     child_ordinal,
@@ -1699,12 +1720,28 @@ impl ProductionLifecycleOwnerV1 {
                         ProductionCompletionDispatchErrorV1::LiveApplyReconciliation(error),
                     );
                 }
+                Self::release_ready_validate_retry_authority(
+                    executor,
+                    validate_retry_key,
+                    ordinal,
+                )?;
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
                     child_ordinal,
                     child: LifecycleWorkClass::Apply,
                 })
             }
+        }
+    }
+    fn release_ready_validate_retry_authority(
+        executor: &mut V2EffectExecutor<SerializedV2Runtime>,
+        key: (wire::ConsensusRound, wire::BlockSubject),
+        lifecycle_ordinal: u128,
+    ) -> Result<(), ProductionCompletionDispatchErrorV1> {
+        match executor.release_validate_retry_lifecycle_ordinal(key, lifecycle_ordinal) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ProductionCompletionDispatchErrorV1::InvalidCarrier),
+            Err(error) => Err(ProductionCompletionDispatchErrorV1::LiveApplyReconciliation(error)),
         }
     }
     fn rollback_ready_validate_publication(&mut self, lease: &super::TurnLease) {
@@ -1846,6 +1883,21 @@ impl ProductionLifecycleOwnerV1 {
             }
         };
         let (tag, round, subject) = execution.adapter_preview_inputs();
+        let retry_marker = match executor
+            .prepare_published_lifecycle_validate_retry_marker(execution.durable_body_receipt())
+        {
+            Ok(marker) => marker,
+            Err(error) => {
+                iroha_logger::error!(
+                    ?error,
+                    ordinal,
+                    "lifecycle Store-to-Validate retry marker preflight failed"
+                );
+                drop(execution);
+                assert!(self.coordinator.rollback_unpublished_turn(&lease));
+                return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
+            }
+        };
         let adapter = match executor.prepare_durable_store_validate_adapter(
             tag,
             round,
@@ -1910,6 +1962,22 @@ impl ProductionLifecycleOwnerV1 {
                 return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
             }
         };
+        let retry_marker = match retry_marker.bind_validate_successor(
+            successor.validate_effect(),
+            successor.pending_effect_binding(),
+        ) {
+            Ok(marker) => marker,
+            Err(error) => {
+                iroha_logger::error!(
+                    %error,
+                    ordinal,
+                    "lifecycle Store-to-Validate retry marker sealing failed"
+                );
+                drop(successor);
+                assert!(self.coordinator.rollback_unpublished_turn(&lease));
+                return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
+            }
+        };
         let transition = match self.coordinator.prepare_sealed_store_validate_transition(
             &lease,
             &self.verified,
@@ -1947,6 +2015,7 @@ impl ProductionLifecycleOwnerV1 {
             return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
         }
         transition.commit_after_publication();
+        executor.commit_published_lifecycle_validate_retry_marker(retry_marker, child_ordinal);
         operation.complete();
         Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
             parent_ordinal: ordinal,

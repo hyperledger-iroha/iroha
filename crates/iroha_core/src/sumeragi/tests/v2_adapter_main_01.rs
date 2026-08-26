@@ -315,7 +315,7 @@ fn write_decision_startup_with_body_marker(
     );
     (startup, body_store)
 }
-fn lifecycle_owner_config() -> SumeragiV2Config {
+pub(in crate::sumeragi) fn lifecycle_owner_config() -> SumeragiV2Config {
     SumeragiV2Config {
         format_version: SUMERAGI_V2_CONFIG_FORMAT_VERSION,
         protocol_version: wire::PROTOCOL_VERSION,

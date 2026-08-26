@@ -1726,7 +1726,7 @@ impl RuntimeCandidateSemanticStatement {
     /// proposal rounds remain exact consensus coordinates. Only the ordinary,
     /// Prepare, then Commit authority lattice may change beneath the physical
     /// task owner.
-    fn body_stage_authority_relation_to(
+    pub(crate) fn body_stage_authority_relation_to(
         self,
         incoming: Self,
     ) -> Option<RuntimeFetchAuthorityRelation> {
@@ -14911,12 +14911,14 @@ impl SerializedV2Runtime<SumeragiV2Adapter> {
     ) -> Result<super::v2::PreparedRecoveredLifecycleSignAdapterCompletionV1<'_>, AdapterError>
     {
         // Queued ingress is inert; only active mutation debts exclude Completion.
-        if self.fail_closed
-            || self.pending_effect_ownership.is_some()
+        if self.fail_closed {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        if self.pending_effect_ownership.is_some()
             || self.last_scheduler_ownership.is_some()
             || !self.pending_leader_wire_terminals.is_empty()
         {
-            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+            return Err(AdapterError::RecoveredLifecycleSignCompletionRuntimeDebt);
         }
         self.driver
             .prepare_recovered_lifecycle_sign_completion(authority)

@@ -807,6 +807,10 @@ pub(in crate::sumeragi) struct CertifiedBodyPipelineColdReplayStepV1 {
 }
 #[derive(Clone, Debug)]
 enum CertifiedBodyPipelineColdReplayKindV1 {
+    Proposal {
+        message: wire::ConsensusMessageV2,
+        expected_fetch: AdapterEffect,
+    },
     BodyAvailable {
         tag: reducer::EventTag,
         manifest: wire::PayloadManifest,
@@ -820,13 +824,38 @@ enum CertifiedBodyPipelineColdReplayKindV1 {
 }
 impl CertifiedBodyPipelineColdReplayStepV1 {
     /// Stable cold-replay order. Standalone Proposal Validate recovery uses
-    /// both reducer inputs at one immutable lifecycle ordinal.
+    /// all three reducer inputs at one immutable lifecycle ordinal.
     pub(in crate::sumeragi) const fn order_key(&self) -> (u128, u8) {
         let sequence = match &self.kind {
-            CertifiedBodyPipelineColdReplayKindV1::BodyAvailable { .. } => 0,
-            CertifiedBodyPipelineColdReplayKindV1::BodyStored { .. } => 1,
+            CertifiedBodyPipelineColdReplayKindV1::Proposal { .. } => 0,
+            CertifiedBodyPipelineColdReplayKindV1::BodyAvailable { .. } => 1,
+            CertifiedBodyPipelineColdReplayKindV1::BodyStored { .. } => 2,
         };
         (self.ordinal, sequence)
+    }
+    /// Seal one already-authenticated ordinary Proposal and its exact Fetch.
+    ///
+    /// The retained envelope is verified once against the storage join's
+    /// frozen height context here and again by the freshly reopened adapter
+    /// immediately before replay. No caller-supplied authentication bit can
+    /// mint this step.
+    pub(in crate::sumeragi) fn authenticated_proposal(
+        ordinal: u128,
+        verified: &VerifiedHeightContext,
+        proposal: wire::Proposal,
+        expected_fetch: AdapterEffect,
+    ) -> Option<Self> {
+        let message =
+            wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(proposal));
+        verified.verify_consensus_message(&message).ok()?;
+        exact_cold_proposal_fetch(&message, &expected_fetch)?;
+        (ordinal != 0).then_some(Self {
+            ordinal,
+            kind: CertifiedBodyPipelineColdReplayKindV1::Proposal {
+                message,
+                expected_fetch,
+            },
+        })
     }
     /// Seal one terminal Fetch input and its exact live Store effect.
     pub(in crate::sumeragi) fn body_available(
@@ -894,6 +923,10 @@ impl CertifiedBodyPipelineColdReplayStepV1 {
     #[cfg(test)]
     fn is_structurally_exact_for_test(&self) -> bool {
         match &self.kind {
+            CertifiedBodyPipelineColdReplayKindV1::Proposal {
+                message,
+                expected_fetch,
+            } => exact_cold_proposal_fetch(message, expected_fetch).is_some(),
             CertifiedBodyPipelineColdReplayKindV1::BodyAvailable {
                 tag,
                 manifest,
@@ -924,6 +957,33 @@ impl CertifiedBodyPipelineColdReplayStepV1 {
             ),
         }
     }
+}
+
+fn exact_cold_proposal_fetch<'a>(
+    message: &'a wire::ConsensusMessageV2,
+    expected_fetch: &AdapterEffect,
+) -> Option<(reducer::EventTag, &'a wire::Proposal)> {
+    let wire::ConsensusMessageV2Payload::Proposal(proposal) = &message.payload else {
+        return None;
+    };
+    let AdapterEffect::FetchBody {
+        tag,
+        round,
+        subject,
+        manifest: Some(manifest),
+        certified_sources,
+        certificate: None,
+    } = expected_fetch
+    else {
+        return None;
+    };
+    (certified_sources.is_empty()
+        && *round == proposal.round
+        && *subject == proposal.subject
+        && manifest == &proposal.manifest
+        && tag.height() == round.height
+        && tag.view() >= round.view)
+        .then_some((*tag, proposal))
 }
 /// Move-only Kura- and recovery-bound lifecycle storage authority.
 ///
@@ -1383,6 +1443,38 @@ impl ProductionLifecycleAdapterStartupV1 {
         }
         for step in steps {
             match &step.kind {
+                CertifiedBodyPipelineColdReplayKindV1::Proposal {
+                    message,
+                    expected_fetch,
+                } => {
+                    let Some((tag, proposal)) = exact_cold_proposal_fetch(message, expected_fetch)
+                    else {
+                        return Err("certified body cold Proposal lost its exact Fetch");
+                    };
+                    if adapter.current_tag() != tag
+                        || adapter.wire_context.id() != proposal.round.context_id
+                    {
+                        return Err("certified body cold Proposal changed its exact context");
+                    }
+                    let authenticated = adapter.authenticate(message.clone()).map_err(
+                        |_| "certified body cold Proposal failed frozen-roster authentication",
+                    )?;
+                    let outcome = adapter
+                        .receive_authenticated(authenticated)
+                        .map_err(|_| "certified body cold Proposal replay failed")?;
+                    if outcome.disposition() != reducer::StepDisposition::Applied
+                        || outcome.deferred_admission_ordinal().is_some()
+                        || outcome.producer_handoff().is_some()
+                    {
+                        return Err(
+                            "certified body cold Proposal replay retained deferred ownership",
+                        );
+                    }
+                    let emitted = outcome.into_effects();
+                    if emitted.as_slice() != core::slice::from_ref(expected_fetch) {
+                        return Err("certified body cold Proposal emitted a foreign Fetch");
+                    }
+                }
                 CertifiedBodyPipelineColdReplayKindV1::BodyAvailable {
                     tag,
                     manifest,
@@ -9269,6 +9361,14 @@ pub(crate) enum AdapterError {
     /// request, signature, Proposal payload, reducer fence, or closed successor shape.
     #[error("Sumeragi v2 recovered Sign completion violated its closed contract")]
     RecoveredLifecycleSignCompletionMismatch,
+    /// A valid lifecycle-owned recovered Sign completion belongs to an exact
+    /// signer fence which authenticated certified progress has superseded.
+    #[error("Sumeragi v2 recovered Sign completion was superseded by certified progress")]
+    RecoveredLifecycleSignCompletionSuperseded,
+    /// Active serialized-runtime mutation debt temporarily excludes recovered
+    /// Sign completion preview without invalidating its guarded owner.
+    #[error("Sumeragi v2 recovered Sign completion is blocked by transient runtime debt")]
+    RecoveredLifecycleSignCompletionRuntimeDebt,
     /// The residual ResumeAfterReplay inventory was not one supported exact effect.
     #[error("Sumeragi v2 recovered startup effect inventory is inconsistent")]
     RecoveredStartupEffectMismatch,
@@ -13954,12 +14054,7 @@ impl SumeragiV2Adapter {
         self.ensure_ingress()?;
         let (dispatch_key, tag, request, signature, outbound_payload) =
             authority.consume_for_adapter(RecoveredLifecycleSignAdapterCompletionPermitV1::new());
-        // Busy-deferred lanes are inert until this exact signature fence clears;
-        // the prepared completion neither consumes nor reorders their owners.
-        if !dispatch_key.matches_height_context(&self.wire_context)
-            || self.current_tag() != tag
-            || self.pending_persistence_id.is_some()
-        {
+        if !dispatch_key.matches_height_context(&self.wire_context) {
             return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
         }
         let signer = match &request {
@@ -13992,11 +14087,26 @@ impl SumeragiV2Adapter {
         {
             return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
         }
+        // Certified TC/CommitQC ingress may legally bypass a signature fence.
+        // Authenticate the completed worker output first, then distinguish its
+        // old exact fence from corruption. This prevents an arbitrary stale or
+        // forged completion from claiming the supersession retirement path.
+        let superseded = self.recovered_lifecycle_sign_is_certifiably_superseded(tag);
+        if self.current_tag() != tag || self.pending_persistence_id.is_some() {
+            return Err(if superseded {
+                AdapterError::RecoveredLifecycleSignCompletionSuperseded
+            } else {
+                AdapterError::RecoveredLifecycleSignCompletionMismatch
+            });
+        }
         let mut next_registry = self.registry.clone();
-        let awaiting = self
-            .reducer
-            .awaiting_signature()
-            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let Some(awaiting) = self.reducer.awaiting_signature() else {
+            return Err(if superseded {
+                AdapterError::RecoveredLifecycleSignCompletionSuperseded
+            } else {
+                AdapterError::RecoveredLifecycleSignCompletionMismatch
+            });
+        };
         let awaiting_request = match awaiting {
             reducer::SignableMessage::Proposal(proposal) => SignRequest::Proposal(
                 next_registry.unsigned_proposal_to_wire(proposal, self.aggregator.as_ref())?,
@@ -14009,7 +14119,11 @@ impl SumeragiV2Adapter {
             ),
         };
         if awaiting_request != request {
-            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+            return Err(if superseded {
+                AdapterError::RecoveredLifecycleSignCompletionSuperseded
+            } else {
+                AdapterError::RecoveredLifecycleSignCompletionMismatch
+            });
         }
         let event = reducer::Event::Signed {
             tag,
@@ -14175,6 +14289,24 @@ impl SumeragiV2Adapter {
             next_fence_generation,
             dispatch_key,
         })
+    }
+    /// Return whether authenticated safety progress has retired an older exact
+    /// recovered Sign fence at this height.
+    fn recovered_lifecycle_sign_is_certifiably_superseded(
+        &self,
+        completed_tag: reducer::EventTag,
+    ) -> bool {
+        self.current_tag().strictly_advances(completed_tag)
+            || self.reducer.durable_state().decision().is_some()
+            || matches!(
+                self.reducer.pending_persistence_record(),
+                Some(
+                    reducer::WalRecord::ObservePrepare(_)
+                        | reducer::WalRecord::LockAndCommit { .. }
+                        | reducer::WalRecord::InstallTimeout(_)
+                        | reducer::WalRecord::Decision(_)
+                )
+            )
     }
     /// Acknowledge successful application of the exact tagged decision.
     ///
@@ -18398,3 +18530,5 @@ mod tests {
     include!("tests/v2_adapter_main_03.rs");
     include!("tests/v2_adapter_main_04.rs");
 }
+#[cfg(test)]
+pub(in crate::sumeragi) use tests::lifecycle_owner_config;

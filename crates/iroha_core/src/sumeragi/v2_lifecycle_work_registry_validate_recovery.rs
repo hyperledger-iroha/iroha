@@ -2249,6 +2249,16 @@ impl<'adapter> PreparedCertifiedFetchStoreSuccessor<'_, 'adapter> {
     }
 }
 impl<'adapter> PreparedDurableStoreValidateSuccessor<'_, 'adapter> {
+    /// Borrow the exact Validate effect emitted by the direct adapter preview.
+    pub(super) const fn validate_effect(&self) -> &AdapterEffect {
+        &self.validate_effect
+    }
+
+    /// Borrow the ordinal-free pending binding projected from the Store row.
+    pub(super) const fn pending_effect_binding(&self) -> &PendingRuntimeEffectBinding {
+        &self.validate_pending
+    }
+
     /// Project the exact Validate candidate while retaining its Store registry cut.
     ///
     /// The candidate is derived only from the Store-projected pending binding,
@@ -2384,6 +2394,18 @@ impl<'registry> PreparedReadyDurableValidateExecution<'registry> {
             return None;
         };
         completion.validates(work.digest).then_some(completion)
+    }
+    /// Return the exact body key retained by this closed Ready Validate row.
+    pub(super) fn validate_retry_key(
+        &self,
+    ) -> Option<(wire::ConsensusRound, wire::BlockSubject)> {
+        let completion = self.completion()?;
+        let AdapterEffect::ValidateBody { round, subject, .. } = &completion.incumbent.effect else {
+            return None;
+        };
+        (completion.incumbent.durable_receipt.round() == *round
+            && completion.incumbent.durable_receipt.subject() == *subject)
+            .then_some((*round, *subject))
     }
     /// Return only the closed reducer-level outcome discriminator.
     pub(crate) const fn outcome_kind(&self) -> ReadyDurableValidateOutcomeKind {

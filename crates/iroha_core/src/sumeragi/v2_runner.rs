@@ -1831,6 +1831,7 @@ fn advance_executor(
     }
     Ok(false)
 }
+
 fn recovered_lifecycle_output_requires_yield(
     settlement: super::v2_lifecycle_coordinator::RecoveredLifecycleOutputSettlementV1,
 ) -> bool {

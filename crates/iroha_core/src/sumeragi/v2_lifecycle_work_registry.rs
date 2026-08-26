@@ -972,6 +972,15 @@ impl LifecycleDecisionApplyDispatchKeyV1 {
     pub(in crate::sumeragi) const fn lineage(self) -> LifecycleDecisionApplyLineageV1 {
         self.lineage
     }
+    /// Substitute only the lineage discriminator for non-substitution tests.
+    #[cfg(test)]
+    pub(in crate::sumeragi) const fn with_lineage_for_test(
+        mut self,
+        lineage: LifecycleDecisionApplyLineageV1,
+    ) -> Self {
+        self.lineage = lineage;
+        self
+    }
     /// Recheck the exact wire height context owning this queue position.
     pub(in crate::sumeragi) fn matches_height_context(self, context: &wire::HeightContext) -> bool {
         let mut context_id = [0_u8; 32];
@@ -2907,6 +2916,29 @@ pub(in crate::sumeragi) struct PreparedRecoveredLifecycleSignDispatch<'registry>
     task: Option<crate::sumeragi::v2_worker::RecoveredLifecycleSignTaskV1>,
     key: RecoveredLifecycleSignDispatchKeyV1,
 }
+/// Exact claimed Sign carrier authorized for durable supersession retirement.
+///
+/// This detached token retains no mutable registry borrow. Publication
+/// revalidates the same carrier and dispatch identity immediately before the
+/// terminal LedgerV1 fsync.
+#[must_use = "superseded recovered Sign has not reached its durable terminal"]
+pub(super) struct PreparedRecoveredLifecycleSignCancellationV1 {
+    address: ConcreteWorkAddress,
+    digest: LifecycleDigest,
+    dispatch_key: RecoveredLifecycleSignDispatchKeyV1,
+    _linearity: RecoveredLifecycleSignCancellationLinearityV1,
+}
+struct RecoveredLifecycleSignCancellationLinearityV1;
+impl Drop for RecoveredLifecycleSignCancellationLinearityV1 {
+    fn drop(&mut self) {}
+}
+/// Failure from the recovered Sign carrier-before-Ledger cancellation cut.
+pub(super) enum RecoveredLifecycleSignCancellationPublicationError<E> {
+    /// Current or staged coordinator/registry state failed exact preflight.
+    Preflight(PreparedRecoveredLifecycleSignCancellationV1),
+    /// LedgerV1 publication failed while the incumbent carrier stayed installed.
+    Publication(E, PreparedRecoveredLifecycleSignCancellationV1),
+}
 impl PreparedRecoveredLifecycleSignDispatch<'_> {
     /// Return the immutable queue key without releasing Sign material.
     pub(in crate::sumeragi) const fn dispatch_key(&self) -> RecoveredLifecycleSignDispatchKeyV1 {
@@ -3466,6 +3498,38 @@ enum ConcreteLifecycleWorkKind {
     DurableCertifiedServe(DurableCertifiedServeWork),
     DurableProducerTurn(DurableProducerTurnWork),
 }
+
+impl ConcreteLifecycleWorkRegistry {
+    /// Borrow every exact durable Validate row whose executable lifecycle
+    /// owner was already published before process restart.
+    pub(super) fn recovered_published_validate_retry_markers(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &AdapterEffect,
+            &PendingRuntimeEffectBinding,
+            &DurableBodyReceipt,
+            u128,
+        ),
+    > {
+        self.entries.iter().filter_map(|(address, work)| {
+            let validate = match &work.kind {
+                ConcreteLifecycleWorkKind::DurableValidateBody(validate) => validate,
+                ConcreteLifecycleWorkKind::DurableValidateCompletion(completion) => {
+                    &completion.incumbent
+                }
+                _ => return None,
+            };
+            work.validate_exact().then_some((
+                &validate.effect,
+                &validate.pending,
+                &validate.durable_receipt,
+                address.ordinal,
+            ))
+        })
+    }
+}
+
 /// One move-only concrete effect paired with its sealed pending authority.
 #[derive(Debug)]
 #[must_use = "dropping concrete lifecycle work abandons its exact physical owner"]

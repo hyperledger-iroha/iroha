@@ -173,6 +173,30 @@ region|replay|replay_authority|begin|-|end|-
 required|replay|WalReplayActionV1::FetchDecision|missing exact Decision Fetch replay source: WalReplayActionV1::FetchDecision
 required|replay|certified_sources[..index].contains(source)|missing exact Decision Fetch replay source: certified_sources[..index].contains(source)
 end
+case|ordinary_proposal_cold_replay_is_cryptographic_ordered_and_owner_free
+region|step|adapter|after|impl CertifiedBodyPipelineColdReplayStepV1 {|before|/// Move-only Kura- and recovery-bound lifecycle storage authority.
+region|replay|adapter|at|pub(in crate::sumeragi) fn replay_certified_body_pipeline(|before|/// Compare the sealed adapter startup with one exact verified owner.
+region|census|replay_authority|at|pub(in crate::sumeragi::v2_lifecycle_coordinator) fn authenticate_recovered_durable_standalone_validate<|before|impl CertifiedStoreReplayEvidenceV1 {
+region|shape|replay_authority|after|impl AuthenticatedRecoveredDurableStandaloneValidateV1 {|before|fn recovered_body_startup_candidate_is_exact(
+region|startup|ledger|at|fn open_owner_with_authority(|before|#[cfg(test)]
+    fn open_owner_for_test(
+required|step|pub(in crate::sumeragi) fn authenticated_proposal(|the sealed Proposal replay constructor disappeared
+required|step|verified.verify_consensus_message(&message).ok()?|the storage-census mint stopped authenticating the retained Proposal
+required|step|exact_cold_proposal_fetch(&message, &expected_fetch)?|the Proposal mint stopped binding its exact ordinary Fetch
+order|step|3|CertifiedBodyPipelineColdReplayKindV1::Proposal { .. } => 0|CertifiedBodyPipelineColdReplayKindV1::BodyAvailable { .. } => 1|CertifiedBodyPipelineColdReplayKindV1::BodyStored { .. } => 2|cold Proposal, body availability, and durable body replay must retain exact same-ordinal order
+required|replay|adapter.current_tag() != tag|cold Proposal replay stopped binding the reopened reducer tag
+required|replay|adapter.wire_context.id() != proposal.round.context_id|cold Proposal replay stopped binding the reopened height context
+order|replay|6|exact_cold_proposal_fetch(message, expected_fetch)|adapter.authenticate(message.clone())|.receive_authenticated(authenticated)|outcome.disposition() != reducer::StepDisposition::Applied|outcome.deferred_admission_ordinal().is_some()|outcome.producer_handoff().is_some()|cold Proposal structure, cryptography, ingress, application, deferred occurrence, and producer handoff must be checked in order
+required|replay|emitted.as_slice() != core::slice::from_ref(expected_fetch)|cold Proposal replay stopped requiring one exact ordinary Fetch
+required|census|remote_proposal_fetch_effect(&source.source)|standalone recovery stopped deriving the ordinary Fetch from its verified Proposal source
+required|census|CertifiedBodyPipelineColdReplayStepV1::authenticated_proposal(|standalone recovery stopped using the sole sealed Proposal mint
+count|census|CertifiedBodyPipelineColdReplayStepV1::authenticated_proposal(|1|standalone recovery must have one Proposal replay mint
+required|shape|origin: BodyPipelineOriginV1::Proposal(_)|standalone Proposal recovery lost its origin-specific replay shape
+required|shape|=> &[0, 1, 2]|standalone Proposal recovery lost the exact three-step sequence
+required|shape|.map(|step| step.order_key().1)|standalone recovery stopped comparing each sealed replay sequence
+order|startup|4|census.into_startup(&ledger, &verified)|.replay_adapter_startup(adapter_startup)|body_pipeline.preflights_empty_registry(registry.registry_mut())|.install_into_empty_registry(registry.registry_mut())|authenticated census, adapter replay, empty-registry preflight, and concrete installation must remain ordered
+forbidden|replay|AuthenticatedConsensusMessage::for_test|production cold Proposal replay must not mint test authentication
+end
 case|recovered_broadcast_and_sign_projection_remains_affine_and_phase_body_bound
 region|combined_authority|adapter|after|struct RecoveredLifecycleSignBroadcastAndSignAuthorityV1|before|/// WAL- and Ledger-authenticated input
 forbidden|combined_authority|pub fn broadcast|combined recovered authority exposed pub fn broadcast
@@ -1045,6 +1069,16 @@ region|callers|concrete_admission|begin|-|before|\n#[cfg(test)]\nmod tests {
 region|callers|effects|begin|-|before|\n#[cfg(test)]\nmod tests {
 region|callers|worker|begin|-|end|-
 region|callers|runner|begin|-|end|-
+region|scheduler|scheduler_inputs|begin|-|end|-
+region|store_validate|scheduler_inputs|at|fn publish_durable_store_validate(|before|/// Authenticate, rank, and dispatch one complete lifecycle Ready census.
+region|ready_no_successor|scheduler_inputs|at|Kind::ValidatedInactive|before|Kind::ValidatedPersist => {
+region|ready_sign|scheduler_inputs|at|Kind::ValidatedPersist => {|before|Kind::RejectedReport => {
+region|ready_report|scheduler_inputs|at|Kind::RejectedReport => {|before|Kind::ValidatedApply => {
+region|ready_apply|scheduler_inputs|at|Kind::ValidatedApply => {|before|fn release_ready_validate_retry_authority(
+region|cold_registry|registry|at|pub(super) fn recovered_published_validate_retry_markers(|before|/// One move-only concrete effect paired with its sealed pending authority.
+region|launch|launch|at|for (effect, pending, durable_receipt, lifecycle_ordinal) in self|before|#[cfg(test)]
+region|autonomous_hint|worker|at|fn autonomous_payload_matches_canonical_carrier(|before|fn autonomous_lane_output_has_exact_retirement_source(
+region|autonomous_handoff|worker|at|fn autonomous_lane_output_has_durable_reconstruction_source(|before|fn payload_chunk_output_has_applied_height_authority(
 required|token|PreparedRemoteProposalStoreReplayPreAdmission|remote Proposal replay token omitted {required}
 required|token|PreparedRemoteProposalStoredReplayPreAdmission|remote Proposal replay token omitted {required}
 required|token|PreparedRemoteProposalValidateReplayPreAdmission|remote Proposal replay token omitted {required}
@@ -1099,10 +1133,47 @@ required|callers|fn exactly_authenticates_fetch_rediscovery(&self, effect: &Adap
 required|callers|stage.exactly_authenticates_fetch_rediscovery(&exact_effect)|ordinary Proposal Fetch rediscovery stopped proving its retained signed origin
 required|callers|ordinary Proposal Fetch replay lost its exact in-flight task|Fetch-stage rediscovery stopped proving the original work ID remains live
 required|callers|ordinary Proposal Fetch rediscovery observed a transient Store admission|Fetch rediscovery stopped rejecting the transient Store-admission cut
+required|callers|fn payload_chunk_reconstruction_task|certificate-backed payload chunks lost their typed replay-owner gate
+required|callers|if task.certified_request.is_none()|ordinary payload chunks stopped retaining their existing reconstruction path
+required|callers|Some(RemoteProposalReplayStageV1::Fetch {|certificate-backed payload chunks stopped requiring the exact retained Fetch stage
+required|callers|*replay_work_id == work_id|certificate-backed payload chunks accepted a foreign retained Fetch work ID
+required|callers|Some(_) => Err(self.fail_closed_transport(|certificate-backed payload chunks stopped failing closed on a foreign retained stage
+required|callers|Err(EffectTransportError::WrongFetchKind)|certificate-only Fetch without replay ownership incorrectly regained generic chunk reconstruction
+count|callers|self.payload_chunk_reconstruction_task(work_id, services)?|1|payload chunk admission must cross the certificate-aware reconstruction gate exactly once
 required|callers|durable_validate_retry_seals_are_finalization_inert(|executor rollover stopped proving every surviving Validate retry seal belongs to the exact decided body
+required|callers|seal.lifecycle_ordinal().is_none()|executor rollover accepted a still-live Validate retry authority as an inert tombstone
+required|callers|!marker.owns_live_lifecycle_row()|executor rollover accepted a still-live direct Validate marker as inert
 required|callers|.chain(self.durable_validate_retry_seals.keys())|protected-lock retirement omitted inert Validate retry seals from its exact body census
-required|callers|.retain(\pkey, _\p !drain_decision_body && *key == decision_body)|Decision cleanup stopped retaining only the exact live decision-body Validate retry seal
-required|callers|.retain(\pkey, _\p Some(*key) == protected_body)|EnterView cleanup stopped retaining only the exact protected-body Validate retry seal
+required|callers|seal.lifecycle_ordinal().is_some()|cleanup stopped preserving exact still-live Validate retry authority
+required|callers|marker.owns_live_lifecycle_row()|cleanup stopped preserving exact still-live direct Validate authority
+required|callers|!drain_decision_body && *key == decision_body|Decision cleanup stopped retaining the selected inert Validate retry tombstone
+required|callers|Some(*key) == protected_body|EnterView cleanup stopped retaining the protected inert Validate retry tombstone
+required|callers|fn release_validate_retry_lifecycle_ordinal(|executor omitted exact post-publication Validate authority release
+required|callers|.release_lifecycle_ordinal(lifecycle_ordinal)|Validate authority release stopped checking its exact logical row
+required|callers|fn bind_validate_retry_lifecycle_ordinal(|committed generic Validate admission stopped binding its exact logical row
+count|callers|self.bind_validate_retry_lifecycle_ordinal(key, ordinal)|2|both admitted and direct-published Validate authorities must bind their exact logical row
+count|callers|.release_lifecycle_ordinal(lifecycle_ordinal)|2|both retry-seal and published-marker authorities must release only their exact logical row
+required|callers|commit_published_lifecycle_validate_retry_marker(|direct Store-to-Validate publication stopped binding its exact logical child row
+count|scheduler|Self::release_ready_validate_retry_authority(|4|each durable Ready Validate success branch must release the exact parent retry authority once
+required|scheduler|release_validate_retry_lifecycle_ordinal(key, lifecycle_ordinal)|Ready Validate release stopped binding the closed body key and lifecycle row
+count|scheduler|executor.commit_published_lifecycle_validate_retry_marker(retry_marker, child_ordinal)|1|direct Store-to-Validate publication must bind exactly one retry marker to its committed child row
+order|store_validate|5|prepare_published_lifecycle_validate_retry_marker(|bind_validate_successor(|persist_exact_successor()|transition.commit_after_publication()|executor.commit_published_lifecycle_validate_retry_marker(|direct Store-to-Validate retry authority must be preflighted and bound before Ledger publication, then committed only after the exact successor is durable
+order|ready_no_successor|2|transition.persist_and_publish()|Self::release_ready_validate_retry_authority(|no-successor Validate resolution must publish durably before releasing retry authority
+order|ready_sign|2|transition.persist_and_publish()|Self::release_ready_validate_retry_authority(|Validate-to-Sign must publish durably before releasing retry authority
+order|ready_report|2|transition.persist_and_publish()|Self::release_ready_validate_retry_authority(|Validate-to-report must publish durably before releasing retry authority
+order|ready_apply|3|transition.persist_and_publish()|executor.reconcile_live_lifecycle_decision_apply(|Self::release_ready_validate_retry_authority(|Validate-to-Apply must publish and reconcile its exact live owner before releasing parent retry authority
+required|cold_registry|ConcreteLifecycleWorkKind::DurableValidateCompletion(completion)|cold recovery omitted a worker-completed Ready Validate row from retry authority restoration
+required|cold_registry|&completion.incumbent|cold completion recovery stopped deriving retry authority from its exact retained Validate parent
+required|cold_registry|ConcreteLifecycleWorkKind::DurableValidateBody(validate)|cold recovery omitted an unexecuted durable Validate row from retry authority restoration
+required|cold_registry|work.validate_exact().then_some(|cold Validate retry restoration stopped authenticating the concrete registry carrier
+required|cold_registry|address.ordinal|cold Validate retry restoration stopped binding the exact lifecycle row
+order|cold_registry|5|ConcreteLifecycleWorkKind::DurableValidateBody(validate)|ConcreteLifecycleWorkKind::DurableValidateCompletion(completion)|&completion.incumbent|work.validate_exact().then_some(|address.ordinal|cold Validate retry restoration must classify the exact carrier before binding its authenticated lifecycle row
+order|launch|2|install_recovered_published_lifecycle_validate_retry_marker(|ProductionV2Services::start_with_apply_service(|launch must restore every exact cold Validate retry authority before starting services or clocks
+required|autonomous_hint|if candidate == canonical|autonomous payload comparison stopped accepting exact canonical equality
+required|autonomous_hint|candidate.origin_proposal.payload_block_hint.is_none()|autonomous payload comparison accepted replacement of an existing or conflicting advisory hint
+required|autonomous_hint|.attach_global_hint_exact(hint, network_id, epoch)|autonomous payload comparison stopped authenticating the one-way advisory-hint promotion
+required|autonomous_hint|.is_ok_and(\panchored\p anchored == *canonical)|autonomous payload comparison accepted non-advisory carrier drift
+count|autonomous_handoff|autonomous_payload_matches_canonical_carrier(|2|both pending and durable autonomous payload comparisons must use the authenticated one-way hint relation
 end
 case|invalid_body_replay_pre_admission_is_closed_exact_and_lifecycle_owned
 region|production|registry|begin|-|before|\n#[cfg(test)]\nmod tests {
@@ -2376,7 +2447,7 @@ required|commit|DurableRecoveredLifecycleSignedBroadcastWork|combined commit omi
 required|commit|DurableRecoveredLifecycleNextWalVoteSignWork|combined commit omitted DurableRecoveredLifecycleNextWalVoteSignWork
 required|commit|dispatch_key: None|combined commit omitted dispatch_key: None
 forbidden|commit|pub(super) fn into_|combined commit exposed a public consuming parts surface
-count|sign_dispatch|DurableRecoveredLifecycleNextWalVoteSign|2|recovered Sign attestation must retain exactly two next-WAL Vote Sign references
+count|sign_dispatch|DurableRecoveredLifecycleNextWalVoteSign|4|recovered Sign attestation, dispatch, and cancellation must retain exactly four next-WAL Vote Sign references
 required|sign_dispatch|PreparedRecoveredLifecycleSignCarrier::NextWalVote|recovered Sign attestation lost its next-WAL Vote carrier
 required|sign_dispatch|.project_task(identity)|recovered Sign attestation lost its typed task projection
 end

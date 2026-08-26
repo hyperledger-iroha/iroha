@@ -1,4 +1,6 @@
 //! Sealed production launch from recovered lifecycle ownership into live I/O.
+#[cfg(test)]
+use crate::sumeragi::v2::AdapterEffect;
 use crate::sumeragi::v2_lifecycle_coordinator::ReadyValidateSuccessorV1;
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
@@ -53,7 +55,10 @@ use super::{
     ProductionRecoveredLifecycleSignedBroadcastRefanoutV1,
     RegisteredLifecycleValidateSidecarWaitV1,
     ingress_position::{FairIngressTurnContextCut, FairIngressTurnCut},
-    work_registry::LifecycleDecisionApplyTerminalPublicationErrorV1,
+    work_registry::{
+        LifecycleDecisionApplyTerminalPublicationErrorV1,
+        RecoveredLifecycleSignCancellationPublicationError,
+    },
 };
 use crate::sumeragi::v2_runner::LifecycleCurrentRunnerTurn;
 #[cfg(test)]
@@ -851,6 +856,99 @@ impl LaunchedProductionLifecycleV1 {
         self.pending_lifecycle_completion =
             Some(PendingLifecycleCompletionV1::RecoveredSign(completion));
         Ok(true)
+    }
+    /// Durably cancel one authenticated recovered Sign whose reducer fence was
+    /// superseded by certified progress.
+    ///
+    /// The current adapter state is already the certified successor and is not
+    /// rewound. This transaction terminalizes only the exact claimed Sign row,
+    /// removes its concrete carrier after LedgerV1 fsync, and then acknowledges
+    /// the dedicated worker completion.
+    fn settle_superseded_recovered_lifecycle_sign(&mut self) -> bool {
+        let Self {
+            owner,
+            services,
+            pending_lifecycle_completion,
+            ..
+        } = self;
+        let Some(completion) =
+            PendingLifecycleCompletionV1::take_recovered_sign(pending_lifecycle_completion)
+        else {
+            iroha_logger::error!(
+                "superseded recovered Sign cancellation lost its parked completion"
+            );
+            return false;
+        };
+        macro_rules! restart {
+            ($reason:literal) => {{
+                iroha_logger::error!($reason);
+                owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+                services
+                    .lifecycle_output_guard()
+                    .close_admission_for_restart();
+                drop(completion);
+                return false;
+            }};
+        }
+        if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
+            restart!("superseded recovered Sign cancellation lost its durable owner");
+        }
+        let Some(lease) = owner.coordinator.active_lease.clone() else {
+            restart!("superseded recovered Sign cancellation lost its active lease");
+        };
+        let key = completion.dispatch_key();
+        let Some(cancellation) = owner
+            .registry
+            .registry()
+            .prepare_recovered_lifecycle_sign_cancellation(&owner.coordinator, &lease, key)
+        else {
+            restart!("superseded recovered Sign cancellation carrier preflight failed");
+        };
+        let mut staged = owner.coordinator.stage_durable_transaction();
+        staged.reduce_cancel_superseded_sign(lease.clone());
+        if staged.fault.is_some() {
+            drop(cancellation);
+            restart!("superseded recovered Sign cancellation staging failed");
+        }
+        let output_guard = services.lifecycle_output_guard();
+        let Some(operation) = output_guard.begin_fail_stop_operation() else {
+            drop(cancellation);
+            restart!("superseded recovered Sign cancellation found output closed");
+        };
+        let published = owner
+            .registry
+            .registry_mut()
+            .publish_recovered_lifecycle_sign_cancellation(
+                cancellation,
+                &owner.coordinator,
+                &staged,
+                &lease,
+                || owner.coordinator.persist_exact_staged_successor(&staged),
+            );
+        match published {
+            Ok(()) => {}
+            Err(RecoveredLifecycleSignCancellationPublicationError::Preflight(cancellation)) => {
+                drop(cancellation);
+                drop(operation);
+                restart!("superseded recovered Sign cancellation changed before publication");
+            }
+            Err(RecoveredLifecycleSignCancellationPublicationError::Publication(
+                error,
+                cancellation,
+            )) => {
+                iroha_logger::error!(
+                    %error,
+                    "superseded recovered Sign cancellation LedgerV1 publication failed"
+                );
+                drop(cancellation);
+                drop(operation);
+                restart!("superseded recovered Sign cancellation failed closed");
+            }
+        }
+        owner.coordinator = staged;
+        completion.acknowledge_after_publication();
+        operation.complete();
+        true
     }
     /// Preflight the parked Sign's exact adapter successor.
     ///
@@ -1908,6 +2006,43 @@ impl ProductionLifecycleOwnerV1 {
 }
 
 impl LaunchedProductionLifecycleV1 {
+    /// Reauthenticate the inert published-Validate retry marker retained by
+    /// this launched stack without exposing mutable executor ownership.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn published_lifecycle_validate_retry_ordinal_for_test(
+        &self,
+        effect: &AdapterEffect,
+        statement: crate::sumeragi::v2_runtime::RuntimeCandidateSemanticStatement,
+        durable_receipt: &crate::sumeragi::v2_body_store::DurableBodyReceipt,
+    ) -> Option<Option<u128>> {
+        self.executor
+            .published_lifecycle_validate_retry_ordinal_for_test(effect, statement, durable_receipt)
+    }
+
+    /// Snapshot the complete logical/physical pipeline which a published
+    /// Validate retry must leave unchanged.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn published_validate_pipeline_snapshot_for_test(
+        &self,
+    ) -> (
+        super::ledger::LifecycleLedgerV1,
+        usize,
+        bool,
+        usize,
+        bool,
+        bool,
+    ) {
+        (
+            super::ledger::LifecycleLedgerV1::from_coordinator(&self.owner.coordinator)
+                .expect("launched lifecycle coordinator must encode exactly"),
+            self.owner.registry.registry().len(),
+            self.owner.coordinator.active_lease.is_some(),
+            self.executor.pending_work_for_test(),
+            self.executor.durable_finality().is_some(),
+            self.services.has_no_lifecycle_decision_apply_for_test(),
+        )
+    }
+
     /// Reauthenticate the sole Ready live Apply across registry and executor ownership.
     #[cfg(test)]
     pub(in crate::sumeragi) fn live_decision_apply_identity_for_test(
@@ -2176,6 +2311,18 @@ impl LaunchedProductionLifecycleV1 {
 }
 
 impl ActivatedProductionLifecycleV1 {
+    /// Reauthenticate the published-Validate retry marker in the active stack.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn published_lifecycle_validate_retry_ordinal_for_test(
+        &self,
+        effect: &AdapterEffect,
+        statement: crate::sumeragi::v2_runtime::RuntimeCandidateSemanticStatement,
+        durable_receipt: &crate::sumeragi::v2_body_store::DurableBodyReceipt,
+    ) -> Option<Option<u128>> {
+        self.launched
+            .published_lifecycle_validate_retry_ordinal_for_test(effect, statement, durable_receipt)
+    }
+
     /// Return whether every executor and lifecycle owner can cross final rollover now.
     ///
     /// Keeping this predicate shared with the consuming transition lets the
@@ -2734,6 +2881,20 @@ impl ProductionLifecycleOwnerV1 {
         if let Some(authenticated_genesis) = inputs.authenticated_genesis.as_ref() {
             executor
                 .install_authenticated_genesis_body(authenticated_genesis)
+                .map_err(ProductionLifecycleLaunchErrorV1::Executor)?;
+        }
+        for (effect, pending, durable_receipt, lifecycle_ordinal) in self
+            .registry
+            .registry()
+            .recovered_published_validate_retry_markers()
+        {
+            executor
+                .install_recovered_published_lifecycle_validate_retry_marker(
+                    effect,
+                    pending,
+                    durable_receipt,
+                    lifecycle_ordinal,
+                )
                 .map_err(ProductionLifecycleLaunchErrorV1::Executor)?;
         }
         if !body_store

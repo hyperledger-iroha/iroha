@@ -1410,3 +1410,32 @@ fn ready_durable_validate_fixture_from_waiting(
         durable,
     }
 }
+
+#[cfg(feature = "bls")]
+#[test]
+fn cold_launch_census_restores_retry_marker_from_published_validate_completion() {
+    let ReadyDurableValidateFixture {
+        fixture,
+        _directory,
+        holder,
+        lease,
+        durable,
+    } = ready_durable_validate_fixture(
+        0xE9,
+        ReadyDurableValidateFixtureOutcome::Validated,
+    );
+    let mut markers = holder
+        .registry_for_test()
+        .recovered_published_validate_retry_markers();
+    let (effect, pending, recovered_durable, lifecycle_ordinal) = markers
+        .next()
+        .expect("the worker-completed Ready Validate row restores one retry marker");
+    assert_eq!(effect, &fixture.effect);
+    assert!(pending.exactly_binds_adapter_effect(effect));
+    assert_eq!(recovered_durable, &durable);
+    assert_eq!(lifecycle_ordinal, lease.ordinal());
+    assert!(
+        markers.next().is_none(),
+        "one concrete Validate completion cannot restore duplicate marker owners"
+    );
+}

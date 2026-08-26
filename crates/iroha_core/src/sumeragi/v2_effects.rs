@@ -130,9 +130,9 @@ use super::{
         BodyAvailableReservation, DecisionProposalRetirement, EnqueueError,
         LeaderWireRuntimeTerminal, LocalProposalEffectOwnership, LocalProposalReadyCommandIdentity,
         NetworkIngressError, PendingRuntimeEffectBinding, RetiredBodyPipelineCompletions,
-        RuntimeCandidateAdmissionDisposition, RuntimeClockError, RuntimeEffectOwnership,
-        RuntimeFetchAuthorityRelation, RuntimeLifecycleOwner, RuntimeQueueLaneSnapshot,
-        RuntimeQueueSnapshot, RuntimeStep, SerializedV2Runtime,
+        RuntimeCandidateAdmissionDisposition, RuntimeCandidateSemanticStatement, RuntimeClockError,
+        RuntimeEffectOwnership, RuntimeFetchAuthorityRelation, RuntimeLifecycleOwner,
+        RuntimeQueueLaneSnapshot, RuntimeQueueSnapshot, RuntimeStep, SerializedV2Runtime,
         production_adapter_effect_candidate_admission_disposition,
         production_adapter_effect_candidate_semantic_identity,
         production_adapter_effect_candidate_trace_projection,
@@ -3341,6 +3341,11 @@ pub(crate) struct V2EffectExecutor<R = SerializedV2Runtime> {
     /// Inert exact owners retained after lifecycle consumes a Validate pre-admission; only proven retries can stutter.
     durable_validate_retry_seals:
         BTreeMap<(wire::ConsensusRound, wire::BlockSubject), DurableValidateRetrySealV1>,
+    /// Inert exact markers for Validate rows published directly by the lifecycle body pipeline.
+    published_lifecycle_validate_retry_markers: BTreeMap<
+        (wire::ConsensusRound, wire::BlockSubject),
+        PublishedLifecycleValidateRetryMarkerV1,
+    >,
     /// One fsynced ProposalIntent Sign waiting for lifecycle admission.
     pending_live_wal_sign_admission: Option<PendingLiveWalSignAdmissionV1>,
     /// Signed/diagnostic outputs awaiting exact lifecycle-row execution.
@@ -4599,6 +4604,52 @@ impl V2EffectExecutor<SerializedV2Runtime> {
     }
 }
 impl<R: EffectRuntime> V2EffectExecutor<R> {
+    /// Snapshot the exact pending runner Decision cleanup without exposing its
+    /// move-only retained Apply owner to test callers.
+    #[cfg(test)]
+    pub(crate) fn runner_decision_cleanup_observation_for_test(
+        &self,
+    ) -> Option<(EventTag, wire::BlockSubject, usize, usize, bool)> {
+        let pending = self.pending_runner_decision_cleanup?;
+        let decision = pending.decision;
+        let (retained_apply_count, exact_retained_apply_count) = self
+            .retained_effect_batch
+            .as_ref()
+            .into_iter()
+            .chain(self.parked_effect_batch.as_ref())
+            .flat_map(|batch| batch.effects.iter())
+            .fold((0_usize, 0_usize), |(count, exact_count), owned| {
+                let AdapterEffect::Apply {
+                    tag,
+                    subject,
+                    certificate,
+                } = &owned.effect
+                else {
+                    return (count, exact_count);
+                };
+                let exact = *tag == pending.owner_tag
+                    && *subject == decision.2
+                    && certificate.phase == wire::GlobalPhase::Commit
+                    && certificate.round == decision.0
+                    && certificate.proposal_round == decision.1
+                    && certificate.subject == decision.2
+                    && certificate.execution_commitment == decision.3
+                    && owned.ownership.exactly_binds_adapter_effect(&owned.effect);
+                (count + 1, exact_count + usize::from(exact))
+            });
+        let decision_is_exact = self.runtime.decided_body().ok() == Some(Some(decision))
+            && self.protected_decision == Some(decision)
+            && self.runtime.authoritative_tag() == Some(pending.owner_tag)
+            && pending.owner_tag.height() == decision.0.height;
+        Some((
+            pending.owner_tag,
+            decision.2,
+            retained_apply_count,
+            exact_retained_apply_count,
+            decision_is_exact,
+        ))
+    }
+
     /// Release the live Decision-to-Apply fence after the runner synchronously
     /// retires its process-local proposal lease and losing lane work.
     pub(crate) fn acknowledge_runner_decision_cleanup(
@@ -5033,6 +5084,7 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             authenticated_genesis_replay: BTreeMap::new(),
             pending_durable_validate_admissions: BTreeMap::new(),
             durable_validate_retry_seals: BTreeMap::new(),
+            published_lifecycle_validate_retry_markers: BTreeMap::new(),
             pending_live_wal_sign_admission: None,
             pending_lifecycle_output_admissions: BTreeMap::new(),
             local_proposal_ready_replay: BTreeMap::new(),
@@ -5315,6 +5367,7 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             .chain(self.authenticated_genesis_replay.keys())
             .chain(self.pending_durable_validate_admissions.keys())
             .chain(self.durable_validate_retry_seals.keys())
+            .chain(self.published_lifecycle_validate_retry_markers.keys())
             .copied()
         {
             if key_is_superseded(key.0, key.1) {
@@ -5550,8 +5603,13 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             .retain(|key, _| !superseded_keys.contains(key));
         self.authenticated_genesis_replay
             .retain(|key, _| !superseded_keys.contains(key));
-        self.durable_validate_retry_seals
-            .retain(|key, _| !superseded_keys.contains(key));
+        self.durable_validate_retry_seals.retain(|key, seal| {
+            seal.lifecycle_ordinal().is_some() || !superseded_keys.contains(key)
+        });
+        self.published_lifecycle_validate_retry_markers
+            .retain(|key, marker| {
+                marker.owns_live_lifecycle_row() || !superseded_keys.contains(key)
+            });
         if retire_retained {
             self.retained_locked_body = None;
         }
@@ -6537,6 +6595,8 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
         let mut retire_parked_body_stage_lineages = BTreeSet::new();
         let mut runtime_terminal_commits = Vec::new();
         let mut retained_validate_retry_seals = self.durable_validate_retry_seals.clone();
+        let mut retained_published_validate_retry_markers =
+            self.published_lifecycle_validate_retry_markers.clone();
         let mut candidate_position = 0u8;
         for (index, (effect, evidence)) in effects.iter().zip(&mut ownership).enumerate() {
             let candidate = production_adapter_effect_candidate_semantic_identity(effect);
@@ -6552,6 +6612,66 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
                     "one adapter macro-step effect position was not representable".to_owned(),
                 )
             })?;
+            if let AdapterEffect::ValidateBody { round, subject, .. } = effect
+                && let Some(marker) = retained_published_validate_retry_markers
+                    .get(&(*round, *subject))
+                    .cloned()
+            {
+                // The direct lifecycle transaction already published the
+                // executable Validate row. Periodic reducer retransmission
+                // can refine its authority, but it must stutter before the
+                // generic executor path can demand a second replay owner.
+                let projected = marker
+                    .project_retry(effect, evidence)
+                    .map_err(EffectExecutorError::Contract)?;
+                let identity = evidence.candidate_semantic_identity().ok_or_else(|| {
+                    EffectExecutorError::Contract(
+                        "published lifecycle Validate retry omitted its candidate identity"
+                            .to_owned(),
+                    )
+                })?;
+                if retained_candidate_owners
+                    .get(&identity)
+                    .is_some_and(|existing| existing != &*evidence)
+                {
+                    return Err(EffectExecutorError::Contract(
+                        "published lifecycle Validate retry disagreed with an exact incumbent owner"
+                            .to_owned(),
+                    ));
+                }
+                let admission =
+                    production_adapter_effect_candidate_admission_disposition(effect, 1, 1)
+                        .map_err(EffectExecutorError::Contract)?;
+                if admission != RuntimeCandidateAdmissionDisposition::CoalescedRetry {
+                    return Err(EffectExecutorError::Contract(
+                        "published lifecycle Validate retry did not classify as an owner stutter"
+                            .to_owned(),
+                    ));
+                }
+                let projection = production_adapter_effect_candidate_trace_projection(
+                    effect,
+                    evidence,
+                    effect_position,
+                    effect_count,
+                    candidate.as_ref().map_or(0, |_| candidate_position),
+                    candidate_count,
+                    1,
+                    1,
+                    true,
+                )
+                .map_err(EffectExecutorError::Contract)?;
+                let _authorized_validate_retry = check_production_effect_to_candidate_transition(
+                    projection,
+                )
+                .ok_or_else(|| {
+                    EffectExecutorError::Contract(
+                        "published lifecycle Validate retry failed candidate refinement".to_owned(),
+                    )
+                })?;
+                retained_published_validate_retry_markers.insert((*round, *subject), projected);
+                retain_effect.push(false);
+                continue;
+            }
             if let AdapterEffect::ValidateBody { round, subject, .. } = effect
                 && let Some(seal) = retained_validate_retry_seals
                     .get(&(*round, *subject))
@@ -6924,6 +7044,7 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
                 .map_err(EffectExecutorError::Runtime)?;
         }
         self.durable_validate_retry_seals = retained_validate_retry_seals;
+        self.published_lifecycle_validate_retry_markers = retained_published_validate_retry_markers;
         debug_assert!(effects.iter().all(Self::diagnostic_pending_work_is_exact));
         let retained = effects
             .into_iter()
@@ -8834,6 +8955,40 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
     ) -> Result<(), EffectTransportError> {
         self.accept_payload_chunk_inner(work_id, chunk, authenticated_sender, services)
     }
+    fn payload_chunk_reconstruction_task<S: V2EffectServices>(
+        &mut self,
+        work_id: EffectWorkId,
+        services: &mut S,
+    ) -> Result<BodyFetchTask, EffectTransportError> {
+        let task = self
+            .pending_fetches
+            .get(&work_id)
+            .ok_or(EffectTransportError::UnknownWork(work_id))?
+            .task
+            .clone();
+        if task.certified_request.is_none() {
+            return Ok(task);
+        }
+        let key = (task.round, task.subject);
+        match self.remote_proposal_replay.get(&key) {
+            Some(RemoteProposalReplayStageV1::Fetch {
+                work_id: replay_work_id,
+                ..
+            }) if *replay_work_id == work_id => Ok(task),
+            Some(_) => Err(self.fail_closed_transport(
+                "certificate-backed payload chunks conflict with the retained Proposal replay stage",
+                services,
+            )),
+            None => {
+                // A certificate-only Fetch gets its body-frame replay
+                // authority from the authenticated CertifiedBodyResponse
+                // lifecycle. Generic chunk reconstruction has no equivalent
+                // authority to carry through Store and Validate, so leave
+                // the exact request/fetch live for that typed response path.
+                Err(EffectTransportError::WrongFetchKind)
+            }
+        }
+    }
     fn accept_payload_chunk_inner<S: V2EffectServices>(
         &mut self,
         work_id: EffectWorkId,
@@ -8849,12 +9004,7 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
         if let Some(reason) = &self.fatal_reason {
             return Err(EffectTransportError::FailClosed(reason.clone()));
         }
-        let task = self
-            .pending_fetches
-            .get(&work_id)
-            .ok_or(EffectTransportError::UnknownWork(work_id))?
-            .task
-            .clone();
+        let task = self.payload_chunk_reconstruction_task(work_id, services)?;
         let manifest = task
             .manifest
             .as_ref()
@@ -12310,12 +12460,18 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
                 && *key == decision_body
                 && matches!(stage, AuthenticatedGenesisReplayStageV1::Stored { .. })
         });
-        // A consumed Validate owner leaves an inert idempotence tombstone, not
-        // live work. Decision makes every competing body permanently stale;
-        // keep only the selected body's tombstone until rollover, and none
-        // once terminal body cleanup begins.
-        self.durable_validate_retry_seals
-            .retain(|key, _| !drain_decision_body && *key == decision_body);
+        // A resolved Validate owner may leave an inert idempotence tombstone,
+        // while an ordinal-bound seal still denotes a live registry row.
+        // Preserve every live row across Decision cleanup; exact lifecycle
+        // settlement releases it later. Only the selected ordinary-body
+        // tombstone may survive unbound.
+        self.durable_validate_retry_seals.retain(|key, seal| {
+            seal.lifecycle_ordinal().is_some() || (!drain_decision_body && *key == decision_body)
+        });
+        self.published_lifecycle_validate_retry_markers
+            .retain(|key, marker| {
+                marker.owns_live_lifecycle_row() || (!drain_decision_body && *key == decision_body)
+            });
         self.body_pipeline_owners.retain(|key, _| !retire_key(*key));
         self.ready_bodies.retain(|key, _| !retire_key(*key));
         if retire_retained {
@@ -12921,11 +13077,14 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             Some(*key) == protected_body
                 && matches!(stage, AuthenticatedGenesisReplayStageV1::Stored { .. })
         });
-        // Retry seals are post-admission tombstones, so they own neither
-        // lifecycle capacity nor service work. Once the view advances, only
-        // the exact protected body can still emit a legitimate duplicate.
+        // Retry authorities own no service work. Ordinal-bound entries still
+        // represent live registry rows and survive view cleanup; among
+        // resolved tombstones, only the exact protected body can still emit a
+        // legitimate duplicate.
         self.durable_validate_retry_seals
-            .retain(|key, _| Some(*key) == protected_body);
+            .retain(|key, seal| seal.lifecycle_ordinal().is_some() || Some(*key) == protected_body);
+        self.published_lifecycle_validate_retry_markers
+            .retain(|key, marker| marker.owns_live_lifecycle_row() || Some(*key) == protected_body);
         let retain_local_producer = self.local_validator == Some(self.context.leader(tag.view()));
         self.runtime
             .reconcile_active_view_producer(tag, retain_local_producer)

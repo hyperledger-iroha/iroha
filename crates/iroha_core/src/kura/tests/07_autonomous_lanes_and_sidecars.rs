@@ -249,18 +249,34 @@ pub(crate) fn install_minimal_startup_finality_inventory_for_test(kura: &Kura) {
     );
 }
 
-/// Persist and retire one proposal-height-one autonomous attempt.
-fn autonomous_lane_attempt_fixture(signer: &KeyPair, retire: bool) -> AutonomousLaneAttemptFixture {
+#[derive(Clone, Copy)]
+enum AutonomousLaneAttemptHintMode {
+    Hinted,
+    HintFree,
+}
+
+/// Persist and optionally retire one proposal-height-one autonomous attempt.
+fn autonomous_lane_attempt_fixture(
+    signer: &KeyPair,
+    retire: bool,
+    hint_mode: AutonomousLaneAttemptHintMode,
+) -> AutonomousLaneAttemptFixture {
     let root = TempDir::new().expect("create retired autonomous attempt root");
     let config = kura_config_for_dir(&root, BLOCKS_IN_MEMORY);
     let lane_config = two_lane_runtime_config();
     let lane_id = LaneId::new(1);
     let lane_entry = lane_config.entry(lane_id).expect("configured fixture lane");
-    let (_, _, seed_payload) =
+    let (network_id, epoch, mut seed_payload) =
         autonomous_lane_payload_for_kura(lane_id, lane_entry.dataspace_id, 1, signer);
+    if matches!(hint_mode, AutonomousLaneAttemptHintMode::HintFree) {
+        seed_payload.origin_proposal.payload_block_hint = None;
+        seed_payload
+            .validate(network_id, epoch)
+            .expect("hint-free autonomous attempt seed remains authenticated");
+    }
     let payload = repropose_autonomous_lane_payload_for_kura(&seed_payload, 1, signer);
-    let network_id = payload.network_id;
-    let epoch = payload.epoch;
+    assert_eq!(payload.network_id, network_id);
+    assert_eq!(payload.epoch, epoch);
     let (kura, _) = Kura::new(&config, &lane_config).expect("initialize retired-attempt Kura");
     install_autonomous_lane_marker_for_kura(&kura, &lane_config, &payload);
     kura.persist_lane_executable_payload(&payload, network_id, epoch)
@@ -305,14 +321,21 @@ fn autonomous_lane_attempt_fixture(signer: &KeyPair, retire: bool) -> Autonomous
 pub(crate) fn retired_autonomous_lane_attempt_fixture(
     signer: &KeyPair,
 ) -> AutonomousLaneAttemptFixture {
-    autonomous_lane_attempt_fixture(signer, true)
+    autonomous_lane_attempt_fixture(signer, true, AutonomousLaneAttemptHintMode::Hinted)
 }
 
 /// Persist one exact autonomous attempt without a terminal retirement.
 pub(crate) fn unretired_autonomous_lane_attempt_fixture(
     signer: &KeyPair,
 ) -> AutonomousLaneAttemptFixture {
-    autonomous_lane_attempt_fixture(signer, false)
+    autonomous_lane_attempt_fixture(signer, false, AutonomousLaneAttemptHintMode::Hinted)
+}
+
+/// Persist one hint-free autonomous attempt without a terminal retirement.
+pub(crate) fn hint_free_unretired_autonomous_lane_attempt_fixture(
+    signer: &KeyPair,
+) -> AutonomousLaneAttemptFixture {
+    autonomous_lane_attempt_fixture(signer, false, AutonomousLaneAttemptHintMode::HintFree)
 }
 
 #[test]

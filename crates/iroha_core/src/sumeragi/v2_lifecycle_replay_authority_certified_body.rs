@@ -953,14 +953,20 @@ where
     else {
         return Ok(None);
     };
-    match &source.source.origin {
+    let proposal_replay = match &source.source.origin {
         BodyPipelineOriginV1::Proposal(proposal) => {
-            let message = wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(
-                proposal.clone(),
-            ));
-            if verified.verify_consensus_message(&message).is_err() {
+            let Some(expected_fetch) = remote_proposal_fetch_effect(&source.source) else {
                 return Ok(None);
-            }
+            };
+            let Some(step) = CertifiedBodyPipelineColdReplayStepV1::authenticated_proposal(
+                ordinal,
+                verified,
+                proposal.clone(),
+                expected_fetch,
+            ) else {
+                return Ok(None);
+            };
+            Some(step)
         }
         BodyPipelineOriginV1::Certified { .. } => {
             if !authenticated_genesis_standalone_source(verified, &source.source)
@@ -968,12 +974,13 @@ where
             {
                 return Ok(None);
             }
+            None
         }
-        BodyPipelineOriginV1::LocalBody(_) => {}
+        BodyPipelineOriginV1::LocalBody(_) => None,
         BodyPipelineOriginV1::RecoveredDecision { .. } => {
             return Ok(None);
         }
-    }
+    };
     let body = authenticate_body()?;
     let Some(durable_receipt) = body.into_standalone_validate_body(&source) else {
         return Ok(None);
@@ -1033,7 +1040,10 @@ where
     {
         return Ok(None);
     }
-    let mut replay_steps = Vec::with_capacity(2);
+    let mut replay_steps = Vec::with_capacity(3);
+    if let Some(step) = proposal_replay {
+        replay_steps.push(step);
+    }
     if matches!(
         &authority.source,
         LifecycleReplaySourceV1::BodyPipeline(BodyPipelineReplaySourceV1 {

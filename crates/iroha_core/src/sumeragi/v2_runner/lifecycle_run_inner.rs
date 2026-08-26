@@ -7,6 +7,10 @@ use crate::sumeragi::v2_lifecycle_coordinator::{
     ProductionLifecycleLaunchInputsV1, ProductionLifecyclePreActivationErrorV1,
     ProductionLifecyclePreparedLocalProposalStateV1, ProductionLifecycleShutdownErrorV1,
 };
+#[cfg(test)]
+use crate::sumeragi::v2_lifecycle_coordinator::{
+    LifecycleDecisionApplyDispatchKeyV1, LifecycleDecisionApplyLineageV1,
+};
 
 /// One-shot ownership of an authenticated successor's activation handoff.
 ///
@@ -175,6 +179,43 @@ struct PreparedLifecycleSuccessorV1 {
     receipt_height: u64,
     receipt_context_id: wire::HeightContextId,
     receipt_block_hash: HashOf<BlockHeader>,
+}
+
+enum LifecyclePostDrainContinuationV1<T> {
+    Continue {
+        activated: ActivatedProductionLifecycleV1,
+        lane_work: V2LaneWorkAdapter,
+        lifecycle_yield: bool,
+    },
+    Finalized {
+        prepared_successor: T,
+        retained_merge_sidecars: RetainedMergeSidecars,
+        cleanup: ProductionLifecycleFinalizationOutcomeV1,
+    },
+}
+
+struct LifecyclePostDrainInputsV1<'a> {
+    receiver: &'a Arc<FairV2Ingress>,
+    lane_relay_rx: &'a std::sync::mpsc::Receiver<crate::sumeragi::LaneRelayMessage>,
+    pending_queue_plan_admission_dirty: &'a AtomicBool,
+    output_guard: &'a ConsensusOutputGuard,
+    npos_vrf: &'a mut V2NposVrfLifecycle,
+    context: &'a wire::HeightContext,
+    state: &'a State,
+    queue: &'a Arc<Queue>,
+    kura: &'a Kura,
+    local_key: &'a KeyPair,
+    events_sender: &'a crate::EventsSender,
+    candidate_limits: CandidateLimits,
+    local_validator: Option<wire::ValidatorIndex>,
+    control_queue_capacity: usize,
+    next_lane_retransmit: &'a mut Instant,
+    round_timeout: Duration,
+    retransmit_interval: Duration,
+    height_started_at: Instant,
+    block_cadence: Duration,
+    first_height_genesis: Option<&'a SignedBlock>,
+    canonical_lane_body_recovered: &'a mut bool,
 }
 
 /// Unpublished lifecycle height together with its sole runner activation.
@@ -495,6 +536,287 @@ pub(in crate::sumeragi) fn launch_non_pending_lifecycle_height_and_activate_for_
     Ok((activated, context_id, complete_tip_successor_frames))
 }
 
+#[cfg(test)]
+pub(in crate::sumeragi) enum LifecycleOuterCycleForTestV1<T> {
+    Continue {
+        activated: ActivatedProductionLifecycleV1,
+        lane_work: V2LaneWorkAdapter,
+        disposition: super::lifecycle_height_driver::LifecycleV2IngressDrainDispositionV1,
+        cleanup_count: u8,
+        lifecycle_yield: bool,
+    },
+    Finalized {
+        disposition: super::lifecycle_height_driver::LifecycleV2IngressDrainDispositionV1,
+        cleanup_count: u8,
+        prepared_successor: T,
+        retained_merge_sidecars: RetainedMergeSidecars,
+        cleanup: ProductionLifecycleFinalizationOutcomeV1,
+    },
+}
+
+/// Drive one bounded production outer cycle for the focused fresh-H1 fixture.
+///
+/// The production height loop surrounds `drain_lifecycle_v2_ingress` with an
+/// exact runner Decision cleanup and, when the drain did not yield or settle
+/// Apply, a second executor advance followed by another reconciliation. The
+/// focused fixture must use that same ordering: repeatedly invoking only the
+/// inner drain can strand the owner exposed immediately after a superseded
+/// Sign completion.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(in crate::sumeragi) fn drive_lifecycle_outer_cycle_for_test<T, B, F>(
+    mut activated: ActivatedProductionLifecycleV1,
+    runner: &mut ProductionLifecycleActiveRunnerBorrowV1,
+    receiver: &Arc<FairV2Ingress>,
+    lane_relay_rx: &std::sync::mpsc::Receiver<crate::sumeragi::LaneRelayMessage>,
+    mut lane_work: V2LaneWorkAdapter,
+    kura: &Kura,
+    local_key: &KeyPair,
+    block_sync_server: &mut V2BlockSyncServer,
+    block_sync: &mut V2BlockSyncDiscovery,
+    block_sync_request: &mut Option<HashOf<wire::CommitCertificateRequest>>,
+    npos_vrf: &mut V2NposVrfLifecycle,
+    producer_claim: LifecycleProducerClaimDispositionV1,
+    control_queue_capacity: usize,
+    next_lane_retransmit: &mut Instant,
+    round_timeout: Duration,
+    retransmit_interval: Duration,
+    pending_queue_plan_admission_dirty: &AtomicBool,
+    output_guard: &ConsensusOutputGuard,
+    context: &wire::HeightContext,
+    state: &State,
+    queue: &Arc<Queue>,
+    events_sender: &crate::EventsSender,
+    candidate_limits: CandidateLimits,
+    local_validator: Option<wire::ValidatorIndex>,
+    height_started_at: Instant,
+    block_cadence: Duration,
+    first_height_genesis: Option<&SignedBlock>,
+    canonical_lane_body_recovered: &mut bool,
+    cleanup_supervisor: &mut V2CleanupSupervisor,
+    resume_after_authenticated_ingress: bool,
+    observed_live_apply_key: &mut Option<LifecycleDecisionApplyDispatchKeyV1>,
+    mut before_finalize: B,
+    prepare_successor: F,
+) -> Result<LifecycleOuterCycleForTestV1<T>, V2RunnerError>
+where
+    B: FnMut(
+        &mut ActivatedProductionLifecycleV1,
+        &mut ProductionLifecycleActiveRunnerBorrowV1,
+        &mut V2LaneWorkAdapter,
+        LifecycleDecisionApplyDispatchKeyV1,
+    ) -> Result<(), V2RunnerError>,
+    F: FnOnce(
+        &KuraV2CommitReceipt,
+        &wire::finality::V2FinalityArtifact,
+        &mut V2LaneWorkAdapter,
+    ) -> Result<(wire::HeightContext, T), V2RunnerError>,
+{
+    let observed_live_apply_key_cell = std::cell::Cell::new(*observed_live_apply_key);
+    let drain_result = if resume_after_authenticated_ingress {
+        Ok(
+            super::lifecycle_height_driver::LifecycleV2IngressDrainDispositionV1::after_authenticated_ingress_for_test(),
+        )
+    } else {
+        super::lifecycle_height_driver::drain_lifecycle_v2_ingress_observing_completions_for_test(
+            &mut activated,
+            runner,
+            receiver,
+            &mut lane_work,
+            kura,
+            local_key,
+            block_sync_server,
+            block_sync,
+            block_sync_request,
+            npos_vrf,
+            1,
+            producer_claim,
+            |key| {
+                assert_eq!(
+                    key.lineage(),
+                    LifecycleDecisionApplyLineageV1::Live,
+                    "the fresh-H1 Applied observation retains live lineage"
+                );
+                assert!(
+                    key.matches_height_context(context),
+                    "the fresh-H1 Applied observation retains the exact HeightContext"
+                );
+                if let Some(observed) = observed_live_apply_key_cell.get() {
+                    panic!(
+                        "one bounded fresh-H1 height observed a second Applied key: first={observed:?}, second={key:?}"
+                    );
+                }
+                observed_live_apply_key_cell.set(Some(key));
+            },
+        )
+    };
+    *observed_live_apply_key = observed_live_apply_key_cell.get();
+    let disposition = drain_result?;
+    if disposition.requires_yield() || disposition.terminal_settlement_stops_runtime() {
+        if disposition.requires_yield() {
+            return Ok(LifecycleOuterCycleForTestV1::Continue {
+                activated,
+                lane_work,
+                disposition,
+                cleanup_count: 0,
+                lifecycle_yield: false,
+            });
+        }
+    }
+
+    let mut cleanup_count = 0_u8;
+    let mut cleanup_before = None;
+    let mut observe_cleanup = |executor: &mut V2EffectExecutor,
+                               directive: LocalProposalDirective,
+                               after_ack: bool| {
+        if !after_ack {
+            let before = executor.runner_decision_cleanup_observation_for_test();
+            if let Some((tag, subject, retained, exact_retained, decision_is_exact)) = before {
+                assert!(
+                    decision_is_exact,
+                    "runner cleanup must retain the exact durable Decision"
+                );
+                let expected_retained = usize::from(!resume_after_authenticated_ingress);
+                assert_eq!(
+                    (retained, exact_retained),
+                    (expected_retained, expected_retained),
+                    "pre-Validate cleanup has no Apply suffix; later cleanup may retain only its one exact suffix"
+                );
+                assert_eq!(directive.tag(), tag);
+                assert_eq!(directive.decided_subject(), Some(subject));
+
+                let foreign_generation = tag
+                    .generation()
+                    .next()
+                    .expect("fresh-H1 Decision generation has one foreign successor");
+                let foreign_tag = EventTag::new(tag.height(), tag.view(), foreign_generation);
+                assert!(
+                    executor
+                        .acknowledge_runner_decision_cleanup(foreign_tag, Some(subject))
+                        .is_err(),
+                    "a foreign runner tag cannot clear the exact Decision cleanup"
+                );
+                assert_eq!(
+                    executor.runner_decision_cleanup_observation_for_test(),
+                    before
+                );
+
+                let foreign_subject = wire::BlockSubject {
+                    payload_hash: Hash::new(b"fresh-H1 foreign runner Decision subject"),
+                    ..subject
+                };
+                assert_ne!(foreign_subject, subject);
+                assert!(
+                    executor
+                        .acknowledge_runner_decision_cleanup(tag, Some(foreign_subject))
+                        .is_err(),
+                    "a foreign Decision subject cannot clear the exact runner cleanup"
+                );
+                assert_eq!(
+                    executor.runner_decision_cleanup_observation_for_test(),
+                    before
+                );
+            }
+            assert!(
+                cleanup_before.replace(before).is_none(),
+                "one cleanup observation must complete before the next begins"
+            );
+            return Ok(());
+        }
+
+        let before = cleanup_before
+            .take()
+            .expect("cleanup acknowledgement follows its exact preflight");
+        if before.is_some() {
+            assert!(
+                executor
+                    .runner_decision_cleanup_observation_for_test()
+                    .is_none(),
+                "the exact runner cleanup must clear once"
+            );
+            executor.acknowledge_runner_decision_cleanup(
+                directive.tag(),
+                directive.decided_subject(),
+            )?;
+            assert!(
+                executor
+                    .runner_decision_cleanup_observation_for_test()
+                    .is_none(),
+                "a repeated exact acknowledgement must stutter"
+            );
+            cleanup_count = cleanup_count
+                .checked_add(1)
+                .expect("one bounded outer cycle has at most two cleanup seams");
+        }
+        Ok::<_, V2RunnerError>(())
+    };
+
+    let mut inputs = LifecyclePostDrainInputsV1 {
+        receiver,
+        lane_relay_rx,
+        pending_queue_plan_admission_dirty,
+        output_guard,
+        npos_vrf,
+        context,
+        state,
+        queue,
+        kura,
+        local_key,
+        events_sender,
+        candidate_limits,
+        local_validator,
+        control_queue_capacity,
+        next_lane_retransmit,
+        round_timeout,
+        retransmit_interval,
+        height_started_at,
+        block_cadence,
+        first_height_genesis,
+        canonical_lane_body_recovered,
+    };
+    let continuation = continue_lifecycle_post_drain(
+        activated,
+        runner,
+        lane_work,
+        disposition,
+        &mut inputs,
+        cleanup_supervisor,
+        &mut observe_cleanup,
+        |activated, runner, lane_work| {
+            let key = observed_live_apply_key_cell
+                .get()
+                .expect("finalization follows one authentic live Apply observation");
+            before_finalize(activated, runner, lane_work, key)
+        },
+        prepare_successor,
+    );
+    *observed_live_apply_key = observed_live_apply_key_cell.get();
+    match continuation? {
+        LifecyclePostDrainContinuationV1::Continue {
+            activated,
+            lane_work,
+            lifecycle_yield,
+        } => Ok(LifecycleOuterCycleForTestV1::Continue {
+            activated,
+            lane_work,
+            disposition,
+            cleanup_count,
+            lifecycle_yield,
+        }),
+        LifecyclePostDrainContinuationV1::Finalized {
+            prepared_successor,
+            retained_merge_sidecars,
+            cleanup,
+        } => Ok(LifecycleOuterCycleForTestV1::Finalized {
+            disposition,
+            cleanup_count,
+            prepared_successor,
+            retained_merge_sidecars,
+            cleanup,
+        }),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn recover_canonical_bodies_before_activation(
     preactivation: &mut ProductionLifecyclePreActivationHeightV1,
@@ -637,6 +959,302 @@ pub(in crate::sumeragi) fn finalize_lifecycle_height<T>(
     let cleanup_ready = post_output.retire_lifecycle_stores()?;
     let cleanup = cleanup_ready.finish_cleanup(Duration::ZERO, cleanup_supervisor);
     Ok((prepared_successor, retained_merge_sidecars, cleanup))
+}
+
+/// Continue one production lifecycle height after a bounded ingress drain.
+///
+/// This is the sole ordering authority for the post-drain executor tail,
+/// terminal fail-stop, finalized-lane preflight, and height rollover. The
+/// focused cold-launch regression calls this same transaction through its
+/// bounded test wrapper; it must not reproduce a partial outer-loop sequence.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn continue_lifecycle_post_drain<T, O, B, F>(
+    mut activated: ActivatedProductionLifecycleV1,
+    active_runner: &mut ProductionLifecycleActiveRunnerBorrowV1,
+    mut lane_work: V2LaneWorkAdapter,
+    drain_disposition: super::lifecycle_height_driver::LifecycleV2IngressDrainDispositionV1,
+    inputs: &mut LifecyclePostDrainInputsV1<'_>,
+    cleanup_supervisor: &mut V2CleanupSupervisor,
+    mut observe_cleanup: O,
+    mut before_finalize: B,
+    prepare_successor: F,
+) -> Result<LifecyclePostDrainContinuationV1<T>, V2RunnerError>
+where
+    O: FnMut(&mut V2EffectExecutor, LocalProposalDirective, bool) -> Result<(), V2RunnerError>,
+    B: FnMut(
+        &mut ActivatedProductionLifecycleV1,
+        &mut ProductionLifecycleActiveRunnerBorrowV1,
+        &mut V2LaneWorkAdapter,
+    ) -> Result<(), V2RunnerError>,
+    F: FnOnce(
+        &KuraV2CommitReceipt,
+        &wire::finality::V2FinalityArtifact,
+        &mut V2LaneWorkAdapter,
+    ) -> Result<(wire::HeightContext, T), V2RunnerError>,
+{
+    let producer_claim = drain_disposition.producer_claim();
+    let (ready_to_finish, lifecycle_yield) = if drain_disposition
+        .terminal_settlement_stops_runtime()
+    {
+        activated.with_runner_runtime(
+            active_runner,
+            |_owner, executor, _services, _local_proposal| {
+                Ok::<_, V2RunnerError>((executor.ready_to_finish(), false))
+            },
+        )?
+    } else {
+        activated.with_runner_runtime(
+            active_runner,
+            |owner, executor, services, local_proposal| {
+                let _ = retry_exact_output_and_apply_sidecar_admissions(
+                    &mut lane_work,
+                    services,
+                    inputs.control_queue_capacity,
+                )?;
+                let directive = reconcile_executor_locked_body(executor, services)?;
+                local_proposal
+                    .state
+                    .reconcile(LocalProposalOwner::from(directive));
+                lane_work.retain_merge_sidecars_for_global_view(
+                    directive.tag().view(),
+                    directive.locked_subject(),
+                    directive.decided_subject(),
+                )?;
+                observe_cleanup(executor, directive, false)?;
+                executor.acknowledge_runner_decision_cleanup(
+                    directive.tag(),
+                    directive.decided_subject(),
+                )?;
+                observe_cleanup(executor, directive, true)?;
+                drain_lane_relay_ingress(
+                    inputs.lane_relay_rx,
+                    &mut lane_work,
+                    executor.current_tag().view(),
+                    inputs.control_queue_capacity,
+                )?;
+                drive_merge_sidecar_recovery(executor, services, &mut lane_work)?;
+                let now = Instant::now();
+                if now >= *inputs.next_lane_retransmit {
+                    let _ = service_historical_recovery_tick(&mut lane_work)?;
+                    lane_work.schedule_autonomous_new_view_timeouts(
+                        now,
+                        executor.current_tag().view(),
+                        inputs.round_timeout,
+                    )?;
+                    lane_work.schedule_retransmission()?;
+                    *inputs.next_lane_retransmit = deadline_after(now, inputs.retransmit_interval);
+                }
+                dispatch_lane_work_effects(
+                    &mut lane_work,
+                    services,
+                    inputs.control_queue_capacity,
+                )?;
+                let _ = retry_exact_output_and_apply_sidecar_admissions(
+                    &mut lane_work,
+                    services,
+                    inputs.control_queue_capacity,
+                )?;
+                if advance_executor(
+                    inputs.receiver,
+                    owner,
+                    executor,
+                    services,
+                    inputs.control_queue_capacity,
+                )? {
+                    return Ok::<_, V2RunnerError>((false, true));
+                }
+                let _ = retry_exact_output_and_apply_sidecar_admissions(
+                    &mut lane_work,
+                    services,
+                    inputs.control_queue_capacity,
+                )?;
+                let directive = reconcile_executor_locked_body(executor, services)?;
+                local_proposal
+                    .state
+                    .reconcile(LocalProposalOwner::from(directive));
+                lane_work.retain_merge_sidecars_for_global_view(
+                    directive.tag().view(),
+                    directive.locked_subject(),
+                    directive.decided_subject(),
+                )?;
+                observe_cleanup(executor, directive, false)?;
+                executor.acknowledge_runner_decision_cleanup(
+                    directive.tag(),
+                    directive.decided_subject(),
+                )?;
+                observe_cleanup(executor, directive, true)?;
+                if directive.decided_subject().is_none()
+                    && let Some((locked_round, locked)) = directive.locked_body()
+                {
+                    let lock_outcome = lane_work.mark_global_body_locked(locked_round, locked)?;
+                    if lock_outcome == GlobalBodyLockOutcome::Inserted
+                        && inputs.local_validator.is_some()
+                    {
+                        services
+                            .request_locked_candidate(executor.current_tag(), locked_round, locked)
+                            .map_err(V2RunnerError::Service)?;
+                    }
+                }
+                while let Some(prepared) = services.take_prepared_candidate() {
+                    let current = executor.local_proposal_directive()?;
+                    if let Some(events) = local_proposal.state.take_prepared_events(
+                        LocalProposalOwner::from(current),
+                        prepared.tag(),
+                        prepared.subject(),
+                    ) {
+                        let Some(_permit) = inputs.output_guard.acquire() else {
+                            return Err(V2RunnerError::RestartRequired);
+                        };
+                        for event in events {
+                            let _ = inputs.events_sender.send(EventBox::Pipeline(event));
+                        }
+                    }
+                }
+                services
+                    .replay_buffered_chunks(executor)
+                    .map_err(V2RunnerError::Service)?;
+                Ok::<_, V2RunnerError>((executor.ready_to_finish(), false))
+            },
+        )?
+    };
+    if lifecycle_yield {
+        return Ok(LifecyclePostDrainContinuationV1::Continue {
+            activated,
+            lane_work,
+            lifecycle_yield: true,
+        });
+    }
+
+    let apply_terminal_settled = producer_claim.apply_terminal_settled();
+    if apply_terminal_settled && !ready_to_finish {
+        iroha_logger::error!(
+            "Decision Apply terminal settlement did not leave the executor ready for rollover"
+        );
+        inputs.output_guard.close_admission_for_restart();
+        return Err(V2RunnerError::RestartRequired);
+    }
+
+    if inputs
+        .pending_queue_plan_admission_dirty
+        .swap(false, Ordering::AcqRel)
+    {
+        let active_view = activated.with_runner_runtime(
+            active_runner,
+            |_owner, executor, _services, _local_proposal| {
+                executor
+                    .local_proposal_directive()
+                    .map(|directive| directive.tag().view())
+            },
+        )?;
+        if !lane_work.refresh_pending_queue_plan_admission_handoffs(active_view)? {
+            inputs
+                .pending_queue_plan_admission_dirty
+                .store(true, Ordering::Release);
+        }
+    }
+
+    let producer_turn = if apply_terminal_settled {
+        None
+    } else {
+        match activated.claim_producer_turn_for_local_proposal(active_runner) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                iroha_logger::error!(?error, "Sumeragi v2 ProducerTurn claim failed closed");
+                inputs.output_guard.close_admission_for_restart();
+                return Err(V2RunnerError::RestartRequired);
+            }
+        }
+    };
+    if !apply_terminal_settled && (!ready_to_finish || producer_turn.is_some()) {
+        let scheduled = activated.with_runner_runtime(
+            active_runner,
+            |_owner, executor, services, local_proposal| {
+                schedule_local_proposal(
+                    inputs.candidate_limits,
+                    inputs.context,
+                    inputs.local_validator,
+                    inputs.local_key,
+                    inputs.output_guard,
+                    inputs.state,
+                    inputs.queue,
+                    inputs.kura,
+                    inputs.first_height_genesis,
+                    inputs.height_started_at,
+                    inputs.block_cadence,
+                    &mut local_proposal.state,
+                    executor,
+                    services,
+                    &mut lane_work,
+                    inputs.npos_vrf,
+                    inputs.retransmit_interval,
+                )?;
+                dispatch_lane_work_effects(&mut lane_work, services, inputs.control_queue_capacity)
+            },
+        );
+        if let Err(error) = scheduled {
+            inputs.output_guard.close_admission_for_restart();
+            drop(producer_turn);
+            return Err(error);
+        }
+    }
+    if let Some(claimed) = producer_turn {
+        let attempted = claimed.into_attempted(super::producer_turn_attempt_permit(active_runner));
+        if let Err(error) =
+            activated.settle_producer_turn_after_local_proposal(active_runner, attempted)
+        {
+            iroha_logger::error!(
+                failure = ?error.failure(),
+                "ProducerTurn terminal settlement requires restart"
+            );
+            inputs.output_guard.close_admission_for_restart();
+            return Err(V2RunnerError::RestartRequired);
+        }
+    }
+
+    let finalization_ready =
+        ready_to_finish && activated.ready_for_finalized_rollover(active_runner);
+    let rollover_ready = if finalization_ready {
+        activated.with_runner_runtime(
+            active_runner,
+            |_owner, executor, services, _local_proposal| {
+                if !services.matches_lifecycle_lane_work(&lane_work) {
+                    return Err(V2RunnerError::Service(
+                        "finalized lifecycle borrowed a foreign lane-work adapter".to_owned(),
+                    ));
+                }
+                super::preflight_finalized_lane_rollover(
+                    executor,
+                    &mut lane_work,
+                    inputs.canonical_lane_body_recovered,
+                )
+            },
+        )?
+    } else {
+        false
+    };
+
+    if rollover_ready {
+        before_finalize(&mut activated, active_runner, &mut lane_work)?;
+        let (prepared_successor, retained_merge_sidecars, cleanup) = finalize_lifecycle_height(
+            activated,
+            active_runner,
+            lane_work,
+            inputs.control_queue_capacity,
+            cleanup_supervisor,
+            prepare_successor,
+        )?;
+        return Ok(LifecyclePostDrainContinuationV1::Finalized {
+            prepared_successor,
+            retained_merge_sidecars,
+            cleanup,
+        });
+    }
+
+    Ok(LifecyclePostDrainContinuationV1::Continue {
+        activated,
+        lane_work,
+        lifecycle_yield: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -824,366 +1442,171 @@ fn run_lifecycle_active_height(
             continue;
         }
 
-        let (ready_to_finish, lifecycle_yield) = if drain_disposition
-            .terminal_settlement_stops_runtime()
-        {
-            activated.with_runner_runtime(
-                &mut active_runner,
-                |_owner, executor, _services, _local_proposal| {
-                    Ok::<_, V2RunnerError>((executor.ready_to_finish(), false))
-                },
-            )?
-        } else {
-            activated.with_runner_runtime(
-                &mut active_runner,
-                |owner, executor, services, local_proposal| {
-                    let _ = retry_exact_output_and_apply_sidecar_admissions(
-                        &mut lane_work,
-                        services,
-                        control_queue_capacity,
-                    )?;
-                    let directive = reconcile_executor_locked_body(executor, services)?;
-                    local_proposal
-                        .state
-                        .reconcile(LocalProposalOwner::from(directive));
-                    lane_work.retain_merge_sidecars_for_global_view(
-                        directive.tag().view(),
-                        directive.locked_subject(),
-                        directive.decided_subject(),
-                    )?;
-                    executor.acknowledge_runner_decision_cleanup(
-                        directive.tag(),
-                        directive.decided_subject(),
-                    )?;
-                    drain_lane_relay_ingress(
-                        lane_relay_rx,
-                        &mut lane_work,
-                        executor.current_tag().view(),
-                        control_queue_capacity,
-                    )?;
-                    drive_merge_sidecar_recovery(executor, services, &mut lane_work)?;
-                    let now = Instant::now();
-                    if now >= next_lane_retransmit {
-                        let _ = service_historical_recovery_tick(&mut lane_work)?;
-                        lane_work.schedule_autonomous_new_view_timeouts(
-                            now,
-                            executor.current_tag().view(),
-                            round_timeout,
-                        )?;
-                        lane_work.schedule_retransmission()?;
-                        next_lane_retransmit = deadline_after(now, retransmit_interval);
-                    }
-                    dispatch_lane_work_effects(&mut lane_work, services, control_queue_capacity)?;
-                    let _ = retry_exact_output_and_apply_sidecar_admissions(
-                        &mut lane_work,
-                        services,
-                        control_queue_capacity,
-                    )?;
-                    if advance_executor(
-                        receiver,
-                        owner,
-                        executor,
-                        services,
-                        control_queue_capacity,
-                    )? {
-                        return Ok::<_, V2RunnerError>((false, true));
-                    }
-                    let _ = retry_exact_output_and_apply_sidecar_admissions(
-                        &mut lane_work,
-                        services,
-                        control_queue_capacity,
-                    )?;
-                    let directive = reconcile_executor_locked_body(executor, services)?;
-                    local_proposal
-                        .state
-                        .reconcile(LocalProposalOwner::from(directive));
-                    lane_work.retain_merge_sidecars_for_global_view(
-                        directive.tag().view(),
-                        directive.locked_subject(),
-                        directive.decided_subject(),
-                    )?;
-                    executor.acknowledge_runner_decision_cleanup(
-                        directive.tag(),
-                        directive.decided_subject(),
-                    )?;
-                    if directive.decided_subject().is_none()
-                        && let Some((locked_round, locked)) = directive.locked_body()
-                    {
-                        let lock_outcome =
-                            lane_work.mark_global_body_locked(locked_round, locked)?;
-                        if lock_outcome == GlobalBodyLockOutcome::Inserted
-                            && local_validator.is_some()
-                        {
-                            services
-                                .request_locked_candidate(
-                                    executor.current_tag(),
-                                    locked_round,
-                                    locked,
-                                )
-                                .map_err(V2RunnerError::Service)?;
-                        }
-                    }
-                    while let Some(prepared) = services.take_prepared_candidate() {
-                        let current = executor.local_proposal_directive()?;
-                        if let Some(events) = local_proposal.state.take_prepared_events(
-                            LocalProposalOwner::from(current),
-                            prepared.tag(),
-                            prepared.subject(),
-                        ) {
-                            let Some(_permit) = output_guard.acquire() else {
-                                return Err(V2RunnerError::RestartRequired);
-                            };
-                            for event in events {
-                                let _ = events_sender.send(EventBox::Pipeline(event));
-                            }
-                        }
-                    }
-                    services
-                        .replay_buffered_chunks(executor)
-                        .map_err(V2RunnerError::Service)?;
-                    Ok::<_, V2RunnerError>((executor.ready_to_finish(), false))
-                },
-            )?
+        let mut post_drain_inputs = LifecyclePostDrainInputsV1 {
+            receiver,
+            lane_relay_rx,
+            pending_queue_plan_admission_dirty: pending_queue_plan_admission_dirty.as_ref(),
+            output_guard: output_guard.as_ref(),
+            npos_vrf,
+            context,
+            state: state.as_ref(),
+            queue,
+            kura: kura.as_ref(),
+            local_key: &common_config.key_pair,
+            events_sender,
+            candidate_limits,
+            local_validator,
+            control_queue_capacity,
+            next_lane_retransmit: &mut next_lane_retransmit,
+            round_timeout,
+            retransmit_interval,
+            height_started_at,
+            block_cadence,
+            first_height_genesis,
+            canonical_lane_body_recovered: &mut canonical_lane_body_recovered,
         };
-        if lifecycle_yield {
-            continue;
-        }
-
-        let apply_terminal_settled = producer_claim.apply_terminal_settled();
-        if apply_terminal_settled && !ready_to_finish {
-            iroha_logger::error!(
-                "Decision Apply terminal settlement did not leave the executor ready for rollover"
-            );
-            output_guard.close_admission_for_restart();
-            return Err(V2RunnerError::RestartRequired);
-        }
-
-        if pending_queue_plan_admission_dirty.swap(false, Ordering::AcqRel) {
-            let active_view = activated.with_runner_runtime(
-                &mut active_runner,
-                |_owner, executor, _services, _local_proposal| {
-                    executor
-                        .local_proposal_directive()
-                        .map(|directive| directive.tag().view())
-                },
-            )?;
-            if !lane_work.refresh_pending_queue_plan_admission_handoffs(active_view)? {
-                pending_queue_plan_admission_dirty.store(true, Ordering::Release);
-            }
-        }
-
-        let producer_turn = if apply_terminal_settled {
-            None
-        } else {
-            match activated.claim_producer_turn_for_local_proposal(&mut active_runner) {
-                Ok(claimed) => claimed,
-                Err(error) => {
-                    iroha_logger::error!(?error, "Sumeragi v2 ProducerTurn claim failed closed");
-                    output_guard.close_admission_for_restart();
-                    return Err(V2RunnerError::RestartRequired);
-                }
-            }
-        };
-        if !apply_terminal_settled && (!ready_to_finish || producer_turn.is_some()) {
-            let scheduled = activated.with_runner_runtime(
-                &mut active_runner,
-                |_owner, executor, services, local_proposal| {
-                    schedule_local_proposal(
-                        candidate_limits,
-                        context,
-                        local_validator,
-                        &common_config.key_pair,
-                        output_guard.as_ref(),
-                        state.as_ref(),
-                        queue,
-                        kura.as_ref(),
-                        first_height_genesis,
-                        height_started_at,
-                        block_cadence,
-                        &mut local_proposal.state,
-                        executor,
-                        services,
-                        &mut lane_work,
-                        npos_vrf,
-                        retransmit_interval,
-                    )?;
-                    dispatch_lane_work_effects(&mut lane_work, services, control_queue_capacity)
-                },
-            );
-            if let Err(error) = scheduled {
-                output_guard.close_admission_for_restart();
-                drop(producer_turn);
-                return Err(error);
-            }
-        }
-        if let Some(claimed) = producer_turn {
-            let attempted =
-                claimed.into_attempted(super::producer_turn_attempt_permit(&mut active_runner));
-            if let Err(error) =
-                activated.settle_producer_turn_after_local_proposal(&mut active_runner, attempted)
-            {
-                iroha_logger::error!(
-                    failure = ?error.failure(),
-                    "ProducerTurn terminal settlement requires restart"
-                );
-                output_guard.close_admission_for_restart();
-                return Err(V2RunnerError::RestartRequired);
-            }
-        }
-
-        let finalization_ready =
-            ready_to_finish && activated.ready_for_finalized_rollover(&mut active_runner);
-        let rollover_ready = if finalization_ready {
-            activated.with_runner_runtime(
-                &mut active_runner,
-                |_owner, executor, services, _local_proposal| {
-                    if !services.matches_lifecycle_lane_work(&lane_work) {
-                        return Err(V2RunnerError::Service(
-                            "finalized lifecycle borrowed a foreign lane-work adapter".to_owned(),
-                        ));
-                    }
-                    super::preflight_finalized_lane_rollover(
-                        executor,
-                        &mut lane_work,
-                        &mut canonical_lane_body_recovered,
-                    )
-                },
-            )?
-        } else {
-            false
-        };
-        if ready_to_finish && !rollover_ready {
-            let _ = wake_rx.recv_timeout(IDLE_POLL);
-            continue;
-        }
-
-        if rollover_ready {
-            let (prepared_successor, retained_merge_sidecars, cleanup) = finalize_lifecycle_height(
-                activated,
-                &mut active_runner,
-                lane_work,
-                control_queue_capacity,
-                cleanup_supervisor,
-                |receipt, artifact, _lane_work| {
-                    let predecessor =
-                        DurableV2PredecessorIdentity::authenticate(artifact, receipt)?;
-                    let artifact_hash = HashOf::new(artifact);
-                    let terminal_application =
-                        ProductionTerminalApplicationWithoutSuccessorActivationProjection {
-                            context_id: successor_context_refinement_projection(context.id()),
-                            context_height: context.height,
-                            receipt_context_id: successor_context_refinement_projection(
-                                receipt.context_id(),
-                            ),
-                            receipt_height: receipt.height(),
-                            receipt_block_hash: successor_block_refinement_projection(
-                                receipt.block_hash(),
-                            ),
-                            receipt_artifact_hash: CanonicalIdentityProjection::from_bytes(
-                                IDENTITY_DOMAIN_DURABLE_ARTIFACT,
-                                IDENTITY_KIND_FINALITY_ARTIFACT,
-                                *receipt.artifact_hash().as_ref(),
-                            ),
-                            artifact_context_id: successor_context_refinement_projection(
-                                artifact.context_id(),
-                            ),
-                            artifact_height: artifact.height,
-                            artifact_block_hash: successor_block_refinement_projection(
-                                artifact.block_hash,
-                            ),
-                            artifact_hash: CanonicalIdentityProjection::from_bytes(
-                                IDENTITY_DOMAIN_DURABLE_ARTIFACT,
-                                IDENTITY_KIND_FINALITY_ARTIFACT,
-                                *artifact_hash.as_ref(),
-                            ),
-                            predecessor: predecessor.refinement_projection(),
-                            pending_successor_activation_present: false,
-                        };
-                    let Some(checked_application) =
-                        check_production_terminal_application_transition(terminal_application)
-                    else {
-                        return Err(V2RunnerError::SuccessorRefinementRejected);
+        let continuation = continue_lifecycle_post_drain(
+            activated,
+            &mut active_runner,
+            lane_work,
+            drain_disposition,
+            &mut post_drain_inputs,
+            cleanup_supervisor,
+            |_executor, _directive, _after_ack| Ok(()),
+            |_activated, _runner, _lane_work| Ok(()),
+            |receipt, artifact, _lane_work| {
+                let predecessor = DurableV2PredecessorIdentity::authenticate(artifact, receipt)?;
+                let artifact_hash = HashOf::new(artifact);
+                let terminal_application =
+                    ProductionTerminalApplicationWithoutSuccessorActivationProjection {
+                        context_id: successor_context_refinement_projection(context.id()),
+                        context_height: context.height,
+                        receipt_context_id: successor_context_refinement_projection(
+                            receipt.context_id(),
+                        ),
+                        receipt_height: receipt.height(),
+                        receipt_block_hash: successor_block_refinement_projection(
+                            receipt.block_hash(),
+                        ),
+                        receipt_artifact_hash: CanonicalIdentityProjection::from_bytes(
+                            IDENTITY_DOMAIN_DURABLE_ARTIFACT,
+                            IDENTITY_KIND_FINALITY_ARTIFACT,
+                            *receipt.artifact_hash().as_ref(),
+                        ),
+                        artifact_context_id: successor_context_refinement_projection(
+                            artifact.context_id(),
+                        ),
+                        artifact_height: artifact.height,
+                        artifact_block_hash: successor_block_refinement_projection(
+                            artifact.block_hash,
+                        ),
+                        artifact_hash: CanonicalIdentityProjection::from_bytes(
+                            IDENTITY_DOMAIN_DURABLE_ARTIFACT,
+                            IDENTITY_KIND_FINALITY_ARTIFACT,
+                            *artifact_hash.as_ref(),
+                        ),
+                        predecessor: predecessor.refinement_projection(),
+                        pending_successor_activation_present: false,
                     };
-                    let _authorized_application = checked_application.into_projection();
-                    let activation = PendingSuccessorConstruction::begin(predecessor)?;
-                    let successor_construction = output_guard
-                        .begin_fail_stop_operation()
-                        .ok_or(V2RunnerError::RestartRequired)?;
-                    let successor =
-                        build_verified_successor(state.as_ref(), context_store, artifact, receipt)?;
-                    successor_construction.complete();
-                    let (
-                        next_verified_context,
-                        successor_authority,
-                        next_lifecycle_storage_authority,
-                    ) = successor.into_parts_with_lifecycle_storage_authority(
+                let Some(checked_application) =
+                    check_production_terminal_application_transition(terminal_application)
+                else {
+                    return Err(V2RunnerError::SuccessorRefinementRejected);
+                };
+                let _authorized_application = checked_application.into_projection();
+                let activation = PendingSuccessorConstruction::begin(predecessor)?;
+                let successor_construction = output_guard
+                    .begin_fail_stop_operation()
+                    .ok_or(V2RunnerError::RestartRequired)?;
+                let successor =
+                    build_verified_successor(state.as_ref(), context_store, artifact, receipt)?;
+                successor_construction.complete();
+                let (next_verified_context, successor_authority, next_lifecycle_storage_authority) =
+                    successor.into_parts_with_lifecycle_storage_authority(
                         kura.as_ref(),
                         genesis_account,
                     )?;
-                    let next_context = next_verified_context.context().clone();
-                    let pending_activation = activation.bind(successor_authority)?;
-                    Ok((
-                        next_context,
-                        PreparedLifecycleSuccessorV1 {
-                            verified_context: next_verified_context,
-                            lifecycle_storage_authority: next_lifecycle_storage_authority,
-                            pending_activation,
-                            receipt_height: receipt.height(),
-                            receipt_context_id: receipt.context_id(),
-                            receipt_block_hash: receipt.block_hash(),
-                        },
-                    ))
-                },
-            )?;
-            let PreparedLifecycleSuccessorV1 {
-                verified_context,
-                lifecycle_storage_authority,
-                pending_activation,
-                receipt_height,
-                receipt_context_id,
-                receipt_block_hash,
-            } = prepared_successor;
-            let (cleanup, lifecycle_storage_authority) =
-                cleanup.bind_successor_storage(lifecycle_storage_authority)?;
-            let prepared_successor = PreparedLifecycleSuccessorV1 {
-                verified_context,
-                lifecycle_storage_authority,
-                pending_activation,
-                receipt_height,
-                receipt_context_id,
-                receipt_block_hash,
-            };
-            if let Some(warning) = cleanup.wal_retirement_warning() {
-                iroha_logger::warn!(
-                    height = prepared_successor.receipt_height,
-                    context_id = ?prepared_successor.receipt_context_id,
-                    block_hash = %prepared_successor.receipt_block_hash,
-                    cleanup_target = PostFinalityCleanupTarget::SafetyWal.as_str(),
-                    reason = warning,
-                    "Sumeragi v2 finalized with retained local WAL cleanup state"
-                );
+                let next_context = next_verified_context.context().clone();
+                let pending_activation = activation.bind(successor_authority)?;
+                Ok((
+                    next_context,
+                    PreparedLifecycleSuccessorV1 {
+                        verified_context: next_verified_context,
+                        lifecycle_storage_authority: next_lifecycle_storage_authority,
+                        pending_activation,
+                        receipt_height: receipt.height(),
+                        receipt_context_id: receipt.context_id(),
+                        receipt_block_hash: receipt.block_hash(),
+                    },
+                ))
+            },
+        )?;
+        match continuation {
+            LifecyclePostDrainContinuationV1::Continue {
+                activated: next_activated,
+                lane_work: next_lane_work,
+                lifecycle_yield,
+            } => {
+                activated = next_activated;
+                lane_work = next_lane_work;
+                if lifecycle_yield {
+                    continue;
+                }
+                let _ = wake_rx.recv_timeout(IDLE_POLL);
             }
-            for warning in cleanup.cleanup().warnings() {
-                iroha_logger::warn!(
-                    height = prepared_successor.receipt_height,
-                    context_id = ?prepared_successor.receipt_context_id,
-                    block_hash = %prepared_successor.receipt_block_hash,
-                    cleanup_target = warning.target().as_str(),
-                    reason = warning.reason(),
-                    "Sumeragi v2 finalized with retained local cleanup state"
-                );
-            }
-            *eager_block_sync = retain_eager_block_sync(false, admitted_discovered_commit_qc);
-            return Ok(Some(FinalizedLifecycleHeightV1 {
-                verified_context: prepared_successor.verified_context,
-                lifecycle_storage_authority: prepared_successor.lifecycle_storage_authority,
-                pending_successor_activation: prepared_successor.pending_activation,
+            LifecyclePostDrainContinuationV1::Finalized {
+                prepared_successor,
                 retained_merge_sidecars,
-                eager_block_sync: *eager_block_sync,
-            }));
+                cleanup,
+            } => {
+                let PreparedLifecycleSuccessorV1 {
+                    verified_context,
+                    lifecycle_storage_authority,
+                    pending_activation,
+                    receipt_height,
+                    receipt_context_id,
+                    receipt_block_hash,
+                } = prepared_successor;
+                let (cleanup, lifecycle_storage_authority) =
+                    cleanup.bind_successor_storage(lifecycle_storage_authority)?;
+                let prepared_successor = PreparedLifecycleSuccessorV1 {
+                    verified_context,
+                    lifecycle_storage_authority,
+                    pending_activation,
+                    receipt_height,
+                    receipt_context_id,
+                    receipt_block_hash,
+                };
+                if let Some(warning) = cleanup.wal_retirement_warning() {
+                    iroha_logger::warn!(
+                        height = prepared_successor.receipt_height,
+                        context_id = ?prepared_successor.receipt_context_id,
+                        block_hash = %prepared_successor.receipt_block_hash,
+                        cleanup_target = PostFinalityCleanupTarget::SafetyWal.as_str(),
+                        reason = warning,
+                        "Sumeragi v2 finalized with retained local WAL cleanup state"
+                    );
+                }
+                for warning in cleanup.cleanup().warnings() {
+                    iroha_logger::warn!(
+                        height = prepared_successor.receipt_height,
+                        context_id = ?prepared_successor.receipt_context_id,
+                        block_hash = %prepared_successor.receipt_block_hash,
+                        cleanup_target = warning.target().as_str(),
+                        reason = warning.reason(),
+                        "Sumeragi v2 finalized with retained local cleanup state"
+                    );
+                }
+                *eager_block_sync = retain_eager_block_sync(false, admitted_discovered_commit_qc);
+                return Ok(Some(FinalizedLifecycleHeightV1 {
+                    verified_context: prepared_successor.verified_context,
+                    lifecycle_storage_authority: prepared_successor.lifecycle_storage_authority,
+                    pending_successor_activation: prepared_successor.pending_activation,
+                    retained_merge_sidecars,
+                    eager_block_sync: *eager_block_sync,
+                }));
+            }
         }
-
-        let _ = wake_rx.recv_timeout(IDLE_POLL);
     }
 }
 
