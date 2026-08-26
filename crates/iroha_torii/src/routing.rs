@@ -141,7 +141,9 @@ use iroha_data_model::{
     smart_contract::manifest,
     transaction::{
         executable::Executable,
-        signed::{SignedTransaction, TransactionEntrypoint, TransactionResult},
+        signed::{
+            SignedTransaction, TransactionAdmissionIntent, TransactionEntrypoint, TransactionResult,
+        },
     },
 };
 use iroha_primitives::{
@@ -53278,7 +53280,7 @@ pub async fn handle_v1_accounts_onboard_apply(
     app: crate::SharedAppState,
     authenticated_scope: crate::AuthenticatedOnboardingScope,
     crate::CanonicalJsonOnly(request): crate::CanonicalJsonOnly<AccountOnboardingApplyRequestDto>,
-    telemetry: MaybeTelemetry,
+    _telemetry: MaybeTelemetry,
 ) -> Result<impl IntoResponse> {
     use iroha_data_model::{alias_setup::AliasPlanDispositionV1, isi::alias_setup::EnsureAlias};
     let receipt = request.receipt;
@@ -53448,6 +53450,7 @@ pub async fn handle_v1_accounts_onboard_apply(
         signer.authority.clone(),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
+    .with_admission_intent(TransactionAdmissionIntent::QueuePlanSynced)
     .with_instructions(instructions);
     builder.set_ttl(Duration::from_secs(APP_API_TRANSACTION_TTL_SECS));
     let tx = quote_and_sign_app_api_transaction(
@@ -53458,14 +53461,22 @@ pub async fn handle_v1_accounts_onboard_apply(
         ENDPOINT_ACCOUNTS_ONBOARD,
     )?;
     let tx_hash_hex = hex::encode(tx.hash().as_ref());
-    handle_transaction_with_metrics(
-        app.queue.clone(),
-        app.state.clone(),
+    let submission = crate::submit_signed_transaction_for_ingress_strict_durable(
+        app.clone(),
+        axum::http::HeaderMap::new(),
+        None,
         tx,
-        telemetry,
-        ENDPOINT_ACCOUNTS_ONBOARD,
     )
     .await?;
+    if submission.status() != StatusCode::ACCEPTED {
+        return Err(Error::AppServiceUnavailable {
+            code: "account_onboarding_queue_plan_admission_failed",
+            message: format!(
+                "queue-plan-certified onboarding admission returned HTTP {}",
+                submission.status()
+            ),
+        });
+    }
     let payload = AccountOnboardingResponseDto {
         account_id: normalized.account_id.to_string(),
         alias: normalized.request.alias,
@@ -53530,7 +53541,7 @@ pub async fn handle_v1_accounts_faucet_puzzle(
 pub async fn handle_v1_accounts_faucet(
     app: crate::SharedAppState,
     crate::NoritoJson(req): crate::NoritoJson<AccountFaucetRequestDto>,
-    telemetry: MaybeTelemetry,
+    _telemetry: MaybeTelemetry,
 ) -> Result<impl IntoResponse> {
     let Some(faucet) = app.account_faucet.as_ref() else {
         return Err(Error::Query(
@@ -53590,6 +53601,7 @@ pub async fn handle_v1_accounts_faucet(
         faucet.authority.clone(),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
+    .with_admission_intent(TransactionAdmissionIntent::QueuePlanSynced)
     .with_instructions(instructions);
     builder.set_ttl(Duration::from_secs(APP_API_TRANSACTION_TTL_SECS));
     let tx = quote_and_sign_app_api_transaction(
@@ -53600,14 +53612,22 @@ pub async fn handle_v1_accounts_faucet(
         ENDPOINT_ACCOUNTS_FAUCET,
     )?;
     let tx_hash_hex = hex::encode(tx.hash().as_ref());
-    handle_transaction_with_metrics(
-        app.queue.clone(),
-        app.state.clone(),
+    let submission = crate::submit_signed_transaction_for_ingress_strict_durable(
+        app.clone(),
+        axum::http::HeaderMap::new(),
+        None,
         tx,
-        telemetry,
-        ENDPOINT_ACCOUNTS_FAUCET,
     )
     .await?;
+    if submission.status() != StatusCode::ACCEPTED {
+        return Err(Error::AppServiceUnavailable {
+            code: "faucet_queue_plan_admission_failed",
+            message: format!(
+                "queue-plan-certified faucet admission returned HTTP {}",
+                submission.status()
+            ),
+        });
+    }
     let response = AccountFaucetResponseDto {
         account_id: account_id.to_string(),
         asset_definition_id: asset_definition_id.to_string(),
