@@ -864,8 +864,7 @@ impl PreparedReadyDurableValidateApplyPreAdmission<'_, '_> {
         &mut self,
         replacement: wire::QuorumCertificate,
     ) -> bool {
-        self.adapter
-            .replace_apply_certificate_for_test(replacement)
+        self.adapter.replace_apply_certificate_for_test(replacement)
     }
 
     /// Project the exact live-WAL Apply child while its predecessor and body
@@ -1022,33 +1021,30 @@ impl<'registry, 'adapter> PreparedReadyDurableValidateApplyPreAdmission<'registr
                 _adapter: adapter,
             });
         };
-        let work = match prepared_work.into_typed_concrete(
-            detached_parent,
-            child_address,
-            child_digest,
-        ) {
-            Ok(work) => work,
-            Err((prepared_work, detached_parent)) => {
-                assert!(
-                    registry
-                        .entries
-                        .insert(parent_address, detached_parent)
-                        .is_none(),
-                    "failed typed Apply join restores the sole Validate parent"
-                );
-                adapter.restore_registry_work(prepared_work);
-                return Err(LiveValidateApplyRegistryPublicationError {
-                    _registry: PreparedReadyDurableValidateExecution {
-                        registry,
-                        address: parent_address,
-                        outcome_kind,
-                        lease: prepared_lease,
-                        validated_catalog_authority,
-                    },
-                    _adapter: adapter,
-                });
-            }
-        };
+        let work =
+            match prepared_work.into_typed_concrete(detached_parent, child_address, child_digest) {
+                Ok(work) => work,
+                Err((prepared_work, detached_parent)) => {
+                    assert!(
+                        registry
+                            .entries
+                            .insert(parent_address, detached_parent)
+                            .is_none(),
+                        "failed typed Apply join restores the sole Validate parent"
+                    );
+                    adapter.restore_registry_work(prepared_work);
+                    return Err(LiveValidateApplyRegistryPublicationError {
+                        _registry: PreparedReadyDurableValidateExecution {
+                            registry,
+                            address: parent_address,
+                            outcome_kind,
+                            lease: prepared_lease,
+                            validated_catalog_authority,
+                        },
+                        _adapter: adapter,
+                    });
+                }
+            };
         Ok(PreparedLiveValidateApplyRegistryPublication {
             reservation: LiveValidateApplyRegistryReservation {
                 registry,
@@ -1422,6 +1418,151 @@ pub(in crate::sumeragi) enum DurableValidateCompletionPublication {
     PublishedRejected(PublishedRejected),
     /// Merge-sidecar absence left both volatile sides exactly Waiting/original.
     DeferredMergeSidecar(DeferredDurableValidateDispatch),
+}
+
+/// Move-only exact identity of one Ready Validate successor which must run
+/// before physical completion classification resumes.
+enum ReadyValidateSuccessorIdentityV1 {
+    /// A successful volatile Validate completion replaced its same-address carrier.
+    PublishedValidated(DurableValidatePublishedLocation),
+    /// A rejected volatile Validate completion replaced its same-address carrier.
+    PublishedRejected(DurableValidatePublishedLocation),
+    /// A durable merge-sidecar registration woke its unchanged carrier.
+    SidecarWake {
+        dispatch_key: LifecycleValidateDispatchKeyV1,
+        round: wire::ConsensusRound,
+        subject: wire::BlockSubject,
+    },
+}
+
+/// Move-only exact identity of one Ready Validate successor.
+///
+/// The launched Completion owner retains this token ahead of physical queue
+/// classification so the same-address successor is freshly authenticated and
+/// reduced before any Runtime turn can rediscover Apply.
+#[must_use = "the exact Ready Validate successor must be synchronously resolved"]
+pub(in crate::sumeragi) struct ReadyValidateSuccessorV1 {
+    identity: ReadyValidateSuccessorIdentityV1,
+    reducer_fence_wait: Option<WaitToken>,
+}
+
+impl ReadyValidateSuccessorV1 {
+    /// Consume one successful validation publication into the exact successor token.
+    pub(in crate::sumeragi) const fn from_validated(published: PublishedValidated) -> Self {
+        Self {
+            identity: ReadyValidateSuccessorIdentityV1::PublishedValidated(published.location),
+            reducer_fence_wait: None,
+        }
+    }
+
+    /// Consume one deterministic rejection publication into the exact successor token.
+    pub(in crate::sumeragi) const fn from_rejected(published: PublishedRejected) -> Self {
+        Self {
+            identity: ReadyValidateSuccessorIdentityV1::PublishedRejected(published.location),
+            reducer_fence_wait: None,
+        }
+    }
+
+    /// Bind a consumed sidecar registration to the fresh unchanged Ready carrier.
+    pub(super) fn from_sidecar_wake(
+        dispatch_key: LifecycleValidateDispatchKeyV1,
+        round: wire::ConsensusRound,
+        subject: wire::BlockSubject,
+        attestation: AttestedReadyValidateDemand,
+    ) -> Option<Self> {
+        (attestation.requires_io_dispatch()
+            && attestation.dispatch_key() == dispatch_key
+            && dispatch_key.matches_consensus_round(&round))
+        .then_some(Self {
+            identity: ReadyValidateSuccessorIdentityV1::SidecarWake {
+                dispatch_key,
+                round,
+                subject,
+            },
+            reducer_fence_wait: None,
+        })
+    }
+
+    /// Return the same-address lifecycle ordinal which must be selected next.
+    pub(in crate::sumeragi) const fn lifecycle_ordinal(&self) -> u128 {
+        match &self.identity {
+            ReadyValidateSuccessorIdentityV1::PublishedValidated(location)
+            | ReadyValidateSuccessorIdentityV1::PublishedRejected(location) => {
+                location.address.ordinal
+            }
+            ReadyValidateSuccessorIdentityV1::SidecarWake { dispatch_key, .. } => {
+                dispatch_key.lifecycle_ordinal()
+            }
+        }
+    }
+
+    /// Recheck the complete Ready carrier coordinate against the fresh registry seal.
+    pub(super) fn exactly_matches_ready_attestation(
+        &self,
+        attestation: AttestedReadyValidateDemand,
+    ) -> bool {
+        let key = attestation.dispatch_key();
+        match &self.identity {
+            ReadyValidateSuccessorIdentityV1::PublishedValidated(location)
+            | ReadyValidateSuccessorIdentityV1::PublishedRejected(location) => {
+                !attestation.requires_io_dispatch()
+                    && key.owner() == location.address.owner
+                    && key.lifecycle_ordinal() == location.address.ordinal
+                    && key.slot() == location.address.slot
+                    && key.digest() == location.replacement_digest
+                    && location.incumbent_digest != location.replacement_digest
+            }
+            ReadyValidateSuccessorIdentityV1::SidecarWake {
+                dispatch_key,
+                round,
+                ..
+            } => {
+                attestation.requires_io_dispatch()
+                    && key == *dispatch_key
+                    && dispatch_key.matches_consensus_round(round)
+            }
+        }
+    }
+
+    /// Return whether resolving this token must enter the dedicated Validate worker.
+    pub(super) const fn requires_io_dispatch(&self) -> bool {
+        matches!(
+            &self.identity,
+            ReadyValidateSuccessorIdentityV1::SidecarWake { .. }
+        )
+    }
+
+    /// Borrow the exact reducer-fence wait retained by a Busy preview.
+    pub(super) const fn reducer_fence_wait(&self) -> Option<WaitToken> {
+        self.reducer_fence_wait
+    }
+
+    /// Retain this exact successor across one reducer-fence Busy result.
+    pub(super) fn retain_on_reducer_fence(mut self, wait: WaitToken) -> Option<Self> {
+        if !matches!(wait.source(), WaitSource::External(_))
+            || self
+                .reducer_fence_wait
+                .is_some_and(|current| current.source() != wait.source())
+        {
+            return None;
+        }
+        self.reducer_fence_wait = Some(wait);
+        Some(self)
+    }
+}
+
+impl PublishedValidated {
+    /// Return the exact lifecycle ordinal whose validated carrier became Ready.
+    pub(in crate::sumeragi) const fn lifecycle_ordinal(&self) -> u128 {
+        self.location.address.ordinal
+    }
+}
+
+impl PublishedRejected {
+    /// Return the exact lifecycle ordinal whose rejected carrier became Ready.
+    pub(in crate::sumeragi) const fn lifecycle_ordinal(&self) -> u128 {
+        self.location.address.ordinal
+    }
 }
 /// Borrow-bound exact executed-dispatch reattachment.
 ///

@@ -3,7 +3,8 @@
 use super::*;
 use crate::sumeragi::v2_lifecycle_coordinator::{
     AdmissionDecision, CertifiedServeSchedulerObservationV1, LifecycleLedgerV1,
-    LifecycleValidateSidecarDriveV1, claim_certified_serve_turn_v1,
+    LifecycleValidateSidecarDriveV1, ReadyValidateSuccessorDispatchV1, ReadyValidateSuccessorV1,
+    WaitToken, claim_certified_serve_turn_v1,
 };
 #[cfg(test)]
 pub(in crate::sumeragi) use crate::sumeragi::v2_runner::ordinary_ingress_consumer::ProductionPreparedCertifiedServeTestSettlementV1;
@@ -68,13 +69,31 @@ impl ProductionRecoveredLifecycleSignCompletionSelectionV1 {
 #[must_use = "the lifecycle-selected Completion result must be observed"]
 pub(in crate::sumeragi) enum ProductionLifecycleCompletionSelectionV1 {
     /// One executed lifecycle Validate published its exact Ready replacement.
-    LifecycleValidatePublished,
+    LifecycleValidatePublished {
+        /// Exact same-address Validate ordinal whose successor is now Ready.
+        ordinal: u128,
+    },
     /// A prepublication Validate failure retained the exact guarded owner for retry.
     LifecycleValidatePublicationRetry,
     /// A missing-sidecar Validate remains parked under its immutable registration owner.
     LifecycleValidateDeferred,
     /// The exact sidecar became durable and woke the same Validate row without a new ordinal.
-    LifecycleValidateSidecarWoken,
+    LifecycleValidateSidecarWoken {
+        /// Exact same-address Validate ordinal woken by the durable sidecar.
+        ordinal: u128,
+    },
+    /// The exact Validate successor retained its bounded capacity retry.
+    LifecycleValidateSuccessorCapacityPending {
+        /// Exact same-address Validate ordinal.
+        ordinal: u128,
+    },
+    /// The exact Validate successor remains parked on the reducer fence.
+    LifecycleValidateSuccessorFencePending {
+        /// Exact same-address Validate ordinal.
+        ordinal: u128,
+        /// Exact reducer-fence generation which still owns the retry.
+        wait: WaitToken,
+    },
     /// The exact missing-sidecar Apply owner remains parked for another turn.
     RecoveredDecisionApplyDeferred,
     /// The unchanged deferred Apply command re-entered its dedicated FIFO.
@@ -112,6 +131,10 @@ pub(in crate::sumeragi) enum ProductionLifecycleCompletionSelectionV1 {
             ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1,
         >,
     ),
+    /// One exact direct Broadcast was accepted and durably terminalized after Apply.
+    ApplyTerminalDirectBroadcastCompleted,
+    /// The exact post-Apply direct Broadcast retained its source for retry.
+    ApplyTerminalDirectBroadcastDeferred,
     /// An exact lifecycle completion was selected but its service owner changed.
     RestartRequired,
 }
@@ -139,10 +162,14 @@ impl ProductionLifecycleCompletionSelectionV1 {
             | Self::RecoveredDecisionApplyRequeued
             | Self::RecoveredDecisionApplyApplied
             | Self::RecoveredDecisionApplyCompletionDeferred
-            | Self::LifecycleValidatePublished
+            | Self::ApplyTerminalDirectBroadcastCompleted
+            | Self::ApplyTerminalDirectBroadcastDeferred
+            | Self::LifecycleValidatePublished { .. }
             | Self::LifecycleValidatePublicationRetry
             | Self::LifecycleValidateDeferred
-            | Self::LifecycleValidateSidecarWoken
+            | Self::LifecycleValidateSidecarWoken { .. }
+            | Self::LifecycleValidateSuccessorCapacityPending { .. }
+            | Self::LifecycleValidateSuccessorFencePending { .. }
             | Self::CertifiedFetchBodyPersisted
             | Self::CertifiedFetchBodyPersistenceRetry
             | Self::CertifiedServeClaimedCompleted
@@ -173,6 +200,41 @@ pub(in crate::sumeragi) enum ProductionLifecycleCompletionTurnV1<'cursor> {
 #[must_use = "a physically empty Completion turn must be dispatched or returned"]
 pub(in crate::sumeragi) struct ProductionLifecycleReadyCompletionTurnV1<'cursor> {
     runner: LifecycleCurrentRunnerTurn<'cursor>,
+}
+
+/// Closed Ready-work class permitted after the exact Apply terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProductionApplyTerminalReadyWorkV1 {
+    /// No post-Apply output handoff owns this Completion cursor.
+    PassThrough,
+    /// One retained direct Broadcast must use its exact pending-output owner.
+    RetainedDirectOutput,
+    /// One authenticated recovered Broadcast may enter its exact-output wait.
+    RecoveredLifecycleBroadcast,
+    /// The Ready census is invalid and the lifecycle must restart.
+    RestartRequired,
+}
+
+/// Narrow the complete Ready census to work legal after Apply terminal settlement.
+pub(super) const fn classify_apply_terminal_ready_work(
+    ready_work: super::super::ProductionCompletionReadyWorkV1,
+) -> ProductionApplyTerminalReadyWorkV1 {
+    match ready_work {
+        super::super::ProductionCompletionReadyWorkV1::RecoveredLifecycleBroadcast => {
+            ProductionApplyTerminalReadyWorkV1::RecoveredLifecycleBroadcast
+        }
+        super::super::ProductionCompletionReadyWorkV1::RetainedDirectOutput => {
+            ProductionApplyTerminalReadyWorkV1::RetainedDirectOutput
+        }
+        super::super::ProductionCompletionReadyWorkV1::Invalid => {
+            ProductionApplyTerminalReadyWorkV1::RestartRequired
+        }
+        super::super::ProductionCompletionReadyWorkV1::None
+        | super::super::ProductionCompletionReadyWorkV1::PassThrough
+        | super::super::ProductionCompletionReadyWorkV1::CompletionIo => {
+            ProductionApplyTerminalReadyWorkV1::PassThrough
+        }
+    }
 }
 
 /// Result of classifying only parked and physical Completion owners.
@@ -842,8 +904,13 @@ impl LaunchedProductionLifecycleV1 {
                 );
                 ProductionLifecycleCompletionSelectionV1::LifecycleValidateDeferred
             }
-            LifecycleValidateSidecarDriveV1::Woken => {
-                ProductionLifecycleCompletionSelectionV1::LifecycleValidateSidecarWoken
+            LifecycleValidateSidecarDriveV1::Woken(successor) => {
+                let ordinal = successor.lifecycle_ordinal();
+                assert!(self.pending_lifecycle_completion.is_none());
+                self.pending_lifecycle_completion = Some(
+                    PendingLifecycleCompletionV1::ReadyValidateSuccessor(successor),
+                );
+                ProductionLifecycleCompletionSelectionV1::LifecycleValidateSidecarWoken { ordinal }
             }
             LifecycleValidateSidecarDriveV1::RestartRequired(error) => {
                 iroha_logger::error!(
@@ -902,16 +969,31 @@ impl LaunchedProductionLifecycleV1 {
             &mut owner.registry,
             dispatch,
         ) {
-            Ok(
-                crate::sumeragi::v2_lifecycle_coordinator::DurableValidateCompletionPublication::PublishedValidated(
-                    _,
-                )
-                | crate::sumeragi::v2_lifecycle_coordinator::DurableValidateCompletionPublication::PublishedRejected(
-                    _,
-                ),
-            ) => {
+            Ok(crate::sumeragi::v2_lifecycle_coordinator::DurableValidateCompletionPublication::PublishedValidated(
+                published,
+            )) => {
+                let ordinal = published.lifecycle_ordinal();
+                assert!(pending_lifecycle_completion.is_none());
+                *pending_lifecycle_completion = Some(
+                    PendingLifecycleCompletionV1::ReadyValidateSuccessor(
+                        ReadyValidateSuccessorV1::from_validated(published),
+                    ),
+                );
                 ack.acknowledge_after_publication();
-                ProductionLifecycleCompletionSelectionV1::LifecycleValidatePublished
+                ProductionLifecycleCompletionSelectionV1::LifecycleValidatePublished { ordinal }
+            }
+            Ok(crate::sumeragi::v2_lifecycle_coordinator::DurableValidateCompletionPublication::PublishedRejected(
+                published,
+            )) => {
+                let ordinal = published.lifecycle_ordinal();
+                assert!(pending_lifecycle_completion.is_none());
+                *pending_lifecycle_completion = Some(
+                    PendingLifecycleCompletionV1::ReadyValidateSuccessor(
+                        ReadyValidateSuccessorV1::from_rejected(published),
+                    ),
+                );
+                ack.acknowledge_after_publication();
+                ProductionLifecycleCompletionSelectionV1::LifecycleValidatePublished { ordinal }
             }
             Ok(
                 crate::sumeragi::v2_lifecycle_coordinator::DurableValidateCompletionPublication::DeferredMergeSidecar(
@@ -941,6 +1023,53 @@ impl LaunchedProductionLifecycleV1 {
                 *pending_lifecycle_completion =
                     Some(PendingLifecycleCompletionV1::Validate(completion));
                 ProductionLifecycleCompletionSelectionV1::LifecycleValidatePublicationRetry
+            }
+        }
+    }
+
+    fn settle_ready_validate_successor(
+        &mut self,
+        successor: ReadyValidateSuccessorV1,
+        runner_debt: u64,
+    ) -> ProductionLifecycleCompletionSelectionV1 {
+        let ordinal = successor.lifecycle_ordinal();
+        let result = self.owner.dispatch_ready_validate_successor(
+            &mut self.services,
+            &mut self.executor,
+            successor,
+            runner_debt,
+        );
+        match result {
+            Ok(ReadyValidateSuccessorDispatchV1::Resolved(dispatch)) => {
+                ProductionLifecycleCompletionSelectionV1::CompletionIoDispatch(Ok(dispatch))
+            }
+            Ok(ReadyValidateSuccessorDispatchV1::CapacityUnavailable(successor)) => {
+                assert!(self.pending_lifecycle_completion.is_none());
+                self.pending_lifecycle_completion = Some(
+                    PendingLifecycleCompletionV1::ReadyValidateSuccessor(successor),
+                );
+                ProductionLifecycleCompletionSelectionV1::LifecycleValidateSuccessorCapacityPending {
+                    ordinal,
+                }
+            }
+            Ok(ReadyValidateSuccessorDispatchV1::ReducerFencePending { successor, wait }) => {
+                assert!(self.pending_lifecycle_completion.is_none());
+                self.pending_lifecycle_completion = Some(
+                    PendingLifecycleCompletionV1::ReadyValidateSuccessor(successor),
+                );
+                ProductionLifecycleCompletionSelectionV1::LifecycleValidateSuccessorFencePending {
+                    ordinal,
+                    wait,
+                }
+            }
+            Err(error) => {
+                iroha_logger::error!(
+                    ?error,
+                    ordinal,
+                    "lifecycle Ready Validate successor failed closed"
+                );
+                self.close_output_for_restart();
+                ProductionLifecycleCompletionSelectionV1::RestartRequired
             }
         }
     }
@@ -1077,6 +1206,9 @@ impl LaunchedProductionLifecycleV1 {
                         Some(PendingLifecycleCompletionV1::Validate(completion));
                     self.settle_parked_lifecycle_validate_completion()
                 }
+                PendingLifecycleCompletionV1::ReadyValidateSuccessor(successor) => {
+                    self.settle_ready_validate_successor(successor, runner.debt())
+                }
                 PendingLifecycleCompletionV1::DeferredValidate(deferred) => {
                     self.register_and_drive_lifecycle_validate_sidecar(deferred, lane_work)
                 }
@@ -1192,16 +1324,122 @@ impl LaunchedProductionLifecycleV1 {
         })
     }
 
+    /// Park only an authenticated recovered Broadcast after exact Apply settlement.
+    ///
+    /// Completion I/O is deliberately returned without dispatch so the opaque cursor advances to
+    /// the active-height driver's terminal Runtime fence. Invalid census state closes output and
+    /// requires restart.
+    pub(in crate::sumeragi) fn drive_apply_terminal_ready_broadcast_turn<'cursor>(
+        &mut self,
+        ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
+        _permit: crate::sumeragi::v2_runner::LifecycleApplyTerminalReadyBroadcastPermitV1,
+    ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
+        let ProductionLifecycleReadyCompletionTurnV1 { runner } = ready;
+        let fence = self.executor.lifecycle_reducer_fence_observation();
+        let selected = match classify_apply_terminal_ready_work(
+            self.owner.classify_completion_ready_work(fence),
+        ) {
+            ProductionApplyTerminalReadyWorkV1::PassThrough => {
+                return ProductionLifecycleCompletionTurnV1::PassThrough(runner);
+            }
+            ProductionApplyTerminalReadyWorkV1::RestartRequired => {
+                iroha_logger::error!(
+                    "Sumeragi v2 post-Apply recovered-Broadcast Ready census failed closed"
+                );
+                self.close_output_for_restart();
+                ProductionLifecycleCompletionSelectionV1::RestartRequired
+            }
+            ProductionApplyTerminalReadyWorkV1::RetainedDirectOutput => {
+                let prepared = self.owner.prepare_apply_terminal_direct_broadcast();
+                let Some(prepared) = prepared else {
+                    iroha_logger::error!(
+                        "Sumeragi v2 post-Apply direct Broadcast lost its exact Ready attestation"
+                    );
+                    self.close_output_for_restart();
+                    return ProductionLifecycleCompletionTurnV1::Selected(
+                        ProductionLifecycleCompletionSelectionV1::RestartRequired,
+                    );
+                };
+                let result = {
+                    let Self {
+                        owner,
+                        executor,
+                        services,
+                        ..
+                    } = self;
+                    executor.settle_apply_terminal_direct_broadcast(owner, services, prepared)
+                };
+                match result {
+                    Ok(
+                        crate::sumeragi::v2_effects::ProductionApplyTerminalDirectBroadcastSettlementV1::Completed,
+                    ) => ProductionLifecycleCompletionSelectionV1::ApplyTerminalDirectBroadcastCompleted,
+                    Ok(
+                        crate::sumeragi::v2_effects::ProductionApplyTerminalDirectBroadcastSettlementV1::SourceRetained,
+                    ) => ProductionLifecycleCompletionSelectionV1::ApplyTerminalDirectBroadcastDeferred,
+                    Err(error) => {
+                        iroha_logger::error!(
+                            %error,
+                            "Sumeragi v2 post-Apply direct Broadcast settlement failed closed"
+                        );
+                        self.close_output_for_restart();
+                        ProductionLifecycleCompletionSelectionV1::RestartRequired
+                    }
+                }
+            }
+            ProductionApplyTerminalReadyWorkV1::RecoveredLifecycleBroadcast => {
+                let result = {
+                    let Self {
+                        owner, services, ..
+                    } = self;
+                    owner.refanout_recovered_lifecycle_signed_broadcast_with_runner_debt(
+                        services,
+                        runner.debt(),
+                    )
+                };
+                if let Err(error) = &result {
+                    iroha_logger::error!(
+                        ?error,
+                        "Sumeragi v2 post-Apply recovered Broadcast refanout failed closed"
+                    );
+                    self.close_output_for_restart();
+                }
+                ProductionLifecycleCompletionSelectionV1::RecoveredLifecycleBroadcastRefanout(
+                    result,
+                )
+            }
+        };
+        ProductionLifecycleCompletionTurnV1::Selected(selected)
+    }
+
     /// Dispatch fresh Ready work only after the caller proves Producer claims are eligible.
     pub(in crate::sumeragi) fn drive_ready_completion_turn<'cursor>(
         &mut self,
         ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
     ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
+        self.drive_ready_completion_turn_with_required_ordinal(ready, None)
+    }
+
+    /// Dispatch only when the full authenticated census naturally selects the
+    /// exact live Apply child retained by the runner claim state.
+    pub(in crate::sumeragi) fn drive_ready_completion_turn_requiring_ordinal<'cursor>(
+        &mut self,
+        ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
+        required_ordinal: u128,
+    ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
+        self.drive_ready_completion_turn_with_required_ordinal(ready, Some(required_ordinal))
+    }
+
+    fn drive_ready_completion_turn_with_required_ordinal<'cursor>(
+        &mut self,
+        ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
+        required_ordinal: Option<u128>,
+    ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
         let ProductionLifecycleReadyCompletionTurnV1 { runner } = ready;
         let fence = self.executor.lifecycle_reducer_fence_observation();
         let selected = match self.owner.classify_completion_ready_work(fence) {
             super::super::ProductionCompletionReadyWorkV1::None
-            | super::super::ProductionCompletionReadyWorkV1::PassThrough => {
+            | super::super::ProductionCompletionReadyWorkV1::PassThrough
+            | super::super::ProductionCompletionReadyWorkV1::RetainedDirectOutput => {
                 return ProductionLifecycleCompletionTurnV1::PassThrough(runner);
             }
             super::super::ProductionCompletionReadyWorkV1::Invalid => {
@@ -1217,7 +1455,19 @@ impl LaunchedProductionLifecycleV1 {
                         services,
                         ..
                     } = self;
-                    owner.dispatch_completion_with_runner_debt(services, executor, runner.debt())
+                    match required_ordinal {
+                        Some(ordinal) => owner.dispatch_completion_requiring_ready_ordinal(
+                            services,
+                            executor,
+                            runner.debt(),
+                            ordinal,
+                        ),
+                        None => owner.dispatch_completion_with_runner_debt(
+                            services,
+                            executor,
+                            runner.debt(),
+                        ),
+                    }
                 };
                 if let Err(error) = &result {
                     iroha_logger::error!(
@@ -1776,6 +2026,30 @@ impl LaunchedProductionLifecycleV1 {
 }
 
 impl ActivatedProductionLifecycleV1 {
+    /// Reauthenticate the sole live Apply across the activated owner.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn live_decision_apply_identity_for_test(
+        &self,
+    ) -> Option<crate::sumeragi::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1>
+    {
+        self.launched.live_decision_apply_identity_for_test()
+    }
+
+    /// Snapshot the activated live-Apply pipeline cut.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn live_decision_apply_pipeline_for_test(
+        &self,
+        key: crate::sumeragi::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1,
+    ) -> (
+        Option<crate::sumeragi::v2_lifecycle_coordinator::LifecycleDecisionApplyDispatchKeyV1>,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) {
+        self.launched.live_decision_apply_pipeline_for_test(key)
+    }
+
     /// Claim the oldest lifecycle-owned ProducerTurn at the exact bounded
     /// local-proposal point held by the serialized runner.
     pub(in crate::sumeragi) fn claim_producer_turn_for_local_proposal(
@@ -1826,6 +2100,27 @@ impl ActivatedProductionLifecycleV1 {
         ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
     ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
         self.launched.drive_ready_completion_turn(ready)
+    }
+
+    /// Consume a physically empty Completion cursor through the sealed post-Apply Broadcast path.
+    pub(in crate::sumeragi) fn drive_apply_terminal_ready_broadcast_turn<'cursor>(
+        &mut self,
+        ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
+        permit: crate::sumeragi::v2_runner::LifecycleApplyTerminalReadyBroadcastPermitV1,
+    ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
+        self.launched
+            .drive_apply_terminal_ready_broadcast_turn(ready, permit)
+    }
+
+    /// Consume a physically empty Completion cursor only when the full
+    /// schedulable census naturally selects the retained live Apply child.
+    pub(in crate::sumeragi) fn drive_ready_completion_turn_requiring_ordinal<'cursor>(
+        &mut self,
+        ready: ProductionLifecycleReadyCompletionTurnV1<'cursor>,
+        required_ordinal: u128,
+    ) -> ProductionLifecycleCompletionTurnV1<'cursor> {
+        self.launched
+            .drive_ready_completion_turn_requiring_ordinal(ready, required_ordinal)
     }
 
     /// Forward one Ingress turn without exposing the launched stack.

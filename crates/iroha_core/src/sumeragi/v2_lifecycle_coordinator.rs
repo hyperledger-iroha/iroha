@@ -238,7 +238,7 @@ pub(in crate::sumeragi) use scheduler_inputs::{
     ProductionRecoveredDecisionFetchPersistenceV1, ProductionRecoveredLifecycleSignDispatchErrorV1,
     ProductionRecoveredLifecycleSignDispatchV1,
     ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1,
-    ProductionRecoveredLifecycleSignedBroadcastRefanoutV1,
+    ProductionRecoveredLifecycleSignedBroadcastRefanoutV1, ReadyValidateSuccessorDispatchV1,
 };
 #[cfg_attr(
     not(test),
@@ -335,12 +335,12 @@ pub(in crate::sumeragi) use work_registry::{
     LiveValidateSignWorkProjectionPermit, PreparedLiveValidateApplyRegistryWork,
     PreparedLiveValidateReportRegistryWork, PreparedLiveValidateSignRegistryWork,
     PreparedReadyDurableValidateAdapterPreview, ReadyDurableValidateAdapterPreviewError,
-    ReadyValidatedExecutorCatalogAuthorityV1,
+    ReadyValidateSuccessorV1, ReadyValidatedExecutorCatalogAuthorityV1,
 };
 pub(in crate::sumeragi) use work_registry::{
     LifecycleOutputAdmissionKeyV1, PendingDurableValidateAdmissionV1,
     PendingLifecycleOutputAdmissionV1, PendingLiveWalSignAdmissionV1,
-    PreparedAuthenticatedGenesisFetchReplayPreAdmission,
+    PreparedApplyTerminalDirectBroadcastV1, PreparedAuthenticatedGenesisFetchReplayPreAdmission,
     PreparedAuthenticatedGenesisStoreReplayPreAdmission,
     PreparedAuthenticatedGenesisStoredReplayPreAdmission,
     PreparedLocalBodyValidateReplayPreAdmission, PreparedRemoteProposalFetchReplayPreAdmission,
@@ -1070,6 +1070,24 @@ impl LifecycleCoordinator {
     }
     /// Select one ready unit for execution outside the coordinator lock.
     fn plan_turn(&mut self, inputs: SchedulerInputs) -> TurnPlan {
+        self.plan_turn_with_required_ordinal(inputs, None)
+    }
+
+    /// Select only when the authenticated census naturally chooses one exact
+    /// retained Ready ordinal.
+    fn plan_turn_requiring_ordinal(
+        &mut self,
+        inputs: SchedulerInputs,
+        required_ordinal: u128,
+    ) -> TurnPlan {
+        self.plan_turn_with_required_ordinal(inputs, Some(required_ordinal))
+    }
+
+    fn plan_turn_with_required_ordinal(
+        &mut self,
+        inputs: SchedulerInputs,
+        required_ordinal: Option<u128>,
+    ) -> TurnPlan {
         if let Some(fault) = self.fault {
             return TurnPlan::FailClosed(fault);
         }
@@ -1180,18 +1198,48 @@ impl LifecycleCoordinator {
             self.fault = Some(CoordinatorFault::InvalidSchedulerInputs);
             return TurnPlan::FailClosed(CoordinatorFault::InvalidSchedulerInputs);
         }
-        for (source, generation) in generations {
-            self.advance_observed_generation(source, generation);
-        }
-        debug_assert_eq!(self.ready_index, prospective_ready);
-        let selected = self
-            .ready_index
+        let selected = prospective_ready
             .iter()
             .copied()
             .filter(|ordinal| selectable_ready.contains(ordinal))
             .filter(|ordinal| self.ready_entry_is_eligible(*ordinal, &selectable_ready))
             .map(|ordinal| (ranks[&ordinal], ordinal))
             .min();
+        if required_ordinal.is_some_and(|required| {
+            !prospective_ready.contains(&required)
+                || selected.is_some_and(|(_, selected)| selected != required)
+        }) {
+            return TurnPlan::FailClosed(CoordinatorFault::InvalidSchedulerInputs);
+        }
+        if required_ordinal.is_some() && selected.is_none() {
+            // An exact-successor capacity retry is drop-inert: unrelated
+            // prospective generations cannot advance while this token remains.
+            let mut waits: BTreeSet<_> = self
+                .records
+                .values()
+                .filter_map(|record| match record.state {
+                    LifecycleState::Waiting(wait) => Some(wait),
+                    LifecycleState::Ready
+                    | LifecycleState::Claimed(_)
+                    | LifecycleState::Terminal(_) => None,
+                })
+                .collect();
+            waits.extend(
+                self.admission_waits
+                    .values()
+                    .map(|waiting| waiting.wait_token),
+            );
+            waits.extend(capacity_waits.values().copied());
+            return if waits.is_empty() {
+                TurnPlan::Idle
+            } else {
+                TurnPlan::Waiting(waits)
+            };
+        }
+        for (source, generation) in generations {
+            self.advance_observed_generation(source, generation);
+        }
+        debug_assert_eq!(self.ready_index, prospective_ready);
         if let Some((rank, selected_ordinal)) = selected {
             let Some(id_value) = self.next_lease else {
                 self.fault = Some(CoordinatorFault::LeaseExhausted);
@@ -1941,6 +1989,48 @@ mod tests {
         let lease = execute(plan_turn_with_modes(&mut coordinator, [(1, 100), (2, 1)]));
         assert_eq!(lease.ordinal(), 2);
         assert_eq!(lease.rank(), selected_rank);
+    }
+    #[test]
+    fn reset16_fresh_h1_required_ready_ordinal_rejects_lower_natural_winner_without_mutation() {
+        let mut coordinator = LifecycleCoordinator::new(context(), 0, capacities(8));
+        for seed in [0x21, 0x22] {
+            admitted(coordinator.admit(AdmissionRequest::Candidate(candidate(
+                seed,
+                LifecycleWorkClass::Fetch,
+                LifecyclePhase::Fetch,
+                InitialLifecycleState::Ready,
+                PredecessorScope::Independent,
+            ))));
+        }
+        let inputs = SchedulerInputs::new(
+            [],
+            [
+                (
+                    1,
+                    SchedulerReadyInputs::new(&coordinator.records[&1], None, [0; 6]),
+                ),
+                (
+                    2,
+                    SchedulerReadyInputs::new(&coordinator.records[&2], None, [1, 0, 0, 0, 0, 0]),
+                ),
+            ],
+        )
+        .expect("two exact Ready rows with ordinal one as the natural winner");
+        let before = format!("{coordinator:?}");
+        let next_lease = coordinator.next_lease;
+        let ready_index = coordinator.ready_index.clone();
+
+        assert_eq!(
+            coordinator.plan_turn_requiring_ordinal(inputs, 2),
+            TurnPlan::FailClosed(CoordinatorFault::InvalidSchedulerInputs)
+        );
+        assert_eq!(format!("{coordinator:?}"), before);
+        assert_eq!(coordinator.next_lease, next_lease);
+        assert_eq!(coordinator.ready_index, ready_index);
+        assert_eq!(coordinator.fault, None);
+        assert!(coordinator.active_lease.is_none());
+        assert_eq!(coordinator.records[&1].state, LifecycleState::Ready);
+        assert_eq!(coordinator.records[&2].state, LifecycleState::Ready);
     }
     #[test]
     fn physical_capacity_filters_selection_without_removing_ready_rows() {

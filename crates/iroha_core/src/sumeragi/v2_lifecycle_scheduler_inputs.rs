@@ -1,7 +1,10 @@
 //! Sealed production authentication for lifecycle planner inputs.
+#[cfg(test)]
+use super::work_registry::ReadyLifecycleBroadcastCarrierV1;
 use super::{
     CapacityClass, LifecycleCoordinator, LifecycleState, LifecycleWorkClass,
     LifecycleWorkRegistryHolder, PreparedLifecycleIngressSelector, ProductionLifecycleOwnerV1,
+    open::ReadyRecoveredLifecycleBroadcastAttestationV1,
     schema::{AttestedReadyValidateDemand, SchedulerInputs, SchedulerReadyInputs},
     selector::{
         PreparedCertifiedServeExactDequeueV1,
@@ -10,9 +13,10 @@ use super::{
     work_registry::{
         ClaimedCertifiedServeDispatchErrorV1, ClaimedCertifiedServeDispatchV1,
         ClaimedProducerTurnErrorV1, ClaimedProducerTurnV1, ConcreteLifecycleWorkRegistry,
-        ReadyCertifiedServeAttestationV1, ReadyLifecycleBroadcastCarrierV1,
-        ReadyLifecycleDecisionApplyDemandV1, ReadyProducerTurnCensusAttestationErrorV1,
-        ReadyRetainedDirectBroadcastAttestationV1,
+        ReadyCertifiedServeAttestationV1, ReadyLifecycleDecisionApplyDemandV1,
+        ReadyProducerTurnCensusAttestationErrorV1, ReadyRetainedDirectBroadcastAttestationV1,
+        RegistryError, SchedulableLifecycleBroadcastCarrierV1,
+        SchedulableRetainedDirectBroadcastAttestationV1,
     },
 };
 #[cfg(test)]
@@ -172,6 +176,30 @@ fn authenticated_retained_direct_broadcast_ready_row(
     factory: &AuthenticatedSchedulerInputsFactory,
     record: &super::LifecycleRecord,
     attestation: ReadyRetainedDirectBroadcastAttestationV1,
+    live_debts: [u64; 6],
+) -> Option<SchedulerReadyInputs> {
+    attestation.matches_ready_record(record).then_some(())?;
+    authenticated_ready_row_with_physical_capacity(
+        factory, record, None, None, None, None, false, live_debts,
+    )
+}
+fn authenticated_schedulable_retained_direct_broadcast_row(
+    factory: &AuthenticatedSchedulerInputsFactory,
+    record: &super::LifecycleRecord,
+    attestation: SchedulableRetainedDirectBroadcastAttestationV1,
+    live_debts: [u64; 6],
+) -> Option<SchedulerReadyInputs> {
+    attestation
+        .matches_schedulable_record(record)
+        .then_some(())?;
+    authenticated_ready_row_with_physical_capacity(
+        factory, record, None, None, None, None, false, live_debts,
+    )
+}
+fn authenticated_ready_recovered_lifecycle_broadcast_row(
+    factory: &AuthenticatedSchedulerInputsFactory,
+    record: &super::LifecycleRecord,
+    attestation: ReadyRecoveredLifecycleBroadcastAttestationV1,
     live_debts: [u64; 6],
 ) -> Option<SchedulerReadyInputs> {
     attestation.matches_ready_record(record).then_some(())?;
@@ -623,7 +651,10 @@ pub(in crate::sumeragi) enum ProductionRecoveredLifecycleSignedBroadcastRefanout
 #[must_use = "the composite lifecycle Completion dispatch result must be observed"]
 pub(in crate::sumeragi) enum ProductionCompletionDispatchV1 {
     /// No physically available row was claimed; every Ready carrier remains unchanged.
-    CapacityUnavailable,
+    CapacityUnavailable {
+        /// Exact live Apply ordinal protected by the executor, when present.
+        protected_live_apply_ordinal: Option<u128>,
+    },
     /// The selected lifecycle Validate now owns one exact durable worker command.
     ValidateQueued {
         /// Exact selected lifecycle ordinal.
@@ -649,6 +680,8 @@ pub(in crate::sumeragi) enum ProductionCompletionDispatchV1 {
     BodyStageAdvanced {
         /// Exact terminalized parent ordinal.
         parent_ordinal: u128,
+        /// Exact actor-global ordinal of the newly Ready child.
+        child_ordinal: u128,
         /// Newly Ready child class.
         child: LifecycleWorkClass,
     },
@@ -656,11 +689,29 @@ pub(in crate::sumeragi) enum ProductionCompletionDispatchV1 {
     ReducerFenceWait {
         /// Exact waiting parent ordinal.
         ordinal: u128,
+        /// Exact reducer-fence generation which must advance before retry.
+        wait: super::WaitToken,
     },
     /// One Validate completion durably advanced without creating a child.
     ValidateNoSuccessor {
         /// Exact terminalized Validate ordinal.
         ordinal: u128,
+    },
+}
+
+/// Move-only result of resolving one retained Ready Validate successor.
+#[must_use = "the exact Validate successor must resolve or remain retained"]
+pub(in crate::sumeragi) enum ReadyValidateSuccessorDispatchV1 {
+    /// The exact successor completed its synchronous or bounded-I/O dispatch.
+    Resolved(ProductionCompletionDispatchV1),
+    /// Physical capacity was unavailable; the unchanged token must be reparked.
+    CapacityUnavailable(super::ReadyValidateSuccessorV1),
+    /// The exact row is parked on its reducer fence and retains the same token.
+    ReducerFencePending {
+        /// Exact move-only successor identity.
+        successor: super::ReadyValidateSuccessorV1,
+        /// Exact reducer fence wait installed on the row.
+        wait: super::WaitToken,
     },
 }
 
@@ -702,6 +753,8 @@ pub(crate) enum ProductionCompletionReadyWorkV1 {
     CompletionIo,
     /// A recovered Broadcast has a full-census refanout transaction.
     RecoveredLifecycleBroadcast,
+    /// The oldest Ready row is a direct output retained by executor settlement.
+    RetainedDirectOutput,
     /// Another ordinary/stateful owner must run.
     PassThrough,
     /// Coordinator state is not safe to classify without restart.
@@ -713,19 +766,27 @@ enum AuthenticatedRecoveredCompletionReadyV1 {
     Sign(super::work_registry::ReadyRecoveredLifecycleSignAttestationV1),
     Fetch(super::work_registry::ReadyRecoveredDecisionFetchAttestationV1),
     CertifiedBody(super::work_registry::ReadyCertifiedBodyPipelineAttestationV1),
-    RetainedDirectBroadcast(ReadyRetainedDirectBroadcastAttestationV1),
+    RetainedDirectBroadcast(SchedulableRetainedDirectBroadcastAttestationV1),
+    RetainedRecoveredBroadcast(ReadyRecoveredLifecycleBroadcastAttestationV1),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchedulableCompletionBroadcastCarrierV1 {
+    RetainedDirectOutput(SchedulableRetainedDirectBroadcastAttestationV1),
+    RetainedRecoveredOutput(ReadyRecoveredLifecycleBroadcastAttestationV1),
+    RecoveredRefanout,
 }
 
 fn classify_completion_ready_classes(
     classes: &[LifecycleWorkClass],
-    has_retained_direct_output: bool,
+    has_retained_output: bool,
     oldest_is_retained_direct_output: bool,
 ) -> ProductionCompletionReadyWorkV1 {
     if oldest_is_retained_direct_output {
-        return ProductionCompletionReadyWorkV1::PassThrough;
+        return ProductionCompletionReadyWorkV1::RetainedDirectOutput;
     }
     if classes.is_empty() {
-        return if has_retained_direct_output {
+        return if has_retained_output {
             ProductionCompletionReadyWorkV1::PassThrough
         } else {
             ProductionCompletionReadyWorkV1::None
@@ -1158,10 +1219,38 @@ impl ProductionLifecycleOwnerV1 {
         )
     }
 
-    fn classify_schedulable_completion_work(
+    fn attest_schedulable_completion_broadcast_carrier(
+        &self,
+        ordinal: u128,
+        fence: Option<crate::sumeragi::v2::LifecycleReducerFenceObservationV1>,
+    ) -> Result<SchedulableCompletionBroadcastCarrierV1, RegistryError> {
+        let retained_recovered = self.attest_ready_recovered_lifecycle_broadcast(ordinal);
+        let registered = self
+            .registry
+            .registry()
+            .attest_schedulable_lifecycle_broadcast_carrier(&self.coordinator, ordinal, fence);
+        match (retained_recovered, registered) {
+            (Some(attestation), Err(RegistryError::Missing)) => {
+                Ok(SchedulableCompletionBroadcastCarrierV1::RetainedRecoveredOutput(attestation))
+            }
+            (
+                None,
+                Ok(SchedulableLifecycleBroadcastCarrierV1::RetainedDirectOutput(attestation)),
+            ) => Ok(SchedulableCompletionBroadcastCarrierV1::RetainedDirectOutput(attestation)),
+            (None, Ok(SchedulableLifecycleBroadcastCarrierV1::RecoveredRefanout)) => {
+                Ok(SchedulableCompletionBroadcastCarrierV1::RecoveredRefanout)
+            }
+            (None, Err(error)) => Err(error),
+            (Some(_), Ok(_) | Err(_)) => Err(RegistryError::CorruptWork),
+        }
+    }
+
+    pub(super) fn classify_schedulable_completion_work(
         &self,
         schedulable: &BTreeSet<u128>,
+        fence: Option<crate::sumeragi::v2::LifecycleReducerFenceObservationV1>,
     ) -> ProductionCompletionReadyWorkV1 {
+        let mut retained_outputs = BTreeSet::new();
         let mut retained_direct_outputs = BTreeSet::new();
         let mut classes = Vec::with_capacity(schedulable.len());
         for ordinal in schedulable {
@@ -1172,17 +1261,20 @@ impl ProductionLifecycleOwnerV1 {
                 classes.push(record.work_class);
                 continue;
             }
-            match self
-                .registry
-                .registry()
-                .attest_ready_lifecycle_broadcast_carrier(&self.coordinator, *ordinal)
-            {
-                Ok(ReadyLifecycleBroadcastCarrierV1::RetainedDirectOutput(_)) => {
-                    if !retained_direct_outputs.insert(*ordinal) {
+            match self.attest_schedulable_completion_broadcast_carrier(*ordinal, fence) {
+                Ok(SchedulableCompletionBroadcastCarrierV1::RetainedDirectOutput(_)) => {
+                    if !retained_outputs.insert(*ordinal)
+                        || !retained_direct_outputs.insert(*ordinal)
+                    {
                         return ProductionCompletionReadyWorkV1::Invalid;
                     }
                 }
-                Ok(ReadyLifecycleBroadcastCarrierV1::RecoveredRefanout) => {
+                Ok(SchedulableCompletionBroadcastCarrierV1::RetainedRecoveredOutput(_)) => {
+                    if !retained_outputs.insert(*ordinal) {
+                        return ProductionCompletionReadyWorkV1::Invalid;
+                    }
+                }
+                Ok(SchedulableCompletionBroadcastCarrierV1::RecoveredRefanout) => {
                     classes.push(record.work_class);
                 }
                 Err(_) => return ProductionCompletionReadyWorkV1::Invalid,
@@ -1193,7 +1285,7 @@ impl ProductionLifecycleOwnerV1 {
             .is_some_and(|ordinal| retained_direct_outputs.contains(ordinal));
         classify_completion_ready_classes(
             &classes,
-            !retained_direct_outputs.is_empty(),
+            !retained_outputs.is_empty(),
             oldest_is_retained_direct_output,
         )
     }
@@ -1239,7 +1331,139 @@ impl ProductionLifecycleOwnerV1 {
                     .then_some(*ordinal)
                 }),
         );
-        self.classify_schedulable_completion_work(&schedulable)
+        self.classify_schedulable_completion_work(&schedulable, Some(fence))
+    }
+
+    /// Wake only a fence-expired direct Broadcast that globally precedes post-Apply cold output.
+    ///
+    /// The full schedulable census is reclassified before the reducer generation
+    /// advances. A prospectively Ready non-direct owner is rejected here so a
+    /// higher cold Broadcast cannot overtake it while it is absent from
+    /// `ready_index`.
+    pub(in crate::sumeragi) fn wake_apply_terminal_direct_broadcast_if_fenced(
+        &mut self,
+        fence: crate::sumeragi::v2::LifecycleReducerFenceObservationV1,
+    ) -> Result<bool, ProductionSchedulerInputsError> {
+        if let Some(fault) = self.coordinator.fault {
+            return Err(ProductionSchedulerInputsError::CoordinatorFaulted(fault));
+        }
+        if let Some(lease) = self.coordinator.active_lease.as_ref() {
+            return Err(ProductionSchedulerInputsError::UnsettledLease(lease.id));
+        }
+        let exact_ready = self
+            .coordinator
+            .records
+            .iter()
+            .filter_map(|(ordinal, record)| {
+                matches!(record.state, LifecycleState::Ready).then_some(*ordinal)
+            })
+            .collect::<BTreeSet<_>>();
+        if exact_ready != self.coordinator.ready_index {
+            return Err(ProductionSchedulerInputsError::InvalidReadyCensus);
+        }
+        let reducer_fence_wakes = self
+            .coordinator
+            .records
+            .iter()
+            .filter_map(|(ordinal, record)| {
+                matches!(
+                    record.state,
+                    LifecycleState::Waiting(wait)
+                        if wait.source() == fence.source()
+                            && wait.observed_generation() < fence.generation()
+                )
+                .then_some(*ordinal)
+            })
+            .collect::<BTreeSet<_>>();
+        let mut schedulable = exact_ready;
+        schedulable.extend(reducer_fence_wakes.iter().copied());
+        let Some(ordinal) = schedulable.first().copied() else {
+            return Ok(false);
+        };
+        if !reducer_fence_wakes.contains(&ordinal) {
+            return Ok(false);
+        }
+        if self.classify_schedulable_completion_work(&schedulable, Some(fence))
+            != ProductionCompletionReadyWorkV1::RetainedDirectOutput
+        {
+            let record = self
+                .coordinator
+                .records
+                .get(&ordinal)
+                .ok_or(ProductionSchedulerInputsError::InvalidReadyCensus)?;
+            return Err(ProductionSchedulerInputsError::UnsupportedReadyCarrier {
+                ordinal,
+                work_class: record.work_class,
+            });
+        }
+        for wake_ordinal in reducer_fence_wakes {
+            let record = self
+                .coordinator
+                .records
+                .get(&wake_ordinal)
+                .ok_or(ProductionSchedulerInputsError::InvalidReadyCensus)?;
+            let Ok(SchedulableLifecycleBroadcastCarrierV1::RetainedDirectOutput(attestation)) =
+                self.registry
+                    .registry()
+                    .attest_schedulable_lifecycle_broadcast_carrier(
+                        &self.coordinator,
+                        wake_ordinal,
+                        Some(fence),
+                    )
+            else {
+                return Err(ProductionSchedulerInputsError::UnsupportedReadyCarrier {
+                    ordinal: wake_ordinal,
+                    work_class: record.work_class,
+                });
+            };
+            if !attestation.matches_schedulable_record(record) {
+                return Err(ProductionSchedulerInputsError::UnsupportedReadyCarrier {
+                    ordinal: wake_ordinal,
+                    work_class: record.work_class,
+                });
+            }
+        }
+        self.coordinator
+            .advance_observed_generation(fence.source(), fence.generation());
+        let exact_ready_after_wake = self
+            .coordinator
+            .records
+            .iter()
+            .filter_map(|(ordinal, record)| {
+                matches!(record.state, LifecycleState::Ready).then_some(*ordinal)
+            })
+            .collect::<BTreeSet<_>>();
+        if exact_ready_after_wake != self.coordinator.ready_index
+            || self.coordinator.ready_index.first().copied() != Some(ordinal)
+        {
+            return Err(ProductionSchedulerInputsError::InvalidReadyCensus);
+        }
+        Ok(true)
+    }
+
+    /// Seal the already-Ready global-minimum direct Broadcast after Apply terminal settlement.
+    ///
+    /// Reducer-fence wake publication is deliberately a separate outer turn;
+    /// this read-only mint cannot combine generation advancement with service I/O.
+    pub(in crate::sumeragi) fn prepare_apply_terminal_direct_broadcast(
+        &self,
+    ) -> Option<super::work_registry::PreparedApplyTerminalDirectBroadcastV1> {
+        let exact_ready = self
+            .coordinator
+            .records
+            .iter()
+            .filter_map(|(ordinal, record)| {
+                matches!(record.state, LifecycleState::Ready).then_some(*ordinal)
+            })
+            .collect::<BTreeSet<_>>();
+        if exact_ready != self.coordinator.ready_index {
+            return None;
+        }
+        let ordinal = self.coordinator.ready_index.first().copied()?;
+        self.registry
+            .registry()
+            .prepare_apply_terminal_direct_broadcast(&self.coordinator, ordinal)
+            .ok()
     }
 
     /// Plan one turn from the complete directly-owned production Ready census.
@@ -1309,7 +1533,7 @@ impl ProductionLifecycleOwnerV1 {
                 if !self.coordinator.park_validate_on_reducer_fence(lease, wait) {
                     return Err(ProductionCompletionDispatchErrorV1::UnexpectedPlan);
                 }
-                Ok(ProductionCompletionDispatchV1::ReducerFenceWait { ordinal })
+                Ok(ProductionCompletionDispatchV1::ReducerFenceWait { ordinal, wait })
             }
             Kind::ValidatedInactive
             | Kind::ValidatedNoEffect
@@ -1365,6 +1589,7 @@ impl ProductionLifecycleOwnerV1 {
                         return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
                     }
                 };
+                let child_ordinal = transition.child_ordinal();
                 if transition.persist_and_publish().is_err() {
                     iroha_logger::error!(
                         ordinal,
@@ -1374,6 +1599,7 @@ impl ProductionLifecycleOwnerV1 {
                 }
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
+                    child_ordinal,
                     child: LifecycleWorkClass::SignVote,
                 })
             }
@@ -1406,6 +1632,7 @@ impl ProductionLifecycleOwnerV1 {
                         return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
                     }
                 };
+                let child_ordinal = transition.child_ordinal();
                 if transition.persist_and_publish().is_err() {
                     iroha_logger::error!(
                         ordinal,
@@ -1415,6 +1642,7 @@ impl ProductionLifecycleOwnerV1 {
                 }
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
+                    child_ordinal,
                     child: LifecycleWorkClass::InvalidBodyReport,
                 })
             }
@@ -1473,6 +1701,7 @@ impl ProductionLifecycleOwnerV1 {
                 }
                 Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
                     parent_ordinal: ordinal,
+                    child_ordinal,
                     child: LifecycleWorkClass::Apply,
                 })
             }
@@ -1541,7 +1770,7 @@ impl ProductionLifecycleOwnerV1 {
                 {
                     return Err(ProductionCompletionDispatchErrorV1::UnexpectedPlan);
                 }
-                return Ok(ProductionCompletionDispatchV1::ReducerFenceWait { ordinal });
+                return Ok(ProductionCompletionDispatchV1::ReducerFenceWait { ordinal, wait });
             }
             Ok(crate::sumeragi::v2::CertifiedFetchStoreAdapterPreparationV1::Inactive) | Err(_) => {
                 drop(execution);
@@ -1567,6 +1796,7 @@ impl ProductionLifecycleOwnerV1 {
                 return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
             }
         };
+        let child_ordinal = transition.child_ordinal();
         let output_guard = services.lifecycle_output_guard();
         let Some(operation) = output_guard.begin_fail_stop_operation() else {
             drop(transition);
@@ -1585,6 +1815,7 @@ impl ProductionLifecycleOwnerV1 {
         operation.complete();
         Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
             parent_ordinal: ordinal,
+            child_ordinal,
             child: LifecycleWorkClass::Store,
         })
     }
@@ -1649,7 +1880,7 @@ impl ProductionLifecycleOwnerV1 {
                 {
                     return Err(ProductionCompletionDispatchErrorV1::UnexpectedPlan);
                 }
-                return Ok(ProductionCompletionDispatchV1::ReducerFenceWait { ordinal });
+                return Ok(ProductionCompletionDispatchV1::ReducerFenceWait { ordinal, wait });
             }
             Ok(crate::sumeragi::v2::DurableStoreValidateAdapterPreparationV1::Inactive) => {
                 iroha_logger::error!(
@@ -1695,6 +1926,7 @@ impl ProductionLifecycleOwnerV1 {
                 return Err(ProductionCompletionDispatchErrorV1::DispatchProjection);
             }
         };
+        let child_ordinal = transition.child_ordinal();
         let output_guard = services.lifecycle_output_guard();
         let Some(operation) = output_guard.begin_fail_stop_operation() else {
             drop(transition);
@@ -1718,6 +1950,7 @@ impl ProductionLifecycleOwnerV1 {
         operation.complete();
         Ok(ProductionCompletionDispatchV1::BodyStageAdvanced {
             parent_ordinal: ordinal,
+            child_ordinal,
             child: LifecycleWorkClass::Validate,
         })
     }
@@ -1732,6 +1965,38 @@ impl ProductionLifecycleOwnerV1 {
         services: &mut ProductionV2Services,
         executor: &mut V2EffectExecutor<SerializedV2Runtime>,
         runner_debt: u64,
+    ) -> Result<ProductionCompletionDispatchV1, ProductionCompletionDispatchErrorV1> {
+        self.dispatch_completion_with_runner_debt_and_required_ordinal(
+            services,
+            executor,
+            runner_debt,
+            None,
+        )
+    }
+
+    /// Run the same complete authenticated census while requiring its natural
+    /// scheduler winner to be one exact retained Ready ordinal.
+    pub(super) fn dispatch_completion_requiring_ready_ordinal(
+        &mut self,
+        services: &mut ProductionV2Services,
+        executor: &mut V2EffectExecutor<SerializedV2Runtime>,
+        runner_debt: u64,
+        required_ordinal: u128,
+    ) -> Result<ProductionCompletionDispatchV1, ProductionCompletionDispatchErrorV1> {
+        self.dispatch_completion_with_runner_debt_and_required_ordinal(
+            services,
+            executor,
+            runner_debt,
+            Some(required_ordinal),
+        )
+    }
+
+    fn dispatch_completion_with_runner_debt_and_required_ordinal(
+        &mut self,
+        services: &mut ProductionV2Services,
+        executor: &mut V2EffectExecutor<SerializedV2Runtime>,
+        runner_debt: u64,
+        required_ordinal: Option<u128>,
     ) -> Result<ProductionCompletionDispatchV1, ProductionCompletionDispatchErrorV1> {
         if let Some(fault) = self.coordinator.fault {
             return Err(ProductionCompletionDispatchErrorV1::CoordinatorFaulted(
@@ -1959,25 +2224,25 @@ impl ProductionLifecycleOwnerV1 {
                     )
                 }
                 LifecycleWorkClass::Broadcast => {
-                    let attestation = match self
-                        .registry
-                        .registry()
-                        .attest_ready_lifecycle_broadcast_carrier(&self.coordinator, *ordinal)
+                    let ready = match self
+                        .attest_schedulable_completion_broadcast_carrier(*ordinal, Some(fence))
                         .map_err(|_| ProductionCompletionDispatchErrorV1::InvalidCarrier)?
                     {
-                        ReadyLifecycleBroadcastCarrierV1::RetainedDirectOutput(attestation) => {
-                            attestation
-                        }
-                        ReadyLifecycleBroadcastCarrierV1::RecoveredRefanout => {
+                        SchedulableCompletionBroadcastCarrierV1::RetainedDirectOutput(
+                            attestation,
+                        ) => AuthenticatedRecoveredCompletionReadyV1::RetainedDirectBroadcast(
+                            attestation,
+                        ),
+                        SchedulableCompletionBroadcastCarrierV1::RetainedRecoveredOutput(
+                            attestation,
+                        ) => AuthenticatedRecoveredCompletionReadyV1::RetainedRecoveredBroadcast(
+                            attestation,
+                        ),
+                        SchedulableCompletionBroadcastCarrierV1::RecoveredRefanout => {
                             return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
                         }
                     };
-                    (
-                        AuthenticatedRecoveredCompletionReadyV1::RetainedDirectBroadcast(
-                            attestation,
-                        ),
-                        None,
-                    )
+                    (ready, None)
                 }
                 LifecycleWorkClass::EnterView
                 | LifecycleWorkClass::EquivocationReport
@@ -2029,6 +2294,7 @@ impl ProductionLifecycleOwnerV1 {
             let retained_direct_output = matches!(
                 &ready,
                 AuthenticatedRecoveredCompletionReadyV1::RetainedDirectBroadcast(_)
+                    | AuthenticatedRecoveredCompletionReadyV1::RetainedRecoveredBroadcast(_)
             );
             let (physical_available, predecessor_debt) = if retained_direct_output {
                 (false, 0)
@@ -2099,13 +2365,21 @@ impl ProductionLifecycleOwnerV1 {
                     )
                 }
                 AuthenticatedRecoveredCompletionReadyV1::RetainedDirectBroadcast(attestation) => {
-                    authenticated_retained_direct_broadcast_ready_row(
+                    authenticated_schedulable_retained_direct_broadcast_row(
                         &factory,
                         record,
                         attestation,
                         live_debts,
                     )
                 }
+                AuthenticatedRecoveredCompletionReadyV1::RetainedRecoveredBroadcast(
+                    attestation,
+                ) => authenticated_ready_recovered_lifecycle_broadcast_row(
+                    &factory,
+                    record,
+                    attestation,
+                    live_debts,
+                ),
             }
             .ok_or(ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
             if ready_rows.insert(ordinal, row).is_some() {
@@ -2118,13 +2392,21 @@ impl ProductionLifecycleOwnerV1 {
             BTreeMap::from([(fence.source(), fence.generation())])
         };
         let inputs = authenticated_scheduler_inputs(factory, generations, ready_rows);
-        let lease = match self.coordinator.plan_turn(inputs) {
+        let plan = match required_ordinal {
+            Some(ordinal) => self
+                .coordinator
+                .plan_turn_requiring_ordinal(inputs, ordinal),
+            None => self.coordinator.plan_turn(inputs),
+        };
+        let lease = match plan {
             super::TurnPlan::Execute(lease) => lease,
             super::TurnPlan::Waiting(_) | super::TurnPlan::Idle => {
                 if let Some(census) = census {
                     census.complete_without_selection();
                 }
-                return Ok(ProductionCompletionDispatchV1::CapacityUnavailable);
+                return Ok(ProductionCompletionDispatchV1::CapacityUnavailable {
+                    protected_live_apply_ordinal,
+                });
             }
             super::TurnPlan::FailClosed(_) => {
                 return Err(ProductionCompletionDispatchErrorV1::UnexpectedPlan);
@@ -2312,6 +2594,101 @@ impl ProductionLifecycleOwnerV1 {
             }
         }
     }
+
+    /// Resolve one exact same-address Ready Validate successor ahead of
+    /// physical completion classification.
+    pub(super) fn dispatch_ready_validate_successor(
+        &mut self,
+        services: &mut ProductionV2Services,
+        executor: &mut V2EffectExecutor<SerializedV2Runtime>,
+        successor: super::ReadyValidateSuccessorV1,
+        runner_debt: u64,
+    ) -> Result<ReadyValidateSuccessorDispatchV1, ProductionCompletionDispatchErrorV1> {
+        let ordinal = successor.lifecycle_ordinal();
+        let Some(record) = self.coordinator.records.get(&ordinal) else {
+            return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+        };
+        match successor.reducer_fence_wait() {
+            Some(wait)
+                if record.state == LifecycleState::Waiting(wait)
+                    && !self.coordinator.ready_index.contains(&ordinal)
+                    && wait.source()
+                        == super::projection::reducer_fence_wait_source(
+                            self.coordinator.active_context,
+                        ) => {}
+            None if record.state == LifecycleState::Ready
+                && self.coordinator.ready_index.contains(&ordinal) => {}
+            Some(_) | None => {
+                return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+            }
+        }
+        let attestation = self
+            .coordinator
+            .attest_ready_validate_demand(&self.registry, ordinal)
+            .map_err(|_| ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
+        if !successor.exactly_matches_ready_attestation(attestation) {
+            return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+        }
+        if let Some(wait) = successor.reducer_fence_wait() {
+            let fence = executor.lifecycle_reducer_fence_observation();
+            if fence.source() != wait.source() {
+                return Err(ProductionCompletionDispatchErrorV1::InvalidCarrier);
+            }
+            if fence.generation() <= wait.observed_generation() {
+                return Ok(ReadyValidateSuccessorDispatchV1::ReducerFencePending {
+                    successor,
+                    wait,
+                });
+            }
+        }
+        let selected = self.dispatch_completion_requiring_ready_ordinal(
+            services,
+            executor,
+            runner_debt,
+            ordinal,
+        )?;
+        if matches!(
+            selected,
+            ProductionCompletionDispatchV1::CapacityUnavailable { .. }
+        ) {
+            return Ok(ReadyValidateSuccessorDispatchV1::CapacityUnavailable(
+                successor,
+            ));
+        }
+        if let ProductionCompletionDispatchV1::ReducerFenceWait {
+            ordinal: selected_ordinal,
+            wait,
+        } = &selected
+        {
+            if *selected_ordinal != ordinal {
+                return Err(ProductionCompletionDispatchErrorV1::UnexpectedPlan);
+            }
+            let successor = successor
+                .retain_on_reducer_fence(*wait)
+                .ok_or(ProductionCompletionDispatchErrorV1::InvalidCarrier)?;
+            return Ok(ReadyValidateSuccessorDispatchV1::ReducerFencePending {
+                successor,
+                wait: *wait,
+            });
+        }
+        let exact = match &selected {
+            ProductionCompletionDispatchV1::BodyStageAdvanced { parent_ordinal, .. } => {
+                !successor.requires_io_dispatch() && *parent_ordinal == ordinal
+            }
+            ProductionCompletionDispatchV1::ValidateQueued {
+                ordinal: selected_ordinal,
+            } => successor.requires_io_dispatch() && *selected_ordinal == ordinal,
+            ProductionCompletionDispatchV1::ValidateNoSuccessor {
+                ordinal: selected_ordinal,
+            } => *selected_ordinal == ordinal,
+            _ => false,
+        };
+        if !exact {
+            return Err(ProductionCompletionDispatchErrorV1::UnexpectedPlan);
+        }
+        Ok(ReadyValidateSuccessorDispatchV1::Resolved(selected))
+    }
+
     /// Reserve, claim, and dispatch the sole Ready lifecycle-owned recovered Sign.
     ///
     /// The current Completion cursor is borrow-bound. Worker capacity is
@@ -2574,9 +2951,7 @@ impl ProductionLifecycleOwnerV1 {
                 continue;
             }
             let carrier = self
-                .registry
-                .registry()
-                .attest_ready_lifecycle_broadcast_carrier(&self.coordinator, *ready_ordinal)
+                .attest_schedulable_completion_broadcast_carrier(*ready_ordinal, None)
                 .map_err(|_| {
                     ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1::InvalidCarrier
                 })?;
@@ -2587,8 +2962,11 @@ impl ProductionLifecycleOwnerV1 {
             }
         }
         let Some(ordinal) = broadcast_carriers.iter().find_map(|(ordinal, carrier)| {
-            matches!(carrier, ReadyLifecycleBroadcastCarrierV1::RecoveredRefanout)
-                .then_some(*ordinal)
+            matches!(
+                carrier,
+                SchedulableCompletionBroadcastCarrierV1::RecoveredRefanout
+            )
+            .then_some(*ordinal)
         }) else {
             if exact_ready.is_empty() {
                 return Ok(ProductionRecoveredLifecycleSignedBroadcastRefanoutV1::None);
@@ -2647,15 +3025,23 @@ impl ProductionLifecycleOwnerV1 {
                         ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1::InvalidReadyCensus,
                     )?
                 {
-                    ReadyLifecycleBroadcastCarrierV1::RetainedDirectOutput(attestation) => {
-                        authenticated_retained_direct_broadcast_ready_row(
+                    SchedulableCompletionBroadcastCarrierV1::RetainedDirectOutput(attestation) => {
+                        authenticated_schedulable_retained_direct_broadcast_row(
                             &factory,
                             ready_record,
                             attestation,
                             live_debts,
                         )
                     }
-                    ReadyLifecycleBroadcastCarrierV1::RecoveredRefanout => {
+                    SchedulableCompletionBroadcastCarrierV1::RetainedRecoveredOutput(
+                        attestation,
+                    ) => authenticated_ready_recovered_lifecycle_broadcast_row(
+                        &factory,
+                        ready_record,
+                        attestation,
+                        live_debts,
+                    ),
+                    SchedulableCompletionBroadcastCarrierV1::RecoveredRefanout => {
                         self.registry
                             .attest_ready_recovered_lifecycle_signed_broadcast(
                                 &self.coordinator,
@@ -3689,7 +4075,9 @@ mod recovered_sign_capacity_tests {
             owner
                 .dispatch_completion_with_runner_debt(&mut services, &mut executor, 0,)
                 .expect("a saturated joint census is a typed unavailable turn"),
-            ProductionCompletionDispatchV1::CapacityUnavailable
+            ProductionCompletionDispatchV1::CapacityUnavailable {
+                protected_live_apply_ordinal: None,
+            }
         );
         assert_eq!(
             owner.recovered_broadcast_scheduler_state_for_test(broadcast),
@@ -4342,7 +4730,7 @@ impl ProductionLifecycleOwnerV1 {
         if exact_ready != self.coordinator.ready_index {
             return ProductionCompletionReadyWorkV1::Invalid;
         }
-        self.classify_schedulable_completion_work(&exact_ready)
+        self.classify_schedulable_completion_work(&exact_ready, None)
     }
 
     /// Drift only one Ready row's physical digest away from its concrete

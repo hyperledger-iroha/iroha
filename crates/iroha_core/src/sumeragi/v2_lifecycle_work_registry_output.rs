@@ -43,6 +43,16 @@ pub(super) enum ReadyLifecycleBroadcastCarrierV1 {
     RecoveredRefanout,
 }
 
+/// Classification of one exact Broadcast row admitted to the current
+/// scheduler census, including a direct output waiting on the reducer fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SchedulableLifecycleBroadcastCarrierV1 {
+    /// An ordinary runtime output remains owned by generic output settlement.
+    RetainedDirectOutput(SchedulableRetainedDirectBroadcastAttestationV1),
+    /// A typed recovered Sign successor owns one dedicated refanout transaction.
+    RecoveredRefanout,
+}
+
 /// Registry seal for one Ready direct Broadcast which scheduling may observe
 /// but must never claim through a recovered-refanout or fresh-I/O path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +70,53 @@ impl ReadyRetainedDirectBroadcastAttestationV1 {
             && record.ordinal == self.address.ordinal
             && exact_single_record_slot(record, LifecycleWorkClass::Broadcast.capacity_class())
                 == Some((self.address.slot, self.digest))
+    }
+}
+
+/// Registry seal for one exact direct Broadcast in the current scheduler
+/// census, including its pre-planning Ready or reducer-fence Waiting state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SchedulableRetainedDirectBroadcastAttestationV1 {
+    address: ConcreteWorkAddress,
+    digest: LifecycleDigest,
+    state: super::LifecycleState,
+}
+impl SchedulableRetainedDirectBroadcastAttestationV1 {
+    /// Rejoin the seal to the unchanged row before minting a scheduler input.
+    pub(super) fn matches_schedulable_record(self, record: &super::LifecycleRecord) -> bool {
+        record.state == self.state
+            && record.work_class == LifecycleWorkClass::Broadcast
+            && record.owner == self.address.owner
+            && record.ordinal == self.address.ordinal
+            && exact_single_record_slot(record, LifecycleWorkClass::Broadcast.capacity_class())
+                == Some((self.address.slot, self.digest))
+    }
+}
+
+/// Move-only authority to settle one exact Ready direct Broadcast after Apply.
+#[must_use = "the attested direct Broadcast must be settled or failed closed"]
+pub(in crate::sumeragi) struct PreparedApplyTerminalDirectBroadcastV1 {
+    address: ConcreteWorkAddress,
+    digest: LifecycleDigest,
+    pending_key: LifecycleOutputAdmissionKeyV1,
+    _linearity: ApplyTerminalDirectBroadcastLinearityV1,
+}
+
+struct ApplyTerminalDirectBroadcastLinearityV1;
+
+impl Drop for ApplyTerminalDirectBroadcastLinearityV1 {
+    fn drop(&mut self) {}
+}
+
+impl PreparedApplyTerminalDirectBroadcastV1 {
+    /// Return the immutable lifecycle ordinal of the attested Broadcast row.
+    pub(in crate::sumeragi) const fn ordinal(&self) -> u128 {
+        self.address.ordinal
+    }
+
+    /// Return the exact executor pending-map key copied from the installed carrier.
+    pub(in crate::sumeragi) const fn pending_key(&self) -> LifecycleOutputAdmissionKeyV1 {
+        self.pending_key
     }
 }
 
@@ -296,6 +353,189 @@ impl ConcreteLifecycleWorkRegistry {
             | ConcreteLifecycleWorkKind::DurableCertifiedServe(_)
             | ConcreteLifecycleWorkKind::DurableProducerTurn(_) => Err(RegistryError::CorruptWork),
         }
+    }
+
+    /// Classify one exact Broadcast admitted to the current scheduler census.
+    pub(super) fn attest_schedulable_lifecycle_broadcast_carrier(
+        &self,
+        coordinator: &LifecycleCoordinator,
+        ordinal: u128,
+        fence: Option<crate::sumeragi::v2::LifecycleReducerFenceObservationV1>,
+    ) -> Result<SchedulableLifecycleBroadcastCarrierV1, RegistryError> {
+        if coordinator.fault.is_some() || coordinator.active_lease.is_some() {
+            return Err(RegistryError::CorruptWork);
+        }
+        let record = coordinator
+            .records
+            .get(&ordinal)
+            .ok_or(RegistryError::Missing)?;
+        if record.work_class != LifecycleWorkClass::Broadcast {
+            return Err(RegistryError::CorruptWork);
+        }
+        match record.state {
+            super::LifecycleState::Ready => {
+                if !coordinator.ready_index.contains(&ordinal) {
+                    return Err(RegistryError::CorruptWork);
+                }
+                return self
+                    .attest_ready_lifecycle_broadcast_carrier(coordinator, ordinal)
+                    .map(|carrier| match carrier {
+                        ReadyLifecycleBroadcastCarrierV1::RetainedDirectOutput(attestation) => {
+                            SchedulableLifecycleBroadcastCarrierV1::RetainedDirectOutput(
+                                SchedulableRetainedDirectBroadcastAttestationV1 {
+                                    address: attestation.address,
+                                    digest: attestation.digest,
+                                    state: record.state,
+                                },
+                            )
+                        }
+                        ReadyLifecycleBroadcastCarrierV1::RecoveredRefanout => {
+                            SchedulableLifecycleBroadcastCarrierV1::RecoveredRefanout
+                        }
+                    });
+            }
+            super::LifecycleState::Waiting(wait)
+                if fence.is_some_and(|fence| {
+                    !coordinator.ready_index.contains(&ordinal)
+                        && fence.source()
+                            == super::projection::reducer_fence_wait_source(
+                                coordinator.active_context,
+                            )
+                        && wait.source() == fence.source()
+                        && wait.observed_generation() < fence.generation()
+                        && coordinator.observed_generation.get(&wait.source())
+                            == Some(&wait.observed_generation())
+                }) => {}
+            super::LifecycleState::Waiting(_)
+            | super::LifecycleState::Claimed(_)
+            | super::LifecycleState::Terminal(_) => {
+                return Err(RegistryError::CorruptWork);
+            }
+        }
+        let (slot, digest) =
+            exact_single_record_slot(record, LifecycleWorkClass::Broadcast.capacity_class())
+                .ok_or(RegistryError::InvalidAdmissionShape)?;
+        let address = ConcreteWorkAddress::new(record.owner, ordinal, slot)
+            .ok_or(RegistryError::InvalidAddress)?;
+        let work = self.entries.get(&address).ok_or(RegistryError::Missing)?;
+        if work.digest != digest {
+            return Err(RegistryError::DigestMismatch);
+        }
+        match &work.kind {
+            ConcreteLifecycleWorkKind::PendingAdapter {
+                effect,
+                pending,
+                replay_authority: _,
+            } if lifecycle_output_row_matches(coordinator, address, work, effect, pending) => Ok(
+                SchedulableLifecycleBroadcastCarrierV1::RetainedDirectOutput(
+                    SchedulableRetainedDirectBroadcastAttestationV1 {
+                        address,
+                        digest,
+                        state: record.state,
+                    },
+                ),
+            ),
+            ConcreteLifecycleWorkKind::PendingAdapter { .. }
+            | ConcreteLifecycleWorkKind::DurableRecoveredLifecycleSignedBroadcast(_)
+            | ConcreteLifecycleWorkKind::CertifiedFetchCompletion(_)
+            | ConcreteLifecycleWorkKind::DurableStoreBody(_)
+            | ConcreteLifecycleWorkKind::DurableValidateBody(_)
+            | ConcreteLifecycleWorkKind::DurableValidateCompletion(_)
+            | ConcreteLifecycleWorkKind::DurableLiveWalApply(_)
+            | ConcreteLifecycleWorkKind::DurableLiveWalSign(_)
+            | ConcreteLifecycleWorkKind::DurableRecoveredWalSign(_)
+            | ConcreteLifecycleWorkKind::DurableRecoveredLifecycleNextWalVoteSign(_)
+            | ConcreteLifecycleWorkKind::DurableRecoveredWalControlSign(_)
+            | ConcreteLifecycleWorkKind::DurableRecoveredWalDecisionFetch(_)
+            | ConcreteLifecycleWorkKind::DurableRecoveredDecisionStore(_)
+            | ConcreteLifecycleWorkKind::DurableRecoveredDecisionApply(_)
+            | ConcreteLifecycleWorkKind::DurableCertifiedServe(_)
+            | ConcreteLifecycleWorkKind::DurableProducerTurn(_) => Err(RegistryError::CorruptWork),
+        }
+    }
+
+    /// Bind the global Ready minimum to its exact installed direct-Broadcast pending key.
+    pub(super) fn prepare_apply_terminal_direct_broadcast(
+        &self,
+        coordinator: &LifecycleCoordinator,
+        ordinal: u128,
+    ) -> Result<PreparedApplyTerminalDirectBroadcastV1, RegistryError> {
+        let SchedulableLifecycleBroadcastCarrierV1::RetainedDirectOutput(attestation) = self
+            .attest_schedulable_lifecycle_broadcast_carrier(coordinator, ordinal, None)?
+        else {
+            return Err(RegistryError::CorruptWork);
+        };
+        let record = coordinator
+            .records
+            .get(&ordinal)
+            .ok_or(RegistryError::Missing)?;
+        if record.state != super::LifecycleState::Ready
+            || coordinator.ready_index.first().copied() != Some(ordinal)
+            || !attestation.matches_schedulable_record(record)
+        {
+            return Err(RegistryError::CorruptWork);
+        }
+        let work = self
+            .entries
+            .get(&attestation.address)
+            .ok_or(RegistryError::Missing)?;
+        let ConcreteLifecycleWorkKind::PendingAdapter {
+            effect,
+            pending,
+            replay_authority: _,
+        } = &work.kind
+        else {
+            return Err(RegistryError::CorruptWork);
+        };
+        if !matches!(effect, AdapterEffect::Broadcast(_))
+            || work.digest != attestation.digest
+            || !lifecycle_output_row_matches(
+                coordinator,
+                attestation.address,
+                work,
+                effect,
+                pending,
+            )
+        {
+            return Err(RegistryError::CorruptWork);
+        }
+        Ok(PreparedApplyTerminalDirectBroadcastV1 {
+            address: attestation.address,
+            digest: attestation.digest,
+            pending_key: LifecycleOutputAdmissionKeyV1 {
+                causal_lifecycle_key: *pending.causal_lifecycle_key().as_ref(),
+                effect_identity: *pending.exact_effect_identity().as_ref(),
+            },
+            _linearity: ApplyTerminalDirectBroadcastLinearityV1,
+        })
+    }
+
+    /// Rejoin a move-only pending output to the exact attested Ready Broadcast.
+    pub(super) fn apply_terminal_direct_broadcast_pending_is_exact(
+        &self,
+        coordinator: &LifecycleCoordinator,
+        prepared: &PreparedApplyTerminalDirectBroadcastV1,
+        pending: &PendingLifecycleOutputAdmissionV1,
+    ) -> bool {
+        let Some(record) = coordinator.records.get(&prepared.address.ordinal) else {
+            return false;
+        };
+        let Some(work) = self.entries.get(&prepared.address) else {
+            return false;
+        };
+        record.state == super::LifecycleState::Ready
+            && coordinator.active_lease.is_none()
+            && coordinator.ready_index.first().copied() == Some(prepared.address.ordinal)
+            && work.digest == prepared.digest
+            && pending.key() == prepared.pending_key
+            && matches!(&pending.effect, AdapterEffect::Broadcast(_))
+            && lifecycle_output_row_matches(
+                coordinator,
+                prepared.address,
+                work,
+                &pending.effect,
+                &pending.pending,
+            )
     }
 
     /// Join one runtime output to its sole exact installed lifecycle row.

@@ -1137,6 +1137,108 @@ impl ProductionLifecycleOwnerV1 {
         }
     }
 
+    /// Settle only the pending direct Broadcast named by a sealed post-Apply authority.
+    ///
+    /// This preflight runs before generic output admission can allocate or service
+    /// anything, so a diagnostic or later output cannot borrow the terminal-Apply
+    /// permit. Every non-committing result retains the same move-only pending owner.
+    #[allow(clippy::result_large_err)]
+    pub(in crate::sumeragi) fn settle_apply_terminal_direct_broadcast<E>(
+        &mut self,
+        prepared: super::work_registry::PreparedApplyTerminalDirectBroadcastV1,
+        pending: PendingLifecycleOutputAdmissionV1,
+        execute: impl FnOnce(
+            &AdapterEffect,
+            &crate::sumeragi::v2_runtime::RuntimeEffectOwnership,
+        ) -> Result<LifecycleOutputServiceDispositionV1, E>,
+    ) -> ProductionLifecycleOutputAdmissionSettlementV1<E> {
+        if !self
+            .registry
+            .registry()
+            .apply_terminal_direct_broadcast_pending_is_exact(
+                &self.coordinator,
+                &prepared,
+                &pending,
+            )
+        {
+            return ProductionLifecycleOutputAdmissionSettlementV1::Failed {
+                failure: ProductionLifecycleOutputAdmissionFailureV1::Registry(
+                    RegistryError::CorruptWork,
+                ),
+                pending,
+            };
+        }
+        let execution = pending.into_existing_execution();
+        let retirement = match self
+            .registry
+            .join_lifecycle_output(&self.coordinator, &execution)
+        {
+            Ok(LifecycleOutputRegistryJoinV1::Ready(retirement)) => retirement,
+            Ok(
+                LifecycleOutputRegistryJoinV1::Missing
+                | LifecycleOutputRegistryJoinV1::RecoveredBroadcastOwned
+                | LifecycleOutputRegistryJoinV1::TerminalDirectOutputDuplicate
+                | LifecycleOutputRegistryJoinV1::TerminalInstalledDuplicate(_)
+                | LifecycleOutputRegistryJoinV1::Deferred,
+            )
+            | Err(_) => {
+                return ProductionLifecycleOutputAdmissionSettlementV1::Failed {
+                    failure: ProductionLifecycleOutputAdmissionFailureV1::Registry(
+                        RegistryError::CorruptWork,
+                    ),
+                    pending: execution.into_pending(),
+                };
+            }
+        };
+        match execution.execute_with(execute) {
+            Ok(LifecycleOutputServiceDispositionV1::Accepted) => {}
+            Ok(LifecycleOutputServiceDispositionV1::SourceRetained) => {
+                return ProductionLifecycleOutputAdmissionSettlementV1::Deferred(
+                    execution.into_pending(),
+                );
+            }
+            Err(error) => {
+                return ProductionLifecycleOutputAdmissionSettlementV1::Failed {
+                    failure: ProductionLifecycleOutputAdmissionFailureV1::Service(error),
+                    pending: execution.into_pending(),
+                };
+            }
+        }
+        let mut staged = self.coordinator.stage_durable_transaction();
+        if staged
+            .finish_terminal(retirement.ordinal(), super::TerminalOutcome::Advanced)
+            .is_err()
+            || !self.registry.lifecycle_output_terminal_is_exact(
+                &self.coordinator,
+                &staged,
+                retirement,
+                &execution,
+            )
+        {
+            return ProductionLifecycleOutputAdmissionSettlementV1::Failed {
+                failure: ProductionLifecycleOutputAdmissionFailureV1::Registry(
+                    RegistryError::CorruptWork,
+                ),
+                pending: execution.into_pending(),
+            };
+        }
+        if self
+            .coordinator
+            .persist_exact_staged_successor(&staged)
+            .is_err()
+        {
+            self.coordinator.fault = Some(CoordinatorFault::DurabilityFailure);
+            return ProductionLifecycleOutputAdmissionSettlementV1::Failed {
+                failure: ProductionLifecycleOutputAdmissionFailureV1::Durability,
+                pending: execution.into_pending(),
+            };
+        }
+        self.registry
+            .publish_lifecycle_output_terminal_after_fsync(retirement);
+        self.coordinator = staged;
+        ProductionLifecycleOutputAdmissionSettlementV1::Completed
+    }
+
     /// Admit or rejoin one exact runtime output, execute its service effect in
     /// lifecycle ordinal order, and durably terminalize the same row.
     ///

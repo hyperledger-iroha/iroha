@@ -1326,6 +1326,12 @@ pub(super) struct PreparedSealedBodyStageTransition<'coordinator, 'registry, 'ad
     child_digest: super::LifecycleDigest,
 }
 impl PreparedSealedBodyStageTransition<'_, '_, '_> {
+    /// Return the actor-global ordinal reserved for the exact staged child.
+    pub(super) const fn child_ordinal(&self) -> u128 {
+        self.child_ordinal
+    }
+}
+impl PreparedSealedBodyStageTransition<'_, '_, '_> {
     /// Fsync the exact parent-to-child LedgerV1 successor.
     pub(super) fn persist_exact_successor(
         &self,
@@ -1760,6 +1766,13 @@ pub(super) struct PreparedSealedValidateReportTransition<'coordinator, 'registry
     child_slot: PhysicalSlotId,
     child_digest: super::LifecycleDigest,
 }
+
+impl PreparedSealedValidateReportTransition<'_, '_, '_> {
+    /// Return the actor-global ordinal reserved for the exact report child.
+    pub(super) const fn child_ordinal(&self) -> u128 {
+        self.child_ordinal
+    }
+}
 /// Fully staged live Validate-to-Sign transaction retaining every authority
 /// provider until LedgerV1 and in-memory publication commit as one cut.
 ///
@@ -1778,6 +1791,13 @@ pub(super) struct PreparedSealedValidateSignTransition<'coordinator, 'registry, 
     child_ordinal: u128,
     child_slot: PhysicalSlotId,
     child_digest: super::LifecycleDigest,
+}
+
+impl PreparedSealedValidateSignTransition<'_, '_, '_> {
+    /// Return the actor-global ordinal reserved for the exact Sign child.
+    pub(super) const fn child_ordinal(&self) -> u128 {
+        self.child_ordinal
+    }
 }
 #[allow(dead_code, variant_size_differences, clippy::large_enum_variant)]
 enum SealedValidateSignTransitionFailure {
@@ -2333,7 +2353,7 @@ impl<'coordinator, 'registry, 'adapter>
             coordinator,
             publication,
             staged,
-            mut admission_candidate,
+            admission_candidate,
             lease,
             parent_ordinal,
             child_ordinal,
@@ -2342,11 +2362,15 @@ impl<'coordinator, 'registry, 'adapter>
         } = self;
         debug_assert_eq!(lease.ordinal(), parent_ordinal);
         #[cfg(test)]
-        if take_apply_body_frame_tamper_for_test() {
-            assert!(tamper_apply_body_frame_candidate_for_test(
-                &mut admission_candidate
-            ));
-        }
+        let admission_candidate = {
+            let mut admission_candidate = admission_candidate;
+            if take_apply_body_frame_tamper_for_test() {
+                assert!(tamper_apply_body_frame_candidate_for_test(
+                    &mut admission_candidate
+                ));
+            }
+            admission_candidate
+        };
         let registry = match publication.prepare_registry_publication(
             &lease,
             child_ordinal,

@@ -8,8 +8,9 @@ use super::{
     AdmissionRejection, AuthenticatedLifecycleRecoveryCut, CandidateAdmission, CapacityClass,
     CoordinatorFault, InitialLifecycleState, LifecycleContext, LifecycleCoordinator,
     LifecycleDigest, LifecycleKey, LifecyclePhase, LifecycleRecord, LifecycleStage,
-    LifecycleStageKind, LifecycleWorkClass, OwnerId, PhysicalReplacement, PhysicalSlot,
-    PhysicalSlotId, PredecessorScope, ReadyEvent, TurnLease, WaitSource, WaitToken, authority,
+    LifecycleStageKind, LifecycleValidateDispatchKeyV1, LifecycleWorkClass, OwnerId,
+    PhysicalReplacement, PhysicalSlot, PhysicalSlotId, PredecessorScope, ReadyEvent, TurnLease,
+    WaitSource, WaitToken, authority,
     body_pipeline_transition::{
         SealedInvalidBodyReportProjection, SealedInvalidBodyReportProjectionPermit,
         SealedValidateApplyProjection, SealedValidateApplyProjectionPermit,
@@ -32,7 +33,7 @@ use super::{
         RemoteProposalStoredReplayEvidenceV1, RemoteProposalValidateReplayEvidenceV1,
         SealedLiveWalPersistedEffectV1, exact_direct_signed_admission_authority,
     },
-    schema::{DurablePayloadReference, DurableRecordMetadata},
+    schema::{AttestedReadyValidateDemand, DurablePayloadReference, DurableRecordMetadata},
     selector::{CertifiedFetchCompletionAuthority, CertifiedFetchDequeuedResponse},
     wal_recovery::{
         AuthenticatedRecoveredWalControlProjection,

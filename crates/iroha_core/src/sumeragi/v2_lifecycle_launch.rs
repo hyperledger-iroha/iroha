@@ -1,4 +1,5 @@
 //! Sealed production launch from recovered lifecycle ownership into live I/O.
+use crate::sumeragi::v2_lifecycle_coordinator::ReadyValidateSuccessorV1;
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
     block::{CertifiedMergeLedgerReference, consensus_v2 as wire},
@@ -273,6 +274,8 @@ enum PendingLifecycleCompletionV1 {
     RecoveredSign(PreparedRecoveredLifecycleSignCompletionV1),
     /// One executed lifecycle Validate awaits same-address Ready publication.
     Validate(PreparedLifecycleValidateCompletionV1),
+    /// One exact published or woken Validate successor must run before Runtime.
+    ReadyValidateSuccessor(ReadyValidateSuccessorV1),
     /// A missing-sidecar lifecycle Validate remains parked under its exact wait owner.
     DeferredValidate(PreparedDeferredLifecycleValidateCompletionV1),
     /// The exact missing-sidecar registration is fsynced and retains either
@@ -324,6 +327,7 @@ impl PendingLifecycleCompletionV1 {
             | Self::CertifiedFetch(_)
             | Self::RecoveredDecisionFetch(_)
             | Self::Validate(_)
+            | Self::ReadyValidateSuccessor(_)
             | Self::DeferredValidate(_)
             | Self::RegisteredDeferredValidate(_) => None,
         }

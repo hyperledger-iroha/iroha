@@ -2963,9 +2963,8 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
             .iter()
             .map(|signer| {
                 Signature::try_new(
-                    validator_keys
-                        [usize::try_from(*signer).expect("small fresh-H1 signer index")]
-                    .private_key(),
+                    validator_keys[usize::try_from(*signer).expect("small fresh-H1 signer index")]
+                        .private_key(),
                     &preimage,
                 )
                 .expect("sign the deliberately foreign fresh-H1 Commit vote")
@@ -3005,9 +3004,9 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
         proposer: context.leader(round.view),
         subject,
         manifest: manifest.clone(),
-        justification: wire::ProposalJustification::ParentCommit(
-            wire::ParentCommitJustification { certificate: None },
-        ),
+        justification: wire::ProposalJustification::ParentCommit(wire::ParentCommitJustification {
+            certificate: None,
+        }),
         signature: vec![0xA1],
     };
     let mut registry = LifecycleWorkRegistryHolder::empty();
@@ -3081,9 +3080,7 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
     assert!(startup_effects.is_empty());
     let fetched = adapter
         .receive_authenticated(AuthenticatedConsensusMessage::for_test(
-            wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(
-                proposal,
-            )),
+            wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(proposal)),
         ))
         .expect("admit the exact authenticated height-one Proposal")
         .into_effects();
@@ -3143,16 +3140,16 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
         crate::sumeragi::v2::ProductionLifecycleAdapterStartupV1::recovered_for_test(adapter);
     let mut owner =
         super::super::ProductionLifecycleOwnerV1::ready_validate_launch_fixture_for_test(
-        verified.clone(),
-        coordinator,
-        registry,
-        payload_store,
-        serve_payloads,
-        body_store,
-        kura_binding,
-        apply_service,
-        adapter_startup,
-    );
+            verified.clone(),
+            coordinator,
+            registry,
+            payload_store,
+            serve_payloads,
+            body_store,
+            kura_binding,
+            apply_service,
+            adapter_startup,
+        );
     assert!(
         owner.exact_recovered_body_pipeline_join_for_test(),
         "fresh-H1 owner must satisfy the exact prelaunch body-pipeline census"
@@ -3174,10 +3171,7 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
     );
     leader_wire_ingress
         .configure_roster_for_context(
-            context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone()),
+            context.roster.iter().map(|entry| entry.validator.clone()),
             &context.network_id,
             context.da_layout,
         )
@@ -3206,28 +3200,27 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
             transport_owner,
         )
         .expect("open the exact fresh-H1 lifecycle lane/output owner");
-    let launch_inputs =
-        super::super::ProductionLifecycleLaunchInputsV1::new(
-            launched_at,
-            std::time::Duration::from_secs(10),
-            crate::sumeragi::v2_runtime::RuntimeQueueConfig::default(),
-            crate::sumeragi::v2_effects::EffectQueueConfig::default(),
-            local_peer,
-            Some(local_validator),
-            local_signer,
-            crate::IrohaNetwork::closed_for_tests(),
-            std::sync::Arc::clone(&state),
-            std::sync::Arc::clone(&kura),
-            None,
-            64,
-            8,
-            64,
-            std::sync::Arc::clone(&output_guard),
-            std::sync::Arc::clone(&leader_wire_ingress),
-            kura_replica_advert_refresh,
-            exact_output_handoff_owner,
-        )
-        .with_accepting_exact_output_for_test();
+    let launch_inputs = super::super::ProductionLifecycleLaunchInputsV1::new(
+        launched_at,
+        std::time::Duration::from_secs(10),
+        crate::sumeragi::v2_runtime::RuntimeQueueConfig::default(),
+        crate::sumeragi::v2_effects::EffectQueueConfig::default(),
+        local_peer.clone(),
+        Some(local_validator),
+        local_signer.clone(),
+        crate::IrohaNetwork::closed_for_tests(),
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&kura),
+        None,
+        64,
+        8,
+        64,
+        std::sync::Arc::clone(&output_guard),
+        std::sync::Arc::clone(&leader_wire_ingress),
+        kura_replica_advert_refresh,
+        exact_output_handoff_owner,
+    )
+    .with_accepting_exact_output_for_test();
     let mut launched = owner
         .launch(launch_inputs)
         .unwrap_or_else(|error| panic!("launch the exact fresh-H1 lifecycle owner: {error}"));
@@ -3242,6 +3235,199 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
         })
         .expect("borrow the exact fresh-H1 launched stack");
     assert_eq!(setup_tag.height(), 1);
+
+    if drift == Reset16FreshH1ValidateApplyDrift::None {
+        let (prepared_directive, local_proposal_state) = launched
+            .initialize_recovered_local_proposal(setup_runner)
+            .expect("prepare the active fresh-H1 runner");
+        assert_eq!(prepared_directive.tag(), setup_tag);
+        let activation =
+            crate::sumeragi::v2_runner::ProductionLifecycleRunnerActivationV1::current_height_for_test(
+                std::sync::Arc::clone(&ingress_ready),
+                std::sync::Arc::clone(&leader_wire_ingress),
+            );
+        let mut activated = launched
+            .activate(std::time::Instant::now(), activation, local_proposal_state)
+            .unwrap_or_else(|error| panic!("activate the fresh-H1 lifecycle before Validate: {error}"));
+        let mut active_runner =
+            crate::sumeragi::v2_runner::ProductionLifecycleActiveRunnerBorrowV1::for_test();
+        let mut block_sync_server =
+            crate::sumeragi::v2_block_sync::V2BlockSyncServer::new(
+                context.network_id.clone(),
+                64,
+            )
+            .expect("open fresh-H1 block-sync server");
+        let mut block_sync = crate::sumeragi::v2_block_sync::V2BlockSyncDiscovery::new(
+            context.clone(),
+            local_peer.clone(),
+            64,
+        )
+        .expect("open fresh-H1 block-sync discovery");
+        let mut block_sync_request = None;
+        let mut npos_vrf = crate::sumeragi::v2_npos::V2NposVrfLifecycle::open(
+            &context,
+            state.as_ref(),
+            Some(local_validator),
+            &local_signer,
+        )
+        .expect("open fresh-H1 NPoS lifecycle");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut claim =
+            crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::initial();
+        let mut saw_validate_queued = false;
+        let mut saw_published_successor = false;
+        let mut saw_live_apply_child = false;
+        let mut saw_apply_queued = false;
+        let mut live_key = None;
+        loop {
+            let disposition = crate::sumeragi::v2_runner::drain_lifecycle_v2_ingress(
+                &mut activated,
+                &mut active_runner,
+                &leader_wire_ingress,
+                &mut lane_work,
+                kura.as_ref(),
+                &local_signer,
+                &mut block_sync_server,
+                &mut block_sync,
+                &mut block_sync_request,
+                &mut npos_vrf,
+                1,
+                claim,
+            )
+            .expect("drive the exact production fresh-H1 Completion/Runtime barrier");
+            claim = disposition.producer_claim();
+            match claim {
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::Eligible => {}
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::AwaitingCompletion => {
+                    saw_validate_queued = true;
+                    assert!(disposition.requires_yield());
+                }
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::AwaitingValidateSuccessor {
+                    ordinal,
+                }
+                | crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::AwaitingValidateFence {
+                    ordinal,
+                    ..
+                } => {
+                    assert_eq!(ordinal, lease.ordinal());
+                    saw_published_successor = true;
+                    assert!(disposition.requires_yield());
+                }
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::AwaitingLiveApplyQueue {
+                    parent_ordinal,
+                    child_ordinal,
+                } => {
+                    assert_eq!(parent_ordinal, lease.ordinal());
+                    let key = activated
+                        .live_decision_apply_identity_for_test()
+                        .expect("fresh-H1 live Apply is reconciled after exact child publication");
+                    assert_eq!(key.lifecycle_ordinal(), child_ordinal);
+                    assert_eq!(key.lineage(), LifecycleDecisionApplyLineageV1::Live);
+                    assert!(key.matches_height_context(&context));
+                    assert_eq!(
+                        activated.live_decision_apply_pipeline_for_test(key),
+                        (Some(key), false, false, false, false)
+                    );
+                    live_key = Some(key);
+                    saw_live_apply_child = true;
+                    assert!(disposition.requires_yield());
+                }
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::AwaitingApplyCompletion => {
+                    let key = live_key.expect("Apply queue follows the exact live child");
+                    assert_eq!(
+                        activated.live_decision_apply_pipeline_for_test(key),
+                        (Some(key), true, false, true, false)
+                    );
+                    saw_apply_queued = true;
+                    assert!(disposition.requires_yield());
+                }
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::ApplyTerminalSettled => {
+                    assert!(
+                        disposition.terminal_settlement_stops_runtime(),
+                        "Applied must stop the adjacent Runtime turn"
+                    );
+                    let key = live_key.expect("terminal settlement retains the exact live key");
+                    assert_eq!(
+                        activated.live_decision_apply_pipeline_for_test(key),
+                        (None, false, true, false, true)
+                    );
+                    break;
+                }
+                crate::sumeragi::v2_runner::LifecycleProducerClaimDispositionV1::AwaitingReplayCompletion => {
+                    panic!("fresh-H1 Apply cannot enter Certified-Serve replay")
+                }
+            }
+            assert!(!output_guard.restart_required());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out driving the production fresh-H1 lifecycle"
+            );
+            std::thread::yield_now();
+        }
+        assert!(saw_validate_queued);
+        assert!(saw_published_successor);
+        assert!(saw_live_apply_child);
+        assert!(saw_apply_queued);
+        assert_eq!(state.committed_height(), 1);
+        assert_eq!(
+            kura.exact_durable_blocks_count()
+                .expect("read exact production fresh-H1 durable Kura count"),
+            1
+        );
+        assert!(!output_guard.restart_required());
+        let status = crate::sumeragi::status::v2_status()
+            .expect("active fresh-H1 terminal publishes one status snapshot");
+        assert_eq!(status.height, 1);
+        assert_eq!(status.height_context_id, context.id());
+        assert_eq!(status.phase, wire::SumeragiV2StatusPhase::PendingApply);
+        assert_eq!(status.body_state, wire::SumeragiV2BodyState::Applied);
+        assert_eq!(status.last_committed_height, 1);
+        assert_eq!(status.last_committed_subject, Some(subject));
+        assert!(status.last_commit_qc.as_ref().is_some_and(|certificate| {
+            certificate.certificate.subject == subject
+                && certificate.certificate.phase == wire::GlobalPhase::Commit
+                && certificate.certificate.round.height == 1
+        }));
+        assert!(
+            activated.ready_for_finalized_rollover(&mut active_runner),
+            "terminal fresh-H1 Apply must leave no reducer, executor, queue, or registry debt"
+        );
+        let finalized = activated
+            .into_finalized_rollover(&mut active_runner)
+            .unwrap_or_else(|error| panic!("finalize the exact fresh-H1 lifecycle owner: {error}"));
+        let mut successor = context.clone();
+        {
+            let (receipt, artifact) = finalized.finality();
+            assert_eq!(receipt.height(), 1);
+            assert_eq!(receipt.context_id(), context.id());
+            assert_eq!(artifact.subject, subject);
+            successor.height = 2;
+            successor.parent_commit_qc = Some(artifact.commit_qc.clone());
+        }
+        successor
+            .validate()
+            .expect("fresh-H1 finalized output binds a valid height-two successor context");
+        let (post_output, retained_sidecars) = finalized
+            .rollover_outputs(&mut active_runner, lane_work, &successor, 64)
+            .unwrap_or_else(|error| panic!("roll over exact fresh-H1 finalized outputs: {error}"));
+        let cleanup_ready = post_output
+            .retire_lifecycle_stores()
+            .unwrap_or_else(|error| panic!("retire exact fresh-H1 lifecycle stores: {error}"));
+        let mut cleanup_supervisor =
+            crate::sumeragi::v2_worker::V2CleanupSupervisor::default();
+        let cleanup = cleanup_ready.finish_cleanup(
+            std::time::Duration::ZERO,
+            &mut cleanup_supervisor,
+        );
+        assert!(cleanup.cleanup().warnings().is_empty());
+        assert!(cleanup.wal_retirement_warning().is_none());
+        drop(retained_sidecars);
+        drop(payload_directory);
+        drop(ledger_directory);
+        drop(directory);
+        crate::sumeragi::status::clear_v2_status();
+        return;
+    }
 
     let (validate_queued, after_validate_queue) =
         crate::sumeragi::v2_runner::with_lifecycle_current_runner_turn_for_test(
@@ -3278,9 +3464,10 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
             crate::sumeragi::v2_runner::with_lifecycle_current_runner_turn_for_test(
                 &context,
                 crate::sumeragi::v2_runner::LifecycleRunnerRankTarget::Completion,
-                |runner| match launched.drive_completion_turn(runner, &mut lane_work) {
+                |runner| {
+                    match launched.drive_completion_turn(runner, &mut lane_work) {
                     super::super::ProductionLifecycleCompletionTurnV1::Selected(
-                        super::super::ProductionLifecycleCompletionSelectionV1::LifecycleValidatePublished,
+                        super::super::ProductionLifecycleCompletionSelectionV1::LifecycleValidatePublished { .. },
                     ) => true,
                     super::super::ProductionLifecycleCompletionTurnV1::PassThrough(runner) => {
                         drop(runner);
@@ -3289,6 +3476,7 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
                     super::super::ProductionLifecycleCompletionTurnV1::Selected(_) => {
                         panic!("fresh-H1 Validate worker selected a foreign completion")
                     }
+                }
                 },
             );
         assert_eq!(
@@ -3451,6 +3639,7 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
     );
     let super::super::ProductionCompletionDispatchV1::BodyStageAdvanced {
         parent_ordinal,
+        child_ordinal: _,
         child,
     } = advanced
     else {
@@ -3503,14 +3692,14 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
         (Some(live_key), true, false, true, false)
     );
 
-    let completion_deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let completion_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let (applied, after_completion) =
             crate::sumeragi::v2_runner::with_lifecycle_current_runner_turn_for_test(
                 &context,
                 crate::sumeragi::v2_runner::LifecycleRunnerRankTarget::Completion,
-                |runner| match launched.drive_completion_turn(runner, &mut lane_work) {
+                |runner| {
+                    match launched.drive_completion_turn(runner, &mut lane_work) {
                     super::super::ProductionLifecycleCompletionTurnV1::Selected(
                         super::super::ProductionLifecycleCompletionSelectionV1::RecoveredDecisionApplyApplied,
                     ) => true,
@@ -3524,6 +3713,7 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
                     super::super::ProductionLifecycleCompletionTurnV1::Selected(_) => {
                         panic!("the fresh-H1 Apply selected a foreign completion class")
                     }
+                }
                 },
             );
         assert_eq!(
@@ -3580,15 +3770,14 @@ fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
 #[cfg(feature = "bls")]
 #[test]
 fn reset16_fresh_h1_live_validate_apply_launches_and_finalizes() {
-    let handle = crate::sumeragi::sumeragi_thread_builder(
-        "reset16-fresh-h1-live-validate-apply-terminal",
-    )
-    .spawn(|| {
-        reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
-            Reset16FreshH1ValidateApplyDrift::None,
-        )
-    })
-    .expect("spawn fresh-H1 launch regression on the consensus stack");
+    let handle =
+        crate::sumeragi::sumeragi_thread_builder("reset16-fresh-h1-live-validate-apply-terminal")
+            .spawn(|| {
+                reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(
+                    Reset16FreshH1ValidateApplyDrift::None,
+                )
+            })
+            .expect("spawn fresh-H1 launch regression on the consensus stack");
     if let Err(payload) = handle.join() {
         std::panic::resume_unwind(payload);
     }
@@ -3608,9 +3797,7 @@ fn reset16_fresh_h1_rejects_body_frame_or_qc_drift_before_publication() {
         ),
     ] {
         let handle = crate::sumeragi::sumeragi_thread_builder(name)
-            .spawn(move || {
-                reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(drift)
-            })
+            .spawn(move || reset16_fresh_h1_live_validate_apply_launches_and_finalizes_impl(drift))
             .expect("spawn fresh-H1 drift regression on the consensus stack");
         if let Err(payload) = handle.join() {
             std::panic::resume_unwind(payload);
