@@ -15634,6 +15634,20 @@ impl V2LaneWorkAdapter {
         }
         let local_is_leader =
             self.local_validator_index() == Some(self.context.leader(active_view));
+        if !local_is_leader {
+            // A certified view transition retires the previous view's queued
+            // QueuePlan handoff together with the merge broadcasts above. Rebuild
+            // the exact Kura-backed handoff for the newly authenticated leader.
+            // The local leader deliberately does not consume the returned bytes
+            // here: `schedule_local_proposal` retains sole proposal-native
+            // selection ownership for those certificates.
+            let admissions = self.reconcile_pending_queue_plan_admissions(active_view)?;
+            if !admissions.is_empty() {
+                return Err(V2LaneWorkError::InvalidContext(
+                    "a nonleader selected proposal-native QueuePlan admissions".to_owned(),
+                ));
+            }
+        }
         self.drive_lane_drain(active_view)?;
         let expected_epoch = self
             .state
@@ -17728,7 +17742,7 @@ pub(super) mod tests {
         };
         let mut parent = None;
         for block_height in 1..height {
-            let block = ValidBlock::new_dummy_and_modify_header(
+            let mut block = ValidBlock::new_dummy_and_modify_header(
                 keys[0].private_key(),
                 |header: &mut BlockHeader| {
                     header.set_height(
@@ -17737,9 +17751,12 @@ pub(super) mod tests {
                     header.set_prev_block_hash(parent);
                     header.merkle_root = None;
                 },
-            )
-            .commit_unchecked()
-            .unpack(|_| {});
+            );
+            block
+                .as_mut()
+                .set_transaction_results(Vec::new(), &[], Vec::new())
+                .expect("attach required empty parent block result metadata");
+            let block = block.commit_unchecked().unpack(|_| {});
             parent = Some(block.as_ref().hash());
             if persist_parent_chain {
                 kura.store_block(block.clone())

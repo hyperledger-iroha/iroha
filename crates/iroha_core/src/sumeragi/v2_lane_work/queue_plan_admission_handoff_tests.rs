@@ -6,6 +6,52 @@ fn queue_plan_remote_leader_view(adapter: &V2LaneWorkAdapter) -> wire::View {
         .expect("rotating remote leader")
 }
 
+fn queue_plan_two_remote_leader_views(
+    adapter: &V2LaneWorkAdapter,
+) -> [(wire::View, PeerId); 2] {
+    let local = adapter.local_validator_index().expect("local validator");
+    let mut selected = Vec::new();
+    for view in 0..u64::try_from(adapter.context.roster.len()).expect("bounded roster") * 4 {
+        let leader_index = adapter.context.leader(view);
+        if leader_index == local {
+            continue;
+        }
+        let leader = adapter.context.roster[usize::try_from(leader_index).expect("leader index")]
+            .validator
+            .clone();
+        if selected
+            .last()
+            .is_some_and(|(_, previous): &(wire::View, PeerId)| previous == &leader)
+        {
+            continue;
+        }
+        selected.push((view, leader));
+        if selected.len() == 2 {
+            break;
+        }
+    }
+    selected
+        .try_into()
+        .expect("four-validator fixture has two distinct remote leaders")
+}
+
+fn queued_queue_plan_handoffs(
+    adapter: &V2LaneWorkAdapter,
+) -> Vec<(PeerId, wire::View, Vec<u8>)> {
+    adapter
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            V2LaneWorkEffect::PostQueuePlanAdmissionCertificate {
+                peer,
+                view,
+                certificate,
+            } => Some((peer.clone(), *view, certificate.as_ref().clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn queue_plan_test_certificate_at_height(
     adapter: &V2LaneWorkAdapter,
     keys: &[KeyPair],
@@ -84,7 +130,7 @@ fn assert_queue_plan_rejected(
 }
 
 #[test]
-fn queue_plan_nonleader_handoff_targets_frozen_leader_with_exact_bytes() {
+fn queue_plan_nonleader_handoff_retargets_two_successive_views_idempotently() {
     let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
     prepare_queue_plan_test(&mut adapter, &keys);
     let (_, bytes) = queue_plan_test_certificate(&adapter, &keys, 0x40);
@@ -92,30 +138,103 @@ fn queue_plan_nonleader_handoff_targets_frozen_leader_with_exact_bytes() {
         .kura
         .persist_pending_queue_plan_admission_certificate(&bytes)
         .expect("persist");
-    let view = queue_plan_remote_leader_view(&adapter);
-    let leader = adapter.context.roster[usize::try_from(adapter.context.leader(view)).unwrap()]
-        .validator
-        .clone();
+    let [(first_view, first_leader), (second_view, second_leader)] =
+        queue_plan_two_remote_leader_views(&adapter);
+    assert_ne!(first_leader, second_leader);
+
     adapter
-        .retain_merge_sidecars_for_global_view(view, None, None)
-        .expect("view");
-    let effect = adapter
-        .drain_effects(usize::MAX)
-        .into_iter()
-        .find_map(|effect| match effect {
-            V2LaneWorkEffect::PostQueuePlanAdmissionCertificate {
-                peer,
-                view,
-                certificate,
-            } => Some((peer, view, certificate)),
-            _ => None,
-        })
-        .expect("handoff");
+        .retain_merge_sidecars_for_global_view(first_view, None, None)
+        .expect("first authenticated view");
+    assert_eq!(queued_queue_plan_handoffs(&adapter).len(), 1);
+    assert!(
+        adapter
+            .refresh_pending_queue_plan_admission_handoffs(first_view)
+            .expect("repeat first view")
+    );
     assert_eq!(
-        (effect.0, effect.1, effect.2.as_slice()),
-        (leader, view, bytes.as_slice())
+        queued_queue_plan_handoffs(&adapter).len(),
+        1,
+        "same-view retry must deduplicate"
+    );
+
+    adapter
+        .retain_merge_sidecars_for_global_view(second_view, None, None)
+        .expect("successor authenticated view");
+    assert_eq!(
+        queued_queue_plan_handoffs(&adapter).len(),
+        1,
+        "view transition replaces the stale target instead of duplicating it"
+    );
+    assert!(
+        adapter
+            .refresh_pending_queue_plan_admission_handoffs(second_view)
+            .expect("repeat successor view")
+    );
+    assert_eq!(
+        queued_queue_plan_handoffs(&adapter).len(),
+        1,
+        "successor-view retry must deduplicate"
+    );
+    let [(peer, view, certificate)] = queued_queue_plan_handoffs(&adapter)
+        .try_into()
+        .expect("one handoff");
+    assert_eq!(
+        (peer, view, certificate.as_slice()),
+        (second_leader, second_view, bytes.as_slice())
     );
     assert_queue_plan_kura_source(&adapter, &bytes);
+}
+
+#[test]
+fn queue_plan_handoff_rejects_wrong_network_and_signature_without_duplicates() {
+    let (mut adapter, keys) = fixture_with_durable_parent(wire::ConsensusMode::Permissioned);
+    prepare_queue_plan_test(&mut adapter, &keys);
+    adapter
+        .retain_merge_sidecars_for_global_view(0, None, None)
+        .expect("local leader view");
+    adapter.drain_effects(usize::MAX);
+    let sender = PeerId::new(KeyPair::random().public_key().clone());
+
+    let original_network = adapter.context.network_id.clone();
+    adapter.set_queue_plan_test_network_id(crate::sumeragi::synthetic_network_id(
+        "foreign-queue-plan-network",
+    ));
+    let (_, wrong_network) = queue_plan_test_certificate(&adapter, &keys, 0x49);
+    adapter.set_queue_plan_test_network_id(original_network);
+    assert_queue_plan_rejected(&mut adapter, &sender, wrong_network, 0);
+
+    let (_, valid) = queue_plan_test_certificate(&adapter, &keys, 0x4A);
+    let mut wrong_signature = norito::decode_from_bytes::<
+        crate::torii_proxy::QueuePlanAdmissionCertificateV2,
+    >(&valid)
+    .expect("decode valid QueuePlan certificate");
+    let first = wrong_signature
+        .attestations
+        .first_mut()
+        .expect("quorum certificate has one attestation");
+    let validator = &wrong_signature.binding.admission_context.route_incarnations[0]
+        .validator_set[usize::from(first.validator_index)];
+    let signer = keys
+        .iter()
+        .find(|key| key.public_key() == validator.public_key())
+        .expect("attestation signer");
+    first.signature = Signature::try_new(signer.private_key(), b"wrong QueuePlan preimage")
+        .expect("well-formed wrong signature");
+    let wrong_signature =
+        norito::encode_canonical(&wrong_signature).expect("encode wrong-signature certificate");
+    assert_queue_plan_rejected(&mut adapter, &sender, wrong_signature, 0);
+
+    assert_eq!(
+        queue_plan_relay(&mut adapter, &sender, valid.clone(), 0),
+        V2LaneIngressOutcome::Inserted
+    );
+    let effects = adapter.effect_count();
+    assert_eq!(
+        queue_plan_relay(&mut adapter, &sender, valid.clone(), 0),
+        V2LaneIngressOutcome::Duplicate
+    );
+    assert_eq!(adapter.effect_count(), effects);
+    assert_queue_plan_kura_source(&adapter, &valid);
 }
 
 #[test]
