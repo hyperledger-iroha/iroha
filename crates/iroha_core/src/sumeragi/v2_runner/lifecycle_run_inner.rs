@@ -1,6 +1,7 @@
 //! Non-PendingKura process-height ownership for the production lifecycle runner.
 
 use super::*;
+use crate::sumeragi::v2_effects::V2EffectServices;
 use crate::sumeragi::v2_lifecycle_coordinator::{
     ActivatedProductionLifecycleV1, LaunchedProductionLifecycleV1,
     LaunchedRecoveredCompleteTipSuccessorLifecycleV1, ProductionLifecycleFinalizationOutcomeV1,
@@ -1011,6 +1012,7 @@ where
                     services,
                     inputs.control_queue_capacity,
                 )?;
+                executor.reconcile_pending_runner_decision_cleanup(services)?;
                 let directive = reconcile_executor_locked_body(executor, services)?;
                 local_proposal
                     .state
@@ -1068,6 +1070,7 @@ where
                     services,
                     inputs.control_queue_capacity,
                 )?;
+                executor.reconcile_pending_runner_decision_cleanup(services)?;
                 let directive = reconcile_executor_locked_body(executor, services)?;
                 local_proposal
                     .state
@@ -1257,6 +1260,38 @@ where
     })
 }
 
+/// Retire the exact process-local Decision handoff owned by an Apply-only barrier.
+///
+/// Apply may enter its worker in the same outer batch that installs this fence.
+/// Once the typed Apply claim blocks Runtime, this is the sole path that may
+/// restore the durable Decision, retire local proposal/lane owners, and
+/// acknowledge their exact handoff without stepping the reducer.
+fn settle_apply_barrier_runner_decision_handoff(
+    executor: &mut V2EffectExecutor<SerializedV2Runtime>,
+    services: &mut impl V2EffectServices,
+    local_proposal: &mut ProductionLifecycleLocalProposalStateV1,
+    lane_work: &mut V2LaneWorkAdapter,
+    output_guard: &ConsensusOutputGuard,
+    _permit: &LifecycleDecidedLaneRecoveryPermitV1,
+) -> Result<(), V2RunnerError> {
+    executor.reconcile_pending_runner_decision_cleanup(services)?;
+    let directive = executor.local_proposal_directive()?;
+    let Some(decided_subject) = directive.decided_subject() else {
+        output_guard.close_admission_for_restart();
+        return Err(V2RunnerError::RestartRequired);
+    };
+    local_proposal
+        .state
+        .reconcile(LocalProposalOwner::from(directive));
+    lane_work.retain_merge_sidecars_for_global_view(
+        directive.tag().view(),
+        directive.locked_subject(),
+        Some(decided_subject),
+    )?;
+    executor.acknowledge_runner_decision_cleanup(directive.tag(), Some(decided_subject))?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_lifecycle_active_height(
     mut activated: ActivatedProductionLifecycleV1,
@@ -1319,7 +1354,20 @@ fn run_lifecycle_active_height(
             // proposal, block-sync, and generic output admission.
             activated.with_runner_runtime(
                 &mut active_runner,
-                |_owner, executor, services, _local_proposal| {
+                |_owner, executor, services, local_proposal| {
+                    let permit = producer_claim.decided_lane_recovery_permit().ok_or_else(|| {
+                        V2RunnerError::Service(
+                            "Apply barrier lost its decided-lane recovery authority".to_owned(),
+                        )
+                    })?;
+                    settle_apply_barrier_runner_decision_handoff(
+                        executor,
+                        services,
+                        local_proposal,
+                        &mut lane_work,
+                        output_guard.as_ref(),
+                        &permit,
+                    )?;
                     drain_lane_relay_ingress(
                         lane_relay_rx,
                         &mut lane_work,
@@ -1385,6 +1433,7 @@ fn run_lifecycle_active_height(
                         services,
                         control_queue_capacity,
                     )?;
+                    executor.reconcile_pending_runner_decision_cleanup(services)?;
                     let directive = reconcile_executor_locked_body(executor, services)?;
                     local_proposal
                         .state

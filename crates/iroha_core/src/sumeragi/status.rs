@@ -967,6 +967,45 @@ fn activate_recovered_complete_tip_v2_height_at(
     if !authority.authorizes_successor_status(&successor) {
         return Err(V2SuccessorActivationError::RecoveredCompleteTipAuthorityMismatch);
     }
+    // A certified successor can be recovered after its CommitQC is durable but
+    // before its Apply completion is published. That is still the exact H+1
+    // stack authorized by the retired CompleteTip predecessor; publish its
+    // structurally valid PendingApply snapshot rather than forcing it through
+    // the ordinary H-parent activation projection.
+    if successor.last_committed_height == successor.height {
+        let predecessor_height = authority.predecessor().height();
+        let expected_height = predecessor_height.checked_add(1).ok_or(
+            V2SuccessorActivationError::SuccessorHeightOverflow(predecessor_height),
+        )?;
+        if successor.height != expected_height || successor.validate().is_err() {
+            return Err(V2SuccessorActivationError::RefinementRejected);
+        }
+        if !matches!(
+            successor.liveness.last_progress,
+            Some(marker)
+                if marker.generation == successor.liveness.generation
+                    && marker.round.context_id == successor.height_context_id
+                    && marker.round.height == successor.height
+                    && marker.round.view == successor.view
+                    && marker.transition
+                        == SumeragiV2ProgressTransition::SuccessorHeightActivated
+                    && marker.age_ms == 0
+        ) {
+            return Err(V2SuccessorActivationError::SuccessorMarkerMismatch);
+        }
+        if let Some(published) = SUMERAGI_V2_STATUS.get().and_then(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }) {
+            return Err(V2SuccessorActivationError::RecoveredStatusAlreadyPublished(
+                published.height,
+            ));
+        }
+        set_v2_status_at(successor, now);
+        drop(authority);
+        return Ok(());
+    }
     let predecessor = authority.predecessor().refinement_projection();
     let expected_successor_context_id = successor.height_context_id;
     let publication = publish_recovered_v2_successor_height_at(

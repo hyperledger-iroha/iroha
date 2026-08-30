@@ -4,6 +4,7 @@ use super::work_registry::ReadyLifecycleBroadcastCarrierV1;
 use super::{
     CapacityClass, LifecycleCoordinator, LifecycleState, LifecycleWorkClass,
     LifecycleWorkRegistryHolder, PreparedLifecycleIngressSelector, ProductionLifecycleOwnerV1,
+    concrete_admission::ProductionCertifiedFetchAdmissionSettlementV1,
     open::ReadyRecoveredLifecycleBroadcastAttestationV1,
     schema::{AttestedReadyValidateDemand, SchedulerInputs, SchedulerReadyInputs},
     selector::{
@@ -1011,8 +1012,18 @@ pub(crate) enum ProductionIngressSchedulerInputsError {
     ForeignRunnerObservation,
     /// The I/O worker does not own the exact body store recovered by this owner.
     BodyStoreNotBound,
+    /// The selected family could not seal its pending Fetch admission owner.
+    CertifiedFetchAdmissionPreparation {
+        _prepared: PreparedLifecycleIngressSelector,
+    },
+    /// The sealed pending Fetch could not enter or rejoin durable ownership.
+    CertifiedFetchAdmissionSettlement,
     /// The selected family did not bind the exact waiting Fetch and registry incumbent.
     InvalidSelectedCarrier,
+    /// Logical admission capacity retained the selected occurrence unchanged.
+    CertifiedFetchAdmissionDeferred {
+        _prepared: PreparedLifecycleIngressSelector,
+    },
     /// Direct Ready work must drain before the sole ingress wake is published.
     CompetingReadyWork,
     /// The selector could not be consumed into its exact persistence command.
@@ -1041,6 +1052,35 @@ pub(crate) enum ProductionIngressSchedulerInputsError {
         /// Complete selector with its one-shot target restored.
         _prepared: PreparedLifecycleIngressSelector,
     },
+}
+impl ProductionIngressSchedulerInputsError {
+    /// Return the closed failure class without exposing retained authorities.
+    pub(crate) const fn reason(&self) -> &'static str {
+        match self {
+            Self::CoordinatorFaulted { .. } => "coordinator faulted",
+            Self::UnsettledLease { .. } => "unsettled lease",
+            Self::ForeignModeObservation => "foreign mode observation",
+            Self::StaleModeObservation => "stale mode observation",
+            Self::ForeignOutputGuard => "foreign output guard",
+            Self::ForeignRunnerObservation => "foreign runner observation",
+            Self::BodyStoreNotBound => "body store not bound",
+            Self::CertifiedFetchAdmissionPreparation { .. } => {
+                "certified Fetch admission preparation failed"
+            }
+            Self::CertifiedFetchAdmissionSettlement => {
+                "certified Fetch admission settlement failed"
+            }
+            Self::InvalidSelectedCarrier => "invalid selected carrier",
+            Self::CertifiedFetchAdmissionDeferred { .. } => "certified Fetch admission deferred",
+            Self::CompetingReadyWork => "competing Ready work",
+            Self::CommandPreparation { .. } => "command preparation failed",
+            Self::InFlightSelectedWork { .. } => "selected work already in flight",
+            Self::InvalidReservedCommand => "invalid reserved command",
+            Self::UnexpectedPlan => "unexpected scheduler plan",
+            Self::SettlementFault { .. } => "settlement fault",
+            Self::Service { .. } => "service capacity capture failed",
+        }
+    }
 }
 /// Authenticate the complete subset of Ready work already owned directly by
 /// the concrete registry.
@@ -3634,9 +3674,6 @@ impl ProductionLifecycleOwnerV1 {
         if !services.matches_lifecycle_executor_output_guard(executor) {
             return Err(ProductionIngressSchedulerInputsError::ForeignOutputGuard);
         }
-        let fetch = selector
-            .attest_scheduler_fetch_carrier(&self.coordinator, &mut self.registry)
-            .map_err(|_| ProductionIngressSchedulerInputsError::InvalidSelectedCarrier)?;
         if !self.coordinator.ready_index.is_empty()
             || self
                 .coordinator
@@ -3646,6 +3683,17 @@ impl ProductionLifecycleOwnerV1 {
         {
             return Err(ProductionIngressSchedulerInputsError::CompetingReadyWork);
         }
+        let admission =
+            match selector.prepare_selected_certified_fetch_admission(executor, &self.verified) {
+                Ok(admission) => admission,
+                Err(_) => {
+                    return Err(
+                        ProductionIngressSchedulerInputsError::CertifiedFetchAdmissionPreparation {
+                            _prepared: selector,
+                        },
+                    );
+                }
+            };
         let capacity = services
             .capture_lifecycle_capacity_rank(selector)
             .map_err(|error| {
@@ -3659,6 +3707,7 @@ impl ProductionLifecycleOwnerV1 {
         let factory = AuthenticatedSchedulerInputsFactory::new();
         let (reservation, prepared) = match capacity.into_authenticated(&factory) {
             AuthenticatedLifecycleIoCapacity::Unavailable { wait, prepared } => {
+                drop(admission);
                 drop(factory);
                 return Ok(ProductionIngressTurnPreparation::CapacityWait(
                     PreparedProductionIngressCapacityWait {
@@ -3681,6 +3730,33 @@ impl ProductionLifecycleOwnerV1 {
                 },
             );
         }
+        match self.settle_certified_fetch_admission(admission) {
+            ProductionCertifiedFetchAdmissionSettlementV1::Admitted
+            | ProductionCertifiedFetchAdmissionSettlementV1::Existing => {}
+            ProductionCertifiedFetchAdmissionSettlementV1::Deferred => {
+                let prepared = reservation.abort_into_prepared(prepared);
+                return Err(
+                    ProductionIngressSchedulerInputsError::CertifiedFetchAdmissionDeferred {
+                        _prepared: prepared,
+                    },
+                );
+            }
+            ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired => {
+                drop(reservation.abort_into_prepared(prepared));
+                return Err(
+                    ProductionIngressSchedulerInputsError::CertifiedFetchAdmissionSettlement,
+                );
+            }
+        }
+        let fetch = match prepared
+            .attest_scheduler_fetch_carrier(&reservation, &self.coordinator, &mut self.registry)
+        {
+            Ok(fetch) => fetch,
+            Err(_) => {
+                drop(reservation.abort_into_prepared(prepared));
+                return Err(ProductionIngressSchedulerInputsError::InvalidSelectedCarrier);
+            }
+        };
         let positions = prepared.selected_positions().components();
         let live_debts = [
             mode.debt(),

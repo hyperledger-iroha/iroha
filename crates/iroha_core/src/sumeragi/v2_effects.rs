@@ -96,7 +96,7 @@ use super::{
         LifecycleDecisionApplyAdapterFinalityV1, LiveProposalIntentWalSignHandoffV1,
         PreparedLifecycleDecisionApplyAdapterCompletionV1,
         RecoveredLifecycleNextVoteBodyAuthorityV1, RecoveredLifecycleNextVoteBodyLookupV1,
-        SignRequest,
+        SignRequest, VerifiedHeightContext,
     },
     v2_body_store::{
         BodyStoreCompletion, DurableBodyReceipt, V2BodyStore, V2BodyStoreInstanceIdentity,
@@ -107,7 +107,7 @@ use super::{
         LocalProposalIntentReplayEvidenceV1, LocalProposalReadyReplayEvidenceV1,
     },
     v2_lifecycle_coordinator::{
-        AdmissionDecision, InstalledAuthenticatedGenesisReplayAuthorityV1,
+        AdmissionDecision, InstalledAuthenticatedGenesisReplayAuthorityV1, LifecycleContext,
         LifecycleDecisionApplyDispatchKeyV1, LifecycleDecisionApplyLineageV1,
         LifecycleOutputAdmissionKeyV1, LifecycleOutputServiceDispositionV1,
         LiveLifecycleDecisionApplyReconciliationAuthorityV1, PendingDurableValidateAdmissionV1,
@@ -2352,6 +2352,8 @@ pub(in crate::sumeragi) struct PreparedLifecycleCertifiedFetchCompletion {
     certified: CertifiedFetchRetirementPlan,
     body_pipeline_key: (wire::ConsensusRound, wire::BlockSubject),
     body_pipeline_owner: BodyPipelineOwner,
+    manifest: wire::PayloadManifest,
+    durable_receipt: DurableBodyReceipt,
     response_hash: HashOf<wire::CertifiedBodyResponse>,
     claim_preflight: CertifiedBodyResponseClaimPreflight,
 }
@@ -4604,6 +4606,31 @@ impl V2EffectExecutor<SerializedV2Runtime> {
     }
 }
 impl<R: EffectRuntime> V2EffectExecutor<R> {
+    /// Reconcile the already-durable Decision needed by one pending runner handoff.
+    ///
+    /// This performs no reducer step and dispatches no effect. It only restores
+    /// the executor's exact Decision protection before process-local proposal
+    /// and lane owners are retired and the handoff is acknowledged.
+    pub(crate) fn reconcile_pending_runner_decision_cleanup<S: V2EffectServices>(
+        &mut self,
+        services: &mut S,
+    ) -> Result<(), EffectExecutorError> {
+        let Some(pending) = self.pending_runner_decision_cleanup else {
+            return Ok(());
+        };
+        let decision = self.reconcile_runtime_decision(services)?.ok_or_else(|| {
+            EffectExecutorError::Contract(
+                "runner Decision cleanup lost its durable runtime Decision".to_owned(),
+            )
+        })?;
+        if decision != pending.decision {
+            return Err(EffectExecutorError::Contract(
+                "runner Decision cleanup changed during executor reconciliation".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Snapshot the exact pending runner Decision cleanup without exposing its
     /// move-only retained Apply owner to test callers.
     #[cfg(test)]
@@ -9409,6 +9436,7 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
         &self,
         candidate: &CertifiedResponsePriorityCandidate,
         authenticated: &AuthenticatedCertifiedBodyResponse,
+        durable_receipt: &DurableBodyReceipt,
     ) -> Result<PreparedLifecycleCertifiedFetchCompletion, EffectTransportError> {
         self.validate_lifecycle_ingress_selector_authority()?;
         let response = authenticated.response();
@@ -9453,6 +9481,15 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             ));
         }
         let key = (pending.task.round, pending.task.subject);
+        if durable_receipt.context_id() != self.context.id()
+            || durable_receipt.round() != key.0
+            || durable_receipt.subject() != key.1
+            || durable_receipt.manifest_hash() != HashOf::new(&response.manifest)
+        {
+            return Err(EffectTransportError::BodyMismatch(
+                "persisted certified body receipt differs from its exact response manifest",
+            ));
+        }
         if self.ready_bodies.contains_key(&key)
             || self.durable_bodies.contains_key(&key)
             || self.recovered_bodies.contains_key(&key)
@@ -9496,6 +9533,8 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             certified,
             body_pipeline_key: key,
             body_pipeline_owner,
+            manifest: response.manifest.clone(),
+            durable_receipt: durable_receipt.clone(),
             response_hash: candidate.response_hash,
             claim_preflight,
         })
@@ -9520,6 +9559,20 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             HashOf::new(authenticated.response()),
             prepared.response_hash
         );
+        assert_eq!(authenticated.response().manifest, prepared.manifest);
+        assert_eq!(prepared.durable_receipt.context_id(), self.context.id());
+        assert_eq!(
+            prepared.durable_receipt.round(),
+            prepared.body_pipeline_key.0
+        );
+        assert_eq!(
+            prepared.durable_receipt.subject(),
+            prepared.body_pipeline_key.1
+        );
+        assert_eq!(
+            prepared.durable_receipt.manifest_hash(),
+            HashOf::new(&prepared.manifest)
+        );
         assert_eq!(
             self.outstanding_requests
                 .preflight_authenticated_response_claim(authenticated)
@@ -9542,6 +9595,15 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
             .remove(&prepared.body_pipeline_key)
             .expect("preflighted body-pipeline owner remains installed");
         assert_eq!(removed_owner, prepared.body_pipeline_owner);
+        let previous = self.recovered_bodies.insert(
+            prepared.body_pipeline_key,
+            (prepared.manifest, prepared.durable_receipt.clone()),
+        );
+        assert!(previous.is_none());
+        let previous = self
+            .durable_bodies
+            .insert(prepared.body_pipeline_key, prepared.durable_receipt);
+        assert!(previous.is_none());
     }
     /// Accept a durable application completion only when its typed Kura receipt
     /// and canonical finality artifact exactly match the Apply effect.

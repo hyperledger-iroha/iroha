@@ -32,6 +32,7 @@ use super::{
         RemoteProposalFetchReplayEvidenceV1, RemoteProposalStoreReplayEvidenceV1,
         RemoteProposalStoredReplayEvidenceV1, RemoteProposalValidateReplayEvidenceV1,
         SealedLiveWalPersistedEffectV1, exact_direct_signed_admission_authority,
+        exact_pending_certified_fetch_admission_authority,
     },
     schema::{AttestedReadyValidateDemand, DurablePayloadReference, DurableRecordMetadata},
     selector::{CertifiedFetchCompletionAuthority, CertifiedFetchDequeuedResponse},

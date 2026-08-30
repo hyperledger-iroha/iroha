@@ -215,6 +215,83 @@ pub(in crate::sumeragi) enum RecoveredLifecycleOutputSettlementErrorV1<E> {
 }
 
 impl super::ProductionLifecycleOwnerV1 {
+    /// Classify a live replay of an output still retained by the authenticated
+    /// cold-output census.
+    ///
+    /// Cold and live carriers independently authenticate the same complete
+    /// signed effect. Their process-local causal roots may differ after a
+    /// restart; every durable coordinate, replay authority, physical slot, and
+    /// current-height predicate must remain exact. The caller invokes this
+    /// only after the registry/recovered-WAL union returned `Missing`, so a
+    /// match consumes only the volatile duplicate and leaves the cold carrier
+    /// as the sole service owner.
+    pub(super) fn classify_owner_held_lifecycle_output_duplicate(
+        &self,
+        execution: &super::work_registry::PreparedLifecycleOutputExecutionV1,
+    ) -> Result<bool, ()> {
+        let Some(outputs) = self.recovered_lifecycle_outputs.as_ref() else {
+            return Ok(false);
+        };
+        let pending = execution.exact_pending_binding();
+        let projected = super::projection::authority_free_admission_projection(
+            self.coordinator.active_context(),
+            &self.verified,
+            execution.effect(),
+            &pending,
+        )
+        .map_err(|_| ())?;
+        let mut matching = outputs.entries.values().filter(|output| {
+            output.effect() == execution.effect()
+                || output.candidate().key == projected.key
+        });
+        let Some(output) = matching.next() else {
+            return Ok(false);
+        };
+        if matching.next().is_some() {
+            return Err(());
+        }
+        let candidate = output.candidate();
+        let replay_authority_is_exact = match execution.effect() {
+            crate::sumeragi::v2::AdapterEffect::Broadcast(_)
+            | crate::sumeragi::v2::AdapterEffect::ReportEquivocation { .. } => {
+                super::replay_authority::exact_direct_signed_admission_authority(
+                    execution.effect(),
+                    &pending,
+                )
+                .as_ref()
+                    == Some(&candidate.replay_authority)
+            }
+            crate::sumeragi::v2::AdapterEffect::ReportInvalidCertifiedBody { .. } => true,
+            crate::sumeragi::v2::AdapterEffect::Sign { .. }
+            | crate::sumeragi::v2::AdapterEffect::FetchBody { .. }
+            | crate::sumeragi::v2::AdapterEffect::StoreBody { .. }
+            | crate::sumeragi::v2::AdapterEffect::ValidateBody { .. }
+            | crate::sumeragi::v2::AdapterEffect::Apply { .. }
+            | crate::sumeragi::v2::AdapterEffect::EnterView { .. } => false,
+        };
+        let exact = output.effect() == execution.effect()
+            && pending.exactly_binds_adapter_effect(execution.effect())
+            && output.authenticates_settlement(&self.verified)
+            && self
+                .registry
+                .registry()
+                .owner_held_cold_output_address_is_absent(output)
+            && recovered_output_matches_ready_coordinator(
+                &self.verified,
+                &self.coordinator,
+                output,
+            )
+            && candidate.key == projected.key
+            && candidate.work_class == projected.work_class
+            && candidate.stage == projected.stage
+            && candidate.initial_state == projected.initial_state
+            && candidate.payload == super::DurablePayloadReference::None
+            && candidate.producer_turn.is_none()
+            && replay_authority_is_exact
+            && candidate.physical_geometry == projected.physical_geometry;
+        exact.then_some(true).ok_or(())
+    }
+
     /// Rejoin every retained cold output to this owner's current coordinator.
     pub(super) fn exact_lifecycle_output_ordinals_for_registry_census(
         &self,

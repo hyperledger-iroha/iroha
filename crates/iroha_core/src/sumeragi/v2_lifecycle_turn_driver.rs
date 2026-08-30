@@ -1,10 +1,12 @@
 //! Unified lifecycle ownership for one outer Completion or Ingress turn.
 
+use super::super::ingress_position::FairIngressQueueCutError;
 use super::*;
 use crate::sumeragi::v2_lifecycle_coordinator::{
-    AdmissionDecision, CertifiedServeSchedulerObservationV1, LifecycleLedgerV1,
-    LifecycleValidateSidecarDriveV1, ReadyValidateSuccessorDispatchV1, ReadyValidateSuccessorV1,
-    WaitToken, claim_certified_serve_turn_v1,
+    AdmissionDecision, CertifiedServeSchedulerObservationV1, LifecycleIngressSelectorError,
+    LifecycleLedgerV1, LifecycleValidateSidecarDriveV1, ReadyValidateSuccessorDispatchV1,
+    ReadyValidateSuccessorV1, SelectedCertifiedResponsePriorityV1, WaitToken,
+    claim_certified_serve_turn_v1,
 };
 #[cfg(test)]
 pub(in crate::sumeragi) use crate::sumeragi::v2_runner::ordinary_ingress_consumer::ProductionPreparedCertifiedServeTestSettlementV1;
@@ -1126,6 +1128,21 @@ impl LaunchedProductionLifecycleV1 {
                 ));
                 ProductionLifecycleCompletionSelectionV1::CertifiedFetchBodyPersistenceRetry
             }
+            Err(CertifiedFetchBodyPersistenceCompletionError::RestartRequiredBeforeLedger(
+                error,
+            )) => {
+                iroha_logger::error!(
+                    reason = error.reason(),
+                    detail = error.detail(),
+                    work_id = error.work_id().get(),
+                    "ordinary certified-Fetch Phase B found invalid productive ingress"
+                );
+                services
+                    .lifecycle_output_guard()
+                    .close_admission_for_restart();
+                drop(error);
+                ProductionLifecycleCompletionSelectionV1::CertifiedFetchBodyPersistenceRestartRequired
+            }
             Err(CertifiedFetchBodyPersistenceCompletionError::RestartRequired(error)) => {
                 iroha_logger::error!(
                     reason = error.reason(),
@@ -1138,6 +1155,18 @@ impl LaunchedProductionLifecycleV1 {
                     .lifecycle_output_guard()
                     .close_admission_for_restart();
                 drop(error);
+                ProductionLifecycleCompletionSelectionV1::CertifiedFetchBodyPersistenceRestartRequired
+            }
+            Err(CertifiedFetchBodyPersistenceCompletionError::RestartRequiredAfterDequeue(
+                error,
+            )) => {
+                iroha_logger::error!(
+                    %error,
+                    "ordinary certified-Fetch queue handoff requires cold restart"
+                );
+                services
+                    .lifecycle_output_guard()
+                    .close_admission_for_restart();
                 ProductionLifecycleCompletionSelectionV1::CertifiedFetchBodyPersistenceRestartRequired
             }
             Err(CertifiedFetchBodyPersistenceCompletionError::RestartRequiredAfterCommit(
@@ -1737,7 +1766,21 @@ impl LaunchedProductionLifecycleV1 {
         let expected_context = lifecycle_context_for_ingress(self.executor.context());
         let contextual = match cut.narrow_to_lifecycle(expected_context) {
             Ok(contextual) => contextual,
-            Err((_error, retained)) => {
+            Err((FairIngressQueueCutError::QueueCutChanged, retained)) => {
+                iroha_logger::debug!(
+                    "certified-response fair-ingress ownership changed during narrowing; retrying"
+                );
+                drop(retained);
+                drop(runner);
+                return ProductionLifecycleIngressTurnV1::Selected(
+                    ProductionLifecycleIngressSelectionV1::CertifiedFetchRetry,
+                );
+            }
+            Err((error, retained)) => {
+                iroha_logger::error!(
+                    ?error,
+                    "certified-response fair-ingress cut failed structural narrowing"
+                );
                 self.close_output_for_restart();
                 drop(retained);
                 drop(runner);
@@ -1756,13 +1799,26 @@ impl LaunchedProductionLifecycleV1 {
                 &self.services,
             ),
             FairIngressTurnContextCut::Lifecycle(cut) => {
-                let recovered = match self.executor.selected_cut_is_recovered_decision_fetch(&cut) {
-                    Ok(recovered) => recovered,
+                let selected_priority = match self
+                    .executor
+                    .classify_selected_certified_response_priority(&cut)
+                {
+                    Ok(selected_priority) => selected_priority,
+                    Err(LifecycleIngressSelectorError::QueueCutChanged) => {
+                        iroha_logger::debug!(
+                            "certified-response fair-ingress census changed during classification; retrying"
+                        );
+                        drop(cut);
+                        drop(runner);
+                        return ProductionLifecycleIngressTurnV1::Selected(
+                            ProductionLifecycleIngressSelectionV1::CertifiedFetchRetry,
+                        );
+                    }
                     Err(error) => {
                         let reason = error.detail();
                         iroha_logger::error!(
                             %reason,
-                            "Sumeragi v2 recovered Fetch selection failed closed"
+                            "Sumeragi v2 certified-response priority classification failed closed"
                         );
                         self.close_output_for_restart();
                         drop(cut);
@@ -1772,43 +1828,75 @@ impl LaunchedProductionLifecycleV1 {
                         );
                     }
                 };
-                if !recovered {
-                    let selector = match self.executor.capture_lifecycle_ingress_selector(cut) {
-                        Ok(selector) => selector,
-                        Err(error) => {
-                            let reason = error.detail();
-                            iroha_logger::error!(
-                                %reason,
-                                "ordinary certified-Fetch selector capture failed closed"
-                            );
-                            self.close_output_for_restart();
-                            drop(runner);
-                            return ProductionLifecycleIngressTurnV1::Selected(
-                                ProductionLifecycleIngressSelectionV1::RestartRequired,
-                            );
-                        }
-                    };
-                    return self.drive_certified_fetch_ingress_selector(selector, runner);
-                }
-                let selector = match self
-                    .executor
-                    .prepare_recovered_decision_fetch_from_selected_cut(cut)
-                {
-                    Ok(selector) => selector,
-                    Err(error) => {
-                        let reason = error.detail();
-                        iroha_logger::error!(
-                            %reason,
-                            "Sumeragi v2 recovered Fetch preparation failed closed"
-                        );
-                        self.close_output_for_restart();
-                        drop(runner);
-                        return ProductionLifecycleIngressTurnV1::Selected(
-                            ProductionLifecycleIngressSelectionV1::RestartRequired,
-                        );
+                match selected_priority {
+                    SelectedCertifiedResponsePriorityV1::DefinitelyNonPriority => {
+                        dequeue_prepared_ordinary_ingress(
+                            &ingress,
+                            cut.into_ordinary_turn_cut(),
+                            runner,
+                            None,
+                            terminal_subject,
+                            &self.services,
+                        )
                     }
-                };
-                self.drive_recovered_ingress_selector(selector, runner)
+                    SelectedCertifiedResponsePriorityV1::OrdinaryClaimed => {
+                        let selector = match self.executor.capture_lifecycle_ingress_selector(cut) {
+                            Ok(selector) => selector,
+                            Err(LifecycleIngressSelectorError::QueueCutChanged) => {
+                                iroha_logger::debug!(
+                                    "ordinary certified-Fetch fair-ingress census changed during selector capture; retrying"
+                                );
+                                drop(runner);
+                                return ProductionLifecycleIngressTurnV1::Selected(
+                                    ProductionLifecycleIngressSelectionV1::CertifiedFetchRetry,
+                                );
+                            }
+                            Err(error) => {
+                                let reason = error.detail();
+                                iroha_logger::error!(
+                                    %reason,
+                                    "ordinary certified-Fetch selector capture failed closed"
+                                );
+                                self.close_output_for_restart();
+                                drop(runner);
+                                return ProductionLifecycleIngressTurnV1::Selected(
+                                    ProductionLifecycleIngressSelectionV1::RestartRequired,
+                                );
+                            }
+                        };
+                        self.drive_certified_fetch_ingress_selector(selector, runner)
+                    }
+                    SelectedCertifiedResponsePriorityV1::RecoveredClaimed => {
+                        let selector = match self
+                            .executor
+                            .prepare_recovered_decision_fetch_from_selected_cut(cut)
+                        {
+                            Ok(selector) => selector,
+                            Err(LifecycleIngressSelectorError::QueueCutChanged) => {
+                                iroha_logger::debug!(
+                                    "recovered Fetch fair-ingress census changed during selector preparation; retrying"
+                                );
+                                drop(runner);
+                                return ProductionLifecycleIngressTurnV1::Selected(
+                                    ProductionLifecycleIngressSelectionV1::RecoveredDecisionFetchPreparationRetry,
+                                );
+                            }
+                            Err(error) => {
+                                let reason = error.detail();
+                                iroha_logger::error!(
+                                    %reason,
+                                    "Sumeragi v2 recovered Fetch preparation failed closed"
+                                );
+                                self.close_output_for_restart();
+                                drop(runner);
+                                return ProductionLifecycleIngressTurnV1::Selected(
+                                    ProductionLifecycleIngressSelectionV1::RestartRequired,
+                                );
+                            }
+                        };
+                        self.drive_recovered_ingress_selector(selector, runner)
+                    }
+                }
             }
         }
     }
@@ -1947,6 +2035,12 @@ impl LaunchedProductionLifecycleV1 {
         let result =
             self.owner
                 .plan_ingress_turn(&self.services, &self.executor, mode, selector, runner);
+        if let Err(error) = &result {
+            iroha_logger::error!(
+                reason = error.reason(),
+                "Sumeragi v2 certified Fetch ingress planning did not complete"
+            );
+        }
         let selected = match result {
             Ok(ProductionIngressTurnPreparation::CapacityWait(wait)) => {
                 assert!(self.pending_ingress_capacity.is_none());
@@ -1963,6 +2057,10 @@ impl LaunchedProductionLifecycleV1 {
             ) => ProductionLifecycleIngressSelectionV1::CertifiedFetchCompetingReady,
             Err(
                 ProductionIngressSchedulerInputsError::StaleModeObservation
+                | ProductionIngressSchedulerInputsError::CertifiedFetchAdmissionPreparation {
+                    ..
+                }
+                | ProductionIngressSchedulerInputsError::CertifiedFetchAdmissionDeferred { .. }
                 | ProductionIngressSchedulerInputsError::CommandPreparation { .. }
                 | ProductionIngressSchedulerInputsError::InFlightSelectedWork { .. }
                 | ProductionIngressSchedulerInputsError::Service { .. },
@@ -1973,6 +2071,7 @@ impl LaunchedProductionLifecycleV1 {
                 | ProductionIngressSchedulerInputsError::ForeignOutputGuard
                 | ProductionIngressSchedulerInputsError::ForeignRunnerObservation
                 | ProductionIngressSchedulerInputsError::BodyStoreNotBound
+                | ProductionIngressSchedulerInputsError::CertifiedFetchAdmissionSettlement
                 | ProductionIngressSchedulerInputsError::InvalidSelectedCarrier
                 | ProductionIngressSchedulerInputsError::InvalidReservedCommand
                 | ProductionIngressSchedulerInputsError::UnexpectedPlan

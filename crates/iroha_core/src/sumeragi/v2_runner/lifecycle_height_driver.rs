@@ -85,6 +85,17 @@ pub(in crate::sumeragi) enum LifecycleProducerClaimDispositionV1 {
     AwaitingReplayCompletion,
 }
 
+/// Sealed authority to service only decided-lane recovery after Decision.
+///
+/// Only either Apply disposition can mint this token. It keeps the exact
+/// current-height recovery path alive without reopening ordinary lifecycle
+/// admission or reducer execution.
+pub(in crate::sumeragi) struct LifecycleDecidedLaneRecoveryPermitV1 {
+    _seal: LifecycleDecidedLaneRecoveryPermitSealV1,
+}
+
+struct LifecycleDecidedLaneRecoveryPermitSealV1;
+
 /// Sealed authority to finish only authenticated Broadcast output after Apply.
 ///
 /// The terminal Apply disposition cannot authorize the general Ready dispatcher because fresh
@@ -206,6 +217,27 @@ impl LifecycleProducerClaimDispositionV1 {
         if self.apply_terminal_settled() {
             Some(LifecycleApplyTerminalReadyBroadcastPermitV1 {
                 _seal: LifecycleApplyTerminalReadyBroadcastPermitSealV1,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Return whether decided Apply recovery may consume its sealed handoff.
+    pub(super) const fn permits_decided_lane_recovery_ingress(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingApplyCompletion | Self::ApplyTerminalSettled
+        )
+    }
+
+    /// Mint the sealed decided-lane recovery authority for either Apply barrier.
+    pub(in crate::sumeragi) const fn decided_lane_recovery_permit(
+        self,
+    ) -> Option<LifecycleDecidedLaneRecoveryPermitV1> {
+        if self.permits_decided_lane_recovery_ingress() {
+            Some(LifecycleDecidedLaneRecoveryPermitV1 {
+                _seal: LifecycleDecidedLaneRecoveryPermitSealV1,
             })
         } else {
             None

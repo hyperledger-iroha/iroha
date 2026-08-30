@@ -138,22 +138,22 @@ fn terminal_direct_output_matches_record(
     ) else {
         return false;
     };
-    let expected_slot = PhysicalSlotId::for_capacity(expected_class.capacity_class(), 0);
-    let expected_digest = digest_from_hash(pending.exact_effect_identity());
+    // A terminal direct output has already completed its only external I/O and
+    // its durable replay envelope authenticates the complete signed effect.
+    // A restart is allowed to remint the process-local pending root; terminal
+    // stutter therefore rejoins by the signed replay family and logical row,
+    // not by the old physical digest/episode bookkeeping.  Cold open already
+    // validates that bookkeeping before this runtime-only duplicate can exist.
     coordinator.fault.is_none()
         && coordinator.active_context.id() == record.key.context()
         && coordinator.active_context.height() == record.key.round().height()
         && coordinator.key_index.get(&record.key) == Some(&record.ordinal)
-        && coordinator.owner_index.get(&record.owner.causal_root()) == Some(&record.owner)
         && record.ordinal == ordinal
         && record.work_class == expected_class
         && record
             .work_class
             .accepts_stage(record.key.phase(), record.stage)
         && record.state == super::LifecycleState::Terminal(super::TerminalOutcome::Advanced)
-        && record.physical_slots == BTreeMap::from([(expected_slot, expected_digest)])
-        && record.episode.slot_universe == std::collections::BTreeSet::from([expected_slot])
-        && record.episode.consumed_slots == record.episode.slot_universe
         && metadata.reconstruction_source == record.owner.causal_root().digest()
         && metadata.payload == DurablePayloadReference::None
         && metadata.continuation == super::schema::DurableContinuation::None
@@ -536,6 +536,25 @@ impl ConcreteLifecycleWorkRegistry {
                 &pending.effect,
                 &pending.pending,
             )
+    }
+
+    /// Prove that an owner-held cold output has no overlapping concrete or
+    /// recovered-WAL carrier at its durable row.
+    pub(super) fn owner_held_cold_output_address_is_absent(
+        &self,
+        output: &super::replay_authority::AuthenticatedRecoveredLifecycleOutputV1,
+    ) -> bool {
+        let Ok((physical, universe, consumed)) =
+            output.candidate().physical_geometry.normalized()
+        else {
+            return false;
+        };
+        physical.len() == 1
+            && universe.len() == 1
+            && consumed == universe
+            && self.entries.keys().all(|address| {
+                address.ordinal != output.ordinal() && address.owner != output.owner()
+            })
     }
 
     /// Join one runtime output to its sole exact installed lifecycle row.

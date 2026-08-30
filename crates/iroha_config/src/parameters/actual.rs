@@ -8511,12 +8511,12 @@ pub struct NoritoRpcTransport {
 /// Rollout stage for the Norito-RPC transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NoritoRpcStage {
-    /// Norito-RPC disabled outright (future default for prod until GA).
-    #[default]
+    /// Norito-RPC disabled outright by an explicit operator choice.
     Disabled,
     /// Canary stage: restricted to the configured allowlist.
     Canary,
     /// General availability: all authenticated clients may use Norito-RPC.
+    #[default]
     Ga,
 }
 impl NoritoRpcStage {

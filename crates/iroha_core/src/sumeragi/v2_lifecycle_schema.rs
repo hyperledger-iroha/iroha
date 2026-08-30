@@ -1353,6 +1353,14 @@ impl CandidateAdmission {
                 DurablePayloadReference::BodyFrame(_),
                 InitialLifecycleState::Ready,
             ) => true,
+            (
+                LifecycleWorkClass::Fetch,
+                DurablePayloadReference::None,
+                InitialLifecycleState::Waiting(WaitToken {
+                    source: WaitSource::External(_),
+                    observed_generation: 0,
+                }),
+            ) => self.replay_authority.is_certified_body_origin(),
             (LifecycleWorkClass::Fetch, _, _) => false,
             _ => true,
         };

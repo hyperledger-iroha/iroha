@@ -15,21 +15,23 @@ use super::{
         certified_fetch_lifecycle_key, certified_fetch_wait_source, pending_effect_causal_root,
     },
     schema::{
-        CausalRoot, LifecycleContext, LifecycleDigest, LifecycleKey, LifecyclePhase,
-        LifecycleState, LifecycleWorkClass, ReadyEvent, WaitSource,
+        CausalRoot, InitialLifecycleState, LifecycleContext, LifecycleDigest, LifecycleKey,
+        LifecyclePhase, LifecycleState, LifecycleWorkClass, ReadyEvent, WaitSource, WaitToken,
     },
     work_registry::{
         CertifiedFetchCompletionError, CertifiedFetchWaitingLocation,
-        ConcreteLifecycleWorkRegistry, PreparedCertifiedFetchCompletion,
+        ConcreteLifecycleWorkRegistry, PreparedCertifiedFetchAdmissionV1,
+        PreparedCertifiedFetchCompletion,
     },
 };
 #[cfg(test)]
 use crate::sumeragi::v2_runtime::PendingRuntimeEffectBinding;
 use crate::sumeragi::{
     FairV2Ingress, FairV2IngressClass, FairV2IngressDequeueDisposition,
-    FairV2IngressOwnershipEvidence, FairV2IngressQueueGateVerdict, FairV2IngressSourceClass,
-    InboundBlockMessage,
+    FairV2IngressLeaderWireToken, FairV2IngressOwnershipEvidence,
+    FairV2IngressQueueGateVerdict, FairV2IngressSourceClass, InboundBlockMessage,
     message::BlockMessage,
+    serviced_candidate_store::LeaderWireLifecycleRuntimeReceipt,
     v2_body_store::{
         DurableCertifiedFetchBodyReceipt, RecoveredDecisionFetchStoreBodyAuthorityV1, V2BodyStore,
         V2BodyStoreError,
@@ -50,7 +52,10 @@ use crate::sumeragi::{
     v2_runtime::SerializedV2Runtime,
     v2_transport::V2TransportError,
     v2_transport::{AuthenticatedCertifiedBodyRequest, AuthenticatedCertifiedBodyResponse},
-    v2_worker::{PreparedCertifiedFetchBodyPersistenceCompletion, ProductionV2Services},
+    v2_worker::{
+        LifecycleIoCapacityReservation, PreparedCertifiedFetchBodyPersistenceCompletion,
+        ProductionV2Services,
+    },
 };
 use iroha_crypto::HashOf;
 use iroha_data_model::block::consensus_v2 as wire;
@@ -122,6 +127,20 @@ pub(crate) enum LifecycleIngressSelectorError {
     ExecutorState(Box<EffectExecutorError>),
     /// The complete occurrence key set or cardinality was not representable.
     InvalidCensus,
+}
+/// Read-only priority of the exact selected certified-response occurrence.
+///
+/// `DefinitelyNonPriority` deliberately retains the caller's queue cut so the
+/// ordinary ingress consumer can dequeue the same physical winner. The two
+/// claimed variants may alone enter lifecycle selector preparation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedCertifiedResponsePriorityV1 {
+    /// The selected occurrence is not an authenticated physical family winner.
+    DefinitelyNonPriority,
+    /// The ordinary executor Fetch owns the selected response family.
+    OrdinaryClaimed,
+    /// A recovered Decision Fetch owns the selected response family.
+    RecoveredClaimed,
 }
 impl LifecycleIngressSelectorError {
     /// Render the exact fail-closed selector reason without discarding its payload.
@@ -449,6 +468,117 @@ pub(crate) struct CertifiedFetchBodyPersistenceRetryError {
     failure: CertifiedFetchBodyPersistenceRetryFailure,
     completion: PreparedCertifiedFetchBodyPersistenceCompletion,
 }
+/// Structurally invalid productive ingress discovered before LedgerV1.
+#[must_use = "invalid productive ingress requires process restart"]
+pub(crate) struct CertifiedFetchBodyPersistencePreLedgerRestartError {
+    failure: CertifiedFetchPreLedgerProductiveIngressErrorV1,
+    completion: PreparedCertifiedFetchBodyPersistenceCompletion,
+}
+impl CertifiedFetchBodyPersistencePreLedgerRestartError {
+    pub(crate) const fn failure(&self) -> CertifiedFetchPreLedgerProductiveIngressErrorV1 {
+        self.failure
+    }
+    pub(crate) const fn reason(&self) -> &'static str {
+        "queued leader-wire ownership"
+    }
+    pub(crate) const fn detail(&self) -> &'static str {
+        match self.failure {
+            CertifiedFetchPreLedgerProductiveIngressErrorV1::MissingOwnership => {
+                "selected certified-Fetch response lost its fair-ingress ownership"
+            }
+            CertifiedFetchPreLedgerProductiveIngressErrorV1::InvalidOwnership => {
+                "selected certified-Fetch response changed its fair-ingress ownership"
+            }
+            CertifiedFetchPreLedgerProductiveIngressErrorV1::MissingLeaderWireToken => {
+                "selected certified-Fetch response lacks its durable Ingress token"
+            }
+            CertifiedFetchPreLedgerProductiveIngressErrorV1::RuntimeAlreadyBound => {
+                "selected certified-Fetch response was already transferred to Runtime"
+            }
+        }
+    }
+    pub(crate) const fn work_id(&self) -> EffectWorkId {
+        self.completion.work_id()
+    }
+}
+/// Closed structural rejection for a selected productive carrier before LedgerV1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CertifiedFetchPreLedgerProductiveIngressErrorV1 {
+    MissingOwnership,
+    InvalidOwnership,
+    MissingLeaderWireToken,
+    RuntimeAlreadyBound,
+}
+/// Closed structural rejection for the sole post-dequeue Runtime handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CertifiedFetchPostDequeueRuntimeHandoffErrorV1 {
+    MissingOwnership,
+    InvalidOwnership,
+    MissingRuntimeReceipt,
+    MismatchedRuntimeReceipt,
+}
+impl CertifiedFetchPostDequeueRuntimeHandoffErrorV1 {
+    const fn detail(self) -> &'static str {
+        match self {
+            Self::MissingOwnership => "exact dequeue lost its fair-ingress ownership",
+            Self::InvalidOwnership => "exact dequeue changed its fair-ingress ownership",
+            Self::MissingRuntimeReceipt => {
+                "exact dequeue omitted its durable leader-wire Runtime receipt"
+            }
+            Self::MismatchedRuntimeReceipt => {
+                "exact dequeue installed a foreign leader-wire Runtime receipt"
+            }
+        }
+    }
+}
+fn certified_fetch_ingress_ownership_is_exact(
+    inbound: &InboundBlockMessage,
+    ownership: &FairV2IngressOwnershipEvidence,
+) -> bool {
+    ownership.validate_exact()
+        && ownership.matches_message(inbound.message())
+        && ownership.matches_semantic_origin(inbound.sender())
+        && ownership.matches_reply_routes(inbound.reply_routes())
+}
+pub(crate) fn certified_fetch_preledger_productive_ingress_token(
+    inbound: &InboundBlockMessage,
+) -> Result<FairV2IngressLeaderWireToken, CertifiedFetchPreLedgerProductiveIngressErrorV1> {
+    let ownership = inbound
+        .ingress_ownership()
+        .ok_or(CertifiedFetchPreLedgerProductiveIngressErrorV1::MissingOwnership)?;
+    if !certified_fetch_ingress_ownership_is_exact(inbound, ownership) {
+        return Err(CertifiedFetchPreLedgerProductiveIngressErrorV1::InvalidOwnership);
+    }
+    let token = ownership
+        .leader_wire_token()
+        .cloned()
+        .ok_or(CertifiedFetchPreLedgerProductiveIngressErrorV1::MissingLeaderWireToken)?;
+    if ownership.leader_wire_runtime_receipt().is_some() {
+        return Err(CertifiedFetchPreLedgerProductiveIngressErrorV1::RuntimeAlreadyBound);
+    }
+    Ok(token)
+}
+pub(crate) fn certified_fetch_postdequeue_runtime_receipt(
+    inbound: &InboundBlockMessage,
+    expected_token: &FairV2IngressLeaderWireToken,
+) -> Result<LeaderWireLifecycleRuntimeReceipt, CertifiedFetchPostDequeueRuntimeHandoffErrorV1> {
+    let ownership = inbound
+        .ingress_ownership()
+        .ok_or(CertifiedFetchPostDequeueRuntimeHandoffErrorV1::MissingOwnership)?;
+    if !certified_fetch_ingress_ownership_is_exact(inbound, ownership) {
+        return Err(CertifiedFetchPostDequeueRuntimeHandoffErrorV1::InvalidOwnership);
+    }
+    let receipt = ownership
+        .leader_wire_runtime_receipt()
+        .ok_or(CertifiedFetchPostDequeueRuntimeHandoffErrorV1::MissingRuntimeReceipt)?;
+    if receipt.token() != expected_token
+        || receipt.owner().causal_lifecycle_key() != expected_token.identity_hash()
+        || receipt.owner().admission_ordinal() != expected_token.scheduler_ordinal()
+    {
+        return Err(CertifiedFetchPostDequeueRuntimeHandoffErrorV1::MismatchedRuntimeReceipt);
+    }
+    Ok(receipt.clone())
+}
 impl CertifiedFetchBodyPersistenceRetryError {
     /// Stable diagnostic category for the retryable pre-ledger rejection.
     pub(crate) const fn reason(&self) -> &'static str {
@@ -660,8 +790,12 @@ impl CertifiedFetchBodyPersistenceRestartError {
 pub(crate) enum CertifiedFetchBodyPersistenceCompletionError {
     /// No ledger publication was invoked; the whole completion may be retried.
     Retry(CertifiedFetchBodyPersistenceRetryError),
+    /// The queued productive owner is structurally invalid before LedgerV1.
+    RestartRequiredBeforeLedger(CertifiedFetchBodyPersistencePreLedgerRestartError),
     /// Ledger publication was invoked; output is closed and retry is forbidden.
     RestartRequired(CertifiedFetchBodyPersistenceRestartError),
+    /// Ledger and exact queue handoff committed, but volatile owners did not.
+    RestartRequiredAfterDequeue(String),
     /// Every volatile owner committed, but the exact durable ingress terminal failed.
     RestartRequiredAfterCommit(String),
 }
@@ -1267,17 +1401,91 @@ impl PreparedLifecycleIngressSelector {
         };
         Ok(())
     }
-    /// Prove that this selected response names the exact waiting Fetch row and
-    /// its installed concrete registry incumbent without changing either.
-    pub(super) fn attest_scheduler_fetch_carrier(
+    /// Reauthenticate the exact certified-Fetch target moved from this
+    /// selector into a live worker-capacity reservation.
+    ///
+    /// `take_lifecycle_io_target` deliberately leaves `Unsupported` in the
+    /// selector so the one-shot target cannot be minted twice. That moved-from
+    /// marker is sufficient only when the reservation still owns the matching
+    /// context, physical ingress identity, command family, and executor work
+    /// id checked here.
+    pub(in crate::sumeragi) fn matches_captured_certified_fetch_target(
         &self,
-        coordinator: &LifecycleCoordinator,
-        registry: &mut LifecycleWorkRegistryHolder,
-    ) -> Result<LifecycleIngressSchedulerFetchSeal, LifecycleIngressSchedulerCarrierError> {
+        target: &LifecycleIngressIoTargetSeal,
+    ) -> bool {
+        if !matches!(
+            self.io_target,
+            PreparedLifecycleIngressIoTarget::Unsupported
+        ) || target.context() != self.context
+            || target.ingress_identity() != *self.selected_identity()
+            || target.kind() != LifecycleIngressIoTargetKind::CertifiedFetchBodyPersistence
+        {
+            return false;
+        }
+        self.selected_claimed_response_family()
+            .ok()
+            .and_then(|family| family.candidate.ordinary())
+            .is_some_and(|candidate| target.matches_certified_fetch_work_id(candidate.work_id()))
+    }
+    /// Prepare the selected response's exact durable Waiting Fetch owner.
+    pub(super) fn prepare_selected_certified_fetch_admission(
+        &self,
+        executor: &V2EffectExecutor<SerializedV2Runtime>,
+        verified: &crate::sumeragi::v2::VerifiedHeightContext,
+    ) -> Result<PreparedCertifiedFetchAdmissionV1, LifecycleIngressSchedulerCarrierError> {
         if !matches!(
             self.io_target,
             PreparedLifecycleIngressIoTarget::CertifiedFetchBodyPersistence
         ) {
+            return Err(LifecycleIngressSchedulerCarrierError::UnsupportedCarrier);
+        }
+        let family = self
+            .selected_claimed_response_family()
+            .map_err(|_| LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch)?;
+        let candidate = family
+            .candidate
+            .ordinary()
+            .ok_or(LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch)?;
+        let (response, responder) = family
+            .authenticated_response()
+            .ok_or(LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch)?;
+        if !executor
+            .revalidate_certified_response_priority_candidate(candidate, response, responder)
+            .map_err(|_| LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch)?
+        {
+            return Err(LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch);
+        }
+        let authority = self
+            .selected_certified_fetch_ready_authority()
+            .map_err(|_| LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch)?;
+        let prepared = executor
+            .prepare_lifecycle_certified_fetch_admission(
+                candidate,
+                response,
+                self.context,
+                verified,
+            )
+            .map_err(|_| LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch)?;
+        let admitted = prepared.candidate();
+        if admitted.key != authority.key
+            || admitted.causal_root != authority.causal_root
+            || admitted.work_class != LifecycleWorkClass::Fetch
+            || admitted.initial_state
+                != InitialLifecycleState::Waiting(WaitToken::new(authority.wait_source(), 0))
+        {
+            return Err(LifecycleIngressSchedulerCarrierError::InvalidWaitingFetch);
+        }
+        Ok(prepared)
+    }
+    /// Prove that this selected response names the exact waiting Fetch row and
+    /// its installed concrete registry incumbent without changing either.
+    pub(super) fn attest_scheduler_fetch_carrier(
+        &self,
+        capacity: &LifecycleIoCapacityReservation<'_>,
+        coordinator: &LifecycleCoordinator,
+        registry: &mut LifecycleWorkRegistryHolder,
+    ) -> Result<LifecycleIngressSchedulerFetchSeal, LifecycleIngressSchedulerCarrierError> {
+        if !capacity.matches_captured_certified_fetch_target(self) {
             return Err(LifecycleIngressSchedulerCarrierError::UnsupportedCarrier);
         }
         let authority = self
@@ -1986,9 +2194,11 @@ impl LifecycleCoordinator {
                 receipt
             );
         };
-        let executor_prepared = match executor
-            .prepare_lifecycle_certified_fetch_completion(candidate, &authenticated)
-        {
+        let executor_prepared = match executor.prepare_lifecycle_certified_fetch_completion(
+            candidate,
+            &authenticated,
+            durable_registry.durable_body_receipt(),
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 let receipt = durable_registry.abort_before_dequeue();
@@ -1999,6 +2209,26 @@ impl LifecycleCoordinator {
             }
         };
         let output_guard = services.lifecycle_output_guard();
+        macro_rules! restart_invalid_leader_wire {
+            ($failure:expr, $receipt:expr) => {{
+                output_guard.close_admission_for_restart();
+                return Err(
+                    CertifiedFetchBodyPersistenceCompletionError::RestartRequiredBeforeLedger(
+                        CertifiedFetchBodyPersistencePreLedgerRestartError {
+                            failure: $failure,
+                            completion: PreparedCertifiedFetchBodyPersistenceCompletion::from_parts(
+                                CertifiedFetchBodyPersistenceCompletion {
+                                    id,
+                                    authenticated,
+                                    receipt: $receipt,
+                                },
+                                work_ack,
+                            ),
+                        },
+                    ),
+                );
+            }};
+        }
         let service_prepared =
             match services.prepare_certified_body_fetch_owner_removal(executor_prepared.task()) {
                 Ok(prepared) => prepared,
@@ -2010,7 +2240,7 @@ impl LifecycleCoordinator {
                     );
                 }
             };
-        let (selected_response_matches, runtime_receipt) = {
+        let (selected_response_matches, selected_leader_wire_token) = {
             let family = match selector.persisted_family(id, &authenticated) {
                 Ok(family) => family,
                 Err(error) => {
@@ -2018,25 +2248,21 @@ impl LifecycleCoordinator {
                     retry!(error, receipt);
                 }
             };
-            let Some(runtime_receipt) = family
-                .inbound
-                .ingress_ownership()
-                .and_then(FairV2IngressOwnershipEvidence::leader_wire_runtime_receipt)
-                .cloned()
-            else {
-                let receipt = durable_registry.abort_before_dequeue();
-                retry!(
-                    CertifiedFetchBodyPersistenceRetryFailure::CompletionIdentity,
-                    receipt
-                );
-            };
+            let leader_wire_token =
+                match certified_fetch_preledger_productive_ingress_token(family.inbound.as_ref()) {
+                    Ok(token) => token,
+                    Err(error) => {
+                        let receipt = durable_registry.abort_before_dequeue();
+                        restart_invalid_leader_wire!(error, receipt);
+                    }
+                };
             (
                 durable_registry.matches_selected_response(
                     family.ingress_identity,
                     family.inbound.as_ref(),
                     selector.queue_witness.selected_disposition(),
                 ),
-                runtime_receipt,
+                leader_wire_token,
             )
         };
         if !selected_response_matches {
@@ -2228,13 +2454,15 @@ impl LifecycleCoordinator {
                 );
             }
         };
-        assert!(
-            dequeued
-                .inbound()
-                .ingress_ownership()
-                .and_then(FairV2IngressOwnershipEvidence::leader_wire_runtime_receipt)
-                .is_some_and(|receipt| receipt == &runtime_receipt)
-        );
+        let runtime_receipt = certified_fetch_postdequeue_runtime_receipt(
+            dequeued.inbound(),
+            &selected_leader_wire_token,
+        )
+        .map_err(|error| {
+            CertifiedFetchBodyPersistenceCompletionError::RestartRequiredAfterDequeue(
+                error.detail().to_owned(),
+            )
+        })?;
         let durable_body = durable_registry.durable_body_receipt().clone();
         durable_registry.commit_after_exact_dequeue(dequeued);
         match ready {
@@ -2831,7 +3059,7 @@ impl<R: crate::sumeragi::v2_effects::EffectRuntime> V2EffectExecutor<R> {
         }
         Ok(Some(prepared))
     }
-    /// Decide whether an already selected exact cut is the recovered Fetch owner.
+    /// Classify the exact selected certified-response occurrence without mutation.
     ///
     /// Only the selected response's exact signed-request family is
     /// authenticated. In particular, the lowest physical occurrence of that
@@ -2839,10 +3067,10 @@ impl<R: crate::sumeragi::v2_effects::EffectRuntime> V2EffectExecutor<R> {
     /// byte-identical duplicate; an unrelated later malformed family cannot
     /// poison an ordinary selected head. This method is read-only and leaves
     /// the cut's queue service guard with the caller.
-    pub(super) fn selected_cut_is_recovered_decision_fetch(
+    pub(super) fn classify_selected_certified_response_priority(
         &self,
         cut: &FairIngressQueueCut<'_>,
-    ) -> Result<bool, LifecycleIngressSelectorError> {
+    ) -> Result<SelectedCertifiedResponsePriorityV1, LifecycleIngressSelectorError> {
         self.validate_lifecycle_ingress_selector_authority()
             .map_err(|error| LifecycleIngressSelectorError::ExecutorAuthority {
                 ordinal: None,
@@ -2864,7 +3092,7 @@ impl<R: crate::sumeragi::v2_effects::EffectRuntime> V2EffectExecutor<R> {
                 _ => None,
             });
         let Some(selected_request_hash) = selected_request_hash else {
-            return Ok(false);
+            return Ok(SelectedCertifiedResponsePriorityV1::DefinitelyNonPriority);
         };
         let mut response_candidates = BTreeMap::new();
         for occurrence in cut.selector_occurrences() {
@@ -2922,10 +3150,7 @@ impl<R: crate::sumeragi::v2_effects::EffectRuntime> V2EffectExecutor<R> {
                 .iter()
                 .map(|(ordinal, candidate)| (candidate.request_hash(), *ordinal)),
         )?;
-        let selected_family = family_winners
-            .values()
-            .any(|ordinal| *ordinal == selected_ordinal);
-        let mut selected_recovered = false;
+        let mut selected_priority = SelectedCertifiedResponsePriorityV1::DefinitelyNonPriority;
         for ordinal in family_winners.into_values() {
             let candidate = response_candidates
                 .remove(&ordinal)
@@ -2961,8 +3186,14 @@ impl<R: crate::sumeragi::v2_effects::EffectRuntime> V2EffectExecutor<R> {
                 return Err(LifecycleIngressSelectorError::CandidateRevalidationDrift { ordinal });
             }
             if ordinal == selected_ordinal {
-                selected_recovered =
-                    matches!(candidate, PreparedCertifiedResponseCandidate::Recovered(_));
+                selected_priority = match candidate {
+                    PreparedCertifiedResponseCandidate::Ordinary(_) => {
+                        SelectedCertifiedResponsePriorityV1::OrdinaryClaimed
+                    }
+                    PreparedCertifiedResponseCandidate::Recovered(_) => {
+                        SelectedCertifiedResponsePriorityV1::RecoveredClaimed
+                    }
+                };
             }
         }
         self.validate_lifecycle_ingress_selector_authority()
@@ -2973,7 +3204,7 @@ impl<R: crate::sumeragi::v2_effects::EffectRuntime> V2EffectExecutor<R> {
         if !cut.pre_cut_is_intact() {
             return Err(LifecycleIngressSelectorError::QueueCutChanged);
         }
-        Ok(selected_family && selected_recovered)
+        Ok(selected_priority)
     }
 
     /// Convert the selected response family's cut into Phase-A authority.

@@ -2786,7 +2786,11 @@ pub mod torii {
                 vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()]
             }
             /// Default rollout stage label for Norito-RPC.
-            pub const STAGE: &str = "disabled";
+            ///
+            /// Validators expose the authenticated RPC transport by default. Operators that
+            /// intentionally run a restricted node can still opt out with `disabled` or select
+            /// the allowlisted `canary` stage explicitly.
+            pub const STAGE: &str = "ga";
             /// Default allowlist of clients permitted to use Norito-RPC (empty = unrestricted).
             #[must_use]
             pub fn allowed_clients() -> Vec<String> {

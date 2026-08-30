@@ -1618,6 +1618,16 @@ impl LifecycleIoCapacityReservation<'_> {
     ) -> u64 {
         self.predecessor_debt
     }
+    /// Verify that this live reservation retains the exact certified-Fetch
+    /// target moved from the accompanying selector.
+    pub(crate) fn matches_captured_certified_fetch_target(
+        &self,
+        prepared: &PreparedLifecycleIngressSelector,
+    ) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| prepared.matches_captured_certified_fetch_target(target))
+    }
     /// Move the exact Serve target into lifecycle admission while retaining
     /// the worker queue cut and reserved auxiliary slot.
     pub(in crate::sumeragi) fn take_certified_serve_target(

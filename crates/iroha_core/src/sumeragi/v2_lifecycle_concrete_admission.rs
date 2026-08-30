@@ -19,7 +19,8 @@ use super::{
         LiveLifecycleDecisionApplyReconciliationAuthorityV1, LiveWalRegistryPublicationErrorV1,
         OpenedRecoveredWalValidateLedger, PendingDurableValidateAdmissionV1,
         PendingLifecycleOutputAdmissionV1, PendingLiveWalSignAdmissionV1,
-        PreparedLifecycleAdmissionErrorV1, PreparedLifecycleAdmissionOwnerV1,
+        PreparedCertifiedFetchAdmissionV1, PreparedLifecycleAdmissionErrorV1,
+        PreparedLifecycleAdmissionOwnerV1,
         PreparedLifecycleAdmissionV1, PreparedLifecycleDecisionApplyDispatchV1,
         PreparedLifecycleOutputExecutionV1, PreparedLifecycleOutputRegistryRetirementV1,
         PublishedDurableValidateCompletion, ReadyLifecycleDecisionApplyAttestationErrorV1,
@@ -355,6 +356,18 @@ pub(super) enum AdapterEffectAdmissionTransaction {
         /// Complete replay-authorized owner returned to the caller.
         prepared: PreparedLifecycleAdmissionV1,
     },
+}
+/// Result of joining one live certified response to its durable Waiting Fetch owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProductionCertifiedFetchAdmissionSettlementV1 {
+    /// The exact logical row, concrete incumbent, and LedgerV1 record were installed.
+    Admitted,
+    /// The same exact Waiting Fetch owner already exists.
+    Existing,
+    /// Logical admission capacity retained the selected queue occurrence for retry.
+    Deferred,
+    /// Projection, registry, or durability invariants require restart.
+    RestartRequired,
 }
 /// Closed retry/fail-stop class for owner-facing durable Validate admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1035,6 +1048,86 @@ impl LifecycleCoordinator {
     }
 }
 impl ProductionLifecycleOwnerV1 {
+    /// Atomically create or rejoin the selected certified response's Waiting Fetch owner.
+    pub(super) fn settle_certified_fetch_admission(
+        &mut self,
+        prepared: PreparedCertifiedFetchAdmissionV1,
+    ) -> ProductionCertifiedFetchAdmissionSettlementV1 {
+        let active_context = self.coordinator.active_context;
+        if !prepared.validates(active_context) {
+            return ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired;
+        }
+        let candidate = prepared.candidate().clone();
+        let mut next = self.coordinator.stage_durable_transaction();
+        let (decision, ordinal_reservation) =
+            next.reduce_admit_with_durable_ordinals(AdmissionRequest::Candidate(candidate.clone()));
+        if matches!(decision, AdmissionDecision::Admitted { .. }) {
+            let Ok(location) = concrete_work_location(&next, decision, None) else {
+                return ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired;
+            };
+            let bound = prepared.into_bound();
+            return match self.registry.registry.install_bound_before_publication(
+                active_context,
+                &candidate,
+                location.address,
+                location.digest,
+                bound,
+                || {
+                    next.persist_durable_projection_with_ordinal_reservation(
+                        ordinal_reservation.as_ref(),
+                    )
+                },
+            ) {
+                Ok(()) => {
+                    self.coordinator = next;
+                    match decision {
+                        AdmissionDecision::Admitted {
+                            producer_turn_ordinal: None,
+                            ..
+                        } => ProductionCertifiedFetchAdmissionSettlementV1::Admitted,
+                        _ => ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired,
+                    }
+                }
+                Err(BoundAdapterRegistryPublicationErrorV1::Install(_, bound)) => {
+                    let _prepared = PreparedCertifiedFetchAdmissionV1::from_returned_bound(
+                        active_context,
+                        candidate,
+                        bound,
+                    )
+                    .expect("registry rollback returns the exact certified-Fetch owner");
+                    ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired
+                }
+                Err(BoundAdapterRegistryPublicationErrorV1::Publication(_, bound)) => {
+                    self.coordinator.fault = Some(CoordinatorFault::DurabilityFailure);
+                    let _prepared = PreparedCertifiedFetchAdmissionV1::from_returned_bound(
+                        active_context,
+                        candidate,
+                        bound,
+                    )
+                    .expect("publication rollback returns the exact certified-Fetch owner");
+                    ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired
+                }
+            };
+        }
+        self.coordinator = next;
+        match decision {
+            AdmissionDecision::Retry { .. } => {
+                ProductionCertifiedFetchAdmissionSettlementV1::Existing
+            }
+            AdmissionDecision::WaitForCapacity(_) => {
+                ProductionCertifiedFetchAdmissionSettlementV1::Deferred
+            }
+            AdmissionDecision::Admitted { .. }
+            | AdmissionDecision::ReplayTerminal { .. }
+            | AdmissionDecision::StutterTerminal { .. }
+            | AdmissionDecision::NonCandidate
+            | AdmissionDecision::Rejected(_)
+            | AdmissionDecision::FailClosed(_) => {
+                ProductionCertifiedFetchAdmissionSettlementV1::RestartRequired
+            }
+        }
+    }
+
     /// Prepare and atomically admit one post-fsync live-WAL Sign owner.
     #[allow(clippy::result_large_err)]
     pub(in crate::sumeragi) fn settle_live_wal_sign_admission(
@@ -1285,6 +1378,20 @@ impl ProductionLifecycleOwnerV1 {
                 );
             }
             LifecycleOutputRegistryJoinV1::Missing => {
+                match self.classify_owner_held_lifecycle_output_duplicate(&execution) {
+                    Ok(true) => {
+                        return ProductionLifecycleOutputAdmissionSettlementV1::AlreadyCompleted;
+                    }
+                    Ok(false) => {}
+                    Err(()) => {
+                        return ProductionLifecycleOutputAdmissionSettlementV1::Failed {
+                            failure: ProductionLifecycleOutputAdmissionFailureV1::Registry(
+                                RegistryError::CorruptWork,
+                            ),
+                            pending: execution.into_pending(),
+                        };
+                    }
+                }
                 let pending = execution.into_pending();
                 let (prepared, returned_execution) = match pending
                     .prepare_direct_signed(self.coordinator.active_context(), &self.verified)

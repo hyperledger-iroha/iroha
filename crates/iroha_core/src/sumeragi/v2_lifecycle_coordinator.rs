@@ -269,9 +269,19 @@ pub(crate) use selector::CertifiedFetchReadyPublicationError;
 #[allow(unused_imports, reason = "reviewed persistence selector namespace")]
 pub(crate) use selector::{
     CertifiedFetchBodyPersistenceCompletion, CertifiedFetchBodyPersistenceCompletionError,
-    CertifiedFetchBodyPersistencePreparationError, CertifiedFetchBodyPersistenceRestartError,
-    CertifiedFetchBodyPersistenceRetryError, LifecycleIngressIoTargetKind,
+    CertifiedFetchBodyPersistencePreparationError,
+    CertifiedFetchBodyPersistencePreLedgerRestartError,
+    CertifiedFetchBodyPersistenceRestartError, CertifiedFetchBodyPersistenceRetryError,
+    LifecycleIngressIoTargetKind,
     LifecycleIngressIoTargetSeal, LifecycleIngressSelectorError, PreparedLifecycleIngressSelector,
+    SelectedCertifiedResponsePriorityV1,
+};
+#[cfg(test)]
+pub(crate) use selector::{
+    CertifiedFetchPostDequeueRuntimeHandoffErrorV1,
+    CertifiedFetchPreLedgerProductiveIngressErrorV1,
+    certified_fetch_postdequeue_runtime_receipt,
+    certified_fetch_preledger_productive_ingress_token,
 };
 #[allow(unused_imports, reason = "reviewed recovered-fetch selector namespace")]
 pub(in crate::sumeragi) use selector::{
@@ -300,6 +310,7 @@ pub(in crate::sumeragi) use wal_recovery::{
     RecoveredLifecycleSignedBroadcastOutputAuthorityV1,
 };
 pub(in crate::sumeragi) use work_registry::ClaimedCertifiedServeDispatchV1;
+pub(in crate::sumeragi) use work_registry::PreparedCertifiedFetchAdmissionV1;
 pub(in crate::sumeragi) use work_registry::RecoveredDecisionApplyRegistryProjectionPermit;
 #[cfg(test)]
 pub(in crate::sumeragi) use work_registry::RecoveredLifecycleSignClassV1;

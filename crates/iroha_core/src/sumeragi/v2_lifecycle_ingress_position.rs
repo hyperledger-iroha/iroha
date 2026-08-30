@@ -910,7 +910,7 @@ impl<'a> FairIngressTurnCut<'a> {
         };
         if !cut.metadata_is_current() {
             return Err((
-                FairIngressQueueCutError::InvalidOccurrenceIdentity,
+                FairIngressQueueCutError::QueueCutChanged,
                 cut.into_ordinary_turn_cut(),
             ));
         }

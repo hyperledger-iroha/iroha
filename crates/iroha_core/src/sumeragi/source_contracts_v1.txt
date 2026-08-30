@@ -2786,4 +2786,24 @@ forbidden|effects|retained_certified_body_response|the retired ordinary response
 forbidden|effects|accept_certified_body_response_with_ingress_ownership|the legacy ordinary response admission path returned
 forbidden|runtime|retained_response_predecessor_target_ordinal|the legacy predecessor ordinal returned
 forbidden|runtime|retained_response_predecessor_retry_attempted|the legacy predecessor retry latch returned
+required|selector|prepare_selected_certified_fetch_admission|selector lost sealed certified-Fetch admission preparation
+required|effects|prepare_lifecycle_certified_fetch_admission|executor lost exact pending certified-Fetch admission binding
+required|concrete|settle_certified_fetch_admission|owner lost atomic certified-Fetch admission settlement
+required|registry|pub(in crate::sumeragi) struct PreparedCertifiedFetchAdmissionV1 {|certified-Fetch ingress lost its separate typed admission owner
+required|effects|PreparedCertifiedFetchAdmissionV1::prepare(|executor stopped minting the separate certified-Fetch admission owner
+required|selector|Result<PreparedCertifiedFetchAdmissionV1, LifecycleIngressSchedulerCarrierError>|selector erased the certified-Fetch admission type
+required|concrete|prepared: PreparedCertifiedFetchAdmissionV1|owner settlement erased the certified-Fetch admission type
+required|effects|pending.request_hash != Some(candidate.request_hash)|certified-Fetch admission lost the pending request-hash join
+required|effects|pending.task.certified_request().map(HashOf::new) != Some(candidate.request_hash)|certified-Fetch admission lost the signed-request join
+required|effects|if &binding != candidate.pending_effect_binding()|certified-Fetch admission lost the selected pending-binding join
+forbidden|registry|PreparedLifecycleAdmissionOwnerV1::CertifiedFetch|certified Fetch must remain outside the five adapter-origin owners
+forbidden|registry|PreparedLifecycleAdmissionV1::certified_fetch|generic prepared admission must not mint certified Fetch
+required|scheduler|CertifiedFetchAdmissionDeferred|scheduler lost ownership-preserving certified-Fetch admission deferral
+required|ingress_plan|_prepared: selector|certified-Fetch admission deferral lost the selected occurrence
+forbidden|turn_driver|prepare_selected_certified_fetch_admission|turn driver must not admit before planner no-mutation gates
+forbidden|turn_driver|settle_certified_fetch_admission|turn driver must not mutate lifecycle admission outside the planner transaction
+required|preledger_error|MissingLeaderWireToken|pre-Ledger validator lost missing-token classification
+required|preledger_error|RuntimeAlreadyBound|pre-Ledger validator lost preexisting-Runtime classification
+required|postdequeue_error|MissingRuntimeReceipt|post-dequeue validator lost missing-receipt classification
+required|postdequeue_error|MismatchedRuntimeReceipt|post-dequeue validator lost foreign-receipt classification
 end

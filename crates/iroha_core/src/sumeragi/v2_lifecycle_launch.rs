@@ -1938,6 +1938,19 @@ enum ProductionLifecycleActivationPublicationV1 {
 }
 
 impl ProductionLifecycleActivationPublicationV1 {
+    fn reauthenticate_recovered_complete_tip_successor(
+        &mut self,
+        launched: &mut LaunchedProductionLifecycleV1,
+        authoritative_output_guard: &Arc<ConsensusOutputGuard>,
+    ) -> Result<(), ProductionLifecycleActivationErrorV1> {
+        let Self::RecoveredCompleteTip { retirement, .. } = self else {
+            return Ok(());
+        };
+        launched
+            .reauthenticate_recovered_complete_tip_successor(retirement, authoritative_output_guard)
+            .map_err(|error| ProductionLifecycleActivationErrorV1::Runner(error.to_string()))
+    }
+
     fn open_and_publish(
         self,
         ingress: &Arc<FairV2Ingress>,
@@ -2240,7 +2253,7 @@ impl LaunchedProductionLifecycleV1 {
     fn activate_with(
         mut self,
         now: Instant,
-        publication: ProductionLifecycleActivationPublicationV1,
+        mut publication: ProductionLifecycleActivationPublicationV1,
         local_proposal: ProductionLifecyclePreparedLocalProposalStateV1,
     ) -> Result<ActivatedProductionLifecycleV1, ProductionLifecycleActivationErrorV1> {
         if let Some(error) = lifecycle_activation_recovery_blocker(
@@ -2272,6 +2285,10 @@ impl LaunchedProductionLifecycleV1 {
         self.executor
             .arm_live_clocks(clock_activation, now)
             .map_err(ProductionLifecycleActivationErrorV1::RuntimeClock)?;
+        // Preactivation setup may durably settle recovered output after the
+        // CompleteTip successor was first joined. Refreeze that exact canonical
+        // frame at the final closed-ingress boundary before projecting status.
+        publication.reauthenticate_recovered_complete_tip_successor(&mut self, &output_guard)?;
         let status = self
             .executor
             .successor_activation_status_snapshot()

@@ -823,6 +823,78 @@ impl<R: EffectRuntime> V2EffectExecutor<R> {
 }
 
 impl V2EffectExecutor<SerializedV2Runtime> {
+    /// Seal the exact pending certified Fetch for its first durable lifecycle admission.
+    ///
+    /// The authenticated response supplies a canonical manifest even when the
+    /// certificate-backed Fetch began manifest-less. No executor owner is
+    /// retired here; the returned replay-bound carrier is consumed only by the
+    /// coordinator/registry/LedgerV1 admission transaction.
+    pub(in crate::sumeragi) fn prepare_lifecycle_certified_fetch_admission(
+        &self,
+        candidate: &CertifiedResponsePriorityCandidate,
+        response: &wire::CertifiedBodyResponse,
+        active_context: LifecycleContext,
+        verified: &VerifiedHeightContext,
+    ) -> Result<
+        super::v2_lifecycle_coordinator::PreparedCertifiedFetchAdmissionV1,
+        EffectTransportError,
+    > {
+        self.validate_lifecycle_ingress_selector_authority()?;
+        if !candidate.matches_authenticated_response(response, &candidate.authenticated_responder)
+            || candidate.response_hash != HashOf::new(response)
+            || candidate.canonical_manifest_hash != HashOf::new(&response.manifest)
+        {
+            return Err(EffectTransportError::BodyMismatch(
+                "certified Fetch admission differs from fresh selector authority",
+            ));
+        }
+        let pending = self
+            .pending_fetches
+            .get(&candidate.work_id)
+            .ok_or(EffectTransportError::UnknownWork(candidate.work_id))?;
+        if pending.task.id() != candidate.work_id
+            || pending.request_hash != Some(candidate.request_hash)
+            || pending.task.certified_request().map(HashOf::new) != Some(candidate.request_hash)
+            || pending.task.round != candidate.round
+            || pending.task.subject != candidate.subject
+            || !pending
+                .task
+                .matches_reconstructed_manifest(&response.manifest)
+        {
+            return Err(EffectTransportError::BodyMismatch(
+                "certified Fetch admission lost its exact pending request owner",
+            ));
+        }
+        let effect = pending.task.adapter_effect();
+        let binding = pending
+            .task
+            .ownership()
+            .exact_pending_adapter_effect_binding(&effect)
+            .map_err(|_| {
+                EffectTransportError::FailClosed(
+                    "pending certified Fetch lost its lifecycle binding".to_owned(),
+                )
+            })?;
+        if &binding != candidate.pending_effect_binding() {
+            return Err(EffectTransportError::BodyMismatch(
+                "certified Fetch admission changed its pending effect binding",
+            ));
+        }
+        super::v2_lifecycle_coordinator::PreparedCertifiedFetchAdmissionV1::prepare(
+            active_context,
+            verified,
+            effect,
+            binding,
+            response.manifest.clone(),
+            candidate.request_hash,
+        )
+        .map_err(|error| {
+            EffectTransportError::FailClosed(format!(
+                "pending certified Fetch lifecycle projection failed: {error:?}"
+            ))
+        })
+    }
+
     /// Return whether a signed/diagnostic output is parked at the lifecycle cut.
     pub(in crate::sumeragi) fn has_pending_lifecycle_output_admissions(&self) -> bool {
         !self.pending_lifecycle_output_admissions.is_empty()

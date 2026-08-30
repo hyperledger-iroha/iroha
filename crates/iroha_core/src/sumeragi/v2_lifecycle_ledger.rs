@@ -2003,11 +2003,15 @@ impl RetiredRecoveredCompleteTipActivationAuthorityV1 {
         &self,
         successor: &wire::SumeragiV2Status,
     ) -> bool {
+        let predecessor_height = self.complete_tip.predecessor().height();
+        let exact_pending_apply = successor.last_committed_height == successor.height
+            && matches!(successor.phase, wire::SumeragiV2StatusPhase::PendingApply)
+            && successor.validate().is_ok();
         self.authorizes_retained_successor()
             && self.successor_ledger.context().height() == successor.height
             && self.complete_tip.successor_context_id() == successor.height_context_id
-            && self.complete_tip.predecessor().height().checked_add(1) == Some(successor.height)
-            && successor.last_committed_height == self.complete_tip.predecessor().height()
+            && predecessor_height.checked_add(1) == Some(successor.height)
+            && (successor.last_committed_height == predecessor_height || exact_pending_apply)
     }
     fn matches_successor_owner_ledger(
         &self,
