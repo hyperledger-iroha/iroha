@@ -615,8 +615,12 @@ def device_attestation_governance_source_errors(texts: dict[str, str]) -> list[s
         android_auth, ANDROID_AUTH, errors,
         (r"packages\.len\(\) != 1.*?signature_digests\.len\(\) != 1.*?"
          r"verified_boot_key\.is_empty\(\).*?!device_locked.*?VERIFIED.*?"
-         r"verified_boot_hash\.len\(\) != 32.*?seen_tags.*?"
-         r"!seen_tags\.insert\(tag\.number\).*?!hardware_enforced.*?"
+         r"verified_boot_hash\.len\(\) != 32.*?"
+         r"fn require_hardware_enforced_android_property\(.*?"
+         r"!hardware_enforced.*?seen_tags.*?"
+         r"!seen_tags\.insert\(tag\.number\).*?"
+         r"OFFLINE_ATTESTATION_ANDROID_TAG_ROOT_OF_TRUST.*?"
+         r"require_hardware_enforced_android_property\(hardware_enforced, \"rootOfTrust\"\).*?"
          r"validate_android_root_of_trust\(value\)"),
         "strict Android application, boot, and authorization identity",
     )
@@ -1919,6 +1923,24 @@ def release_closure_source_errors(
             rf"(?m)^\s*-\s+run:\s+{re.escape(command)}\s*$",
             f"active Kagemusha release Rust filter {command}",
         )
+    for pattern, description in (
+        (
+            r"scripts/build_norito_xcframework\.sh.*?"
+            r"ci/check_kagemusha_recursive_spend_swift_sdk\.sh",
+            "external ABI-22 Apple bridge build before Swift lifecycle tests",
+        ),
+        (
+            r"ci/check_kagemusha_candidate_android_lab_compile\.sh --warm-cache.*?"
+            r"ci/check_kagemusha_candidate_android_lab_compile\.sh",
+            "exact candidate Gradle compile-graph warmup before the offline Android compile",
+        ),
+        (
+            r"npm run build:dist.*?"
+            r"ci/check_kagemusha_recursive_spend_javascript_sdk\.sh",
+            "JavaScript distribution build before transport-boundary tests",
+        ),
+    ):
+        require_pattern(workflow, WORKFLOW, errors, pattern, description)
     return errors
 
 

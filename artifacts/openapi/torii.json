@@ -13614,6 +13614,118 @@
         "pattern": "^hash:[0-9A-F]{64}$",
         "type": "string"
       },
+      "OfflineKagemushaPublicIssuanceStatusV1": {
+        "additionalProperties": false,
+        "description": "Finalized consensus-backed Kagemusha public-issuance status. This shape is returned only while the exact governed release is public-enabled.",
+        "properties": {
+          "activation_committed_height": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "activation_transaction_hash": {
+            "$ref": "#/components/schemas/OfflineTransactionHash"
+          },
+          "asset_definition_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "asset_scale": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cash_handoff_capability": {
+            "const": "cash_handoff_v1",
+            "type": "string"
+          },
+          "eligibility_cash_handoff_capability": {
+            "const": "cash_handoff_eligibility_v1",
+            "type": "string"
+          },
+          "evaluated_height": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "finality_block_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "finalized_height": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "governance_policy_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "lifecycle_state_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "manifest_version": {
+            "const": 4,
+            "format": "uint16",
+            "type": "integer"
+          },
+          "max_hops": {
+            "const": 8,
+            "format": "uint32",
+            "type": "integer"
+          },
+          "recursive_proof_abi_version": {
+            "const": 21,
+            "format": "uint32",
+            "type": "integer"
+          },
+          "release_manifest_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "required_bridge_abi_version": {
+            "const": 22,
+            "format": "uint32",
+            "type": "integer"
+          },
+          "runtime_effective_config_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          },
+          "status": {
+            "const": "public-enabled",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "status",
+          "evaluated_height",
+          "finalized_height",
+          "activation_committed_height",
+          "asset_definition_id",
+          "asset_scale",
+          "recursive_proof_abi_version",
+          "manifest_version",
+          "cash_handoff_capability",
+          "eligibility_cash_handoff_capability",
+          "required_bridge_abi_version",
+          "max_hops",
+          "release_manifest_sha256",
+          "activation_transaction_hash",
+          "governance_policy_sha256",
+          "lifecycle_state_sha256",
+          "runtime_effective_config_sha256",
+          "finality_block_hash"
+        ],
+        "type": "object"
+      },
       "OfflineLaneCommitmentId": {
         "description": "Norito JSON tuple representation of a lane commitment identifier.",
         "items": {
@@ -49341,6 +49453,1428 @@
         "x-iroha-tool-effect": "write"
       }
     },
+    "/v1/offline/device-attestation-policy": {
+      "get": {
+        "description": "Return the current finalized device-attestation policy V2, its canonical hash and epoch, freshness deadline, and exact finality binding as canonical Norito.",
+        "operationId": "offlineDeviceAttestationPolicy",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical finalized OfflineDeviceAttestationPolicyViewV1.",
+                  "format": "binary",
+                  "type": "string",
+                  "x-iroha-max-bytes": 8716288,
+                  "x-iroha-norito-schema": "iroha.torii.v1.offline.device_attestation_policy.response"
+                }
+              }
+            },
+            "description": "The exact finalized policy view.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account signature or witness authentication is required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "example": "canonical_authentication_required",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "application/x-norito is not acceptable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated policy query was rate limited.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finalized policy state or its exact proof is unavailable or inconsistent.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_policy_unavailable"
+                  ],
+                  "example": "offline_device_policy_unavailable",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Fetch the finalized offline-device policy.",
+        "tags": [
+          "Offline"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/offline/device-attestation-policy/proof": {
+      "post": {
+        "description": "Return one bounded canonical finality page from a trusted checkpoint through the exact finalized device-policy view.",
+        "operationId": "offlineDeviceAttestationPolicyProof",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "Canonical OfflineDevicePolicyProofRequestV1.",
+                "format": "binary",
+                "type": "string",
+                "x-iroha-max-bytes": 4096,
+                "x-iroha-norito-schema": "iroha.torii.v1.offline.device_attestation_policy.proof.request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical OfflineDevicePolicyProofV1.",
+                  "format": "binary",
+                  "type": "string",
+                  "x-iroha-max-bytes": 11927552,
+                  "x-iroha-norito-schema": "iroha.torii.v1.offline.device_attestation_policy.proof.response"
+                }
+              }
+            },
+            "description": "The exact bounded finality page and finalized policy view.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The checkpoint request is malformed or cannot begin a valid proof page.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_policy_proof_request_invalid"
+                  ],
+                  "example": "offline_device_policy_proof_request_invalid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account signature or witness authentication is required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "example": "canonical_authentication_required",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "application/x-norito is not acceptable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The exact proof page exceeds a closed response budget.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_policy_finality_page_too_large",
+                    "offline_device_policy_proof_too_large"
+                  ],
+                  "example": "offline_device_policy_finality_page_too_large",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated policy-proof query was rate limited.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finality history or finalized policy state is unavailable or inconsistent.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_policy_proof_unavailable"
+                  ],
+                  "example": "offline_device_policy_proof_unavailable",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Fetch a bounded finalized device-policy proof page.",
+        "tags": [
+          "Offline"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/offline/device-eligibility": {
+      "post": {
+        "description": "Evaluate one protected device registration against the exact finalized policy and issue an operation-bound credential only for an eligible decision.",
+        "operationId": "offlineDeviceEligibility",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "description": "Canonical OfflineDeviceEligibilityRequestV1.",
+                "format": "binary",
+                "type": "string",
+                "x-iroha-max-bytes": 8192,
+                "x-iroha-norito-schema": "iroha.torii.v1.offline.device_eligibility.request"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical OfflineDeviceEligibilityResponseV1.",
+                  "format": "binary",
+                  "type": "string",
+                  "x-iroha-max-bytes": 8847360,
+                  "x-iroha-norito-schema": "iroha.torii.v1.offline.device_eligibility.response"
+                }
+              }
+            },
+            "description": "The finalized eligibility decision and optional short-lived credential.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The protected registration selector, request version, or requested TTL is invalid.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_eligibility_request_invalid"
+                  ],
+                  "example": "offline_device_eligibility_request_invalid",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account signature or witness authentication is required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "example": "canonical_authentication_required",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No protected registration matches the authenticated account and selector.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_registration_not_found"
+                  ],
+                  "example": "offline_device_registration_not_found",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "application/x-norito is not acceptable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The exact response exceeds its bound or the protected registration has expired.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_eligibility_response_too_large",
+                    "offline_device_registration_expired"
+                  ],
+                  "example": "offline_device_eligibility_response_too_large",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated eligibility query was rate limited.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finalized policy state, protected registration state, or the credential issuer is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_device_eligibility_unavailable"
+                  ],
+                  "example": "offline_device_eligibility_unavailable",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Evaluate finalized offline-device eligibility.",
+        "tags": [
+          "Offline"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/offline/kagemusha/issuance-status": {
+      "get": {
+        "description": "Return the exact finalized Kagemusha ABI-21/V4 release identity only while governed public issuance is enabled. Staged, disabled, expired, locally mismatched, or non-finalized states fail closed.",
+        "operationId": "offlineKagemushaPublicIssuanceStatus",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfflineKagemushaPublicIssuanceStatusV1"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfflineKagemushaPublicIssuanceStatusV1"
+                }
+              }
+            },
+            "description": "The exact release is finalized and public-enabled.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical account signature or witness authentication is required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "example": "canonical_authentication_required",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Neither application/json nor application/x-norito is acceptable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The authenticated query was rate limited.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The exact finalized public-issuance state is unavailable, inconsistent, or not enabled.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "offline_kagemusha_public_issuance_unavailable"
+                  ],
+                  "example": "offline_kagemusha_public_issuance_unavailable",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Fetch finalized Kagemusha public-issuance status.",
+        "tags": [
+          "Offline"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/offline/operations/{operation_id}": {
       "get": {
         "description": "Return the current tagged state of an accepted top-up or redemption. Pending responses include Retry-After. Pending state can be recovered from the transaction queue, and committed terminal state is resolved through Kura's bounded operation-id index and exact canonical carrier, including its validated merge entry when applicable. The process-local admission registry retains only fixed-size canonical request bindings, shares configured count/byte capacity with in-flight reservations, never capacity-evicts an unexpired binding, and prunes accepted bindings 24 hours after signed authorization expiry. A 503 response means that admission capacity, index reconstruction, or indexed block/merge history is temporarily unavailable.",
@@ -49777,6 +51311,53 @@
       "post": {
         "description": "Validate one canonical device-signed KagemushaRecipientPaymentRequestV2 and return the unique current-policy, unexpired on-chain P-256 registration together with its exact committed transaction, bounded entrypoint/result Merkle proofs, admission block header, and independently verifiable historical Sumeragi-v2 finality artifact. Policy rotation, expiry, ambiguous registrations, incomplete history, and proof gaps fail closed.",
         "operationId": "offlineRecipientLineage",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/x-norito": {
@@ -49801,7 +51382,25 @@
                 }
               }
             },
-            "description": "The active receiver registration and its admission proofs."
+            "description": "The active receiver registration and its admission proofs.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -49818,6 +51417,22 @@
             },
             "description": "The signed receiver request is malformed, expired, or targets another network.",
             "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
               "x-iroha-reject-code": {
                 "description": "Exact receiver-lineage request validation code.",
                 "schema": {
@@ -49844,12 +51459,38 @@
                 }
               }
             },
-            "description": "The Torii API token is missing or invalid (api_token_required).",
+            "description": "Canonical account signature or witness authentication is required.",
             "headers": {
-              "WWW-Authenticate": {
-                "description": "Authentication challenge for the Torii API-token scheme.",
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
                 "schema": {
-                  "example": "IrohaApiToken realm=\"torii\"",
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable machine-readable rejection code.",
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "example": "canonical_authentication_required",
                   "type": "string"
                 }
               }
@@ -49870,6 +51511,22 @@
             },
             "description": "No exact on-chain registration matches the signed receiver request.",
             "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
               "x-iroha-reject-code": {
                 "description": "Exact receiver-registration resource code.",
                 "schema": {
@@ -49892,10 +51549,19 @@
             },
             "description": "Neither application/json nor application/x-norito is acceptable. Because no requested representation was selected, the typed response_not_acceptable error uses deterministic application/json.",
             "headers": {
-              "Vary": {
-                "description": "Negotiated response dimension.",
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
                 "schema": {
-                  "example": "Accept",
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
                   "type": "string"
                 }
               }
@@ -49916,6 +51582,22 @@
             },
             "description": "The matching registration is expired or was admitted under a superseded policy.",
             "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
+                "schema": {
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
               "x-iroha-reject-code": {
                 "description": "Exact inactive-registration code.",
                 "schema": {
@@ -49944,9 +51626,10 @@
             "description": "The receiver-lineage request was rejected by an ingress or route rate limit.",
             "headers": {
               "Cache-Control": {
-                "description": "Retryable failures are not cacheable.",
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
                 "schema": {
-                  "example": "no-store",
+                  "const": "private, no-store",
                   "type": "string"
                 }
               },
@@ -49958,9 +51641,10 @@
                 }
               },
               "Vary": {
-                "description": "Negotiated response dimension.",
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
                 "schema": {
-                  "example": "Accept",
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
                   "type": "string"
                 }
               }
@@ -49982,9 +51666,10 @@
             "description": "Canonical registration state, transaction history, or finality proof is unavailable or inconsistent.",
             "headers": {
               "Cache-Control": {
-                "description": "Retryable failures are not cacheable.",
+                "description": "Authenticated responses must never be retained.",
+                "required": true,
                 "schema": {
-                  "example": "no-store",
+                  "const": "private, no-store",
                   "type": "string"
                 }
               },
@@ -49996,9 +51681,10 @@
                 }
               },
               "Vary": {
-                "description": "Negotiated response dimension.",
+                "description": "Canonical authentication and representation dimensions.",
+                "required": true,
                 "schema": {
-                  "example": "Accept",
+                  "const": "Accept, X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
                   "type": "string"
                 }
               },
@@ -50015,11 +51701,54 @@
             }
           }
         },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
         "summary": "Resolve a receiver's active registration lineage.",
         "tags": [
           "Offline"
         ],
-        "x-iroha-tool-effect": "write"
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-tool-effect": "read"
       }
     },
     "/v1/offline/redeem": {

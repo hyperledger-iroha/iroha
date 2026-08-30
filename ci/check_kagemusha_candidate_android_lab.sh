@@ -707,6 +707,7 @@ for needle in (
 
 compile_check = text["compile_check"]
 for needle in (
+    "--warm-cache",
     "-PkagemushaCandidateCompileOnly=true",
     ":kagemusha-candidate-evidence-lab:compileDebugKotlin",
     ":kagemusha-candidate-evidence-lab:compileDebugAndroidTestKotlin",
@@ -718,6 +719,31 @@ for needle in (
 ):
     if needle not in compile_check:
         errors.append(f"actual AGP/Kotlin compile-only check is missing {needle}")
+warm_branch = re.search(
+    r'if \[\[ "\$MODE" == "warm-cache" \]\]; then(?P<body>.*?)\nfi',
+    compile_check,
+    re.DOTALL,
+)
+if warm_branch is None:
+    errors.append("actual AGP/Kotlin compile-only check is missing the exact cache-warm branch")
+else:
+    warm_body = warm_branch.group("body")
+    for needle in (
+        "-PkagemushaCandidateCompileOnly=true",
+        ":kagemusha-candidate-evidence-lab:compileDebugKotlin",
+        ":kagemusha-candidate-evidence-lab:compileDebugAndroidTestKotlin",
+        '--project-cache-dir "$WARM_PROJECT_CACHE"',
+    ):
+        if needle not in warm_body:
+            errors.append(f"exact candidate cache warmup is missing {needle}")
+    if "--offline" in warm_body:
+        errors.append("exact candidate cache warmup must be the sole network-enabled compile")
+for task in (
+    ":kagemusha-candidate-evidence-lab:compileDebugKotlin",
+    ":kagemusha-candidate-evidence-lab:compileDebugAndroidTestKotlin",
+):
+    if compile_check.count(task) != 2:
+        errors.append(f"cache warmup and offline replay must each execute exact task {task}")
 
 source_seal = text["source_seal"]
 for needle in (
@@ -739,6 +765,17 @@ for needle in (marker, "kagemusha_recursive_spend_candidate_lab_"):
         errors.append(f"production mobile packaging does not reject {needle}")
 if ":kagemusha-candidate-evidence-lab" in text["release_workflow"]:
     errors.append("production mobile workflow must never build or publish the candidate lab")
+warm_command = "ci/check_kagemusha_candidate_android_lab_compile.sh --warm-cache"
+compile_command = "ci/check_kagemusha_candidate_android_lab_compile.sh"
+mobile_warm = text["release_workflow"].find(warm_command)
+mobile_compile = text["release_workflow"].find(
+    compile_command,
+    mobile_warm + len(warm_command) if mobile_warm >= 0 else 0,
+)
+if mobile_warm < 0:
+    errors.append("production mobile workflow must warm the exact candidate Gradle compile graph")
+elif mobile_compile < 0 or mobile_warm > mobile_compile:
+    errors.append("production mobile workflow must run exact Gradle warmup before offline candidate compile")
 
 if errors:
     for error in errors:

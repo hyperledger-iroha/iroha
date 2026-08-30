@@ -6,6 +6,11 @@ DOTNET_BIN="${KAGEMUSHA_RECURSIVE_SPEND_CSHARP_DOTNET_BIN:-dotnet}"
 ARTIFACTS="$(mktemp -d "${TMPDIR:-/tmp}/iroha-kagemusha-csharp.XXXXXX")"
 trap 'rm -rf "${ARTIFACTS}"' EXIT
 
+# Resolve the SDK through csharp/global.json. GitHub runners can carry newer
+# side-by-side SDKs, and invoking dotnet from the repository root otherwise
+# selects the newest installed major instead of the reviewed .NET 8 lane.
+cd "${ROOT_DIR}/csharp"
+
 version="$(${DOTNET_BIN} --version)"
 if [[ ! "${version}" =~ ^8\. ]]; then
   echo "error: C# SDK checks require .NET 8; got ${version}" >&2

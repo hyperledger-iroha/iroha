@@ -564,6 +564,16 @@ async fn zk_attachment_route_authenticates_before_decode_and_rejects_replay() {
         .await
         .expect("unsigned attachment response");
     assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unsigned.headers().get(axum::http::header::CACHE_CONTROL),
+        Some(&HeaderValue::from_static("private, no-store"))
+    );
+    assert_eq!(
+        unsigned.headers().get(axum::http::header::VARY),
+        Some(&HeaderValue::from_static(
+            crate::content::CANONICAL_CONTENT_AUTH_VARY
+        ))
+    );
     let unsigned_body = unsigned
         .into_body()
         .collect()

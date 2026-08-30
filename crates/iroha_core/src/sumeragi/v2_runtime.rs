@@ -379,7 +379,8 @@ pub(crate) enum RuntimeError<E> {
     FailClosed,
     /// The runner attempted live scheduling before startup finished.
     ClocksNotArmed,
-    /// Interrupted-tip recovery was attempted after live scheduling began.
+    /// The test-only recovery scheduler was attempted after live scheduling began.
+    #[cfg(test)]
     RecoveryAfterClocksArmed,
 }
 impl<E: fmt::Display> fmt::Display for RuntimeError<E> {
@@ -390,6 +391,7 @@ impl<E: fmt::Display> fmt::Display for RuntimeError<E> {
             Self::ClocksNotArmed => {
                 formatter.write_str("Sumeragi v2 pacemaker clocks are not armed")
             }
+            #[cfg(test)]
             Self::RecoveryAfterClocksArmed => formatter.write_str(
                 "Sumeragi v2 interrupted-tip recovery cannot run after pacemaker clocks are armed",
             ),
@@ -403,7 +405,9 @@ where
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Driver(error) => Some(error),
-            Self::FailClosed | Self::ClocksNotArmed | Self::RecoveryAfterClocksArmed => None,
+            Self::FailClosed | Self::ClocksNotArmed => None,
+            #[cfg(test)]
+            Self::RecoveryAfterClocksArmed => None,
         }
     }
 }
@@ -4863,12 +4867,15 @@ pub(crate) enum RuntimeSelectedOwnerKind {
     FifoRetryRetained,
     /// No live owner was ready.
     Idle,
-    /// One startup-recovery FIFO command.
+    /// One FIFO command selected by the test-only recovery scheduler model.
+    #[cfg(test)]
     RecoveryFifo,
-    /// A startup-recovery FIFO command encountered retryable adapter
+    /// A test-only recovery FIFO command encountered retryable adapter
     /// backpressure and was restored without minting a new owner.
+    #[cfg(test)]
     RecoveryFifoRetryRetained,
-    /// Startup recovery had no ready owner.
+    /// The test-only recovery scheduler had no ready owner.
+    #[cfg(test)]
     RecoveryIdle,
 }
 /// Validation result for a retained scheduler ownership carrier.
@@ -4994,9 +5001,12 @@ impl RuntimeSelectedOwnerKind {
             Self::PeriodicTimer => 3,
             Self::Fifo => 4,
             Self::Idle => 5,
+            #[cfg(test)]
             Self::RecoveryFifo => 6,
+            #[cfg(test)]
             Self::RecoveryIdle => 7,
             Self::FifoRetryRetained => 8,
+            #[cfg(test)]
             Self::RecoveryFifoRetryRetained => 9,
             Self::FenceCompletion => 10,
             Self::PacemakerProgress => 11,
@@ -5657,19 +5667,15 @@ impl RuntimeSchedulerOwnershipEvidence {
             return Err(RuntimeSchedulerEvidenceError::InvalidProjection);
         }
         match (&self.selected, &self.candidate) {
-            (
-                RuntimeSelectedOwnerKind::Fifo
-                | RuntimeSelectedOwnerKind::FifoRetryRetained
-                | RuntimeSelectedOwnerKind::RecoveryFifo
-                | RuntimeSelectedOwnerKind::RecoveryFifoRetryRetained,
-                RuntimeSelectedCandidateOwnership::Exact(candidate),
-            ) => {
-                let (recovery, retry_retained) = match self.selected {
+            (selected, RuntimeSelectedCandidateOwnership::Exact(candidate)) => {
+                let (recovery, retry_retained) = match *selected {
                     RuntimeSelectedOwnerKind::Fifo => (false, false),
                     RuntimeSelectedOwnerKind::FifoRetryRetained => (false, true),
+                    #[cfg(test)]
                     RuntimeSelectedOwnerKind::RecoveryFifo => (true, false),
+                    #[cfg(test)]
                     RuntimeSelectedOwnerKind::RecoveryFifoRetryRetained => (true, true),
-                    _ => unreachable!("match arm contains only FIFO selections"),
+                    _ => return Err(RuntimeSchedulerEvidenceError::InvalidProjection),
                 };
                 let service = select_bounded_service_class(
                     self.queue_before.service_cursor,
@@ -5741,6 +5747,7 @@ impl RuntimeSchedulerOwnershipEvidence {
             {
                 Ok(())
             }
+            #[cfg(test)]
             (
                 RuntimeSelectedOwnerKind::RecoveryIdle,
                 RuntimeSelectedCandidateOwnership::NotApplicable,
@@ -14096,15 +14103,16 @@ impl<D: RuntimeDriver> SerializedV2Runtime<D> {
         }
         Ok(Some(RuntimeStep::Advanced(effects)))
     }
-    /// Drain at most one adapter-deferred transition or startup-recovery
-    /// command without running live timers.
+    /// Exercise one test-only recovery-scheduler turn without running live timers.
     ///
     /// An interrupted canonical Kura tip is already decided and can require a
     /// slow local WSV/checkpoint/fsync replay before the height is retired. It
     /// must therefore keep the pacemaker unarmed: no peer can help this local
     /// operation, and elapsed wall time must not manufacture a timeout vote or
-    /// retransmission. The runner consumes this runtime after finalization and
-    /// constructs a fresh, normally armed successor-height runtime.
+    /// retransmission. Production interrupted-tip recovery is owned by the
+    /// lifecycle pending-Kura corridor; this seam keeps its scheduler ownership
+    /// model directly testable without exposing a second live runner path.
+    #[cfg(test)]
     pub(crate) fn step_recovery(
         &mut self,
         now: Instant,

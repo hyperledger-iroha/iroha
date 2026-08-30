@@ -6959,6 +6959,11 @@ impl SumeragiHandle {
         })
         .accepted_or_coalesced()
     }
+    /// Return whether startup recovery completed and authenticated ingress is open.
+    #[must_use]
+    pub fn ingress_ready(&self) -> bool {
+        self.ingress_ready.load(Ordering::Acquire)
+    }
     /// Return whether a fatal consensus failure requires process restart.
     #[must_use]
     pub fn restart_required(&self) -> bool {

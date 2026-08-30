@@ -136,6 +136,15 @@ def test_numeric_workflow_enforces_the_ci_lock() -> None:
     assert "--require-hashes" in workflow
     assert "--only-binary=:all:" in workflow
     assert "PYTHONPATH: src:../norito_py/src:.." in workflow
+    metadata_prime = workflow.index(
+        "Prime locked Cargo metadata before private lock provisioning"
+    )
+    provision = workflow.index("Provision the authenticated external Cargo lock")
+    verify = workflow.index("Verify Cargo lock isolation")
+    frozen_fetch = workflow.index(
+        "Prime locked Cargo dependencies for the sealed offline build"
+    )
+    assert metadata_prime < provision < verify < frozen_fetch
 
 
 def test_native_amx_installed_package_path_is_dependency_only() -> None:
@@ -181,6 +190,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
                 "-- --test-threads=1"
             ),
             "fetch_name": "Prime privacy native Cargo dependencies",
+            "final_name": "Verify final privacy SDK Cargo lock isolation",
             "install_name": "Install host-qualified privacy SDK Rust toolchain",
             "provision_name": "Provision private privacy SDK Cargo lock",
             "verify_name": "Verify privacy SDK Cargo lock isolation",
@@ -190,10 +200,31 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         "privacy_jvm_sdk_tests": {
             "consumer": "run: ci/check_privacy_jvm_sdk.sh",
             "fetch_name": "Prime privacy JVM native dependencies",
+            "final_name": "Verify final privacy JVM Cargo lock isolation",
             "install_name": "Install host-qualified privacy JVM Rust toolchain",
             "provision_name": "Provision private privacy JVM Cargo lock",
             "verify_name": "Verify privacy JVM Cargo lock isolation",
             "python_path": "${{ steps.privacy-jvm-python.outputs.python-path }}",
+            "python_path_count": 4,
+        },
+        "privacy_javascript_sdk_tests": {
+            "consumer": "run: ci/check_privacy_js_sdk.sh",
+            "fetch_name": "Prime privacy N-API dependencies from the frozen lock",
+            "final_name": "Verify final privacy N-API Cargo lock isolation",
+            "install_name": "Install host-qualified privacy N-API Rust toolchain",
+            "provision_name": "Provision private privacy N-API Cargo lock",
+            "verify_name": "Verify privacy N-API Cargo lock isolation",
+            "python_path": "${{ steps.privacy-js-python.outputs.python-path }}",
+            "python_path_count": 4,
+        },
+        "privacy_swift_sdk_parse": {
+            "consumer": "run: ci/check_privacy_swift_sdk.sh",
+            "fetch_name": "Prime frozen privacy Swift dependencies",
+            "final_name": "Revalidate frozen Swift inputs and ABI22 artifacts",
+            "install_name": "Install host-qualified privacy Swift Rust toolchain",
+            "provision_name": "Provision private privacy Swift Cargo lock",
+            "verify_name": "Verify privacy Swift Cargo lock isolation",
+            "python_path": "${{ steps.privacy-swift-python.outputs.python-path }}",
             "python_path_count": 4,
         },
         "privacy_python_sdk_tests": {
@@ -202,6 +233,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
                 "ci/check_privacy_python_sdk.sh"
             ),
             "fetch_name": "Prime privacy Python SDK Cargo dependencies",
+            "final_name": "Verify final privacy SDK Cargo lock isolation",
             "install_name": "Install host-qualified privacy SDK Rust toolchain",
             "provision_name": "Provision private privacy SDK Cargo lock",
             "verify_name": "Verify privacy SDK Cargo lock isolation",
@@ -214,6 +246,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
                 "ci/check_privacy_sdk_guard.sh"
             ),
             "fetch_name": "Prime privacy Python SDK Cargo dependencies",
+            "final_name": "Verify final privacy SDK Cargo lock isolation",
             "install_name": "Install host-qualified privacy SDK Rust toolchain",
             "provision_name": "Provision private privacy SDK Cargo lock",
             "verify_name": "Verify privacy SDK Cargo lock isolation",
@@ -221,17 +254,23 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
             "python_path_count": 5,
         },
     }
-    assert workflow.count("ci/privacy_sdk_cargo_lockfile.sh provision-ci") == 4
-    assert workflow.count("ci/privacy_sdk_cargo_lockfile.sh verify-ci") == 8
-    assert workflow.count("run: cargo fetch --locked") == 5
+    assert workflow.count("ci/privacy_sdk_cargo_lockfile.sh provision-ci") == 6
+    assert workflow.count("ci/privacy_sdk_cargo_lockfile.sh verify-ci") == 12
+    assert workflow.count("run: cargo fetch --locked") == 6
     assert workflow.count("cargo fetch --locked") == 6
+    assert workflow.count(
+        "RUSTC_BOOTSTRAP=1 cargo -Z unstable-options metadata \\"
+    ) == 6
+    assert workflow.count(
+        'install -m 400 ci/privacy_sdk_release_lock_v2.toml "${prime_lock}"'
+    ) == 6
     assert "Swatinem/rust-cache@" not in workflow
     assert workflow.count("id: privacy-python") == 2
     for setup_id, expected_count in {
-        "privacy-swift-python": 1,
+        "privacy-swift-python": 4,
         "privacy-jvm-python": 4,
         "privacy-csharp-python": 3,
-        "privacy-js-python": 2,
+        "privacy-js-python": 4,
         "privacy-python": 8,
     }.items():
         assert workflow.count(
@@ -250,40 +289,35 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         block = match.group(1)
         assert block.count("provision-ci") == 1
         assert block.count("verify-ci") == 2
+        assert block.count(
+            "RUSTC_BOOTSTRAP=1 cargo -Z unstable-options metadata \\"
+        ) == 1
+        assert block.count(
+            'ci/privacy_sdk_cargo_lockfile.sh seal "${prime_lock}"'
+        ) == 2
         assert block.count("run: cargo fetch --locked") == 1
-        assert block.count('CARGO_NET_OFFLINE: "false"') == 1
+        assert block.count('CARGO_NET_OFFLINE: "false"') == 2
         if policy["python_path"] is not None:
             assert block.count(policy["python_path"]) == policy["python_path_count"]
         positions = [
             block.find(marker)
             for marker in (
                 policy["install_name"],
+                "Prime locked Cargo metadata before private lock provisioning",
+                'install -m 400 ci/privacy_sdk_release_lock_v2.toml "${prime_lock}"',
+                "RUSTC_BOOTSTRAP=1 cargo -Z unstable-options metadata \\",
+                '  --lockfile-path "${prime_lock}" \\',
                 policy["provision_name"],
                 policy["verify_name"],
                 policy["fetch_name"],
-                'CARGO_NET_OFFLINE: "false"',
                 "run: cargo fetch --locked",
                 policy["consumer"],
-                f"Verify final {policy['verify_name'][7:]}",
+                policy["final_name"],
             )
         ]
         assert -1 not in positions
         assert positions == sorted(positions)
         assert "if: always()" in block[positions[-1] :]
-    for artifact_job in (
-        "privacy_javascript_sdk_tests",
-        "privacy_swift_sdk_parse",
-    ):
-        block = re.search(
-            rf"(?ms)^  {artifact_job}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
-            workflow,
-        )
-        assert block is not None
-        source = block.group(1)
-        assert source.count("Install and verify the frozen workspace Cargo lock") == 1
-        assert source.count("cargo fetch --locked") == 1
-        assert "cd9e829e454171f17540abeb7fd1aa14129252082bd8b076a0199b0ffa4e3f79" in source
-        assert "provision-ci" not in source
     for workflow_path in (
         ".gitignore",
         ".cargo/config",
@@ -403,7 +437,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         assert marker in gate
     for marker in (
         '"CARGO",',
-        "CARGO_NET_OFFLINE=false",
+        "CARGO_NET_OFFLINE=true",
         "privacy SDK CI Cargo selector must be absent before wrapper selection",
         "privacy SDK CI deterministic Cargo environment changed",
     ):

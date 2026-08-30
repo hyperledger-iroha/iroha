@@ -42,14 +42,14 @@ fn structural_schema_hash<T: IntoSchema>() -> String {
     hex::encode(&hasher.finalize()[..16])
 }
 #[test]
-fn public_offline_request_structural_schemas_are_frozen_for_abi21_v4() {
+fn public_offline_request_structural_schemas_are_frozen_for_abi22_bridge_v4() {
     assert_eq!(
         structural_schema_hash::<KagemushaRecursiveSpendTopUpRequestV4>(),
-        "7929db5019d35b407eddbccbd7b0529b"
+        "d70cae38e17f1dc3ace3978faeaf085b"
     );
     assert_eq!(
         structural_schema_hash::<KagemushaRecursiveSpendRedeemRequestV4>(),
-        "1faf6a5464cf9fe068a27df61e15f563"
+        "0a41ec7abef7eaeba17b949148e86fb4"
     );
 }
 
@@ -95,7 +95,7 @@ fn public_offline_device_attestation_policy_schemas_are_frozen_for_first_release
     );
     assert_eq!(
         structural_schema_hash::<OfflineDeviceAttestationPolicy>(),
-        "8aee64787ce094a054aac19be8ddd7c6"
+        "a147c3ca089a3c103c5b1e8586a24140"
     );
 }
 
@@ -140,8 +140,8 @@ fn public_kagemusha_activation_receipt_schemas_are_frozen_for_first_release() {
         [
             "6ac84133729450e2392f324aae6d4e98".to_owned(),
             "2d43287df725fdac1dcaa156c9f419ba".to_owned(),
-            "c678723f564279fc0e34c511d5949bc6".to_owned(),
-            "bed74c06e3a528ecb21eb074144c11c6".to_owned(),
+            "471b5f0107ea1fc33990d8a94a7ba814".to_owned(),
+            "5b2f80edc882a3a770056e3fdc78df43".to_owned(),
             "58bf4b648d507ecfaef604cc746b2228".to_owned(),
             "8fd2a3fc47baf857340965468acc6e4e".to_owned(),
             "cf5fad8e8d29bce96025624938b98978".to_owned(),
@@ -151,8 +151,8 @@ fn public_kagemusha_activation_receipt_schemas_are_frozen_for_first_release() {
             "cb7cff07b7b2514bdafd29cac519be38".to_owned(),
             "ffa8c340c1cb5b1ac1fb3393f0278008".to_owned(),
             "e09dc896ca4af3edf286fb87e688fa9c".to_owned(),
-            "b090e6f663637f866f00b6d87d68a154".to_owned(),
-            "df8e34f11773724bc2bb976cb97ab5e6".to_owned(),
+            "98dc7ad43d956f847922b5e0fce99fd3".to_owned(),
+            "b8df9b1140270cc64b17085a614c8dbe".to_owned(),
             "b455e2a6866e273eb3e91ef7f32e1e19".to_owned(),
             "338c2d0bebc0b86729cd22a6e6828900".to_owned(),
             "f365d43994e5daf2d2978aac950e75c2".to_owned(),
@@ -162,8 +162,8 @@ fn public_kagemusha_activation_receipt_schemas_are_frozen_for_first_release() {
             "9a3608396160a7870e0c2a643a565863".to_owned(),
             "35aca72eb7aaac337d749874a59b9d92".to_owned(),
             "fe97ebc1f9facc78bbda6d5e7191b4dc".to_owned(),
-            "57c235e26cb6faa8e7b8f35cf78c5f1d".to_owned(),
-            "e942230c5046b518060a168b9dd32063".to_owned(),
+            "d63618418b0d2afc522f82bb31a2eb7b".to_owned(),
+            "9583cd1ad5ce634a032621f1c0fa5b13".to_owned(),
             "cc646466c3d4031793e692dd00528f03".to_owned(),
             "68003281351de11ebbd136637f261056".to_owned(),
             "36e3fa477655e33de981f235a8953dbb".to_owned(),

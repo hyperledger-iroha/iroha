@@ -676,13 +676,15 @@ Last updated: 2026-08-23
   except the separately recorded task-start Cargo.lock seal. The legacy-codec
   guard is green. Exact four-validator, current-source release, and broader
   workspace/Clippy checks remain pending.
-- The root `Cargo.lock` started this Sumeragi task at SHA-256
+- At the archived Sumeragi checkpoint, the root `Cargo.lock` started that task
+  at SHA-256
   `0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222`
-  and now hashes to
+  and at that checkpoint hashed to
   `c90b3659d6cb44cd1d6f9e75e7b98aacc0d30bbe23041d4e6e109e8a206fa76b`
   after concurrent external dependency work. This task did not edit the
-  lockfile, but the current candidate is not byte-identical to task start and
-  must be validated and attributed against its present bytes.
+  lockfile. This is historical attribution, not an authorization for the
+  active Exact12 release candidate, whose lock bytes must be reviewed and
+  pinned independently.
 ## 2026-08-22 Kagemusha authenticated publication and rollout boundary
 
 - Added the canonical V4 validator qualification, activation expectations, and
@@ -812,9 +814,10 @@ Last updated: 2026-08-23
   tests plus all ten grouped targets, while FastPQ passes 393/393 library,
   15/15 integration, and 5/5 CLI tests. The post-accounting focused rerun passes
   6/6 tiered AXT, 5/5 hot-budget, 26/26 CoreHost AXT, and 11/11 replay-ledger
-  tests. Diff and legacy-codec guards pass. The root `Cargo.lock` remains
-  byte-identical to `HEAD` with SHA-256
-  `c90b3659d6cb44cd1d6f9e75e7b98aacc0d30bbe23041d4e6e109e8a206fa76b`.
+  tests. Diff and legacy-codec guards passed at that archived checkpoint, when
+  the root `Cargo.lock` was byte-identical to `HEAD` with SHA-256
+  `c90b3659d6cb44cd1d6f9e75e7b98aacc0d30bbe23041d4e6e109e8a206fa76b`;
+  this historical statement does not pin a later release candidate.
 - The mutable-tree source audit covers 8,280 paths with 189 oversized-file
   ratchets and counts 4,989,420 first-party Rust lines. Every per-file ratchet
   is reconciled; the sole finding is the still-open aggregate objective, with a

@@ -3,6 +3,22 @@ set -euo pipefail
 umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "$#" in
+  0)
+    MODE="compile"
+    ;;
+  1)
+    if [[ "$1" != "--warm-cache" ]]; then
+      echo "usage: $0 [--warm-cache]" >&2
+      exit 2
+    fi
+    MODE="warm-cache"
+    ;;
+  *)
+    echo "usage: $0 [--warm-cache]" >&2
+    exit 2
+    ;;
+esac
 PYTHON3_BINARY="$(command -v python3 2>/dev/null || true)"
 [[ -x "$PYTHON3_BINARY" ]] || {
   echo "[kagemusha-candidate-compile] ERROR: python3 is required" >&2
@@ -270,10 +286,49 @@ ANDROID_SDK_RESOLVED="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/
   echo "[kagemusha-candidate-compile] ERROR: Android SDK is required" >&2
   exit 69
 }
+SOURCE_GRADLE_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
+CANDIDATE_GRADLE_PROPERTIES=(
+  -PkagemushaCandidateEvidenceLab=true
+  -PkagemushaCandidateSha256="$CANDIDATE_SHA256"
+  -PkagemushaCandidateStageSha256="$STAGE_SHA256"
+  -PkagemushaCandidateEvidenceRoot="$EVIDENCE_ROOT"
+  -PkagemushaCandidateSourceCommit="$SOURCE_COMMIT"
+  -PkagemushaCandidateSourceTreeSha256="$SOURCE_TREE_SHA256"
+  -PkagemushaCandidateGeneration=compile-only
+  -PkagemushaCandidateSlotId=compile-only
+  -PkagemushaCandidateLabNativeLibrary="$NATIVE_LIBRARY"
+)
+
+if [[ "$MODE" == "warm-cache" ]]; then
+  WARM_PROJECT_CACHE="$EVIDENCE_ROOT/warm-gradle-project-cache"
+  WARM_TMP="$EVIDENCE_ROOT/warm-gradle-tmp"
+  mkdir -p "$SOURCE_GRADLE_HOME" "$WARM_PROJECT_CACHE" "$WARM_TMP"
+  chmod 0700 "$WARM_PROJECT_CACHE" "$WARM_TMP"
+  (
+    cd "$ROOT_DIR/kotlin"
+    /usr/bin/env -i \
+      HOME="$HOME" \
+      PATH="$JAVA_HOME_RESOLVED/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+      TMPDIR="$WARM_TMP" \
+      LANG="${LANG:-C.UTF-8}" \
+      JAVA_HOME="$JAVA_HOME_RESOLVED" \
+      ANDROID_HOME="$ANDROID_SDK_RESOLVED" \
+      ANDROID_SDK_ROOT="$ANDROID_SDK_RESOLVED" \
+      GRADLE_USER_HOME="$SOURCE_GRADLE_HOME" \
+      ./gradlew --no-daemon --quiet --max-workers=2 \
+      --project-cache-dir "$WARM_PROJECT_CACHE" \
+      -PkagemushaCandidateCompileOnly=true \
+      "${CANDIDATE_GRADLE_PROPERTIES[@]}" \
+      :kagemusha-candidate-evidence-lab:compileDebugKotlin \
+      :kagemusha-candidate-evidence-lab:compileDebugAndroidTestKotlin >/dev/null
+  )
+  echo "[kagemusha-candidate-compile] exact candidate Gradle compile graph warmed"
+  exit 0
+fi
+
 PRIVATE_GRADLE_HOME="$EVIDENCE_ROOT/compile-gradle-user-home"
 mkdir -p "$PRIVATE_GRADLE_HOME/caches" "$PRIVATE_GRADLE_HOME/wrapper"
 chmod 0700 "$PRIVATE_GRADLE_HOME" "$PRIVATE_GRADLE_HOME/caches" "$PRIVATE_GRADLE_HOME/wrapper"
-SOURCE_GRADLE_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
 SOURCE_DEPENDENCY_CACHE="$SOURCE_GRADLE_HOME/caches/modules-2"
 [[ -d "$SOURCE_DEPENDENCY_CACHE" ]] || {
   echo "[kagemusha-candidate-compile] ERROR: warmed Gradle dependency cache is required" >&2
@@ -316,15 +371,7 @@ fi
     GRADLE_RO_DEP_CACHE="$READ_ONLY_DEPENDENCY_CACHE" \
     ./gradlew --no-daemon --offline --max-workers=2 \
     -PkagemushaCandidateCompileOnly=true \
-    -PkagemushaCandidateEvidenceLab=true \
-    -PkagemushaCandidateSha256="$CANDIDATE_SHA256" \
-    -PkagemushaCandidateStageSha256="$STAGE_SHA256" \
-    -PkagemushaCandidateEvidenceRoot="$EVIDENCE_ROOT" \
-    -PkagemushaCandidateSourceCommit="$SOURCE_COMMIT" \
-    -PkagemushaCandidateSourceTreeSha256="$SOURCE_TREE_SHA256" \
-    -PkagemushaCandidateGeneration=compile-only \
-    -PkagemushaCandidateSlotId=compile-only \
-    -PkagemushaCandidateLabNativeLibrary="$NATIVE_LIBRARY" \
+    "${CANDIDATE_GRADLE_PROPERTIES[@]}" \
     :kagemusha-candidate-evidence-lab:compileDebugKotlin \
     :kagemusha-candidate-evidence-lab:compileDebugAndroidTestKotlin
 )

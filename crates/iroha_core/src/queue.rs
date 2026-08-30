@@ -9838,7 +9838,7 @@ impl Queue {
     /// Return whether replayed reservation ownership is still quarantined
     /// behind the State/Kura-aware startup publication gate.
     #[must_use]
-    pub(crate) fn lane_reservation_startup_reconciliation_pending(&self) -> bool {
+    pub fn lane_reservation_startup_reconciliation_pending(&self) -> bool {
         self.lane_reservation_reconciliation_pending
             .load(Ordering::Acquire)
     }

@@ -91,6 +91,24 @@ jobs:
           cache: npm
           cache-dependency-path: javascript/iroha_js/package-lock.json
       - run: npm ci --ignore-scripts
+      - name: Prime locked Cargo metadata before private lock provisioning
+        working-directory: ${{ github.workspace }}
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: |
+          prime_root="${RUNNER_TEMP}/iroha-privacy-cargo-metadata-prime"
+          install -d -m 700 "${prime_root}"
+          prime_lock="${prime_root}/Cargo.lock"
+          install -m 400 ci/privacy_sdk_release_lock_v2.toml "${prime_lock}"
+          expected_lock_sha="31b5af592c235ce7a24e9ea219ceaa5c2f74400b650c5121182425d93e39811d"
+          [[ "$(ci/privacy_sdk_cargo_lockfile.sh seal "${prime_lock}")" == "${expected_lock_sha}:"*":0o400" ]]
+          RUSTC_BOOTSTRAP=1 cargo -Z unstable-options metadata \
+            --locked \
+            --format-version 1 \
+            --manifest-path "${GITHUB_WORKSPACE}/Cargo.toml" \
+            --lockfile-path "${prime_lock}" \
+            > /dev/null
+          [[ "$(ci/privacy_sdk_cargo_lockfile.sh seal "${prime_lock}")" == "${expected_lock_sha}:"*":0o400" ]]
       - name: Provision the authenticated external Cargo lock
         working-directory: ${{ github.workspace }}
         run: >-
