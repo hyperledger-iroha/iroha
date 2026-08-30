@@ -4,6 +4,15 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- Added exact browser Explorer account-QR parity with canonical read signing,
+  alias selectors, abort propagation, and the same closed seven-field response
+  validator used by the Node client. Browser asset list and detail reads now
+  share the authoritative `{id,definition_id,account_id,value}` projection and
+  reject the retired `quantity` spelling and unknown fields.
+- Reconciled the native proposal-operator parser with the current direct
+  `AccountId::parse_encoded` return type, and removed retired bridge-submit
+  values from the SCCP subpath declarations so clean source and package builds
+  reflect the current runtime surface.
 - Hard-cut UAID portfolio, binding, and manifest reads to the exact first-release
   Torii JSON contract. Manifest queries now expose all five current filters,
   responses require pagination metadata and canonical nested identities, and

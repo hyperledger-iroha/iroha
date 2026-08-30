@@ -76,6 +76,7 @@ import {
 } from "./sumeragiTypedLimits.js";
 import { buildCanonicalRequestHeaders } from "./canonicalRequest.js";
 import { requireCanonicalAuthAccount } from "./canonicalAccount.js";
+import { normalizeExplorerAccountQrResponse } from "./explorerAccountQr.js";
 import { normalizeCanonicalWitnessHeader } from "./canonicalWitness.js";
 import {
   applyOperatorRequestHeaders,
@@ -17719,44 +17720,6 @@ function normalizeExplorerBlocksPage(payload) {
     items: items.map((item, index) =>
       normalizeExplorerBlockRecord(item, `explorer blocks response.items[${index}]`),
     ),
-  };
-}
-
-function normalizeExplorerAccountQrResponse(payload, context) {
-  const record = ensureRecord(payload ?? {}, context);
-  const canonicalId = requireNonEmptyString(
-    record.canonical_id ?? "",
-    `${context}.canonical_id`,
-  );
-  const literal = requireNonEmptyString(record.literal ?? "", `${context}.literal`);
-  const networkPrefix = ToriiClient._normalizeUnsignedInteger(
-    record.network_prefix ?? 0,
-    `${context}.network_prefix`,
-    { allowZero: false },
-  );
-  const errorCorrection = requireNonEmptyString(
-    record.error_correction ?? "",
-    `${context}.error_correction`,
-  );
-  const modules = ToriiClient._normalizeUnsignedInteger(
-    record.modules ?? 0,
-    `${context}.modules`,
-    { allowZero: false },
-  );
-  const qrVersion = ToriiClient._normalizeUnsignedInteger(
-    record.qr_version ?? 0,
-    `${context}.qr_version`,
-    { allowZero: false },
-  );
-  const svg = requireNonEmptyString(record.svg ?? "", `${context}.svg`);
-  return {
-    canonicalId,
-    literal,
-    networkPrefix,
-    errorCorrection,
-    modules,
-    qrVersion,
-    svg,
   };
 }
 

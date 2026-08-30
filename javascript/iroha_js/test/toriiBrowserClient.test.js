@@ -77,6 +77,29 @@ function jsonResponse(payload, init = {}) {
   });
 }
 
+function explorerAccountQrFixture(overrides = {}) {
+  return {
+    canonical_id: FIXTURE_ALICE_ID,
+    literal: FIXTURE_ALICE_ID,
+    network_prefix: 73,
+    error_correction: "M",
+    modules: 192,
+    qr_version: 5,
+    svg: "<svg />",
+    ...overrides,
+  };
+}
+
+function explorerAssetFixture(overrides = {}) {
+  return {
+    id: `rose#wonderland#${FIXTURE_ALICE_ID}`,
+    definition_id: "rose#wonderland",
+    account_id: FIXTURE_ALICE_ID,
+    value: "0",
+    ...overrides,
+  };
+}
+
 function compactHashSignedTransactionFixture() {
   const privateKey = Buffer.alloc(32, 7);
   const publicKey = Buffer.from(ed25519.getPublicKey(privateKey));
@@ -453,7 +476,10 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
       return sseResponse(["event: contract_event\ndata: {}\n\n"]);
     }
     if (path === "/v1/explorer/assets/asset-id") {
-      return jsonResponse({ quantity: "0" });
+      return jsonResponse(explorerAssetFixture({ id: "asset-id" }));
+    }
+    if (path.endsWith("/qr") && path.startsWith("/v1/explorer/accounts/")) {
+      return jsonResponse(explorerAccountQrFixture());
     }
     if (path === "/v1/explorer/rwas/rwa-id") {
       return jsonResponse({ quantity: "0", held_quantity: "0" });
@@ -515,6 +541,7 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
   const invocations = [
     () => client.listExplorerAccounts({ limit: 1, domain: "wonderland" }),
     () => client.getExplorerAccount(FIXTURE_ALICE_ID, { addressFormat: "i105" }),
+    () => client.getExplorerAccountQr(FIXTURE_ALICE_ID),
     () => client.listExplorerDomains({ limit: 1, ownedBy: FIXTURE_ALICE_ID }),
     () => client.getExplorerDomain("wonderland"),
     () => client.listExplorerAssets({ limit: 1, definition: "rose#wonderland" }),
@@ -773,6 +800,170 @@ test("ToriiBrowserClient uses opaque cursors for world Explorer lists", async ()
       next_cursor: nextCursor,
       has_more: true,
     });
+  }
+});
+
+test("ToriiBrowserClient fetches exact account QR payloads with canonical auth and aliases", async () => {
+  const alias = "operator@banka.universal";
+  const controller = new AbortController();
+  let signed;
+  let fetched;
+  const client = new ToriiBrowserClient("https://localhost:8080", {
+    networkId: QUERY_NETWORK_ID,
+    canonicalRequestAuth: {
+      accountId: FIXTURE_ALICE_ID,
+      sign: async (input) => {
+        signed = input;
+        return Buffer.alloc(64, 0x44);
+      },
+    },
+    fetchImpl: async (url, init) => {
+      fetched = { url: new URL(url), init };
+      return jsonResponse(explorerAccountQrFixture());
+    },
+  });
+
+  const snapshot = await client.getExplorerAccountQr(alias, {
+    signal: controller.signal,
+  });
+  const expectedPath = `/v1/explorer/accounts/${encodeURIComponent(alias)}/qr`;
+  assert.equal(fetched.url.pathname, expectedPath);
+  assert.equal(fetched.url.search, "");
+  assert.equal(fetched.init.method, "GET");
+  assert.equal(fetched.init.signal, controller.signal);
+  assert.ok(fetched.init.headers["X-Iroha-Account"]);
+  assert.ok(fetched.init.headers["X-Iroha-Signature"]);
+  assert.equal(signed.path, expectedPath);
+  assert.equal(signed.query, "");
+  assert.deepEqual(snapshot, {
+    canonicalId: FIXTURE_ALICE_ID,
+    literal: FIXTURE_ALICE_ID,
+    networkPrefix: 73,
+    errorCorrection: "M",
+    modules: 192,
+    qrVersion: 5,
+    svg: "<svg />",
+  });
+});
+
+test("ToriiBrowserClient account QR validates options, HTTP errors, and exact payload invariants", async () => {
+  let fetchCalls = 0;
+  const noFetchClient = new ToriiBrowserClient("https://localhost:8080", {
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error("must not fetch");
+    },
+  });
+  assert.throws(
+    () => noFetchClient.getExplorerAccountQr(FIXTURE_ALICE_ID, 42),
+    /options must be an object/u,
+  );
+  assert.throws(
+    () => noFetchClient.getExplorerAccountQr(FIXTURE_ALICE_ID, { format: "svg" }),
+    /contains unsupported option format/u,
+  );
+  assert.equal(fetchCalls, 0);
+
+  const missing = explorerAccountQrFixture();
+  delete missing.svg;
+  const invalidPayloads = [
+    [explorerAccountQrFixture({ extra: true }), /contains unknown field extra/u],
+    [missing, /is missing field svg/u],
+    [explorerAccountQrFixture({ literal: FIXTURE_BOB_ID }), /literal must equal canonical_id/u],
+    [explorerAccountQrFixture({ error_correction: "H" }), /error_correction must be M/u],
+    [explorerAccountQrFixture({ modules: 256 }), /modules must be 192/u],
+    [explorerAccountQrFixture({ qr_version: 0 }), /qr_version must be an integer between 1 and 40/u],
+    [explorerAccountQrFixture({ svg: "<html></html>" }), /svg must start with an SVG root element/u],
+  ];
+  for (const [payload, expected] of invalidPayloads) {
+    const client = new ToriiBrowserClient("https://localhost:8080", {
+      fetchImpl: async () => jsonResponse(payload),
+    });
+    await assert.rejects(() => client.getExplorerAccountQr(FIXTURE_ALICE_ID), expected);
+  }
+
+  const missingClient = new ToriiBrowserClient("https://localhost:8080", {
+    fetchImpl: async () => new Response("missing", { status: 404 }),
+  });
+  await assert.rejects(
+    () => missingClient.getExplorerAccountQr(FIXTURE_ALICE_ID),
+    (error) => {
+      assert(error instanceof ToriiBrowserHttpError);
+      assert.equal(error.status, 404);
+      assert.equal(error.bodyText, "missing");
+      return true;
+    },
+  );
+});
+
+test("ToriiBrowserClient uses one exact asset DTO contract for list and detail routes", async () => {
+  const item = explorerAssetFixture({ value: "15.25" });
+  let fetchCalls = 0;
+  const client = new ToriiBrowserClient("https://localhost:8080", {
+    fetchImpl: async (url) => {
+      fetchCalls += 1;
+      return new URL(url).pathname === "/v1/explorer/assets"
+        ? jsonResponse({
+            pagination: { limit: 25, next_cursor: null, has_more: false },
+            items: [item],
+          })
+        : jsonResponse(item);
+    },
+  });
+  const page = await client.listExplorerAssets();
+  assert.deepEqual(page.items, [item]);
+  assert.deepEqual(await client.getExplorerAsset(item.id), item);
+  assert.equal(fetchCalls, 2);
+  assert.throws(
+    () => client.getExplorerAsset(item.id, { quantity: true }),
+    /contains unsupported option quantity/u,
+  );
+  assert.equal(fetchCalls, 2);
+
+  const invalidPayloads = [
+    [{ ...item, quantity: item.value }, /contains unknown field quantity/u],
+    [Object.fromEntries(Object.entries(item).filter(([key]) => key !== "value")), /is missing required field value/u],
+    [{ ...item, unexpected: true }, /contains unknown field unexpected/u],
+    [{ ...item, value: "01" }, /canonical non-negative Kotodama V1 quantity/u],
+  ];
+  for (const [payload, expected] of invalidPayloads) {
+    const invalidClient = new ToriiBrowserClient("https://localhost:8080", {
+      fetchImpl: async () => jsonResponse(payload),
+    });
+    await assert.rejects(() => invalidClient.getExplorerAsset(item.id), expected);
+  }
+});
+
+test("ToriiBrowserClient source and distribution expose identical QR and asset contracts", async () => {
+  for (const [label, Client] of [
+    ["source", browserSdk.ToriiBrowserClient],
+    ["distribution", browserDistSdk.ToriiBrowserClient],
+  ]) {
+    const client = new Client("https://localhost:8080", {
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/qr")) return jsonResponse(explorerAccountQrFixture());
+        return jsonResponse(explorerAssetFixture());
+      },
+    });
+    assert.deepEqual(
+      await client.getExplorerAccountQr(FIXTURE_ALICE_ID),
+      {
+        canonicalId: FIXTURE_ALICE_ID,
+        literal: FIXTURE_ALICE_ID,
+        networkPrefix: 73,
+        errorCorrection: "M",
+        modules: 192,
+        qrVersion: 5,
+        svg: "<svg />",
+      },
+      `${label} QR contract`,
+    );
+    assert.deepEqual(
+      await client.getExplorerAsset("asset-id"),
+      explorerAssetFixture(),
+      `${label} asset contract`,
+    );
   }
 });
 
@@ -1580,7 +1771,12 @@ test("ToriiBrowserClient rejects noncanonical asset and RWA quantity readbacks",
     {
       payload: {
         pagination: { limit: 25, next_cursor: null, has_more: false },
-        items: [{ id: "asset", value: "01" }],
+        items: [{
+          id: "asset",
+          definition_id: "definition",
+          account_id: FIXTURE_ALICE_ID,
+          value: "01",
+        }],
       },
       invoke: (client) => client.listExplorerAssets(),
     },

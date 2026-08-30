@@ -4250,7 +4250,16 @@ const browserTorii = new ToriiBrowserClient("https://torii.example", {
 });
 
 const visibleNfts = await browserTorii.listExplorerNfts({ limit: 25 });
+const accountQr = await browserTorii.getExplorerAccountQr(walletAccountId);
+const asset = await browserTorii.getExplorerAsset(assetHoldingId);
+console.log(accountQr.svg, asset.value);
 ```
+
+The QR response is accepted only when its seven Torii fields are exact, its
+canonical account literal is self-consistent, and its fixed `M`/192-pixel SVG
+contract is intact. Asset list and detail responses use the same exact
+`{id, definition_id, account_id, value}` shape; `quantity` is not an alias for
+the authoritative `value` field.
 
 ```js
 import { AccountAddress } from "@iroha/iroha-js";

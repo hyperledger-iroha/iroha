@@ -146,3 +146,11 @@ export interface ToriiBrowserExplorerAssetDefinition {
   readonly locked_quantity: string | null;
   readonly circulating_quantity: string | null;
 }
+
+/** Exact Torii Explorer asset projection used by both list and detail routes. */
+export interface ToriiBrowserExplorerAsset {
+  readonly id: string;
+  readonly definition_id: string;
+  readonly account_id: string;
+  readonly value: string;
+}

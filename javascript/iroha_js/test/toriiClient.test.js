@@ -26472,7 +26472,7 @@ test("getExplorerAccountQr normalizes payloads", async () => {
         status: 200,
         jsonData: {
           canonical_id: accountId,
-          literal: "i105testliteral",
+          literal: accountId,
           network_prefix: 73,
           error_correction: "M",
           modules: 192,
@@ -26487,7 +26487,7 @@ test("getExplorerAccountQr normalizes payloads", async () => {
       status: 200,
       jsonData: {
         canonical_id: accountId,
-        literal: "i105defaultliteral",
+        literal: accountId,
         network_prefix: 73,
         error_correction: "M",
         modules: 192,
@@ -26501,7 +26501,7 @@ test("getExplorerAccountQr normalizes payloads", async () => {
   const firstSnapshot = await client.getExplorerAccountQr(accountId);
   assert.deepEqual(firstSnapshot, {
     canonicalId: accountId,
-    literal: "i105testliteral",
+    literal: accountId,
     networkPrefix: 73,
     errorCorrection: "M",
     modules: 192,
@@ -26509,7 +26509,7 @@ test("getExplorerAccountQr normalizes payloads", async () => {
     svg: "<svg />",
   });
   const defaultSnapshot = await client.getExplorerAccountQr(accountId);
-  assert.equal(defaultSnapshot.literal, "i105defaultliteral");
+  assert.equal(defaultSnapshot.literal, accountId);
   assert.equal(callCount, 2);
 });
 
@@ -26526,7 +26526,7 @@ test("getExplorerAccountQr accepts account aliases on account-id paths", async (
       status: 200,
       jsonData: {
         canonical_id: FIXTURE_ALICE_ID,
-        literal: "i105aliasresolved",
+        literal: FIXTURE_ALICE_ID,
         network_prefix: 73,
         error_correction: "M",
         modules: 192,
@@ -26539,7 +26539,40 @@ test("getExplorerAccountQr accepts account aliases on account-id paths", async (
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const snapshot = await client.getExplorerAccountQr(alias);
   assert.equal(snapshot.canonicalId, FIXTURE_ALICE_ID);
-  assert.equal(snapshot.literal, "i105aliasresolved");
+  assert.equal(snapshot.literal, FIXTURE_ALICE_ID);
+});
+
+test("getExplorerAccountQr enforces the exact Torii QR contract", async () => {
+  const valid = {
+    canonical_id: FIXTURE_ALICE_ID,
+    literal: FIXTURE_ALICE_ID,
+    network_prefix: 73,
+    error_correction: "M",
+    modules: 192,
+    qr_version: 5,
+    svg: "<svg />",
+  };
+  const cases = [
+    [{ ...valid, extra: true }, /contains unknown field extra/u],
+    [Object.fromEntries(Object.entries(valid).filter(([key]) => key !== "svg")), /is missing field svg/u],
+    [{ ...valid, literal: FIXTURE_BOB_NARNIA_ID }, /literal must equal canonical_id/u],
+    [{ ...valid, error_correction: "Q" }, /error_correction must be M/u],
+    [{ ...valid, modules: 191 }, /modules must be 192/u],
+    [{ ...valid, qr_version: 0 }, /qr_version must be an integer between 1 and 40/u],
+    [{ ...valid, qr_version: 41 }, /qr_version must be an integer between 1 and 40/u],
+    [{ ...valid, svg: "not-svg" }, /svg must start with an SVG root element/u],
+  ];
+
+  for (const [payload, expected] of cases) {
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => createResponse({
+        status: 200,
+        jsonData: payload,
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    await assert.rejects(() => client.getExplorerAccountQr(FIXTURE_ALICE_ID), expected);
+  }
 });
 
 test("getExplorerAccountQr rejects non-object options", async () => {

@@ -7,6 +7,7 @@ import type { BufferEncoding } from "./src/nodeBufferTypes.js";
 import type {
   ToriiBrowserExplorerAccountsOptions,
   ToriiBrowserExplorerAssetDefinition,
+  ToriiBrowserExplorerAsset,
   ToriiBrowserExplorerAssetDefinitionsOptions,
   ToriiBrowserExplorerAssetsOptions,
   ToriiBrowserExplorerBlock,
@@ -24,6 +25,7 @@ import type {
 export type {
   ToriiBrowserExplorerAccountsOptions,
   ToriiBrowserExplorerAssetDefinition,
+  ToriiBrowserExplorerAsset,
   ToriiBrowserExplorerAssetDefinitionsOptions,
   ToriiBrowserExplorerAssetsOptions,
   ToriiBrowserExplorerBlock,
@@ -10824,13 +10826,17 @@ export declare class ToriiBrowserClient {
     domainId: string,
     options?: Record<string, unknown>,
   ): Promise<unknown>;
-  listExplorerAssets<T = unknown>(
+  listExplorerAssets<T = ToriiBrowserExplorerAsset>(
     options?: ToriiBrowserExplorerAssetsOptions,
   ): Promise<ToriiBrowserExplorerCursorPage<T>>;
   getExplorerAsset(
     assetId: string,
-    options?: Record<string, unknown>,
-  ): Promise<unknown>;
+    options?: { signal?: AbortSignal },
+  ): Promise<ToriiBrowserExplorerAsset>;
+  getExplorerAccountQr(
+    accountId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ToriiExplorerAccountQrSnapshot>;
   listAccountAssets(
     accountId: string,
     options?: Record<string, unknown>,

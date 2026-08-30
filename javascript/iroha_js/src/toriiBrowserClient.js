@@ -24,7 +24,11 @@ import {
   applyOperatorGetHeaders,
   requireOperatorSigningContext,
 } from "./operatorRequest.browser.js";
-import { ensureCanonicalAccountId } from "./normalizers.js";
+import {
+  ensureCanonicalAccountId,
+  normalizeAccountAliasFqn,
+} from "./normalizers.js";
+import { normalizeExplorerAccountQrResponse } from "./explorerAccountQr.js";
 import {
   normalizeKagemushaOperationId,
   normalizeKagemushaOperationReference,
@@ -57,6 +61,7 @@ const EXPLORER_CURSOR_MAX_LIMIT = 100;
 const EXPLORER_CURSOR_MAX_LENGTH = 1_424;
 const EXPLORER_CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/u;
 const EXPLORER_CURSOR_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const EXPLORER_SIGNAL_OPTION_KEYS = new Set(["signal"]);
 const EXPLORER_HISTORY_OPTION_KEYS = new Set(["cursor", "limit", "signal"]);
 const EXPLORER_TRANSACTION_HISTORY_OPTION_KEYS = new Set([
   ...EXPLORER_HISTORY_OPTION_KEYS,
@@ -626,6 +631,33 @@ function normalizeQuantityPage(value, context, fields, options) {
       normalizeQuantityRecord(item, `${context}.items[${index}]`, fields, options),
     ),
   };
+}
+
+function normalizeExplorerAssetRecord(value, context) {
+  const record = requireObject(value, context);
+  requireExactExplorerCursorFields(
+    record,
+    ["id", "definition_id", "account_id", "value"],
+    context,
+  );
+  const normalized = {};
+  for (const field of ["id", "definition_id", "account_id"]) {
+    const exact = requireNonEmptyString(record[field], `${context}.${field}`);
+    if (exact !== record[field]) {
+      throw new TypeError(`${context}.${field} must be an exact string`);
+    }
+    normalized[field] = exact;
+  }
+  normalized.value = requireCanonicalQuantity(record.value, `${context}.value`);
+  return normalized;
+}
+
+function normalizeExplorerAccountPathLiteral(value, context) {
+  const literal = requireNonEmptyString(value, context);
+  if (literal.includes("@")) {
+    return normalizeAccountAliasFqn(literal, context);
+  }
+  return ensureCanonicalAccountId(literal, context);
 }
 
 function normalizeExplorerAssetDefinitionRecord(value, context) {
@@ -2524,6 +2556,26 @@ export class ToriiBrowserClient {
     });
   }
 
+  /** Fetch the exact share-ready QR projection for one canonical account or alias. */
+  getExplorerAccountQr(accountId, options = {}) {
+    const opts = requireSupportedOptions(
+      options,
+      "getExplorerAccountQr options",
+      EXPLORER_SIGNAL_OPTION_KEYS,
+    );
+    const selector = normalizeExplorerAccountPathLiteral(accountId, "accountId");
+    return this._json(
+      "GET",
+      `/v1/explorer/accounts/${encodeURIComponent(selector)}/qr`,
+      {
+        dataspaceVisible: true,
+        signal: signalFrom(opts),
+      },
+    ).then((payload) =>
+      normalizeExplorerAccountQrResponse(payload, "explorer account qr response"),
+    );
+  }
+
   listExplorerDomains(options = {}) {
     const opts = requireObject(options, "listExplorerDomains options");
     return this._json("GET", "/v1/explorer/domains", {
@@ -2560,19 +2612,21 @@ export class ToriiBrowserClient {
     }).then((payload) => {
       const context = "explorer assets response";
       return normalizeExplorerCursorPage(payload, context, (item, index) =>
-        normalizeQuantityRecord(item, `${context}.items[${index}]`, ["value"]),
+        normalizeExplorerAssetRecord(item, `${context}.items[${index}]`),
       );
     });
   }
 
   getExplorerAsset(assetId, options = {}) {
-    const opts = requireObject(options, "getExplorerAsset options");
+    const opts = requireSupportedOptions(
+      options,
+      "getExplorerAsset options",
+      EXPLORER_SIGNAL_OPTION_KEYS,
+    );
     return this._json("GET", `/v1/explorer/assets/${encodeURIComponent(requireNonEmptyString(assetId, "assetId"))}`, {
       dataspaceVisible: true,
       signal: signalFrom(opts),
-    }).then((payload) =>
-      normalizeQuantityRecord(payload, "explorer asset response", ["quantity"]),
-    );
+    }).then((payload) => normalizeExplorerAssetRecord(payload, "explorer asset response"));
   }
 
   listAccountAssets(accountId, options = {}) {
