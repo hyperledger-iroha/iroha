@@ -3653,6 +3653,11 @@ fn same_round_timeout_cold_owner_preserves_retired_terminal_validation_history()
 #[cfg(feature = "bls")]
 #[test]
 fn same_round_timeout_cold_owner_publishes_broadcast_after_retired_validation_history() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test logger requires a Tokio reactor");
+    let _entered = runtime.enter();
     let _logger = iroha_logger::test_logger();
     same_round_timeout_retired_history_fixture(true);
 }
