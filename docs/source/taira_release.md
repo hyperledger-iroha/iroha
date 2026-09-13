@@ -223,7 +223,22 @@ network and directory identities, and the exact completed predecessor receipt.
 Keep it outside Git. The updater transfers the prepared daemon and matching CLI,
 preserves configuration, signer custody and ledger state, and verifies native
 Strict snapshot restoration and public basic health. It does not invoke Cargo.
+Every validator must reach the stopped cohort's highest committed block and agree
+on that block's hash. After the public health check, the updater repeats cohort
+readiness and verifies that the same processes are still running. An idle chain
+does not need to create another block to pass.
 `--plan-only` writes the concrete plan locally without contacting the host.
+
+After all four stopped checkpoints are recorded, the matching candidate CLI runs
+`iroha taira stopped-owner-maintenance` once before unit replacement or startup.
+It verifies the live updater parent and its update flock, the retained public plan,
+the exact stopped units and state roots, and acquires all four existing signer
+slot locks before cleaning stopped native owners. Python passes only public
+operation and process identities through a read-only descriptor; the native
+custody boundary owns cleanup. The operation retains a maintenance intent,
+per-slot receipts and `stopped-owner-maintenance-result.json`. Native maintenance
+has a 120-second deadline and its caller a 150-second timeout. Failure leaves
+the cohort stopped for inspection and prevents candidate installation or startup.
 
 Local and guest locks serialize updates. Each operation retains its own staging
 and evidence paths, so a failed transfer or lock conflict can use the same
@@ -235,17 +250,50 @@ an application transaction as state-resolved Applied after installation.
 
 For an update that installed all four units and failed after starting the new
 daemon, retain the last completed deployment record and pass
-`--failed-start-reference /absolute/owner-private/taira/failed-start.json`.
-The reference uses schema `taira.failed-start-reference.v1`, a `plan` reference,
-and `records` references for `intent.json`, `before.json`,
-`checkpoint-stopped.json`, `start-intent.json`, and `failure.json`. Every reference
-contains the absolute public-record `path` and its `sha256`. Capture these public
-records from the failed guest operation without reading runtime credentials.
-The updater authenticates the installed failed release separately from the last
-completed health observation, stops the cohort, and retains the exact checkpoint
-and Kura prefix before installing the corrective candidate. Successful, rolled
-back, partial-install, or nested failed-recovery attempts are rejected by this
-specific recovery path. No failed deployment becomes accepted health evidence.
+`--failed-start-chain /absolute/owner-private/taira/failed-chain.json`.
+Use schema `taira.failed-start-chain.v1` with an `attempts` array ordered oldest
+to newest. Each entry contains its exact `operation`, a `plan` reference, and
+`records` references for `intent.json`, `before.json`, `checkpoint-stopped.json`,
+`start-intent.json`, and `failure.json`. Every reference contains the absolute
+public-record `path` and its `sha256`; `plan` and `intent.json` bind identical
+bytes. Capture only these public records. When appending a failed corrective
+attempt, preserve all earlier entries and historical records unchanged.
+
+The chain admits 1–16 distinct operations, with an 8 MiB bound per public record
+and a 32 MiB aggregate read budget. Each intent must authenticate the exact earlier
+prefix. Installed unit bytes follow the immediately preceding attempt; accepted
+health remains the unchanged completed baseline. Every ancestor must have all
+four units installed and a recorded startup failure, with no completion or
+rollback marker. The guest checks every retained Kura prefix before its normal
+stop/checkpoint/start verification. Partial observations remain diagnostic.
+
+Retry the same retained `--prepared-result` after an infrastructure failure; a
+new operation does not require Cargo or a source change. Any reused source commit
+must retain the exact daemon and CLI package, size, and digest throughout the
+chain. A rebuilt binary with a different identity under that commit is rejected.
+Every retry uses fresh staging and evidence, preserves the latest authenticated
+snapshot and Kura prefix, and repeats all four-validator health checks. It never
+promotes a failed attempt to completed health or automatically restarts old code.
+
+Probe failures identify the validator, endpoint and native exit code. Process
+observations include PID, invocation and restart count so an unavailable listener
+can be distinguished from a restarted worker without exposing response bodies,
+configuration or native error output.
+Startup and unhealthy observations have a ten-minute limit. Each lagging peer
+gets another ten minutes only when healthy observations of the same candidate
+processes show that peer's committed height advancing. Another peer's progress
+cannot conceal a stalled validator, and a height regression is rejected.
+Catch-up has an absolute ninety-minute limit; the host adds a conservative
+bounded allowance for staging, final checks and all sixteen possible ancestry
+records. The updater returns as soon as
+all four peers verify the existing common prefix and readiness. Waiting never
+restarts a daemon, rebuilds a binary, requires empty blocks, or adds a fixed soak.
+
+After native start succeeds, `cohort-observation-intent.json` identifies the
+read-only observation phase by operation, candidate, updater PID/start time and
+the existing update flock's device/inode. A separate observer can verify that
+live owner through public procfs and check that no terminal receipt exists.
+This records an in-progress rollout; it does not assert four-peer completion.
 
 Validate this controller without Cargo or network:
 
