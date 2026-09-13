@@ -252,7 +252,6 @@ impl LaunchedProductionLifecycleV1 {
         local_validator: wire::ValidatorIndex,
         output_guard: Arc<ConsensusOutputGuard>,
         ingress: Arc<FairV2Ingress>,
-        expect_local_proposal: bool,
     ) -> (
         Box<Self>,
         Box<crate::sumeragi::v2_worker::tests::LifecyclePlannerIoFixture>,
@@ -301,10 +300,9 @@ impl LaunchedProductionLifecycleV1 {
             )
             .expect("consume the genuine recovered adapter into its runtime");
         assert!(pending_kura_apply_replay.is_none());
-        assert_eq!(
-            recovered_local_proposal_attempt.is_some(),
-            expect_local_proposal
-        );
+        // Timeout cancels execution of the old Proposal, while its durable
+        // local-attempt evidence remains part of the recovered startup owner.
+        assert!(recovered_local_proposal_attempt.is_some());
         let (executor, planner) = owner.bind_body_store_to_lifecycle_completion_io_for_test(
             &mut services,
             runtime,

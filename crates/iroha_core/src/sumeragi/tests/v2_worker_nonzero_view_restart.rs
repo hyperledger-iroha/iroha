@@ -398,7 +398,7 @@ fn nonzero_view_proposal_intent_replays_through_production_services() {
     let (mut launched, planner_io) =
         crate::sumeragi::v2_lifecycle_coordinator::LaunchedProductionLifecycleV1::recovered_control_services_for_restart_test(
             lifecycle_owner, service, &wal_path, started_at, local_validator,
-            Arc::clone(&output_guard), ingress, true,
+            Arc::clone(&output_guard), ingress,
         );
     launched.with_proposal_restart_fixture_for_test(|owner, executor, service| {
         assert_eq!(executor.current_tag(), replayed_tag);
@@ -666,7 +666,6 @@ pub(in crate::sumeragi) fn publish_recovered_timeout_after_history_for_test(
             local_validator,
             Arc::clone(&output_guard),
             ingress,
-            false,
         );
     let fence_before =
         launched.with_proposal_restart_fixture_for_test(|owner, executor, service| {
