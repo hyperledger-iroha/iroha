@@ -3647,8 +3647,17 @@ fn same_round_timeout_cold_owner_cancels_exact_retained_proposal() {
 #[cfg(feature = "bls")]
 #[test]
 fn same_round_timeout_cold_owner_reconciles_standalone_broadcast() {
-    terminal_standalone_timeout_recovery_fixture(0);
-    terminal_standalone_timeout_recovery_fixture(3);
+    // This fixture launches the real lifecycle services, whose debug stack
+    // requires the same budget as the production Sumeragi thread.
+    let handle = crate::sumeragi::sumeragi_thread_builder("standalone-timeout-cold-owner")
+        .spawn(|| {
+            terminal_standalone_timeout_recovery_fixture(0);
+            terminal_standalone_timeout_recovery_fixture(3);
+        })
+        .expect("spawn standalone Timeout recovery with the Sumeragi stack budget");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 #[cfg(feature = "bls")]
