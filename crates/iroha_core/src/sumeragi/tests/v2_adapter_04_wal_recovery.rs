@@ -3757,7 +3757,7 @@ fn same_round_timeout_retired_history_fixture(publish_timeout: bool) {
                 &wal_path,
                 VerifiedHeightContext::genesis(context.clone(), proofs.clone()).unwrap(),
                 Some(local),
-                reducer::Generation::new(50),
+                reducer::Generation::INITIAL,
                 [0xE4; 32],
                 fingerprints(),
                 Box::new(TestAggregator),
