@@ -3647,6 +3647,18 @@ fn same_round_timeout_cold_owner_cancels_exact_retained_proposal() {
 #[cfg(feature = "bls")]
 #[test]
 fn same_round_timeout_cold_owner_preserves_retired_terminal_validation_history() {
+    same_round_timeout_retired_history_fixture(false);
+}
+
+#[cfg(feature = "bls")]
+#[test]
+fn same_round_timeout_cold_owner_publishes_broadcast_after_retired_validation_history() {
+    let _logger = iroha_logger::test_logger();
+    same_round_timeout_retired_history_fixture(true);
+}
+
+#[cfg(feature = "bls")]
+fn same_round_timeout_retired_history_fixture(publish_timeout: bool) {
     let _guard = crate::sumeragi::status::rbc_status_test_guard();
     use super::super::v2_lifecycle_coordinator::{
         LifecycleOutputServiceDispositionV1, RecoveredLifecycleOutputSettlementV1,
@@ -3713,7 +3725,7 @@ fn same_round_timeout_cold_owner_preserves_retired_terminal_validation_history()
     // Success and deterministic rejection both retain only historical evidence.
     // A forged original Proposal still fails; an older process may legitimately
     // have reached a generation larger than the fresh startup generation.
-    for case in 0..5 {
+    for case in 0..if publish_timeout { 2 } else { 5 } {
         let safety = TempDir::new().unwrap();
         let storage = TempDir::new().unwrap();
         let ledger_root = storage.path().join("ledger");
@@ -3857,6 +3869,20 @@ fn same_round_timeout_cold_owner_preserves_retired_terminal_validation_history()
                 Some((4, 4))
             );
             assert_eq!(std::fs::read(&ledger_path).unwrap(), after);
+            if publish_timeout {
+                crate::sumeragi::v2_worker::tests::publish_recovered_timeout_after_history_for_test(
+                    Box::new(repeated),
+                    context.clone(),
+                    local,
+                    local_signer.clone(),
+                    &wal_path,
+                );
+                assert_ne!(
+                    std::fs::read(&ledger_path).unwrap(),
+                    after,
+                    "the completed timeout must publish its durable Broadcast successor"
+                );
+            }
         }
         assert_eq!(
             std::fs::read(&wal_path).unwrap(),

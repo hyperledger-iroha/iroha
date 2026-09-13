@@ -757,6 +757,7 @@ CORE_ADMISSION_STARTUP_STAGES += (("same-round timeout recovery and bounded fron
 )),)
 CORE_ADMISSION_STARTUP_STAGES += (("terminal validation history and shared outcome recovery", (
     "sumeragi::v2::tests::same_round_timeout_cold_owner_preserves_retired_terminal_validation_history",
+    "sumeragi::v2::tests::same_round_timeout_cold_owner_publishes_broadcast_after_retired_validation_history",
     "sumeragi::v2_body_store::tests::terminal_validate_shared_outcomes_keep_one_latest_retry_origin",
     "sumeragi::v2_body_store::tests::retired_terminal_claim_comparison_never_promotes_marker_authority",
 )),)
