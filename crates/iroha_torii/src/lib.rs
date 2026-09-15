@@ -10100,6 +10100,13 @@ async fn handler_accounts_onboarding_readiness(
 }
 #[cfg(feature = "app_api")]
 #[axum::debug_handler]
+async fn handler_accounts_faucet_policy(
+    State(app): State<SharedAppState>,
+) -> Result<impl IntoResponse, Error> {
+    routing::handle_v1_accounts_faucet_policy(app.clone()).await
+}
+#[cfg(feature = "app_api")]
+#[axum::debug_handler]
 async fn handler_accounts_faucet_puzzle(
     State(app): State<SharedAppState>,
 ) -> Result<impl IntoResponse, Error> {
@@ -44596,6 +44603,7 @@ impl Torii {
             ACCOUNTS_ONBOARD_POST => onboarding_post(handler_accounts_onboard);
             ACCOUNTS_ONBOARDING_READINESS_GET => onboarding_get(handler_accounts_onboarding_readiness);
             ACCOUNTS_ONBOARDING_CURRENT_STATE_POST => limited_public_post(account_onboarding_state::handler_account_onboarding_current_state, EXACT_ALIAS_READ_MAX_BODY_BYTES);
+            ACCOUNTS_FAUCET_POLICY_GET => public_get(handler_accounts_faucet_policy);
             ACCOUNTS_FAUCET_PUZZLE_GET => public_get(handler_accounts_faucet_puzzle);
             ACCOUNTS_FAUCET_PREPARE_POST => protocol_handshake_post(handler_accounts_faucet_prepare);
             ACCOUNTS_FAUCET_POST => protocol_handshake_post(handler_accounts_faucet);

@@ -2,19 +2,37 @@
 
 Run `python3 scripts/taira_release.py check` or
 `python3 scripts/taira_release_check.py` for basic Taira qualification. The default
-`--native-check-scope basic` runs **387 native regressions on macOS**: startup
+`--native-check-scope basic` runs **446 native regressions on macOS**: startup
 admission, configuration, deployment and secret custody, cryptography, public
 onboarding/faucet and SDK/Torii contracts, plus real four-validator Applied
 transactions and a signed-snapshot restart. It does not claim complete consensus
 fault or advanced product qualification.
 
-Use `--native-check-scope full` to execute the full **570-case** native census,
+Use `--native-check-scope full` to execute the full **627-case** native census,
 including advanced Core history, compaction and fault matrices and proof
 production. Linux adds one OpenSSH descriptor-custody case to each scope.
 `prepare` accepts the same explicit scope and binds it into its request/result;
 changing scope cannot reuse another preparation's success. Both scopes retain
 all runtime security enforcement, CLI custody tests, crypto verification tests
 and proof-size limits. These are test selections, not runtime feature toggles.
+
+For a bounded mutable development diagnostic, select exact registered leaves:
+
+    python3 scripts/taira_release.py check \
+      --focus-regression torii=accounts_faucet::accounts_faucet_policy_exposes_exact_public_configuration
+
+The runner checks test metadata, compiles configuration and the requested
+harnesses in the maintained warm lane, and runs mandatory configuration before
+the exact selected tests. Metadata success does not replace compilation or test
+execution. Wildcards, duplicates and leaves absent from the selected scope fail
+before tools run. A focused pass never creates a release checkpoint or qualifies
+an artifact; immutable `prepare` retains its complete gate.
+
+Both scopes add seven public faucet policy checks: exact enabled configuration,
+asset alias resolution, disabled 403, route-catalog policy, OpenAPI shape and
+read-only MCP visibility and dispatch. The shared route-catalog library joins
+the native graph; every prior regression remains selected. Public discovery
+never replaces an independently trusted faucet authority pin.
 
 Both scopes cover Proposal Fetch-to-Store handoff after Prepare or Commit
 authority refinement, including a completion queued before the upgrade. The

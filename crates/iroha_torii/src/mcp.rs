@@ -1133,6 +1133,9 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
     tools.push(iroha_accounts_onboard_plan_tool());
     tools.push(iroha_accounts_onboard_prepare_tool());
     tools.push(iroha_accounts_onboard_submit_tool());
+    if paths.contains_key("/v1/accounts/faucet/policy") {
+        tools.push(iroha_accounts_faucet_policy_tool());
+    }
     if paths.contains_key("/v1/accounts/faucet/prepare")
         && paths.contains_key("/v1/accounts/faucet")
     {
@@ -1353,7 +1356,9 @@ fn visible_tools_for_policy<'a>(
 fn tool_is_runtime_available(app: &SharedAppState, tool: &ToolSpec) -> bool {
     if matches!(
         tool.name.as_str(),
-        "iroha.accounts.faucet.prepare" | "iroha.accounts.faucet.submit"
+        "iroha.accounts.faucet.policy"
+            | "iroha.accounts.faucet.prepare"
+            | "iroha.accounts.faucet.submit"
     ) {
         #[cfg(feature = "app_api")]
         return app.account_faucet.is_some();
@@ -1570,6 +1575,7 @@ fn is_audited_manual_read_tool_name(name: &str) -> bool {
             | "iroha.vpn.sessions.get"
             | "iroha.vpn.receipts.list"
             | "iroha.health"
+            | "iroha.accounts.faucet.policy"
             | "iroha.parameters.get"
             | "iroha.node.capabilities"
             | "iroha.node.query_projection_checkpoint"
@@ -3055,6 +3061,12 @@ async fn handle_named_tool_call(
         }
         "iroha.accounts.onboard.prepare" => {
             match dispatch_iroha_accounts_onboard_prepare(&app, inbound_headers, arguments).await {
+                Ok(result) => mcp_tool_success(result),
+                Err(err) => mcp_tool_error(err),
+            }
+        }
+        "iroha.accounts.faucet.policy" => {
+            match dispatch_iroha_accounts_faucet_policy(&app, inbound_headers, arguments).await {
                 Ok(result) => mcp_tool_success(result),
                 Err(err) => mcp_tool_error(err),
             }
@@ -5415,6 +5427,7 @@ declare_mcp_dispatch_wrappers! {
     direct_get {
         dispatch_iroha_vpn_profile => "/v1/vpn/profile";
         dispatch_iroha_health => "/health";
+        dispatch_iroha_accounts_faucet_policy => "/v1/accounts/faucet/policy";
         dispatch_iroha_parameters_get => "/v1/parameters";
         dispatch_iroha_node_capabilities => "/v1/node/capabilities";
         dispatch_iroha_node_query_projection_checkpoint => "/v1/node/query/projection/checkpoint";
@@ -9491,6 +9504,11 @@ const INLINE_PURPOSE_BUILT_DISPATCH_ROUTES: &[(&str, &str, &str)] = &[
     ("iroha.vpn.receipts.list", "GET", "/v1/vpn/receipts"),
     ("iroha.vpn.receipts.submit", "POST", "/v1/vpn/receipts"),
     ("iroha.health", "GET", "/health"),
+    (
+        "iroha.accounts.faucet.policy",
+        "GET",
+        "/v1/accounts/faucet/policy",
+    ),
     ("iroha.parameters.get", "GET", "/v1/parameters"),
     ("iroha.node.capabilities", "GET", "/v1/node/capabilities"),
     (
@@ -10027,6 +10045,13 @@ fn account_faucet_tool_input_schema(path: &str) -> Value {
     );
     schema.insert("properties".to_owned(), Value::Object(properties));
     Value::Object(schema)
+}
+fn iroha_accounts_faucet_policy_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.accounts.faucet.policy",
+        "Read the enabled faucet's public network, address profile, authority, asset and amount policy. This unsigned discovery response must be checked against an independently trusted operator policy before preparing or submitting funding.",
+        "/v1/accounts/faucet/policy",
+    )
 }
 fn iroha_accounts_faucet_prepare_tool() -> ToolSpec {
     ToolSpec::route(

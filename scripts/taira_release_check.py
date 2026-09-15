@@ -865,6 +865,7 @@ HARNESS_TARGETS = {
     "torii": ("native Torii contracts", "taira_app_contracts", "test", ["-p", "iroha_torii", "--test", "taira_app_contracts"]),
     "client": ("native Rust SDK", "iroha", "lib", ["-p", "iroha", "--lib"]),
     "torii-unit": ("native Torii envelope contracts", "iroha_torii", "lib", ["-p", "iroha_torii", "--lib"]),
+    "torii-shared": ("native Torii shared route contracts", "iroha_torii_shared", "lib", ["-p", "iroha_torii_shared", "--lib"]),
     "core": ("native Core", "iroha_core", "lib", ["-p", "iroha_core", "--lib"]),
     "proof": ("native proof bounds", "fastpq_prover", "lib", ["-p", "fastpq_prover", "--lib"]),
     "proof-flows": ("native proof flows", "fastpq_integration", "test", ["-p", "fastpq_prover", "--test", "fastpq_integration"]),
@@ -951,6 +952,11 @@ def shipping_harnesses(root: Path) -> tuple[str, ...]:
         raise CheckError("shipping native coverage audit failed: " + str(error)) from error
 
 
+TORII_STAGES += (('public faucet policy discovery', ('accounts_faucet::accounts_faucet_policy_exposes_exact_public_configuration', 'accounts_faucet::accounts_faucet_policy_resolves_configured_asset_alias', 'accounts_faucet::accounts_faucet_policy_preserves_disabled_forbidden_response')),)
+TORII_UNIT_STAGES += (('public faucet policy discovery', ('mcp::tests::faucet_policy_tool_is_read_only_and_runtime_gated', 'mcp::tests::faucet_policy_tool_dispatches_only_get_without_body', 'openapi::tests::faucet_policy_schema_is_exact_public_discovery')),)
+TORII_SHARED_STAGES = (('public faucet policy discovery', ('route_catalog::tests::account_faucet_policy_is_public_read_only_discovery',)),)
+
+
 QUALIFICATION_SCOPES = ("basic", "full")
 
 
@@ -964,6 +970,7 @@ def qualification_stages(qualification_scope: str = "basic") -> dict[str, tuple]
         "crypto": CRYPTO_STAGES, "p2p": P2P_STAGES, "core": CORE_STAGES,
         "test-network": TEST_NETWORK_STAGES, "client": CLIENT_STAGES,
         "torii-unit": TORII_UNIT_STAGES, "torii": TORII_STAGES,
+        "torii-shared": TORII_SHARED_STAGES,
         "daemon": DAEMON_STAGES, "network": NETWORK_STAGES, "cli": STAGES,
     }
     if qualification_scope == "basic":
@@ -1038,6 +1045,16 @@ def compile_test_harnesses(root: Path, env: dict[str, str], *,
                           harnesses: tuple[str, ...],
                           lock_fds: tuple[int, ...] = ()) -> NativeArtifactCopies:
     """Build selected library, integration and binary tests with one feature graph."""
+    command = _compile_command(root, env, native_harness_selection(harnesses))
+    return _build_harnesses(root, command, env, harnesses, lock_fds)
+
+def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
+    """Share the package/target/default-feature union for check and build.
+
+    Cargo applies --lib to every selected package; requested harnesses are the
+    qualification census, not an exact count of compiler targets. Cargo may add
+    implicit targets without changing this graph.
+    """
     if not harnesses or len(harnesses) != len(set(harnesses)):
         raise CheckError("native test batch requires distinct harness selections")
     packages: list[str] = []
@@ -1057,8 +1074,49 @@ def compile_test_harnesses(root: Path, env: dict[str, str], *,
         if arguments[1] not in packages:
             packages.append(arguments[1])
     selection = [argument for package in packages for argument in ("-p", package)]
-    command = _compile_command(root, env, [*selection, *targets])
-    return _build_harnesses(root, command, env, harnesses, lock_fds)
+    return [*selection, *targets]
+
+def check_test_harnesses(root: Path, env: dict[str, str], *,
+                        harnesses: tuple[str, ...], lock_fds: tuple[int, ...] = ()) -> None:
+    """Check the selected test graph before codegen; never produce qualification.
+
+    Stable Cargo's --profile test enables cfg(test) for the explicit lib/bin/test
+    targets. --tests would broaden the selection to unrelated integration tests.
+    Reuse the caller's coordinated target, toolchain, features and jobserver.
+    Build scripts and procedural macros can still require host code generation.
+    """
+    selection = native_harness_selection(harnesses)
+    command = [env["CARGO"], "--config", str(root / ".cargo/config.toml"), "check",
+               "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
+               *selection, "--profile", "test", "--message-format=json-render-diagnostics"]
+    started = time.monotonic()
+    observed = set()
+    with subprocess.Popen(command, cwd="/", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace", pass_fds=lock_fds) as child:
+        assert child.stdout is not None
+        for line in child.stdout:
+            show_build_diagnostic(line)
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (not isinstance(event, dict) or event.get("reason") != "compiler-artifact"
+                    or event.get("profile", {}).get("test") is not True):
+                continue
+            target = event.get("target", {})
+            for harness in harnesses:
+                _, name, kind, _ = HARNESS_TARGETS[harness]
+                if target.get("name") == name and kind in target.get("kind", []):
+                    observed.add(harness)
+        code = child.wait()
+    elapsed = time.monotonic() - started
+    if code:
+        raise CheckError(f"native test metadata check failed (exit {code}, {elapsed:.1f}s)")
+    missing = [harness for harness in harnesses if harness not in observed]
+    if missing:
+        raise CheckError("native test metadata check omitted selected test targets: " + ", ".join(missing))
+    print(f"[taira-prequalify] native test metadata check passed in {elapsed:.1f}s; "
+          "full harness compilation remains required", flush=True)
 
 
 def _build_harnesses(root: Path, command: list[str], env: dict[str, str],
@@ -1944,6 +2002,116 @@ def independent_check_evidence(harnesses: NativeArtifactCopies, stages, *,
     }
 
 
+def native_harness_plan(scoped_stages, shipping: tuple[str, ...]):
+    """Plan the qualification graph before restricting a focused diagnostic."""
+    full_stages = qualification_stages("full")
+    full_early = tuple((name, stages) for name, stages in full_stages.items()
+                       if name not in {"config", "network", "cli"}
+                       and (name != "kagami" or name in shipping) and stages)
+    early_stages = tuple((name, scoped_stages[name]) for name, _ in full_early
+                         if scoped_stages[name])
+    selections = (("config",) if CONFIG_STAGES else ()) + tuple(name for name, _ in full_early)
+    if full_stages["network"]:
+        selections += ("network",)
+    if STAGES:
+        selections += ("cli",)
+    selected_names = {name for name, _ in early_stages} | {"config", "network", "cli"}
+    compile_only = tuple(name for name in selections if name not in selected_names)
+    shipping_only = tuple(name for name in shipping if name not in selections)
+    selections += shipping_only
+    compile_only += shipping_only
+    return early_stages, selections, compile_only
+
+def focused_regression_stages(qualification_scope: str, requested):
+    """Resolve explicit exact test names without broad patterns or implicit skips."""
+    scoped = qualification_stages(qualification_scope)
+    if not requested or isinstance(requested, str):
+        raise CheckError("prequalification requires one or more HARNESS=EXACT_TEST selections")
+    selected = set()
+    for item in requested:
+        if not isinstance(item, str) or item.count("=") != 1:
+            raise CheckError("focused regression must be HARNESS=EXACT_TEST")
+        harness, test = item.split("=", 1)
+        names = {name for _, names in scoped.get(harness, ()) for name in names}
+        if not harness or not test or test not in names:
+            raise CheckError("focused regression is not selected in this scope: " + item)
+        if (harness, test) in selected:
+            raise CheckError("duplicate focused regression: " + item)
+        selected.add((harness, test))
+    return {harness: tuple((label, tuple(name for name in names if (harness, name) in selected))
+                           for label, names in stages
+                           if any((harness, name) in selected for name in names))
+            for harness, stages in scoped.items()
+            if any(key == harness for key, _ in selected)}
+
+def run_prequalification(root: Path, *, focused_regressions, qualification_scope: str = "basic",
+                         environment: dict[str, str], lock_fds: tuple[int, ...]) -> None:
+    """Check and compile configuration and requested harnesses, then run exact focuses.
+
+    Called only from the coordinated mutable development lane. This function has
+    no signed-source, qualification checkpoint, or release-result interface.
+    """
+    focused = focused_regression_stages(qualification_scope, focused_regressions)
+    scoped = qualification_stages(qualification_scope)
+    if sys.platform not in {"darwin", "linux"}:
+        raise CheckError("native prequalification requires macOS or Linux")
+    if not all(environment.get(name) for name in ("CARGO", "CARGO_HOME", "CARGO_TARGET_DIR")):
+        raise CheckError("prequalification requires the coordinated development Cargo environment")
+    env = dict(environment)
+    head = subprocess.check_output(
+        ["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=root, env=env,
+        stdin=subprocess.DEVNULL, text=True).strip()
+    env.pop("CARGO_BUILD_TARGET", None)
+    env.update(VERGEN_GIT_SHA=head, IROHA_GIT_COMMIT_HASH=head)
+    fixture_root = Path(env["CARGO_TARGET_DIR"])
+    if "network" in focused:
+        require_network_fixture_capacity(fixture_root)
+    print(f"[taira-prequalify] mutable source {head}; {root}; diagnostic only", flush=True)
+    run_pure_fsm_checks(root, env, lock_fds)
+    run_lifecycle_source_checks(root, env, lock_fds)
+    shipping = shipping_harnesses(root)
+    _, complete_selections, _ = native_harness_plan(scoped, shipping)
+    if not set(focused).issubset(complete_selections):
+        raise CheckError("focused regression lacks its selected native compile target")
+    # This mutable diagnostic cannot publish qualification evidence. Request only
+    # configuration and focused harnesses; Cargo can add implicit targets within
+    # their shared package graph. Prepare owns the complete qualification graph.
+    selections = tuple(name for name in complete_selections
+                       if name == "config" or name in focused)
+    print(f"[taira-prequalify] request {len(selections)} focused native harnesses; "
+          "execute configuration plus explicit focused regressions", flush=True)
+    check_test_harnesses(root, env, harnesses=selections, lock_fds=lock_fds)
+    with compile_test_harnesses(root, env, harnesses=selections, lock_fds=lock_fds) as harnesses:
+        # Configuration is always a prerequisite; explicitly focused config
+        # tests already execute here and must not execute twice.
+        run_config_checks(harnesses, fixture_root, env, lock_fds)
+        for name in selections:
+            if name != "config" and name not in focused:
+                harnesses.release(name)
+        failures = []
+        for name in selections:
+            if name in {"config", "network"} or name not in focused:
+                continue
+            try:
+                run_stages(harnesses[name], fixture_root, env, focused[name], lock_fds)
+            except SelectedRegressionFailures as error:
+                failures.extend(error.failures)
+            harnesses.release(name)
+        if failures:
+            raise SelectedRegressionFailures(failures)
+        if "network" in focused:
+            run_network_checks(root, fixture_root, env, lock_fds,
+                               harness=harnesses["network"], stages=focused["network"])
+            harnesses.release("network")
+    if subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "HEAD"],
+                               cwd=root, env=env, stdin=subprocess.DEVNULL, text=True).strip() != head:
+        raise CheckError("HEAD changed during prequalification; rerun the focused diagnostic")
+    requested_count = sum(len(names) for stages in focused.values() for _, names in stages)
+    print(f"[taira-prequalify] diagnostic passed: {len(selections)} selected harnesses compiled; "
+          f"{requested_count} focused regressions and mandatory configuration passed. "
+          "NOT release qualification; immutable prepare still runs its complete gate.", flush=True)
+
+
 def run_checks(root: Path, *, qualification_scope: str = "basic",
                environment: dict[str, str] | None = None,
                source_commit: str | None = None, lock_fds: tuple[int, ...] = (),
@@ -2086,14 +2254,18 @@ def main() -> int:
     parser.add_argument("--target-dir", type=Path, help="existing development Cargo lane (default: sibling routine lane)")
     parser.add_argument("--native-check-scope", choices=QUALIFICATION_SCOPES, default="basic",
                         help="basic application/startup checks (default), or full advanced regressions")
+    parser.add_argument("--focus-regression", action="append", metavar="HARNESS=EXACT_TEST",
+                        help="development diagnostic: metadata-check and compile configuration plus explicitly selected test harnesses; not qualification")
     args = parser.parse_args()
     # Lazy import keeps the low-level gate loadable from an authenticated source capture.
     import taira_release as release
     try:
-        release.development_check(args.repo_root, args.target_dir, dict(os.environ),
-                                  native_check_scope=args.native_check_scope)
+        options = {"native_check_scope": args.native_check_scope}
+        if args.focus_regression is not None:
+            options["focused_regressions"] = tuple(args.focus_regression)
+        release.development_check(args.repo_root, args.target_dir, dict(os.environ), **options)
     except (CheckError, release.PrepareError, release.ReleaseArtifactError,
-            release.gate.CheckError, OSError, ValueError, subprocess.SubprocessError) as error:
+            OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"[taira-check] FAIL: {error}", file=sys.stderr, flush=True)
         return 1
     return 0

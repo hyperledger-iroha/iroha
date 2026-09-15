@@ -290,6 +290,15 @@ cached or previously funded signers as suspect until rechecked.
 
 ## MCP transaction and package workflows
 
+For public faucet discovery, use the read-only `iroha.accounts.faucet.policy`
+tool, which maps to `GET /v1/accounts/faucet/policy`. Its exact
+`iroha.accounts.faucet.policy.v1` response reports the enabled faucet's network,
+address profile, public authority, canonical asset, and exact amount. This read
+neither signs nor submits transactions and requires no new block. Obtain the
+trusted faucet authority, asset, and amount independently from the operator and
+compare them with the unsigned discovery response; never let discovery replace
+the trusted preparation inputs.
+
 When the deployed writer profile advertises
 `iroha.accounts.faucet.prepare` and `iroha.accounts.faucet.submit`, use them as
 one exact two-step workflow: send the typed PoW claim, public-reset mutation

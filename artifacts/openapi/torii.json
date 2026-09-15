@@ -353,6 +353,42 @@
         ],
         "type": "object"
       },
+      "AccountFaucetPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "asset_definition_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "authority": {
+            "$ref": "#/components/schemas/CanonicalAccountId"
+          },
+          "chain_discriminant": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          },
+          "schema": {
+            "const": "iroha.accounts.faucet.policy.v1",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "network_id",
+          "chain_discriminant",
+          "authority",
+          "asset_definition_id",
+          "amount"
+        ],
+        "type": "object"
+      },
       "AccountFaucetPrepareRequest": {
         "additionalProperties": false,
         "properties": {
@@ -51872,6 +51908,52 @@
           "stableRouteId": "application.accounts_faucet_post"
         },
         "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/accounts/faucet/policy": {
+      "get": {
+        "description": "Return the configured faucet public policy for this exact network and address profile. The authority, resolved canonical asset definition and exact Quantity amount are discovery data, not a signature or independent funding authority pin. Compare them with an independently trusted operator policy before preparation or submission. This read neither signs nor submits a transaction and requires no new block.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountFaucetPolicy"
+                }
+              }
+            },
+            "description": "Current enabled faucet public policy.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Do not retain policy responses as current authority.",
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The account faucet is disabled."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Read the enabled faucet public policy.",
+        "tags": [
+          "Accounts"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "application.accounts_faucet_policy_get"
+        },
+        "x-iroha-tool-effect": "read"
       }
     },
     "/v1/accounts/faucet/prepare": {

@@ -38066,6 +38066,7 @@ pub const ENDPOINT_ACCOUNTS_ONBOARDING_CURRENT_STATE: &str =
     "/v1/accounts/onboarding/current-state";
 pub const ENDPOINT_ACCOUNTS_FAUCET: &str = "/v1/accounts/faucet";
 pub const ENDPOINT_ACCOUNTS_FAUCET_PREPARE: &str = "/v1/accounts/faucet/prepare";
+pub const ENDPOINT_ACCOUNTS_FAUCET_POLICY: &str = "/v1/accounts/faucet/policy";
 pub const ENDPOINT_ACCOUNTS_FAUCET_PUZZLE: &str = "/v1/accounts/faucet/puzzle";
 pub const ENDPOINT_ACCOUNT_ALIASES: &str = "/v1/accounts/{account_id}/aliases";
 const APP_API_TRANSACTION_TTL_SECS: u64 = 300;
@@ -57941,6 +57942,26 @@ impl PreparedTransactionSubmitResponseDto {
     /// Current immutable submit response schema.
     pub const SCHEMA: &'static str = "iroha.prepared-transaction-submit.v1";
 }
+/// Public faucet configuration discovery; independent clients must retain their own authority pins.
+#[derive(Debug, crate::json_macros::JsonSerialize)]
+pub struct AccountFaucetPolicyDto {
+    /// Explicit discovery response version.
+    pub schema: &'static str,
+    /// Network served by this Torii process.
+    pub network_id: iroha_data_model::NetworkId,
+    /// Account address network discriminant, as exposed by the faucet puzzle.
+    pub chain_discriminant: u16,
+    /// Configured canonical faucet authority, without its signer material.
+    pub authority: String,
+    /// Resolved canonical asset definition, including when configuration uses an alias.
+    pub asset_definition_id: String,
+    /// Configured positive claim quantity; this does not assert reserve sufficiency.
+    pub amount: Quantity,
+}
+impl AccountFaucetPolicyDto {
+    /// Current public faucet policy response schema.
+    pub const SCHEMA: &'static str = "iroha.accounts.faucet.policy.v1";
+}
 #[derive(Debug, crate::json_macros::JsonSerialize)]
 pub struct AccountFaucetPuzzleDto {
     pub algorithm: &'static str,
@@ -60410,6 +60431,31 @@ pub async fn handle_v1_accounts_onboard_submit_prepared(
             outcome,
         ),
     ))
+}
+/// Discover the configured faucet policy without preparing or submitting a transaction.
+#[iroha_futures::telemetry_future]
+pub async fn handle_v1_accounts_faucet_policy(
+    app: crate::SharedAppState,
+) -> Result<impl IntoResponse> {
+    let faucet = app.account_faucet.as_ref().ok_or_else(|| {
+        Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+            "Account faucet disabled".into(),
+        ))
+    })?;
+    let policy = AccountFaucetPolicyDto {
+        schema: AccountFaucetPolicyDto::SCHEMA,
+        network_id: *app.state.network_id_ref(),
+        chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
+        authority: faucet.authority.to_string(),
+        asset_definition_id: resolve_faucet_asset_definition_id(&app, faucet)?.to_string(),
+        amount: configured_faucet_quantity(faucet)?,
+    };
+    let mut response = pretty_json_response(&policy)?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok((StatusCode::OK, response))
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_accounts_faucet_puzzle(

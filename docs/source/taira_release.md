@@ -9,6 +9,11 @@ Run only the early native gate:
 
     python3 scripts/taira_release.py check
 
+Add `--focus-regression HARNESS=EXACT_TEST` for a bounded development diagnostic.
+The runner checks and compiles mandatory configuration plus selected harnesses,
+then executes exact registered tests. It cannot publish release qualification
+or a reusable preparation checkpoint. `prepare` never accepts this option.
+
 Prepare binaries from an explicitly selected signed commit in the optimizations repository:
 
     python3 scripts/taira_release.py prepare \
@@ -25,10 +30,12 @@ Use independently reviewed tool digests and the full signing-key fingerprint
 locally known key is rejected. Paths must be absolute and contain no
 symlinks; PATH must resolve cargo-zigbuild to the supplied executable. Source
 verification binds the maintained helper scripts to the supplied signed commit.
-Git replacement refs are disabled. Every `BUILD_SOURCES` controller file is checked
-against its signed Git blob and executable mode, independently of the mutable
-index and flags that conceal local edits. Imported controller modules must come
-from those checked paths; additional checkout modules cannot enter the controller.
+Git replacement refs are disabled. The six executing `BOOTSTRAP_SOURCES` controller files are checked against
+their signed Git blobs and executable modes, independently of the mutable index
+and flags that conceal local edits. The gate remains a seventh signed
+`BUILD_SOURCES` input and loads only from the authenticated source capture, never
+from the mutable checkout. Imported controller modules must come from the
+checked paths; additional checkout modules cannot enter the controller.
 Unrelated staged, unstaged and untracked work stays untouched and is never copied
 into the build. Gitlinks retain their signed mode and commit in the capture and
 remain empty there; worktree submodule contents are excluded. There are no
