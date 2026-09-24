@@ -1,3 +1,28 @@
+/// Read-only Native AMX application projection rebuilt from a canonical carrier and
+/// checked against its independently verified durable v2 finality artifact.
+/// The caller must authorize disclosure of every member in `leaf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNativeAmxApplicationManifestProof {
+    /// Exact canonical carrier height.
+    pub block_height: u64,
+    /// Canonical participant-route leaf.
+    pub leaf: NativeAmxApplicationManifestLeafV1,
+    /// Leaf position in the complete global application manifest.
+    pub leaf_index: u32,
+    /// Inclusion path to the global CommitQC root.
+    pub proof: MerkleProof<NativeAmxApplicationManifestLeafV1>,
+    /// Global CommitQC manifest root.
+    pub manifest_root: Hash,
+    /// Global CommitQC manifest leaf count.
+    pub manifest_leaf_count: u32,
+    /// Exact independently verified durable finality artifact hash.
+    pub finality_artifact_hash: HashOf<V2FinalityArtifact>,
+    /// The source's coordinator, every participant leg, and every manifest
+    /// route remain in this dataspace. A scoped-only reader may see the
+    /// complete typed result only when this holds.
+    pub source_exclusive_to_dataspace: bool,
+}
+
 /// Per-route Native AMX application leaf and its QC-authenticated Merkle proof.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito(deny_unknown_fields)]

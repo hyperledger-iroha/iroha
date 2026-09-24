@@ -49,6 +49,123 @@ fn native_amx_publication_capacity_fixture() -> NativeAmxPublicationCapacityFixt
 }
 
 #[test]
+fn native_amx_exact_dataspace_witness_uses_verified_global_qc_and_unique_route() {
+    let fixture = native_amx_publication_capacity_fixture();
+    let kura = &fixture.kura;
+    let height = nonzero!(1_usize);
+    let first = &fixture.manifest.entries()[0].leaf.members[0];
+    assert!(
+        kura.native_amx_application_manifest_proof_for_transaction(
+            height,
+            fixture.manifest.entries()[0].leaf.dataspace_id,
+            first.entrypoint_hash,
+            first.result_hash,
+            u32::try_from(first.entrypoint_index).unwrap(),
+        )
+        .expect("absent finality is a clean unavailable witness")
+        .is_none(),
+        "no witness may precede durable finality"
+    );
+    kura.store_block(Arc::clone(&fixture.block))
+        .expect("store exact result-bearing Native carrier");
+    let stored_finality = kura
+        .store_v2_finality_artifact(&fixture.finality)
+        .expect("store cryptographically verified global CommitQC");
+    assert_eq!(
+        stored_finality.artifact_hash(),
+        HashOf::new(&fixture.finality)
+    );
+    let mut saw_cross_dataspace_source = false;
+    let mut saw_foreign_coordinator = false;
+    for (index, entry) in fixture.manifest.entries().iter().enumerate() {
+        for member in &entry.leaf.members {
+            let proof = kura
+                .native_amx_application_manifest_proof_for_transaction(
+                    height,
+                    entry.leaf.dataspace_id,
+                    member.entrypoint_hash,
+                    member.result_hash,
+                    u32::try_from(member.entrypoint_index).unwrap(),
+                )
+                .expect("read canonical Native manifest witness")
+                .expect("exact member has a QC-authenticated route leaf");
+            assert_eq!(proof.block_height, 1);
+            assert_eq!(proof.leaf, entry.leaf);
+            assert_eq!(proof.leaf_index, u32::try_from(index).unwrap());
+            assert_eq!(proof.manifest_root, fixture.manifest.root());
+            assert_eq!(proof.manifest_leaf_count, fixture.manifest.count());
+            assert_eq!(
+                proof.proof,
+                fixture.manifest.proof(proof.leaf_index).unwrap()
+            );
+            assert_eq!(proof.finality_artifact_hash, HashOf::new(&fixture.finality));
+            let crosses_dataspace = fixture.manifest.entries().iter().any(|other| {
+                other.leaf.dataspace_id != entry.leaf.dataspace_id
+                    && other
+                        .leaf
+                        .members
+                        .iter()
+                        .any(|sibling| sibling.source_id == member.source_id)
+            });
+            saw_cross_dataspace_source |= crosses_dataspace;
+            let receipt = fixture
+                .block
+                .execution_context()
+                .and_then(|bundle| {
+                    usize::try_from(member.entrypoint_index)
+                        .ok()
+                        .and_then(|index| bundle.external.get(index))
+                })
+                .filter(|context| context.entrypoint_hash == member.entrypoint_hash)
+                .and_then(|context| context.native_amx_receipt.as_ref())
+                .expect("real Native fixture has exact source receipt");
+            saw_foreign_coordinator |= receipt.dataspace_id != entry.leaf.dataspace_id;
+            let receipt_exclusive = receipt.source_id == member.source_id
+                && receipt.dataspace_id == entry.leaf.dataspace_id
+                && receipt
+                    .legs
+                    .iter()
+                    .all(|leg| leg.dataspace_id == entry.leaf.dataspace_id);
+            assert_eq!(
+                proof.source_exclusive_to_dataspace,
+                !crosses_dataspace && receipt_exclusive,
+                "a scoped full result requires both manifest and coordinator/leg exclusivity"
+            );
+        }
+    }
+    assert!(
+        saw_cross_dataspace_source,
+        "real Native fixture must exercise a source that crosses dataspaces"
+    );
+    assert!(
+        saw_foreign_coordinator,
+        "real Native fixture must exercise a coordinator outside a participant dataspace"
+    );
+    assert!(
+        kura.native_amx_application_manifest_proof_for_transaction(
+            height,
+            DataSpaceId::new(999),
+            first.entrypoint_hash,
+            first.result_hash,
+            u32::try_from(first.entrypoint_index).unwrap(),
+        )
+        .expect("nonmember dataspace is absent")
+        .is_none()
+    );
+    assert!(
+        kura.native_amx_application_manifest_proof_for_transaction(
+            height,
+            fixture.manifest.entries()[0].leaf.dataspace_id,
+            first.entrypoint_hash,
+            HashOf::from_untyped_unchecked(Hash::new(b"wrong Native result")),
+            u32::try_from(first.entrypoint_index).unwrap(),
+        )
+        .expect("wrong result cannot match a member")
+        .is_none()
+    );
+}
+
+#[test]
 fn native_amx_startup_reserves_journal_routes_without_publishing_live_geometry() {
     let NativeAmxPublicationCapacityFixture {
         _temp_dir,

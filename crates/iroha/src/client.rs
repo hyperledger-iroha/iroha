@@ -19,6 +19,11 @@ mod musubi_http_tests;
 #[cfg(test)]
 mod operator_auth_tests;
 mod private_settlement;
+mod protocol4_transaction_finality;
+pub use protocol4_transaction_finality::{
+    Protocol4FinalityCheckpoint, Protocol4TransactionProofBundleV1,
+    VerifiedTransactionFinalityReceipt,
+};
 mod queue_plan_error;
 mod repair;
 mod reputation_journal;
@@ -14124,6 +14129,7 @@ mod evidence_http_tests {
         }
     }
     include!("client/activation_evidence_tests.rs");
+    include!("client/protocol4_transaction_finality_tests.rs");
     include!("client/activation_attestation_tests.rs");
     fn transaction_hash(seed: u8) -> HashOf<SignedTransaction> {
         HashOf::from_untyped_unchecked(Hash::prehashed([seed; Hash::LENGTH]))

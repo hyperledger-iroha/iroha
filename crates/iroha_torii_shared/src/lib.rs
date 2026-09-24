@@ -31,6 +31,8 @@ pub mod governance_proposal_api;
 pub mod kagemusha_api;
 /// Shared MCP wire constants for Torii and repository clients.
 pub mod mcp;
+/// Signed exact-transaction Native AMX dataspace witness.
+pub mod native_amx_manifest;
 /// Public Torii DTOs for authenticated SORA Parliament draft and read routes.
 pub mod parliament_api;
 /// Stable cross-SDK signing transcript for exact prepared transactions.

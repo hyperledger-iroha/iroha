@@ -2074,6 +2074,32 @@ pub mod pipeline {
     .with_authentication(AuthenticationPolicy::CanonicalSignedBody)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
+    /// Read the exact QC-authenticated Native AMX dataspace manifest leaf for
+    /// one committed transaction through a one-shot signed query.
+    pub const TRANSACTION_AMX_MANIFEST_WITNESS: RouteDescriptor = RouteDescriptor::new(
+        "pipeline.transaction_amx_manifest_witness",
+        HttpMethod::Post,
+        "/v1/pipeline/transactions/amx-manifest-witness/{dataspace_id}",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ExpensiveCompute,
+        AdmissionPolicy::AuthenticatedAccount,
+    )
+    .with_authentication(AuthenticationPolicy::CanonicalSignedBody)
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
+    /// Format the exact numeric dataspace selector for a signed transaction
+    /// witness. The selector only chooses a QC-authenticated leaf; the signed
+    /// query authorizes the transaction and the client verifies this dataspace.
+    #[must_use]
+    pub fn transaction_amx_manifest_witness_path(
+        dataspace_id: iroha_model_base::topology::DataSpaceId,
+    ) -> String {
+        format!(
+            "/v1/pipeline/transactions/amx-manifest-witness/{}",
+            dataspace_id.as_u64()
+        )
+    }
     /// Read node-local pipeline admission readiness as an authenticated operator.
     pub const PREFLIGHT: RouteDescriptor = RouteDescriptor::new(
         "pipeline.preflight",
@@ -2146,6 +2172,7 @@ pub mod pipeline {
         PROOF_RETENTION,
         TRANSACTION_STATUS,
         TRANSACTION_DETAILS,
+        TRANSACTION_AMX_MANIFEST_WITNESS,
         PREFLIGHT,
         TRIGGER_COMPLETIONS,
         RECOVERY,

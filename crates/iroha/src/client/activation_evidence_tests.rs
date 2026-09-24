@@ -556,12 +556,23 @@ fn bridge_finality_chain_fixture() -> (
     bridge_finality_chain_fixture_for_block(None)
 }
 
+fn bridge_finality_chain_fixture_for_block(
+    block: Option<&SignedBlock>,
+) -> (
+    BridgeFinalityProof,
+    BridgeFinalityProof,
+    BridgeFinalityVerifier,
+) {
+    bridge_finality_chain_fixture_for_block_with_commitment(block, None)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the fixture builds a self-contained cryptographically valid v2 proof chain"
 )]
-fn bridge_finality_chain_fixture_for_block(
+fn bridge_finality_chain_fixture_for_block_with_commitment(
     block: Option<&SignedBlock>,
+    execution_commitment: Option<ExecutionCommitment>,
 ) -> (
     BridgeFinalityProof,
     BridgeFinalityProof,
@@ -640,18 +651,20 @@ fn bridge_finality_chain_fixture_for_block(
         height: height.get(),
         view: 0,
     };
-    let execution_commitment = block.map_or_else(
-        || {
-            ExecutionCommitment::without_kagemusha_top_ups_or_merge_carrier(
-                Hash::new(b"client finality fixture parent state"),
-                Hash::new(b"client finality fixture post state"),
-                Hash::new(b"client finality fixture ordinary writes"),
-                1,
-                Hash::new(b"client finality fixture executed wire"),
-            )
-        },
-        synthetic_executed_commitment,
-    );
+    let execution_commitment = execution_commitment.unwrap_or_else(|| {
+        block.map_or_else(
+            || {
+                ExecutionCommitment::without_kagemusha_top_ups_or_merge_carrier(
+                    Hash::new(b"client finality fixture parent state"),
+                    Hash::new(b"client finality fixture post state"),
+                    Hash::new(b"client finality fixture ordinary writes"),
+                    1,
+                    Hash::new(b"client finality fixture executed wire"),
+                )
+            },
+            synthetic_executed_commitment,
+        )
+    });
     let mut commit_qc = QuorumCertificate {
         round,
         proposal_round: round,

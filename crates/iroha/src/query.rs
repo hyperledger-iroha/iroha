@@ -38,6 +38,7 @@ use std::{
 use url::Url;
 
 const TRANSACTION_DETAILS_RESPONSE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const TRANSACTION_AMX_MANIFEST_WITNESS_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Check only the response's local source/output bindings, not inclusion or finality.
 /// The full executed carrier and independently authenticated commitment remain required.
@@ -167,7 +168,7 @@ impl ClientQueryRequestHead {
     fn assemble_canonical_norito_body_at(
         &self,
         body: Vec<u8>,
-        path: &'static str,
+        path: &str,
     ) -> DefaultRequestBuilder {
         let mut headers = self.headers.clone();
         headers.retain(|name, _| {
@@ -641,6 +642,57 @@ impl Client {
         validate_transaction_details_bindings(&details, entrypoint_hash)
             .map_err(QueryError::from)?;
         Ok(details)
+    }
+
+    /// Fetch selective transaction inclusion and one Native AMX route witness.
+    ///
+    /// The signed one-shot query identifies only `entrypoint_hash`; Torii
+    /// authorizes either an involved account or an exact dataspace reader and
+    /// checks disclosure of every sibling. The response omits the signed
+    /// entrypoint payload. This method validates transport and canonical
+    /// encoding; callers must join the inclusion with their own signed input
+    /// and verify both it and the witness against independently authenticated
+    /// protocol-4 execution commitment before trusting any result.
+    ///
+    /// # Errors
+    /// Returns signing, admission, transport, size, media-type, or canonical
+    /// decoding failures. An absent or unauthorized witness is never inferred
+    /// from a generic HTTP response.
+    pub fn get_native_amx_scoped_transaction_evidence(
+        &self,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+        expected_dataspace_id: iroha_model_base::topology::DataSpaceId,
+    ) -> Result<
+        iroha_torii_shared::native_amx_manifest::NativeAmxScopedTransactionEvidenceV1,
+        QueryError,
+    > {
+        if expected_dataspace_id == iroha_model_base::topology::DataSpaceId::UNIVERSAL {
+            return Err(QueryError::Other(eyre!(
+                "Native AMX witness requires an exact restricted dataspace"
+            )));
+        }
+        self.ensure_data_model_compatibility()
+            .map_err(QueryError::from)?;
+        let request_head = self.get_query_request_head();
+        let request = QueryRequest::Start(exact_transaction_details_query(entrypoint_hash));
+        let body = request_head.sign_and_encode(request)?;
+        let path =
+            iroha_torii_shared::route_catalog::pipeline::transaction_amx_manifest_witness_path(
+                expected_dataspace_id,
+            );
+        let make_request = || {
+            Ok(request_head
+                .assemble_canonical_norito_body_at(body.clone(), &path)
+                .max_response_bytes(TRANSACTION_AMX_MANIFEST_WITNESS_RESPONSE_MAX_BYTES))
+        };
+        let response = send_once(make_request)?;
+        let witness = Client::decode_canonical_norito_response(
+            &response,
+            TRANSACTION_AMX_MANIFEST_WITNESS_RESPONSE_MAX_BYTES,
+            "Failed to get exact Native AMX application manifest witness",
+        )
+        .map_err(QueryError::from)?;
+        Ok(witness)
     }
 
     /// Fetch the exact successful committed transaction selected by its entrypoint hash.

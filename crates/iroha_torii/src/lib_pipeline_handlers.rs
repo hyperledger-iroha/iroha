@@ -1576,11 +1576,11 @@ fn transaction_details_not_found_error() -> Error {
         message: "The exact committed transaction proof is not available.".to_owned(),
     }
 }
-fn pipeline_transaction_details_response(
+fn registered_exact_committed_transaction(
     app: &SharedAppState,
     authority: &AccountId,
     entrypoint_hash: HashOf<TransactionEntrypoint>,
-) -> Result<PipelineTransactionDetailsResponse, Error> {
+) -> Result<CommittedTransaction, Error> {
     use iroha_data_model::query::{CommittedTxFilters, dsl::CompoundPredicate};
     let state_view = app.state.view();
     let world = state_view.world();
@@ -1589,7 +1589,6 @@ fn pipeline_transaction_details_response(
             "transaction-details authority `{authority}` is not a registered account"
         )))
     })?;
-    let is_operator = transaction_details_operator_authority(world, authority);
     drop(state_view);
     let block_height = app
         .state
@@ -1631,9 +1630,18 @@ fn pipeline_transaction_details_response(
             )))
         };
     }
-    let transaction = transactions
+    Ok(transactions
         .pop()
-        .expect("length checked before committed transaction extraction");
+        .expect("length checked before committed transaction extraction"))
+}
+fn pipeline_transaction_details_response(
+    app: &SharedAppState,
+    authority: &AccountId,
+    entrypoint_hash: HashOf<TransactionEntrypoint>,
+) -> Result<PipelineTransactionDetailsResponse, Error> {
+    let transaction = registered_exact_committed_transaction(app, authority, entrypoint_hash)?;
+    let state_view = app.state.view();
+    let is_operator = transaction_details_operator_authority(state_view.world(), authority);
     if !is_operator && !transaction_details_authority_is_involved(authority, &transaction) {
         return Err(Error::Query(
             iroha_data_model::ValidationFail::NotPermitted(
@@ -1643,6 +1651,194 @@ fn pipeline_transaction_details_response(
     }
     let hash = entrypoint_hash.to_string();
     Ok(PipelineTransactionDetailsResponse { hash, transaction })
+}
+
+fn transaction_amx_manifest_witness_not_found_error() -> Error {
+    Error::AppNotFound {
+        code: "transaction_amx_manifest_witness_not_found",
+        message: "The exact finalized Native AMX application witness is not available.".to_owned(),
+    }
+}
+
+fn account_has_exact_dataspace_read_grant(
+    app: &SharedAppState,
+    authority: &AccountId,
+    dataspace_id: DataSpaceId,
+) -> bool {
+    let state_view = app.state.view();
+    let permission: Permission = CanReadRestrictedDataspace {
+        dataspace: dataspace_id,
+    }
+    .into();
+    torii_account_has_permission(state_view.world(), authority, &permission)
+}
+
+fn authorize_native_amx_scoped_output_disclosure(
+    app: &SharedAppState,
+    authority: &AccountId,
+    transaction: &CommittedTransaction,
+    dataspace_id: DataSpaceId,
+    source_exclusive_to_dataspace: bool,
+) -> Result<(), Error> {
+    if transaction_details_authority_is_involved(authority, transaction) {
+        return Ok(());
+    }
+    // The full typed output contains every Native leg receipt. A scoped
+    // service signer cannot receive other dataspaces' receipts; its grant is
+    // rechecked after the durable manifest read to catch revocation as well.
+    if !source_exclusive_to_dataspace
+        || !account_has_exact_dataspace_read_grant(app, authority, dataspace_id)
+    {
+        return Err(transaction_amx_manifest_witness_not_found_error());
+    }
+    Ok(())
+}
+
+fn authorize_native_amx_manifest_member_disclosure(
+    app: &SharedAppState,
+    authority: &AccountId,
+    transaction: &CommittedTransaction,
+    dataspace_id: DataSpaceId,
+    members: &[iroha_data_model::block::consensus_v2::NativeAmxApplicationManifestMemberV1],
+) -> Result<(), Error> {
+    let input_index = transaction.entrypoint_proof().leaf_index();
+    let entrypoint_hash = *transaction.entrypoint_hash();
+    let result_hash = transaction.result().hash();
+    if members
+        .iter()
+        .filter(|member| {
+            member.entrypoint_index == u64::from(input_index)
+                && member.entrypoint_hash == entrypoint_hash
+                && member.result_hash == result_hash
+        })
+        .count()
+        != 1
+    {
+        return Err(transaction_amx_manifest_witness_not_found_error());
+    }
+    // A participant leaf exposes every transaction/result hash in its batch.
+    // A current exact dataspace grant or independent involvement in every
+    // sibling permits that disclosure; a global ledger grant alone does not.
+    if account_has_exact_dataspace_read_grant(app, authority, dataspace_id) {
+        return Ok(());
+    }
+    // Each sibling uses an independent indexed snapshot. Bound that work;
+    // larger participant batches require the exact scoped read grant.
+    const MAX_INVOLVED_SIBLINGS_WITHOUT_SCOPED_GRANT: usize = 16;
+    if members.len() > MAX_INVOLVED_SIBLINGS_WITHOUT_SCOPED_GRANT {
+        return Err(transaction_amx_manifest_witness_not_found_error());
+    }
+    for member in members {
+        if member.entrypoint_index == u64::from(input_index)
+            && member.entrypoint_hash == entrypoint_hash
+            && member.result_hash == result_hash
+        {
+            continue;
+        }
+        let sibling =
+            registered_exact_committed_transaction(app, authority, member.entrypoint_hash)
+                .map_err(|_| transaction_amx_manifest_witness_not_found_error())?;
+        if *sibling.entrypoint_hash() != member.entrypoint_hash
+            || sibling.result().hash() != member.result_hash
+            || u64::from(sibling.entrypoint_proof().leaf_index()) != member.entrypoint_index
+            || sibling.block_hash() != transaction.block_hash()
+            || !transaction_details_authority_is_involved(authority, &sibling)
+        {
+            return Err(transaction_amx_manifest_witness_not_found_error());
+        }
+    }
+    Ok(())
+}
+
+fn pipeline_transaction_amx_manifest_witness_response(
+    app: &SharedAppState,
+    authority: &AccountId,
+    requested_hash: HashOf<TransactionEntrypoint>,
+    dataspace_id: DataSpaceId,
+) -> Result<NativeAmxScopedTransactionEvidenceV1, Error> {
+    if dataspace_id == DataSpaceId::UNIVERSAL {
+        return Err(conversion_error(
+            "Native AMX manifest witness requires a restricted dataspace".to_owned(),
+        ));
+    }
+    // The private lookup checks the registered signer, canonical carrier, and
+    // exact indexed input without applying the generic details route's global
+    // operator gate. A service signer may read this scoped witness only with a
+    // current exact dataspace grant; it never receives the signed input body.
+    let transaction = registered_exact_committed_transaction(app, authority, requested_hash)
+        .map_err(|error| match error {
+            Error::AppNotFound {
+                code: "transaction_details_not_found",
+                ..
+            } => transaction_amx_manifest_witness_not_found_error(),
+            other => other,
+        })?;
+    if !transaction_details_authority_is_involved(authority, &transaction)
+        && !account_has_exact_dataspace_read_grant(app, authority, dataspace_id)
+    {
+        return Err(transaction_amx_manifest_witness_not_found_error());
+    }
+    let height = app
+        .state
+        .committed_entrypoint_height(&requested_hash)
+        .ok_or_else(transaction_amx_manifest_witness_not_found_error)?;
+    let entrypoint_hash = *transaction.entrypoint_hash();
+    let result_hash = transaction.result().hash();
+    let input_index = transaction.entrypoint_proof().leaf_index();
+    let witness = app
+        .kura
+        .native_amx_application_manifest_proof_for_transaction(
+            height,
+            dataspace_id,
+            entrypoint_hash,
+            result_hash,
+            input_index,
+        )
+        .map_err(pipeline_status_projection_error)?
+        .ok_or_else(transaction_amx_manifest_witness_not_found_error)?;
+    if witness.leaf.application_block_hash != *transaction.block_hash()
+        || witness.block_height
+            != u64::try_from(height.get()).map_err(pipeline_status_projection_error)?
+    {
+        return Err(pipeline_status_projection_error(
+            "Native AMX witness carrier differs from exact transaction details",
+        ));
+    }
+
+    authorize_native_amx_scoped_output_disclosure(
+        app,
+        authority,
+        &transaction,
+        dataspace_id,
+        witness.source_exclusive_to_dataspace,
+    )?;
+    authorize_native_amx_manifest_member_disclosure(
+        app,
+        authority,
+        &transaction,
+        witness.leaf.dataspace_id,
+        &witness.leaf.members,
+    )?;
+    let witness = NativeAmxApplicationManifestWitnessV1 {
+        block_height: witness.block_height,
+        entrypoint_hash,
+        result_hash,
+        leaf: witness.leaf,
+        leaf_index: witness.leaf_index,
+        proof: witness.proof,
+        manifest_root: witness.manifest_root,
+        manifest_leaf_count: witness.manifest_leaf_count,
+        finality_artifact_hash: witness.finality_artifact_hash,
+    };
+    let inclusion = NativeAmxScopedTransactionInclusionV1 {
+        block_hash: transaction.block_hash,
+        entrypoint_hash: transaction.entrypoint_hash,
+        entrypoint_proof: transaction.entrypoint_proof,
+        output_hash: transaction.output_hash,
+        output_proof: transaction.output_proof,
+        output: transaction.output,
+    };
+    Ok(NativeAmxScopedTransactionEvidenceV1 { inclusion, witness })
 }
 fn pipeline_status_proxy_query(
     hash: &HashOf<SignedTransaction>,
@@ -1851,6 +2047,52 @@ async fn handler_pipeline_transaction_details(
     admit_signed_query_authority(app.as_ref(), &authority).await?;
     let _admission = acquire_signed_query_physical_admission(app.as_ref(), &verified).await?;
     let response = pipeline_transaction_details_response(&app, &authority, entrypoint_hash)?;
+    Ok(crate::utils::respond_with_format(response, format))
+}
+
+async fn handler_pipeline_transaction_amx_manifest_witness(
+    State(app): State<SharedAppState>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    accept: Option<crate::utils::extractors::ExtractAccept>,
+    axum::extract::Path(dataspace_selector): axum::extract::Path<String>,
+    crate::utils::extractors::JsonOrNoritoVersioned(query): crate::utils::extractors::JsonOrNoritoVersioned<
+        SignedQuery,
+    >,
+) -> Result<Response, Error> {
+    let dataspace_raw = dataspace_selector.parse::<u64>().map_err(|_| {
+        conversion_error("Native AMX witness dataspace selector is not numeric".to_owned())
+    })?;
+    let dataspace_id = DataSpaceId::new(dataspace_raw);
+    if dataspace_id == DataSpaceId::UNIVERSAL
+        || uri.path()
+            != route_catalog::pipeline::transaction_amx_manifest_witness_path(dataspace_id)
+    {
+        return Err(conversion_error(
+            "Native AMX witness requires a canonical restricted dataspace selector".to_owned(),
+        ));
+    }
+    let format =
+        match crate::utils::negotiate_response_format(accept.as_ref().map(|value| &value.0)) {
+            Ok(format) => format,
+            Err(response) => return Ok(response),
+        };
+    if !limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
+        admit_signed_query_preauth(app.as_ref(), &headers, Some(remote.ip())).await?;
+    }
+    let verified =
+        routing::verify_signed_query_request(query, app.signed_query_admission.as_ref())?;
+    let authority = verified.authority().clone();
+    let entrypoint_hash = exact_transaction_details_query_hash(&verified)?;
+    admit_signed_query_authority(app.as_ref(), &authority).await?;
+    let _admission = acquire_signed_query_physical_admission(app.as_ref(), &verified).await?;
+    let response = pipeline_transaction_amx_manifest_witness_response(
+        &app,
+        &authority,
+        entrypoint_hash,
+        dataspace_id,
+    )?;
     Ok(crate::utils::respond_with_format(response, format))
 }
 async fn handler_trigger_completions(

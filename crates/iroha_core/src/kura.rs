@@ -38659,6 +38659,143 @@ impl Kura {
         };
         self.get_durable_block_hash(height) == Some(leaf.application_block_hash)
     }
+
+    /// Read the exact Native AMX dataspace witness for one committed Network
+    /// input/result, without returning its other route leaves or complete block.
+    ///
+    /// The witness is rebuilt from the canonical result-bearing carrier under
+    /// prune and canonical fences, then matched to the separately verified
+    /// durable CommitQC root, count, block hash and executed wire identity.
+    /// A missing body or finality artifact yields no witness. Torii must check
+    /// account authorization before disclosing the returned leaf, since its
+    /// ordered members can include other transactions from the same route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for corrupt canonical storage, invalid finality,
+    /// malformed Native AMX execution, or a non-unique exact member.
+    pub fn native_amx_application_manifest_proof_for_transaction(
+        &self,
+        height: NonZeroUsize,
+        dataspace_id: DataSpaceId,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+        result_hash: HashOf<TransactionResult>,
+        input_index: u32,
+    ) -> Result<Option<VerifiedNativeAmxApplicationManifestProof>> {
+        let _prune_guard = self.prune_lock.lock();
+        self.ensure_prune_recovery_not_required()?;
+        let _canonical_guard = self.canonical_chain_lock.lock();
+        self.ensure_canonical_storage_not_poisoned()?;
+        let height_u64 = u64::try_from(height.get())?;
+        let Some((header, finality, _)) =
+            self.v2_finality_artifact_with_archive_under_prune_and_canonical_guards(height_u64)?
+        else {
+            return Ok(None);
+        };
+        let Some(block) = self.read_block_body_under_prune_and_canonical_guards(height)? else {
+            return Ok(None);
+        };
+        if block.header() != header || finality.block_hash != block.hash() {
+            return Err(Self::invalid_lane_artifact_error(
+                self.store_root.clone(),
+                "Native AMX witness carrier differs from verified finality",
+            ));
+        }
+        let manifest = self.native_amx_manifest_for_committed_block(
+            &block,
+            NativeAmxMergeAssociation::CommittedOnly,
+            &finality,
+        )?;
+        let execution = &finality.commit_qc.execution_commitment;
+        if execution.native_amx_application_manifest_version
+            != iroha_data_model::block::consensus_v2::NATIVE_AMX_APPLICATION_MANIFEST_VERSION
+            || execution.native_amx_application_manifest_root != manifest.root()
+            || execution.native_amx_application_manifest_count != manifest.count()
+            || execution.executed_block_wire_len != manifest.executed_block_wire_len()
+            || execution.executed_block_wire_hash != manifest.executed_block_wire_hash()
+        {
+            return Err(Self::invalid_lane_artifact_error(
+                self.store_root.clone(),
+                "Native AMX witness manifest differs from verified global CommitQC",
+            ));
+        }
+        let mut matches = manifest.entries().iter().enumerate().filter(|(_, entry)| {
+            entry.leaf.dataspace_id == dataspace_id
+                && entry.leaf.members.iter().any(|member| {
+                    member.entrypoint_index == u64::from(input_index)
+                        && member.entrypoint_hash == entrypoint_hash
+                        && member.result_hash == result_hash
+                })
+        });
+        let Some((index, entry)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(Self::invalid_lane_artifact_error(
+                self.store_root.clone(),
+                "Native AMX witness member occurs in multiple routes of the selected dataspace",
+            ));
+        }
+        let selected_source_id = entry
+            .leaf
+            .members
+            .iter()
+            .find(|member| {
+                member.entrypoint_index == u64::from(input_index)
+                    && member.entrypoint_hash == entrypoint_hash
+                    && member.result_hash == result_hash
+            })
+            .expect("selected route contains exact Native AMX member")
+            .source_id;
+        let manifest_source_exclusive = manifest.entries().iter().all(|other| {
+            other.leaf.dataspace_id == dataspace_id
+                || other.leaf.members.iter().all(|member| {
+                    member.source_id != selected_source_id
+                        && !(member.entrypoint_index == u64::from(input_index)
+                            && member.entrypoint_hash == entrypoint_hash)
+                })
+        });
+        // The manifest deliberately omits the coordinator route. The full
+        // typed Network result still contains every leg receipt, so a scoped
+        // reader may receive it only when the original canonical source
+        // receipt's coordinator and all participant legs stay in this DS.
+        // Merge-only sources without an ordinary external context fail closed.
+        let receipt_source_exclusive = block
+            .execution_context()
+            .and_then(|bundle| {
+                usize::try_from(input_index)
+                    .ok()
+                    .and_then(|index| bundle.external.get(index))
+            })
+            .filter(|context| context.entrypoint_hash == entrypoint_hash)
+            .and_then(|context| context.native_amx_receipt.as_ref())
+            .is_some_and(|receipt| {
+                receipt.source_id == selected_source_id
+                    && receipt.dataspace_id == dataspace_id
+                    && receipt
+                        .legs
+                        .iter()
+                        .all(|leg| leg.dataspace_id == dataspace_id)
+            });
+        let source_exclusive_to_dataspace = manifest_source_exclusive && receipt_source_exclusive;
+        let leaf_index = u32::try_from(index)?;
+        let proof = manifest.proof(leaf_index).ok_or_else(|| {
+            Self::invalid_lane_artifact_error(
+                self.store_root.clone(),
+                "Native AMX witness lacks its canonical Merkle path",
+            )
+        })?;
+        Ok(Some(VerifiedNativeAmxApplicationManifestProof {
+            block_height: height_u64,
+            leaf: entry.leaf.clone(),
+            leaf_index,
+            proof,
+            manifest_root: manifest.root(),
+            manifest_leaf_count: manifest.count(),
+            finality_artifact_hash: HashOf::new(&finality),
+            source_exclusive_to_dataspace,
+        }))
+    }
     #[cfg(test)]
     fn write_native_amx_participant_application_manifest_artifact_under_publication_guard(
         &self,
