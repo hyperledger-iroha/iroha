@@ -37,6 +37,7 @@ import {
 } from "./curveRegistry.js";
 import { MultisigSpec } from "./multisig.js";
 import { normalizeAccountId, normalizeAssetId } from "./normalizers.js";
+import { normalizeRetailFeeAssessment } from "./retailFeeAssessment.js";
 import {
   defaultNativeRuntime,
   resolveNativeRuntimeBinding,
@@ -1166,6 +1167,108 @@ function encodeMultisigProposeRequest(request, networkPrefix, nativeRuntime) {
 
 export function noritoEncodeMultisigProposeRequest(request, networkPrefix) {
   return encodeMultisigProposeRequest(request, networkPrefix, defaultNativeRuntime);
+}
+
+const RETAIL_FEE_QUOTE_REQUEST_V1_TYPE = "iroha_data_model::validation_fee::RetailFeeQuoteRequestV1";
+const RETAIL_FEE_ASSESSMENT_V1_TYPE = "iroha_data_model::validation_fee::RetailFeeAssessmentV1";
+const RETAIL_FEE_ASSESSMENT_MARKER_V1 = "iroha:retail_fee:assessment:v1:";
+
+function encodeCanonicalRetailAccountIdValue(value, context) {
+  const canonical = normalizeAccountId(value, context);
+  if (canonical !== value) rejectType(`${context} requires a canonical account identity`);
+  return encodeAccountIdValue(canonical, context);
+}
+
+function encodeRetailFeeQuoteRequestValue(request) {
+  const context = "RetailFeeQuoteRequestV1";
+  assertExactObjectKeys(request, ["account_id", "asset_definition_id", "transfers"], context);
+  if (!Array.isArray(request.transfers) || request.transfers.length === 0 || request.transfers.length > 1000) {
+    rejectType(`${context}.transfers requires between 1 and 1000 ordered payment legs`);
+  }
+  return encodeStructValue([
+    [encodeCanonicalRetailAccountIdValue(request.account_id, `${context}.account_id`)],
+    [encodeAssetDefinitionIdValue(request.asset_definition_id, `${context}.asset_definition_id`)],
+    [encodeNoritoVec(request.transfers, (leg, index) => {
+      const label = `${context}.transfers[${index}]`;
+      assertExactObjectKeys(leg, ["destination_account_id", "amount_minor_units"], label);
+      return encodeStructValue([
+        [encodeCanonicalRetailAccountIdValue(leg.destination_account_id, `${label}.destination_account_id`)],
+        [encodeU64NumberValue(leg.amount_minor_units, `${label}.amount_minor_units`)],
+      ]);
+    })],
+  ]);
+}
+
+function encodeRetailFeeAssessmentValue(value) {
+  const assessment = normalizeRetailFeeAssessment(value);
+  const context = "RetailFeeAssessmentV1";
+  const integerFields = ["billing_month_start_ms", "policy_revision", "payments_used_before", "qualifying_payments", "fee_minor"];
+  const hash = (name) => encodeFixedByteArrayArchiveValue(
+    Buffer.from(assessment[name], HEX_ENCODING), 32, `${context}.${name}`);
+  return encodeStructValue([
+    [encodeCanonicalRetailAccountIdValue(assessment.account_id, `${context}.account_id`)],
+    [encodeBoolValue(assessment.retail_enrolled, `${context}.retail_enrolled`)],
+    ...integerFields.map((name) => [encodeU64NumberValue(assessment[name], `${context}.${name}`)]),
+    [hash("state_commitment")],
+    [hash("intent_hash")],
+    [encodeU64NumberValue(assessment.expires_at_ms, `${context}.expires_at_ms`)],
+  ]);
+}
+
+/** Encode the exact ordered payment intent reviewed by the retail fee policy. */
+export function encodeRetailFeeQuoteRequestV1(request) {
+  const payload = withNoritoCompactLengths(() => encodeRetailFeeQuoteRequestValue(request));
+  return frameNoritoPayload(payload, schemaHashForTypeName(RETAIL_FEE_QUOTE_REQUEST_V1_TYPE), COMPACT_LEN_FLAG);
+}
+
+/** Hash the canonical payment intent with Iroha's native hash marker. */
+export function retailFeePaymentIntentHash(request) {
+  const bytes = Buffer.concat([
+    Buffer.from("iroha.retail_fee.payment_intent.v1\0", UTF8_ENCODING),
+    encodeRetailFeeQuoteRequestV1(request),
+  ]);
+  const digest = Uint8Array.from(blake2b256(bytes));
+  digest[31] |= 1;
+  return digest;
+}
+
+/** Encode the full signed assessment, including an explicit zero charge. */
+export function encodeRetailFeeAssessmentV1(assessment) {
+  const payload = withNoritoCompactLengths(() => encodeRetailFeeAssessmentValue(assessment));
+  return frameNoritoPayload(payload, schemaHashForTypeName(RETAIL_FEE_ASSESSMENT_V1_TYPE), COMPACT_LEN_FLAG);
+}
+
+/** Proposal-bound marker checked against ledger state during payment execution. */
+export function retailFeeAssessmentMarkerMessage(assessment) {
+  return `${RETAIL_FEE_ASSESSMENT_MARKER_V1}${encodeRetailFeeAssessmentV1(assessment).toString(HEX_ENCODING)}`;
+}
+
+/** Decode one canonical marker before the customer approves an assessment. */
+export function decodeRetailFeeAssessmentMarkerMessage(message) {
+  if (typeof message !== "string" || !message.startsWith(RETAIL_FEE_ASSESSMENT_MARKER_V1) ||
+      !/^(?:[0-9a-f]{2})+$/.test(message.slice(RETAIL_FEE_ASSESSMENT_MARKER_V1.length))) {
+    rejectType("retail fee assessment marker requires canonical lowercase hex");
+  }
+  const bytes = Buffer.from(message.slice(RETAIL_FEE_ASSESSMENT_MARKER_V1.length), HEX_ENCODING);
+  if (bytes.length > 4096) rejectType("retail fee assessment marker exceeds size bound");
+  const frame = validateNoritoFrame(bytes, { expectedTypeName: RETAIL_FEE_ASSESSMENT_V1_TYPE });
+  const names = ["account_id", "retail_enrolled", "billing_month_start_ms", "policy_revision", "payments_used_before", "qualifying_payments", "fee_minor", "state_commitment", "intent_hash", "expires_at_ms"];
+  const assessment = withNoritoCompactLengths(() => {
+    const fields = decodeStructFields(frame.payload, "RetailFeeAssessmentV1", names);
+    const result = {
+      account_id: decodeAccountIdValue(fields.account_id, "account_id"),
+      retail_enrolled: decodeBoolValue(fields.retail_enrolled, "retail_enrolled"),
+      state_commitment: Buffer.from(decodeFixedByteArrayArchiveValue(fields.state_commitment, 32, "state_commitment")).toString(HEX_ENCODING).toUpperCase(),
+      intent_hash: Buffer.from(decodeFixedByteArrayArchiveValue(fields.intent_hash, 32, "intent_hash")).toString(HEX_ENCODING).toUpperCase(),
+    };
+    for (const name of names.filter((name) => !Object.hasOwn(result, name))) {
+      const value = BigInt(decodeU64Value(fields[name], name));
+      result[name] = value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+    }
+    return result;
+  });
+  if (retailFeeAssessmentMarkerMessage(assessment) !== message) rejectType("retail fee marker is not canonical");
+  return assessment;
 }
 
 function normalizeMultisigProposeValidationFeeMetadata(request) {

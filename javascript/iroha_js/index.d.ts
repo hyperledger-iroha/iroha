@@ -3921,10 +3921,13 @@ type NoritoRuntimeNamespaceExport =
   | "CONFIDENTIAL_MEMO_RECIPIENT_SLOTS_V1"
   | "CONFIDENTIAL_MEMO_WIRE_MAGIC_V1"
   | "decodeCancelAssetLockV1"
+  | "decodeRetailFeeAssessmentMarkerMessage"
   | "decodeAccountIdNoritoValue"
   | "encodeAccountIdNoritoValue"
   | "encodeAssetDefinitionIdNoritoValue"
   | "encodeCancelAssetLockV1"
+  | "encodeRetailFeeAssessmentV1"
+  | "encodeRetailFeeQuoteRequestV1"
   | "encodeQuantityNoritoValue"
   | "inspectSubscriptionTriggerAction"
   | "noritoDecodeBlockProofs"
@@ -3946,6 +3949,8 @@ type NoritoRuntimeNamespaceExport =
   | "noritoEncodeOpenVerifyEnvelope"
   | "noritoEncodePrivacyExact12FixtureBundleV1"
   | "noritoEncodeTransactionPayloadBatch"
+  | "retailFeeAssessmentMarkerMessage"
+  | "retailFeePaymentIntentHash"
   | "PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1"
   | "PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_NAME_V1"
   | "PRIVACY_EXACT12_PROTOCOL_IDS_V1"
@@ -12890,6 +12895,37 @@ export function noritoEncodeMultisigProposeRequest(
   request: MultisigProposeNoritoRequest,
   networkPrefix: number,
 ): Buffer;
+export interface RetailFeePaymentLegV1 {
+  destination_account_id: string;
+  amount_minor_units: number | bigint;
+}
+export interface RetailFeeQuoteRequestV1 {
+  account_id: string;
+  asset_definition_id: string;
+  transfers: RetailFeePaymentLegV1[];
+}
+export interface RetailFeeAssessmentV1 {
+  account_id: string;
+  retail_enrolled: boolean;
+  billing_month_start_ms: number | bigint;
+  policy_revision: number | bigint;
+  payments_used_before: number | bigint;
+  qualifying_payments: number | bigint;
+  fee_minor: number | bigint;
+  state_commitment: string;
+  intent_hash: string;
+  expires_at_ms: number | bigint;
+}
+/** Encode the exact ordered payment intent reviewed by the retail fee policy. */
+export function encodeRetailFeeQuoteRequestV1(request: RetailFeeQuoteRequestV1): Buffer;
+/** Hash the canonical payment intent with Iroha's native hash marker. */
+export function retailFeePaymentIntentHash(request: RetailFeeQuoteRequestV1): Uint8Array;
+/** Encode the full signed assessment, including an explicit zero charge. */
+export function encodeRetailFeeAssessmentV1(assessment: RetailFeeAssessmentV1): Buffer;
+/** Proposal-bound marker checked against ledger state during payment execution. */
+export function retailFeeAssessmentMarkerMessage(assessment: RetailFeeAssessmentV1): string;
+/** Decode one canonical marker before the customer approves an assessment. */
+export function decodeRetailFeeAssessmentMarkerMessage(message: string): RetailFeeAssessmentV1;
 export function noritoEncodeMultisigContractCallProposeRequest(
   request: MultisigContractCallProposeRequest,
   networkPrefix: number,
