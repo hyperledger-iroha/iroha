@@ -269,7 +269,6 @@
       "javascript/iroha_js/src/transactionCodec.js",
       "javascript/iroha_js/src/validationError.js",
       "javascript/iroha_js/src/validationFeeConsensus.js",
-      "javascript/iroha_js/src/validationFeeHijiriQuote.js",
       "javascript/iroha_js/src/validationFeeProposal.js",
       "javascript/iroha_js/src/validationThrow.js",
       "javascript/iroha_js/src/verifyingKeyClient.js",
@@ -745,8 +744,6 @@
       "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/SignedTransactionEncoder.kt",
       "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/TransactionPayloadAdapter.kt",
       "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/validationfee/ValidationFeeConsensusProofBridge.kt",
-      "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/validationfee/ValidationFeeHijiriQuote.kt",
-      "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/validationfee/ValidationFeeHijiriQuoteBridge.kt",
       "kotlin/core-jvm/src/main/resources/META-INF/proguard/consumer-proguard-rules.pro"
     ],
     "native-amx-v2-grouped-suite": [
@@ -840,7 +837,6 @@
       "python/iroha_python/src/iroha_python/torii_client_space_directory.py",
       "python/iroha_python/src/iroha_python/torii_client_streaming_query.py",
       "python/iroha_python/src/iroha_python/tx.py",
-      "python/iroha_python/src/iroha_python/validation_fee_hijiri_quote.py",
       "python/iroha_torii_client/__init__.py",
       "python/iroha_torii_client/_account_id.py",
       "python/iroha_torii_client/attachment_client.py",
@@ -1026,7 +1022,6 @@
       "IrohaSwift/Sources/IrohaSwift/TransactionEncoder.swift",
       "IrohaSwift/Sources/IrohaSwift/TransportSecurity.swift",
       "IrohaSwift/Sources/IrohaSwift/TxBuilder.swift",
-      "IrohaSwift/Sources/IrohaSwift/ValidationFeeHijiriQuote.swift",
       "IrohaSwift/Sources/IrohaSwift/VerifyingKeyBackendTag.swift",
       "IrohaSwift/Sources/IrohaSwift/ZkAssetMerklePath.swift"
     ]

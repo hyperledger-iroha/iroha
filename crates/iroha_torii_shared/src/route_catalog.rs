@@ -2962,8 +2962,29 @@ pub mod runtime_governance {
     /// Finality-bound current validation-fee policy proof path.
     pub const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: &str =
         "/v1/validation-fee/policy/current/proof";
-    /// Same-snapshot evaluated Hijiri validation-fee quote path.
-    pub const VALIDATION_FEE_HIJIRI_QUOTE_PATH: &str = "/v1/validation-fee/hijiri/quote";
+    /// Authenticated native retail payment quote.
+    pub const VALIDATION_FEE_RETAIL_QUOTE: RouteDescriptor =
+        app_signed_post("validation_fee.retail.quote", "/v1/validation-fee/quote");
+    /// Authenticated canonical wallet monthly fee status.
+    pub const VALIDATION_FEE_RETAIL_STATUS: RouteDescriptor = app_signed_get(
+        "validation_fee.retail.status",
+        "/v1/validation-fee/accounts/{account_id}/status",
+    );
+    /// Authenticated immutable native fee receipts.
+    pub const VALIDATION_FEE_RETAIL_RECEIPTS: RouteDescriptor = app_signed_get(
+        "validation_fee.retail.receipts",
+        "/v1/validation-fee/accounts/{account_id}/receipts",
+    );
+    /// Authenticated current cumulative wallet receipt head and finalized proof.
+    pub const VALIDATION_FEE_RETAIL_STATEMENT_HEAD: RouteDescriptor = app_signed_get(
+        "validation_fee.retail.statement_head",
+        "/v1/validation-fee/accounts/{account_id}/statement/head",
+    );
+    /// Authenticated complete private wallet fee statement.
+    pub const VALIDATION_FEE_RETAIL_STATEMENT: RouteDescriptor = app_signed_post(
+        "validation_fee.retail.statement",
+        "/v1/validation-fee/accounts/{account_id}/statement",
+    );
     /// Typed validation-fee proposal list path.
     pub const VALIDATION_FEE_PROPOSALS_PATH: &str = "/v1/validation-fee/proposals";
     /// Typed validation-fee proposal detail path.
@@ -2975,11 +2996,6 @@ pub mod runtime_governance {
     pub const VALIDATION_FEE_CURRENT_POLICY_PROOF: RouteDescriptor = app_compute_post(
         "validation_fee.policy.current_proof",
         VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH,
-    );
-    /// Evaluate one bounded current-state Hijiri validation-fee quote.
-    pub const VALIDATION_FEE_HIJIRI_QUOTE: RouteDescriptor = app_signed_post(
-        "validation_fee.hijiri.quote",
-        VALIDATION_FEE_HIJIRI_QUOTE_PATH,
     );
     /// List typed validation-fee Parliament proposals.
     pub const VALIDATION_FEE_PROPOSALS: RouteDescriptor = app_signed_get(
@@ -3113,7 +3129,11 @@ pub mod runtime_governance {
         GOV_PARLIAMENT_TLE_PARTIAL_RELEASE,
         GOV_PARLIAMENT_TRANSITION_DRAFT,
         VALIDATION_FEE_CURRENT_POLICY_PROOF,
-        VALIDATION_FEE_HIJIRI_QUOTE,
+        VALIDATION_FEE_RETAIL_QUOTE,
+        VALIDATION_FEE_RETAIL_STATUS,
+        VALIDATION_FEE_RETAIL_RECEIPTS,
+        VALIDATION_FEE_RETAIL_STATEMENT,
+        VALIDATION_FEE_RETAIL_STATEMENT_HEAD,
         VALIDATION_FEE_PROPOSALS,
         VALIDATION_FEE_PROPOSAL_DETAIL,
         VALIDATION_FEE_PROPOSAL_DRAFT,

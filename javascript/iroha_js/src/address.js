@@ -979,6 +979,14 @@ export class AccountAddress {
   }
 }
 
+/** @internal Defensive controller snapshot for canonical Norito encoding. */
+export function accountAddressControllerSnapshot(address) {
+  if (!(address instanceof AccountAddress)) {
+    throw new TypeError("AccountAddress is required");
+  }
+  return decodeController(address.canonicalBytes(), 1)[0];
+}
+
 /**
  * Validate one exact canonical I105 account literal without retaining the
  * complete AccountAddress class surface in leaf authentication bundles.

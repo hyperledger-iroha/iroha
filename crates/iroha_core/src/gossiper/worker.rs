@@ -68,7 +68,7 @@ async fn run<F, W, Wait>(
         let deadline = pending
             .as_ref()
             .map_or_else(tokio::time::Instant::now, |work| work.deadline);
-        enum Ready {
+        enum GossipSelection {
             Work(Work),
             Retry,
             Expired,
@@ -82,30 +82,30 @@ async fn run<F, W, Wait>(
             ready = async {
                 tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(deadline), if required_height.is_some() => Ready::Expired,
+                    _ = tokio::time::sleep_until(deadline), if required_height.is_some() => GossipSelection::Expired,
                     work = async {
                         tokio::select! {
-                            _ = timer.tick() => Ready::Work(Work::Tick),
+                            _ = timer.tick() => GossipSelection::Work(Work::Tick),
                             _ = async {
                                 match required_height {
                                     Some(height) => wait_for_publication(height).await,
                                     None => std::future::pending::<()>().await,
                                 }
-                            }, if required_height.is_some() => Ready::Retry,
-                            Some(message) = messages.recv(), if required_height.is_none() => Ready::Work(Work::Incoming(message)),
+                            }, if required_height.is_some() => GossipSelection::Retry,
+                            Some(message) = messages.recv(), if required_height.is_none() => GossipSelection::Work(Work::Incoming(message)),
                         }
                     } => work,
                 }
             } => ready,
         };
         let work = match ready {
-            Ready::Work(work) => work,
-            Ready::Retry => Work::Retry(
+            GossipSelection::Work(work) => work,
+            GossipSelection::Retry => Work::Retry(
                 pending
                     .take()
                     .expect("enabled publication wait owns its batch"),
             ),
-            Ready::Expired => {
+            GossipSelection::Expired => {
                 drop(pending.take());
                 iroha_logger::debug!(
                     "retained QueuePlan gossip reached its original queue TTL budget"

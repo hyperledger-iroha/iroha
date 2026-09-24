@@ -116,12 +116,16 @@ finality verifier authenticates them.
 
 ## Caller-trusted unsigned drafts
 
-Contract-call and multisig bytes returned for local signing fail closed unless
-the client has the exact genesis-derived `local_signing_context` and the caller
-supplies an off-wire `ContractCallDraftIntent` or `MultisigDraftIntent`. Each
-contract-call intent contains the exact Norito executable and final merged
-metadata archives plus the trusted resolved address, code hash, and request
-payload digest:
+This package does not expose multisig proposal submission. Its former JSON
+proposal helper used positional validation-fee metadata and was removed for the
+first release; a Python proposal client requires a typed current request and
+verified signed-response implementation.
+
+Contract-call bytes returned for local signing fail closed unless the client has
+the exact genesis-derived `local_signing_context` and the caller supplies an
+off-wire `ContractCallDraftIntent`. Each contract-call intent contains the
+exact Norito executable and final merged metadata archives plus the trusted
+resolved address, code hash, and request payload digest:
 
 ```python
 from iroha_torii_client import (

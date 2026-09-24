@@ -744,6 +744,7 @@ public final class ContractManifestTests {
                 "description",
                 "owned_by",
                 "total_quantity",
+                "numeric_scale",
                 "metadata"),
             leafNode("AssetDefinitionId"),
             leafNode("String"),
@@ -751,6 +752,8 @@ public final class ContractManifestTests {
             leafNode("Bool"),
             leafNode("AccountId"),
             leafNode("Quantity"),
+            optionNode(),
+            leafNode("Int"),
             leafNode("Json")));
     assertCanonicalSchemaFailure(
         "DomainView",
@@ -766,6 +769,21 @@ public final class ContractManifestTests {
             leafNode("NftId"),
             leafNode("AccountId"),
             leafNode("String")));
+
+    final List<String> definition = coreViewNodes("AssetDefinitionView");
+    final List<String> retiredDefinition = new ArrayList<>();
+    retiredDefinition.add(structNode(
+        "AssetDefinitionView", "id", "name", "description", "owned_by", "total_quantity", "metadata"));
+    retiredDefinition.addAll(definition.subList(1, 7));
+    retiredDefinition.add(definition.get(9));
+    final List<String> requiredPrecision = new ArrayList<>(definition);
+    requiredPrecision.remove(7);
+    final List<String> decimalPrecision = new ArrayList<>(definition);
+    decimalPrecision.set(8, leafNode("Decimal"));
+    for (final List<String> invalid : Arrays.asList(retiredDefinition, requiredPrecision, decimalPrecision)) {
+      assertCanonicalSchemaFailure("AssetDefinitionView", invalid);
+      assertCanonicalSchemaFailure("QueryPage<AssetDefinitionView>", queryPageNodes(invalid));
+    }
 
     final List<String> page = queryPageNodes(coreViewNodes("AccountView"));
     final List<String> wrongCapacity = new ArrayList<>(page);
@@ -858,13 +876,15 @@ public final class ContractManifestTests {
     if ("AssetDefinitionView".equals(name)) {
       return Arrays.asList(
           structNode(
-              name, "id", "name", "description", "owned_by", "total_quantity", "metadata"),
+              name, "id", "name", "description", "owned_by", "total_quantity", "numeric_scale", "metadata"),
           leafNode("AssetDefinitionId"),
           leafNode("String"),
           optionNode(),
           leafNode("String"),
           leafNode("AccountId"),
           leafNode("Quantity"),
+          optionNode(),
+          leafNode("Int"),
           leafNode("Json"));
     }
     if ("DomainView".equals(name)) {

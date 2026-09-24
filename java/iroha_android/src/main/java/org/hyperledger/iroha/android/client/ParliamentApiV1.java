@@ -87,8 +87,6 @@ public final class ParliamentApiV1 {
           "DeployContract",
           "RuntimeUpgrade",
           "SccpRouteGovernance",
-          "ValidationFeePolicy",
-          "ValidationFeePayoutLifecycle",
           "MusubiRegistryGovernance",
           "SorafsProviderGovernance",
           "ContractLifecycleGovernance",

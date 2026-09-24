@@ -76,6 +76,7 @@ pub mod isi {
                     "governed privacy public reserve cannot be burned".into(),
                 ));
             }
+            crate::retail_fee::settle_balance(self, &resolved_id)?;
             if self
                 .game_custody_by_account
                 .get(resolved_id.account())
@@ -144,6 +145,7 @@ pub mod isi {
             if (**asset).is_zero() {
                 assert!(self.remove_asset_and_metadata(&resolved_id).is_some());
             }
+            crate::retail_fee::observe_balance(self, &resolved_id)?;
             Ok(())
         }
         /// Validate an exact-id numeric transfer and compute its complete balance transcript.
@@ -273,6 +275,8 @@ pub mod isi {
             destination_id: &AssetId,
             delta: &TransferDeltaTranscript,
         ) -> Result<(), Error> {
+            crate::retail_fee::settle_balance(self, source_id)?;
+            crate::retail_fee::settle_balance(self, destination_id)?;
             // Reservation-only instructions can change a source's available funds
             // without changing its balance. Recheck at consumption as well as preparation.
             let balance_after = if source_id == destination_id {
@@ -294,6 +298,7 @@ pub mod isi {
                 if !delta.to_balance_after.is_zero() {
                     self.track_nonzero_asset_holder(destination_id);
                 }
+                crate::retail_fee::observe_balance(self, source_id)?;
                 return Ok(());
             }
             // Perform the only fallible mutation before touching the source. The precheck above
@@ -323,6 +328,8 @@ pub mod isi {
             if !delta.to_balance_after.is_zero() {
                 self.track_nonzero_asset_holder(destination_id);
             }
+            crate::retail_fee::observe_balance(self, source_id)?;
+            crate::retail_fee::observe_balance(self, destination_id)?;
             Ok(())
         }
         /// Validate a numeric credit after canonicalizing the balance id for the current scope.
@@ -354,11 +361,14 @@ pub mod isi {
             self.account(id.account())?;
             let spec = self.asset_definition(id.definition())?.spec();
             assert_numeric_spec_with(amount.as_numeric(), spec)?;
-            let current = self
-                .assets
-                .get(id)
-                .map(|value| value.as_ref().clone())
-                .unwrap_or_else(Quantity::zero);
+            let current = crate::retail_fee::projected_balance(self, id, self.retail_fee_now_ms)
+                .map_err(|message| InstructionExecutionError::Conversion(message))?
+                .unwrap_or_else(|| {
+                    self.assets
+                        .get(id)
+                        .map(|value| value.as_ref().clone())
+                        .unwrap_or_else(Quantity::zero)
+                });
             assert_numeric_spec_with(current.as_numeric(), spec)?;
             let candidate = current
                 .checked_add(amount)
@@ -372,6 +382,7 @@ pub mod isi {
             id: &AssetId,
             candidate: Quantity,
         ) -> Result<(), Error> {
+            crate::retail_fee::settle_balance(self, id)?;
             let is_nonzero = {
                 let dst = self.asset_or_insert_exact(id, Quantity::zero())?;
                 let quantity: &mut Quantity = &mut *dst;
@@ -381,6 +392,7 @@ pub mod isi {
             if is_nonzero {
                 self.track_nonzero_asset_holder(id);
             }
+            crate::retail_fee::observe_balance(self, id)?;
             Ok(())
         }
         /// Increase an already-canonicalized exact numeric balance, creating it if missing.
@@ -436,7 +448,7 @@ pub mod isi {
             }
             Ok(())
         }
-        fn ensure_numeric_asset_transfer_availability(
+        pub(crate) fn ensure_numeric_asset_transfer_availability(
             &self,
             asset_id: &AssetId,
             amount: Quantity,
@@ -594,7 +606,7 @@ pub mod isi {
         )
     }
     #[derive(Clone, Copy)]
-    enum AssetTransferDirection {
+    pub(crate) enum AssetTransferDirection {
         Incoming,
         Outgoing,
     }
@@ -997,6 +1009,11 @@ pub mod isi {
         account_id: &AccountId,
         record: AssetTransferControlRecord,
     ) -> Result<(), Error> {
+        // Freeze/unfreeze must not change availability retroactively at an unmaterialized boundary.
+        crate::retail_fee::settle_balance(
+            &mut state_transaction.world,
+            &AssetId::new(record.asset_definition_id.clone(), account_id.clone()),
+        )?;
         let mut store = load_asset_transfer_control_store(state_transaction, account_id)?;
         if record.is_empty() {
             store.remove(&record.asset_definition_id);
@@ -2665,6 +2682,12 @@ pub mod isi {
         let source_id = state_transaction
             .world
             .resolve_asset_id_for_current_scope(&source_id)?;
+        crate::retail_fee::settle_balance(&mut state_transaction.world, &source_id)?;
+        crate::validation_fee_rewards::ensure_reward_custody_debit(
+            state_transaction,
+            &source_id,
+            &amount,
+        )?;
         match source_policy {
             NumericAssetBurnSourcePolicy::AccountAdmissionFee => {
                 let authority = authority.ok_or_else(|| {
@@ -4703,6 +4726,7 @@ pub mod isi {
         )
     }
     struct PreparedNumericTransferPlan {
+        retail_payment: bool,
         source_id: AssetId,
         destination_id: AssetId,
         event_source_id: AssetId,
@@ -4870,6 +4894,13 @@ pub mod isi {
                 source_policy,
                 scope_policy,
             )?;
+            crate::retail_fee::settle_balance(&mut state_transaction.world, &source_id)?;
+            crate::retail_fee::settle_balance(&mut state_transaction.world, &destination_id)?;
+            crate::validation_fee_rewards::ensure_reward_custody_debit(
+                state_transaction,
+                &source_id,
+                &amount,
+            )?;
             let numeric_spec = state_transaction
                 .numeric_spec_for(source_id.definition())
                 .map_err(Error::from)?;
@@ -4918,6 +4949,7 @@ pub mod isi {
                 normalized_scale,
                 normalized_amount,
                 prechecked_delta,
+                retail_payment: source_policy == NumericAssetTransferSourcePolicy::User,
             })
         }
         fn apply(
@@ -4934,6 +4966,14 @@ pub mod isi {
                 normalized_numeric_to_u64(self.amount.as_numeric(), self.normalized_scale),
                 "prepared numeric transfer normalization must be stable",
             );
+            if self.retail_payment {
+                crate::retail_fee::record_payment(
+                    state_transaction,
+                    &self.source_id,
+                    self.destination_id.account(),
+                    &self.amount,
+                )?;
+            }
             state_transaction
                 .world
                 .apply_prechecked_numeric_asset_transfer_delta_exact(
@@ -4969,6 +5009,14 @@ pub mod isi {
                 normalized_numeric_to_u64(self.amount.as_numeric(), self.normalized_scale),
                 "prepared numeric transfer normalization must be stable",
             );
+            if self.retail_payment {
+                crate::retail_fee::record_payment(
+                    state_transaction,
+                    &self.source_id,
+                    self.destination_id.account(),
+                    &self.amount,
+                )?;
+            }
             state_transaction
                 .world
                 .apply_prechecked_numeric_asset_transfer_delta_exact(
@@ -6445,6 +6493,11 @@ pub mod isi {
                 .world
                 .resolve_asset_id_for_current_scope(&asset_id)?;
             let quantity = self.object().clone();
+            crate::validation_fee_rewards::ensure_reward_custody_debit(
+                state_transaction,
+                &resolved_asset_id,
+                &quantity,
+            )?;
             let spec = state_transaction
                 .numeric_spec_for(asset_id.definition())
                 .map_err(Error::from)?;
@@ -7297,6 +7350,19 @@ pub mod isi {
             if self.entries().is_empty() {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "transfer asset batch requires at least one entry".into(),
+                ));
+            }
+            if self.mode() == &BatchMode::Independent
+                && crate::validation_fee::active_policy(state_transaction)
+                    .map_err(|e| Error::InvariantViolation(e.to_string().into()))?
+                    .is_some_and(|policy| {
+                        self.entries()
+                            .iter()
+                            .any(|entry| entry.asset_definition() == &policy.ds_asset_id)
+                    })
+            {
+                return Err(Error::InvariantViolation(
+                    "governed SBD payment batches require atomic settlement".into(),
                 ));
             }
             let mut leg_ids = BTreeSet::new();
@@ -8588,15 +8654,30 @@ pub mod query {
                 }
                 AssetQueryPlan::Full => Box::new(world.assets_iter().map(entry_to_asset)),
             };
-            let iter: Box<dyn Iterator<Item = Asset> + '_> = Box::new(iter.filter(move |asset| {
-                if !predicate_view.matches(world, asset) {
-                    return false;
-                }
-                if let Some(predicate) = predicate_json.as_ref() {
-                    return predicate_matches_asset(world, predicate, asset);
-                }
-                filter.applies(asset)
-            }));
+            let assets = iter
+                .map(|mut asset| {
+                    if let Some(value) = crate::retail_fee::projected_balance(
+                        world,
+                        &asset.id,
+                        state_ro.query_ledger_time_ms(),
+                    )
+                    .map_err(Error::Conversion)?
+                    {
+                        asset.value = value;
+                    }
+                    Ok(asset)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let iter: Box<dyn Iterator<Item = Asset> + '_> =
+                Box::new(assets.into_iter().filter(move |asset| {
+                    if !predicate_view.matches(world, asset) {
+                        return false;
+                    }
+                    if let Some(predicate) = predicate_json.as_ref() {
+                        return predicate_matches_asset(world, predicate, asset);
+                    }
+                    filter.applies(asset)
+                }));
             Ok(iter)
         }
     }
@@ -8619,23 +8700,46 @@ pub mod query {
             let predicate_json = filter.json_payload().and_then(
                 iroha_data_model::query::json::predicate_json_candidate_plan_for_execution,
             );
-            Ok(world
+            let assets = world
                 .assets_in_account_iter(&account_id)
-                .collect::<Vec<_>>()
-                .into_iter()
                 .map(entry_to_asset)
-                .filter(move |asset| {
-                    predicate_json.as_ref().map_or_else(
-                        || filter.applies(asset),
-                        |predicate| predicate_matches_asset(world, predicate, asset),
+                .map(|mut asset| {
+                    if let Some(value) = crate::retail_fee::projected_balance(
+                        world,
+                        &asset.id,
+                        state_ro.query_ledger_time_ms(),
                     )
-                }))
+                    .map_err(|message| Error::Conversion(message))?
+                    {
+                        asset.value = value;
+                    }
+                    Ok(asset)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            Ok(assets.into_iter().filter(move |asset| {
+                predicate_json.as_ref().map_or_else(
+                    || filter.applies(asset),
+                    |predicate| predicate_matches_asset(world, predicate, asset),
+                )
+            }))
         }
     }
     impl ValidSingularQuery for FindAssetById {
         #[metrics(+"find_asset_by_id")]
         fn execute(&self, state_ro: &impl StateReadOnly) -> Result<Asset, Error> {
             let entry = state_ro.world().asset(self.asset_id())?;
+            if let Some(value) = crate::retail_fee::projected_balance(
+                state_ro.world(),
+                entry.id(),
+                state_ro.query_ledger_time_ms(),
+            )
+            .map_err(|message| Error::Conversion(message))?
+            {
+                return Ok(Asset {
+                    id: entry.id().clone(),
+                    value,
+                });
+            }
             crate::smartcontracts::isi::query::own_singular_query_struct::<Asset, 2>(
                 [entry.id(), entry.value().as_ref()],
                 || Asset {

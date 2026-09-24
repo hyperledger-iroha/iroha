@@ -10112,6 +10112,10 @@
         ],
         "type": "object"
       },
+      "FeeEvidenceRecordProofV1": {
+        "description": "Canonical native FeeEvidenceRecordProofV1; independently verify the exact block header, network checkpoint, finality and inclusion witness before treating this as evidence.",
+        "type": "object"
+      },
       "FeePaymentIntent": {
         "oneOf": [
           {
@@ -15411,54 +15415,32 @@
         "type": "object"
       },
       "GovernanceParliamentProposalPayloadValidationFeeChargingModeV1": {
-        "description": "Closed first-release validation-fee charging mode.",
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "charging_mode": {
-                "const": "DISABLED",
-                "type": "string"
-              },
-              "value": {
-                "type": "null"
-              }
-            },
-            "required": [
-              "charging_mode",
-              "value"
-            ],
-            "type": "object"
+        "additionalProperties": false,
+        "description": "",
+        "properties": {
+          "charging_mode": {
+            "const": "RETAIL_MONTHLY_ALLOWANCE",
+            "type": "string"
           },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "charging_mode": {
-                "const": "PER_QUALIFYING_TRANSFER_INSTRUCTION",
-                "type": "string"
-              },
-              "value": {
-                "type": "null"
-              }
-            },
-            "required": [
-              "charging_mode",
-              "value"
-            ],
-            "type": "object"
+          "value": {
+            "type": "null"
           }
-        ]
+        },
+        "required": [
+          "charging_mode",
+          "value"
+        ],
+        "type": "object"
       },
       "GovernanceParliamentProposalPayloadValidationFeePayoutBindingV1": {
         "additionalProperties": false,
-        "description": "Exact typed contract and six-transfer plan authorized for the validation-fee treasury payout.",
+        "description": "Parliament-governed exact three-leg SBD/XOR conversion into protected validator reward custody. Provider quorum is three of five. No fixed payout recipients.",
         "properties": {
-          "batch_ds": {
-            "const": "10",
-            "type": "string"
-          },
           "code_hash": {
-            "$ref": "#/components/schemas/GovernanceParliamentFixedBytes32V1"
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-F]{64}$",
+            "type": "string"
           },
           "contract_address": {
             "description": "Canonical public contract address. Runtime admission verifies the full address grammar and canonical rendering.",
@@ -15475,28 +15457,82 @@
             "const": "autonomous_validation_fee_tick",
             "type": "string"
           },
-          "max_xor_out": {
-            "const": "100",
+          "max_sbd_per_attempt_minor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_sbd_per_day_minor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_slippage_bps": {
+            "maximum": 9999,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_source_age_ms": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_interval_ms": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_reward_claim_xor_minor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pool_code_hash": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-F]{64}$",
             "type": "string"
           },
-          "min_xor_out": {
-            "const": "4",
+          "pool_contract_address": {
+            "description": "Canonical public contract address. Runtime admission verifies the full address grammar and canonical rendering.",
+            "minLength": 1,
             "type": "string"
           },
           "pool_vault_account_id": {
             "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
           },
-          "recipients": {
+          "reference_feed_config_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "reference_feed_id": {
+            "description": "Native FeedId tuple wrapper.",
             "items": {
-              "$ref": "#/components/schemas/GovernanceParliamentProposalPayloadValidationFeePayoutRecipientV1"
+              "minLength": 1,
+              "type": "string"
             },
-            "maxItems": 4,
-            "minItems": 4,
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          },
+          "reference_provider_accounts": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+            },
+            "maxItems": 5,
+            "minItems": 5,
             "type": "array",
             "uniqueItems": true
           },
+          "reward_pool_account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
           "treasury_account_id": {
             "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "validator_lane_id": {
+            "minimum": 0,
+            "type": "integer"
           },
           "xor_asset_id": {
             "description": "Canonical AssetDefinitionId. Runtime admission verifies and re-renders the complete identifier.",
@@ -15513,10 +15549,19 @@
           "ds_asset_id",
           "xor_asset_id",
           "pool_vault_account_id",
-          "batch_ds",
-          "min_xor_out",
-          "max_xor_out",
-          "recipients"
+          "pool_contract_address",
+          "pool_code_hash",
+          "reward_pool_account_id",
+          "reference_feed_id",
+          "reference_feed_config_version",
+          "reference_provider_accounts",
+          "max_sbd_per_attempt_minor",
+          "max_sbd_per_day_minor",
+          "min_interval_ms",
+          "max_source_age_ms",
+          "max_slippage_bps",
+          "validator_lane_id",
+          "min_reward_claim_xor_minor"
         ],
         "type": "object"
       },
@@ -15536,36 +15581,9 @@
         ],
         "type": "object"
       },
-      "GovernanceParliamentProposalPayloadValidationFeePayoutRecipientV1": {
-        "additionalProperties": false,
-        "properties": {
-          "account_id": {
-            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
-          },
-          "share": {
-            "const": "0.25",
-            "type": "string"
-          }
-        },
-        "required": [
-          "account_id",
-          "share"
-        ],
-        "type": "object"
-      },
       "GovernanceParliamentProposalPayloadValidationFeePolicyProposalV1": {
         "additionalProperties": false,
         "properties": {
-          "payout_lifecycle_proposal_id": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/GovernanceParliamentFixedBytes32V1"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "policy": {
             "$ref": "#/components/schemas/GovernanceParliamentProposalPayloadValidationFeePolicyV1"
           },
@@ -15575,14 +15593,13 @@
         },
         "required": [
           "proposal_operator",
-          "policy",
-          "payout_lifecycle_proposal_id"
+          "policy"
         ],
         "type": "object"
       },
       "GovernanceParliamentProposalPayloadValidationFeePolicyV1": {
         "additionalProperties": false,
-        "description": "Complete exact-network validation-fee policy payload.",
+        "description": "Complete first-release Parliament fee policy. Only the Honiara month boundary effective_from_ms controls price activation, after at least thirty calendar days public notice; finalized availability derives from enactment. No caller-supplied activation height or disable mode.",
         "properties": {
           "charging_mode": {
             "$ref": "#/components/schemas/GovernanceParliamentProposalPayloadValidationFeeChargingModeV1"
@@ -15598,8 +15615,10 @@
             "format": "uint8",
             "type": "integer"
           },
-          "effective_from_height": {
-            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          "effective_from_ms": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
           },
           "exemption_classes": {
             "items": {
@@ -15607,28 +15626,22 @@
               "type": "string"
             },
             "maxItems": 1,
+            "minItems": 1,
             "type": "array",
             "uniqueItems": true
           },
-          "expires_after_height": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "fee": {
-            "enum": [
-              "0",
-              "0.1"
-            ],
+            "description": "Positive institutional per-payment rate, exactly representable in SBD cents.",
+            "pattern": "^(?:0\\.(?:[1-9][0-9]?|0[1-9])|[1-9][0-9]*(?:\\.[0-9]{1,2})?)$",
             "type": "string"
           },
           "network_id": {
             "$ref": "#/components/schemas/NetworkId"
+          },
+          "notice_published_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "policy_version": {
             "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1"
@@ -15636,12 +15649,21 @@
           "previous_policy_hash": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GovernanceParliamentFixedBytes32V1"
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9A-F]{64}$",
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ]
+          },
+          "retail_schedule": {
+            "$ref": "#/components/schemas/RetailFeeScheduleV1"
+          },
+          "reward_custody": {
+            "$ref": "#/components/schemas/ValidationFeeRewardCustodyV1"
           },
           "schema_version": {
             "const": 1,
@@ -15650,32 +15672,23 @@
           },
           "treasury_account_id": {
             "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
-          },
-          "treasury_payout_binding": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/GovernanceParliamentProposalPayloadValidationFeePayoutBindingV1"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "required": [
-          "schema_version",
+          "charging_mode",
+          "ds_asset_id",
+          "ds_scale",
+          "exemption_classes",
+          "fee",
           "network_id",
           "policy_version",
           "previous_policy_hash",
-          "ds_asset_id",
-          "ds_scale",
-          "fee",
+          "schema_version",
           "treasury_account_id",
-          "charging_mode",
-          "effective_from_height",
-          "expires_after_height",
-          "exemption_classes",
-          "treasury_payout_binding"
+          "reward_custody",
+          "effective_from_ms",
+          "notice_published_at_ms",
+          "retail_schedule"
         ],
         "type": "object"
       },
@@ -21837,40 +21850,9 @@
               "signer_account_id": {
                 "type": "string"
               },
-              "validation_fee_hijiri_fee_quote_hash": {
-                "description": "Optional lowercase 32-byte composite Hijiri fee-quote hash. It is accepted only with the validation-fee policy version/hash pair and binds the global policy plus the execution account's risk-record presence and value.",
-                "maxLength": 64,
-                "minLength": 64,
-                "pattern": "^[0-9a-f]{64}$",
-                "type": "string"
-              },
-              "validation_fee_instruction_index": {
-                "description": "Optional unsigned 64-bit instruction index encoded as a canonical decimal string. It is accepted only with the validation-fee policy version/hash pair.",
-                "maxLength": 20,
-                "minLength": 1,
-                "pattern": "^(?:0|[1-9][0-9]*)$",
-                "type": "string"
-              },
-              "validation_fee_policy_hash": {
-                "description": "Optional lowercase 32-byte validation-fee policy hash. It must be provided together with validation_fee_policy_version.",
-                "maxLength": 64,
-                "minLength": 64,
-                "pattern": "^[0-9a-f]{64}$",
-                "type": "string"
-              },
-              "validation_fee_policy_version": {
-                "description": "Optional unsigned 64-bit validation-fee policy version encoded as a canonical decimal string. It must be provided together with validation_fee_policy_hash.",
-                "maxLength": 20,
-                "minLength": 1,
-                "pattern": "^(?:0|[1-9][0-9]*)$",
-                "type": "string"
-              },
-              "validation_fee_transfer_entry_index": {
-                "description": "Optional unsigned 64-bit transfer-entry index encoded as a canonical decimal string. It requires validation_fee_instruction_index and the validation-fee policy version/hash pair.",
-                "maxLength": 20,
-                "minLength": 1,
-                "pattern": "^(?:0|[1-9][0-9]*)$",
-                "type": "string"
+              "validation_fee_assessment": {
+                "$ref": "#/components/schemas/RetailFeeAssessmentV1",
+                "description": "Optional reviewed assessment retained inside the signed multisig proposal and revalidated at execution. Consensus debits the exact charge; no explicit fee-transfer instruction."
               }
             },
             "required": [
@@ -32469,16 +32451,16 @@
             "format": "uint64",
             "type": "integer"
           },
-          "processed_through_epoch": {
-            "description": "Last reward epoch processed for this lane and recipient; null includes epoch zero.",
+          "latest_unprocessed_epoch": {
+            "description": "Latest unprocessed reward epoch for this exact asset included in amount; null when the obligation contains only retained dust.",
             "format": "uint64",
             "type": [
               "integer",
               "null"
             ]
           },
-          "latest_unprocessed_epoch": {
-            "description": "Latest unprocessed reward epoch for this exact asset included in amount; null when the obligation contains only retained dust.",
+          "processed_through_epoch": {
+            "description": "Last reward epoch processed for this lane and recipient; null includes epoch zero.",
             "format": "uint64",
             "type": [
               "integer",
@@ -33925,6 +33907,755 @@
         "required": [
           "canonical_name",
           "dataspace_id"
+        ],
+        "type": "object"
+      },
+      "RetailFeeAccountStateV1": {
+        "additionalProperties": false,
+        "description": "",
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "active_from_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "active_time_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "balance_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "balance_time_minor_ms": {
+            "description": "Exact unsigned 128-bit minor-unit millisecond integral; clients must preserve integer precision.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "billing_month_end_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "billing_month_start_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "closed_at_ms": {
+            "oneOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enrolled_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_accrual_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_maintenance": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RetailMaintenanceReceiptV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payments_used": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account_id",
+          "billing_month_start_ms",
+          "billing_month_end_ms",
+          "active_from_ms",
+          "last_accrual_ms",
+          "balance_time_minor_ms",
+          "active_time_ms",
+          "balance_minor",
+          "payments_used",
+          "enrolled_at_ms",
+          "closed_at_ms",
+          "last_maintenance"
+        ],
+        "type": "object"
+      },
+      "RetailFeeAssessmentV1": {
+        "additionalProperties": false,
+        "description": "Complete reviewed assessment signed in validation_fee_assessment metadata; zero is explicit. A stale assessment cannot authorize a higher charge. Hashes use uppercase hex native JSON.",
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "billing_month_start_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fee_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "intent_hash": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-F]{64}$",
+            "type": "string"
+          },
+          "payments_used_before": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "qualifying_payments": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retail_enrolled": {
+            "type": "boolean"
+          },
+          "state_commitment": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-F]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "retail_enrolled",
+          "billing_month_start_ms",
+          "policy_revision",
+          "payments_used_before",
+          "qualifying_payments",
+          "fee_minor",
+          "state_commitment",
+          "intent_hash",
+          "expires_at_ms"
+        ],
+        "type": "object"
+      },
+      "RetailFeeCurrentHeadProofV1": {
+        "description": "Native proof of the current protected wallet head under the cumulative account-head root in finalized D8 evidence. Validate its exact snapshot height and sparse path against the independently authenticated ordinary-write root; no unrelated wallet records are exposed.",
+        "type": "object"
+      },
+      "RetailFeeCurrentHeadResponseV1": {
+        "additionalProperties": false,
+        "description": "Exact current head and finalized block. Independently authenticate the returned network/checkpoint through trusted Core finality before deriving a cursor.",
+        "properties": {
+          "finality_proof": {
+            "$ref": "#/components/schemas/BridgeFinalityProof"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/RetailFeeCurrentHeadProofV1"
+          }
+        },
+        "required": [
+          "proof",
+          "finality_proof"
+        ],
+        "type": "object"
+      },
+      "RetailFeePaymentLegV1": {
+        "additionalProperties": false,
+        "description": "",
+        "properties": {
+          "amount_minor_units": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "destination_account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          }
+        },
+        "required": [
+          "destination_account_id",
+          "amount_minor_units"
+        ],
+        "type": "object"
+      },
+      "RetailFeeQuoteRequestV1": {
+        "additionalProperties": false,
+        "description": "Canonical ordered payment intent. Counters and retail enrollment come exclusively from ledger state.",
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "asset_definition_id": {
+            "description": "Canonical AssetDefinitionId. Runtime admission verifies and re-renders the complete identifier.",
+            "minLength": 1,
+            "pattern": "^[^\\s\\u0000-\\u001F\\u007F-\\u009F]+$",
+            "type": "string"
+          },
+          "transfers": {
+            "items": {
+              "$ref": "#/components/schemas/RetailFeePaymentLegV1"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "account_id",
+          "asset_definition_id",
+          "transfers"
+        ],
+        "type": "object"
+      },
+      "RetailFeeQuoteResponseV1": {
+        "additionalProperties": false,
+        "description": "Evaluated finalized-state quote, revalidated atomically by consensus. This projection is not an independently verified finality proof.",
+        "properties": {
+          "assessment": {
+            "$ref": "#/components/schemas/RetailFeeAssessmentV1"
+          },
+          "ledger_finalised_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_hash_hex": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RetailFeeQuoteRequestV1"
+          }
+        },
+        "required": [
+          "request",
+          "assessment",
+          "policy_hash_hex",
+          "ledger_finalised_height"
+        ],
+        "type": "object"
+      },
+      "RetailFeeReceiptCursorV1": {
+        "additionalProperties": false,
+        "description": "Authenticated descending frontier derived from a verified current head or preceding verified page. Zero sequence and null hash mean complete history.",
+        "properties": {
+          "next_receipt_hash": {
+            "oneOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9A-F]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_sequence": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallet_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          }
+        },
+        "required": [
+          "wallet_id",
+          "next_sequence",
+          "next_receipt_hash"
+        ],
+        "type": "object"
+      },
+      "RetailFeeReceiptHeadV1": {
+        "additionalProperties": false,
+        "description": "Protected original wallet identity and current canonical account; sequence/hash survive recovery. A zero sequence has a null last hash.",
+        "properties": {
+          "current_account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "last_receipt_hash": {
+            "oneOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9A-F]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sequence": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at_height": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallet_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          }
+        },
+        "required": [
+          "wallet_id",
+          "current_account_id",
+          "sequence",
+          "last_receipt_hash",
+          "updated_at_height"
+        ],
+        "type": "object"
+      },
+      "RetailFeeReceiptPageV1": {
+        "additionalProperties": false,
+        "description": "Only this wallet's receipts, in strict descending sequence. Native verification checks every full receipt hash against the trusted frontier and rejects omission or substitution.",
+        "properties": {
+          "receipts": {
+            "items": {
+              "$ref": "#/components/schemas/RetailFeeReceiptV1"
+            },
+            "maxItems": 100,
+            "type": "array"
+          }
+        },
+        "required": [
+          "receipts"
+        ],
+        "type": "object"
+      },
+      "RetailFeeReceiptV1": {
+        "additionalProperties": false,
+        "description": "",
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "assessment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RetailFeeAssessmentV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "billing_month_start_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "collected_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effective_at_ms": {
+            "oneOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "MAINTENANCE",
+                  "PAYMENT"
+                ],
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          "payment_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_hash": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-F]{64}$",
+            "type": "string"
+          },
+          "policy_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "previous_receipt_hash": {
+            "oneOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9A-F]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt_id": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-F]{64}$",
+            "type": "string"
+          },
+          "recorded_at_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheduled_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sequence": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "source_transaction_hash": {
+            "oneOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9A-F]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "waived_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallet_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          }
+        },
+        "required": [
+          "account_id",
+          "assessment",
+          "billing_month_start_ms",
+          "collected_minor",
+          "effective_at_ms",
+          "kind",
+          "payment_count",
+          "policy_hash",
+          "policy_revision",
+          "receipt_id",
+          "recorded_at_height",
+          "scheduled_minor",
+          "source_transaction_hash",
+          "waived_minor",
+          "previous_receipt_hash",
+          "wallet_id",
+          "sequence"
+        ],
+        "type": "object"
+      },
+      "RetailFeeReceiptsResponseV1": {
+        "additionalProperties": false,
+        "description": "Immutable receipts with one aligned native membership proof each and exact finalized block proofs. Caller must independently verify the trusted checkpoint and every proof.",
+        "properties": {
+          "assurance": {
+            "type": "string"
+          },
+          "finality_proofs": {
+            "items": {
+              "$ref": "#/components/schemas/BridgeFinalityProof"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "ledger_finalised_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_receipt_id": {
+            "oneOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt_proofs": {
+            "items": {
+              "$ref": "#/components/schemas/FeeEvidenceRecordProofV1"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "receipts": {
+            "items": {
+              "$ref": "#/components/schemas/RetailFeeReceiptV1"
+            },
+            "maxItems": 100,
+            "type": "array"
+          }
+        },
+        "required": [
+          "receipts",
+          "receipt_proofs",
+          "finality_proofs",
+          "ledger_finalised_height",
+          "next_receipt_id",
+          "assurance"
+        ],
+        "type": "object"
+      },
+      "RetailFeeScheduleV1": {
+        "additionalProperties": false,
+        "description": "Parliament-controlled SBD-cent rates. Maintenance thresholds strictly increase from zero; monthly rates are positive and nondecreasing.",
+        "properties": {
+          "included_payments": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maintenance_tiers": {
+            "items": {
+              "$ref": "#/components/schemas/RetailMaintenanceTierV1"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "overage_minor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "included_payments",
+          "overage_minor",
+          "maintenance_tiers"
+        ],
+        "type": "object"
+      },
+      "RetailFeeStatementRequestV1": {
+        "additionalProperties": false,
+        "description": "Signed private receipt history request. The cursor comes from a verified current head or previously verified receipt page.",
+        "properties": {
+          "cursor": {
+            "$ref": "#/components/schemas/RetailFeeReceiptCursorV1"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cursor",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "RetailFeeStatementResponseV1": {
+        "additionalProperties": false,
+        "description": "Verify page against the independently retained cursor and recompute next_cursor. Paging to zero or a previously retained verified frontier proves completeness despite dormant periods.",
+        "properties": {
+          "cursor": {
+            "$ref": "#/components/schemas/RetailFeeReceiptCursorV1"
+          },
+          "next_cursor": {
+            "$ref": "#/components/schemas/RetailFeeReceiptCursorV1"
+          },
+          "page": {
+            "$ref": "#/components/schemas/RetailFeeReceiptPageV1"
+          }
+        },
+        "required": [
+          "cursor",
+          "page",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "RetailFeeStatusResponseV1": {
+        "additionalProperties": false,
+        "description": "Logically settled wallet status. estimated_maintenance_minor is the current full-month rate estimate; actual collection is prorated and available-funds-only.",
+        "properties": {
+          "account_state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RetailFeeAccountStateV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "estimated_maintenance_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forthcoming_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentProposalPayloadValidationFeePolicyV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "institutional_fee_minor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ledger_finalised_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_hash_hex": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "retail_schedule": {
+            "$ref": "#/components/schemas/RetailFeeScheduleV1"
+          }
+        },
+        "required": [
+          "account_state",
+          "policy_hash_hex",
+          "ledger_finalised_height",
+          "institutional_fee_minor",
+          "retail_schedule",
+          "estimated_maintenance_minor",
+          "forthcoming_policy"
+        ],
+        "type": "object"
+      },
+      "RetailMaintenanceReceiptV1": {
+        "additionalProperties": false,
+        "description": "",
+        "properties": {
+          "billing_month_start_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "collected_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effective_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheduled_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waived_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "billing_month_start_ms",
+          "policy_revision",
+          "scheduled_minor",
+          "collected_minor",
+          "waived_minor",
+          "effective_at_ms"
+        ],
+        "type": "object"
+      },
+      "RetailMaintenanceTierV1": {
+        "additionalProperties": false,
+        "description": "",
+        "properties": {
+          "minimum_average_balance_minor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "monthly_fee_minor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "minimum_average_balance_minor",
+          "monthly_fee_minor"
         ],
         "type": "object"
       },
@@ -52112,216 +52843,6 @@
         "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]|1844674407370955161[0-4]|18446744073709551615)$",
         "type": "string"
       },
-      "ValidationFeeHijiriQuoteRequestV1": {
-        "additionalProperties": false,
-        "description": "Canonical native-Norito request for one same-snapshot Hijiri validation-fee quote.",
-        "properties": {
-          "accountId": {
-            "$ref": "#/components/schemas/CanonicalAccountId",
-            "description": "Canonical universal account whose effective Hijiri risk is priced. It must exactly equal the authenticated canonical-account principal or name a live multisig controller for which that principal is a direct signatory."
-          },
-          "qualifyingTransferCount": {
-            "description": "Nonzero number of qualifying validation-fee transfers to aggregate before applying one ceiling operation.",
-            "format": "uint32",
-            "maximum": 100000,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "version": {
-            "const": 1,
-            "format": "uint16",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "version",
-          "accountId",
-          "qualifyingTransferCount"
-        ],
-        "type": "object",
-        "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.hijiri_quote.request"
-      },
-      "ValidationFeeHijiriQuoteResponseV1": {
-        "additionalProperties": false,
-        "description": "Evaluated-only Hijiri validation-fee quote derived from one committed-state snapshot. This response is not independently witness-verified.",
-        "properties": {
-          "accountId": {
-            "$ref": "#/components/schemas/CanonicalAccountId",
-            "description": "Echoed canonical universal account."
-          },
-          "accountRiskDigest": {
-            "description": "Lowercase digest of the explicit account-risk record, or null when the global default was used. Present if and only if accountRiskRevision is present.",
-            "oneOf": [
-              {
-                "maxLength": 64,
-                "minLength": 64,
-                "pattern": "^[0-9a-f]{64}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "accountRiskRevision": {
-            "description": "Positive revision of the explicit account-risk record, or null when the global default was used. Present if and only if accountRiskDigest is present.",
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "activePolicyHash": {
-            "description": "Canonical lowercase hash of the validation-fee policy active at quotedExecutionHeight.",
-            "maxLength": 64,
-            "minLength": 64,
-            "pattern": "^[0-9a-f]{64}$",
-            "type": "string"
-          },
-          "activePolicyVersion": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Positive version of the validation-fee policy active at quotedExecutionHeight."
-          },
-          "adjustedPerTransferFeeMinorUnits": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Informational one-transfer fee after one ceiling operation. Do not multiply this rounded value to derive an aggregate fee."
-          },
-          "aggregateAdjustedFeeMinorUnits": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Exact aggregate fee after applying feeMultiplierQ16 and rounding upward once."
-          },
-          "aggregateBaseFeeMinorUnits": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Exact checked product of basePerTransferFeeMinorUnits and qualifyingTransferCount."
-          },
-          "assurance": {
-            "const": "EVALUATED_PROJECTION_NOT_INDEPENDENTLY_WITNESS_VERIFIED",
-            "description": "Honest assurance label for a live evaluation without an independent witness over both policy inputs.",
-            "type": "string"
-          },
-          "basePerTransferFeeMinorUnits": {
-            "const": "10",
-            "description": "Protected V1 base fee for one qualifying transfer, in fee-asset minor units.",
-            "type": "string"
-          },
-          "defaultAccountRiskQ16": {
-            "description": "Global default account risk as an exact raw Q16.16 integer in the inclusive range zero through one.",
-            "format": "uint32",
-            "maximum": 65536,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "effectiveAccountRiskQ16": {
-            "description": "Effective account risk as an exact raw Q16.16 integer in the inclusive range zero through one.",
-            "format": "uint32",
-            "maximum": 65536,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "evaluatedStateHeight": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Committed ledger tip read for every input in this same-snapshot evaluation."
-          },
-          "feeAssetDefinitionId": {
-            "description": "Canonical asset definition charged by the active validation-fee policy.",
-            "minLength": 1,
-            "type": "string"
-          },
-          "feeMultiplierQ16": {
-            "description": "Applied multiplier as an exact raw Q16.16 integer. Hijiri V1 never discounts the base fee.",
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 65536,
-            "type": "integer"
-          },
-          "feeScale": {
-            "const": 2,
-            "description": "Protected V1 fee-asset decimal scale.",
-            "format": "uint8",
-            "type": "integer"
-          },
-          "hijiriFeeQuoteHash": {
-            "description": "Lowercase composite hash binding the global Hijiri policy, account identity, and explicit account-risk presence or value.",
-            "maxLength": 64,
-            "minLength": 64,
-            "pattern": "^[0-9a-f]{64}$",
-            "type": "string"
-          },
-          "hijiriParametersDigest": {
-            "description": "Domain-separated lowercase digest of the complete global Hijiri parameter.",
-            "maxLength": 64,
-            "minLength": 64,
-            "pattern": "^[0-9a-f]{64}$",
-            "type": "string"
-          },
-          "hijiriParametersRevision": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Positive revision of the active global Hijiri parameter."
-          },
-          "hijiriParametersVersion": {
-            "const": 1,
-            "description": "Active global Hijiri parameter schema version.",
-            "format": "uint16",
-            "type": "integer"
-          },
-          "qualifyingTransferCount": {
-            "description": "Echoed number of qualifying transfers priced as one aggregate.",
-            "format": "uint32",
-            "maximum": 100000,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "quotedExecutionHeight": {
-            "$ref": "#/components/schemas/ValidationFeePositiveDecimalU64StringV1",
-            "description": "Checked successor of evaluatedStateHeight (committed tip + 1), used to select the policy scheduled for execution."
-          },
-          "schema": {
-            "const": "iroha.torii.v1.validation_fee.hijiri_quote.response",
-            "type": "string"
-          },
-          "treasuryAccountId": {
-            "$ref": "#/components/schemas/CanonicalAccountId",
-            "description": "Canonical treasury account that must receive the validation fee."
-          },
-          "version": {
-            "const": 1,
-            "format": "uint16",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "schema",
-          "version",
-          "assurance",
-          "evaluatedStateHeight",
-          "quotedExecutionHeight",
-          "accountId",
-          "activePolicyVersion",
-          "activePolicyHash",
-          "feeAssetDefinitionId",
-          "treasuryAccountId",
-          "feeScale",
-          "hijiriParametersVersion",
-          "hijiriParametersRevision",
-          "hijiriParametersDigest",
-          "defaultAccountRiskQ16",
-          "effectiveAccountRiskQ16",
-          "accountRiskRevision",
-          "accountRiskDigest",
-          "feeMultiplierQ16",
-          "hijiriFeeQuoteHash",
-          "basePerTransferFeeMinorUnits",
-          "adjustedPerTransferFeeMinorUnits",
-          "qualifyingTransferCount",
-          "aggregateBaseFeeMinorUnits",
-          "aggregateAdjustedFeeMinorUnits"
-        ],
-        "type": "object",
-        "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.hijiri_quote.response"
-      },
       "ValidationFeePositiveDecimalU64StringV1": {
         "allOf": [
           {
@@ -52382,23 +52903,12 @@
               "payload": {
                 "additionalProperties": false,
                 "properties": {
-                  "payout_lifecycle_proposal_id": {
-                    "oneOf": [
-                      {
-                        "$ref": "#/components/schemas/GovernanceParliamentFixedBytes32V1"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
                   "policy": {
                     "$ref": "#/components/schemas/JsonValue"
                   }
                 },
                 "required": [
-                  "policy",
-                  "payout_lifecycle_proposal_id"
+                  "policy"
                 ],
                 "type": "object"
               }
@@ -52596,6 +53106,48 @@
           "ExecutionFailed"
         ],
         "type": "string"
+      },
+      "ValidationFeeRewardCustodyV1": {
+        "additionalProperties": false,
+        "description": "Immutable validator treasury, reward custody and earning lane. Mutable conversion settings have independent Parliament authority.",
+        "properties": {
+          "contract_address": {
+            "description": "Canonical public contract address. Runtime admission verifies the full address grammar and canonical rendering.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "ds_asset_id": {
+            "description": "Canonical AssetDefinitionId. Runtime admission verifies and re-renders the complete identifier.",
+            "minLength": 1,
+            "pattern": "^[^\\s\\u0000-\\u001F\\u007F-\\u009F]+$",
+            "type": "string"
+          },
+          "reward_pool_account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "treasury_account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "validator_lane_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "xor_asset_id": {
+            "description": "Canonical AssetDefinitionId. Runtime admission verifies and re-renders the complete identifier.",
+            "minLength": 1,
+            "pattern": "^[^\\s\\u0000-\\u001F\\u007F-\\u009F]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract_address",
+          "treasury_account_id",
+          "ds_asset_id",
+          "xor_asset_id",
+          "reward_pool_account_id",
+          "validator_lane_id"
+        ],
+        "type": "object"
       },
       "VerifyingKeyId": {
         "additionalProperties": false,
@@ -61954,22 +62506,82 @@
             }
           },
           "400": {
-            "description": "Malformed request, partial detached envelope, reserved metadata, invalid signature, or retained payload mismatch."
+            "description": "Malformed request, partial detached envelope, reserved metadata, invalid signature, or retained payload mismatch.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Missing or invalid canonical account HTTP authentication."
+            "description": "Missing or invalid canonical account HTTP authentication.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Authenticated authority lacks the required permission."
+            "description": "Authenticated authority lacks the required permission.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "409": {
-            "description": "Contract lifecycle or certified admission conflict."
+            "description": "Contract lifecycle or certified admission conflict.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "429": {
-            "description": "Contract request rate limit exceeded."
+            "description": "Contract request rate limit exceeded.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "503": {
-            "description": "Durable certified admission is unavailable; no local enqueue or submitted success is asserted."
+            "description": "Durable certified admission is unavailable; no local enqueue or submitted success is asserted.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -114439,10 +115051,10 @@
         "x-iroha-tool-effect": "operator"
       }
     },
-    "/v1/validation-fee/hijiri/quote": {
-      "post": {
-        "description": "Evaluate the validation-fee base policy and Hijiri global/account-risk inputs from one committed-state snapshot for the checked successor execution height. The requested account must exactly equal the authenticated canonical-account principal or name a live multisig controller for which that principal is a direct signatory. Membership and the selected account-risk record are read from the same snapshot. The response echoes that account and the bounded transfer count, exposes the exact aggregate base and once-rounded adjusted fee, and carries the composite hash required by signed admission. This is an evaluated projection, not an independently witness-verified proof; later state changes can make it stale and admission will reject a mismatched binding.",
-        "operationId": "validationFeeHijiriQuote",
+    "/v1/validation-fee/accounts/{account_id}/receipts": {
+      "get": {
+        "description": "Read one finalized snapshot using mandatory canonical account authentication. The principal must be the wallet, a current direct multisig signatory, or the authorized issuer of the registered primary-alias domain. Issuer permission grants read access only. Immutable receipts with one aligned native membership proof each and exact finalized block proofs. Caller must independently verify the trusted checkpoint and every proof.",
+        "operationId": "validationFeeRetailReceipts",
         "parameters": [
           {
             "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
@@ -114488,36 +115100,48 @@
             "schema": {
               "type": "string"
             }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/x-norito": {
-              "schema": {
-                "description": "Canonical Norito encoding of `ValidationFeeHijiriQuoteRequestV1`.",
-                "format": "binary",
-                "type": "string",
-                "x-iroha-max-bytes": 4096,
-                "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.hijiri_quote.request"
-              }
+          },
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
             }
           },
-          "required": true
-        },
+          {
+            "in": "query",
+            "name": "after_receipt_id",
+            "required": false,
+            "schema": {
+              "maxLength": 64,
+              "minLength": 64,
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
-              "application/x-norito": {
+              "application/json": {
                 "schema": {
-                  "description": "Canonical Norito encoding of `ValidationFeeHijiriQuoteResponseV1`.",
-                  "format": "binary",
-                  "type": "string",
-                  "x-iroha-max-bytes": 65536,
-                  "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.hijiri_quote.response"
+                  "$ref": "#/components/schemas/RetailFeeReceiptsResponseV1"
                 }
               }
             },
-            "description": "One same-snapshot, evaluated-only quote for committed tip + 1.",
+            "description": "Authenticated finalized-state result; never cache.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -114552,7 +115176,7 @@
                 }
               }
             },
-            "description": "The Content-Type framing, native Norito body, request version, or qualifying transfer count is invalid.",
+            "description": "Malformed canonical account or request.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -114575,8 +115199,6 @@
                 "required": true,
                 "schema": {
                   "enum": [
-                    "request_content_type_invalid",
-                    "request_norito_invalid",
                     "validation_fee_request_invalid"
                   ],
                   "type": "string"
@@ -114644,7 +115266,7 @@
                 }
               }
             },
-            "description": "The authenticated canonical-account principal is neither the requested account nor a direct signatory of that live multisig controller.",
+            "description": "Principal is not the wallet, a direct signatory, or the registered primary-alias domain issuer.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -114667,7 +115289,7 @@
                 "required": true,
                 "schema": {
                   "enum": [
-                    "validation_fee_hijiri_quote_account_mismatch"
+                    "retail_fee_account_mismatch"
                   ],
                   "type": "string"
                 }
@@ -114689,7 +115311,7 @@
                 }
               }
             },
-            "description": "A validation-fee policy is unavailable or disabled at the quoted height, or global Hijiri parameters are absent.",
+            "description": "Active Parliament fee policy or valid quote is unavailable.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -114712,98 +115334,7 @@
                 "required": true,
                 "schema": {
                   "enum": [
-                    "validation_fee_hijiri_quote_unavailable"
-                  ],
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              },
-              "application/x-norito": {
-                "schema": {
-                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
-                  "format": "binary",
-                  "type": "string"
-                }
-              }
-            },
-            "description": "The native Norito body exceeds the configured body or decode-resource limit.",
-            "headers": {
-              "Cache-Control": {
-                "description": "Authenticated responses which must never be retained.",
-                "required": true,
-                "schema": {
-                  "const": "private, no-store",
-                  "type": "string"
-                }
-              },
-              "Vary": {
-                "description": "Canonical authentication headers selecting the private response.",
-                "required": true,
-                "schema": {
-                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
-                  "type": "string"
-                }
-              },
-              "x-iroha-reject-code": {
-                "description": "Stable request-size rejection code.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "request_payload_too_large"
-                  ],
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "415": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              },
-              "application/x-norito": {
-                "schema": {
-                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
-                  "format": "binary",
-                  "type": "string"
-                }
-              }
-            },
-            "description": "Content-Type is missing or is not one parameter-free application/x-norito value.",
-            "headers": {
-              "Cache-Control": {
-                "description": "Authenticated responses which must never be retained.",
-                "required": true,
-                "schema": {
-                  "const": "private, no-store",
-                  "type": "string"
-                }
-              },
-              "Vary": {
-                "description": "Canonical authentication headers selecting the private response.",
-                "required": true,
-                "schema": {
-                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
-                  "type": "string"
-                }
-              },
-              "x-iroha-reject-code": {
-                "description": "Stable native-Norito media rejection code.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "request_content_type_missing",
-                    "request_content_type_unsupported"
+                    "retail_fee_quote_unavailable"
                   ],
                   "type": "string"
                 }
@@ -114825,7 +115356,7 @@
                 }
               }
             },
-            "description": "The retained validation-fee or Hijiri state is malformed or inconsistent, or checked quote arithmetic cannot complete.",
+            "description": "Required finalized state or retained proof is unavailable.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -114867,7 +115398,7 @@
             "IrohaCanonicalWitness": []
           }
         ],
-        "summary": "Evaluate a Hijiri validation-fee quote.",
+        "summary": "Read immutable native retail validation-fee receipts.",
         "tags": [
           "Validation fee"
         ],
@@ -114903,12 +115434,1181 @@
             }
           ]
         },
-        "x-iroha-operation": "validation_fee.hijiri.quote",
+        "x-iroha-operation": "validation_fee.retail.receipts",
         "x-iroha-route-auth": {
           "admission": "authenticated_account",
           "authentication": "canonical_account_signature",
           "schemaVersion": 1,
-          "stableRouteId": "validation_fee.hijiri.quote"
+          "stableRouteId": "validation_fee.retail.receipts"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/validation-fee/accounts/{account_id}/statement": {
+      "post": {
+        "description": "Read a bounded private descending receipt page from an authenticated frontier. Maximum100 receipts and1MiB. A verified current cumulative head commits all historical receipt bytes, including across wallet recovery, so no continuously online polling or historical finality chain is required. Only the wallet, direct multisig signatory, or authorized issuer in its exact registered primary-alias domain can read.",
+        "operationId": "validationFeeRetailStatement",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetailFeeStatementRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetailFeeStatementResponseV1"
+                }
+              }
+            },
+            "description": "Authenticated finalized-state result; never cache.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Malformed canonical account or request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable request rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_request_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Principal is not the wallet, a direct signatory, or the registered primary-alias domain issuer.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Receipt page exceeds1MiB; use the same verified cursor and a smaller limit.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable quote-availability rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_statement_too_large"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Required finalized state or retained proof is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable state-consistency rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_state_inconsistent"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read a private wallet retail validation-fee statement page.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.retail.statement",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.retail.statement"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/validation-fee/accounts/{account_id}/statement/head": {
+      "get": {
+        "description": "Exact current head and finalized block. Independently authenticate the returned network/checkpoint through trusted Core finality before deriving a cursor.",
+        "operationId": "validationFeeRetailCurrentHead",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetailFeeCurrentHeadResponseV1"
+                }
+              }
+            },
+            "description": "Authenticated finalized-state result; never cache.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Malformed canonical account or request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable request rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_request_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Principal is not the wallet, a direct signatory, or the registered primary-alias domain issuer.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No receipt head has been committed for this account.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable quote-availability rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_head_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Active Parliament fee policy or valid quote is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable quote-availability rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_quote_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Required finalized state or retained proof is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable state-consistency rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_state_inconsistent"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read the current cumulative wallet retail validation-fee statement head.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.retail.statement_head",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.retail.statement_head"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/validation-fee/accounts/{account_id}/status": {
+      "get": {
+        "description": "Read one finalized snapshot using mandatory canonical account authentication. The principal must be the wallet, a current direct multisig signatory, or the authorized issuer of the registered primary-alias domain. Issuer permission grants read access only. Logically settled wallet status. estimated_maintenance_minor is the current full-month rate estimate; actual collection is prorated and available-funds-only.",
+        "operationId": "validationFeeRetailStatus",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetailFeeStatusResponseV1"
+                }
+              }
+            },
+            "description": "Authenticated finalized-state result; never cache.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Malformed canonical account or request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable request rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_request_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Principal is not the wallet, a direct signatory, or the registered primary-alias domain issuer.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Active Parliament fee policy or valid quote is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable quote-availability rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_quote_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Required finalized state or retained proof is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable state-consistency rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_state_inconsistent",
+                    "ledger_catch_up_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read a wallet's current monthly retail validation-fee status.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.retail.status",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.retail.status"
         },
         "x-iroha-tool-effect": "read"
       }
@@ -115308,7 +117008,7 @@
     },
     "/v1/validation-fee/proposals/draft": {
       "post": {
-        "description": "Accept exactly one canonical-request-signer-bound validation-fee policy or payout-lifecycle payload and return its native proposal kind, deterministic operator-bound fingerprint, and one canonical instruction for local signing. Plain voting is canonical; ZK mode is rejected.",
+        "description": "Prepare or read exact typed Parliament fee proposals. Proposal preparation does not authorize or enact policy. Finalized private-ballot certificates, published notice and calendar activation remain mandatory.",
         "operationId": "validationFeeProposalDraft",
         "parameters": [
           {
@@ -115631,6 +117331,380 @@
           "authentication": "canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "validation_fee.proposal.read"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/validation-fee/quote": {
+      "post": {
+        "description": "Read one finalized snapshot using mandatory canonical account authentication. The principal must be the wallet, a current direct multisig signatory, or the authorized issuer of the registered primary-alias domain. Issuer permission grants read access only. Evaluated finalized-state quote, revalidated atomically by consensus. This projection is not an independently verified finality proof.",
+        "operationId": "validationFeeRetailQuote",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetailFeeQuoteRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetailFeeQuoteResponseV1"
+                }
+              }
+            },
+            "description": "Authenticated finalized-state result; never cache.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Malformed canonical account or request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable request rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_request_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Principal is not the wallet, a direct signatory, or the registered primary-alias domain issuer.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Active Parliament fee policy or valid quote is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable quote-availability rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_quote_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Required finalized state or retained proof is unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable state-consistency rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_state_inconsistent",
+                    "ledger_catch_up_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Evaluate a native retail validation-fee quote.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.retail.quote",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.retail.quote"
         },
         "x-iroha-tool-effect": "read"
       }

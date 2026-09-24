@@ -245,7 +245,7 @@ const KAGEMUSHA_FINALITY_STAGING_DIR_NAME: &str = "kagemusha_v1_finality_staging
 const KAGEMUSHA_FINALITY_SIDECARS_DIR_NAME: &str = "kagemusha_v1_finality";
 const KAGEMUSHA_MINT_OUTBOX_DIR_NAME: &str = "kagemusha_v1_mint_outbox";
 const KAGEMUSHA_MINT_AUTHORITY_DIR_NAME: &str = "kagemusha_v1_mint_authority";
-const MAX_KAGEMUSHA_FINALITY_SIDECAR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_KAGEMUSHA_FINALITY_SIDECAR_BYTES: usize = 10 * 1024 * 1024;
 const MAX_KAGEMUSHA_MINT_OUTBOX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_KAGEMUSHA_MINT_AUTHORITY_CHECKPOINT_BYTES: usize = 64 * 1024;
 const MAX_KAGEMUSHA_FINALITY_DECODE_TOTAL_ELEMENTS: usize = 1_000_000;
@@ -16215,6 +16215,14 @@ impl Kura {
                 artifact.height,
                 commitment.ordinary_writes_root,
             )
+            || !staged.fee_evidence.verify(commitment.ordinary_writes_root)
+            || staged
+                .fee_evidence
+                .snapshot_witness
+                .commitment()
+                .map_err(Error::KagemushaFinalitySidecar)?
+                .evaluated_height
+                != staged.height
             || validation_fee_snapshot.evaluated_height != staged.height
             || !staged
                 .validation_fee_policy_witness
@@ -16257,6 +16265,7 @@ impl Kura {
                 post_state_root: sidecar.post_state_root,
                 lane_consensus_contexts_witness: sidecar.lane_consensus_contexts_witness.clone(),
                 validation_fee_policy_witness: sidecar.validation_fee_policy_witness.clone(),
+                fee_evidence: sidecar.fee_evidence.clone(),
                 parliament_timed_ovn_casting_witness: sidecar
                     .parliament_timed_ovn_casting_witness
                     .clone(),
@@ -16363,6 +16372,9 @@ impl Kura {
         let (parliament_timed_ovn_casting_witness, casting_root) =
             crate::receiver_snapshot::parliament_timed_ovn_casting_witness_proof_v1(witness)
                 .map_err(Error::KagemushaFinalitySidecar)?;
+        let (fee_evidence, fee_evidence_root) =
+            crate::receiver_snapshot::fee_evidence_block_proof_v1(witness)
+                .map_err(Error::KagemushaFinalitySidecar)?;
         let (kagemusha_reserve_receipts, kagemusha_root) =
             crate::receiver_snapshot::kagemusha_reserve_receipt_witnesses_v1(witness)
                 .map_err(Error::KagemushaFinalitySidecar)?;
@@ -16370,6 +16382,13 @@ impl Kura {
             || lane_contexts_root != expected.ordinary_writes_root
             || lane_consensus_contexts_witness.carrier_height() != height
             || !lane_consensus_contexts_witness.verify_root(expected.ordinary_writes_root)
+            || fee_evidence_root != expected.ordinary_writes_root
+            || fee_evidence
+                .snapshot_witness
+                .commitment()
+                .map_err(Error::KagemushaFinalitySidecar)?
+                .evaluated_height
+                != height
             || casting_root != expected.ordinary_writes_root
             || kagemusha_root != expected.ordinary_writes_root
             || !validation_fee_policy_witness.verify(expected.ordinary_writes_root)
@@ -16414,6 +16433,7 @@ impl Kura {
             post_state_root: expected.post_state_root,
             lane_consensus_contexts_witness,
             validation_fee_policy_witness,
+            fee_evidence,
             parliament_timed_ovn_casting_witness,
             parliament_timed_ovn_casting_bindings: parliament_timed_ovn_casting_bindings.to_vec(),
             kagemusha_reserve_receipts,
@@ -16574,6 +16594,7 @@ impl Kura {
             finality_artifact_hash: receipt.artifact_hash,
             lane_consensus_contexts_witness: staged.lane_consensus_contexts_witness,
             validation_fee_policy_witness: staged.validation_fee_policy_witness,
+            fee_evidence: staged.fee_evidence,
             parliament_timed_ovn_casting_witness: staged.parliament_timed_ovn_casting_witness,
             parliament_timed_ovn_casting_bindings: staged.parliament_timed_ovn_casting_bindings,
             kagemusha_reserve_receipts: staged.kagemusha_reserve_receipts,
@@ -17105,6 +17126,88 @@ impl Kura {
         };
         Self::validate_kagemusha_finality_sidecar(&sidecar, &artifact)?;
         Ok(Some(sidecar.validation_fee_policy_witness))
+    }
+    /// Read the complete native fee accounting corpus bound to this exact finality artifact.
+    /// A missing sidecar after finality is an error, never a live-state fallback.
+    pub fn fee_evidence_block_proof_v1(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_data_model::fee_evidence::FeeEvidenceBlockProofV1>> {
+        let Some(artifact) = self.v2_finality_artifact(height)? else {
+            return Ok(None);
+        };
+        let _guard = self.sidecar_lock.lock();
+        let path = self.kagemusha_finality_sidecar_path(height);
+        let Some((sidecar, _)) = self.decode_kagemusha_finality_sidecar(&path)? else {
+            return Err(Error::KagemushaFinalitySidecar(
+                "finality artifact has no native fee evidence sidecar".into(),
+            ));
+        };
+        Self::validate_kagemusha_finality_sidecar(&sidecar, &artifact)?;
+        Ok(Some(sidecar.fee_evidence))
+    }
+    /// Export a complete bounded accounting window from immutable durable sidecars.
+    /// The caller must independently authenticate the opening and closing anchor.
+    pub fn fee_evidence_window_proof_v1(
+        &self,
+        anchor: &iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1,
+    ) -> Result<iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1> {
+        use iroha_data_model::fee_evidence::{
+            FeeEvidenceFinalizedBlockV1, FeeEvidenceWindowProofV1,
+        };
+        if anchor.opening_height == 0
+            || anchor.closing_height <= anchor.opening_height
+            || anchor.closing_height - anchor.opening_height >= 65_536
+        {
+            return Err(Error::KagemushaFinalitySidecar(
+                "invalid or unbounded native fee window".into(),
+            ));
+        }
+        let mut blocks = Vec::new();
+        for height in anchor.opening_height..=anchor.closing_height {
+            let (header, finality, _) = self
+                .v2_finality_artifact_with_merge_reference(height)?
+                .ok_or_else(|| {
+                    Error::KagemushaFinalitySidecar(
+                        "native fee window has a missing finality artifact".into(),
+                    )
+                })?;
+            let evidence = self.fee_evidence_block_proof_v1(height)?.ok_or_else(|| {
+                Error::KagemushaFinalitySidecar(
+                    "native fee window has missing accounting evidence".into(),
+                )
+            })?;
+            let policy_witness = self
+                .validation_fee_policy_witness_proof_v1(height)?
+                .ok_or_else(|| {
+                    Error::KagemushaFinalitySidecar(
+                        "native fee window has missing policy evidence".into(),
+                    )
+                })?;
+            let registry = evidence.registry().cloned();
+            blocks.push(FeeEvidenceFinalizedBlockV1 {
+                header,
+                finality,
+                evidence,
+                policy_witness,
+                registry,
+            });
+        }
+        let proof = FeeEvidenceWindowProofV1 { version: 1, blocks };
+        proof
+            .verify(anchor)
+            .map_err(Error::KagemushaFinalitySidecar)?;
+        Ok(proof)
+    }
+    /// Read one immutable fee receipt, allocation or claim with compact finality membership.
+    pub fn fee_evidence_record_proof_v1(
+        &self,
+        height: u64,
+        key: &iroha_model_base::state_path::StatePath,
+    ) -> Result<Option<iroha_data_model::fee_evidence::FeeEvidenceRecordProofV1>> {
+        Ok(self
+            .fee_evidence_block_proof_v1(height)?
+            .and_then(|block| block.record_proof(key)))
     }
     /// Return the finalized fixed-write Parliament timed-OVN casting snapshot proof.
     pub fn parliament_timed_ovn_casting_witness_proof_v1(

@@ -22,6 +22,11 @@ path = "src/bin/fastpq_fixture_capture.rs"
 required-features = ["dev-tools"]
 
 [[bin]]
+name = "validation_fee_rewards_evidence_verify"
+path = "src/bin/validation_fee_rewards_evidence_verify.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
 name = "pk2_bridge_finality_verify"
 path = "src/bin/pk2_bridge_finality_verify.rs"
 required-features = ["dev-tools"]

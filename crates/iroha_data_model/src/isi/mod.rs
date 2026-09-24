@@ -2664,14 +2664,20 @@ pub mod error {
 pub mod prelude {
     #[cfg(feature = "governance")]
     pub use super::governance::parliament::*;
+    pub use super::mint_burn::{Burn, BurnBox, Mint, MintBox};
+    pub use super::oracle::{
+        AggregateOracleFeed, OpenOracleDispute, ProposeOracleChange, RecordTwitterBinding,
+        RegisterOracleFeed, ResolveOracleDispute, RevokeTwitterBinding, RollbackOracleChange,
+        SubmitOracleObservation, VoteOracleChangeStage,
+    };
+    pub use super::register::{Register, RegisterBox, Unregister, UnregisterBox};
+    pub use super::transfer::{Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox};
+    pub use super::transparent::{
+        CustomInstruction, ExecuteTrigger, Grant, Log, RemoveKeyValue, Revoke, SetKeyValue,
+        SetParameter, Upgrade,
+    };
     pub use super::{
-        AggregateOracleFeed, Burn, BurnBox, CustomInstruction, ExecuteTrigger, Grant, GrantBox,
-        Instruction, InstructionBox, Log, Mint, MintBox, OpenOracleDispute, ProposeOracleChange,
-        RecordTwitterBinding, Register, RegisterBox, RegisterOracleFeed, RemoveKeyValue,
-        RemoveKeyValueBox, ResolveOracleDispute, Revoke, RevokeBox, RevokeTwitterBinding,
-        RollbackOracleChange, SetKeyValue, SetKeyValueBox, SetParameter, SubmitOracleObservation,
-        Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox, Unregister,
-        UnregisterBox, Upgrade, VoteOracleChangeStage,
+        GrantBox, Instruction, InstructionBox, RemoveKeyValueBox, RevokeBox, SetKeyValueBox,
         account_recovery::{
             ApproveAccountRecovery, CancelAccountRecovery, ClearAccountRecoveryPolicy,
             FinalizeAccountRecovery, ProposeAccountRecovery, ReplaceAccountController,

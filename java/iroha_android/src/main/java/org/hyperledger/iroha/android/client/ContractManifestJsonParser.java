@@ -1053,18 +1053,20 @@ public final class ContractManifestJsonParser {
     }
     if (!"AssetDefinitionView".equals(struct.name())
         || !struct.fields().equals(
-            Arrays.asList("id", "name", "description", "owned_by", "total_quantity", "metadata"))
+            Arrays.asList("id", "name", "description", "owned_by", "total_quantity", "numeric_scale", "metadata"))
         || !leafAt(nodes, start + 1, ContractManifest.ValueKindV1.ASSET_DEFINITION_ID)
         || !leafAt(nodes, start + 2, ContractManifest.ValueKindV1.STRING)
         || !nodeKindAt(nodes, start + 3, ContractManifest.ValueTypeNodeKindV1.OPTION)
         || !leafAt(nodes, start + 4, ContractManifest.ValueKindV1.STRING)
         || !leafAt(nodes, start + 5, ContractManifest.ValueKindV1.ACCOUNT_ID)
         || !leafAt(nodes, start + 6, ContractManifest.ValueKindV1.QUANTITY)
-        || !leafAt(nodes, start + 7, ContractManifest.ValueKindV1.JSON)
-        || !Integer.valueOf(start + 8).equals(subtreeEnd(nodes, start))) {
+        || !nodeKindAt(nodes, start + 7, ContractManifest.ValueTypeNodeKindV1.OPTION)
+        || !leafAt(nodes, start + 8, ContractManifest.ValueKindV1.INT)
+        || !leafAt(nodes, start + 9, ContractManifest.ValueKindV1.JSON)
+        || !Integer.valueOf(start + 10).equals(subtreeEnd(nodes, start))) {
       return null;
     }
-    return new CoreViewRange(start + 8);
+    return new CoreViewRange(start + 10);
   }
 
   private static CoreViewRange coreViewRange(

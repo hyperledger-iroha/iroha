@@ -238,15 +238,9 @@ public final class ParliamentApiV1Tests {
                   proposal(kind), 0));
       assertEquals(kind, objectValue(request.get("proposal")).get("kind"));
     }
-    assertEquals(10, ParliamentApiV1.PROPOSAL_KINDS.size());
+    assertEquals(8, ParliamentApiV1.PROPOSAL_KINDS.size());
 
-    final Map<String, Object> fullU64Policy = validProposal("ValidationFeePolicy");
-    final Map<String, Object> fullU64PolicyValue =
-        objectValue(objectValue(fullU64Policy.get("payload")).get("policy"));
-    fullU64PolicyValue.put("policy_version", "18446744073709551615");
-    fullU64PolicyValue.put("previous_policy_hash", repeatedNumbers(32, 1));
-    fullU64PolicyValue.put("effective_from_height", "18446744073709551615");
-    ParliamentApiV1.Proposal.fromJson(encode(fullU64Policy));
+
 
     for (final String kind :
         List.of(
@@ -1738,17 +1732,6 @@ public final class ParliamentApiV1Tests {
                               "route_id", "taira_bsc_xor",
                               "asset_key", "xor",
                               "revision", 1))));
-      case "ValidationFeePolicy" ->
-          payload =
-              map(
-                  "proposal_operator", account(1),
-                  "policy", disabledFeePolicy(),
-                  "payout_lifecycle_proposal_id", null);
-      case "ValidationFeePayoutLifecycle" ->
-          payload =
-              map(
-                  "proposal_operator", account(1),
-                  "payout_binding", payoutBinding());
       case "MusubiRegistryGovernance" ->
           payload =
               map(
@@ -1804,42 +1787,6 @@ public final class ParliamentApiV1Tests {
       default -> throw new AssertionError("unsupported fixture kind " + kind);
     }
     return map("kind", kind, "payload", payload);
-  }
-
-  private static Map<String, Object> disabledFeePolicy() {
-    return map(
-        "schema_version", 1,
-        "network_id", networkId(),
-        "policy_version", "1",
-        "previous_policy_hash", null,
-        "ds_asset_id", asset(1),
-        "ds_scale", 2,
-        "fee", "0",
-        "treasury_account_id", account(2),
-        "charging_mode", map("charging_mode", "DISABLED", "value", null),
-        "effective_from_height", "10",
-        "expires_after_height", null,
-        "exemption_classes", new ArrayList<Object>(),
-        "treasury_payout_binding", null);
-  }
-
-  private static Map<String, Object> payoutBinding() {
-    final List<Object> recipients = new ArrayList<>();
-    for (int seed = 4; seed <= 7; seed++) {
-      recipients.add(map("account_id", account(seed), "share", "0.25"));
-    }
-    return map(
-        "contract_address", CONTRACT_ADDRESS,
-        "code_hash", repeatedNumbers(32, 0x31),
-        "entrypoint", "autonomous_validation_fee_tick",
-        "treasury_account_id", account(2),
-        "ds_asset_id", asset(1),
-        "xor_asset_id", asset(2),
-        "pool_vault_account_id", account(3),
-        "batch_ds", "10",
-        "min_xor_out", "4",
-        "max_xor_out", "100",
-        "recipients", recipients);
   }
 
   private static Map<String, Object> inboundLane() {

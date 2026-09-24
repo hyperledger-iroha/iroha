@@ -20,13 +20,12 @@ const SUITES = Object.freeze([
   ["sorafsOrchestrator.parity", "registerSorafsOrchestratorParityTests"],
   ["sorafsPdpValidation", "registerSorafsPdpValidationTests"],
 ]);
-// The first nine entries are the existing ABI23 checker's exact Node inventory.
+// These entries are the ABI23 checker's exact current Node inventory.
 // A source contract control must keep this projection bound to that sole owner.
 const ABI_SYMBOLS = Object.freeze([
   "connectNoritoBridgeAbiVersion", "inspectSorafsOrderbookSubmissionForDiscriminantV1",
   "privateSettlementVerifyAuditApprovalResponseV1", "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
   "privateSettlementVerifyCommitteeProofResponseV1", "sorafsValidateAppealFinanceCancelAssetLockJson",
-  "validationFeeHijiriQuoteRequestV1", "validationFeeVerifyHijiriQuoteResponseV1",
   "verifySorafsOrderbookSubmissionReceiptV1",
 ]);
 const SORAFS_SYMBOLS = Object.freeze(["sorafsValidateFixtureBundleJson", "sorafsMultiFetchLocal",
@@ -99,6 +98,8 @@ function symbols(binding) {
   const retiredPrefix = "connect_norito_" + ["cash", "offline"].reverse().join("_") + "_";
   demand(names.length <= 1024 && names.every((name) => typeof name === "string"), "native symbol inventory differs");
   demand(names.every((name) => name !== "privateSettlementVerifyAuditorCapsuleResponseV1"
+    && name !== "validationFeeHijiriQuoteRequestV1"
+    && name !== "validationFeeVerifyHijiriQuoteResponseV1"
     && !name.startsWith(retiredPrefix)), "retired native export present");
   for (const name of [...ABI_SYMBOLS, ...SORAFS_SYMBOLS])
     demand(typeof Object.getOwnPropertyDescriptor(binding, name)?.value === "function", `missing native capability ${name}`);

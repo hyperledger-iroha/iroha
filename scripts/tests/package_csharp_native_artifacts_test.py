@@ -252,12 +252,6 @@ class CSharpNativePackageTests(unittest.TestCase):
         consumer = (
             REPO_ROOT / "ci/check_csharp_sdk_package_consumer.sh"
         ).read_text(encoding="utf-8")
-        hijiri_quote = (
-            REPO_ROOT
-            / "csharp/src/Hyperledger.Iroha.Sdk/Torii/"
-            "ToriiClient.ValidationFeeHijiriQuote.cs"
-        ).read_text(encoding="utf-8")
-
         reviewed_rows = (
             (
                 "ubuntu-24.04",
@@ -658,19 +652,6 @@ class CSharpNativePackageTests(unittest.TestCase):
         self.assertIn("BeforeTargets=\"GenerateNuspec\"", project)
         self.assertIn("$(IrohaNativePackageScript)&quot; verify-stage", project)
         self.assertIn("SoraFsReferenceValidators.IsAppealFinanceAvailable()", consumer)
-        self.assertIn(
-            "ValidationFeeHijiriQuoteNative.EncodeRequestV1(hijiriRequest)", consumer
-        )
-        self.assertIn(
-            "ValidationFeeHijiriQuoteNative.VerifyResponseV1(", consumer
-        )
-        self.assertIn("catch (InvalidDataException)", consumer)
-        self.assertIn("if (!OperatingSystem.IsWindows())", hijiri_quote)
-        self.assertIn("NativeEncodeRequestV1Unix(", hijiri_quote)
-        self.assertIn("NativeVerifyResponseV1Unix(", hijiri_quote)
-        self.assertIn("NativeEncodeRequestV1Windows(", hijiri_quote)
-        self.assertIn("NativeVerifyResponseV1Windows(", hijiri_quote)
-        self.assertIn("out uint outputLength);", hijiri_quote)
         self.assertIn("CSHARP_SDK_PACKAGE_CONSUMER_RUNTIME_IDENTIFIER", consumer)
 
 

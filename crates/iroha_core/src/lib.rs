@@ -150,6 +150,8 @@ pub mod queue;
 pub(crate) mod receiver_snapshot;
 /// Shared compiled validator identity and signed genesis input validation.
 pub mod release_identity;
+/// Native monthly retail fee accounting and read APIs.
+pub mod retail_fee;
 /// Retained P2P ownership through final gossip processing.
 pub mod retained_gossip;
 mod secure_file_metadata;
@@ -183,6 +185,8 @@ pub mod transport_admission;
 pub mod tx;
 /// Validation-fee admission enforcement.
 pub mod validation_fee;
+/// Protected conversion accounting and validator rewards.
+pub mod validation_fee_rewards;
 /// Zero-knowledge verification helpers (backend dispatch + envelope validation).
 pub mod zk;
 /// Native STARK/FRI verifier under `zk-stark` (`stark/fri/*`).
@@ -3255,3 +3259,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod retail_fee_tests;

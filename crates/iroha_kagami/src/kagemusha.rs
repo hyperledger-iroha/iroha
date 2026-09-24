@@ -49,7 +49,7 @@ const REQUIRED_PRIVACY_C_EXPORTS_V1: [&str; 5] = [
     "iroha_privacy_validate_exact12_fixture_bundle_v1",
     "iroha_privacy_free_buffer",
 ];
-const REQUIRED_C_JNI_SYMBOLS_V1: [&str; 63] = [
+const REQUIRED_C_JNI_SYMBOLS_V1: [&str; 64] = [
     "connect_norito_bridge_abi_version",
     "connect_norito_free",
     "connect_norito_kagemusha_v1_payment_request_validate",
@@ -82,8 +82,9 @@ const REQUIRED_C_JNI_SYMBOLS_V1: [&str; 63] = [
     "connect_norito_kagemusha_reserve_finality_hint_v1",
     "connect_norito_kagemusha_reserve_finality_verify_v1",
     "connect_norito_kagemusha_top_up_signed_request_validate_v1",
-    "connect_norito_validation_fee_hijiri_quote_request_v1",
-    "connect_norito_validation_fee_hijiri_quote_response_verify_v1",
+    "connect_norito_retail_fee_intent_hash_v1",
+    "connect_norito_retail_fee_assessment_marker_v1",
+    "connect_norito_retail_fee_assessment_decode_v1",
     "connect_norito_private_settlement_committee_proof_response_verify_v1",
     "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
     "connect_norito_private_settlement_audit_approval_response_verify_v1",

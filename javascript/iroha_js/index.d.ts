@@ -262,24 +262,6 @@ export interface AccountAddressDisplay {
   i105Warning: string;
 }
 
-/** Normalized admitted controller with frozen records and caller-owned key-byte copies. */
-export type AccountAddressControllerInfo =
-  | {
-      readonly tag: 0;
-      readonly curve: number;
-      readonly publicKey: Uint8Array;
-    }
-  | {
-      readonly tag: 1;
-      readonly version: number;
-      readonly threshold: number;
-      readonly members: ReadonlyArray<{
-        readonly curve: number;
-        readonly weight: number;
-        readonly publicKey: Uint8Array;
-      }>;
-    };
-
 export class AccountAddress {
   static fromAccount(options: {
     publicKey:
@@ -306,8 +288,6 @@ export class AccountAddress {
     input: string,
     expectedPrefix?: number | string | bigint,
   ): { address: AccountAddress; chainDiscriminant?: number };
-  /** Return a fresh controller snapshot; mutable key-byte copies never alias the account. */
-  controllerInfo(): AccountAddressControllerInfo;
   canonicalBytes(): Uint8Array;
   canonicalHex(): string;
   toI105(prefix?: number | string | bigint): string;
@@ -498,11 +478,8 @@ export interface MultisigProposeRequest extends MultisigAccountSelector {
   publicKeyHex?: string | null;
   signatureB64?: string | null;
   creationTimeMs?: number | string | bigint | null;
-  validationFeePolicyVersion?: number | string | bigint | null;
-  validationFeePolicyHash?: string | null;
-  validationFeeHijiriFeeQuoteHash?: string | null;
-  validationFeeInstructionIndex?: number | string | bigint | null;
-  validationFeeTransferEntryIndex?: number | string | bigint | null;
+  validation_fee_assessment?: RetailFeeAssessmentV1;
+  memo?: string | null;
   draftIntent?: LocalTransactionDraftIntent;
   draft_intent?: LocalTransactionDraftIntent;
   multisig_account_id?: string;
@@ -523,20 +500,17 @@ export interface MultisigProposePayload {
   public_key_hex?: string;
   signature_b64?: string;
   creation_time_ms?: number;
-  validation_fee_policy_version?: string;
-  validation_fee_policy_hash?: string;
-  validation_fee_hijiri_fee_quote_hash?: string;
-  validation_fee_instruction_index?: string;
-  validation_fee_transfer_entry_index?: string;
+  validation_fee_assessment?: RetailFeeAssessmentV1;
+  memo?: string;
 }
 
 export interface MultisigContractCallProposeRequest
   extends MultisigAccountSelector {
   signerAccountId: string;
-  contractAddress?: never;
-  contractAlias: string;
+  contractAddress?: string;
+  contractAlias?: string;
   entrypoint: string;
-  payload: Record<string, unknown>;
+  payload?: JsonValue;
   feePayment: NoritoFeePaymentIntent;
   publicKeyHex?: string | null;
   signatureB64?: string | null;
@@ -546,7 +520,7 @@ export interface MultisigContractCallProposeRequest
   multisig_account_id?: string;
   multisig_account_alias?: string;
   signer_account_id?: string;
-  contract_address?: never;
+  contract_address?: string;
   contract_alias?: string;
   fee_payment?: NoritoFeePaymentIntent;
   public_key_hex?: string | null;
@@ -558,10 +532,10 @@ export interface MultisigContractCallProposePayload {
   multisig_account_id?: string;
   multisig_account_alias?: string;
   signer_account_id: string;
-  contract_address?: never;
-  contract_alias: string;
+  contract_address?: string;
+  contract_alias?: string;
   entrypoint: string;
-  payload: Record<string, unknown>;
+  payload: JsonValue;
   fee_payment: NoritoFeePaymentIntent;
   public_key_hex?: string;
   signature_b64?: string;
@@ -588,10 +562,6 @@ export interface MultisigContractCallApproveRequest
   public_key_hex?: string | null;
   signature_b64?: string | null;
   creation_time_ms?: number | string | bigint | null;
-  /** Exact current target fields are mandatory; no hash-only contract approval. */
-  contract_alias: string;
-  entrypoint: string;
-  payload: Record<string, unknown>;
 }
 
 export interface MultisigContractCallApprovePayload {
@@ -604,10 +574,6 @@ export interface MultisigContractCallApprovePayload {
   public_key_hex?: string;
   signature_b64?: string;
   creation_time_ms?: number;
-  /** Exact current target fields are mandatory; no hash-only contract approval. */
-  contract_alias: string;
-  entrypoint: string;
-  payload: Record<string, unknown>;
 }
 
 export interface MultisigContractCallResponse {
@@ -3244,6 +3210,31 @@ export interface ToriiResolvedRetryProfile {
   retryMethods: Set<string>;
 }
 
+export interface SorafsAliasPolicyOptions {
+  positiveTtlSecs?: number;
+  refreshWindowSecs?: number;
+  hardExpirySecs?: number;
+  negativeTtlSecs?: number;
+  revocationTtlSecs?: number;
+  rotationMaxAgeSecs?: number;
+}
+
+export interface SorafsAliasEvaluation {
+  state: string | null;
+  statusLabel: string | null;
+  rotationDue: boolean;
+  ageSeconds: number | null;
+  generatedAtUnix: number | null;
+  expiresAtUnix: number | null;
+  expiresInSeconds: number | null;
+  servable: boolean;
+}
+
+export interface SorafsAliasWarning {
+  alias: string | null;
+  evaluation: SorafsAliasEvaluation;
+}
+
 export interface SorafsReplicationAssignment {
   providerIdHex: string;
   sliceGiB: number;
@@ -4153,6 +4144,8 @@ export interface ToriiClientOptions extends ToriiClientRetryOptions {
   operatorSigningContext?: OperatorSigningContext;
   canonicalRequestAuth?: CanonicalRequestAuth;
   allowInsecure?: boolean;
+  sorafsAliasPolicy?: SorafsAliasPolicyOptions;
+  onSorafsAliasWarning?: (warning: SorafsAliasWarning) => void;
   retryTelemetryHook?: (event: ToriiRetryTelemetryEvent) => void;
   insecureTransportTelemetryHook?: (
     event: InsecureTransportTelemetryEvent,
@@ -4995,50 +4988,64 @@ export interface ToriiGovernanceSccpRouteProposal {
   };
 }
 
-export type ToriiGovernanceValidationFeeChargingMode = Readonly<
-  | { charging_mode: "DISABLED"; value: null }
-  | { charging_mode: "PER_QUALIFYING_TRANSFER_INSTRUCTION"; value: null }
->;
-
-export interface ToriiGovernanceValidationFeePayoutRecipient {
-  account_id: string;
-  share: "0.25";
+export type ToriiGovernanceValidationFeeChargingMode = Readonly<{ charging_mode: "RETAIL_MONTHLY_ALLOWANCE"; value: null }>;
+export interface RetailFeeScheduleV1 {
+  included_payments: number;
+  overage_minor: number | string | bigint;
+  maintenance_tiers: Array<{ minimum_average_balance_minor: number | string | bigint; monthly_fee_minor: number | string | bigint }>;
 }
-
 export interface ToriiGovernanceValidationFeePayoutBinding {
   contract_address: string;
-  code_hash: ReadonlyArray<number>;
+  code_hash: string;
   entrypoint: "autonomous_validation_fee_tick";
   treasury_account_id: string;
   ds_asset_id: string;
   xor_asset_id: string;
+  pool_contract_address: string;
+  pool_code_hash: string;
   pool_vault_account_id: string;
-  batch_ds: "10";
-  min_xor_out: "4";
-  max_xor_out: "100";
-  recipients: ReadonlyArray<ToriiGovernanceValidationFeePayoutRecipient>;
+  reward_pool_account_id: string;
+  reference_feed_id: readonly [string];
+  reference_feed_config_version: number;
+  reference_provider_accounts: ReadonlyArray<string>;
+  max_sbd_per_attempt_minor: number | string | bigint;
+  max_sbd_per_day_minor: number | string | bigint;
+  min_interval_ms: number | string | bigint;
+  max_source_age_ms: number | string | bigint;
+  max_slippage_bps: number;
+  validator_lane_id: number;
+  min_reward_claim_xor_minor: number | string | bigint;
+}
+
+export interface ValidationFeeRewardCustodyV1 {
+  contract_address: string;
+  treasury_account_id: string;
+  ds_asset_id: string;
+  xor_asset_id: string;
+  reward_pool_account_id: string;
+  validator_lane_id: number;
 }
 
 export interface ToriiGovernanceValidationFeePolicyV1 {
   schema_version: 1;
   network_id: string;
   policy_version: string;
-  previous_policy_hash: ReadonlyArray<number> | null;
+  previous_policy_hash: string | null;
   ds_asset_id: string;
   ds_scale: 2;
   fee: string;
   treasury_account_id: string;
   charging_mode: ToriiGovernanceValidationFeeChargingMode;
-  effective_from_height: string;
-  expires_after_height: string | null;
+  effective_from_ms: number;
+  notice_published_at_ms: number;
+  retail_schedule: RetailFeeScheduleV1;
   exemption_classes: ReadonlyArray<"TREASURY_PAYOUT">;
-  treasury_payout_binding: ToriiGovernanceValidationFeePayoutBinding | null;
+  reward_custody: ValidationFeeRewardCustodyV1;
 }
 
 export interface ToriiGovernanceValidationFeePolicyProposal {
   proposal_operator: string;
   policy: ToriiGovernanceValidationFeePolicyV1;
-  payout_lifecycle_proposal_id: ReadonlyArray<number> | null;
 }
 
 export interface ToriiGovernanceValidationFeePayoutLifecycleProposal {
@@ -5297,55 +5304,16 @@ export interface ToriiGovernanceProposalResult {
   proposal: ToriiGovernanceProposalRecord | null;
 }
 
-/** Lossless unsigned JSON integer; bigint is used above Number.MAX_SAFE_INTEGER. */
-export type ToriiGovernanceUnsigned = number | bigint;
-
-export interface ToriiPlainConvictionPolicyV1 {
-  asset_definition_id: string;
-  asset_scale: number;
-  conviction_step_blocks: ToriiGovernanceUnsigned;
-  max_conviction: ToriiGovernanceUnsigned;
-  approval_threshold_numerator: ToriiGovernanceUnsigned;
-  approval_threshold_denominator: ToriiGovernanceUnsigned;
-  minimum_turnout: ToriiGovernanceUnsigned;
-  minimum_bond: string;
-  bond_escrow_account: string;
-  slash_receiver_account: string;
-}
-export interface ToriiPlainVotingDecisionV1 {
-  approve: ToriiGovernanceUnsigned;
-  reject: ToriiGovernanceUnsigned;
-  abstain: ToriiGovernanceUnsigned;
-  approved: boolean;
-}
-export type ToriiGovernanceReferendumRecord = {
-  h_start: ToriiGovernanceUnsigned;
-  h_end: ToriiGovernanceUnsigned;
-} & (
-  | { mode: "Zk"; status: "Proposed" | "Open" | "Closed";
-      plain_context: { kind: "NotApplicable"; content: null };
-      plain_result: { kind: "NotApplicable"; content: null } }
-  | { mode: "Plain"; plain_context: { kind: "Conviction"; content: ToriiPlainConvictionPolicyV1 } } & (
-      | { status: "Proposed" | "Open"; plain_result: { kind: "Pending"; content: null } }
-      | { status: "Closed"; plain_result: { kind: "Decided"; content: ToriiPlainVotingDecisionV1 } }
-    )
-);
-/** Exact wire response after closed-schema, lossless decoding. */
-export type ToriiGovernanceReferendumResponse =
-  | { found: false }
-  | { found: true; referendum: ToriiGovernanceReferendumRecord };
 export interface ToriiGovernanceReferendumResult {
   found: boolean;
-  referendum: ToriiGovernanceReferendumRecord | null;
+  referendum: Record<string, unknown> | null;
 }
 
 export interface ToriiGovernanceTally {
   referendum_id: string;
-  evaluated_block_height: ToriiGovernanceUnsigned;
-  evaluated_block_hash: string;
-  approve: ToriiGovernanceUnsigned;
-  reject: ToriiGovernanceUnsigned;
-  abstain: ToriiGovernanceUnsigned;
+  approve: number;
+  reject: number;
+  abstain: number;
 }
 
 export interface ToriiGovernanceTallyResult {
@@ -5365,10 +5333,10 @@ export interface ToriiGovernanceLockRecord {
   owner: string;
   amount: string;
   slashed: string;
-  expiry_height: ToriiGovernanceUnsigned;
+  expiry_height: number;
   direction: number;
-  duration_blocks: ToriiGovernanceUnsigned;
-  custody: ToriiGovernanceLockCustody;
+  duration_blocks: number;
+  custody: ToriiGovernanceLockCustody | null;
 }
 
 export interface ToriiGovernanceLocksResult {
@@ -5376,12 +5344,6 @@ export interface ToriiGovernanceLocksResult {
   referendum_id: string;
   locks: Record<string, ToriiGovernanceLockRecord>;
 }
-
-/** Exact nested Core corpus; the typed convenience method projects its inner map. */
-export type ToriiGovernanceLocksResponse =
-  | { found: false; referendum_id: string }
-  | { found: true; referendum_id: string;
-      locks: { locks: Record<string, ToriiGovernanceLockRecord> } };
 
 export interface ToriiGovernanceUnlockStats {
   height_current: number;
@@ -6592,7 +6554,7 @@ export type ToriiSumeragiV2OutboundIntentKind = Readonly<{
 }>;
 
 export type ToriiSumeragiV2OutboundIntentStage = Readonly<{
-  stage: "pending_persistence" | "pending_signature" | "queued" | "retained";
+  stage: "pending_persistence" | "pending_signature" | "queued" | "sent";
   details: null;
 }>;
 
@@ -7630,7 +7592,6 @@ export interface RequiredIvmOverlayTransfer {
 }
 
 export interface IvmProvedContractCallInputBase {
-  networkPrefix: number;
   authority: string;
   entrypoint?: string | null;
   payload?: JsonValue;
@@ -9326,87 +9287,99 @@ export interface SorafsChunkerHandle {
   namespace: string;
   name: string;
   semver: string;
-  multihash_code: number | bigint;
+  multihash_code: number;
 }
 
 export interface SorafsManifestAliasBinding {
   namespace: string;
   name: string;
-  /** Exact native standard-base64 proof bytes. */
-  proof: string;
+  proof_b64: string;
 }
 
 export type SorafsManifestStatusState = "pending" | "approved" | "retired";
 
-export interface SorafsPinPolicy {
-  min_replicas: number;
-  storage_class: { type: "Hot" | "Warm" | "Cold"; value: null };
-  retention_epoch: number | bigint;
+export interface SorafsManifestStatus {
+  state: SorafsManifestStatusState;
+  epoch: number | null;
 }
 
-export interface SorafsPinFeePayment {
-  paid_by: string;
-  fee_asset_id: string;
-  treasury_account_id: string;
-  amount: string;
+export interface SorafsGovernanceReferenceTargets {
+  alias: string | null;
+  pin_digest_hex: string | null;
+}
+
+export interface SorafsGovernanceReference {
+  cid: string | null;
+  kind: string;
+  effective_at: string | null;
+  effective_at_unix: number | null;
+  targets: SorafsGovernanceReferenceTargets;
+  signers: ReadonlyArray<string>;
+}
+
+export interface SorafsLineageSuccessor {
+  digest_hex: string;
+  status: SorafsManifestStatus;
+  approved_epoch: number | null;
+  approved_at: string | null;
+  status_timestamp_unix: number | null;
+}
+
+export interface SorafsManifestLineage {
+  successor_of_hex: string | null;
+  head_hex: string;
+  depth_to_head: number;
+  is_head: boolean;
+  superseded_by: SorafsLineageSuccessor | null;
+  immediate_successor: SorafsLineageSuccessor | null;
+  anomalies: ReadonlyArray<string>;
 }
 
 export interface SorafsManifestRecord {
-  digest: Uint8Array;
-  root_cid: Uint8Array;
+  digest_hex: string;
   chunker: SorafsChunkerHandle;
-  chunk_digest_sha3_256: Uint8Array;
-  por_root: Uint8Array;
-  content_length: number | bigint;
-  policy: SorafsPinPolicy;
+  chunk_digest_sha3_256_hex: string;
+  pin_policy: Record<string, unknown>;
   submitted_by: string;
-  submitted_epoch: number | bigint;
-  approved_epoch: number | bigint | null;
-  alias: SorafsManifestAliasBinding | null;
-  successor_of?: Uint8Array;
+  submitted_epoch: number;
+  status: SorafsManifestStatus;
   metadata: Record<string, unknown>;
-  status: SorafsPinNativeStatus;
-  retirement_reason?: string;
-  council_envelope_digest: Uint8Array | null;
-  pin_fee_payment?: SorafsPinFeePayment;
+  alias: SorafsManifestAliasBinding | null;
+  successor_of_hex: string | null;
+  status_timestamp_unix: number | null;
+  governance_refs: ReadonlyArray<SorafsGovernanceReference>;
+  council_envelope_digest_hex: string | null;
+  lineage: SorafsManifestLineage | null;
 }
 
 export interface SorafsPinManifestResponse {
-  finalized_cursor: SorafsPinFinalizedCursorV1;
+  attestation: Record<string, unknown> | null;
   manifest: SorafsManifestRecord;
-}
-
-export interface SorafsPinManifestReadOptions {
-  headers?: Record<string, string>;
-  signal?: AbortSignal;
-  /** Positive exact u64; must accompany expectedFinalizedBlockHashHex. */
-  expectedFinalizedHeight?: number | bigint;
-  /** Exact non-zero lowercase 32-byte hex; must accompany expectedFinalizedHeight. */
-  expectedFinalizedBlockHashHex?: string;
+  aliases: ReadonlyArray<SorafsAliasRecord>;
+  replication_orders: ReadonlyArray<SorafsReplicationOrderRecord>;
 }
 
 export interface SorafsPinFinalizedCursorV1 {
-  height: number | bigint;
+  height: number;
   block_hash: Uint8Array;
 }
 
 export interface SorafsPinResourceUsage {
-  manifest_count: number | bigint;
-  content_bytes: number | bigint;
+  manifest_count: number;
+  content_bytes: number;
 }
 
 export type SorafsPinNativeStatus =
   | { status: "Pending"; value: null }
-  | { status: "Approved"; value: number | bigint }
-  | { status: "Retired"; value: number | bigint };
+  | { status: "Approved"; value: number }
+  | { status: "Retired"; value: number };
 
 export interface SorafsPinManifestSummaryV1 {
   digest: Uint8Array;
   submitted_by: string;
-  submitted_epoch: number | bigint;
-  approved_epoch: number | bigint | null;
-  content_length: number | bigint;
-  retention_epoch: number | bigint;
+  submitted_epoch: number;
+  content_length: number;
+  retention_epoch: number;
   status: SorafsPinNativeStatus;
   successor_of: Uint8Array | null;
 }
@@ -9424,7 +9397,7 @@ export interface SorafsPinListOptions {
   limit?: NumericLike;
   maxBytes?: NumericLike;
   afterDigestHex?: string;
-  expectedFinalizedHeight?: number | bigint;
+  expectedFinalizedHeight?: NumericLike;
   expectedFinalizedBlockHashHex?: string;
   signal?: AbortSignal;
 }
@@ -9458,115 +9431,36 @@ export interface SorafsPinRegisterResponse {
   manifest_digest_hex: string;
 }
 
-export type SorafsAliasManifestStatusV1 =
-  | { state: "pending" }
-  | { state: "approved" | "retired"; epoch: ToriiU64 };
-
-export type SorafsAliasCacheDecisionV1 = "serve" | "hold" | "refuse";
-export type SorafsAliasCacheReasonV1 =
-  | "RefreshWindow" | "ExpiredTTL" | "HardExpired" | "RotationDue"
-  | "GovernanceGrace" | "GovernanceRevoked" | "GovernanceFrozen" | "GovernanceRotated"
-  | "ManifestMissing" | "LineageDepthExceeded" | "LineageCycleDetected" | "SuccessorForkResolved"
-  | "ApprovedSuccessorPending" | "ApprovedSuccessorGrace" | "ApprovedSuccessor"
-  | "MissingTimestamp" | "PendingSuccessor";
-export type SorafsAliasLineageAnomalyV1 =
-  | "ManifestMissing" | "SuccessorForkResolved" | "LineageDepthExceeded" | "LineageCycleDetected";
-export type SorafsAliasStatusLabelV1 =
-  | "fresh" | "fresh-rotate" | "refresh" | "refresh-rotate" | "expired" | "hard-expired"
-  | "lineage-invalid" | "governance-refused" | "successor-refused"
-  | "refresh-successor" | "refresh-governance" | "pending-successor";
-
-export interface SorafsAliasLineageSuccessorV1 {
-  digest_hex: string;
-  status: SorafsAliasManifestStatusV1;
-  approved_epoch: ToriiU64 | null;
-  approved_at: string | null;
-  status_timestamp_unix: ToriiU64 | null;
-}
-
-export interface SorafsAliasLineageV1 {
-  successor_of_hex: string | null;
-  head_hex: string;
-  depth_to_head: number;
-  is_head: boolean;
-  superseded_by: SorafsAliasLineageSuccessorV1 | null;
-  immediate_successor: SorafsAliasLineageSuccessorV1 | null;
-  anomalies: ReadonlyArray<SorafsAliasLineageAnomalyV1>;
-}
-
-export interface SorafsAliasCacheSuccessorV1 {
-  exists: boolean;
-  head_hex: string | null;
-  approved: boolean;
-  approved_at: string | null;
-  approved_at_unix: ToriiU64 | null;
-  depth_to_head: number;
-  anomalies: ReadonlyArray<SorafsAliasLineageAnomalyV1>;
-}
-
-export interface SorafsAliasGovernanceFlagsV1 {
-  revoked: boolean;
-  frozen: boolean;
-  rotated: boolean;
-}
-
-export interface SorafsAliasCacheGovernanceV1 extends SorafsAliasGovernanceFlagsV1 {
-  ref_ids: ReadonlyArray<string>;
-  flags: SorafsAliasGovernanceFlagsV1;
-  effective_at: string | null;
-  effective_at_unix: ToriiU64 | null;
-}
-
-export interface SorafsAliasCacheEvaluationV1 {
-  decision: SorafsAliasCacheDecisionV1;
-  reasons: ReadonlyArray<SorafsAliasCacheReasonV1>;
-  ttl_expires_at: string | null;
-  ttl_expires_at_unix: ToriiU64;
-  serve_until: string | null;
-  serve_until_unix: ToriiU64 | null;
-  successor: SorafsAliasCacheSuccessorV1;
-  governance: SorafsAliasCacheGovernanceV1;
-  policy_successor_grace_secs: ToriiU64;
-  policy_governance_grace_secs: ToriiU64;
-}
-
-/** Committed-state metadata; the SDK projection alone does not verify finality. */
-export interface SorafsAliasAttestationV1 {
-  block_height: ToriiU64;
-  block_hash_hex: string | null;
-  chain_id: string;
-}
-
 export interface SorafsAliasRecord {
   alias: string;
   namespace: string;
   name: string;
   manifest_digest_hex: string;
   bound_by: string;
-  bound_epoch: ToriiU64;
-  expiry_epoch: ToriiU64;
+  bound_epoch: number;
+  expiry_epoch: number;
   proof_b64: string;
-  cache_state: SorafsAliasStatusLabelV1;
-  status_label: SorafsAliasStatusLabelV1;
-  cache_rotation_due: boolean;
-  cache_age_seconds: ToriiU64;
-  proof_generated_at_unix: ToriiU64;
-  proof_expires_at_unix: ToriiU64;
-  proof_expires_in_seconds?: ToriiU64;
-  policy_positive_ttl_secs: ToriiU64;
-  policy_refresh_window_secs: ToriiU64;
-  policy_hard_expiry_secs: ToriiU64;
-  policy_rotation_max_age_secs: ToriiU64;
-  policy_successor_grace_secs: ToriiU64;
-  policy_governance_grace_secs: ToriiU64;
-  cache_decision: SorafsAliasCacheDecisionV1;
-  cache_reasons: ReadonlyArray<SorafsAliasCacheReasonV1>;
-  cache_evaluation: SorafsAliasCacheEvaluationV1;
-  lineage: SorafsAliasLineageV1;
+  cache_state: string | null;
+  status_label: string | null;
+  cache_rotation_due: boolean | null;
+  cache_age_seconds: number | null;
+  proof_generated_at_unix: number | null;
+  proof_expires_at_unix: number | null;
+  proof_expires_in_seconds: number | null;
+  policy_positive_ttl_secs: number | null;
+  policy_refresh_window_secs: number | null;
+  policy_hard_expiry_secs: number | null;
+  policy_rotation_max_age_secs: number | null;
+  policy_successor_grace_secs: number | null;
+  policy_governance_grace_secs: number | null;
+  cache_decision: string | null;
+  cache_reasons: ReadonlyArray<string> | null;
+  cache_evaluation: Record<string, unknown> | null;
+  lineage: Record<string, unknown> | null;
 }
 
 export interface SorafsAliasListResponse {
-  attestation: SorafsAliasAttestationV1;
+  attestation: Record<string, unknown> | null;
   total_count: number;
   returned_count: number;
   offset: number;
@@ -9583,58 +9477,29 @@ export interface SorafsAliasListOptions {
   canonicalAuth: CanonicalRequestAuth;
 }
 
-export type SorafsReplicationStatus =
-  | { state: "pending" }
-  | { state: "completed" | "expired" | "cancelled"; epoch: number | bigint };
-
-export interface SorafsReplicationCompletion {
+export interface SorafsReplicationReceipt {
   provider_hex: string;
-  completed_by: string;
-  completion_epoch: number | bigint;
-  assignment_revision: number | bigint;
-  completion_authority: {
-    provider_owner: string;
-    signer_policy: {
-      policy_id_hex: string;
-      revision: number | bigint;
-      predecessor_digest_hex: string | null;
-      policy_digest_hex: string;
-    };
-  };
-  finalized_anchor: { height: number | bigint; block_hash_hex: string };
-}
-
-export interface SorafsReplicationOrderProjection {
-  version: 1;
-  order_id_hex: string;
-  manifest_cid_b64: string;
-  manifest_digest_hex: string;
-  chunking_profile: string;
-  target_replicas: number;
-  assignments: ReadonlyArray<{ provider_id_hex: string; slice_gib: number | bigint; lane: string | null }>;
-  issued_at: number | bigint;
-  deadline_at: number | bigint;
-  sla: { ingest_deadline_secs: number; min_availability_percent_milli: number; min_por_success_percent_milli: number };
-  metadata: ReadonlyArray<{ key: string; value: string }>;
+  status: string;
+  timestamp: number;
+  por_sample_digest_hex: string | null;
 }
 
 export interface SorafsReplicationOrderRecord {
   order_id_hex: string;
   manifest_digest_hex: string;
   issued_by: string;
-  issued_epoch: number | bigint;
-  deadline_epoch: number | bigint;
-  status: SorafsReplicationStatus;
+  issued_epoch: number;
+  deadline_epoch: number;
+  status: { state: string; epoch: number | null };
   canonical_order_b64: string;
-  assignment_revision: number | bigint;
-  order: SorafsReplicationOrderProjection;
-  provider_completions: ReadonlyArray<SorafsReplicationCompletion>;
+  order: Record<string, unknown>;
+  receipts: ReadonlyArray<SorafsReplicationReceipt>;
   providers: ReadonlyArray<string>;
 }
 
 export interface SorafsReplicationListResponse {
-  attestation: { block_height: number | bigint; block_hash_hex: string | null; chain_id: string };
-  total_count: number | bigint;
+  attestation: Record<string, unknown> | null;
+  total_count: number;
   returned_count: number;
   offset: number;
   limit: number;
@@ -9642,10 +9507,10 @@ export interface SorafsReplicationListResponse {
 }
 
 export interface SorafsReplicationListOptions {
-  status?: "pending" | "completed" | "cancelled" | "expired";
+  status?: "pending" | "completed" | "expired";
   manifestDigestHex?: string;
-  limit?: number;
-  offset?: number;
+  limit?: NumericLike;
+  offset?: NumericLike;
   signal?: AbortSignal;
   canonicalAuth: CanonicalRequestAuth;
 }
@@ -10695,8 +10560,6 @@ export interface InstructionBuilders {
 
 export interface ToriiBrowserClientOptions {
   fetchImpl?: typeof fetch;
-  /** Caller-selected I105 prefix, required for instruction/signed transaction operations. */
-  networkPrefix?: number;
   /** Explicit local-development opt-in for credential headers over HTTP. */
   allowInsecure?: boolean;
   /** Exact genesis-derived network identity required by canonical-auth methods. */
@@ -11081,8 +10944,9 @@ export interface ValidationFeeCheckpointV1 {
   readonly contextId: string;
 }
 
-export interface ValidationFeeLedgerBindingV1 {
-  readonly schema: "iroha.validation-fee-ledger-binding.v1";
+export interface ValidationFeeLedgerBindingV2 {
+  readonly schema: "cbsi.mobile-validation-fee-ledger-binding.v2";
+  readonly genesisHash: string;
   readonly networkId: NetworkId;
   readonly policyChainGenesisHash: string;
   readonly checkpoint: ValidationFeeCheckpointV1;
@@ -11093,8 +10957,9 @@ export interface NormalizedValidationFeeCheckpointV1 {
   readonly contextId: string;
 }
 
-export interface NormalizedValidationFeeLedgerBindingV1 {
-  readonly schema: "iroha.validation-fee-ledger-binding.v1";
+export interface NormalizedValidationFeeLedgerBindingV2 {
+  readonly schema: "cbsi.mobile-validation-fee-ledger-binding.v2";
+  readonly genesisHash: string;
   readonly networkId: NetworkId;
   readonly policyChainGenesisHash: string;
   readonly checkpoint: NormalizedValidationFeeCheckpointV1;
@@ -11113,32 +10978,11 @@ export interface ValidationFeeVerifiedParliamentProposalV1 {
   readonly enacted_at_height: string;
 }
 
-export interface ValidationFeeVerifiedParliamentV1 {
-  readonly validationFeePolicy: Readonly<ValidationFeeVerifiedParliamentProposalV1>;
-  readonly payoutLifecycle: Readonly<ValidationFeeVerifiedParliamentProposalV1>;
-  readonly payoutLifecycleSealHash: string;
-}
-
-export interface ValidationFeeVerifiedPayoutRecipientV1 {
-  readonly account_id: string;
-  readonly share_basis_points: 2500;
-}
-
-export interface ValidationFeeVerifiedPayoutV1 {
-  readonly contractAddress: string;
-  readonly codeHash: string;
-  readonly entrypoint: "autonomous_validation_fee_tick";
-  readonly dsAssetDefinitionId: string;
-  readonly xorAssetDefinitionId: string;
-  readonly treasuryAccountId: string;
-  readonly vaultAccountId: string;
-  readonly batchDsMinorUnits: "1000";
-  readonly dsScale: 2;
-  readonly xorOutputMin: "4";
-  readonly xorOutputMax: "100";
-  readonly recipients: ReadonlyArray<
-    Readonly<ValidationFeeVerifiedPayoutRecipientV1>
-  >;
+export interface ValidationFeeVerifiedConversionPolicyV1 {
+  readonly revision: number | bigint;
+  readonly binding: Readonly<ToriiGovernanceValidationFeePayoutBinding>;
+  readonly authority: Readonly<ValidationFeeVerifiedParliamentProposalV1>;
+  readonly lifecycle_seal_hash: string;
 }
 
 export interface ValidationFeeVerifiedCurrentPolicyV1 {
@@ -11146,12 +10990,14 @@ export interface ValidationFeeVerifiedCurrentPolicyV1 {
   readonly activePolicyHash: string;
   readonly feeAssetDefinitionId: string;
   readonly feeScale: 2;
-  readonly feeMinorUnits: "10";
-  readonly chargingMode: "PER_QUALIFYING_TRANSFER_INSTRUCTION";
+  readonly feeMinorUnits: string;
+  readonly chargingMode: "RETAIL_MONTHLY_ALLOWANCE";
+  readonly effective_from_ms: number | string | bigint;
+  readonly notice_published_at_ms: number | string | bigint;
+  readonly retail_schedule: RetailFeeScheduleV1;
   readonly effectiveFromHeight: string;
-  readonly expiresAfterHeight: string | null;
-  readonly parliament: Readonly<ValidationFeeVerifiedParliamentV1>;
-  readonly payout: Readonly<ValidationFeeVerifiedPayoutV1>;
+  readonly parliament: Readonly<ValidationFeeVerifiedParliamentProposalV1>;
+  readonly reward_custody: Readonly<ValidationFeeRewardCustodyV1>;
 }
 
 export interface ValidationFeeVerifiedPolicyProjectionV1 {
@@ -11163,6 +11009,7 @@ export interface ValidationFeeVerifiedPolicyProjectionV1 {
   readonly head_policy_version: bigint;
   readonly head_policy_hash: string;
   readonly current_policy: Readonly<ValidationFeeVerifiedCurrentPolicyV1> | null;
+  readonly conversion_policy: Readonly<ValidationFeeVerifiedConversionPolicyV1> | null;
   readonly trusted_checkpoint_height: bigint;
   readonly trusted_checkpoint_context_id: string;
   readonly evaluated_block_height: bigint;
@@ -11178,37 +11025,9 @@ export interface ValidationFeeCurrentPolicyProofPageV1 {
   readonly promotedCheckpoint: NormalizedValidationFeeCheckpointV1;
 }
 
-export interface ValidationFeeHijiriQuoteProjectionV1 {
-  readonly schema: "iroha.torii.v1.validation_fee.hijiri_quote.response";
-  readonly version: 1;
-  readonly assurance: "EVALUATED_PROJECTION_NOT_INDEPENDENTLY_WITNESS_VERIFIED";
-  readonly evaluatedStateHeight: string;
-  readonly quotedExecutionHeight: string;
-  readonly accountId: string;
-  readonly activePolicyVersion: string;
-  readonly activePolicyHash: string;
-  readonly feeAssetDefinitionId: string;
-  readonly treasuryAccountId: string;
-  readonly feeScale: number;
-  readonly hijiriParametersVersion: 1;
-  readonly hijiriParametersRevision: string;
-  readonly hijiriParametersDigest: string;
-  readonly defaultAccountRiskQ16: number;
-  readonly effectiveAccountRiskQ16: number;
-  readonly accountRiskRevision: string | null;
-  readonly accountRiskDigest: string | null;
-  readonly feeMultiplierQ16: number;
-  readonly hijiriFeeQuoteHash: string;
-  readonly basePerTransferFeeMinorUnits: string;
-  readonly adjustedPerTransferFeeMinorUnits: string;
-  readonly qualifyingTransferCount: number;
-  readonly aggregateBaseFeeMinorUnits: string;
-  readonly aggregateAdjustedFeeMinorUnits: string;
-}
-
 export interface ValidationFeePolicyProofCatchUpV1
   extends ValidationFeeCurrentPolicyProofPageV1 {
-  readonly binding: NormalizedValidationFeeLedgerBindingV1;
+  readonly binding: NormalizedValidationFeeLedgerBindingV2;
   readonly pagesVerified: number;
 }
 
@@ -11368,6 +11187,9 @@ export declare class ToriiClient {
   queryTransactions<T = ToriiAccountTransactionItem>(
     options: TransactionQueryOptions & RequiredCanonicalRequestOptions,
   ): Promise<ToriiIterableListResponse<T>>;
+  queryVisibleTransactions<T = ToriiAccountTransactionItem>(
+    options: TransactionQueryOptions & RequiredCanonicalRequestOptions,
+  ): Promise<ToriiIterableListResponse<T>>;
   iterateAccountTransactions<T = ToriiAccountTransactionItem>(
     accountId: string,
     options?: AccountTransactionIteratorOptions,
@@ -11377,6 +11199,9 @@ export declare class ToriiClient {
     options: PaginationIteratorOptions & RequiredCanonicalRequestOptions,
   ): AsyncGenerator<T, void, unknown>;
   iterateTransactionsQuery<T = ToriiAccountTransactionItem>(
+    options: TransactionIteratorOptions & RequiredCanonicalRequestOptions,
+  ): AsyncGenerator<T, void, unknown>;
+  iterateVisibleTransactionsQuery<T = ToriiAccountTransactionItem>(
     options: TransactionIteratorOptions & RequiredCanonicalRequestOptions,
   ): AsyncGenerator<T, void, unknown>;
   listAssetHolders<T = ToriiAssetHolderItem>(
@@ -11466,18 +11291,13 @@ export declare class ToriiClient {
     payload: Record<string, unknown> | TransactionPayloadDraftResult,
     options: RequiredCanonicalRequestOptions,
   ): Promise<FeeQuoteResponse>;
-  quoteValidationFeeHijiri(
-    accountId: string,
-    qualifyingTransferCount: number,
-    options: RequiredCanonicalRequestOptions,
-  ): Promise<ValidationFeeHijiriQuoteProjectionV1>;
   getValidationFeeCurrentPolicyProofPage(
-    binding: ValidationFeeLedgerBindingV1,
+    binding: ValidationFeeLedgerBindingV2,
     checkpoint: ValidationFeeCheckpointV1 | null,
     options: RequiredCanonicalRequestOptions,
   ): Promise<ValidationFeeCurrentPolicyProofPageV1>;
   catchUpValidationFeeCurrentPolicyProof(
-    binding: ValidationFeeLedgerBindingV1,
+    binding: ValidationFeeLedgerBindingV2,
     options: {
       checkpoint?: ValidationFeeCheckpointV1;
       maxPages?: number;
@@ -11617,11 +11437,11 @@ export declare class ToriiClient {
   ): Promise<Record<string, unknown>>;
   getSorafsPinManifest(
     digestHex: string,
-    options?: SorafsPinManifestReadOptions,
+    options?: { headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<Record<string, unknown> | null>;
   getSorafsPinManifestTyped(
     digestHex: string,
-    options?: SorafsPinManifestReadOptions,
+    options?: { headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<SorafsPinManifestResponse>;
   registerSorafsPinManifest(
     signedTransaction: VersionedSignedTransactionV1,
@@ -11724,9 +11544,7 @@ export declare class ToriiClient {
   submitTransactionBatch(
     payloads: ReadonlyArray<VersionedSignedTransactionV1>,
     options?: { signal?: AbortSignal },
-  ): Promise<{ acceptedCount: number; route?: unknown; outcomes?: Array<{
-    signed_transaction_hash: string; status: number; reject_code: string | null;
-  }> }>;
+  ): Promise<{ acceptedCount: number; route?: unknown }>;
   getTransactionStatus(
     hashHex: string,
     options?: TransactionStatusReadOptions,
@@ -11943,7 +11761,7 @@ export declare class ToriiClient {
   getGovernanceReferendum(
     referendumId: string,
     options: RequiredCanonicalRequestOptions,
-  ): Promise<ToriiGovernanceReferendumResponse | null>;
+  ): Promise<Record<string, unknown> | null>;
   getGovernanceReferendumTyped(
     referendumId: string,
     options: RequiredCanonicalRequestOptions,
@@ -11951,7 +11769,7 @@ export declare class ToriiClient {
   getGovernanceTally(
     referendumId: string,
     options: RequiredCanonicalRequestOptions,
-  ): Promise<ToriiGovernanceTally | null>;
+  ): Promise<Record<string, unknown> | null>;
   getGovernanceTallyTyped(
     referendumId: string,
     options: RequiredCanonicalRequestOptions,
@@ -11959,7 +11777,7 @@ export declare class ToriiClient {
   getGovernanceLocks(
     referendumId: string,
     options: RequiredCanonicalRequestOptions,
-  ): Promise<ToriiGovernanceLocksResponse | null>;
+  ): Promise<Record<string, unknown> | null>;
   getGovernanceLocksTyped(
     referendumId: string,
     options: RequiredCanonicalRequestOptions,
@@ -12237,7 +12055,7 @@ export declare class ToriiClient {
   ): Promise<SetContractAliasResponse>;
   prepareContractCall(
     request: ContractCallRequest,
-    options?: { signal?: AbortSignal; canonicalAuth?: CanonicalRequestAuth },
+    options?: { signal?: AbortSignal },
   ): Promise<ContractCallResponse>;
   simulateContractCall(
     request: ContractCallSimulateRequest,
@@ -12657,14 +12475,7 @@ export function encodeCancelAssetLockV1(
 export function decodeCancelAssetLockV1(
   bytes: CancelAssetLockV1Archive,
 ): CancelAssetLockV1;
-/**
- * Encode instruction JSON or an exact native frame (bytes, standard base64 or
- * lowercase 0x hex) using the caller-selected I105 deployment prefix (u16).
- */
-export function noritoEncodeInstruction(
-  instruction: object | string | ArrayBufferView | ArrayBuffer | Buffer,
-  networkPrefix: number,
-): Buffer;
+export function noritoEncodeInstruction(instruction: object | string): Buffer;
 export function noritoDecodeBlockProofs(
   bytes: ArrayBufferView | ArrayBuffer | Buffer,
 ): ToriiBlockProofs;
@@ -12684,12 +12495,10 @@ export function verifyBlockProofs(
 /** Encode a canonical compact `InstructionBox` archive for a transaction. */
 export function noritoEncodeInstructionBoxArchive(
   instruction: object | string | ArrayBufferView | ArrayBuffer | Buffer,
-  networkPrefix: number,
 ): Buffer;
 /** Decode one exact canonical compact `InstructionBox` transaction archive. */
 export function noritoDecodeInstructionBoxArchive(
   bytes: ArrayBufferView | ArrayBuffer | Buffer,
-  networkPrefix: number,
 ): unknown;
 /** Encode the exact current Rust manifest-provenance signing frame. */
 export function noritoEncodeContractManifestSignaturePayload(
@@ -12884,59 +12693,20 @@ export interface MultisigProposeNoritoRequest {
   fee_payment?: NoritoFeePaymentIntent;
   feePayment?: NoritoFeePaymentIntent;
   memo?: string | null;
-  validation_fee_policy_version?: string | null;
-  validation_fee_policy_hash?: string | null;
-  validation_fee_hijiri_fee_quote_hash?: string | null;
-  validation_fee_instruction_index?: string | null;
-  validation_fee_transfer_entry_index?: string | null;
+  validation_fee_assessment?: RetailFeeAssessmentV1 | null;
   instructions: Array<object | string | ArrayBufferView | ArrayBuffer | Buffer>;
 }
 export function noritoEncodeMultisigProposeRequest(
   request: MultisigProposeNoritoRequest,
-  networkPrefix: number,
 ): Buffer;
-export interface RetailFeePaymentLegV1 {
-  destination_account_id: string;
-  amount_minor_units: number | bigint;
-}
-export interface RetailFeeQuoteRequestV1 {
-  account_id: string;
-  asset_definition_id: string;
-  transfers: RetailFeePaymentLegV1[];
-}
-export interface RetailFeeAssessmentV1 {
-  account_id: string;
-  retail_enrolled: boolean;
-  billing_month_start_ms: number | bigint;
-  policy_revision: number | bigint;
-  payments_used_before: number | bigint;
-  qualifying_payments: number | bigint;
-  fee_minor: number | bigint;
-  state_commitment: string;
-  intent_hash: string;
-  expires_at_ms: number | bigint;
-}
-/** Encode the exact ordered payment intent reviewed by the retail fee policy. */
-export function encodeRetailFeeQuoteRequestV1(request: RetailFeeQuoteRequestV1): Buffer;
-/** Hash the canonical payment intent with Iroha's native hash marker. */
-export function retailFeePaymentIntentHash(request: RetailFeeQuoteRequestV1): Uint8Array;
-/** Encode the full signed assessment, including an explicit zero charge. */
-export function encodeRetailFeeAssessmentV1(assessment: RetailFeeAssessmentV1): Buffer;
-/** Proposal-bound marker checked against ledger state during payment execution. */
-export function retailFeeAssessmentMarkerMessage(assessment: RetailFeeAssessmentV1): string;
-/** Decode one canonical marker before the customer approves an assessment. */
-export function decodeRetailFeeAssessmentMarkerMessage(message: string): RetailFeeAssessmentV1;
 export function noritoEncodeMultisigContractCallProposeRequest(
   request: MultisigContractCallProposeRequest,
-  networkPrefix: number,
 ): Buffer;
 export function noritoEncodeMultisigContractCallApproveRequest(
   request: MultisigContractCallApproveRequest,
-  networkPrefix: number,
 ): Buffer;
 export function noritoDecodeInstruction(
   bytes: ArrayBufferView | ArrayBuffer | Buffer,
-  networkPrefix: number,
   options?: { parseJson?: boolean },
 ): JsonValue;
 export interface SubscriptionTriggerActionSummary {
@@ -12950,7 +12720,6 @@ export interface SubscriptionTriggerActionSummary {
 }
 export function inspectSubscriptionTriggerAction(
   encodedAction: string,
-  networkPrefix: number,
 ): SubscriptionTriggerActionSummary;
 
 /**
@@ -12962,7 +12731,6 @@ export function inspectSubscriptionTriggerAction(
 export function computeValidationFeePolicyProposalFingerprintV1(
   proposalOperator: string,
   policy: Readonly<Record<string, JsonValue>>,
-  payoutLifecycleProposalId?: string | null,
 ): string;
 
 /**
@@ -12985,16 +12753,14 @@ export function laneRelayEnvelopeSample(): LaneRelaySample;
 export function verifyLaneRelayEnvelope(
   envelope: ArrayBufferView | ArrayBuffer | Buffer | string,
 ): void;
-export function verifyLaneRelayEnvelopeJson(envelope: object | string, networkPrefix: number): void;
+export function verifyLaneRelayEnvelopeJson(envelope: object | string): void;
 export function verifyLaneRelayEnvelopes(
   envelopes: Array<object | string>,
-  networkPrefix: number,
 ): void;
 export function decodeLaneRelayEnvelope(
   envelope: ArrayBufferView | ArrayBuffer | Buffer | string,
-  networkPrefix: number,
 ): JsonValue;
-export function laneSettlementHash(settlement: object | string, networkPrefix: number): string;
+export function laneSettlementHash(settlement: object | string): string;
 
 export interface AxtTouchManifest {
   read: ReadonlyArray<string>;
@@ -13092,18 +12858,15 @@ export function hashSignedTransactionPayload(
 
 export function decodeSignedTransaction(
   signedTransaction: VersionedSignedTransactionV1,
-  networkPrefix: number,
 ): Record<string, unknown>;
 
 export function encodeContractArgumentRecord(
   argumentSchema: Record<string, unknown>,
   payload: Record<string, unknown>,
-  networkPrefix: number,
 ): Buffer;
 
 export function hashInstructionBatch(
   instructions: Array<object | string>,
-  networkPrefix: number,
   options?: { encoding?: BufferEncoding | "buffer" },
 ): string | Buffer;
 
@@ -13214,7 +12977,7 @@ export function signQuotedIvmProvedTransactionPayload(
 ): SignedTransactionResult;
 
 export const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: "/v1/validation-fee/policy/current/proof";
-export const VALIDATION_FEE_LEDGER_BINDING_SCHEMA: "iroha.validation-fee-ledger-binding.v1";
+export const VALIDATION_FEE_LEDGER_BINDING_SCHEMA: "cbsi.mobile-validation-fee-ledger-binding.v2";
 export const VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES: 4194304;
 export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 23;
 export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA: "iroha.validation_fee.verified_policy_projection.v1";
@@ -13222,35 +12985,17 @@ export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA: "iroha.validation
 export function normalizeValidationFeeCheckpointV1(
   checkpoint: ValidationFeeCheckpointV1,
 ): NormalizedValidationFeeCheckpointV1;
-export function normalizeValidationFeeLedgerBindingV1(
-  binding: ValidationFeeLedgerBindingV1,
-): NormalizedValidationFeeLedgerBindingV1;
+export function normalizeValidationFeeLedgerBindingV2(
+  binding: ValidationFeeLedgerBindingV2,
+): NormalizedValidationFeeLedgerBindingV2;
 export function encodeValidationFeeCurrentPolicyProofRequestV1(
   checkpoint: ValidationFeeCheckpointV1,
 ): Buffer;
 export function verifyValidationFeeCurrentPolicyProofV1(
   proofNorito: Buffer | ArrayBuffer | ArrayBufferView,
-  binding: ValidationFeeLedgerBindingV1,
+  binding: ValidationFeeLedgerBindingV2,
   checkpoint: ValidationFeeCheckpointV1,
-  networkPrefix: number,
 ): ValidationFeeVerifiedPolicyProjectionV1;
-
-export const VALIDATION_FEE_HIJIRI_QUOTE_PATH: "/v1/validation-fee/hijiri/quote";
-export const VALIDATION_FEE_HIJIRI_QUOTE_SCHEMA: "iroha.torii.v1.validation_fee.hijiri_quote.response";
-export const VALIDATION_FEE_HIJIRI_QUOTE_ASSURANCE: "EVALUATED_PROJECTION_NOT_INDEPENDENTLY_WITNESS_VERIFIED";
-export const VALIDATION_FEE_HIJIRI_QUOTE_MAX_REQUEST_BYTES: 4096;
-export const VALIDATION_FEE_HIJIRI_QUOTE_MAX_RESPONSE_BYTES: 65536;
-export const VALIDATION_FEE_HIJIRI_QUOTE_MAX_TRANSFERS: 100000;
-export const VALIDATION_FEE_HIJIRI_QUOTE_REQUIRED_BRIDGE_ABI_VERSION: 23;
-export function encodeValidationFeeHijiriQuoteRequestV1(
-  accountId: string,
-  qualifyingTransferCount: number,
-): Buffer;
-export function verifyValidationFeeHijiriQuoteResponseV1(
-  responseNorito: Buffer | ArrayBuffer | ArrayBufferView,
-  requestNorito: Buffer | ArrayBuffer | ArrayBufferView,
-  networkPrefix: number,
-): ValidationFeeHijiriQuoteProjectionV1;
 
 /** Generic proof-bound submission helper. */
 export function submitIvmProvedContractCall(
@@ -13903,10 +13648,13 @@ export function buildExecuteTriggerInstruction(options: {
   args?: JsonValue;
 }): ExecuteTriggerInstructionPayload;
 export function buildExecuteTriggerNorito(
-  trigger: string | { trigger: string; args?: JsonValue },
-  networkPrefix: number,
+  trigger: string,
   args?: JsonValue,
 ): Buffer;
+export function buildExecuteTriggerNorito(options: {
+  trigger: string;
+  args?: JsonValue;
+}): Buffer;
 
 export function buildMultisigTriggerArgs(
   preset: "lifecycle",
@@ -13939,7 +13687,6 @@ export function buildMultisigExecuteTriggerInstruction(
 ): ExecuteTriggerInstructionPayload;
 export function buildMultisigExecuteTriggerNorito(
   options: MultisigExecuteTriggerOptions,
-  networkPrefix: number,
 ): Buffer;
 
 /**
@@ -13973,7 +13720,6 @@ export function buildProposeMultisigExecuteTriggerInstruction(
 ): object;
 export function buildProposeMultisigExecuteTriggerNorito(
   options: ProposeMultisigExecuteTriggerOptions,
-  networkPrefix: number,
 ): Buffer;
 
 export function buildMultisigProposeRequest(
@@ -14720,22 +14466,28 @@ export * from "./transaction-codec.js";
 export * from "./smart-contract-deployment.js";
 export { Kagemusha } from "./kagemusha.js";
 
-/** Exact independently reviewed target and canonical native argument record. */
-export interface CanonicalMultisigContractCallInput {
-  multisig_account_id: string;
-  contract_address: string;
-  contract_alias: string;
-  entrypoint: string;
-  payload: Record<string, unknown>;
-  arguments_hex: string | null;
-  code_hash_hex: string;
+/** Canonical wallet intent; counters are supplied exclusively by the ledger. */
+export interface RetailFeeQuoteRequestV1 {
+  account_id: string;
+  asset_definition_id: string;
+  transfers: Array<{ destination_account_id: string; amount_minor_units: number | string | bigint }>;
 }
-/** Construction only; never evidence of deployment, permission or finality. */
-export function buildCanonicalMultisigContractCall(
-  input: CanonicalMultisigContractCallInput,
-  networkPrefix: number,
-): {
-  instructions: Array<Record<string, unknown>>;
-  instructions_hash: string;
-  metadata: Record<string, unknown>;
-};
+/** Signed fee assessment, valid only for its exact intent and ledger state. */
+export interface RetailFeeAssessmentV1 {
+  account_id: string;
+  retail_enrolled: boolean;
+  billing_month_start_ms: number | string | bigint;
+  policy_revision: number | string | bigint;
+  payments_used_before: number | string | bigint;
+  qualifying_payments: number | string | bigint;
+  fee_minor: number | string | bigint;
+  state_commitment: string;
+  intent_hash: string;
+  expires_at_ms: number | string | bigint;
+}
+export function encodeRetailFeeQuoteRequestV1(request: RetailFeeQuoteRequestV1): Buffer;
+export function retailFeePaymentIntentHash(request: RetailFeeQuoteRequestV1): Uint8Array;
+export function encodeRetailFeeAssessmentV1(assessment: RetailFeeAssessmentV1): Buffer;
+export function retailFeeAssessmentMarkerMessage(assessment: RetailFeeAssessmentV1): string;
+
+export function decodeRetailFeeAssessmentMarkerMessage(message: string): RetailFeeAssessmentV1;

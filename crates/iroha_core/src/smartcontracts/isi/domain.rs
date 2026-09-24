@@ -1070,6 +1070,7 @@ pub mod isi {
             let account: Account = self.object().clone().build(authority);
             if let Some(reserved_key) = [
                 ASSET_TRANSFER_CONTROL_METADATA_KEY,
+                iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY,
                 iroha_data_model::smart_contract::CONTRACT_DEPLOY_NONCE_METADATA_KEY,
             ]
             .into_iter()
@@ -1100,6 +1101,7 @@ pub mod isi {
                 }
                 .into());
             }
+            crate::retail_fee::ensure_not_rekeyed(&state_transaction.world, &account_id)?;
             crate::smartcontracts::isi::kaigi::ensure_account_id_is_not_retired_rekey_predecessor(
                 state_transaction,
                 &account_id,
@@ -1259,6 +1261,7 @@ pub mod isi {
                 ));
             }
             let created = AccountEvent::Created(AccountCreated::new(account));
+            crate::retail_fee::reopen_account(state_transaction, &account_id)?;
             state_transaction.world.emit_events(Some(created));
             Ok(())
         }
@@ -1271,6 +1274,7 @@ pub mod isi {
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
             let account_id = self.object().clone();
+            crate::retail_fee::close_account(state_transaction, &account_id)?;
             if let Some(contract) = crate::smartcontracts::code::historical_contract_for_subject(
                 &state_transaction.world,
                 &account_id,

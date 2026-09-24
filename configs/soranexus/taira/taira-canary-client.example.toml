@@ -4,8 +4,7 @@
 #
 # Set `torii_url` to the exact public node under test. Replace both account-key
 # placeholders before using `iroha taira write-canary`; the CLI owns onboarding,
-# faucet funding, blocking submission, and receipt verification. The first-release
-# `/v1` API does not use an `x-iroha-api-version` request header.
+# faucet funding, blocking submission, and receipt verification.
 
 chain = "fc56984b-2be7-431d-840e-21514d1883f0"
 network_id = "hash:0466DA18C70CA8CBD51B8CC60B1D4A4802FC5D7F928D505806D7CD6CB61D60EF#BA85"

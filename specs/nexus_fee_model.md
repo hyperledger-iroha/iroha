@@ -1,5 +1,7 @@
 # Nexus Fees and Sponsor Programs
 
+Bokolo SBD maintenance and payment charges are defined separately in [retail wallet fees](retail_wallet_fees.md); they fund governed validator rewards without replacing the gas and burn protocol below.
+
 Nexus fees use a quote-to-sign protocol. A transaction always carries a typed,
 signature-bound `FeePaymentIntent`; fee sponsorship is never inferred from
 metadata and never falls back to charging the sender after a sponsor rejection.

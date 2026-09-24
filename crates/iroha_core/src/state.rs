@@ -1634,6 +1634,15 @@ macro_rules! build_world_transaction_from_fields {
             axt_current_slot: $axt_current_slot,
             axt_lane_map: $axt_lane_map,
             current_dataspace_id: None,
+            retail_fee_now_ms: 0,
+            retail_fee_height: 0,
+            retail_fee_source_transaction_hash: None,
+            retail_fee_assessment: None,
+            retail_fee_assessment_marker_pending: false,
+            retail_fee_observed_payments: Vec::new(),
+            retail_fee_pending_credits: Vec::new(),
+            retail_fee_pending_transcripts: Vec::new(),
+            retail_fee_exempt_payments: Vec::new(),
             external_event_sink: &mut fields.external_event_buf,
             dataspace_catalog_sink: &mut fields.dataspace_catalog,
             external_event_buf: Vec::new(),
@@ -7808,6 +7817,37 @@ impl WorldBlock<'_> {
 /// not copy every store's checkpoint onto each caller's stack. Dropping the box
 /// without applying it restores the original store and cell checkpoints.
 pub struct WorldTransaction<'block, 'world> {
+    /// Consensus block clock for lazy calendar accounting.
+    pub(crate) retail_fee_now_ms: u64,
+    /// Consensus block height retaining immutable collection receipts.
+    pub(crate) retail_fee_height: u64,
+    /// Signed transaction whose successful execution earned a payment receipt.
+    pub(crate) retail_fee_source_transaction_hash: Option<[u8; 32]>,
+    /// Customer-signed reviewed assessment for this disposable execution overlay.
+    pub(crate) retail_fee_assessment:
+        Option<iroha_data_model::validation_fee::RetailFeeAssessmentV1>,
+    /// The single authenticated deferred assessment marker must execute exactly once.
+    pub(crate) retail_fee_assessment_marker_pending: bool,
+    /// Actual user-authorized payment legs; rolled back with failed execution.
+    pub(crate) retail_fee_observed_payments: Vec<(
+        AssetId,
+        iroha_data_model::validation_fee::RetailFeePaymentLegV1,
+    )>,
+    /// Exact transfers authorized by a verified native conversion operation.
+    pub(crate) retail_fee_exempt_payments:
+        Vec<(AssetId, AccountId, iroha_primitives::numeric::Quantity)>,
+    /// Exact intrinsic deductions awaiting source-bound FastPQ capture in mutation order.
+    pub(crate) retail_fee_pending_transcripts: Vec<(
+        AccountId,
+        iroha_crypto::Hash,
+        iroha_data_model::fastpq::TransferDeltaTranscript,
+    )>,
+    /// Authenticated collections awaiting the reward-credit hook at atomic completion.
+    pub(crate) retail_fee_pending_credits: Vec<(
+        iroha_data_model::validation_fee::ValidationFeePolicyV1,
+        u64,
+        u64,
+    )>,
     /// Dataspace alias catalog used to qualify domain-backed aliases.
     pub(crate) dataspace_catalog: iroha_data_model::nexus::DataSpaceCatalog,
     /// Publish the transaction's derived catalog only when its World changes are applied.
@@ -26359,6 +26399,15 @@ impl<'block, 'world> WorldTransaction<'block, 'world> {
         // off its heap allocation before applying the individual fields.
         let Self {
             dataspace_catalog: _,
+            retail_fee_now_ms: _,
+            retail_fee_height: _,
+            retail_fee_source_transaction_hash: _,
+            retail_fee_assessment: _,
+            retail_fee_assessment_marker_pending: _,
+            retail_fee_observed_payments: _,
+            retail_fee_pending_credits: _,
+            retail_fee_pending_transcripts: _,
+            retail_fee_exempt_payments: _,
             dataspace_catalog_sink: _,
             parameters: _,
             peers: _,
@@ -53533,6 +53582,7 @@ impl<'state> StateBlock<'state> {
             let validation_fee_commitment =
                 iroha_data_model::validation_fee::ValidationFeePolicySnapshotCommitmentV1::from_custom_parameter_state(
                     receiver_height,
+                    u64::try_from(self._curr_block.creation_time().as_millis()).expect("block timestamp fits u64"),
                     validation_fee_custom,
                 );
             let validation_fee_value = norito::to_bytes(&validation_fee_commitment)
@@ -53570,6 +53620,8 @@ impl<'state> StateBlock<'state> {
             });
             self.parliament_timed_ovn_casting_bindings = Some(casting_bindings);
             self.capture_lane_consensus_contexts(&mut witness)?;
+            crate::validation_fee_rewards::capture_fee_evidence(self, &mut witness)
+                .map_err(|error| self.reject_fastpq_witness_content(error))?;
             witness
                 .writes
                 .sort_by(|left, right| left.key.cmp(&right.key));
@@ -53774,6 +53826,9 @@ impl<'state> StateBlock<'state> {
             axt_lane_map,
         );
         world.dataspace_catalog = fields.nexus.dataspace_catalog.clone();
+        world.retail_fee_now_ms =
+            u64::try_from(fields._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX);
+        world.retail_fee_height = fields._curr_block.height().get();
         let executor_fuel_remaining = world.parameters.get().executor().fuel.get();
         let zk = fields.zk.clone();
         let sccp_registry = Arc::clone(&fields.sccp_registry);
@@ -58338,6 +58393,7 @@ impl<'state> StateBlock<'state> {
         // synthetic client transaction or subscription trigger. The sweep is
         // bounded and advances a durable cursor in canonical storage-key order.
         crate::sns::process_alias_auto_renewals(self);
+        crate::validation_fee_rewards::publish_conversion_offers(self);
         Ok((time_event, max_time_trigger_invocations))
     }
     fn time_trigger_nft_seq_base(block_height: u64, invocation_index: usize) -> u64 {
@@ -65268,6 +65324,7 @@ impl StateTransaction<'_, '_> {
         batch_hash: iroha_crypto::Hash,
         deltas: Vec<TransferDeltaTranscript>,
     ) {
+        self.flush_retail_fee_transfer_transcripts();
         self.stage_transfer_transcripts_with_batch_hash(authority, batch_hash, deltas);
     }
     /// Exercise native transcript capture in state tests without exposing a
@@ -65612,7 +65669,7 @@ impl StateTransaction<'_, '_> {
     }
     /// Apply transaction making it's changes visible
     #[allow(clippy::too_many_lines)]
-    pub fn apply(self) {
+    pub fn apply(mut self) {
         if matches!(
             self.block_execution_output_plan,
             Some(
@@ -65628,6 +65685,7 @@ impl StateTransaction<'_, '_> {
                 Some(output_capacity::ExecutionOutputPlanState::Poisoned);
             return;
         }
+        self.flush_retail_fee_transfer_transcripts();
         // NOTE: intentionally destruct self not to forget apply some fields
         let Self {
             canonical_runtime,

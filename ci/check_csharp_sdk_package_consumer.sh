@@ -229,30 +229,6 @@ if (SoraFsReferenceValidators.RequiredBridgeAbiVersion != 23u
     throw new InvalidOperationException("Packed ABI-23 SoraFS native bridge is unavailable");
 }
 
-var hijiriRequest = new ValidationFeeHijiriQuoteRequestV1(
-    "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
-    2);
-var hijiriRequestNorito = ValidationFeeHijiriQuoteNative.EncodeRequestV1(hijiriRequest);
-if (ValidationFeeHijiriQuoteNative.RequiredBridgeAbiVersion != 23u
-    || hijiriRequestNorito.Length == 0
-    || hijiriRequestNorito.Length > ValidationFeeHijiriQuoteRequestV1.MaximumRequestBytes)
-{
-    throw new InvalidOperationException("Packed ABI-23 Hijiri quote encoder is unavailable");
-}
-var malformedHijiriResponseRejected = false;
-try
-{
-    ValidationFeeHijiriQuoteNative.VerifyResponseV1(new byte[] { 0 }, hijiriRequestNorito);
-}
-catch (InvalidDataException)
-{
-    malformedHijiriResponseRejected = true;
-}
-if (!malformedHijiriResponseRejected)
-{
-    throw new InvalidOperationException("Packed ABI-23 Hijiri quote verifier did not fail closed");
-}
-
 Console.WriteLine("Hyperledger.Iroha.Sdk package consumer smoke passed");
 EOF
 }

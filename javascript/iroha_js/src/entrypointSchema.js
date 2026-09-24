@@ -33,13 +33,14 @@ const CORE_QUERY_VIEWS = new Map([
   [
     "AssetDefinitionView",
     {
-      fields: ["id", "name", "description", "owned_by", "total_quantity", "metadata"],
+      fields: ["id", "name", "description", "owned_by", "total_quantity", "numeric_scale", "metadata"],
       children: [
         "AssetDefinitionId",
         "string",
         "Option<string>",
         "AccountId",
         "quantity",
+        "Option<int>",
         "Json",
       ],
     },

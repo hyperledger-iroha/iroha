@@ -114,7 +114,7 @@ closed.
 <!-- BEGIN GENERATED ABI HASHES -->
 | Policy | abi_hash (hex) |
 |---|---|
-| ABI v1 | db4259aa28486967f2d8799b4e66e1b919f4d18690db2d94cd96efa05ee840a3 |
+| ABI v1 | e0a6cf46da48ab0552257dbf8a08ff56d03fe5d269ff82e73439e058bd64a247 |
 <!-- END GENERATED ABI HASHES -->
 
 - ABI v1 is the sole first-release policy. Its `LDLIT`, `LDI64`, `JAL`, `JMP`, and

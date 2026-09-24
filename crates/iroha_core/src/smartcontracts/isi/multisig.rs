@@ -89,26 +89,6 @@ pub fn execute_multisig_instruction(
         }
     }
 }
-/// Return the concrete instructions a live multisig approval can execute.
-///
-/// This read-only projection is used by non-bypassable deferred-execution admission. Missing,
-/// expired, terminal, or malformed proposals cannot execute instructions and therefore resolve to
-/// `None`.
-pub(crate) fn live_proposal_instructions_for_approval(
-    state_transaction: &StateTransaction<'_, '_>,
-    approve: &MultisigApprove,
-) -> Option<(AccountId, Vec<InstructionBox>)> {
-    let proposal = proposal_state(
-        state_transaction,
-        &approve.account,
-        &approve.instructions_hash,
-    )
-    .ok()?;
-    if now_ms(state_transaction) >= proposal.expires_at_ms || proposal.is_relayed == Some(true) {
-        return None;
-    }
-    Some((proposal.multisig_account_id, proposal.instructions))
-}
 pub(crate) fn is_reserved_multisig_metadata_key(key: &Name) -> bool {
     let literal = key.as_ref();
     literal == spec_key().as_ref()
@@ -729,6 +709,8 @@ fn rekey_account_id(
                 .then_some(migrated_grantee)
         })
         .collect::<BTreeSet<_>>();
+    crate::retail_fee::prepare_rekey(state_transaction, old_account, new_account)?;
+    crate::validation_fee_rewards::rekey_beneficiary(state_transaction, old_account, new_account)?;
     state_transaction
         .world
         .triggers
@@ -852,6 +834,7 @@ fn rekey_account_id(
                 .insert(new_asset_id, meta);
         }
     }
+    crate::retail_fee::finish_rekey(state_transaction, old_account, new_account)?;
     let nft_ids: Vec<_> = state_transaction
         .world
         .nfts_in_account_iter(old_account)

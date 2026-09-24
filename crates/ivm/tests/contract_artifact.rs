@@ -604,7 +604,7 @@ fn sdk_code_readback_fixture_is_reproducible_and_admitted() {
     );
     assert_eq!(
         hex::encode(admitted.code_hash.as_ref()),
-        "503f4936525f4790f6a9a123aacfaa49a7fd636bde4e1704833bf7a729c99f1f"
+        "7ba97af48a1dab0ca5693fefc0f320c684f5f40a8b7cd344fdbb35f4502f6db3"
     );
 }
 #[test]

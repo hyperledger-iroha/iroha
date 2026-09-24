@@ -829,7 +829,12 @@ fn v2_finality_artifact_for_block_with_keys_and_context_policy(
         "fixture finality artifacts must form a contiguous chain"
     );
     let (kagemusha_mint_finality_authorization, kagemusha_mint_finality_authority) =
-        crate::kagemusha_v1_test_fixtures::mint_finality_retained_authorization(network_id, epoch, epoch_end_height, &roster);
+        crate::kagemusha_v1_test_fixtures::mint_finality_retained_authorization(
+            network_id,
+            epoch,
+            epoch_end_height,
+            &roster,
+        );
     let context = HeightContext {
         network_id,
         protocol_version: PROTOCOL_VERSION,
@@ -1155,17 +1160,20 @@ fn assert_v2_commit_receipt_matches_artifact(
 }
 fn kagemusha_finality_witness(
     height: u64,
-    _evaluated_at_ms: u64,
+    evaluated_at_ms: u64,
 ) -> (ExecWitness, ExecutionCommitment) {
-    kagemusha_finality_witness_with_casting(height, &[])
+    kagemusha_finality_witness_with_casting(height, evaluated_at_ms, &[])
 }
 fn kagemusha_finality_witness_with_casting(
     height: u64,
+    evaluated_at_ms: u64,
     casting_bindings: &[iroha_data_model::parliament_casting::ParliamentTimedOvnCastingContextBindingV1],
 ) -> (ExecWitness, ExecutionCommitment) {
     let validation_fee_snapshot =
         iroha_data_model::validation_fee::ValidationFeePolicySnapshotCommitmentV1::from_registry(
-            height, None,
+            height,
+            evaluated_at_ms,
+            None,
         );
     let casting_snapshot = iroha_data_model::parliament_casting::ParliamentTimedOvnCastingSnapshotCommitmentV1::from_ordered_bindings(
         height,
@@ -1181,6 +1189,10 @@ fn kagemusha_finality_witness_with_casting(
                     test_network_id(b"kura-v2-finality-test"), height,
                     &crate::state::LaneConsensusContextsV1::default(),
                 ).unwrap()).unwrap(),
+            },
+            ExecKv {
+                key: iroha_data_model::fee_evidence::FEE_EVIDENCE_WITNESS_KEY_V1.to_vec(),
+                value: norito::to_bytes(&iroha_data_model::fee_evidence::FeeEvidenceSnapshotV1::from_records(height, &[]).expect("empty native fee snapshot")).expect("native fee snapshot bytes"),
             },
             ExecKv {
                 key: iroha_data_model::validation_fee::VALIDATION_FEE_POLICY_WITNESS_KEY_V1
@@ -1453,7 +1465,7 @@ fn maximum_frozen_casting_set_fits_the_durable_sidecar_bound() {
         .collect::<Vec<_>>();
     assert!(bindings.iter().all(|binding| binding.is_valid()));
     let (witness, execution_commitment) =
-        kagemusha_finality_witness_with_casting(height, &bindings);
+        kagemusha_finality_witness_with_casting(height, 0, &bindings);
     let temp_dir = TempDir::new().expect("create persistent maximum-casting Kura root");
     let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
     let lane_config = RuntimeLaneConfig::default();
@@ -1579,7 +1591,7 @@ fn kagemusha_borrowed_decode_fixture()
     let frozen = parliament_frozen_casting_binding(height, 3);
     let bindings = vec![registered, closed, frozen];
     assert!(bindings.iter().all(|binding| binding.is_valid()));
-    let (witness, commitment) = kagemusha_finality_witness_with_casting(height, &bindings);
+    let (witness, commitment) = kagemusha_finality_witness_with_casting(height, 0, &bindings);
     let (validation_fee_policy_witness, _) =
         crate::receiver_snapshot::validation_fee_policy_witness_proof_v1(&witness)
             .expect("fixture validation-fee proof");
@@ -1599,6 +1611,9 @@ fn kagemusha_borrowed_decode_fixture()
                 .unwrap()
                 .0,
         validation_fee_policy_witness,
+        fee_evidence: crate::receiver_snapshot::fee_evidence_block_proof_v1(&witness)
+            .expect("fee evidence fixture")
+            .0,
         parliament_timed_ovn_casting_witness,
         parliament_timed_ovn_casting_bindings: bindings,
         kagemusha_reserve_receipts: Vec::new(),
@@ -1614,6 +1629,7 @@ fn kagemusha_borrowed_decode_fixture()
         )),
         validation_fee_policy_witness: staged.validation_fee_policy_witness.clone(),
         lane_consensus_contexts_witness: staged.lane_consensus_contexts_witness.clone(),
+        fee_evidence: staged.fee_evidence.clone(),
         parliament_timed_ovn_casting_witness: staged.parliament_timed_ovn_casting_witness.clone(),
         parliament_timed_ovn_casting_bindings: staged.parliament_timed_ovn_casting_bindings.clone(),
         kagemusha_reserve_receipts: staged.kagemusha_reserve_receipts.clone(),
@@ -2506,8 +2522,11 @@ fn parliament_casting_membership_survives_restart_and_tampering_fails_closed() {
         parliament_casting_binding(height, 2),
     ];
     let requested_ballot = bindings[1].ballot_attempt_id;
-    let (witness, mut execution_commitment) =
-        kagemusha_finality_witness_with_casting(height, &bindings);
+    let (witness, mut execution_commitment) = kagemusha_finality_witness_with_casting(
+        height,
+        u64::try_from(block.header().creation_time().as_millis()).expect("timestamp"),
+        &bindings,
+    );
     execution_commitment.executed_block_wire_len = u64::try_from(
         block
             .encode_wire()
@@ -4358,4 +4377,125 @@ fn lease_execution_witness_preserves_corrupt_stage_and_occupied_final_evidence()
             assert!(!fixture.kura.kagemusha_finality_sidecar_path(1).exists());
         }
     }
+}
+
+#[test]
+fn native_fee_window_authenticates_contiguous_checkpoints_and_rejects_substitution() {
+    use iroha_data_model::fee_evidence::{
+        FeeEvidenceFinalizedBlockV1, FeeEvidenceTrustAnchorV1, FeeEvidenceWindowProofV1,
+    };
+    let keys = v2_finality_fixture_keys();
+    let mut generator = DummyBlocks::new();
+    let mut parent = None;
+    let mut blocks = Vec::new();
+    for _ in 0..3 {
+        let block = generator.next();
+        let height = block.header().height().get();
+        let timestamp = u64::try_from(block.header().creation_time().as_millis()).unwrap();
+        let (witness, commitment) = kagemusha_finality_witness(height, timestamp);
+        let finality =
+            v2_finality_artifact_for_block_with_keys(&block, parent.as_ref(), &keys, commitment);
+        let evidence = crate::receiver_snapshot::fee_evidence_block_proof_v1(&witness)
+            .unwrap()
+            .0;
+        let policy_witness =
+            crate::receiver_snapshot::validation_fee_policy_witness_proof_v1(&witness)
+                .unwrap()
+                .0;
+        parent = Some(finality.clone());
+        blocks.push(FeeEvidenceFinalizedBlockV1 {
+            header: block.header(),
+            finality,
+            evidence,
+            policy_witness,
+            registry: None,
+        });
+    }
+    let closing = blocks.last().unwrap();
+    let anchor = FeeEvidenceTrustAnchorV1 {
+        network_id: closing.finality.height_context.network_id,
+        closing_height: closing.finality.height,
+        closing_context_id: closing.finality.context_id(),
+        closing_block_hash: closing.finality.block_hash,
+        opening_height: blocks[0].finality.height,
+        opening_block_hash: blocks[0].finality.block_hash,
+    };
+    let proof = FeeEvidenceWindowProofV1 { version: 1, blocks };
+    proof
+        .verify(&anchor)
+        .expect("native BLS/PoP parent chain and complete empty accounting window");
+    let bytes = norito::to_bytes(&proof).unwrap();
+    let decoded = norito::decode_canonical::<FeeEvidenceWindowProofV1>(&bytes).unwrap();
+    assert_eq!(proof, decoded);
+    let mut omitted = proof.clone();
+    omitted.blocks.remove(1);
+    assert!(omitted.verify(&anchor).is_err());
+    let mut substituted = proof.clone();
+    substituted.blocks[0].evidence.snapshot_witness.value[0] ^= 1;
+    assert!(substituted.verify(&anchor).is_err());
+    let mut untrusted = anchor;
+    untrusted.closing_context_id = proof.blocks[0].finality.context_id();
+    assert!(proof.verify(&untrusted).is_err());
+    let mut partial = anchor;
+    partial.opening_height += 1;
+    partial.opening_block_hash = proof.blocks[1].finality.block_hash;
+    assert!(proof.verify(&partial).is_err());
+    let mut wrong_network = anchor;
+    wrong_network.network_id = test_network_id(b"wrong-native-fee-window");
+    assert!(proof.verify(&wrong_network).is_err());
+}
+
+#[test]
+fn native_fee_corpus_decoder_preserves_independent_casting_and_fee_bounds() {
+    use iroha_data_model::{
+        fee_evidence::{FeeEvidencePayloadV1, FeeEvidenceRecordV1, MAX_FEE_EVIDENCE_RECORDS_V1},
+        validation_fee::{
+            RetailFeeReceiptKindV1, RetailFeeReceiptV1, retail_fee_receipt_state_key_v1,
+        },
+    };
+    let (mut staged, _) = kagemusha_borrowed_decode_fixture();
+    let receipt = RetailFeeReceiptV1 {
+        wallet_id: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+        sequence: 1,
+        previous_receipt_hash: None,
+        receipt_id: [9; 32],
+        account_id: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+        kind: RetailFeeReceiptKindV1::Maintenance,
+        billing_month_start_ms: 1_793_451_600_000,
+        policy_revision: 1,
+        policy_hash: [7; 32],
+        scheduled_minor: 100,
+        collected_minor: 30,
+        waived_minor: 70,
+        payment_count: 0,
+        source_transaction_hash: None,
+        effective_at_ms: Some(1_796_043_600_000),
+        recorded_at_height: staged.height,
+        assessment: None,
+    };
+    let record = FeeEvidenceRecordV1 {
+        key: retail_fee_receipt_state_key_v1(&receipt).unwrap(),
+        recorded_at_height: staged.height,
+        payload: FeeEvidencePayloadV1::RetailReceipt(receipt),
+    };
+    // Codec-only vectors deliberately repeat leaves: proof validation separately
+    // rejects duplicates. They test distinct allocation limits, never finality.
+    staged.fee_evidence.records = vec![record.clone(); 1001];
+    assert_eq!(
+        kagemusha_finality_decode::decode_staged(&staged.encode())
+            .expect("fee field permits more than casting limit"),
+        staged
+    );
+    staged.parliament_timed_ovn_casting_bindings =
+        vec![parliament_casting_binding(staged.height, 1); 1001];
+    assert!(
+        kagemusha_finality_decode::decode_staged(&staged.encode()).is_err(),
+        "casting bound stays1000"
+    );
+    staged.parliament_timed_ovn_casting_bindings.clear();
+    staged.fee_evidence.records = vec![record; MAX_FEE_EVIDENCE_RECORDS_V1 as usize + 1];
+    assert!(
+        kagemusha_finality_decode::decode_staged(&staged.encode()).is_err(),
+        "fee field count is independently bounded"
+    );
 }

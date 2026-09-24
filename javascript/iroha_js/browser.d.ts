@@ -69,6 +69,12 @@ export {
   noritoEncodeMultisigContractCallApproveRequest,
   noritoEncodeMultisigContractCallProposeRequest,
   noritoEncodeMultisigProposeRequest,
+  encodeRetailFeeQuoteRequestV1,
+  retailFeePaymentIntentHash,
+  encodeRetailFeeAssessmentV1,
+  retailFeeAssessmentMarkerMessage,
+  decodeRetailFeeAssessmentMarkerMessage,
+
   noritoEncodeSorafsBillingAcknowledgementProofV1,
   SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1,
   SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_SCHEMA_NAME_V1,
@@ -95,4 +101,4 @@ export {
 } from "./index.js";
 export { Kagemusha } from "./kagemusha.js";
 
-export { buildCanonicalMultisigContractCall } from "./index.js";
+export declare function buildCanonicalMultisigContractCall(input: object, networkPrefix: number): object;

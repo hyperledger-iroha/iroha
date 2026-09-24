@@ -73,20 +73,9 @@ export {
   VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA,
   encodeValidationFeeCurrentPolicyProofRequestV1,
   normalizeValidationFeeCheckpointV1,
-  normalizeValidationFeeLedgerBindingV1,
+  normalizeValidationFeeLedgerBindingV2,
   verifyValidationFeeCurrentPolicyProofV1,
 } from "./validationFeeConsensus.js";
-export {
-  VALIDATION_FEE_HIJIRI_QUOTE_ASSURANCE,
-  VALIDATION_FEE_HIJIRI_QUOTE_MAX_REQUEST_BYTES,
-  VALIDATION_FEE_HIJIRI_QUOTE_MAX_RESPONSE_BYTES,
-  VALIDATION_FEE_HIJIRI_QUOTE_MAX_TRANSFERS,
-  VALIDATION_FEE_HIJIRI_QUOTE_PATH,
-  VALIDATION_FEE_HIJIRI_QUOTE_REQUIRED_BRIDGE_ABI_VERSION,
-  VALIDATION_FEE_HIJIRI_QUOTE_SCHEMA,
-  encodeValidationFeeHijiriQuoteRequestV1,
-  verifyValidationFeeHijiriQuoteResponseV1,
-} from "./validationFeeHijiriQuote.js";
 export {
   computeValidationFeePayoutLifecycleProposalFingerprintV1,
   computeValidationFeePolicyProposalFingerprintV1,
@@ -306,6 +295,7 @@ export {
   encodeRetailFeeAssessmentV1,
   retailFeeAssessmentMarkerMessage,
   decodeRetailFeeAssessmentMarkerMessage,
+
   noritoEncodeMultisigContractCallProposeRequest,
   noritoEncodeMultisigContractCallApproveRequest,
   SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1,
@@ -632,12 +622,21 @@ export {
 export { ConnectRetryPolicy } from "./connectRetryPolicy.js";
 
 import * as toriiNamespace from "./toriiClient.js";
-import * as noritoNamespace from "./public/norito.js";
-import * as cryptoNamespace from "./public/crypto.js";
+import * as publicNoritoNamespace from "./public/norito.js";
+import * as cryptoNamespace from "./crypto.js";
 
 export const Torii = toriiNamespace;
-export const Norito = Object.freeze({ ...noritoNamespace });
-export const Crypto = Object.freeze({ ...cryptoNamespace });
+const {
+  _createCryptoApi: _internalCryptoApi,
+  CONFIDENTIAL_MEMO_SUITES_V1: _nativeMemoSuites,
+  ConfidentialMemoKeypairV1: _nativeMemoKeypair,
+  generateConfidentialMemoKeypairV1: _generateNativeMemoKeypair,
+  openConfidentialMemoV1: _openNativeMemo,
+  sealConfidentialMemoV1: _sealNativeMemo,
+  ...publicCryptoNamespace
+} = cryptoNamespace;
+export const Norito = Object.freeze({ ...publicNoritoNamespace });
+export const Crypto = Object.freeze(publicCryptoNamespace);
 export {
   ConnectError,
   ConnectErrorCategory,
@@ -676,5 +675,3 @@ export {
   tairaMonPrettyGatewaySuffix,
   canonicalGatewayWildcard,
 } from "./soradns.js";
-
-export { buildCanonicalMultisigContractCall } from "./multisigContractCall.js";

@@ -33404,7 +33404,7 @@ async fn handler_post_multisig_propose(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    request: NoritoJson<crate::routing::MultisigProposeDto>,
+    request: NoritoJson<crate::routing::MultisigProposeDtoV1>,
 ) -> Result<AxResponse, Error> {
     let remote_ip = remote.ip();
     if let Err(error) = validate_api_token(app.as_ref(), &headers) {
@@ -45373,7 +45373,11 @@ impl Torii {
                 GOV_PARLIAMENT_TLE_PARTIAL_RELEASE => canonical_account_post(handler_gov_parliament_tle_partial_release, app_state, 1);
                 GOV_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(handler_gov_parliament_transition_draft, app_state, runtime_governance_body_limit);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);
-                VALIDATION_FEE_HIJIRI_QUOTE => canonical_account_post(validation_fee_api::handler_hijiri_quote, app_state, iroha_torii_shared::validation_fee_api::VALIDATION_FEE_HIJIRI_QUOTE_MAX_REQUEST_BYTES_V1);
+                VALIDATION_FEE_RETAIL_QUOTE => canonical_account_post(validation_fee_api::handler_retail_quote, app_state, 256 * 1024);
+                VALIDATION_FEE_RETAIL_STATUS => canonical_account_get(validation_fee_api::handler_retail_status, app_state, 0);
+                VALIDATION_FEE_RETAIL_RECEIPTS => canonical_account_get(validation_fee_api::handler_retail_receipts, app_state, 0);
+                VALIDATION_FEE_RETAIL_STATEMENT_HEAD => canonical_account_get(validation_fee_api::handler_retail_statement_head, app_state, 0);
+                VALIDATION_FEE_RETAIL_STATEMENT => canonical_account_post(validation_fee_api::handler_retail_statement, app_state, 16 * 1024);
                 VALIDATION_FEE_PROPOSALS => canonical_account_get(validation_fee_api::handler_proposals, app_state, 0);
                 VALIDATION_FEE_PROPOSAL_DETAIL => canonical_account_get(validation_fee_api::handler_proposal_detail, app_state, 0);
                 VALIDATION_FEE_PROPOSAL_DRAFT => canonical_account_post(validation_fee_api::handler_proposal_draft, app_state, runtime_governance_body_limit);

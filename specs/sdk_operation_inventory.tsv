@@ -640,11 +640,15 @@ sumeragi.status.stream_sse	GET	/v1/sumeragi/status/sse	operator	operator_signatu
 time.now	GET	/v1/time/now	public	torii_default	public	read	http	always	true	true	false	false
 time.status	GET	/v1/time/status	operator	operator_signature	operator	read	http	always	true	true	false	true
 trigger.completion.list	GET	/v1/triggers/completed	operator	operator_signature	operator	compute	http	always	true	true	false	true
-validation_fee.hijiri.quote	POST	/v1/validation-fee/hijiri/quote	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 validation_fee.policy.current_proof	POST	/v1/validation-fee/policy/current/proof	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 validation_fee.proposal.draft	POST	/v1/validation-fee/proposals/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 validation_fee.proposal.list	GET	/v1/validation-fee/proposals	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 validation_fee.proposal.read	GET	/v1/validation-fee/proposals/{proposal_id}	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
+validation_fee.retail.quote	POST	/v1/validation-fee/quote	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+validation_fee.retail.receipts	GET	/v1/validation-fee/accounts/{account_id}/receipts	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+validation_fee.retail.statement	POST	/v1/validation-fee/accounts/{account_id}/statement	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+validation_fee.retail.statement_head	GET	/v1/validation-fee/accounts/{account_id}/statement/head	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+validation_fee.retail.status	GET	/v1/validation-fee/accounts/{account_id}/status	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 vpn.profile	GET	/v1/vpn/profile	public	torii_default	public	read	http	always	true	true	false	false
 vpn.quote.create	POST	/v1/vpn/quotes	public	canonical_account_signature	authenticated_account	compute	http	always	true	true	false	true
 vpn.receipt.list	GET	/v1/vpn/receipts	public	canonical_account_signature	authenticated_account	read	http	always	true	true	false	true

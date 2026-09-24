@@ -11691,6 +11691,15 @@ pub(crate) mod valid {
             sccp_root_validation: SccpRootValidation,
             genesis: Option<&AuthenticatedGenesisOutputSource>,
         ) -> Result<(), BlockValidationError> {
+            {
+                let service_preflight = state_block.transaction();
+                crate::validation_fee_rewards::require_finalized_service_parent(&service_preflight)
+                    .map_err(|error| {
+                        Self::execution_context_error(format!(
+                            "validator fee service parent is unavailable: {error}"
+                        ))
+                    })?;
+            }
             let start = Instant::now();
             let mut timings = timings;
             // Full input/control authority is checked by the caller. The State
@@ -11770,6 +11779,15 @@ pub(crate) mod valid {
             };
             // Standalone ordinary callers may enter with a plain overlay.
             crate::sumeragi::witness::start_block();
+            // Materialize bounded native fee state before admitting customer outputs.
+            crate::retail_fee::process_idle_accounts(state_block);
+            crate::validation_fee_rewards::process_finalized_service(state_block).map_err(
+                |error| {
+                    Self::execution_context_error(format!(
+                        "validator service accounting failed: {error}"
+                    ))
+                },
+            )?;
             let result = state_block.execute_and_seal_ordinary_outputs(block, genesis, finalize);
             result.map_err(|error| match error {
                 crate::state::ExecutionOutputSealError::Owner(reason) => {

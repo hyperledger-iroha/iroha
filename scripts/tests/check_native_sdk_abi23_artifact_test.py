@@ -219,6 +219,8 @@ def test_current_kagemusha_symbols_are_not_blanket_retired() -> None:
 def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
     retired = {
         "c-jni": {
+            "connect_norito_validation_fee_hijiri_quote_request_v1",
+            "connect_norito_validation_fee_hijiri_quote_response_verify_v1",
             "connect_norito_kagemusha_device_response_authenticator_v1_verify",
             "Java_org_hyperledger_iroha_sdk_offline_KagemushaDeviceLifecycleBridgeV1_00024NativeEndpoint_nativeVerifyResponseAuthenticatorV1",
             "connect_norito_private_settlement_auditor_capsule_response_verify_v1",
@@ -226,11 +228,21 @@ def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
             "Java_org_hyperledger_iroha_android_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeVerifyAuditorCapsuleResponseV1",
         },
         "csharp": {
+            "connect_norito_validation_fee_hijiri_quote_request_v1",
+            "connect_norito_validation_fee_hijiri_quote_response_verify_v1",
             "connect_norito_kagemusha_device_response_authenticator_v1_verify",
             "connect_norito_private_settlement_auditor_capsule_response_verify_v1",
         },
-        "node": {"privateSettlementVerifyAuditorCapsuleResponseV1"},
-        "python": {"private_settlement_verify_auditor_capsule_response_v1"},
+        "node": {
+            "validationFeeHijiriQuoteRequestV1",
+            "validationFeeVerifyHijiriQuoteResponseV1",
+            "privateSettlementVerifyAuditorCapsuleResponseV1",
+        },
+        "python": {
+            "validation_fee_hijiri_quote_request_v1",
+            "validation_fee_verify_hijiri_quote_response_v1",
+            "private_settlement_verify_auditor_capsule_response_v1",
+        },
     }
     for sdk, forbidden in retired.items():
         assert forbidden == set(MODULE.RETIRED_PROTOCOL_SYMBOLS[sdk])

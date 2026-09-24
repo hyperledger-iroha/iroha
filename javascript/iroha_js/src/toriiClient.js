@@ -1,10 +1,12 @@
 import { parseGovernanceReferendumResponseV1, parseGovernanceTallyResponseV1, parseGovernanceLocksResponseV1 } from "./governancePlainV1.js";
+import { normalizeValidationFeePolicy as parseGovernanceValidationFeePolicy, normalizeValidationFeePayoutLifecycle as parseGovernanceValidationFeePayoutLifecycle } from "./governanceProposalV1.js";
+import { normalizeRetailFeeAssessment, rejectUnknownRetailFeeFields } from "./retailFeeAssessment.js";
 import { createSorafsAliasResponseNormalizers } from "./sorafsAliasResponses.js";
 import { normalizeContractErrorTypeV1, normalizeContractErrorTypesV1, validateManifestErrorTypeBindingsV1 } from "./contractErrorTypes.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chacha20orig } from "@noble/ciphers/chacha";
-import { JS_TYPE_BIGINT, JS_TYPE_FUNCTION, JS_TYPE_NUMBER, JS_TYPE_OBJECT, JS_TYPE_STRING, KAIGI_MAX_PARTICIPANTS_V1 } from "./commonLiterals.js";
+import { KAIGI_MAX_PARTICIPANTS_V1 } from "./commonLiterals.js";
 import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
 import {
   resolveToriiClientConfig,
@@ -53,7 +55,6 @@ import {
   normaliseGatewayProvider,
 } from "./sorafs.js";
 import { normalizeIsoWeekLabel } from "./sorafsPorWeek.js";
-import { createSorafsPinDetailNormalizer, normalizeSorafsPinU64 } from "./sorafsPinDetail.js";
 import { buildPacs008Message, buildPacs009Message } from "./isoBridge.js";
 import { looksLikeIban, normalizeIban } from "./identifiers.js";
 import {
@@ -84,7 +85,6 @@ import {
 } from "./toriiCompatibility.js";
 import { registerPrivacyExact12CapabilityManifestTransportV1 } from "./privacyCapabilityTransport.js";
 import {
-  parseStrictLosslessJson,
   parseStrictLosslessIntegerJson,
   stringifyStrictLosslessIntegerJson,
 } from "./strictLosslessJson.js";
@@ -170,10 +170,6 @@ import {
 } from "./sorafsOrderbookSubmission.js";
 export { SorafsOrderbookSubmissionAmbiguousError };
 
-const CANONICAL_AUTH_FIELD = "canonicalAuth";
-const EXPECTED_FINALIZED_HASH_FIELD = "expectedFinalizedBlockHashHex";
-const EXPECTED_FINALIZED_HEIGHT_FIELD = "expectedFinalizedHeight";
-const GOVERNANCE_MANIFEST_ADMISSION_CONTEXT = "governance.manifest_admission";
 const DEFAULT_PAGE_SIZE = 100;
 const EXPLORER_CURSOR_DEFAULT_LIMIT = 25;
 const EXPLORER_CURSOR_MAX_LIMIT = 100;
@@ -444,13 +440,13 @@ const IVM_PROVE_WAIT_OPTION_KEYS = new Set([
   "signal",
   "intervalMs",
   "timeoutMs",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
-const ALIAS_CANONICAL_AUTH_OPTION_KEYS = new Set([CANONICAL_AUTH_FIELD]);
+const ALIAS_CANONICAL_AUTH_OPTION_KEYS = new Set(["canonicalAuth"]);
 const ALIAS_BY_ACCOUNT_OPTION_KEYS = new Set([
   "dataspace",
   "domain",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 
 const RETAIL_RECIPIENT_LOOKUP_REQUEST_KEYS = new Set([
@@ -508,7 +504,7 @@ function decodeTransactionReceiptPayload(payload, nativeRuntime) {
   } catch (cause) {
     rejectError("cannot decode a non-empty Norito transaction receipt: the native decoder is unavailable", { cause });
   }
-  if (typeof native.decodeTransactionReceiptJson !== JS_TYPE_FUNCTION) {
+  if (typeof native.decodeTransactionReceiptJson !== "function") {
     rejectError("cannot decode a non-empty Norito transaction receipt: the native binding does not expose decodeTransactionReceiptJson");
   }
   let json;
@@ -528,6 +524,9 @@ function decodeTransactionReceiptPayload(payload, nativeRuntime) {
   }
 }
 
+const HEADER_SORA_PROOF = "sora-proof";
+const HEADER_SORA_NAME = "sora-name";
+const HEADER_SORA_PROOF_STATUS = "sora-proof-status";
 const HEADER_SORA_PDP_COMMITMENT = "sora-pdp-commitment";
 
 const EVIDENCE_KIND = "SumeragiV2Equivocation";
@@ -646,11 +645,11 @@ const KAIGI_CALL_SIGNAL_FIELDS = new Set([
 const KAIGI_SIGNAL_SCHEMA_V1 = "iroha-demo-kaigi-chain-signal/v1";
 
 function ownDataMethod(target, name) {
-  if (target === null || (typeof target !== JS_TYPE_OBJECT && typeof target !== JS_TYPE_FUNCTION)) {
+  if (target === null || (typeof target !== "object" && typeof target !== "function")) {
     return null;
   }
   const descriptor = Object.getOwnPropertyDescriptor(target, name);
-  return descriptor && "value" in descriptor && typeof descriptor.value === JS_TYPE_FUNCTION
+  return descriptor && "value" in descriptor && typeof descriptor.value === "function"
     ? descriptor.value
     : null;
 }
@@ -666,7 +665,7 @@ function callIntrinsicOrOwnMethod(target, intrinsic, name, ...args) {
       branded = false;
     }
   }
-  if (typeof intrinsic === JS_TYPE_FUNCTION && branded) {
+  if (typeof intrinsic === "function" && branded) {
     return Reflect.apply(intrinsic, target, args);
   }
   const own = ownDataMethod(target, name);
@@ -745,7 +744,7 @@ function responseStatusTextWithoutUserGetter(response) {
     }
   }
   const descriptor = Object.getOwnPropertyDescriptor(response, "statusText");
-  return descriptor && "value" in descriptor && typeof descriptor.value === JS_TYPE_STRING
+  return descriptor && "value" in descriptor && typeof descriptor.value === "string"
     ? descriptor.value
     : null;
 }
@@ -766,7 +765,7 @@ function responseUrlWithoutUserGetter(response) {
     }
     url = descriptor.value;
   }
-  if (typeof url !== JS_TYPE_STRING || url.length === 0) {
+  if (typeof url !== "string" || url.length === 0) {
     rejectType("Torii response URL must be a non-empty string");
   }
   return url;
@@ -794,41 +793,8 @@ function responseRedirectedWithoutUserGetter(response) {
   return redirected;
 }
 
-function splitCacheControlDirectives(value) {
-  const directives = [];
-  let directiveStart = 0;
-  let inQuotedString = false;
-  let escaped = false;
-
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (inQuotedString && character === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (character === '"') {
-      inQuotedString = !inQuotedString;
-      continue;
-    }
-    if (!inQuotedString && character === ",") {
-      directives.push(value.slice(directiveStart, index));
-      directiveStart = index + 1;
-    }
-  }
-
-  if (inQuotedString || escaped) {
-    return null;
-  }
-  directives.push(value.slice(directiveStart));
-  return directives;
-}
-
 function ignoreCancellationResult(result) {
-  if (result && typeof result.then === JS_TYPE_FUNCTION) {
+  if (result && typeof result.then === "function") {
     Promise.resolve(result).catch(() => {});
   }
 }
@@ -951,7 +917,7 @@ function copyArrayBufferBytes(buffer, byteOffset, byteLength) {
 }
 
 const KAIGI_CALL_EVENT_KIND_VALUES = new Set(["roster_updated", "ended"]);
-const SORAFS_REPLICATION_STATUS_VALUES = new Set(["pending", "completed", "cancelled", "expired"]);
+const SORAFS_REPLICATION_STATUS_VALUES = new Set(["pending", "completed", "expired"]);
 const SORAFS_PIN_STATUS_VALUES = new Set(["pending", "approved", "retired"]);
 const SORAFS_PIN_LIST_MAX_ITEMS = 256;
 const SORAFS_PIN_LIST_MIN_PAGE_BYTES = 1024;
@@ -991,7 +957,7 @@ function encodeCanonicalVersionedSignedTransactionV1(payload, nativeRuntime) {
   const native = resolveNativeBinding(nativeRuntime);
   if (
     !native ||
-    typeof native.encodeSignedTransactionVersioned !== JS_TYPE_FUNCTION
+    typeof native.encodeSignedTransactionVersioned !== "function"
   ) {
     rejectError("Canonical VersionedSignedTransaction V1 validation requires native encodeSignedTransactionVersioned.");
   }
@@ -1010,7 +976,7 @@ async function encodeTransactionPayloadBatch(payloads, nativeRuntime) {
   const native = resolveOptionalNativeBinding(nativeRuntime);
   if (
     native &&
-    typeof native.encodeTransactionPayloadBatch === JS_TYPE_FUNCTION
+    typeof native.encodeTransactionPayloadBatch === "function"
   ) {
     const encoded = Buffer.from(
       native.encodeTransactionPayloadBatch(
@@ -1037,7 +1003,7 @@ function isAbsoluteUrl(candidate) {
   if (candidate instanceof URL) {
     return true;
   }
-  if (typeof candidate !== JS_TYPE_STRING) {
+  if (typeof candidate !== "string") {
     return false;
   }
   return /^[a-z][a-z0-9+.-]*:\/\//iu.test(candidate);
@@ -1056,7 +1022,7 @@ const ITERABLE_LIST_OPTION_KEYS = new Set([
   "countMode",
   "count_mode",
   "signal",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const ASSET_ID_LIST_OPTION_KEYS = new Set([
   ...ITERABLE_LIST_OPTION_KEYS,
@@ -1066,7 +1032,7 @@ const ACCOUNT_PERMISSIONS_LIST_OPTION_KEYS = new Set([
   "limit",
   "offset",
   "signal",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const CONTRACT_ACTIVITY_LIST_OPTION_KEYS = new Set([
   ...ITERABLE_LIST_OPTION_KEYS,
@@ -1132,7 +1098,7 @@ const ITERABLE_OPTION_KEYS = new Set([
   "onlyMissingVerdict",
   "platformPolicy",
   "includeExpired",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_ALIAS_ITERATOR_OPTION_KEYS = new Set([
   "namespace",
@@ -1142,15 +1108,15 @@ const SORAFS_ALIAS_ITERATOR_OPTION_KEYS = new Set([
   "pageSize",
   "maxItems",
   "signal",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_PIN_ITERATOR_OPTION_KEYS = new Set([
   "status",
   "limit",
   "maxBytes",
   "afterDigestHex",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "pageSize",
   "maxItems",
   "signal",
@@ -1163,50 +1129,50 @@ const SORAFS_REPLICATION_ITERATOR_OPTION_KEYS = new Set([
   "pageSize",
   "maxItems",
   "signal",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_REPUTATION_CACHE_OPTION_KEYS = new Set([
   "ifNoneMatch",
   "headers",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_REPUTATION_EVENT_OPTION_KEYS = new Set([
   "since",
   "limit",
   "ifNoneMatch",
   "headers",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_REPUTATION_STREAM_OPTION_KEYS = new Set([
   "since",
   "limit",
   "headers",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
-const SORAFS_HEDGING_BILLING_AUTH_OPTION_KEYS = new Set([CANONICAL_AUTH_FIELD]);
+const SORAFS_HEDGING_BILLING_AUTH_OPTION_KEYS = new Set(["canonicalAuth"]);
 const SORAFS_BILLING_STATEMENT_LIST_OPTION_KEYS = new Set([
   "expectedCheckpointFingerprintHex",
   "afterStatementIdHex",
   "limit",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_HEDGING_PROJECTION_OPTION_KEYS = new Set([
   "expectedCheckpointFingerprintHex",
   "afterHex",
   "limit",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const SORAFS_ORDERBOOK_READ_OPTION_KEYS = new Set([
   "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "afterIdHex",
   "headers",
 ]);
 const SORAFS_ORDERBOOK_EVENT_OPTION_KEYS = new Set([
   "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "afterSequence",
   "afterBlockHeight",
   "afterBlockHashHex",
@@ -1216,8 +1182,8 @@ const SORAFS_ORDERBOOK_EVENT_OPTION_KEYS = new Set([
 ]);
 const SORAFS_ORDERBOOK_STREAM_OPTION_KEYS = new Set([
   "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "afterSequence",
   "afterBlockHeight",
   "afterBlockHashHex",
@@ -1225,8 +1191,8 @@ const SORAFS_ORDERBOOK_STREAM_OPTION_KEYS = new Set([
 ]);
 const SORAFS_ORDERBOOK_WEBSOCKET_OPTION_KEYS = new Set([
   "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "afterSequence",
   "afterBlockHeight",
   "afterBlockHashHex",
@@ -1235,8 +1201,8 @@ const SORAFS_ORDERBOOK_WEBSOCKET_OPTION_KEYS = new Set([
 ]);
 const SORAFS_ORDERBOOK_WEBSOCKET_DIAL_OPTION_KEYS = new Set([
   "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "afterSequence",
   "afterBlockHeight",
   "afterBlockHashHex",
@@ -1248,8 +1214,8 @@ const SORAFS_ORDERBOOK_WEBSOCKET_DIAL_OPTION_KEYS = new Set([
 ]);
 const SORAFS_ORDERBOOK_WEBSOCKET_STREAM_OPTION_KEYS = new Set([
   "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
+  "expectedFinalizedHeight",
+  "expectedFinalizedBlockHashHex",
   "afterSequence",
   "afterBlockHeight",
   "afterBlockHashHex",
@@ -1272,7 +1238,7 @@ const ITERABLE_QUERY_OPTION_KEYS = new Set([
   "queryName",
   "select",
   "signal",
-  CANONICAL_AUTH_FIELD,
+  "canonicalAuth",
 ]);
 const TRANSACTION_QUERY_OPTION_KEYS = [
   "assetId",
@@ -1303,7 +1269,7 @@ const EXPLORER_RWA_ITERATOR_OPTION_KEYS = new Set([
   ...EXPLORER_RWA_LIST_OPTION_KEYS,
   "maxItems",
 ]);
-const UPLOAD_ATTACHMENT_OPTION_KEYS = new Set(["contentType", "content_type", "signal", CANONICAL_AUTH_FIELD]);
+const UPLOAD_ATTACHMENT_OPTION_KEYS = new Set(["contentType", "content_type", "signal", "canonicalAuth"]);
 export class TransactionStatusError extends Error {
   constructor(hashHex, status, payload) {
     const statusLabel = status == null ? "unknown" : String(status);
@@ -1402,14 +1368,14 @@ export class ToriiHttpError extends Error {
  * @returns {string | null}
  */
 export function extractPipelineStatusKind(payload) {
-  if (!payload || typeof payload !== JS_TYPE_OBJECT) {
+  if (!payload || typeof payload !== "object") {
     return null;
   }
   const status = payload.status;
-  if (!status || typeof status !== JS_TYPE_OBJECT || Array.isArray(status)) {
+  if (!status || typeof status !== "object" || Array.isArray(status)) {
     return null;
   }
-  return typeof status.kind === JS_TYPE_STRING ? status.kind : null;
+  return typeof status.kind === "string" ? status.kind : null;
 }
 
 export function decodePdpCommitmentHeader(headers) {
@@ -1424,7 +1390,7 @@ export function decodePdpCommitmentHeader(headers) {
   try {
     return strictDecodeBase64(value);
   } catch (err) {
-    const message = err && typeof err.message === JS_TYPE_STRING ? err.message : String(err);
+    const message = err && typeof err.message === "string" ? err.message : String(err);
     rejectError(`Failed to decode Sora-PDP-Commitment header: ${message}`);
   }
 }
@@ -1534,6 +1500,9 @@ export class ToriiClient {
     dataModelValidation: { status: "unknown", actual: null },
     dataModelValidationPromise: null,
   };
+  #sorafsAliasWarningHook;
+  #sorafsPolicyOverrides;
+  #sorafsResolvedPolicy = null;
   #statusState = createStatusSnapshotState();
 
   /**
@@ -1555,6 +1524,8 @@ export class ToriiClient {
    * @param {LocalSigningContext} [options.localSigningContext] Immutable context required by local-signing APIs.
    * @param {OperatorSigningContext} [options.operatorSigningContext] Immutable exact-network signer required by operator-only APIs.
    * @param {CanonicalRequestAuth} [options.canonicalRequestAuth] Default exact-network signer for authenticated calls, including expensive query POSTs and optional-auth dataspace reads.
+   * @param {object} [options.sorafsAliasPolicy] Override SoraFS alias cache TTLs (seconds).
+   * @param {(warning: {alias: string | null, evaluation: {state: string | null, statusLabel: string | null, rotationDue: boolean, ageSeconds: number | null, generatedAtUnix: number | null, expiresAtUnix: number | null, expiresInSeconds: number | null, servable: boolean}}) => void} [options.onSorafsAliasWarning]
  */
   constructor(baseUrl, options = {}) {
     if (!baseUrl) {
@@ -1574,8 +1545,6 @@ export class ToriiClient {
       }
     }
     for (const field of [
-      "sorafsAliasPolicy",
-      "onSorafsAliasWarning",
       "__nativeBinding",
       "sorafsGatewayFetch",
       "generateDaProofSummary",
@@ -1613,7 +1582,7 @@ export class ToriiClient {
     );
     const normalizedBaseUrl = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
     const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
-    if (typeof fetchImpl !== JS_TYPE_FUNCTION) {
+    if (typeof fetchImpl !== "function") {
       rejectError("fetch implementation is required");
     }
     Object.defineProperties(this, { _baseUrl: { value: normalizedBaseUrl }, _fetch: { value: fetchImpl } });
@@ -1624,7 +1593,7 @@ export class ToriiClient {
     if (
       opts[TORII_TEST_NATIVE_BINDING] !== undefined &&
       (opts[TORII_TEST_NATIVE_BINDING] === null ||
-        typeof opts[TORII_TEST_NATIVE_BINDING] !== JS_TYPE_OBJECT)
+        typeof opts[TORII_TEST_NATIVE_BINDING] !== "object")
     ) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
@@ -1647,7 +1616,7 @@ export class ToriiClient {
     );
     const sorafsGatewayApi = _createSorafsGatewayApi(this._nativeRuntime);
     const testHooks = opts[TORII_TEST_HOOKS] ?? {};
-    if (testHooks === null || typeof testHooks !== JS_TYPE_OBJECT || Array.isArray(testHooks)) {
+    if (testHooks === null || typeof testHooks !== "object" || Array.isArray(testHooks)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
         "ToriiClient internal test hooks must be an object",
@@ -1656,7 +1625,7 @@ export class ToriiClient {
     }
     if (
       testHooks.sorafsGatewayFetch !== undefined &&
-      typeof testHooks.sorafsGatewayFetch !== JS_TYPE_FUNCTION
+      typeof testHooks.sorafsGatewayFetch !== "function"
     ) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
@@ -1666,7 +1635,7 @@ export class ToriiClient {
     }
     if (
       testHooks.generateDaProofSummary !== undefined &&
-      typeof testHooks.generateDaProofSummary !== JS_TYPE_FUNCTION
+      typeof testHooks.generateDaProofSummary !== "function"
     ) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
@@ -1701,7 +1670,7 @@ export class ToriiClient {
     const allowInsecure =
       opts.allowInsecure ??
       (opts.config &&
-        typeof opts.config === JS_TYPE_OBJECT &&
+        typeof opts.config === "object" &&
         opts.config.allowInsecure) ??
       false;
     this.#allowInsecure = requireExactBoolean(
@@ -1712,6 +1681,8 @@ export class ToriiClient {
     delete overrides.fetchImpl;
     delete overrides.config;
     delete overrides.allowInsecure;
+    delete overrides.sorafsAliasPolicy;
+    delete overrides.onSorafsAliasWarning;
     delete overrides[TORII_TEST_HOOKS];
     delete overrides[TORII_TEST_NATIVE_BINDING];
     delete overrides.localSigningContext;
@@ -1721,6 +1692,31 @@ export class ToriiClient {
       config: opts.config,
       overrides,
     });
+    if (
+      opts.sorafsAliasPolicy !== undefined &&
+      opts.sorafsAliasPolicy !== null &&
+      !isPlainObject(opts.sorafsAliasPolicy)
+    ) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_OBJECT,
+        "sorafsAliasPolicy must be a plain object when provided",
+        "ToriiClient.options.sorafsAliasPolicy",
+      );
+    }
+    this.#sorafsPolicyOverrides = opts.sorafsAliasPolicy ? { ...opts.sorafsAliasPolicy } : null;
+    if (
+      opts.onSorafsAliasWarning !== undefined &&
+      opts.onSorafsAliasWarning !== null &&
+      typeof opts.onSorafsAliasWarning !== "function"
+    ) {
+      throw createValidationError(
+        ValidationErrorCode.INVALID_OBJECT,
+        "onSorafsAliasWarning must be a function when provided",
+        "ToriiClient.options.onSorafsAliasWarning",
+      );
+    }
+    this.#sorafsAliasWarningHook =
+      typeof opts.onSorafsAliasWarning === "function" ? opts.onSorafsAliasWarning : null;
     const parsedBase = new URL(this._baseUrl.endsWith("/") ? this._baseUrl : `${this._baseUrl}/`);
     this.#baseHost = parsedBase.host;
     this.#baseProtocol = parsedBase.protocol.toLowerCase();
@@ -1784,7 +1780,7 @@ export class ToriiClient {
       "submitKagemushaTopUp",
     );
     assertSupportedOptionKeys(rest, new Set([]), "submitKagemushaTopUp options");
-    if (typeof operationId === JS_TYPE_STRING) {
+    if (typeof operationId === "string") {
       rejectType("submitKagemushaTopUp operationId must be exact nonzero 32-byte binary data");
     }
     const optional = await loadToriiOptionalModule();
@@ -2586,6 +2582,24 @@ export class ToriiClient {
   }
 
   /**
+   * Query committed transactions visible to the authenticated viewer
+   * (`POST /v1/transactions/visible/query`).
+   * @param {IterableQueryOptions & {assetId?: string, authority?: string, resultOk?: boolean, sinceTimestampMs?: number, untilTimestampMs?: number}} [options]
+   * @returns {Promise<{items: Array<object>, total: number}>}
+   */
+  async queryVisibleTransactions(options = {}) {
+    const normalizedOptions = normalizeTransactionQueryOptions(
+      options,
+      "options for /v1/transactions/visible/query",
+    );
+    return this._queryIterable(
+      "/v1/transactions/visible/query",
+      normalizedOptions,
+      normalizeAccountTransactionListResponse,
+    );
+  }
+
+  /**
    * Iterate over transactions involving an account.
    * @param {string} accountId
    * @param {AccountTransactionIteratorOptions} [options]
@@ -2620,6 +2634,15 @@ export class ToriiClient {
    */
   iterateTransactionsQuery(options = {}) {
     return this._iterateIterable(this.queryTransactions.bind(this), options);
+  }
+
+  /**
+   * Iterate committed viewer-visible transactions via the structured query endpoint.
+   * @param {PaginationIteratorOptions} [options]
+   * @returns {AsyncGenerator<object, void, unknown>}
+   */
+  iterateVisibleTransactionsQuery(options = {}) {
+    return this._iterateIterable(this.queryVisibleTransactions.bind(this), options);
   }
 
   /**
@@ -2996,7 +3019,6 @@ export class ToriiClient {
       "registerVerifyingKey response",
       {
         networkId: signingContext.networkId,
-        networkPrefix: signingContext.chainDiscriminant,
         operation: "register",
         request: normalizedPayload,
       },
@@ -3030,7 +3052,6 @@ export class ToriiClient {
       "updateVerifyingKey response",
       {
         networkId: signingContext.networkId,
-        networkPrefix: signingContext.chainDiscriminant,
         operation: "update",
         request: normalizedPayload,
       },
@@ -3298,147 +3319,6 @@ export class ToriiClient {
   }
 
   /**
-   * Request one same-snapshot, next-height Hijiri validation-fee quote.
-   * Request and response bytes remain native Norito; the native verifier binds
-   * the returned account, transfer count, arithmetic, hashes, and successor
-   * height to the exact request archive before this method returns.
-   */
-  async quoteValidationFeeHijiri(
-    accountId,
-    qualifyingTransferCount,
-    options,
-  ) {
-    const signingContext = requireLocalDraftSigningContext(this._localSigningContext, "quoteValidationFeeHijiri");
-    const {
-      VALIDATION_FEE_HIJIRI_QUOTE_MAX_RESPONSE_BYTES,
-      VALIDATION_FEE_HIJIRI_QUOTE_PATH,
-      createValidationFeeHijiriQuoteApi,
-    } = await loadToriiOptionalModule();
-    const {
-      encodeValidationFeeHijiriQuoteRequestV1,
-      verifyValidationFeeHijiriQuoteResponseV1,
-    } = createValidationFeeHijiriQuoteApi(this._nativeRuntime);
-    const { signal, canonicalAuth } = normalizeVpnSessionOptions(
-      options,
-      "quoteValidationFeeHijiri",
-    );
-    if (new URL(this._baseUrl).protocol.toLowerCase() !== "https:") {
-      rejectError("Hijiri validation-fee quote requests require an HTTPS Torii base URL");
-    }
-    const requestNorito = encodeValidationFeeHijiriQuoteRequestV1(
-      accountId,
-      qualifyingTransferCount,
-    );
-    const response = await this._request(
-      "POST",
-      VALIDATION_FEE_HIJIRI_QUOTE_PATH,
-      {
-        headers: {
-          "Content-Type": APPLICATION_NORITO,
-          "Content-Encoding": "identity",
-          Accept: APPLICATION_NORITO,
-          "Accept-Encoding": "identity",
-          "Cache-Control": "no-store",
-        },
-        body: requestNorito,
-        signal,
-        canonicalAuth,
-      },
-    );
-    const expectedResponseUrl = new URL(
-      VALIDATION_FEE_HIJIRI_QUOTE_PATH,
-      `${this._baseUrl}/`,
-    ).toString();
-    let responseUrl;
-    let responseRedirected;
-    try {
-      responseUrl = responseUrlWithoutUserGetter(response);
-      responseRedirected = responseRedirectedWithoutUserGetter(response);
-    } catch (error) {
-      cancelResponseBodyBestEffort(
-        response,
-        "Hijiri validation-fee quote rejected unreadable redirect metadata",
-      );
-      throw error;
-    }
-    if (responseRedirected || responseUrl !== expectedResponseUrl) {
-      const error = new TypeError(
-        "Hijiri validation-fee quote response must come from the exact signed URL without redirects",
-      );
-      cancelResponseBodyBestEffort(response, error);
-      throw error;
-    }
-    const responseStatus = responseStatusWithoutUserGetter(response);
-    if (
-      responseStatus === 200 &&
-      this._getHeader(response, "x-iroha-reject-code") !== null
-    ) {
-      const error = new TypeError(
-        "successful Hijiri validation-fee quote carried a rejection code",
-      );
-      await cancelSccpResponseBody(response, error);
-      throw error;
-    }
-    const contentType = this._getHeader(response, "content-type") ?? "";
-    if (contentType.trim().toLowerCase() !== APPLICATION_NORITO) {
-      const error = new TypeError(
-        "Hijiri validation-fee quote response must use exact application/x-norito",
-      );
-      await cancelSccpResponseBody(response, error);
-      throw error;
-    }
-    const contentEncoding = this._getHeader(response, "content-encoding");
-    if (
-      contentEncoding !== null &&
-      contentEncoding.trim().toLowerCase() !== "identity"
-    ) {
-      const error = new TypeError(
-        "Hijiri validation-fee quote response Content-Encoding must be identity",
-      );
-      await cancelSccpResponseBody(response, error);
-      throw error;
-    }
-    const cacheControlDirectives = splitCacheControlDirectives(
-      this._getHeader(response, "cache-control") ?? "",
-    );
-    const cacheControl = new Set(
-      (cacheControlDirectives ?? [])
-        .map((directive) => directive.trim().toLowerCase())
-        .filter(Boolean),
-    );
-    const cacheControlNames = new Set(
-      [...cacheControl].map((token) => token.split("=", 1)[0].trim()),
-    );
-    if (
-      cacheControlDirectives === null ||
-      !cacheControl.has("private") ||
-      !cacheControl.has("no-store") ||
-      cacheControlNames.has("public")
-    ) {
-      const error = new TypeError(
-        "Hijiri validation-fee quote response must remain private and no-store and must not be public",
-      );
-      await cancelSccpResponseBody(response, error);
-      throw error;
-    }
-    const { bytes: responseBytes } = await this._readBoundedResponseBytes(
-      response,
-      VALIDATION_FEE_HIJIRI_QUOTE_MAX_RESPONSE_BYTES,
-      "Hijiri validation-fee quote",
-      { signal },
-    );
-    const responseNorito = Buffer.from(responseBytes);
-    if (responseStatus !== 200) {
-      rejectError(`Hijiri validation-fee quote returned unexpected status ${responseStatus}; expected 200`);
-    }
-    return verifyValidationFeeHijiriQuoteResponseV1(
-      responseNorito,
-      requestNorito,
-      signingContext.chainDiscriminant,
-    );
-  }
-
-  /**
    * Fetch and locally verify one bounded validation-fee consensus proof page.
    *
    * @param {object} binding exact immutable ledger binding
@@ -3450,19 +3330,18 @@ export class ToriiClient {
     checkpoint = null,
     options,
   ) {
-    const signingContext = requireLocalDraftSigningContext(this._localSigningContext, "getValidationFeeCurrentPolicyProofPage");
     const {
       VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH,
       VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
       createValidationFeeConsensusApi,
       normalizeValidationFeeCheckpointV1,
-      normalizeValidationFeeLedgerBindingV1,
+      normalizeValidationFeeLedgerBindingV2,
     } = await loadToriiOptionalModule();
     const {
       encodeValidationFeeCurrentPolicyProofRequestV1,
       verifyValidationFeeCurrentPolicyProofV1,
     } = createValidationFeeConsensusApi(this._nativeRuntime);
-    const normalizedBinding = normalizeValidationFeeLedgerBindingV1(binding);
+    const normalizedBinding = normalizeValidationFeeLedgerBindingV2(binding);
     const normalizedCheckpoint =
       checkpoint === null || checkpoint === undefined
         ? normalizedBinding.checkpoint
@@ -3506,7 +3385,6 @@ export class ToriiClient {
       proofNorito,
       normalizedBinding,
       normalizedCheckpoint,
-      signingContext.chainDiscriminant,
     );
     const promotedCheckpoint = Object.freeze({
       height: projection.evaluated_block_height,
@@ -3528,16 +3406,16 @@ export class ToriiClient {
   async catchUpValidationFeeCurrentPolicyProof(binding, options) {
     const {
       normalizeValidationFeeCheckpointV1,
-      normalizeValidationFeeLedgerBindingV1,
+      normalizeValidationFeeLedgerBindingV2,
     } = await loadToriiOptionalModule();
-    const normalizedBinding = normalizeValidationFeeLedgerBindingV1(binding);
+    const normalizedBinding = normalizeValidationFeeLedgerBindingV2(binding);
     const normalizedOptions = ensureRecord(
       options,
       "catchUpValidationFeeCurrentPolicyProof options",
     );
     assertSupportedOptionKeys(
       normalizedOptions,
-      new Set(["checkpoint", "maxPages", "signal", CANONICAL_AUTH_FIELD]),
+      new Set(["checkpoint", "maxPages", "signal", "canonicalAuth"]),
       "catchUpValidationFeeCurrentPolicyProof options",
     );
     let checkpoint =
@@ -3904,12 +3782,7 @@ export class ToriiClient {
       canonicalAuth,
     });
     await this._expectStatus(response, [200]);
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response,
-      SCCP_JSON_RESPONSE_MAX_BYTES,
-      "sorafs alias list response",
-      { signal },
-    );
+    const payload = await this._maybeJson(response);
     if (!payload) {
       rejectError("sorafs alias list endpoint returned no payload");
     }
@@ -3948,9 +3821,7 @@ export class ToriiClient {
       signal,
     });
     await this._expectStatus(response, [200]);
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response, SCCP_JSON_RESPONSE_MAX_BYTES, "sorafs pin list response", { signal },
-    );
+    const payload = await this._maybeJson(response);
     if (!payload) {
       rejectError("sorafs pin list endpoint returned no payload");
     }
@@ -4042,7 +3913,7 @@ export class ToriiClient {
 
   /**
    * List SoraFS replication orders with attestation metadata (`GET /v1/sorafs/replication`).
-   * @param {SorafsReplicationListOptions} options
+   * @param {{status?: "pending"|"completed"|"expired", manifestDigestHex?: string, limit?: number, offset?: number, signal?: AbortSignal, canonicalAuth: CanonicalRequestAuth}} options
    * @returns {Promise<SorafsReplicationListResponse>}
    */
   async listSorafsReplicationOrders(options) {
@@ -4058,16 +3929,11 @@ export class ToriiClient {
       canonicalAuth,
     });
     await this._expectStatus(response, [200]);
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response, SCCP_JSON_RESPONSE_MAX_BYTES, "sorafs replication list response", { signal },
-    );
+    const payload = await this._maybeJson(response);
     if (!payload) {
       rejectError("sorafs replication list endpoint returned no payload");
     }
-    const { createSorafsReplicationResponseNormalizer } = await loadToriiOptionalModule();
-    return createSorafsReplicationResponseNormalizer({
-      account: (value, context) => ToriiClient._requireAccountId(value, context),
-    }).normalize(payload, params);
+    return normalizeSorafsReplicationListResponse(payload);
   }
 
   /**
@@ -5006,61 +4872,41 @@ export class ToriiClient {
   }
 
   /**
-   * Fetch the finalized native SoraFS pin record (`GET /v1/sorafs/pin/{digest}`).
+   * Fetch a SoraFS pin manifest (`GET /v1/sorafs/pin/{digest}`) with alias proof enforcement.
    * @param {string} digestHex Manifest digest (hex string).
-   * @param {SorafsPinManifestReadOptions} [options]
+   * @param {{ headers?: Record<string, string>, signal?: AbortSignal }} [options]
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async getSorafsPinManifest(digestHex, options = {}) {
-    const normalized = requireNonZeroLowerHex32String(digestHex, "digestHex");
+    const normalized = requireHexString(digestHex, "digestHex");
     const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
       options,
       "getSorafsPinManifest",
     );
-    assertSupportedOptionKeys(rest, new Set([
-      "headers", EXPECTED_FINALIZED_HEIGHT_FIELD, EXPECTED_FINALIZED_HASH_FIELD,
-    ]), "getSorafsPinManifest options");
-    const expected = { digestHex: normalized };
-    const hasHeight = rest.expectedFinalizedHeight !== undefined;
-    const hasHash = rest.expectedFinalizedBlockHashHex !== undefined;
-    if (hasHeight !== hasHash) {
-      rejectType("expectedFinalizedHeight and expectedFinalizedBlockHashHex must be supplied together");
-    }
-    let params;
-    if (hasHeight) {
-      expected.height = normalizeSorafsPinU64(
-        rest.expectedFinalizedHeight, EXPECTED_FINALIZED_HEIGHT_FIELD,
-      );
-      if (expected.height === 0) rejectType("expectedFinalizedHeight must be positive");
-      expected.blockHashHex = requireNonZeroLowerHex32String(
-        rest.expectedFinalizedBlockHashHex, EXPECTED_FINALIZED_HASH_FIELD,
-      );
-      params = {
-        expected_finalized_height: String(expected.height),
-        expected_finalized_block_hash_hex: expected.blockHashHex,
-      };
-    }
-    const response = await this._request("GET", `/v1/sorafs/pin/${normalized}`, {
-      headers: { Accept: APPLICATION_JSON, ...(rest.headers ?? {}) },
-      params,
-      signal,
-    });
+    const headers = {
+      Accept: APPLICATION_JSON,
+      ...(rest.headers ?? {}),
+    };
+    const response = await this._request(
+      "GET",
+      `/v1/sorafs/pin/${normalized}`,
+      {
+        headers,
+        signal,
+      },
+    );
     await this._expectStatus(response, [200, 404]);
     if (response.status === 404) {
-      return discardResponseBody(response, "sorafs pin manifest was not found", signal);
+      return null;
     }
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response, SCCP_JSON_RESPONSE_MAX_BYTES, "sorafs pin manifest response",
-      { signal, floatingPointPaths: [["manifest", "metadata"]] },
-    );
-    sorafsPinDetail.normalize(payload, expected);
-    return payload;
+    this._enforceSorafsAliasPolicy(response);
+    return this._maybeJson(response);
   }
 
   /**
    * Fetch a SoraFS pin manifest with typed output.
    * @param {string} digestHex
-   * @param {SorafsPinManifestReadOptions} [options]
+   * @param {{ headers?: Record<string, string>, signal?: AbortSignal }} [options]
    * @returns {Promise<SorafsPinManifestResponse>}
    */
   async getSorafsPinManifestTyped(digestHex, options = {}) {
@@ -5068,7 +4914,7 @@ export class ToriiClient {
     if (!payload) {
       rejectError("sorafs pin manifest endpoint returned 404");
     }
-    return sorafsPinDetail.normalize(payload);
+    return normalizeSorafsPinManifestResponse(payload);
   }
 
   /**
@@ -5286,7 +5132,7 @@ export class ToriiClient {
     }
     const normalized = normalizeDaIngestResponse(payload);
     const pdpHeader =
-      response.headers && typeof response.headers.get === JS_TYPE_FUNCTION
+      response.headers && typeof response.headers.get === "function"
         ? response.headers.get(HEADER_SORA_PDP_COMMITMENT)
         : null;
     if (artifactDir) {
@@ -5936,7 +5782,7 @@ export class ToriiClient {
       if (value === null || value === undefined) {
         return { route };
       }
-      if (typeof value === JS_TYPE_OBJECT && !Array.isArray(value)) {
+      if (typeof value === "object" && !Array.isArray(value)) {
         return { ...value, route };
       }
       return { value, route };
@@ -5976,7 +5822,7 @@ export class ToriiClient {
    * Throws ToriiDataModelMismatchError when the node data model version mismatches.
    * @param {ReadonlyArray<ArrayBufferView | ArrayBuffer | Buffer>} payloads
    * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<{acceptedCount: number, route?: object, outcomes?: Array<{signed_transaction_hash: string, status: number, reject_code: string | null}>}>}
+   * @returns {Promise<{acceptedCount: number, route?: object}>}
    */
   async submitTransactionBatch(payloads, options = {}) {
     const { signal } = normalizeSignalOnlyOption(options, "submitTransactionBatch");
@@ -6023,7 +5869,7 @@ export class ToriiClient {
         cause,
       );
     }
-    await this._expectStatus(response, [202, 207], { signal });
+    await this._expectStatus(response, [202], { signal });
     const acceptedHeader = this._getHeader(response, "x-iroha-transactions-accepted");
     const acceptedText = acceptedHeader == null ? "" : String(acceptedHeader);
     let acceptedCount = null;
@@ -6046,42 +5892,6 @@ export class ToriiClient {
         versionedPayloads.length,
         null,
         cause,
-      );
-    }
-    if (response.status === 207) {
-      try {
-        const native = resolveNativeRuntimeBinding(this._nativeRuntime);
-        if (typeof native.hashSignedTransaction !== JS_TYPE_FUNCTION) {
-          throw new TypeError("native transaction identity computation is unavailable");
-        }
-        const hashes = versionedPayloads.map((payload) => Buffer.from(native.hashSignedTransaction(payload)).toString("hex"));
-        const outcomes = await this._maybeBoundedJson(
-          response, 1024 * 1024, "transaction batch outcomes", { signal },
-        );
-        if (!Array.isArray(outcomes) || outcomes.length !== versionedPayloads.length ||
-            outcomes.some((entry, index) => !entry || typeof entry.signed_transaction_hash !== JS_TYPE_STRING ||
-              entry.signed_transaction_hash.toLowerCase() !== hashes[index] ||
-              !/^[a-fA-F0-9]{64}$/u.test(entry.signed_transaction_hash) ||
-              !Number.isInteger(entry.status) ||
-              !(entry.status === 202 || (entry.status >= 400 && entry.status <= 599)) ||
-              !(entry.reject_code === null || typeof entry.reject_code === JS_TYPE_STRING)) ||
-            outcomes.filter((entry) => entry.status === 202).length !== acceptedCount ||
-            acceptedCount === versionedPayloads.length) {
-          throw new TypeError("transaction batch outcome identities/statuses/count are malformed");
-        }
-        return { acceptedCount, outcomes };
-      } catch (cause) {
-        throw new TransactionBatchAdmissionAmbiguousError(
-          "Torii returned invalid transaction batch outcomes; reconcile every submitted hash before retrying.",
-          versionedPayloads.length, null, cause,
-        );
-      }
-    }
-    if (acceptedCount !== versionedPayloads.length) {
-      cancelResponseBodyBestEffort(response, "discarding contradictory all-accepted batch response");
-      throw new TransactionBatchAdmissionAmbiguousError(
-        "Torii returned 202 without accepting the complete batch; reconcile every submitted hash.",
-        versionedPayloads.length, acceptedCount,
       );
     }
     const route = this._extractSubmissionRoute(response);
@@ -6633,7 +6443,7 @@ export class ToriiClient {
 
   async _submitSoracloudAppInfraMutation(path, request, options, context) {
     const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
-    if (request == null || typeof request !== JS_TYPE_OBJECT || Array.isArray(request)) {
+    if (request == null || typeof request !== "object" || Array.isArray(request)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
         "request must be an object",
@@ -7534,10 +7344,9 @@ export class ToriiClient {
   }
 
   /**
-   * Fetch an exact governance referendum and its required frozen context/result.
-   * Unsigned integers above Number.MAX_SAFE_INTEGER are returned as bigint.
+   * Fetch a governance referendum (`GET /v1/gov/referenda/{id}`).
    * @param {string} referendumId
-   * @returns {Promise<ToriiGovernanceReferendumResponse | null>}
+   * @returns {Promise<Record<string, unknown> | null>}
    */
   async getGovernanceReferendum(referendumId, options) {
     const normalized = requireGovernanceSelectorString(referendumId, "referendumId");
@@ -7554,13 +7363,11 @@ export class ToriiClient {
       return null;
     }
     await this._expectStatus(response, [200]);
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response, SCCP_JSON_RESPONSE_MAX_BYTES, "governance referendum response", { signal },
-    );
+    const payload = await this._maybeJson(response);
     if (!payload) {
       rejectError("governance referendum endpoint returned no payload");
     }
-    return parseGovernanceReferendumResponseV1(payload);
+    return payload;
   }
 
   /**
@@ -7573,14 +7380,13 @@ export class ToriiClient {
     if (!payload) {
       return { found: false, referendum: null };
     }
-    return { found: payload.found, referendum: payload.found ? payload.referendum : null };
+    return parseGovernanceReferendumResult(payload);
   }
 
   /**
-   * Fetch exact referendum counts and their authoritative evaluated block coordinates.
-   * Unsigned integers above Number.MAX_SAFE_INTEGER are returned as bigint.
+   * Fetch referendum tally (`GET /v1/gov/tally/{id}`).
    * @param {string} referendumId
-   * @returns {Promise<ToriiGovernanceTally | null>}
+   * @returns {Promise<Record<string, unknown> | null>}
    */
   async getGovernanceTally(referendumId, options) {
     const normalized = requireGovernanceSelectorString(referendumId, "referendumId");
@@ -7597,13 +7403,11 @@ export class ToriiClient {
     if (response.status === 404) {
       return null;
     }
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response, SCCP_JSON_RESPONSE_MAX_BYTES, "governance tally response", { signal },
-    );
+    const payload = await this._maybeJson(response);
     if (!payload) {
       rejectError("governance tally endpoint returned no payload");
     }
-    return parseGovernanceTallyResponseV1(payload, normalized);
+    return payload;
   }
 
   /**
@@ -7617,15 +7421,14 @@ export class ToriiClient {
     if (!payload) {
       return createEmptyGovernanceTallyResult(normalizedId);
     }
-    const tally = payload;
+    const tally = parseGovernanceTally(payload);
     return { found: true, referendum_id: tally.referendum_id, tally };
   }
 
   /**
-   * Fetch the exact nested Core lock corpus, including required duration and custody.
-   * Unsigned integers above Number.MAX_SAFE_INTEGER are returned as bigint.
+   * Fetch referendum locks (`GET /v1/gov/locks/{id}`).
    * @param {string} referendumId
-   * @returns {Promise<ToriiGovernanceLocksResponse | null>}
+   * @returns {Promise<Record<string, unknown> | null>}
    */
   async getGovernanceLocks(referendumId, options) {
     const normalized = requireGovernanceSelectorString(referendumId, "referendumId");
@@ -7642,13 +7445,11 @@ export class ToriiClient {
     if (response.status === 404) {
       return null;
     }
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response, SCCP_JSON_RESPONSE_MAX_BYTES, "governance locks response", { signal },
-    );
+    const payload = await this._maybeJson(response);
     if (!payload) {
       rejectError("governance locks endpoint returned no payload");
     }
-    return parseGovernanceLocksResponseV1(payload, normalized);
+    return payload;
   }
 
   /**
@@ -7662,8 +7463,7 @@ export class ToriiClient {
     if (!payload) {
       return createEmptyGovernanceLocksResult(normalizedId);
     }
-    return { found: payload.found, referendum_id: payload.referendum_id,
-      locks: payload.found ? payload.locks.locks : {} };
+    return parseGovernanceLocksResult(payload);
   }
 
   /**
@@ -7708,7 +7508,7 @@ export class ToriiClient {
       normalizedOptions,
       new Set([
         "signal",
-        CANONICAL_AUTH_FIELD,
+        "canonicalAuth",
         "expectedProposalContentId",
         "expectedGovernanceAttemptId",
       ]),
@@ -7887,7 +7687,7 @@ export class ToriiClient {
     assertSupportedOptionKeys(
       normalizedOptions,
       new Set([
-        "signal", CANONICAL_AUTH_FIELD, "expectedKeySessionId", "expectedIdentityDigest",
+        "signal", "canonicalAuth", "expectedKeySessionId", "expectedIdentityDigest",
         "committeeSize",
       ]),
       `${context} options`,
@@ -7932,7 +7732,7 @@ export class ToriiClient {
     const normalizedOptions = ensureRecord(options, `${context} options`);
     assertSupportedOptionKeys(
       normalizedOptions,
-      new Set(["signal", CANONICAL_AUTH_FIELD, "expectedTransitionDigest"]),
+      new Set(["signal", "canonicalAuth", "expectedTransitionDigest"]),
       `${context} options`,
     );
     const { signal, canonicalAuth } = normalizeVpnSessionOptions(
@@ -8517,7 +8317,7 @@ export class ToriiClient {
     });
     await this._expectStatus(response, [200]);
     if (asText) {
-      if (typeof response.text === JS_TYPE_FUNCTION) {
+      if (typeof response.text === "function") {
         return response.text();
       }
       const buffer = Buffer.from(await response.arrayBuffer());
@@ -8648,7 +8448,7 @@ export class ToriiClient {
     );
     const params = {};
     const filterValue =
-      options && typeof options === JS_TYPE_OBJECT ? options.filter : undefined;
+      options && typeof options === "object" ? options.filter : undefined;
     const filterPayload = ToriiClient._normalizeEventFilter(filterValue);
     if (filterPayload) {
       params.filter = filterPayload;
@@ -8686,7 +8486,7 @@ export class ToriiClient {
       false,
     );
     const params = {};
-    if (options && typeof options === JS_TYPE_OBJECT) {
+    if (options && typeof options === "object") {
       if (options.authority !== undefined && options.authority !== null) {
         params.authority = ToriiClient._normalizeAccountId(options.authority, "authority");
       }
@@ -9050,7 +8850,7 @@ export class ToriiClient {
    * @returns {Promise<ConnectSessionResponse>}
    */
   async createConnectSession(input) {
-    if (!input || typeof input !== JS_TYPE_OBJECT) {
+    if (!input || typeof input !== "object") {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
         "createConnectSession input must be an object",
@@ -9107,7 +8907,7 @@ export class ToriiClient {
    * @returns {Promise<boolean>} True when the session existed.
    */
   async deleteConnectSession(sid) {
-    const input = typeof sid === JS_TYPE_OBJECT && sid !== null ? sid : { sid };
+    const input = typeof sid === "object" && sid !== null ? sid : { sid };
     const normalizedSid = normalizeConnectSid(input.sid, "sid");
     const tokenManagement = requireNonEmptyString(
       input.tokenManagement ?? input.token_management,
@@ -9416,14 +9216,11 @@ export class ToriiClient {
    * Prepare an unsigned contract-call transaction for local signing
    * (`POST /v1/contracts/call`).
    * @param {ContractCallRequest} request
-   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
+   * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<ContractCallResponse>}
   */
   async prepareContractCall(request = {}, options = {}) {
-    const { signal, canonicalAuth, rest } = normalizeCanonicalApplicationPostOptions(
-      options, "prepareContractCall", ToriiClient, this.#canonicalRequestAuth,
-    );
-    assertSupportedOptionKeys(rest, new Set([]), "prepareContractCall options");
+    const { signal } = normalizeSignalOnlyOption(options, "prepareContractCall");
     const payload = normalizeContractCallRequest(request);
     const draftIntent = normalizeContractCallDraftIntent(
       request,
@@ -9443,12 +9240,10 @@ export class ToriiClient {
       this._localSigningContext,
       "prepareContractCall",
     );
-    requireCanonicalApplicationAuthority(canonicalAuth, payload.authority, "prepareContractCall");
     const response = await this._request("POST", "/v1/contracts/call", {
       headers: JSON_REQUEST_HEADERS,
       body: JSON.stringify(payload),
       signal,
-      canonicalAuth,
     });
     await this._expectStatus(response, [200]);
     const body = await this._maybeJson(response);
@@ -9810,8 +9605,7 @@ export class ToriiClient {
     // Complete native request validation before consulting the off-wire trust
     // intent so malformed instruction archives fail before any network I/O.
     const { noritoEncodeMultisigProposeRequest } = await loadToriiOptionalModule();
-    requireLocalDraftSigningContext(this._localSigningContext, "proposeMultisig");
-    const requestBody = noritoEncodeMultisigProposeRequest(payload, this._localSigningContext.chainDiscriminant);
+    const requestBody = noritoEncodeMultisigProposeRequest(payload);
     const draftIntent = normalizeLocalTransactionDraftIntent(
       request,
       "proposeMultisig",
@@ -10693,7 +10487,7 @@ export class ToriiClient {
       resolvedOptions.onPoll === undefined || resolvedOptions.onPoll === null
         ? undefined
         : resolvedOptions.onPoll;
-    if (onPoll !== undefined && typeof onPoll !== JS_TYPE_FUNCTION) {
+    if (onPoll !== undefined && typeof onPoll !== "function") {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
         "wait.onPoll must be a function",
@@ -11053,7 +10847,7 @@ export class ToriiClient {
     // Sign only after the final URL query and request body are fixed.
     await applyOperatorRequestHeaders(initHeaders, operatorSigningContext, methodUpper, url, init.body);
     const retryProfileName =
-      typeof options.retryProfile === JS_TYPE_STRING && options.retryProfile
+      typeof options.retryProfile === "string" && options.retryProfile
         ? options.retryProfile
         : "default";
     const retryPolicy =
@@ -11061,19 +10855,19 @@ export class ToriiClient {
       this.#config.retryProfiles?.default ||
       null;
     const policyMaxRetries =
-      retryPolicy && typeof retryPolicy.maxRetries === JS_TYPE_NUMBER
+      retryPolicy && typeof retryPolicy.maxRetries === "number"
         ? retryPolicy.maxRetries
         : this.#config.maxRetries;
     const policyBackoffInitial =
-      retryPolicy && typeof retryPolicy.backoffInitialMs === JS_TYPE_NUMBER
+      retryPolicy && typeof retryPolicy.backoffInitialMs === "number"
         ? retryPolicy.backoffInitialMs
         : this.#config.backoffInitialMs;
     const policyBackoffMultiplier =
-      retryPolicy && typeof retryPolicy.backoffMultiplier === JS_TYPE_NUMBER
+      retryPolicy && typeof retryPolicy.backoffMultiplier === "number"
         ? retryPolicy.backoffMultiplier
         : this.#config.backoffMultiplier;
     const policyMaxBackoffMs =
-      retryPolicy && typeof retryPolicy.maxBackoffMs === JS_TYPE_NUMBER
+      retryPolicy && typeof retryPolicy.maxBackoffMs === "number"
         ? retryPolicy.maxBackoffMs
         : this.#config.maxBackoffMs;
     const maxRetries = options.disableRetries === true || hasOneShotAuth
@@ -11187,7 +10981,7 @@ export class ToriiClient {
 
   _emitRetryTelemetry(event) {
     const hook = this.#config.retryTelemetryHook;
-    if (typeof hook !== JS_TYPE_FUNCTION) {
+    if (typeof hook !== "function") {
       return;
     }
     const payload = {
@@ -11203,13 +10997,129 @@ export class ToriiClient {
 
   _emitInsecureTransportTelemetry(event) {
     const hook = this.#config.insecureTransportTelemetryHook;
-    if (typeof hook !== JS_TYPE_FUNCTION) {
+    if (typeof hook !== "function") {
       return;
     }
     try {
       hook({ ...event, timestampMs: Date.now() });
     } catch {
       // No-op: telemetry hooks must never break requests.
+    }
+  }
+
+  _resolveSorafsPolicy() {
+    if (this.#sorafsResolvedPolicy) {
+      return this.#sorafsResolvedPolicy;
+    }
+    const native = requireSorafsNativeBinding(this._nativeRuntime);
+    const defaults = native.sorafsAliasPolicyDefaults();
+    const policy = { ...defaults };
+    const overrides = this.#sorafsPolicyOverrides;
+    if (overrides && typeof overrides === "object") {
+      const positive = pickOverride(overrides, "positive_ttl_secs", "positiveTtlSecs");
+      if (positive !== undefined && positive !== null) {
+        policy.positive_ttl_secs = ToriiClient._normalizeUnsignedInteger(
+          positive,
+          "sorafsAliasPolicy.positiveTtlSecs",
+          { allowZero: false },
+        );
+      }
+      const refresh = pickOverride(overrides, "refresh_window_secs", "refreshWindowSecs");
+      if (refresh !== undefined && refresh !== null) {
+        policy.refresh_window_secs = ToriiClient._normalizeUnsignedInteger(
+          refresh,
+          "sorafsAliasPolicy.refreshWindowSecs",
+          { allowZero: false },
+        );
+      }
+      const hard = pickOverride(overrides, "hard_expiry_secs", "hardExpirySecs");
+      if (hard !== undefined && hard !== null) {
+        policy.hard_expiry_secs = ToriiClient._normalizeUnsignedInteger(
+          hard,
+          "sorafsAliasPolicy.hardExpirySecs",
+          { allowZero: false },
+        );
+      }
+      const negative = pickOverride(overrides, "negative_ttl_secs", "negativeTtlSecs");
+      if (negative !== undefined && negative !== null) {
+        policy.negative_ttl_secs = ToriiClient._normalizeUnsignedInteger(
+          negative,
+          "sorafsAliasPolicy.negativeTtlSecs",
+          { allowZero: false },
+        );
+      }
+      const revocation = pickOverride(overrides, "revocation_ttl_secs", "revocationTtlSecs");
+      if (revocation !== undefined && revocation !== null) {
+        policy.revocation_ttl_secs = ToriiClient._normalizeUnsignedInteger(
+          revocation,
+          "sorafsAliasPolicy.revocationTtlSecs",
+          { allowZero: false },
+        );
+      }
+      const rotation = pickOverride(overrides, "rotation_max_age_secs", "rotationMaxAgeSecs");
+      if (rotation !== undefined && rotation !== null) {
+        policy.rotation_max_age_secs = ToriiClient._normalizeUnsignedInteger(
+          rotation,
+          "sorafsAliasPolicy.rotationMaxAgeSecs",
+          { allowZero: false },
+        );
+      }
+    }
+
+    if (policy.refresh_window_secs > policy.positive_ttl_secs) {
+      rejectError("sorafsAliasPolicy.refreshWindowSecs must not exceed positiveTtlSecs");
+    }
+    if (policy.hard_expiry_secs < policy.positive_ttl_secs) {
+      rejectError("sorafsAliasPolicy.hardExpirySecs must be greater than or equal to positiveTtlSecs");
+    }
+
+    this.#sorafsResolvedPolicy = policy;
+    return policy;
+  }
+
+  _enforceSorafsAliasPolicy(response) {
+    if (!response || response.status !== 200) {
+      return;
+    }
+    const proofB64 = this._getHeader(response, HEADER_SORA_PROOF);
+    if (!proofB64) {
+      return;
+    }
+    const native = requireSorafsNativeBinding(this._nativeRuntime);
+    const policy = this._resolveSorafsPolicy();
+
+    let evaluation;
+    try {
+      evaluation = native.sorafsEvaluateAliasProof(proofB64, policy);
+    } catch (error) {
+      const message =
+        error && typeof error.message === "string" ? error.message : String(error);
+      rejectError(`failed to validate SoraFS alias proof: ${message}`);
+    }
+
+    if (!evaluation || evaluation.servable !== true) {
+      const aliasLabel = this._getHeader(response, HEADER_SORA_NAME) ?? "<unknown>";
+      const statusHeader = this._getHeader(response, HEADER_SORA_PROOF_STATUS);
+      const statusHint = statusHeader ? `; header reported ${statusHeader}` : "";
+      const statusLabel =
+        evaluation && typeof evaluation.status_label === "string"
+          ? evaluation.status_label
+          : "unknown";
+      const ageSeconds =
+        evaluation && typeof evaluation.age_seconds === "number"
+          ? evaluation.age_seconds
+          : NaN;
+      rejectError(`alias proof for '${aliasLabel}' rejected: state ${statusLabel}${statusHint} (age ${ageSeconds} seconds)`);
+    }
+
+    if (
+      (evaluation.state === "refresh_window" || evaluation.rotation_due === true) &&
+      typeof this.#sorafsAliasWarningHook === "function"
+    ) {
+      this.#sorafsAliasWarningHook({
+        alias: this._getHeader(response, HEADER_SORA_NAME) ?? null,
+        evaluation: formatSorafsEvaluation(evaluation),
+      });
     }
   }
 
@@ -11223,14 +11133,14 @@ export class ToriiClient {
       if (!source) {
         return;
       }
-      if (typeof Headers === JS_TYPE_FUNCTION && source instanceof Headers) {
+      if (typeof Headers === "function" && source instanceof Headers) {
         source.forEach((value, key) => {
           setHeader(headers, key, value);
         });
         return;
       }
       if (
-        typeof source[Symbol.iterator] === JS_TYPE_FUNCTION &&
+        typeof source[Symbol.iterator] === "function" &&
         !isPlainObject(source)
       ) {
         for (const entry of source) {
@@ -11249,7 +11159,7 @@ export class ToriiClient {
         }
         return;
       }
-      if (typeof source === JS_TYPE_OBJECT) {
+      if (typeof source === "object") {
         for (const [key, value] of Object.entries(source)) {
           if (value === null) {
             deleteHeader(headers, key);
@@ -11326,11 +11236,11 @@ export class ToriiClient {
       return timedOut;
     }
     const errorCode =
-      error && typeof error.code === JS_TYPE_STRING
+      error && typeof error.code === "string"
         ? error.code.trim().toUpperCase()
         : "";
     const errorMessage =
-      error && typeof error.message === JS_TYPE_STRING
+      error && typeof error.message === "string"
         ? error.message.toUpperCase()
         : "";
     if (
@@ -11465,27 +11375,27 @@ export class ToriiClient {
   }
 
   _extractErrorCode(payload) {
-    if (!payload || typeof payload !== JS_TYPE_OBJECT) {
+    if (!payload || typeof payload !== "object") {
       return null;
     }
-    if (typeof payload.code === JS_TYPE_STRING && payload.code) {
+    if (typeof payload.code === "string" && payload.code) {
       return payload.code;
     }
-    if (typeof payload.reason === JS_TYPE_STRING && payload.reason) {
+    if (typeof payload.reason === "string" && payload.reason) {
       return payload.reason;
     }
     const detailsRejectCode = this._extractRejectCodeFromDetails(payload.details);
     if (detailsRejectCode) {
       return detailsRejectCode;
     }
-    if (typeof payload.error === JS_TYPE_STRING && payload.error.startsWith("ERR_")) {
+    if (typeof payload.error === "string" && payload.error.startsWith("ERR_")) {
       return payload.error;
     }
     return null;
   }
 
   _extractCodeFromText(text) {
-    if (typeof text !== JS_TYPE_STRING || !text) {
+    if (typeof text !== "string" || !text) {
       return null;
     }
     const match = text.match(/ERR_[A-Z0-9_]+/u);
@@ -11493,7 +11403,7 @@ export class ToriiClient {
   }
 
   _trimErrorBodyText(text, maxLength = 512) {
-    if (typeof text !== JS_TYPE_STRING) {
+    if (typeof text !== "string") {
       return null;
     }
     const trimmed = text.trim();
@@ -11507,7 +11417,7 @@ export class ToriiClient {
   }
 
   _extractErrorMessageValue(value) {
-    if (typeof value === JS_TYPE_STRING) {
+    if (typeof value === "string") {
       return this._trimErrorBodyText(value);
     }
     if (Array.isArray(value)) {
@@ -11519,7 +11429,7 @@ export class ToriiClient {
       }
       return null;
     }
-    if (!value || typeof value !== JS_TYPE_OBJECT) {
+    if (!value || typeof value !== "object") {
       return null;
     }
     const candidateKeys = [
@@ -11571,30 +11481,30 @@ export class ToriiClient {
     if (compact) {
       return compact;
     }
-    if (typeof defaultText === JS_TYPE_STRING && defaultText.trim()) {
+    if (typeof defaultText === "string" && defaultText.trim()) {
       return this._trimErrorBodyText(defaultText);
     }
     return null;
   }
 
   _extractErrorDetails(payload) {
-    if (!payload || typeof payload !== JS_TYPE_OBJECT) {
+    if (!payload || typeof payload !== "object") {
       return null;
     }
     const details = payload.details;
-    return details && typeof details === JS_TYPE_OBJECT ? details : null;
+    return details && typeof details === "object" ? details : null;
   }
 
   _extractRejectCodeFromDetails(details) {
-    if (!details || typeof details !== JS_TYPE_OBJECT) {
+    if (!details || typeof details !== "object") {
       return null;
     }
     const direct = details.reject_code ?? details.rejectCode;
-    if (typeof direct === JS_TYPE_STRING && direct.trim()) {
+    if (typeof direct === "string" && direct.trim()) {
       return direct.trim();
     }
     const axtCode = details.axt?.code;
-    if (typeof axtCode === JS_TYPE_STRING && axtCode.trim()) {
+    if (typeof axtCode === "string" && axtCode.trim()) {
       return axtCode.trim();
     }
     return null;
@@ -11602,7 +11512,7 @@ export class ToriiClient {
 
   _extractRejectCode(response, bodyJson = null) {
     const raw = this._getHeader(response, "x-iroha-reject-code");
-    if (typeof raw === JS_TYPE_STRING) {
+    if (typeof raw === "string") {
       const trimmed = raw.trim();
       if (trimmed) {
         return trimmed;
@@ -11637,7 +11547,7 @@ export class ToriiClient {
         }
         continue;
       }
-      if (spec.type === JS_TYPE_STRING) {
+      if (spec.type === "string") {
         params[key] = normalizeProverFilterString(rawValue, `proverFilters.${rawKey}`);
         continue;
       }
@@ -11766,10 +11676,10 @@ export class ToriiClient {
     if (filter === undefined || filter === null) {
       return undefined;
     }
-    if (typeof filter === JS_TYPE_STRING) {
+    if (typeof filter === "string") {
       return normalizeProductionEventFilterBackendPayload(filter, "eventFilter");
     }
-    if (typeof filter === JS_TYPE_OBJECT) {
+    if (typeof filter === "object") {
       try {
         return JSON.stringify(
           normalizeProductionEventFilterBackendPayload(filter, "eventFilter"),
@@ -11910,7 +11820,7 @@ export class ToriiClient {
     response,
     maxBytes,
     context,
-    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths } = {},
+    { signal, plainObjects = false, includeSourceBytes = false } = {},
   ) {
     let contentType;
     try {
@@ -11943,9 +11853,7 @@ export class ToriiClient {
       rejectType(`${context} must be valid UTF-8`, { cause: error });
     }
     try {
-      const parsed = floatingPointPaths === undefined
-        ? parseStrictLosslessIntegerJson(text, context)
-        : parseStrictLosslessJson(text, context, { floatingPointPaths });
+      const parsed = parseStrictLosslessIntegerJson(text, context);
       if (signalIsAborted(signal)) {
         cancelReadableBodyBestEffort(body, `${context} was aborted`);
         throw bodyReadAbortError(signal, context);
@@ -11983,7 +11891,7 @@ export class ToriiClient {
       rejectResponse(error);
     }
     if (contentLength !== null) {
-      if (typeof contentLength !== JS_TYPE_STRING) {
+      if (typeof contentLength !== "string") {
         rejectResponse(
           new TypeError(`${context} has a non-string Content-Length header`),
         );
@@ -12189,7 +12097,7 @@ export class ToriiClient {
     await this._expectStatus(response, [200]);
     const payload = await this._maybeJson(response);
     const base = ToriiClient._validateIterablePayload(payload);
-    return typeof normalizePage === JS_TYPE_FUNCTION ? normalizePage(base) : base;
+    return typeof normalizePage === "function" ? normalizePage(base) : base;
   }
 
   async _queryIterable(
@@ -12208,7 +12116,7 @@ export class ToriiClient {
     );
     const { signal, canonicalAuth, rest } = normalizeCanonicalApplicationPostOptions(normalizedOptions, optionContext, ToriiClient, this.#canonicalRequestAuth);
     const envelope = ToriiClient._buildIterableQueryEnvelope(rest);
-    if (typeof envelopeHook === JS_TYPE_FUNCTION) {
+    if (typeof envelopeHook === "function") {
       envelopeHook(envelope, rest);
     }
     const listParamAllowedKeys = new Set([
@@ -12232,12 +12140,12 @@ export class ToriiClient {
     await this._expectStatus(response, [200]);
     const payload = await this._maybeJson(response);
     const base = ToriiClient._validateIterablePayload(payload);
-    return typeof normalizePage === JS_TYPE_FUNCTION ? normalizePage(base) : base;
+    return typeof normalizePage === "function" ? normalizePage(base) : base;
   }
 
   _iterateIterable(fetchPage, options = {}) {
     const iteratorLabel =
-      typeof fetchPage === JS_TYPE_FUNCTION && fetchPage.name
+      typeof fetchPage === "function" && fetchPage.name
         ? `${fetchPage.name} iterator options`
         : "iterator options";
     const normalizedOptions = ToriiClient._normalizeIterableOptions(
@@ -12333,7 +12241,7 @@ export class ToriiClient {
     itemKeys = ["items"],
   ) {
     const iteratorLabel =
-      typeof fetchPage === JS_TYPE_FUNCTION && fetchPage.name
+      typeof fetchPage === "function" && fetchPage.name
         ? `${fetchPage.name} iterator options`
         : "iterator options";
     const mergedAllowed = new Set([
@@ -12420,7 +12328,7 @@ export class ToriiClient {
       if (Array.isArray(page)) {
         return page;
       }
-      if (!page || typeof page !== JS_TYPE_OBJECT) {
+      if (!page || typeof page !== "object") {
         return [];
       }
       for (const key of normalizedItemKeys) {
@@ -12439,7 +12347,7 @@ export class ToriiClient {
       if (rawKeys === undefined || rawKeys === null) {
         return ["items"];
       }
-      if (typeof rawKeys === JS_TYPE_STRING) {
+      if (typeof rawKeys === "string") {
         const trimmed = rawKeys.trim();
         if (!trimmed) {
           rejectError(`${contextLabel} item key must be a non-empty string`);
@@ -12451,7 +12359,7 @@ export class ToriiClient {
       }
       const keys = [];
       for (const entry of rawKeys) {
-        if (typeof entry !== JS_TYPE_STRING) {
+        if (typeof entry !== "string") {
           rejectError(`${contextLabel} item keys must be strings`);
         }
         const trimmed = entry.trim();
@@ -12468,7 +12376,7 @@ export class ToriiClient {
 
   _iterateCursorIterable(fetchPage, options = {}) {
     const iteratorLabel =
-      typeof fetchPage === JS_TYPE_FUNCTION && fetchPage.name
+      typeof fetchPage === "function" && fetchPage.name
         ? `${fetchPage.name} iterator options`
         : "iterator options";
     const normalizedOptions = ToriiClient._normalizeIterableOptions(
@@ -12551,7 +12459,7 @@ export class ToriiClient {
 
   _iterateContractInstancePages(fetchPage, options = {}) {
     const iteratorLabel =
-      typeof fetchPage === JS_TYPE_FUNCTION && fetchPage.name
+      typeof fetchPage === "function" && fetchPage.name
         ? `${fetchPage.name} iterator options`
         : "iterator options";
     const normalizedOptions = ToriiClient._normalizeIterableOptions(
@@ -12626,7 +12534,7 @@ export class ToriiClient {
   }
 
   static _validateIterablePayload(payload) {
-    if (!payload || typeof payload !== JS_TYPE_OBJECT || !Array.isArray(payload.items)) {
+    if (!payload || typeof payload !== "object" || !Array.isArray(payload.items)) {
       rejectError("iterable endpoint returned unexpected payload");
     }
     const hasTotal = payload.total !== undefined && payload.total !== null;
@@ -12683,7 +12591,7 @@ export class ToriiClient {
   }
 
   static _requireNonEmptyString(value, name) {
-    if (typeof value !== JS_TYPE_STRING || value.trim().length === 0) {
+    if (typeof value !== "string" || value.trim().length === 0) {
       throw createValidationError(
         ValidationErrorCode.INVALID_STRING,
         `${name} must be a non-empty string`,
@@ -12776,7 +12684,7 @@ export class ToriiClient {
   }
 
   static #normalizePrivateKey(value, context = "canonicalAuth.privateKey") {
-    const path = typeof context === JS_TYPE_STRING ? context.replace(/\s+/g, ".") : CANONICAL_AUTH_FIELD;
+    const path = typeof context === "string" ? context.replace(/\s+/g, ".") : "canonicalAuth";
     if (value === undefined || value === null) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
@@ -12787,7 +12695,7 @@ export class ToriiClient {
     let buffer;
     if (Buffer.isBuffer(value)) {
       buffer = Buffer.from(value);
-    } else if (typeof value === JS_TYPE_STRING) {
+    } else if (typeof value === "string") {
       const trimmed = value.trim();
       const hex = trimmed.startsWith("0x") || trimmed.startsWith("0X")
         ? trimmed.slice(2)
@@ -12822,11 +12730,11 @@ export class ToriiClient {
     return buffer;
   }
 
-  static _normalizeCanonicalAuth(auth, context = CANONICAL_AUTH_FIELD) {
+  static _normalizeCanonicalAuth(auth, context = "canonicalAuth") {
     return ToriiClient.#normalizeCanonicalAuth(auth, context);
   }
 
-  static #normalizeCanonicalAuth(auth, context = CANONICAL_AUTH_FIELD) {
+  static #normalizeCanonicalAuth(auth, context = "canonicalAuth") {
     if (auth === undefined || auth === null) {
       return null;
     }
@@ -13034,7 +12942,7 @@ export class ToriiClient {
     const record = requirePlainObjectOption(options, context);
     assertSupportedOptionKeys(record, TX_STATUS_POLL_OPTION_KEYS, context);
     const signalContext =
-      typeof context === JS_TYPE_STRING && context.endsWith(" options")
+      typeof context === "string" && context.endsWith(" options")
         ? context.slice(0, -8)
         : context;
     const { signal } = normalizeSignalOption(record, signalContext);
@@ -13067,7 +12975,7 @@ export class ToriiClient {
     }
     let onStatus = null;
     if (record.onStatus !== undefined && record.onStatus !== null) {
-      if (typeof record.onStatus !== JS_TYPE_FUNCTION) {
+      if (typeof record.onStatus !== "function") {
         throw createValidationError(
           ValidationErrorCode.INVALID_OBJECT,
           `${context}.onStatus must be a function`,
@@ -13346,7 +13254,7 @@ export class ToriiClient {
     if (value === undefined || value === null) {
       return undefined;
     }
-    if (typeof value !== JS_TYPE_STRING) {
+    if (typeof value !== "string") {
       throw createValidationError(
         ValidationErrorCode.INVALID_STRING,
         `${context} must be a string`,
@@ -13375,7 +13283,7 @@ export class ToriiClient {
     if (filter === undefined || filter === null) {
       return undefined;
     }
-    if (typeof filter === JS_TYPE_STRING) {
+    if (typeof filter === "string") {
       const trimmed = filter.trim();
       if (!trimmed) {
         throw createValidationError(
@@ -13386,7 +13294,7 @@ export class ToriiClient {
       }
       return trimmed;
     }
-    if (typeof filter === JS_TYPE_OBJECT) {
+    if (typeof filter === "object") {
       const plain = ToriiClient._requirePlainObject(filter, "filter");
       try {
         return JSON.stringify(plain);
@@ -13412,7 +13320,7 @@ export class ToriiClient {
     if (sort === undefined || sort === null) {
       return undefined;
     }
-    if (typeof sort === JS_TYPE_STRING) {
+    if (typeof sort === "string") {
       const trimmed = sort.trim();
       if (!trimmed) {
         throw createValidationError(
@@ -13455,7 +13363,7 @@ export class ToriiClient {
         return undefined;
       }
       const parts = sort.map((entry, index) => {
-        if (!entry || typeof entry !== JS_TYPE_OBJECT || typeof entry.key !== JS_TYPE_STRING) {
+        if (!entry || typeof entry !== "object" || typeof entry.key !== "string") {
           throw createValidationError(
             ValidationErrorCode.INVALID_OBJECT,
             `sort[${index}] must provide a key`,
@@ -13540,7 +13448,7 @@ export class ToriiClient {
   }
 
   static _normalizeSelectEntry(entry, context) {
-    if (typeof entry === JS_TYPE_STRING) {
+    if (typeof entry === "string") {
       const fieldPath = entry.trim();
       if (!fieldPath) {
         throw createValidationError(
@@ -13580,7 +13488,7 @@ export class ToriiClient {
     if (filter === undefined || filter === null) {
       return undefined;
     }
-    if (typeof filter === JS_TYPE_STRING) {
+    if (typeof filter === "string") {
       const trimmed = filter.trim();
       if (!trimmed) {
         throw createValidationError(
@@ -13604,7 +13512,7 @@ export class ToriiClient {
       }
       return ToriiClient._requirePlainObject(parsed, "filter");
     }
-    if (typeof filter === JS_TYPE_OBJECT) {
+    if (typeof filter === "object") {
       return ToriiClient._requirePlainObject(filter, "filter");
     }
     throw createValidationError(
@@ -13829,7 +13737,7 @@ export class ToriiClient {
   }
 
   static _assertFilterStringValue(value, context) {
-    if (typeof value !== JS_TYPE_STRING) {
+    if (typeof value !== "string") {
       throw createValidationError(
         ValidationErrorCode.INVALID_STRING,
         `${context} must be a string`,
@@ -13840,7 +13748,7 @@ export class ToriiClient {
   }
 
   static _assertFilterNumberValue(value, context) {
-    if (typeof value !== JS_TYPE_NUMBER || !Number.isFinite(value)) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_NUMERIC,
         `${context} must be numeric`,
@@ -13883,7 +13791,7 @@ export class ToriiClient {
     }
     if (Array.isArray(sort)) {
       return sort.map((entry, index) => {
-        if (!entry || typeof entry !== JS_TYPE_OBJECT || typeof entry.key !== JS_TYPE_STRING) {
+        if (!entry || typeof entry !== "object" || typeof entry.key !== "string") {
           throw createValidationError(
             ValidationErrorCode.INVALID_OBJECT,
             `sort[${index}] must provide a key`,
@@ -13905,7 +13813,7 @@ export class ToriiClient {
         return { key, order };
       });
     }
-    if (typeof sort === JS_TYPE_STRING) {
+    if (typeof sort === "string") {
       return sort
         .split(",")
         .map((token) => token.trim())
@@ -14007,7 +13915,7 @@ export class ToriiClient {
     const min = options.min;
     const max = options.max;
     let numeric;
-    if (typeof value === JS_TYPE_NUMBER) {
+    if (typeof value === "number") {
       if (!Number.isFinite(value) || !Number.isInteger(value)) {
         const qualifier = allowZero ? "non-negative integer" : "positive integer";
         throw createValidationError(
@@ -14032,7 +13940,7 @@ export class ToriiClient {
         );
       }
       numeric = value;
-    } else if (typeof value === JS_TYPE_BIGINT) {
+    } else if (typeof value === "bigint") {
       if (value < 0n || (!allowZero && value === 0n)) {
         const qualifier = allowZero ? "non-negative integer" : "positive integer";
         throw createValidationError(
@@ -14049,7 +13957,7 @@ export class ToriiClient {
         );
       }
       numeric = Number(value);
-    } else if (typeof value === JS_TYPE_STRING) {
+    } else if (typeof value === "string") {
       const trimmed = value.trim();
       if (!/^[0-9]+$/.test(trimmed)) {
         const qualifier = allowZero ? "non-negative integer" : "positive integer";
@@ -14109,7 +14017,7 @@ export class ToriiClient {
 function normalizeUint64DecimalString(value, name, options = {}) {
   const allowZero = options.allowZero !== false;
   let integer;
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (!Number.isFinite(value) || !Number.isInteger(value) || !Number.isSafeInteger(value)) {
       const qualifier = allowZero ? "non-negative integer" : "positive integer";
       throw createValidationError(
@@ -14119,9 +14027,9 @@ function normalizeUint64DecimalString(value, name, options = {}) {
       );
     }
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_BIGINT) {
+  } else if (typeof value === "bigint") {
     integer = value;
-  } else if (typeof value === JS_TYPE_STRING) {
+  } else if (typeof value === "string") {
     const trimmed = value.trim();
     if (!/^[0-9]+$/.test(trimmed)) {
       const qualifier = allowZero ? "non-negative integer" : "positive integer";
@@ -14160,7 +14068,7 @@ function normalizeUint64DecimalString(value, name, options = {}) {
 
 function normalizeGovernanceUint64Integer(value, name, options = {}) {
   let integer;
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw createValidationError(
         ValidationErrorCode.INVALID_NUMERIC,
@@ -14169,7 +14077,7 @@ function normalizeGovernanceUint64Integer(value, name, options = {}) {
       );
     }
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_BIGINT) {
+  } else if (typeof value === "bigint") {
     integer = value;
   } else {
     throw createValidationError(
@@ -14195,7 +14103,7 @@ function normalizeGovernanceUint64Integer(value, name, options = {}) {
 function normalizeIsoSubmissionResponse(payload, context, options = {}) {
   const record = ToriiClient._requirePlainObject(payload, context);
   const rawMessageId = record.message_id;
-  if (typeof rawMessageId !== JS_TYPE_STRING || rawMessageId.trim().length === 0) {
+  if (typeof rawMessageId !== "string" || rawMessageId.trim().length === 0) {
     rejectError(`${context} did not return a message_id`);
   }
   const messageId = rawMessageId.trim();
@@ -14430,8 +14338,8 @@ function normalizeIsoStatusHistory(value, context) {
 
 function normalizeIsoMessageKind(value, context) {
   const normalizedPath =
-    typeof context === JS_TYPE_STRING ? context.replace(/\s+/g, ".") : context;
-  if (typeof value !== JS_TYPE_STRING) {
+    typeof context === "string" ? context.replace(/\s+/g, ".") : context;
+  if (typeof value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${context} must be 'pacs.008' or 'pacs.009'`,
@@ -14485,7 +14393,7 @@ function normalizeIsoSubmissionOptions(options, context, extraAllowedKeys = []) 
   }
   let contentType;
   if (options.contentType !== undefined && options.contentType !== null) {
-    if (typeof options.contentType !== JS_TYPE_STRING) {
+    if (typeof options.contentType !== "string") {
       throw createValidationError(
         ValidationErrorCode.INVALID_STRING,
         `${optionPath}.contentType must be a string`,
@@ -14581,7 +14489,7 @@ function normalizeHealthSnapshot(payload, context) {
   if (payload === null || payload === undefined) {
     rejectType(`${context} must not be empty`);
   }
-  if (typeof payload === JS_TYPE_STRING) {
+  if (typeof payload === "string") {
     return { status: requireNonEmptyString(payload, context) };
   }
   const record = ensureRecord(payload, context);
@@ -14590,7 +14498,7 @@ function normalizeHealthSnapshot(payload, context) {
     source == null ? "" : String(source),
     `${context}.status`,
   );
-  if (typeof record.status === JS_TYPE_STRING && record.status === status) {
+  if (typeof record.status === "string" && record.status === status) {
     return record;
   }
   return { ...record, status };
@@ -14602,7 +14510,7 @@ function normalizeStatusSnapshot(payload, state) {
   }
   const statusPayload = parseStatusPayload(payload);
   const metrics =
-    state && typeof state.record === JS_TYPE_FUNCTION
+    state && typeof state.record === "function"
       ? state.record(statusPayload)
       : computeStatusMetrics(null, statusPayload);
   return {
@@ -14760,7 +14668,7 @@ function parseGovernanceSnapshot(payload) {
   );
   const manifestAdmission = ensureRecord(
     record.manifest_admission,
-    GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+    "governance.manifest_admission",
   );
   const manifestQuorum = ensureRecord(
     record.manifest_quorum,
@@ -14802,37 +14710,37 @@ function parseGovernanceSnapshot(payload) {
       total_checks: coerceNestedInt(
         manifestAdmission,
         "total_checks",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
       allowed: coerceNestedInt(
         manifestAdmission,
         "allowed",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
       missing_manifest: coerceNestedInt(
         manifestAdmission,
         "missing_manifest",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
       non_validator_authority: coerceNestedInt(
         manifestAdmission,
         "non_validator_authority",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
       quorum_rejected: coerceNestedInt(
         manifestAdmission,
         "quorum_rejected",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
       protected_namespace_rejected: coerceNestedInt(
         manifestAdmission,
         "protected_namespace_rejected",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
       runtime_hook_rejected: coerceNestedInt(
         manifestAdmission,
         "runtime_hook_rejected",
-        GOVERNANCE_MANIFEST_ADMISSION_CONTEXT,
+        "governance.manifest_admission",
       ),
     },
     manifest_quorum: {
@@ -15264,7 +15172,7 @@ async function parseGovernanceProposalRecord(payload) {
     "governance.proposal.created_height",
   );
   const statusValue = record.status;
-  if (typeof statusValue !== JS_TYPE_STRING || !GOVERNANCE_PROPOSAL_STATUSES.has(statusValue)) {
+  if (typeof statusValue !== "string" || !GOVERNANCE_PROPOSAL_STATUSES.has(statusValue)) {
     rejectType("governance proposal status must be one of Proposed, Rejected, Enacted, Superseded, ExecutionFailed");
   }
   const kindPayload = ensureRecord(record.kind, "governance.proposal.kind");
@@ -15567,290 +15475,6 @@ async function parseGovernanceSccpRouteGovernance(payload, context) {
   };
 }
 
-function parseGovernanceValidationFeePolicy(payload, context) {
-  const record = requireExactGovernanceProposalRecord(
-    payload,
-    ["proposal_operator", "policy", "payout_lifecycle_proposal_id"],
-    context,
-  );
-  const policy = parseGovernanceValidationFeePolicyV1(
-    record.policy,
-    `${context}.policy`,
-  );
-  const lifecycleId = record.payout_lifecycle_proposal_id === null
-    ? null
-    : requireExactGovernanceByteArray(
-      record.payout_lifecycle_proposal_id,
-      32,
-      `${context}.payout_lifecycle_proposal_id`,
-      { nonZero: true },
-    );
-  if ((policy.treasury_payout_binding === null) !== (lifecycleId === null)) {
-    rejectType(`${context}.payout_lifecycle_proposal_id must be present exactly when the policy has a payout binding`);
-  }
-  return {
-    proposal_operator: requireCanonicalGovernanceAccountId(
-      record.proposal_operator,
-      `${context}.proposal_operator`,
-    ),
-    policy,
-    payout_lifecycle_proposal_id: lifecycleId,
-  };
-}
-
-function parseGovernanceValidationFeePolicyV1(payload, context) {
-  const record = requireExactGovernanceProposalRecord(
-    payload,
-    [
-      "schema_version",
-      "network_id",
-      "policy_version",
-      "previous_policy_hash",
-      "ds_asset_id",
-      "ds_scale",
-      "fee",
-      "treasury_account_id",
-      "charging_mode",
-      "effective_from_height",
-      "expires_after_height",
-      "exemption_classes",
-      "treasury_payout_binding",
-    ],
-    context,
-  );
-  if (record.schema_version !== 1) {
-    rejectType(`${context}.schema_version must be the number 1`);
-  }
-  if (record.ds_scale !== 2) {
-    rejectType(`${context}.ds_scale must be the number 2`);
-  }
-  const networkId = requireExactNonEmptyString(record.network_id, `${context}.network_id`);
-  NetworkId.parse(networkId);
-  const policyVersion = requireExactGovernanceUint64String(
-    record.policy_version,
-    `${context}.policy_version`,
-    { allowZero: false },
-  );
-  const previousPolicyHash = record.previous_policy_hash === null
-    ? null
-    : requireExactGovernanceByteArray(
-      record.previous_policy_hash,
-      32,
-      `${context}.previous_policy_hash`,
-    );
-  if ((policyVersion === "1") !== (previousPolicyHash === null)) {
-    rejectType(`${context}.previous_policy_hash does not match policy_version`);
-  }
-  const chargingMode = parseGovernanceValidationFeeChargingMode(
-    record.charging_mode,
-    `${context}.charging_mode`,
-  );
-  const fee = requireExactCanonicalGovernanceQuantity(record.fee, `${context}.fee`);
-  const exemptions = requireGovernanceArray(
-    record.exemption_classes,
-    `${context}.exemption_classes`,
-  ).map((item, index) => requireExactNonEmptyString(
-    item,
-    `${context}.exemption_classes[${index}]`,
-  ));
-  if (
-    exemptions.some((item) => item !== "TREASURY_PAYOUT") ||
-    new Set(exemptions).size !== exemptions.length
-  ) {
-    rejectType(`${context}.exemption_classes contains an unsupported or duplicate class`);
-  }
-  const payoutBinding = record.treasury_payout_binding === null
-    ? null
-    : parseGovernanceValidationFeePayoutBinding(
-      record.treasury_payout_binding,
-      `${context}.treasury_payout_binding`,
-    );
-  if ((payoutBinding === null) !== !exemptions.includes("TREASURY_PAYOUT")) {
-    rejectType(`${context}.treasury_payout_binding does not match exemption_classes`);
-  }
-  if (chargingMode.charging_mode === "DISABLED") {
-    if (fee !== "0" || exemptions.length !== 0 || payoutBinding !== null) {
-      rejectType(`${context} disabled charging mode requires zero fee and no exemptions`);
-    }
-  } else if (fee !== "0.1") {
-    rejectType(`${context}.fee must be exactly 0.1 for enabled V1 charging`);
-  }
-  const effectiveHeight = requireExactGovernanceUint64String(
-    record.effective_from_height,
-    `${context}.effective_from_height`,
-  );
-  const expiresHeight = record.expires_after_height === null
-    ? null
-    : requireExactGovernanceUint64String(
-      record.expires_after_height,
-      `${context}.expires_after_height`,
-    );
-  if (expiresHeight !== null && BigInt(expiresHeight) <= BigInt(effectiveHeight)) {
-    rejectType(`${context}.expires_after_height must exceed effective_from_height`);
-  }
-  return {
-    schema_version: 1,
-    network_id: networkId,
-    policy_version: policyVersion,
-    previous_policy_hash: previousPolicyHash,
-    ds_asset_id: requireCanonicalGovernanceAssetDefinitionId(
-      record.ds_asset_id,
-      `${context}.ds_asset_id`,
-    ),
-    ds_scale: 2,
-    fee,
-    treasury_account_id: requireCanonicalGovernanceAccountId(
-      record.treasury_account_id,
-      `${context}.treasury_account_id`,
-    ),
-    charging_mode: chargingMode,
-    effective_from_height: effectiveHeight,
-    expires_after_height: expiresHeight,
-    exemption_classes: exemptions,
-    treasury_payout_binding: payoutBinding,
-  };
-}
-
-function parseGovernanceValidationFeeChargingMode(payload, context) {
-  const record = requireExactGovernanceProposalRecord(
-    payload,
-    ["charging_mode", "value"],
-    context,
-  );
-  if (
-    record.charging_mode !== "DISABLED" &&
-    record.charging_mode !== "PER_QUALIFYING_TRANSFER_INSTRUCTION"
-  ) {
-    rejectType(`${context}.charging_mode contains an unsupported variant`);
-  }
-  if (record.value !== null) {
-    rejectType(`${context}.value must be null`);
-  }
-  return { charging_mode: record.charging_mode, value: null };
-}
-
-function parseGovernanceValidationFeePayoutLifecycle(payload, context) {
-  const record = requireExactGovernanceProposalRecord(
-    payload,
-    ["proposal_operator", "payout_binding"],
-    context,
-  );
-  return {
-    proposal_operator: requireCanonicalGovernanceAccountId(
-      record.proposal_operator,
-      `${context}.proposal_operator`,
-    ),
-    payout_binding: parseGovernanceValidationFeePayoutBinding(
-      record.payout_binding,
-      `${context}.payout_binding`,
-    ),
-  };
-}
-
-function parseGovernanceValidationFeePayoutBinding(payload, context) {
-  const record = requireExactGovernanceProposalRecord(
-    payload,
-    [
-      "contract_address",
-      "code_hash",
-      "entrypoint",
-      "treasury_account_id",
-      "ds_asset_id",
-      "xor_asset_id",
-      "pool_vault_account_id",
-      "batch_ds",
-      "min_xor_out",
-      "max_xor_out",
-      "recipients",
-    ],
-    context,
-  );
-  const contractAddress = requireExactNonEmptyString(
-    record.contract_address,
-    `${context}.contract_address`,
-  );
-  parseCanonicalContractAddress(contractAddress, `${context}.contract_address`);
-  if (record.entrypoint !== "autonomous_validation_fee_tick") {
-    rejectType(`${context}.entrypoint must be autonomous_validation_fee_tick`);
-  }
-  const treasury = requireCanonicalGovernanceAccountId(
-    record.treasury_account_id,
-    `${context}.treasury_account_id`,
-  );
-  const vault = requireCanonicalGovernanceAccountId(
-    record.pool_vault_account_id,
-    `${context}.pool_vault_account_id`,
-  );
-  if (treasury === vault) {
-    rejectType(`${context} treasury and pool vault accounts must differ`);
-  }
-  const dsAsset = requireCanonicalGovernanceAssetDefinitionId(
-    record.ds_asset_id,
-    `${context}.ds_asset_id`,
-  );
-  const xorAsset = requireCanonicalGovernanceAssetDefinitionId(
-    record.xor_asset_id,
-    `${context}.xor_asset_id`,
-  );
-  if (dsAsset === xorAsset) {
-    rejectType(`${context} DS and XOR assets must differ`);
-  }
-  if (
-    requireExactCanonicalGovernanceQuantity(record.batch_ds, `${context}.batch_ds`) !== "10" ||
-    requireExactCanonicalGovernanceQuantity(record.min_xor_out, `${context}.min_xor_out`) !== "4" ||
-    requireExactCanonicalGovernanceQuantity(record.max_xor_out, `${context}.max_xor_out`) !== "100"
-  ) {
-    rejectType(`${context} must use the exact V1 payout quantities`);
-  }
-  const recipients = requireGovernanceArray(record.recipients, `${context}.recipients`)
-    .map((item, index) => {
-      const itemContext = `${context}.recipients[${index}]`;
-      const recipient = requireExactGovernanceProposalRecord(
-        item,
-        ["account_id", "share"],
-        itemContext,
-      );
-      const accountId = requireCanonicalGovernanceAccountId(
-        recipient.account_id,
-        `${itemContext}.account_id`,
-      );
-      if (requireExactCanonicalGovernanceQuantity(
-        recipient.share,
-        `${itemContext}.share`,
-      ) !== "0.25") {
-        rejectType(`${itemContext}.share must be exactly 0.25`);
-      }
-      return { account_id: accountId, share: "0.25" };
-    });
-  const recipientIds = recipients.map((recipient) => recipient.account_id);
-  if (
-    recipients.length !== 4 ||
-    new Set(recipientIds).size !== 4 ||
-    recipientIds.includes(treasury) ||
-    recipientIds.includes(vault)
-  ) {
-    rejectType(`${context}.recipients must contain four unique non-pool accounts`);
-  }
-  return {
-    contract_address: contractAddress,
-    code_hash: requireExactGovernanceByteArray(
-      record.code_hash,
-      32,
-      `${context}.code_hash`,
-      { nonZero: true },
-    ),
-    entrypoint: "autonomous_validation_fee_tick",
-    treasury_account_id: treasury,
-    ds_asset_id: dsAsset,
-    xor_asset_id: xorAsset,
-    pool_vault_account_id: vault,
-    batch_ds: "10",
-    min_xor_out: "4",
-    max_xor_out: "100",
-    recipients,
-  };
-}
-
 function parseGovernanceMusubiAction(payload, context) {
   const record = requireExactGovernanceProposalRecord(payload, ["kind", "value"], context);
   const valueContext = `${context}.value`;
@@ -16017,7 +15641,7 @@ function parseGovernanceMusubiRelease(payload, context) {
     }
     if (
       identifier.kind === "AlphaNumeric" &&
-      typeof identifier.value === JS_TYPE_STRING &&
+      typeof identifier.value === "string" &&
       identifier.value.length <= 64 &&
       /^(?=.*[A-Za-z-])[A-Za-z0-9-]+$/u.test(identifier.value)
     ) {
@@ -16229,7 +15853,7 @@ function requireExactGovernanceProviderId(value, context) {
 }
 
 function requireExactGovernanceStringTuple(value, context) {
-  if (!Array.isArray(value) || value.length !== 1 || typeof value[0] !== JS_TYPE_STRING) {
+  if (!Array.isArray(value) || value.length !== 1 || typeof value[0] !== "string") {
     rejectType(`${context} must be the exact one-field string tuple`);
   }
   return value[0];
@@ -16246,7 +15870,7 @@ function parseGovernanceUint16Array(value, context) {
 }
 
 function requireExactGovernanceUint64String(value, context, options = {}) {
-  if (typeof value !== JS_TYPE_STRING || !/^(?:0|[1-9][0-9]*)$/u.test(value)) {
+  if (typeof value !== "string" || !/^(?:0|[1-9][0-9]*)$/u.test(value)) {
     rejectType(`${context} must be a canonical unsigned 64-bit decimal string`);
   }
   const parsed = BigInt(value);
@@ -16275,7 +15899,7 @@ function requireCanonicalGovernanceAssetDefinitionId(value, context) {
 }
 
 function requireCanonicalGovernanceBase64(value, context) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     rejectType(`${context} must be a canonical base64 string`);
   }
   if (value === "") return value;
@@ -16299,7 +15923,7 @@ function requireExactCanonicalGovernanceQuantity(value, context) {
 }
 
 function requireExactString(value, context) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     rejectType(`${context} must be a string`);
   }
   return value;
@@ -16356,12 +15980,141 @@ function requireExactGovernanceProposalRecord(payload, fields, context) {
   return record;
 }
 
+function parseGovernanceReferendumResult(payload) {
+  const record = ensureRecord(payload, "governance referendum payload");
+  if (typeof record.found !== "boolean") {
+    rejectType("governance referendum payload missing bool `found` field");
+  }
+  let referendum = null;
+  if (record.referendum != null) {
+    if (!isPlainObject(record.referendum)) {
+      rejectType("governance referendum payload `referendum` must be an object");
+    }
+    referendum = { ...record.referendum };
+  }
+  return { found: record.found, referendum };
+}
+
+function parseGovernanceTally(payload) {
+  const record = ensureRecord(payload, "governance tally payload");
+  const referendumId = requireNonEmptyString(
+    record.referendum_id,
+    "governance.tally.referendum_id",
+  );
+  return {
+    referendum_id: referendumId,
+    approve: coerceInteger(record.approve ?? 0, "governance.tally.approve"),
+    reject: coerceInteger(record.reject ?? 0, "governance.tally.reject"),
+    abstain: coerceInteger(record.abstain ?? 0, "governance.tally.abstain"),
+  };
+}
+
 function createEmptyGovernanceTallyResult(referendumId) {
-  return { found: false, referendum_id: referendumId, tally: null };
+  return {
+    found: false,
+    referendum_id: requireNonEmptyString(
+      referendumId,
+      "governance tally referendum_id",
+    ),
+    tally: null,
+  };
 }
 
 function createEmptyGovernanceLocksResult(referendumId) {
-  return { found: false, referendum_id: referendumId, locks: {} };
+  return {
+    found: false,
+    referendum_id: requireNonEmptyString(
+      referendumId,
+      "governance locks referendum_id",
+    ),
+    locks: {},
+  };
+}
+
+function parseGovernanceLocksResult(payload) {
+  const record = ensureRecord(payload, "governance locks payload");
+  if (typeof record.found !== "boolean") {
+    rejectType("governance locks payload missing bool `found` field");
+  }
+  const referendumId = requireNonEmptyString(
+    record.referendum_id,
+    "governance.locks.referendum_id",
+  );
+  const locksPayload = record.locks ?? {};
+  if (!isPlainObject(locksPayload)) {
+    rejectType("governance locks payload `locks` must be an object");
+  }
+  const locks = {};
+  for (const [accountId, entry] of Object.entries(locksPayload)) {
+    if (typeof accountId !== "string" || !accountId) {
+      rejectType("governance locks keys must be non-empty account identifiers");
+    }
+    locks[accountId] = parseGovernanceLockRecord(
+      ensureRecord(entry, `governance.locks["${accountId}"]`),
+      `governance.locks["${accountId}"]`,
+    );
+  }
+  return {
+    found: record.found,
+    referendum_id: referendumId,
+    locks,
+  };
+}
+
+function parseGovernanceLockRecord(payload, context) {
+  const owner = requireNonEmptyString(payload.owner, `${context}.owner`);
+  const amount = requireCanonicalQuantity(payload.amount, `${context}.amount`);
+  const slashed = requireCanonicalQuantity(payload.slashed, `${context}.slashed`);
+  const expiryHeight = coerceInteger(payload.expiry_height, `${context}.expiry_height`);
+  const direction = coerceInteger(payload.direction, `${context}.direction`);
+  if (direction < 0 || direction > 255) {
+    rejectRange(`${context}.direction must be within 0-255`);
+  }
+  const durationBlocks = coerceInteger(payload.duration_blocks ?? 0, `${context}.duration_blocks`);
+  const custody = parseGovernanceLockCustody(payload.custody, `${context}.custody`);
+  return {
+    owner,
+    amount,
+    slashed,
+    expiry_height: expiryHeight,
+    direction,
+    duration_blocks: durationBlocks,
+    custody,
+  };
+}
+
+const GOVERNANCE_LOCK_CUSTODY_KEYS = Object.freeze([
+  "escrowed",
+  "asset_definition_id",
+  "bond_escrow_account",
+  "slash_receiver_account",
+]);
+
+function parseGovernanceLockCustody(payload, context) {
+  if (payload === null) return null;
+  const custody = exactEnumerableDataRecord(
+    payload,
+    GOVERNANCE_LOCK_CUSTODY_KEYS,
+    context,
+  );
+  if (typeof custody.escrowed !== "boolean") {
+    rejectType(`${context}.escrowed must be a boolean`);
+  }
+  return {
+    escrowed: custody.escrowed,
+    asset_definition_id: requireExactNonEmptyString(
+      custody.asset_definition_id,
+      `${context}.asset_definition_id`,
+    ),
+    bond_escrow_account: requireExactNonEmptyString(
+      custody.bond_escrow_account,
+      `${context}.bond_escrow_account`,
+    ),
+    slash_receiver_account: requireExactNonEmptyString(
+      custody.slash_receiver_account,
+      `${context}.slash_receiver_account`,
+    ),
+  };
 }
 
 function parseGovernanceUnlockStats(payload) {
@@ -16384,7 +16137,7 @@ function parseGovernanceUnlockStats(payload) {
 }
 
 function normalizeErrorPath(context) {
-  return typeof context === JS_TYPE_STRING ? context.replace(/\s+/g, ".") : context;
+  return typeof context === "string" ? context.replace(/\s+/g, ".") : context;
 }
 
 function normalizeProtectedNamespaceList(input) {
@@ -16707,7 +16460,7 @@ function normalizeExplorerMetricsResponse(payload) {
 }
 
 const EXPLORER_ACCOUNT_QR_OPTION_KEYS = new Set(["signal"]);
-const VPN_SESSION_OPTION_KEYS = new Set(["signal", CANONICAL_AUTH_FIELD]);
+const VPN_SESSION_OPTION_KEYS = new Set(["signal", "canonicalAuth"]);
 const {
   VPN_HELPER_TICKET_BYTES,
   VPN_HELPER_TICKET_HEX_LENGTH,
@@ -16850,7 +16603,7 @@ function requireVpnNumericConstant(value, context, expected) {
 }
 
 function requireVpnUnsignedInteger(value, context, options = {}) {
-  if (typeof value !== JS_TYPE_NUMBER) {
+  if (typeof value !== "number") {
     throw createValidationError(
       ValidationErrorCode.INVALID_NUMERIC,
       `${context} must be a JSON integer`,
@@ -17582,7 +17335,7 @@ function normalizeSnsAuction(payload, context) {
 }
 
 function normalizeSnsNameStatus(payload, context) {
-  if (typeof payload === JS_TYPE_STRING) {
+  if (typeof payload === "string") {
     if (!SNS_NAME_STATUS_VALUES.has(payload)) {
       rejectType(`${context} must be one of ${Array.from(SNS_NAME_STATUS_VALUES).join(", ")}`);
     }
@@ -17789,7 +17542,7 @@ function normalizeExplorerAccountQrResponse(payload, context) {
 
 function normalizeExplorerCursorValue(value, context, { nullable = false } = {}) {
   if (value === null && nullable) return null;
-  if (typeof value !== JS_TYPE_STRING || value.length === 0) {
+  if (typeof value !== "string" || value.length === 0) {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${context} must be a non-empty base64url string`,
@@ -18202,7 +17955,7 @@ function coerceBoolean(value, context) {
   if (value === 0 || value === "0") {
     return false;
   }
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     const lower = value.toLowerCase();
     if (lower === "true") {
       return true;
@@ -18236,7 +17989,7 @@ function parseStringArray(value, context) {
     rejectType(`${context} must be an array of strings`);
   }
   return value.map((entry, index) => {
-    if (entry === undefined || entry === null || typeof entry !== JS_TYPE_STRING) {
+    if (entry === undefined || entry === null || typeof entry !== "string") {
       rejectType(`${context}[${index}] must be a string`);
     }
     return entry;
@@ -18244,7 +17997,7 @@ function parseStringArray(value, context) {
 }
 
 function isPlainObject(value) {
-  if (value === null || typeof value !== JS_TYPE_OBJECT || Array.isArray(value)) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
@@ -18255,7 +18008,7 @@ function optionalString(value, context) {
   if (value === undefined || value === null) {
     return null;
   }
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     return value;
   }
   rejectType(`${context} must be a string when present`);
@@ -18268,12 +18021,48 @@ function optionalBoolean(value, context) {
   return coerceBoolean(value, context);
 }
 
+function optionalNumber(value, context, { allowNegative = false } = {}) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const numeric = coerceIntegerLike(value, context);
+  if (!allowNegative && numeric < 0) {
+    rejectRange(`${context} must be non-negative`);
+  }
+  return numeric;
+}
+
+function optionalRecord(value, context) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (!isPlainObject(value)) {
+    rejectType(`${context} must be an object when present`);
+  }
+  return value;
+}
+
+function optionalStringArray(value, context) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (!Array.isArray(value)) {
+    rejectType(`${context} must be an array when present`);
+  }
+  return value.map((entry, index) => {
+    if (typeof entry !== "string") {
+      rejectType(`${context}[${index}] must be a string`);
+    }
+    return entry;
+  });
+}
+
 function requireStringArray(value, context) {
   if (!Array.isArray(value)) {
     rejectType(`${context} must be an array`);
   }
   return value.map((entry, index) => {
-    if (typeof entry !== JS_TYPE_STRING) {
+    if (typeof entry !== "string") {
       rejectType(`${context}[${index}] must be a string`);
     }
     return entry;
@@ -18318,7 +18107,7 @@ function requireExactUaidRecord(
     (field) => !Object.prototype.hasOwnProperty.call(record, field),
   );
   const unexpected = Reflect.ownKeys(record).filter(
-    (field) => typeof field !== JS_TYPE_STRING || !allowed.has(field),
+    (field) => typeof field !== "string" || !allowed.has(field),
   );
   if (missing.length > 0 || unexpected.length > 0) {
     const details = [];
@@ -18341,7 +18130,7 @@ function requireExactEnumString(value, allowed, context) {
 
 function requireJsonNullableString(value, context) {
   if (value === null) return null;
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     rejectType(`${context} must be a string or null`);
   }
   return value;
@@ -18801,7 +18590,7 @@ function normalizeUaidManifestEntry(value, context) {
     if (record.notes === null) {
       rejectType(`${context}.notes must be omitted instead of null`);
     }
-    if (typeof record.notes !== JS_TYPE_STRING) {
+    if (typeof record.notes !== "string") {
       rejectType(`${context}.notes must be a string`);
     }
     normalized.notes = record.notes;
@@ -18884,7 +18673,7 @@ function normalizeUaidManifestEffect(value, context) {
     if (denial.reason === null) {
       rejectType(`${context}.Deny.reason must be omitted instead of null`);
     }
-    if (typeof denial.reason !== JS_TYPE_STRING) {
+    if (typeof denial.reason !== "string") {
       rejectType(`${context}.Deny.reason must be a string`);
     }
     normalized.reason = denial.reason;
@@ -18896,7 +18685,7 @@ function normalizeProverFilterBoolean(value, name) {
   if (typeof value === "boolean") {
     return value;
   }
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (value === 1) {
       return true;
     }
@@ -18904,7 +18693,7 @@ function normalizeProverFilterBoolean(value, name) {
       return false;
     }
   }
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     const normalized = value.trim().toLowerCase();
     if (normalized === "true" || normalized === "1" || normalized === "yes") {
       return true;
@@ -18917,7 +18706,7 @@ function normalizeProverFilterBoolean(value, name) {
 }
 
 function normalizeProverFilterString(value, name) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     rejectType(`${name} must be a string`);
   }
   const trimmed = value.trim();
@@ -18936,7 +18725,7 @@ function normalizeProverFilterEnum(value, name, allowed) {
 }
 
 function isTruthyFilter(filters, key) {
-  if (!filters || typeof filters !== JS_TYPE_OBJECT) {
+  if (!filters || typeof filters !== "object") {
     return false;
   }
   if (key in filters) {
@@ -19015,16 +18804,16 @@ export function isStatusQueueStalled(status, stallThresholdMs) {
 
 function monotonicTimestamp() {
   if (
-    typeof performance === JS_TYPE_OBJECT &&
+    typeof performance === "object" &&
     performance &&
-    typeof performance.now === JS_TYPE_FUNCTION
+    typeof performance.now === "function"
   ) {
     return performance.now();
   }
   if (
-    typeof process === JS_TYPE_OBJECT &&
+    typeof process === "object" &&
     process &&
-    typeof process.hrtime === JS_TYPE_FUNCTION
+    typeof process.hrtime === "function"
   ) {
     const [seconds, nanoseconds] = process.hrtime();
     return seconds * 1_000 + nanoseconds / 1_000_000;
@@ -19039,9 +18828,9 @@ const PROVER_FILTER_DEFINITIONS = {
   ids_only: { type: "boolean", aliases: ["idsOnly"] },
   messages_only: { type: "boolean", aliases: ["messagesOnly"] },
   latest: { type: "boolean", aliases: ["latest"] },
-  content_type: { type: JS_TYPE_STRING, aliases: ["contentType"] },
-  has_tag: { type: JS_TYPE_STRING, aliases: ["hasTag"] },
-  id: { type: JS_TYPE_STRING, aliases: ["id"] },
+  content_type: { type: "string", aliases: ["contentType"] },
+  has_tag: { type: "string", aliases: ["hasTag"] },
+  id: { type: "string", aliases: ["id"] },
   limit: { type: "integer", aliases: ["limit"], allowZero: false },
   offset: { type: "integer", aliases: ["offset"], allowZero: true },
   since_ms: { type: "integer", aliases: ["sinceMs"], allowZero: true },
@@ -19072,7 +18861,7 @@ async function* readBodyChunks(body) {
   if (!body) {
     return;
   }
-  if (typeof body.getReader === JS_TYPE_FUNCTION) {
+  if (typeof body.getReader === "function") {
     const reader = body.getReader();
     try {
       while (true) {
@@ -19085,13 +18874,13 @@ async function* readBodyChunks(body) {
         }
       }
     } finally {
-      if (typeof reader.releaseLock === JS_TYPE_FUNCTION) {
+      if (typeof reader.releaseLock === "function") {
         reader.releaseLock();
       }
     }
     return;
   }
-  if (typeof body[Symbol.asyncIterator] === JS_TYPE_FUNCTION) {
+  if (typeof body[Symbol.asyncIterator] === "function") {
     for await (const chunk of body) {
       yield chunk;
     }
@@ -19153,7 +18942,7 @@ function normalizeByteArray(value, context) {
 }
 
 function toXmlBuffer(value, name) {
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     if (!value.trim()) {
       rejectType(`${name} must be a non-empty string or binary payload`);
     }
@@ -19163,10 +18952,10 @@ function toXmlBuffer(value, name) {
 }
 
 function attachHeaderAccessors(headers) {
-  if (!headers || typeof headers !== JS_TYPE_OBJECT) {
+  if (!headers || typeof headers !== "object") {
     return;
   }
-  if (typeof headers.get !== JS_TYPE_FUNCTION) {
+  if (typeof headers.get !== "function") {
     Object.defineProperty(headers, "get", {
       value(name) {
         const key = findHeaderKey(headers, name);
@@ -19175,7 +18964,7 @@ function attachHeaderAccessors(headers) {
       enumerable: false,
     });
   }
-  if (typeof headers.has !== JS_TYPE_FUNCTION) {
+  if (typeof headers.has !== "function") {
     Object.defineProperty(headers, "has", {
       value(name) {
         return findHeaderKey(headers, name) !== null;
@@ -19186,7 +18975,7 @@ function attachHeaderAccessors(headers) {
 }
 
 function findHeaderKey(headers, name) {
-  if (!headers || typeof headers !== JS_TYPE_OBJECT || name == null) {
+  if (!headers || typeof headers !== "object" || name == null) {
     return null;
   }
   const target = String(name).toLowerCase();
@@ -19221,7 +19010,7 @@ function hasHeader(headers, name) {
 
 function cloneHeadersForFetch(headers) {
   const clone = {};
-  if (headers && typeof headers === JS_TYPE_OBJECT) {
+  if (headers && typeof headers === "object") {
     for (const [key, value] of Object.entries(headers)) {
       clone[key] = value;
     }
@@ -19230,7 +19019,7 @@ function cloneHeadersForFetch(headers) {
 }
 
 function headersContainCredentials(headers) {
-  if (!headers || typeof headers !== JS_TYPE_OBJECT) {
+  if (!headers || typeof headers !== "object") {
     return false;
   }
   return [
@@ -19254,12 +19043,12 @@ function bodyContainsSensitiveKeyMaterial(body, headers) {
       ? String(headers[contentTypeKey]).toLowerCase()
       : null;
   const shouldInspectAsText =
-    typeof body === JS_TYPE_STRING || Boolean(contentType && contentType.includes("json"));
+    typeof body === "string" || Boolean(contentType && contentType.includes("json"));
   if (!shouldInspectAsText) {
     return false;
   }
   let text;
-  if (typeof body === JS_TYPE_STRING) {
+  if (typeof body === "string") {
     text = body;
   } else if (Buffer.isBuffer(body)) {
     text = body.toString("utf8");
@@ -19279,10 +19068,10 @@ function bodyContainsSensitiveKeyMaterial(body, headers) {
 
 function composeRequestSignal(callerSignal, timeoutMs) {
   if (
-    typeof AbortControllerConstructor !== JS_TYPE_FUNCTION ||
-    typeof abortControllerAbort !== JS_TYPE_FUNCTION ||
-    typeof abortControllerSignalGetter !== JS_TYPE_FUNCTION ||
-    !(typeof timeoutMs === JS_TYPE_NUMBER && timeoutMs > 0)
+    typeof AbortControllerConstructor !== "function" ||
+    typeof abortControllerAbort !== "function" ||
+    typeof abortControllerSignalGetter !== "function" ||
+    !(typeof timeoutMs === "number" && timeoutMs > 0)
   ) {
     return {
       signal: callerSignal,
@@ -19348,7 +19137,7 @@ function delay(ms, signal) {
 }
 
 function createAbortError() {
-  if (typeof DOMException === JS_TYPE_FUNCTION) {
+  if (typeof DOMException === "function") {
     return new DOMException("The operation was aborted", "AbortError");
   }
   const error = new Error("The operation was aborted");
@@ -19463,7 +19252,7 @@ function decodeBase64UrlBody(body) {
 }
 
 function requireNonEmptyString(value, name) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${name} must be a string`,
@@ -19530,7 +19319,7 @@ function requireExactAsciiTokenString(value, name) {
 }
 
 function requireCanonicalQuantity(value, name) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_NUMERIC,
       `${name} must be a canonical Kotodama V1 quantity string`,
@@ -19554,10 +19343,10 @@ function normalizeQuantityInput(value, name) {
     if (value instanceof KotodamaQuantity) {
       return NumericV1.encodeQuantityJson(value);
     }
-    if (typeof value === JS_TYPE_STRING) {
+    if (typeof value === "string") {
       return NumericV1.decodeQuantityJson(value).toString();
     }
-    if (typeof value === JS_TYPE_BIGINT) {
+    if (typeof value === "bigint") {
       return new KotodamaQuantity(value, 0).toString();
     }
     throw createValidationError(
@@ -19589,7 +19378,7 @@ function requireExactBoolean(value, name) {
 function requireExactJsonUnsignedInteger(value, name, options = {}) {
   const minimum = options.allowZero === false ? 1 : 0;
   if (
-    typeof value !== JS_TYPE_NUMBER ||
+    typeof value !== "number" ||
     !Number.isSafeInteger(value) ||
     value < minimum
   ) {
@@ -19665,7 +19454,7 @@ function requireExactLowerEvenHexString(value, name) {
 
 function requireVpnHelperTicketHex(value, name) {
   if (
-    typeof value !== JS_TYPE_STRING ||
+    typeof value !== "string" ||
     value.length !== VPN_HELPER_TICKET_HEX_LENGTH ||
     !/^[0-9a-f]+$/u.test(value)
   ) {
@@ -19679,7 +19468,7 @@ function requireVpnHelperTicketHex(value, name) {
 }
 
 function requireHexString(value, name) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_HEX,
       `${name} must be a hex string`,
@@ -19733,20 +19522,20 @@ function normalizeStorageTicketHex(value, name) {
 }
 
 function coerceIntegerLike(value, context) {
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (!Number.isFinite(value) || !Number.isSafeInteger(value)) {
       rejectRange(`${context} must be a safe integer`);
     }
     return value;
   }
-  if (typeof value === JS_TYPE_BIGINT) {
+  if (typeof value === "bigint") {
     const numeric = Number(value);
     if (!Number.isSafeInteger(numeric)) {
       rejectRange(`${context} must be a safe integer`);
     }
     return numeric;
   }
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     const trimmed = value.trim();
     if (!trimmed) {
       rejectType(`${context} must be an integer`);
@@ -19771,8 +19560,21 @@ function requireNonNegativeIntegerLike(value, context) {
   return numeric;
 }
 
+function requireSorafsNativeBinding(nativeRuntime) {
+  const binding = resolveNativeBinding(nativeRuntime);
+  if (
+    !binding ||
+    typeof binding.sorafsEvaluateAliasProof !== "function" ||
+    typeof binding.sorafsAliasPolicyDefaults !== "function" ||
+    typeof binding.sorafsDecodeReplicationOrder !== "function"
+  ) {
+    rejectError("SoraFS helpers require the native iroha_js_host module. Run `npm run build:native` before using alias validation or replication order decoding.");
+  }
+  return binding;
+}
+
 function pickOverride(source, snakeName, camelName) {
-  if (!source || typeof source !== JS_TYPE_OBJECT) {
+  if (!source || typeof source !== "object") {
     return undefined;
   }
   if (Object.prototype.hasOwnProperty.call(source, snakeName)) {
@@ -19784,22 +19586,38 @@ function pickOverride(source, snakeName, camelName) {
   return undefined;
 }
 
-function rejectValidationFeeSnakeCaseInputs(source, context) {
-  for (const [snakeName, camelName] of [
-    ["validation_fee_policy_version", "validationFeePolicyVersion"],
-    ["validation_fee_policy_hash", "validationFeePolicyHash"],
-    ["validation_fee_hijiri_fee_quote_hash", "validationFeeHijiriFeeQuoteHash"],
-    ["validation_fee_instruction_index", "validationFeeInstructionIndex"],
-    ["validation_fee_transfer_entry_index", "validationFeeTransferEntryIndex"],
-  ]) {
-    if (Object.prototype.hasOwnProperty.call(source, snakeName)) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_OBJECT,
-        `${context} uses unsupported snake_case validation fee field ${snakeName}; use ${camelName}`,
-        `${context}.${snakeName}`,
-      );
-    }
+
+function formatSorafsEvaluation(evaluation) {
+  if (!evaluation || typeof evaluation !== "object") {
+    return {
+      state: null,
+      statusLabel: null,
+      rotationDue: false,
+      ageSeconds: null,
+      generatedAtUnix: null,
+      expiresAtUnix: null,
+      expiresInSeconds: null,
+    };
   }
+  return {
+    state: typeof evaluation.state === "string" ? evaluation.state : null,
+    statusLabel:
+      typeof evaluation.status_label === "string" ? evaluation.status_label : null,
+    rotationDue: Boolean(evaluation.rotation_due),
+    ageSeconds:
+      typeof evaluation.age_seconds === "number" ? evaluation.age_seconds : null,
+    generatedAtUnix:
+      typeof evaluation.generated_at_unix === "number"
+        ? evaluation.generated_at_unix
+        : null,
+    expiresAtUnix:
+      typeof evaluation.expires_at_unix === "number" ? evaluation.expires_at_unix : null,
+    expiresInSeconds:
+      typeof evaluation.expires_in_seconds === "number"
+        ? evaluation.expires_in_seconds
+        : null,
+    servable: evaluation.servable === true,
+  };
 }
 
 function normalizeAuthorityCredentials(source, context) {
@@ -19833,7 +19651,7 @@ function normalizeSecretFreeAuthority(source, context) {
 function resolveAuthorityPrivateKey(record, context) {
   const direct = pickOverride(record, "private_key", "privateKey");
   if (direct !== undefined && direct !== null) {
-    if (typeof direct === JS_TYPE_STRING) {
+    if (typeof direct === "string") {
       return requireNonEmptyString(direct, `${context}.privateKey`);
     }
     return formatAuthorityPrivateKeyBytes(direct, record, context);
@@ -19897,7 +19715,7 @@ function exactManifestResponseRecord(value, allowedFields, context) {
   const record = ensureRecord(value, context);
   const allowed = new Set(allowedFields);
   const unknownFields = Reflect.ownKeys(record).filter(
-    (field) => typeof field !== JS_TYPE_STRING || !allowed.has(field),
+    (field) => typeof field !== "string" || !allowed.has(field),
   );
   if (unknownFields.length !== 0) {
     rejectType(`${context} contains unsupported fields: ${unknownFields
@@ -20397,7 +20215,7 @@ function normalizeManifestKotobaTranslationsPayload(value, context) {
     return {
       lang: requireExactNonEmptyString(record.lang, `${context}[${index}].lang`),
       text:
-        typeof record.text === JS_TYPE_STRING
+        typeof record.text === "string"
           ? record.text
           : (() => {
               rejectType(`${context}[${index}].text must be a string`);
@@ -21018,7 +20836,7 @@ function normalizeOptionalExactBase64Payload(value, name) {
 }
 
 function normalizeRequiredBase64Payload(value, name) {
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     const trimmed = value.trim();
     if (!trimmed) {
       throw createValidationError(
@@ -21051,7 +20869,7 @@ function normalizeRequiredBase64Payload(value, name) {
 }
 
 function normalizeRequiredExactBase64Payload(value, name) {
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     if (!value || value.trim() !== value || /\s/u.test(value)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_STRING,
@@ -21109,7 +20927,7 @@ function normalizeHex32String(value, name, options = {}) {
     const allowScheme = options.allowScheme === true;
     const exactString = options.exactString === true;
   const schemeName =
-    typeof options.scheme === JS_TYPE_STRING && options.scheme.trim()
+    typeof options.scheme === "string" && options.scheme.trim()
       ? options.scheme.trim().toLowerCase()
       : "blake2b32";
   if (Buffer.isBuffer(value)) {
@@ -21284,21 +21102,21 @@ function cloneJsonValueInternal(value, path, state, depth) {
   }
   if (
     value === null ||
-    typeof value === JS_TYPE_STRING ||
+    typeof value === "string" ||
     typeof value === "boolean"
   ) {
     return value;
   }
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       rejectType(`${path} must not contain non-finite numbers`);
     }
     return value;
   }
-  if (typeof value === JS_TYPE_BIGINT) {
+  if (typeof value === "bigint") {
     return value.toString(10);
   }
-  if (typeof value !== JS_TYPE_OBJECT) {
+  if (typeof value !== "object") {
     rejectType(`${path} contains unsupported value type: ${typeof value}`);
   }
   if (state.ancestors.has(value)) {
@@ -21343,7 +21161,7 @@ function cloneJsonValueInternal(value, path, state, depth) {
     }
     const result = state.nullPrototype ? Object.create(null) : {};
     for (const key of Reflect.ownKeys(value)) {
-      if (typeof key !== JS_TYPE_STRING) {
+      if (typeof key !== "string") {
         rejectType(`${path} keys must be strings without symbols`);
       }
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
@@ -21418,7 +21236,7 @@ function normalizePublishSpaceDirectoryManifestRequest(input) {
     if (record.reason === null) {
       rejectType("publishSpaceDirectoryManifest.reason must be omitted instead of null");
     }
-    if (typeof record.reason !== JS_TYPE_STRING) {
+    if (typeof record.reason !== "string") {
       rejectType("publishSpaceDirectoryManifest.reason must be a string");
     }
     payload.reason = record.reason;
@@ -21462,7 +21280,7 @@ function normalizeRevokeSpaceDirectoryManifestRequest(input) {
     if (record.reason === null) {
       rejectType("revokeSpaceDirectoryManifest.reason must be omitted instead of null");
     }
-    if (typeof record.reason !== JS_TYPE_STRING) {
+    if (typeof record.reason !== "string") {
       rejectType("revokeSpaceDirectoryManifest.reason must be a string");
     }
     payload.reason = record.reason;
@@ -22113,7 +21931,6 @@ async function normalizeContractCallDraftResponse(
     draftIntent,
     localSigningContext,
     "contractCall draft",
-    "queue_plan_synced",
   );
   return response;
 }
@@ -22332,7 +22149,7 @@ function exactEnumerableDataRecord(value, expectedKeys, context) {
   const ownKeys = Reflect.ownKeys(record);
   if (
     ownKeys.length !== expectedKeys.length ||
-    ownKeys.some((key) => typeof key !== JS_TYPE_STRING || !expected.has(key))
+    ownKeys.some((key) => typeof key !== "string" || !expected.has(key))
   ) {
     rejectType(`${context} must contain exactly: ${expectedKeys.join(", ")}`);
   }
@@ -22369,7 +22186,7 @@ function normalizeZkIvmProofAttachment(value, context) {
   const ownKeys = Reflect.ownKeys(candidate);
   if (
     requiredKeys.some((key) => !ownKeys.includes(key)) ||
-    ownKeys.some((key) => typeof key !== JS_TYPE_STRING || !allowed.has(key))
+    ownKeys.some((key) => typeof key !== "string" || !allowed.has(key))
   ) {
     rejectType(`${context} must contain backend, proof, vk_ref, and only supported optional fields`);
   }
@@ -22393,7 +22210,7 @@ function normalizeZkIvmProofAttachment(value, context) {
     hasCompactBytes === hasLegacyBytes ||
     proofKeys.some(
       (key) =>
-        typeof key !== JS_TYPE_STRING ||
+        typeof key !== "string" ||
         !new Set(["backend", "bytes_b64", "bytes"]).has(key),
     )
   ) {
@@ -22528,7 +22345,7 @@ function normalizeExactJsonByteArray(
     const byte = descriptor && "value" in descriptor ? descriptor.value : null;
     if (
       !descriptor?.enumerable ||
-      typeof byte !== JS_TYPE_NUMBER ||
+      typeof byte !== "number" ||
       !Number.isInteger(byte) ||
       byte < 0 ||
       byte > 0xff
@@ -22720,7 +22537,7 @@ function normalizeMultisigProposalsQueryRequest(input, context) {
 
 function normalizeMultisigProposeInstructionInput(value, context) {
   if (
-    typeof value === JS_TYPE_STRING ||
+    typeof value === "string" ||
     Buffer.isBuffer(value) ||
     ArrayBuffer.isView(value) ||
     value instanceof ArrayBuffer ||
@@ -22728,7 +22545,7 @@ function normalizeMultisigProposeInstructionInput(value, context) {
   ) {
     return value;
   }
-  if (value && typeof value === JS_TYPE_OBJECT) {
+  if (value && typeof value === "object") {
     return value;
   }
   throw createValidationError(
@@ -22741,7 +22558,7 @@ function normalizeMultisigProposeInstructionInput(value, context) {
 function normalizeMultisigProposeRequest(input) {
   const record = ensureRecord(input, "proposeMultisig request");
   rejectPrivateKeyFields(record, "proposeMultisig request");
-  rejectValidationFeeSnakeCaseInputs(record, "proposeMultisig request");
+  rejectUnknownRetailFeeFields(record, "proposeMultisig request");
   rejectRetiredFeeSelectionFields(record, "proposeMultisig request");
   const selector = normalizeMultisigAccountSelector(record, "proposeMultisig request");
   const instructionsValue = pickOverride(record, "instructions", "instructions");
@@ -22791,93 +22608,15 @@ function normalizeMultisigProposeRequest(input) {
     record.fee_payment ?? record.feePayment,
     "proposeMultisig request.fee_payment",
   );
-  const validationFeePolicyVersion = record.validationFeePolicyVersion;
-  const validationFeePolicyHash = record.validationFeePolicyHash;
-  const validationFeeHijiriFeeQuoteHash = record.validationFeeHijiriFeeQuoteHash;
-  const validationFeeInstructionIndex = record.validationFeeInstructionIndex;
-  const validationFeeTransferEntryIndex = record.validationFeeTransferEntryIndex;
-  const hasPolicyVersion =
-    validationFeePolicyVersion !== undefined && validationFeePolicyVersion !== null;
-  const hasPolicyHash =
-    validationFeePolicyHash !== undefined && validationFeePolicyHash !== null;
-  const hasHijiriFeeQuoteHash =
-    validationFeeHijiriFeeQuoteHash !== undefined &&
-    validationFeeHijiriFeeQuoteHash !== null;
-  const hasInstructionIndex =
-    validationFeeInstructionIndex !== undefined && validationFeeInstructionIndex !== null;
-  const hasTransferEntryIndex =
-    validationFeeTransferEntryIndex !== undefined && validationFeeTransferEntryIndex !== null;
-  if (hasPolicyVersion !== hasPolicyHash) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      "proposeMultisig request validation fee policy version and hash must be provided together",
-      "proposeMultisig.request.validation_fee_policy",
-    );
-  }
-  if (!hasPolicyVersion && hasHijiriFeeQuoteHash) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      "proposeMultisig request Hijiri fee quote hash requires policy metadata",
-      "proposeMultisig.request.validation_fee_hijiri_fee_quote_hash",
-    );
-  }
-  if (!hasPolicyVersion && hasInstructionIndex) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      "proposeMultisig request validation fee instruction index requires policy metadata",
-      "proposeMultisig.request.validation_fee_instruction_index",
-    );
-  }
-  if (!hasPolicyVersion && hasTransferEntryIndex) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      "proposeMultisig request validation fee transfer entry index requires policy metadata",
-      "proposeMultisig.request.validation_fee_transfer_entry_index",
-    );
-  }
-  if (hasTransferEntryIndex && !hasInstructionIndex) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      "proposeMultisig request validation fee transfer entry index requires instruction index",
-      "proposeMultisig.request.validation_fee_transfer_entry_index",
-    );
-  }
-  if (hasPolicyVersion) {
-    payload.validation_fee_policy_version = String(
-      ToriiClient._normalizeUnsignedInteger(
-        validationFeePolicyVersion,
-        "proposeMultisig request.validation_fee_policy_version",
-        { allowZero: true },
-      ),
-    );
-    payload.validation_fee_policy_hash = normalizeHex32String(
-      validationFeePolicyHash,
-      "proposeMultisig request.validation_fee_policy_hash",
-    );
-    if (hasHijiriFeeQuoteHash) {
-      payload.validation_fee_hijiri_fee_quote_hash = normalizeHex32String(
-        validationFeeHijiriFeeQuoteHash,
-        "proposeMultisig request.validation_fee_hijiri_fee_quote_hash",
-      );
+  if (Object.hasOwn(record, "validation_fee_assessment")) {
+    if (record.validation_fee_assessment === null || record.validation_fee_assessment === undefined) {
+      rejectType("proposeMultisig request.validation_fee_assessment requires a typed assessment");
     }
-    if (hasInstructionIndex) {
-      payload.validation_fee_instruction_index = String(
-        ToriiClient._normalizeUnsignedInteger(
-          validationFeeInstructionIndex,
-          "proposeMultisig request.validation_fee_instruction_index",
-          { allowZero: true },
-        ),
-      );
-    }
-    if (hasTransferEntryIndex) {
-      payload.validation_fee_transfer_entry_index = String(
-        ToriiClient._normalizeUnsignedInteger(
-          validationFeeTransferEntryIndex,
-          "proposeMultisig request.validation_fee_transfer_entry_index",
-          { allowZero: true },
-        ),
-      );
-    }
+    payload.validation_fee_assessment = normalizeRetailFeeAssessment(record.validation_fee_assessment);
+  }
+  if (record.memo !== undefined && record.memo !== null) {
+    if (typeof record.memo !== "string") throw new TypeError("multisig memo must be a string");
+    payload.memo = record.memo;
   }
   return payload;
 }
@@ -22899,10 +22638,7 @@ function normalizeMultisigContractCallProposeRequest(input) {
       record.signer_account_id ?? record.signerAccountId,
       "proposeMultisigContractCall request.signer_account_id",
     ),
-    contract_alias: requireNonEmptyString(
-      record.contract_alias ?? record.contractAlias,
-      "proposeMultisigContractCall request.contract_alias",
-    ),
+    ...normalizeContractTargetSelector(record, "proposeMultisigContractCall request"),
     entrypoint: requireNonEmptyString(
       record.entrypoint,
       "proposeMultisigContractCall request.entrypoint",
@@ -22930,17 +22666,12 @@ function normalizeMultisigContractCallProposeRequest(input) {
       { allowZero: true },
     );
   }
-  if (record.contract_address != null || record.contractAddress != null) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      "proposeMultisigContractCall requires contract_alias without contract_address",
-      "proposeMultisigContractCall.request.contract_alias",
+  if (record.payload !== undefined) {
+    payload.payload = cloneJsonValue(
+      record.payload,
+      "proposeMultisigContractCall request.payload",
     );
   }
-  payload.payload = ensureRecord(
-    record.payload,
-    "proposeMultisigContractCall request.payload",
-  );
   payload.fee_payment = normalizeFeePaymentIntentValue(
     record.fee_payment ?? record.feePayment,
     "proposeMultisigContractCall request.fee_payment",
@@ -23017,18 +22748,6 @@ function normalizeMultisigContractCallApproveRequest(input) {
   payload.fee_payment = normalizeFeePaymentIntentValue(
     record.fee_payment ?? record.feePayment,
     "approveMultisigContractCall request.fee_payment",
-  );
-  payload.contract_alias = requireNonEmptyString(
-    record.contract_alias,
-    "approveMultisigContractCall request.contract_alias",
-  );
-  payload.entrypoint = requireNonEmptyString(
-    record.entrypoint,
-    "approveMultisigContractCall request.entrypoint",
-  );
-  payload.payload = ensureRecord(
-    record.payload,
-    "approveMultisigContractCall request.payload",
   );
   return payload;
 }
@@ -23147,7 +22866,6 @@ async function validateUnsignedResponsePayloadBinding(
   draftIntent,
   localSigningContext,
   context,
-  expectedAdmissionIntent,
 ) {
   if (draftIntent === null) {
     rejectType(`${context} requires a caller-trusted draftIntent`);
@@ -23162,8 +22880,6 @@ async function validateUnsignedResponsePayloadBinding(
     bindings = inspectCanonicalTransactionPayloadBindings(
       strictDecodeBase64(response.transaction_payload_b64),
       authority,
-      expectedAdmissionIntent,
-      localSigningContext.chainDiscriminant,
     );
   } catch (error) {
     rejectType(`${context}.transaction_payload_b64 must contain one canonical transaction payload bound to the requested signer`, { cause: error });
@@ -23222,7 +22938,6 @@ async function validateMultisigResponseRequestBinding(
       draftIntent,
       localSigningContext,
       context,
-      "ordinary",
     );
   }
   return response;
@@ -23422,7 +23137,7 @@ function normalizeBoundedCanonicalBase64String(
   maxBytes,
   limitLabel = "payload",
 ) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${name} must be a base64 string`,
@@ -23461,7 +23176,7 @@ function isGenuineSharedArrayBuffer(value) {
 }
 
 function normalizeIvmArtifactBytecodeInput(value, name) {
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     return normalizeIvmArtifactBase64String(value, name);
   }
   if (isGenuineSharedArrayBuffer(value)) {
@@ -23536,7 +23251,7 @@ function normalizeManifestEntrypointKind(value, name) {
   if (value === undefined || value === null) {
     rejectType(`${name} is required`);
   }
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     const canonical = requireExactNonEmptyString(value, name);
     return { kind: canonicalManifestEntrypointKind(canonical, name), value: null };
   }
@@ -24939,9 +24654,9 @@ function encodeNoritoBfvIdentifierCiphertext(ciphertext, compact = false) {
 function requireBfvUint(value, name, options = {}) {
   const allowZero = options.allowZero !== false;
   let integer;
-  if (typeof value === JS_TYPE_BIGINT) {
+  if (typeof value === "bigint") {
     integer = value;
-  } else if (typeof value === JS_TYPE_NUMBER) {
+  } else if (typeof value === "number") {
     if (!Number.isFinite(value) || !Number.isInteger(value) || !Number.isSafeInteger(value)) {
       throw createValidationError(
         ValidationErrorCode.VALUE_OUT_OF_RANGE,
@@ -24950,7 +24665,7 @@ function requireBfvUint(value, name, options = {}) {
       );
     }
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_STRING) {
+  } else if (typeof value === "string") {
     const trimmed = value.trim();
     if (!/^[0-9]+$/.test(trimmed)) {
       throw createValidationError(
@@ -26291,8 +26006,8 @@ function buildSorafsPinListParams(options = {}) {
       "limit",
       "maxBytes",
       "afterDigestHex",
-      EXPECTED_FINALIZED_HEIGHT_FIELD,
-      EXPECTED_FINALIZED_HASH_FIELD,
+      "expectedFinalizedHeight",
+      "expectedFinalizedBlockHashHex",
     ]),
     "listSorafsPinManifests options",
   );
@@ -26337,9 +26052,11 @@ function buildSorafsPinListParams(options = {}) {
   }
 
   const hasExpectedHeight =
-    record.expectedFinalizedHeight !== undefined;
+    record.expectedFinalizedHeight !== undefined &&
+    record.expectedFinalizedHeight !== null;
   const hasExpectedBlockHash =
-    record.expectedFinalizedBlockHashHex !== undefined;
+    record.expectedFinalizedBlockHashHex !== undefined &&
+    record.expectedFinalizedBlockHashHex !== null;
   if (hasExpectedHeight !== hasExpectedBlockHash) {
     throw createValidationError(
       ValidationErrorCode.INVALID_OBJECT,
@@ -26348,9 +26065,11 @@ function buildSorafsPinListParams(options = {}) {
     );
   }
   if (hasExpectedHeight) {
-    const height = normalizeSorafsPinU64(record.expectedFinalizedHeight, "sorafsPinList.expectedFinalizedHeight");
-    if (height === 0) rejectType("sorafsPinList.expectedFinalizedHeight must be positive");
-    params.expected_finalized_height = String(height);
+    params.expected_finalized_height = ToriiClient._normalizeUnsignedInteger(
+      record.expectedFinalizedHeight,
+      "sorafsPinList.expectedFinalizedHeight",
+      { allowZero: false },
+    );
     params.expected_finalized_block_hash_hex = requireNonZeroLowerHex32String(
       record.expectedFinalizedBlockHashHex,
       "sorafsPinList.expectedFinalizedBlockHashHex",
@@ -26367,32 +26086,39 @@ function buildSorafsReplicationListParams(options = {}) {
     "listSorafsReplicationOrders options",
   );
   const params = {};
-  if (record.status !== undefined) {
-    const normalized = requireExactNonEmptyString(
+  if (record.status !== undefined && record.status !== null) {
+    const normalized = requireNonEmptyString(
       record.status,
       "sorafsReplicationList.status",
-    );
+    ).toLowerCase();
     if (!SORAFS_REPLICATION_STATUS_VALUES.has(normalized)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_STRING,
-        "sorafsReplicationList.status must be exactly pending, completed, cancelled, or expired",
+        "sorafsReplicationList.status must be pending, completed, or expired",
         "sorafsReplicationList.status",
       );
     }
     params.status = normalized;
   }
-  if (record.manifestDigestHex !== undefined) {
-    params.manifest_digest = requireNonZeroLowerHex32String(
+  if (record.manifestDigestHex !== undefined && record.manifestDigestHex !== null) {
+    params.manifest_digest = normalizeHex32String(
       record.manifestDigestHex,
       "sorafsReplicationList.manifestDigestHex",
     );
   }
-  if (record.limit !== undefined) {
-    params.limit = normalizeSorafsPinU64(record.limit, "sorafsReplicationList.limit", 500n);
-    if (params.limit === 0) rejectType("sorafsReplicationList.limit must be positive");
+  if (record.limit !== undefined && record.limit !== null) {
+    params.limit = ToriiClient._normalizeUnsignedInteger(
+      record.limit,
+      "sorafsReplicationList.limit",
+      { allowZero: false },
+    );
   }
-  if (record.offset !== undefined) {
-    params.offset = normalizeSorafsPinU64(record.offset, "sorafsReplicationList.offset", 0xffff_ffffn);
+  if (record.offset !== undefined && record.offset !== null) {
+    params.offset = ToriiClient._normalizeUnsignedInteger(
+      record.offset,
+      "sorafsReplicationList.offset",
+      { allowZero: true },
+    );
   }
   return Object.keys(params).length === 0 ? undefined : params;
 }
@@ -26424,7 +26150,7 @@ function normalizeSorafsReputationProviderId(value, context) {
 }
 
 function normalizeReputationSnapshotIdHex(value, context) {
-  if (typeof value !== JS_TYPE_STRING || !/^[0-9a-f]{32}$/u.test(value)) {
+  if (typeof value !== "string" || !/^[0-9a-f]{32}$/u.test(value)) {
     throw createValidationError(
       ValidationErrorCode.INVALID_HEX,
       `${context} must be exactly 32 lowercase hexadecimal characters`,
@@ -26455,7 +26181,7 @@ function normalizeSorafsHedgingBillingDigest(value, context) {
 
 function normalizeSorafsHedgingBillingLimit(value, context) {
   if (
-    typeof value !== JS_TYPE_NUMBER ||
+    typeof value !== "number" ||
     !Number.isSafeInteger(value) ||
     value < 1 ||
     value > 100
@@ -26583,7 +26309,7 @@ function buildSorafsReputationRequestAuth(
       `${context}.canonicalAuth`,
     );
   }
-  if (typeof witness.value !== JS_TYPE_STRING) {
+  if (typeof witness.value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${context}.headers.X-Iroha-Witness must be exact standard-base64`,
@@ -26671,7 +26397,7 @@ function normalizeSorafsReputationDecimal(
   { allowZero, max = MAX_UINT64_BIGINT },
 ) {
   let integer;
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (!Number.isSafeInteger(value)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_NUMERIC,
@@ -26680,10 +26406,10 @@ function normalizeSorafsReputationDecimal(
       );
     }
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_BIGINT) {
+  } else if (typeof value === "bigint") {
     integer = value;
   } else if (
-    typeof value === JS_TYPE_STRING &&
+    typeof value === "string" &&
     /^(?:0|[1-9][0-9]*)$/u.test(value)
   ) {
     integer = BigInt(value);
@@ -27135,7 +26861,7 @@ async function* normalizeSorafsOrderbookWebSocketEventStream(events) {
 }
 
 function normalizeSorafsXorQuantity(value, context) {
-  if (typeof value === JS_TYPE_STRING && value.length > SORAFS_XOR_QUANTITY_MAX_TEXT_LENGTH) {
+  if (typeof value === "string" && value.length > SORAFS_XOR_QUANTITY_MAX_TEXT_LENGTH) {
     throw createValidationError(
       ValidationErrorCode.VALUE_OUT_OF_RANGE,
       `${context} exceeds the canonical XOR quantity text bound`,
@@ -27289,12 +27015,12 @@ function parseSorafsReputationU64(
 ) {
   let integer;
   if (
-    typeof value === JS_TYPE_NUMBER &&
+    typeof value === "number" &&
     Number.isSafeInteger(value) &&
     !Object.is(value, -0)
   ) {
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_BIGINT) {
+  } else if (typeof value === "bigint") {
     integer = value;
   } else {
     rejectType(`${context} must be a canonical unsigned integer`);
@@ -27338,7 +27064,7 @@ function parseSorafsReputationOptionalSnapshotId(value, context) {
 }
 
 function parseSorafsReputationDigest(value, context) {
-  if (typeof value !== JS_TYPE_STRING || !/^[0-9a-f]{64}$/u.test(value)) {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/u.test(value)) {
     rejectType(`${context} must be exactly 64 lowercase hexadecimal characters`);
   }
   return value;
@@ -27494,7 +27220,7 @@ function parseSorafsReputationProvider(value, context) {
     if (flag.value !== null) {
       rejectType(`${flagContext}.value must be null`);
     }
-    if (typeof flag.flag !== JS_TYPE_STRING) {
+    if (typeof flag.flag !== "string") {
       rejectType(`${flagContext}.flag must be a string`);
     }
     const flagIndex = SORAFS_REPUTATION_DEGRADATION_FLAG_INDEX.get(flag.flag);
@@ -27817,7 +27543,7 @@ function parseSorafsReputationOptionalU64(value, context, options = {}) {
 }
 
 function sorafsReputationU64BigInt(value) {
-  return typeof value === JS_TYPE_BIGINT ? value : BigInt(value);
+  return typeof value === "bigint" ? value : BigInt(value);
 }
 
 function parseSorafsReputationEventPage(value, context, options = {}) {
@@ -27913,7 +27639,7 @@ function parseSorafsReputationEventPage(value, context, options = {}) {
 
 function parseSorafsReputationSseU64(raw, context) {
   if (
-    typeof raw !== JS_TYPE_STRING ||
+    typeof raw !== "string" ||
     !/^[1-9][0-9]{0,19}$/u.test(raw)
   ) {
     rejectType(`${context} must be a positive canonical u64`);
@@ -27931,7 +27657,7 @@ async function* validateSorafsReputationSseStream(events, requestedSince) {
     }
     if (event.event === "reputation_snapshot") {
       if (
-        typeof event.raw !== JS_TYPE_STRING ||
+        typeof event.raw !== "string" ||
         event.raw.length === 0 ||
         /\s/u.test(event.raw)
       ) {
@@ -28086,7 +27812,7 @@ function buildSorafsPorExportParams(options = {}) {
 
 function normalizeSorafsPorCursor(value, context) {
   if (
-    typeof value !== JS_TYPE_STRING ||
+    typeof value !== "string" ||
     value.length === 0 ||
     value.length > SORAFS_POR_CURSOR_MAX_LENGTH ||
     value.length % 4 === 1 ||
@@ -28112,8 +27838,8 @@ function normalizeSorafsPinListResponse(
 ) {
   const record = requireExactSorafsPinObjectFields(
     ensureRecord(payload ?? {}, context),
-    ["finalized_cursor", "charged_usage", "manifests", "has_more", "next_after_digest"],
-    [],
+    ["finalized_cursor", "charged_usage", "manifests", "has_more"],
+    ["next_after_digest"],
     context,
   );
   const finalizedCursor = normalizeSorafsPinFinalizedCursor(
@@ -28142,7 +27868,7 @@ function normalizeSorafsPinListResponse(
     rejectType(`${context}.has_more must be a boolean`);
   }
   const nextAfterDigest =
-    record.next_after_digest === null
+    record.next_after_digest === undefined || record.next_after_digest === null
       ? null
       : normalizeExactJsonByteArray(
           record.next_after_digest,
@@ -28162,13 +27888,10 @@ function normalizeSorafsPinListResponse(
     }
   }
 
-  if (manifests.length > (requestParams?.limit ?? 50)) {
-    rejectType(`${context}.manifests exceeds the requested limit`);
-  }
   if (requestParams !== undefined) {
     if (
       requestParams.expected_finalized_height !== undefined &&
-      BigInt(finalizedCursor.height) !== BigInt(requestParams.expected_finalized_height)
+      finalizedCursor.height !== requestParams.expected_finalized_height
     ) {
       rejectType(`${context}.finalized_cursor.height does not match the request anchor`);
     }
@@ -28229,7 +27952,24 @@ function requireExactSorafsPinObjectFields(
 }
 
 function normalizeSorafsPinFinalizedCursor(payload, context) {
-  return sorafsPinDetail.cursor(payload, context);
+  const record = requireExactSorafsPinObjectFields(
+    ensureRecord(payload ?? {}, context),
+    ["height", "block_hash"],
+    [],
+    context,
+  );
+  const blockHash = normalizeExactJsonByteArray(record.block_hash, `${context}.block_hash`, {
+    exactLength: 32,
+  });
+  if (exactJsonBytesAreZero(blockHash)) {
+    rejectType(`${context}.block_hash must be non-zero`);
+  }
+  return {
+    height: ToriiClient._normalizeUnsignedInteger(record.height, `${context}.height`, {
+      allowZero: false,
+    }),
+    block_hash: blockHash,
+  };
 }
 
 function normalizeSorafsPinResourceUsage(payload, context) {
@@ -28240,42 +27980,88 @@ function normalizeSorafsPinResourceUsage(payload, context) {
     context,
   );
   return {
-    manifest_count: normalizeSorafsPinU64(
+    manifest_count: ToriiClient._normalizeUnsignedInteger(
       record.manifest_count,
       `${context}.manifest_count`,
+      { allowZero: true },
     ),
-    content_bytes: normalizeSorafsPinU64(
+    content_bytes: ToriiClient._normalizeUnsignedInteger(
       record.content_bytes,
       `${context}.content_bytes`,
+      { allowZero: true },
     ),
   };
 }
 
 function normalizeSorafsPinManifestSummary(payload, context) {
-  const record = requireExactSorafsPinObjectFields(ensureRecord(payload, context), [
-    "digest", "submitted_by", "submitted_epoch", "approved_epoch", "content_length",
-    "retention_epoch", "status", "successor_of",
-  ], [], context);
-  const result = {
-    digest: normalizeExactJsonByteArray(record.digest, `${context}.digest`, { exactLength: 32 }),
-    submitted_by: ToriiClient._requireAccountId(record.submitted_by, `${context}.submitted_by`),
-    submitted_epoch: normalizeSorafsPinU64(record.submitted_epoch, `${context}.submitted_epoch`),
-    approved_epoch: record.approved_epoch === null ? null : normalizeSorafsPinU64(record.approved_epoch, `${context}.approved_epoch`),
-    content_length: normalizeSorafsPinU64(record.content_length, `${context}.content_length`),
-    retention_epoch: normalizeSorafsPinU64(record.retention_epoch, `${context}.retention_epoch`),
-    status: sorafsPinDetail.status(record.status, `${context}.status`),
-    successor_of: record.successor_of === null ? null : normalizeExactJsonByteArray(record.successor_of, `${context}.successor_of`, { exactLength: 32 }),
+  const record = requireExactSorafsPinObjectFields(
+    ensureRecord(payload ?? {}, context),
+    [
+      "digest",
+      "submitted_by",
+      "submitted_epoch",
+      "content_length",
+      "retention_epoch",
+      "status",
+    ],
+    ["successor_of"],
+    context,
+  );
+  return {
+    digest: normalizeExactJsonByteArray(record.digest, `${context}.digest`, {
+      exactLength: 32,
+    }),
+    submitted_by: ToriiClient._requireAccountId(
+      record.submitted_by,
+      `${context}.submitted_by`,
+    ),
+    submitted_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.submitted_epoch,
+      `${context}.submitted_epoch`,
+      { allowZero: true },
+    ),
+    content_length: ToriiClient._normalizeUnsignedInteger(
+      record.content_length,
+      `${context}.content_length`,
+      { allowZero: true },
+    ),
+    retention_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.retention_epoch,
+      `${context}.retention_epoch`,
+      { allowZero: true },
+    ),
+    status: normalizeSorafsPinNativeStatus(record.status, `${context}.status`),
+    successor_of:
+      record.successor_of === undefined || record.successor_of === null
+        ? null
+        : normalizeExactJsonByteArray(record.successor_of, `${context}.successor_of`, {
+            exactLength: 32,
+          }),
   };
-  if (result.submitted_by !== record.submitted_by) rejectType(`${context}.submitted_by must use its exact canonical identity`);
-  const submitted = BigInt(result.submitted_epoch), retention = BigInt(result.retention_epoch);
-  const approved = result.approved_epoch === null ? null : BigInt(result.approved_epoch);
-  const status = result.status;
-  const valid = status.status === "Pending" ? approved === null
-    : status.status === "Approved" ? approved === BigInt(status.value) && approved >= submitted && approved < retention
-    : BigInt(status.value) >= submitted && (approved === null || approved >= submitted && approved <= BigInt(status.value) && approved < retention);
-  if (!valid) rejectType(`${context} has inconsistent retained approval history`);
-  if (exactJsonBytesAreZero(result.digest) || result.successor_of !== null && exactJsonBytesAreZero(result.successor_of)) rejectType(`${context} has a zero digest`);
-  return result;
+}
+
+function normalizeSorafsPinNativeStatus(payload, context) {
+  const record = requireExactSorafsPinObjectFields(
+    ensureRecord(payload ?? {}, context),
+    ["status", "value"],
+    [],
+    context,
+  );
+  if (!new Set(["Pending", "Approved", "Retired"]).has(record.status)) {
+    rejectType(`${context}.status must be Pending, Approved, or Retired`);
+  }
+  if (record.status === "Pending") {
+    if (record.value !== null) {
+      rejectType(`${context}.value must be null for Pending`);
+    }
+    return { status: "Pending", value: null };
+  }
+  return {
+    status: record.status,
+    value: ToriiClient._normalizeUnsignedInteger(record.value, `${context}.value`, {
+      allowZero: true,
+    }),
+  };
 }
 
 function sorafsPinStatusWireTag(status) {
@@ -28300,17 +28086,398 @@ function exactJsonBytesToLowerHex(bytes) {
   return Buffer.from(bytes).toString("hex");
 }
 
-const sorafsPinDetail = createSorafsPinDetailNormalizer({
-  bytes: normalizeExactJsonByteArray,
-  account: (value, context) => ToriiClient._requireAccountId(value, context),
-  asset: normalizeAssetDefinitionId,
-  quantity: requireCanonicalQuantity,
-});
+function normalizeSorafsPinManifestResponse(
+  payload,
+  context = "sorafs pin manifest response",
+) {
+  const record = ensureRecord(payload ?? {}, context);
+  const aliasesValue = record.aliases;
+  if (!Array.isArray(aliasesValue)) {
+    rejectType(`${context}.aliases must be an array`);
+  }
+  const ordersValue = record.replication_orders;
+  if (!Array.isArray(ordersValue)) {
+    rejectType(`${context}.replication_orders must be an array`);
+  }
+  return {
+    attestation: optionalRecord(record.attestation, `${context}.attestation`),
+    manifest: normalizeSorafsManifestRecord(record.manifest, `${context}.manifest`),
+    aliases: aliasesValue.map((entry, index) =>
+      normalizeSorafsAliasRecord(entry, `${context}.aliases[${index}]`),
+    ),
+    replication_orders: ordersValue.map((entry, index) =>
+      normalizeSorafsReplicationOrderRecord(
+        entry,
+        `${context}.replication_orders[${index}]`,
+      ),
+    ),
+  };
+}
 
-const { normalizeSorafsAliasListResponse } =
-  createSorafsAliasResponseNormalizers({
-    requireAccountId: (value, context) => ToriiClient._requireAccountId(value, context),
-  });
+function normalizeSorafsManifestRecord(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    digest_hex: normalizeHex32String(record.digest_hex, `${context}.digest_hex`),
+    chunker: normalizeSorafsChunkerHandle(record.chunker, `${context}.chunker`),
+    chunk_digest_sha3_256_hex: normalizeHex32String(
+      record.chunk_digest_sha3_256_hex,
+      `${context}.chunk_digest_sha3_256_hex`,
+    ),
+    pin_policy: optionalRecord(record.pin_policy, `${context}.pin_policy`) ?? {},
+    submitted_by: ToriiClient._requireAccountId(record.submitted_by, `${context}.submitted_by`),
+    submitted_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.submitted_epoch,
+      `${context}.submitted_epoch`,
+      { allowZero: true },
+    ),
+    status: normalizeSorafsManifestStatus(record.status, `${context}.status`),
+    metadata: optionalRecord(record.metadata, `${context}.metadata`) ?? {},
+    alias:
+      record.alias === undefined || record.alias === null
+        ? null
+        : normalizeSorafsManifestAlias(record.alias, `${context}.alias`),
+    successor_of_hex:
+      record.successor_of_hex === undefined || record.successor_of_hex === null
+        ? null
+        : normalizeHex32String(record.successor_of_hex, `${context}.successor_of_hex`),
+    status_timestamp_unix: optionalNumber(
+      record.status_timestamp_unix,
+      `${context}.status_timestamp_unix`,
+    ),
+    governance_refs: Array.isArray(record.governance_refs)
+      ? record.governance_refs.map((entry, index) =>
+          normalizeSorafsGovernanceReference(entry, `${context}.governance_refs[${index}]`),
+        )
+      : [],
+    council_envelope_digest_hex:
+      record.council_envelope_digest_hex === undefined || record.council_envelope_digest_hex === null
+        ? null
+        : normalizeHex32String(
+            record.council_envelope_digest_hex,
+            `${context}.council_envelope_digest_hex`,
+          ),
+    lineage:
+      record.lineage === undefined || record.lineage === null
+        ? null
+        : normalizeSorafsLineage(record.lineage, `${context}.lineage`),
+  };
+}
+
+function normalizeSorafsChunkerHandle(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    profile_id: ToriiClient._normalizeUnsignedInteger(record.profile_id, `${context}.profile_id`, {
+      allowZero: false,
+    }),
+    namespace: requireNonEmptyString(record.namespace, `${context}.namespace`),
+    name: requireNonEmptyString(record.name, `${context}.name`),
+    semver: requireNonEmptyString(record.semver, `${context}.semver`),
+    multihash_code: ToriiClient._normalizeUnsignedInteger(
+      record.multihash_code,
+      `${context}.multihash_code`,
+      { allowZero: true },
+    ),
+  };
+}
+
+function normalizeSorafsManifestStatus(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  const rawState = requireNonEmptyString(record.state, `${context}.state`);
+  const state = rawState.toLowerCase();
+  if (!SORAFS_PIN_STATUS_VALUES.has(state)) {
+    rejectType(`${context}.state must be pending, approved, or retired`);
+  }
+  return {
+    state,
+    epoch:
+      record.epoch === undefined || record.epoch === null
+        ? null
+        : ToriiClient._normalizeUnsignedInteger(record.epoch, `${context}.epoch`, {
+            allowZero: true,
+          }),
+  };
+}
+
+function normalizeSorafsManifestAlias(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    namespace: requireNonEmptyString(record.namespace, `${context}.namespace`),
+    name: requireNonEmptyString(record.name, `${context}.name`),
+    proof_b64: requireNonEmptyString(record.proof_b64, `${context}.proof_b64`),
+  };
+}
+
+function normalizeSorafsGovernanceReference(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  const targetsValue = optionalRecord(record.targets, `${context}.targets`) ?? {};
+  return {
+    cid: optionalString(record.cid, `${context}.cid`),
+    kind: requireNonEmptyString(record.kind, `${context}.kind`),
+    effective_at: optionalString(record.effective_at, `${context}.effective_at`),
+    effective_at_unix: optionalNumber(record.effective_at_unix, `${context}.effective_at_unix`),
+    targets: {
+      alias: optionalString(targetsValue.alias, `${context}.targets.alias`),
+      pin_digest_hex:
+        targetsValue.pin_digest_hex === undefined || targetsValue.pin_digest_hex === null
+          ? null
+          : normalizeHex32String(targetsValue.pin_digest_hex, `${context}.targets.pin_digest_hex`),
+    },
+    signers: optionalStringArray(record.signers, `${context}.signers`) ?? [],
+  };
+}
+
+function normalizeSorafsLineage(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  if (record.is_head === undefined || typeof record.is_head !== "boolean") {
+    rejectType(`${context}.is_head must be a boolean`);
+  }
+  return {
+    successor_of_hex:
+      record.successor_of_hex === undefined || record.successor_of_hex === null
+        ? null
+        : normalizeHex32String(record.successor_of_hex, `${context}.successor_of_hex`),
+    head_hex: normalizeHex32String(record.head_hex, `${context}.head_hex`),
+    depth_to_head: ToriiClient._normalizeUnsignedInteger(
+      record.depth_to_head,
+      `${context}.depth_to_head`,
+      { allowZero: true },
+    ),
+    is_head: record.is_head,
+    superseded_by:
+      record.superseded_by === undefined || record.superseded_by === null
+        ? null
+        : normalizeSorafsLineageSuccessor(record.superseded_by, `${context}.superseded_by`),
+    immediate_successor:
+      record.immediate_successor === undefined || record.immediate_successor === null
+        ? null
+        : normalizeSorafsLineageSuccessor(record.immediate_successor, `${context}.immediate_successor`),
+    anomalies: optionalStringArray(record.anomalies, `${context}.anomalies`) ?? [],
+  };
+}
+
+function normalizeSorafsLineageSuccessor(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    digest_hex: normalizeHex32String(record.digest_hex, `${context}.digest_hex`),
+    status: normalizeSorafsManifestStatus(record.status, `${context}.status`),
+    approved_epoch:
+      record.approved_epoch === undefined || record.approved_epoch === null
+        ? null
+        : ToriiClient._normalizeUnsignedInteger(record.approved_epoch, `${context}.approved_epoch`, {
+            allowZero: true,
+          }),
+    approved_at: optionalString(record.approved_at, `${context}.approved_at`),
+    status_timestamp_unix: optionalNumber(
+      record.status_timestamp_unix,
+      `${context}.status_timestamp_unix`,
+    ),
+  };
+}
+
+function normalizeSorafsAliasListResponse(
+  payload,
+  context = "sorafs alias list response",
+) {
+  const record = ensureRecord(payload ?? {}, context);
+  const aliasesValue = record.aliases;
+  if (!Array.isArray(aliasesValue)) {
+    rejectType(`${context}.aliases must be an array`);
+  }
+  return {
+    attestation: optionalRecord(record.attestation, `${context}.attestation`),
+    total_count: ToriiClient._normalizeUnsignedInteger(
+      record.total_count,
+      `${context}.total_count`,
+      { allowZero: true },
+    ),
+    returned_count: ToriiClient._normalizeUnsignedInteger(
+      record.returned_count,
+      `${context}.returned_count`,
+      { allowZero: true },
+    ),
+    offset: ToriiClient._normalizeUnsignedInteger(record.offset, `${context}.offset`, {
+      allowZero: true,
+    }),
+    limit: ToriiClient._normalizeUnsignedInteger(record.limit, `${context}.limit`, {
+      allowZero: false,
+    }),
+    aliases: aliasesValue.map((entry, index) =>
+      normalizeSorafsAliasRecord(entry, `${context}.aliases[${index}]`),
+    ),
+  };
+}
+
+function normalizeSorafsAliasRecord(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    alias: requireNonEmptyString(record.alias, `${context}.alias`),
+    namespace: requireNonEmptyString(record.namespace, `${context}.namespace`),
+    name: requireNonEmptyString(record.name, `${context}.name`),
+    manifest_digest_hex: normalizeHex32String(
+      record.manifest_digest_hex,
+      `${context}.manifest_digest_hex`,
+    ),
+    bound_by: ToriiClient._requireAccountId(record.bound_by, `${context}.bound_by`),
+    bound_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.bound_epoch,
+      `${context}.bound_epoch`,
+      { allowZero: true },
+    ),
+    expiry_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.expiry_epoch,
+      `${context}.expiry_epoch`,
+      { allowZero: true },
+    ),
+    proof_b64: requireNonEmptyString(record.proof_b64, `${context}.proof_b64`),
+    cache_state: optionalString(record.cache_state, `${context}.cache_state`),
+    status_label: optionalString(record.status_label, `${context}.status_label`),
+    cache_rotation_due: optionalBoolean(
+      record.cache_rotation_due,
+      `${context}.cache_rotation_due`,
+    ),
+    cache_age_seconds: optionalNumber(record.cache_age_seconds, `${context}.cache_age_seconds`),
+    proof_generated_at_unix: optionalNumber(
+      record.proof_generated_at_unix,
+      `${context}.proof_generated_at_unix`,
+    ),
+    proof_expires_at_unix: optionalNumber(
+      record.proof_expires_at_unix,
+      `${context}.proof_expires_at_unix`,
+    ),
+    proof_expires_in_seconds: optionalNumber(
+      record.proof_expires_in_seconds,
+      `${context}.proof_expires_in_seconds`,
+    ),
+    policy_positive_ttl_secs: optionalNumber(
+      record.policy_positive_ttl_secs,
+      `${context}.policy_positive_ttl_secs`,
+    ),
+    policy_refresh_window_secs: optionalNumber(
+      record.policy_refresh_window_secs,
+      `${context}.policy_refresh_window_secs`,
+    ),
+    policy_hard_expiry_secs: optionalNumber(
+      record.policy_hard_expiry_secs,
+      `${context}.policy_hard_expiry_secs`,
+    ),
+    policy_rotation_max_age_secs: optionalNumber(
+      record.policy_rotation_max_age_secs,
+      `${context}.policy_rotation_max_age_secs`,
+    ),
+    policy_successor_grace_secs: optionalNumber(
+      record.policy_successor_grace_secs,
+      `${context}.policy_successor_grace_secs`,
+    ),
+    policy_governance_grace_secs: optionalNumber(
+      record.policy_governance_grace_secs,
+      `${context}.policy_governance_grace_secs`,
+    ),
+    cache_evaluation: optionalRecord(record.cache_evaluation, `${context}.cache_evaluation`),
+    cache_decision: optionalString(record.cache_decision, `${context}.cache_decision`),
+    cache_reasons: optionalStringArray(record.cache_reasons, `${context}.cache_reasons`),
+    lineage: optionalRecord(record.lineage, `${context}.lineage`),
+  };
+}
+
+function normalizeSorafsReplicationListResponse(
+  payload,
+  context = "sorafs replication list response",
+) {
+  const record = ensureRecord(payload ?? {}, context);
+  const ordersValue = record.replication_orders;
+  if (!Array.isArray(ordersValue)) {
+    rejectType(`${context}.replication_orders must be an array`);
+  }
+  return {
+    attestation: optionalRecord(record.attestation, `${context}.attestation`),
+    total_count: ToriiClient._normalizeUnsignedInteger(
+      record.total_count,
+      `${context}.total_count`,
+      { allowZero: true },
+    ),
+    returned_count: ToriiClient._normalizeUnsignedInteger(
+      record.returned_count,
+      `${context}.returned_count`,
+      { allowZero: true },
+    ),
+    offset: ToriiClient._normalizeUnsignedInteger(record.offset, `${context}.offset`, {
+      allowZero: true,
+    }),
+    limit: ToriiClient._normalizeUnsignedInteger(record.limit, `${context}.limit`, {
+      allowZero: false,
+    }),
+    replication_orders: ordersValue.map((entry, index) =>
+      normalizeSorafsReplicationOrderRecord(entry, `${context}.replication_orders[${index}]`),
+    ),
+  };
+}
+
+function normalizeSorafsReplicationOrderRecord(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  const receiptsValue = record.receipts ?? [];
+  if (!Array.isArray(receiptsValue)) {
+    rejectType(`${context}.receipts must be an array`);
+  }
+  return {
+    order_id_hex: normalizeHex32String(record.order_id_hex, `${context}.order_id_hex`),
+    manifest_digest_hex: normalizeHex32String(
+      record.manifest_digest_hex,
+      `${context}.manifest_digest_hex`,
+    ),
+    issued_by: ToriiClient._requireAccountId(record.issued_by, `${context}.issued_by`),
+    issued_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.issued_epoch,
+      `${context}.issued_epoch`,
+      { allowZero: true },
+    ),
+    deadline_epoch: ToriiClient._normalizeUnsignedInteger(
+      record.deadline_epoch,
+      `${context}.deadline_epoch`,
+      { allowZero: true },
+    ),
+    status: normalizeSorafsReplicationStatus(record.status, `${context}.status`),
+    canonical_order_b64: requireNonEmptyString(
+      record.canonical_order_b64,
+      `${context}.canonical_order_b64`,
+    ),
+    order: optionalRecord(record.order, `${context}.order`) ?? {},
+    receipts: receiptsValue.map((entry, index) =>
+      normalizeSorafsReplicationReceipt(entry, `${context}.receipts[${index}]`),
+    ),
+    providers: requireStringArray(record.providers ?? [], `${context}.providers`),
+  };
+}
+
+function normalizeSorafsReplicationStatus(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    state: requireNonEmptyString(record.state, `${context}.state`),
+    epoch:
+      record.epoch === undefined || record.epoch === null
+        ? null
+        : ToriiClient._normalizeUnsignedInteger(record.epoch, `${context}.epoch`, {
+            allowZero: true,
+          }),
+  };
+}
+
+function normalizeSorafsReplicationReceipt(payload, context) {
+  const record = ensureRecord(payload ?? {}, context);
+  return {
+    provider_hex: normalizeHex32String(record.provider_hex, `${context}.provider_hex`),
+    status: requireNonEmptyString(record.status, `${context}.status`),
+    timestamp: ToriiClient._normalizeUnsignedInteger(record.timestamp, `${context}.timestamp`, {
+      allowZero: true,
+    }),
+    por_sample_digest_hex:
+      record.por_sample_digest_hex === undefined || record.por_sample_digest_hex === null
+        ? null
+        : normalizeHex32String(
+            record.por_sample_digest_hex,
+            `${context}.por_sample_digest_hex`,
+          ),
+  };
+}
 
 function normalizeSorafsPinRegisterResponse(
   payload,
@@ -28444,7 +28611,7 @@ function classifyPipelineTransactionStatusResolution(
   const status = ensureRecord(record.status, `${context}.status`);
   const kind = status.kind;
   if (
-    typeof kind !== JS_TYPE_STRING ||
+    typeof kind !== "string" ||
     !AUTHORITATIVE_PIPELINE_STATUS_KINDS.has(kind)
   ) {
     throw createValidationError(
@@ -28454,7 +28621,7 @@ function classifyPipelineTransactionStatusResolution(
     );
   }
   const resolvedFrom = record.resolved_from;
-  if (typeof resolvedFrom !== JS_TYPE_STRING) {
+  if (typeof resolvedFrom !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_OBJECT,
       `${context}.resolved_from must be a string`,
@@ -29053,7 +29220,7 @@ function normalizeChunkFetchPlanV1(plan, context) {
     rejectType(`${context}.schema must be ${CHUNK_FETCH_PLAN_SCHEMA_V1}`);
   }
   if (
-    typeof plan.payload_digest_blake3_hex !== JS_TYPE_STRING ||
+    typeof plan.payload_digest_blake3_hex !== "string" ||
     !/^[0-9a-f]{64}$/.test(plan.payload_digest_blake3_hex) ||
     /^0{64}$/.test(plan.payload_digest_blake3_hex)
   ) {
@@ -29067,7 +29234,7 @@ function normalizeChunkFetchPlanV1(plan, context) {
 
 function normalizeChunkPlanForPersistence(plan, expectedPayloadDigestHex = null) {
   let normalized;
-  if (typeof plan === JS_TYPE_STRING) {
+  if (typeof plan === "string") {
     let parsed;
     try {
       parsed = JSON.parse(plan);
@@ -29124,7 +29291,7 @@ function normaliseChunkPlanPayload(plan, context) {
   if (plan === undefined || plan === null) {
     rejectType(`${context} must be provided`);
   }
-  if (typeof plan === JS_TYPE_STRING) {
+  if (typeof plan === "string") {
     const trimmed = plan.trim();
     if (!trimmed) {
       rejectType(`${context} must not be an empty string`);
@@ -29165,18 +29332,18 @@ function normaliseChunkerHandle(
     return handle;
   }
   const bundleHandle =
-    manifestBundle && typeof manifestBundle === JS_TYPE_OBJECT
+    manifestBundle && typeof manifestBundle === "object"
       ? manifestBundle.chunker_handle ??
         manifestBundle.chunkerHandle ??
         manifestBundle.chunk_profile_handle ??
         manifestBundle.chunkProfileHandle ??
         null
       : null;
-  if (bundleHandle && typeof bundleHandle === JS_TYPE_STRING && bundleHandle.trim()) {
+  if (bundleHandle && typeof bundleHandle === "string" && bundleHandle.trim()) {
     return bundleHandle.trim();
   }
   const manifestJson =
-    manifestBundle && typeof manifestBundle === JS_TYPE_OBJECT
+    manifestBundle && typeof manifestBundle === "object"
       ? manifestBundle.manifest_json ?? manifestBundle.manifest ?? null
       : null;
   const inferred = inferChunkerHandleFromManifest(manifestJson);
@@ -29228,7 +29395,7 @@ function normalizeProofSummaryOption(value, context) {
 }
 
 function extractManifestBytesForProof(bundle, context) {
-  if (!bundle || typeof bundle !== JS_TYPE_OBJECT) {
+  if (!bundle || typeof bundle !== "object") {
     rejectType(`${context} requires a manifest bundle object`);
   }
   const direct =
@@ -29238,10 +29405,10 @@ function extractManifestBytesForProof(bundle, context) {
   }
   let manifestB64 = null;
   let manifestField = null;
-  if (typeof bundle.manifest_b64 === JS_TYPE_STRING && bundle.manifest_b64.trim()) {
+  if (typeof bundle.manifest_b64 === "string" && bundle.manifest_b64.trim()) {
     manifestB64 = bundle.manifest_b64;
     manifestField = "manifest_b64";
-  } else if (typeof bundle.manifestB64 === JS_TYPE_STRING && bundle.manifestB64.trim()) {
+  } else if (typeof bundle.manifestB64 === "string" && bundle.manifestB64.trim()) {
     manifestB64 = bundle.manifestB64;
     manifestField = "manifestB64";
   }
@@ -29276,13 +29443,13 @@ function inferChunkerHandleFromManifest(manifestJson) {
     return null;
   }
   if (
-    typeof manifestJson.chunker_handle === JS_TYPE_STRING &&
+    typeof manifestJson.chunker_handle === "string" &&
     manifestJson.chunker_handle.trim()
   ) {
     return manifestJson.chunker_handle.trim();
   }
   if (
-    typeof manifestJson.chunk_profile_handle === JS_TYPE_STRING &&
+    typeof manifestJson.chunk_profile_handle === "string" &&
     manifestJson.chunk_profile_handle.trim()
   ) {
     return manifestJson.chunk_profile_handle.trim();
@@ -29311,11 +29478,11 @@ function inferChunkerHandleFromManifest(manifestJson) {
       chunking.rev ??
       chunking.release;
     if (
-      typeof namespace === JS_TYPE_STRING &&
+      typeof namespace === "string" &&
       namespace.trim() &&
-      typeof name === JS_TYPE_STRING &&
+      typeof name === "string" &&
       name.trim() &&
-      typeof version === JS_TYPE_STRING &&
+      typeof version === "string" &&
       version.trim()
     ) {
       return `${namespace.trim()}.${name.trim()}@${version.trim()}`;
@@ -29455,7 +29622,7 @@ function normalizeDaIngestReceipt(payload, context = "da ingest receipt") {
   let pdpCommitmentBytes = null;
   let pdpCommitmentB64 = null;
   if (pdpCommitment !== null && pdpCommitment !== undefined) {
-    if (typeof pdpCommitment !== JS_TYPE_STRING) {
+    if (typeof pdpCommitment !== "string") {
       rejectType(`${context}.pdp_commitment must be a base64 string when present`);
     }
     const trimmed = pdpCommitment.trim();
@@ -29739,7 +29906,7 @@ function normalizeExplorerDurationMs(value, context) {
 }
 
 function requireFiniteNumber(value, context) {
-  if (typeof value !== JS_TYPE_NUMBER || Number.isNaN(value) || !Number.isFinite(value)) {
+  if (typeof value !== "number" || Number.isNaN(value) || !Number.isFinite(value)) {
     rejectType(`${context} must be a finite number`);
   }
   return value;
@@ -29765,12 +29932,12 @@ function requireKaigiResponseObject(
 function normalizeKaigiU64(value, context) {
   let integer;
   if (
-    typeof value === JS_TYPE_NUMBER
+    typeof value === "number"
     && Number.isSafeInteger(value)
     && !Object.is(value, -0)
   ) {
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_BIGINT) {
+  } else if (typeof value === "bigint") {
     integer = value;
   } else {
     rejectType(`${context} must be a canonical unsigned integer`);
@@ -29798,7 +29965,7 @@ function requireKaigiMarkedHash(value, context) {
 }
 
 function parseKaigiSseEventPayload(event, context) {
-  if (typeof event?.raw !== JS_TYPE_STRING || event.raw.length === 0) {
+  if (typeof event?.raw !== "string" || event.raw.length === 0) {
     rejectType(`${context}.data must be a JSON object`);
   }
   return parseStrictLosslessIntegerJson(event.raw, `${context}.data`);
@@ -29952,7 +30119,7 @@ function normalizeKaigiRelayDetail(payload) {
   }
   let notes = null;
   if (hasNotes) {
-    if (typeof record.notes !== JS_TYPE_STRING) {
+    if (typeof record.notes !== "string") {
       rejectType("kaigi relay detail.notes must be a string");
     }
     notes = record.notes;
@@ -30261,7 +30428,7 @@ function normalizeKaigiCallSignal(payload, context, expectedCallId) {
   if (callId !== expectedCallId) {
     rejectType(`${context}.call_id must match the requested call id`);
   }
-  if (typeof record.signal_kind !== JS_TYPE_STRING) {
+  if (typeof record.signal_kind !== "string") {
     rejectType(`${context}.signal_kind must be a string`);
   }
   const signalKind = record.signal_kind;
@@ -30582,7 +30749,7 @@ function buildKaigiCallSignalsQuery(options = {}) {
         "limit",
         "cursor",
         "signal",
-        CANONICAL_AUTH_FIELD,
+        "canonicalAuth",
       ]),
       "kaigi call signals options",
     );
@@ -30839,7 +31006,7 @@ function normalizeSignalOnlyOption(options, context) {
 }
 
 function normalizeSccpMessageIdPath(value, context) {
-  if (typeof value !== JS_TYPE_STRING || !/^[0-9a-f]{64}$/u.test(value) || /^0+$/u.test(value)) {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/u.test(value) || /^0+$/u.test(value)) {
     rejectType(`${context} must be canonical lowercase nonzero 32-byte hex`);
   }
   return value;
@@ -30871,7 +31038,7 @@ function normalizeSccpSoraOutboundMaterialRoute(value, context) {
     rejectType(`${context}.sourceProfile is not one exact external SCCP profile`);
   }
   for (const field of ["routeId", "assetKey"]) {
-    if (typeof record[field] !== JS_TYPE_STRING || !SCCP_ROUTE_KEY_SEGMENT.test(record[field])) {
+    if (typeof record[field] !== "string" || !SCCP_ROUTE_KEY_SEGMENT.test(record[field])) {
       rejectType(`${context}.${field} must be canonical lowercase route text`);
     }
   }
@@ -30937,7 +31104,7 @@ async function readSccpNoritoResponse(
     throw error;
   }
   const body = await readBoundedSccpResponseBytes(response, maximumBodyBytes, label);
-  const closedTypeNames = typeof expectedTypeNames === JS_TYPE_STRING
+  const closedTypeNames = typeof expectedTypeNames === "string"
     ? [expectedTypeNames]
     : expectedTypeNames;
   if (!Array.isArray(closedTypeNames) || closedTypeNames.length === 0) {
@@ -30978,7 +31145,7 @@ async function readBoundedSccpResponseBytes(response, maximumBodyBytes, label) {
   const rawContentLength = response.headers?.get?.("content-length");
   if (rawContentLength !== null && rawContentLength !== undefined) {
     if (
-      typeof rawContentLength !== JS_TYPE_STRING ||
+      typeof rawContentLength !== "string" ||
       !/^(?:0|[1-9][0-9]*)$/u.test(rawContentLength)
     ) {
       const error = new TypeError(
@@ -31000,7 +31167,7 @@ async function readBoundedSccpResponseBytes(response, maximumBodyBytes, label) {
   if (response.body === null || response.body === undefined) {
     return new Uint8Array(0);
   }
-  if (typeof response.body.getReader !== JS_TYPE_FUNCTION) {
+  if (typeof response.body.getReader !== "function") {
     const error = new TypeError(
       `${label} response body is not readable as a byte stream`,
     );
@@ -31043,7 +31210,7 @@ async function readBoundedSccpResponseBytes(response, maximumBodyBytes, label) {
       chunks.push(result.value);
     }
   } catch (error) {
-    if (!cancelled && typeof reader.cancel === JS_TYPE_FUNCTION) {
+    if (!cancelled && typeof reader.cancel === "function") {
       cancelled = true;
       try {
         await reader.cancel(error);
@@ -31053,7 +31220,7 @@ async function readBoundedSccpResponseBytes(response, maximumBodyBytes, label) {
     }
     throw error;
   } finally {
-    if (typeof reader.releaseLock === JS_TYPE_FUNCTION) {
+    if (typeof reader.releaseLock === "function") {
       reader.releaseLock();
     }
   }
@@ -31069,7 +31236,7 @@ async function readBoundedSccpResponseBytes(response, maximumBodyBytes, label) {
 
 async function cancelSccpResponseBody(response, reason) {
   const body = response?.body;
-  if (!body || body.locked || typeof body.cancel !== JS_TYPE_FUNCTION) {
+  if (!body || body.locked || typeof body.cancel !== "function") {
     return;
   }
   try {
@@ -31090,7 +31257,7 @@ function decodeSccpUtf8(bytes, label) {
 function requirePlainObjectOption(value, context, { message } = {}) {
   if (!isPlainObject(value)) {
     const normalizedPath =
-      typeof context === JS_TYPE_STRING ? context.replace(/\s+/g, ".") : context;
+      typeof context === "string" ? context.replace(/\s+/g, ".") : context;
     const normalizedMessage = message ?? "must be a plain object";
     throw createValidationError(
       ValidationErrorCode.INVALID_OBJECT,
@@ -31104,7 +31271,7 @@ function requirePlainObjectOption(value, context, { message } = {}) {
 function assertSupportedOptionKeys(record, allowedKeys, context) {
   const extras = Object.keys(record).filter((key) => !allowedKeys.has(key));
   if (extras.length > 0) {
-    const path = typeof context === JS_TYPE_STRING ? context.replace(/\s+/g, ".") : context;
+    const path = typeof context === "string" ? context.replace(/\s+/g, ".") : context;
     throw createValidationError(
       ValidationErrorCode.INVALID_OBJECT,
       `${context} contains unsupported fields: ${extras.join(", ")}`,
@@ -31153,7 +31320,7 @@ function normalizeTransactionQuerySort(sort) {
   if (sort === undefined || sort === null) {
     return undefined;
   }
-  if (typeof sort === JS_TYPE_STRING) {
+  if (typeof sort === "string") {
     const normalized = sort.trim().toLowerCase();
     if (normalized === "newest") {
       return [
@@ -31276,7 +31443,7 @@ function normalizeEventStreamOptions(
 }
 
 function normalizeProductionEventFilterBackendPayload(filter, context) {
-  if (typeof filter === JS_TYPE_STRING) {
+  if (typeof filter === "string") {
     const trimmed = filter.trim();
     if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) {
       return filter;
@@ -31297,7 +31464,7 @@ function normalizeProductionEventFilterBackendPayload(filter, context) {
   }
   if (
     filter === null ||
-    typeof filter !== JS_TYPE_OBJECT ||
+    typeof filter !== "object" ||
     Array.isArray(filter)
   ) {
     return filter;
@@ -31306,13 +31473,13 @@ function normalizeProductionEventFilterBackendPayload(filter, context) {
   let normalized = filter;
   for (const eventKind of ["VerifyingKey", "Proof"]) {
     const body = filter[eventKind];
-    if (body === null || typeof body !== JS_TYPE_OBJECT || Array.isArray(body)) {
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
       continue;
     }
     const matcher = body.id_matcher;
     if (
       matcher === null ||
-      typeof matcher !== JS_TYPE_OBJECT ||
+      typeof matcher !== "object" ||
       Array.isArray(matcher) ||
       !Object.prototype.hasOwnProperty.call(matcher, "backend")
     ) {
@@ -31369,7 +31536,7 @@ function normalizeVerifyingKeyEventMatcherName(value, context) {
 }
 
 function isAbortSignalLike(value) {
-  if (typeof value !== JS_TYPE_OBJECT || value === null) return false;
+  if (typeof value !== "object" || value === null) return false;
   if (hasAbortSignalBrand(value)) return true;
   try {
     return (
@@ -31535,7 +31702,7 @@ function normalizeAttachmentMetadataList(payload, context = "attachment list res
 }
 
 function normalizeAttachmentUploadPayload(value, context) {
-  if (typeof value === JS_TYPE_STRING) {
+  if (typeof value === "string") {
     return Buffer.from(value, "utf8");
   }
   if (
@@ -31597,7 +31764,7 @@ let verifyingKeyClientPromise;
 function loadVerifyingKeyClient() {
   return (verifyingKeyClientPromise ??= import(VERIFYING_KEY_CLIENT_URL).then(
       (module) => {
-        if (typeof module.createVerifyingKeyClient !== JS_TYPE_FUNCTION) {
+        if (typeof module.createVerifyingKeyClient !== "function") {
           rejectType("invalid verifying-key module");
         }
         const client = module.createVerifyingKeyClient(
@@ -31639,7 +31806,7 @@ const PRODUCTION_VERIFY_BACKEND_LABELS_V1 = new Set([
 ]);
 
 function assertProductionVerifyBackendLabel(value, context) {
-  if (typeof value !== JS_TYPE_STRING || value.trim() === "") {
+  if (typeof value !== "string" || value.trim() === "") {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${context} must be a non-empty string`,
@@ -31683,7 +31850,7 @@ function decodeVerifyingKeyDraftBase64(
   context,
   { maxBytes = null, exactBytes = null, limitLabel = "payload" } = {},
 ) {
-  if (typeof value !== JS_TYPE_STRING) {
+  if (typeof value !== "string") {
     throw createValidationError(
       ValidationErrorCode.INVALID_STRING,
       `${context} must be exact standard-base64`,
@@ -31752,7 +31919,7 @@ function normalizeProverReportList(payload, filters, context) {
   const idsOnlyRequested = isTruthyFilter(filters, "ids_only");
   const messagesOnlyRequested = isTruthyFilter(filters, "messages_only");
   const first = payload[0];
-  if (typeof first === JS_TYPE_STRING) {
+  if (typeof first === "string") {
     if (!idsOnlyRequested) {
       rejectError("Torii returned id-only prover report projection; pass { ids_only: true } to listProverReports to consume this payload");
     }
@@ -31886,18 +32053,18 @@ function assertExactSumeragiEvidenceFields(record, context, fields) {
 function requireSumeragiEvidenceUnsigned(value, context, maximum = MAX_UINT64_BIGINT) {
   let integer;
   if (
-    typeof value === JS_TYPE_NUMBER
+    typeof value === "number"
     && Number.isSafeInteger(value)
     && value >= 0
     && !Object.is(value, -0)
   ) {
     integer = BigInt(value);
-  } else if (typeof value === JS_TYPE_BIGINT && value >= 0n) {
+  } else if (typeof value === "bigint" && value >= 0n) {
     integer = value;
   } else {
     rejectType(`${context} must be an unsigned JSON integer`);
   }
-  const maximumInteger = typeof maximum === JS_TYPE_BIGINT ? maximum : BigInt(maximum);
+  const maximumInteger = typeof maximum === "bigint" ? maximum : BigInt(maximum);
   if (integer > maximumInteger) {
     rejectRange(`${context} must be at most ${maximumInteger}`);
   }
@@ -32345,7 +32512,7 @@ function normalizeTriggerUpsertPayload(input) {
   if (actionValue === undefined || actionValue === null) {
     rejectType("registerTrigger.action is required");
   }
-  if (typeof actionValue === JS_TYPE_STRING) {
+  if (typeof actionValue === "string") {
     const trimmed = actionValue.trim();
     if (trimmed.length === 0) {
       rejectType("registerTrigger.action must be a non-empty string when provided as base64");
@@ -32356,7 +32523,7 @@ function normalizeTriggerUpsertPayload(input) {
     } catch {
       rejectType("registerTrigger.action must be a valid base64 string");
     }
-  } else if (!Array.isArray(actionValue) && typeof actionValue === JS_TYPE_OBJECT) {
+  } else if (!Array.isArray(actionValue) && typeof actionValue === "object") {
     payload.action = cloneJsonValue(actionValue, "registerTrigger.action");
   } else {
     rejectType("registerTrigger.action must be an object or base64 string produced by Norito serialization");
@@ -32369,7 +32536,7 @@ function normalizeTriggerUpsertPayload(input) {
   if (payload.metadata === null || payload.metadata === undefined) {
     delete payload.metadata;
   } else if (
-    typeof payload.metadata !== JS_TYPE_OBJECT ||
+    typeof payload.metadata !== "object" ||
     Array.isArray(payload.metadata)
   ) {
     rejectType("registerTrigger.metadata must be an object when provided");
@@ -32845,7 +33012,7 @@ function toConnectAppWritePayload(record, context) {
 function normalizeConnectAppPolicyControls(payload, context) {
   const record = ensureRecord(payload ?? {}, context);
   const policyPayload =
-    record.policy && typeof record.policy === JS_TYPE_OBJECT ? record.policy : record;
+    record.policy && typeof record.policy === "object" ? record.policy : record;
   const relayEnabled = optionalBoolean(
     policyPayload.relay_enabled ?? policyPayload.relayEnabled,
     `${context}.relay_enabled`,
@@ -33405,16 +33572,16 @@ async function* streamWebSocketJsonEvents(socket, options = {}) {
 }
 
 function addWebSocketListener(socket, eventName, listener, context) {
-  if (socket && typeof socket.addEventListener === JS_TYPE_FUNCTION) {
+  if (socket && typeof socket.addEventListener === "function") {
     socket.addEventListener(eventName, listener);
     return () => socket.removeEventListener?.(eventName, listener);
   }
-  if (socket && typeof socket.on === JS_TYPE_FUNCTION) {
+  if (socket && typeof socket.on === "function") {
     socket.on(eventName, listener);
     return () => {
-      if (typeof socket.off === JS_TYPE_FUNCTION) {
+      if (typeof socket.off === "function") {
         socket.off(eventName, listener);
-      } else if (typeof socket.removeListener === JS_TYPE_FUNCTION) {
+      } else if (typeof socket.removeListener === "function") {
         socket.removeListener(eventName, listener);
       }
     };
@@ -33427,7 +33594,7 @@ function extractWebSocketMessageData(args) {
   if (
     args.length === 1 &&
     first &&
-    typeof first === JS_TYPE_OBJECT &&
+    typeof first === "object" &&
     Object.prototype.hasOwnProperty.call(first, "data")
   ) {
     return first.data;
@@ -33436,7 +33603,7 @@ function extractWebSocketMessageData(args) {
 }
 
 async function decodeWebSocketMessageText(data, context) {
-  if (typeof data === JS_TYPE_STRING) {
+  if (typeof data === "string") {
     return data;
   }
   if (data instanceof ArrayBuffer) {
@@ -33445,7 +33612,7 @@ async function decodeWebSocketMessageText(data, context) {
   if (ArrayBuffer.isView(data)) {
     return new TextDecoder().decode(data);
   }
-  if (data && typeof data.text === JS_TYPE_FUNCTION) {
+  if (data && typeof data.text === "function") {
     return data.text();
   }
   rejectType(`${context}: WebSocket message must be text or bytes`);
@@ -33481,7 +33648,7 @@ function websocketErrorFromEvent(event, context) {
 }
 
 function closeWebSocketQuietly(socket) {
-  if (socket && typeof socket.close === JS_TYPE_FUNCTION) {
+  if (socket && typeof socket.close === "function") {
     try {
       socket.close();
     } catch {
@@ -33530,7 +33697,7 @@ function buildConnectWebSocketDescriptor(baseUrl, options, context) {
   const allowInsecure =
     params.allowInsecure ??
     (params.config &&
-      typeof params.config === JS_TYPE_OBJECT &&
+      typeof params.config === "object" &&
       params.config.allowInsecure) ??
     false;
   requireExactBoolean(allowInsecure, `${context}.allowInsecure`);
@@ -33602,7 +33769,7 @@ function openConnectWebSocketInternal(options, context) {
   const resolvedOptions =
     websocketOptions === undefined || websocketOptions === null ? {} : { ...websocketOptions };
   const headerContainer =
-    resolvedOptions.headers && typeof resolvedOptions.headers === JS_TYPE_OBJECT
+    resolvedOptions.headers && typeof resolvedOptions.headers === "object"
       ? { ...resolvedOptions.headers }
       : {};
   if (token && supportsHeaders) {
@@ -33633,7 +33800,7 @@ function openConnectWebSocketInternal(options, context) {
 }
 
 function emitConnectInsecureTelemetry(hook, event) {
-  if (typeof hook !== JS_TYPE_FUNCTION) {
+  if (typeof hook !== "function") {
     return;
   }
   if (!event.allowInsecure || !event.hasCredentials || isSecureProtocol(event.protocol)) {
@@ -33676,7 +33843,7 @@ function attachProtocolToken(protocols, tokenProtocol, context) {
   if (protocols === undefined || protocols === null) {
     return [tokenProtocol];
   }
-  if (typeof protocols === JS_TYPE_STRING) {
+  if (typeof protocols === "string") {
     return protocols === tokenProtocol ? protocols : [tokenProtocol, protocols];
   }
   if (Array.isArray(protocols)) {
@@ -33699,7 +33866,7 @@ function encodeBase64Url(value) {
 
 function resolveWebSocketImplementation(candidate, context) {
   const impl = candidate ?? globalThis.WebSocket;
-  if (typeof impl !== JS_TYPE_FUNCTION) {
+  if (typeof impl !== "function") {
     rejectError(`${context}: WebSocket implementation is required`);
   }
   return impl;
@@ -33785,7 +33952,7 @@ function identifierCanonicalU32(value) {
 }
 
 function identifierNormalizeUnsignedBigInt(value, context) {
-  if (typeof value === JS_TYPE_BIGINT) {
+  if (typeof value === "bigint") {
     if (value < 0n) {
       throw createValidationError(
         ValidationErrorCode.INVALID_NUMERIC,
@@ -33795,7 +33962,7 @@ function identifierNormalizeUnsignedBigInt(value, context) {
     }
     return value;
   }
-  if (typeof value === JS_TYPE_NUMBER) {
+  if (typeof value === "number") {
     if (!Number.isInteger(value) || value < 0 || !Number.isSafeInteger(value)) {
       throw createValidationError(
         ValidationErrorCode.INVALID_NUMERIC,
@@ -33805,7 +33972,7 @@ function identifierNormalizeUnsignedBigInt(value, context) {
     }
     return BigInt(value);
   }
-  if (typeof value === JS_TYPE_STRING && /^[0-9]+$/.test(value)) {
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) {
     return BigInt(value);
   }
   throw createValidationError(
@@ -34082,8 +34249,8 @@ function identifierCanonicalU8(value, context) {
 function identifierAccountIdPayload(accountId, context) {
   const literal = requireExactAccountId(accountId, context);
   const address = AccountAddress.fromI105(literal);
-  const controller = address.controllerInfo();
-  if (!controller || typeof controller.tag !== JS_TYPE_NUMBER) {
+  const controller = address._controller;
+  if (!controller || typeof controller.tag !== "number") {
     rejectError(`${context} could not resolve account controller information`);
   }
   switch (controller.tag) {

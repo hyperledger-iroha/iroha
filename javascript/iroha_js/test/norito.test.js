@@ -15,6 +15,8 @@ import {
   noritoDecodeInstructionBoxArchive,
   noritoEncodeInstructionBoxArchive,
   noritoEncodeMultisigProposeRequest,
+  encodeRetailFeeAssessmentV1,
+  validateNoritoFrame,
   noritoEncodeMultisigContractCallProposeRequest,
   noritoEncodeMultisigContractCallApproveRequest,
   verifyBlockMerkleProof,
@@ -36,18 +38,15 @@ const UNAVAILABLE_NATIVE_BINDING = Object.freeze({
     throw new Error("Native binding required; test override is unavailable");
   },
 });
-const UNAVAILABLE_NORITO_API = _createNoritoInstructionApi(
+const PURE_NORITO_API = _createNoritoInstructionApi(
   createNativeRuntime(UNAVAILABLE_NATIVE_BINDING),
 );
-const NATIVE_NORITO_API = _createNoritoInstructionApi(
-  createNativeRuntime(nativeBinding),
-);
 const {
-  noritoDecodeInstruction: boundNoritoDecodeInstruction,
-  noritoEncodeInstruction: boundNoritoEncodeInstruction,
-  noritoEncodeInstructionBoxArchive: boundNoritoEncodeInstructionBoxArchive,
-  noritoEncodeMultisigProposeRequest: boundNoritoEncodeMultisigProposeRequest,
-} = NATIVE_NORITO_API;
+  noritoDecodeInstruction: pureNoritoDecodeInstruction,
+  noritoEncodeInstruction: pureNoritoEncodeInstruction,
+  noritoEncodeInstructionBoxArchive: pureNoritoEncodeInstructionBoxArchive,
+  noritoEncodeMultisigProposeRequest: pureNoritoEncodeMultisigProposeRequest,
+} = PURE_NORITO_API;
 const ACCOUNT_ID = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
 const SEED_11_ED25519_PUBLIC_KEY_HEX =
   "D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737";
@@ -73,8 +72,8 @@ baseTest("Norito instruction APIs isolate immutable native runtimes", async () =
   bindingB.inspectSubscriptionTriggerAction = () => JSON.stringify({ label: "mutated" });
 
   const [resultA, resultB] = await Promise.all([
-    Promise.resolve().then(() => apiA.inspectSubscriptionTriggerAction("action-a", 753)),
-    Promise.resolve().then(() => apiB.inspectSubscriptionTriggerAction("action-b", 753)),
+    Promise.resolve().then(() => apiA.inspectSubscriptionTriggerAction("action-a")),
+    Promise.resolve().then(() => apiB.inspectSubscriptionTriggerAction("action-b")),
   ]);
   assert.equal(Object.isFrozen(apiA), true);
   assert.deepEqual(resultA, { label: "A" });
@@ -745,7 +744,7 @@ function loadInstructionBytes(name) {
 }
 
 function loadAssetIdFromFixture(name) {
-  const decoded = noritoDecodeInstruction(loadInstructionBytes(name), 753);
+  const decoded = noritoDecodeInstruction(loadInstructionBytes(name));
   const destination = decoded?.Mint?.Asset?.destination ?? decoded?.Burn?.Asset?.destination;
   if (typeof destination !== "string" || !destination.includes("#")) {
     throw new Error(`fixture ${name} did not decode to canonical public AssetId literal`);
@@ -753,7 +752,9 @@ function loadAssetIdFromFixture(name) {
   return destination;
 }
 
-
+function withMissingNativeBinding(callback) {
+  return callback();
+}
 
 function readU64Length(buffer, offset, label) {
   assert.ok(offset + 8 <= buffer.length, `${label} length prefix is in bounds`);
@@ -800,18 +801,18 @@ function noritoFramePayload(body, label) {
 }
 
 test("noritoEncodeInstruction returns canonical bytes", () => {
-  const encoded = noritoEncodeInstruction(REGISTER_DOMAIN, 753);
+  const encoded = noritoEncodeInstruction(REGISTER_DOMAIN);
   assert.ok(Buffer.isBuffer(encoded));
   assert.ok(encoded.length > 32);
 });
 
 test("noritoDecodeInstruction round-trips instruction JSON", () => {
-  const encoded = noritoEncodeInstruction(REGISTER_DOMAIN, 753);
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = noritoEncodeInstruction(REGISTER_DOMAIN);
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded, REGISTER_DOMAIN);
 });
 
-test("contract activation lifecycle instructions retain mandatory CAS revisions", () => {
+baseTest("contract activation lifecycle instructions retain mandatory CAS revisions", () => {
   const contractAddress =
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw";
   for (const instruction of [
@@ -863,12 +864,14 @@ test("contract activation lifecycle instructions retain mandatory CAS revisions"
       },
     },
   ]) {
-    const decoded = boundNoritoDecodeInstruction(boundNoritoEncodeInstruction(instruction, 753), 753);
+    const decoded = withMissingNativeBinding(() =>
+      pureNoritoDecodeInstruction(pureNoritoEncodeInstruction(instruction)),
+    );
     assert.deepEqual(decoded, instruction);
   }
 });
 
-baseTest("native instruction decoding is deterministic across process history", () => {
+baseTest("pure instruction decoding is deterministic across process history", () => {
   const contractAddress =
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw";
   const instructions = [
@@ -912,35 +915,51 @@ baseTest("native instruction decoding is deterministic across process history", 
   globalThis[cacheSymbol] = poison;
   try {
     for (const instruction of instructions) {
-      const encoded = boundNoritoEncodeInstruction(instruction, 753);
+      const encoded = withMissingNativeBinding(() =>
+        pureNoritoEncodeInstruction(instruction),
+      );
       poison.set(encoded.toString("hex"), {
         Log: { level: "ERROR", message: "forged cache entry" },
       });
       assert.deepEqual(
-        boundNoritoDecodeInstruction(encoded, 753),
+        withMissingNativeBinding(() => pureNoritoDecodeInstruction(encoded)),
         instruction,
       );
       assert.deepEqual(
         JSON.parse(
-          boundNoritoDecodeInstruction(encoded, 753, { parseJson: false }),
+          withMissingNativeBinding(() =>
+            pureNoritoDecodeInstruction(encoded, { parseJson: false }),
+          ),
         ),
         instruction,
       );
 
-      const archive = boundNoritoEncodeInstructionBoxArchive(instruction, 753);
+      const archive = withMissingNativeBinding(() =>
+        pureNoritoEncodeInstructionBoxArchive(instruction),
+      );
       assert.deepEqual(
-        noritoDecodeInstructionBoxArchive(archive, 753),
+        withMissingNativeBinding(() =>
+          noritoDecodeInstructionBoxArchive(archive),
+        ),
         instruction,
       );
 
       const moduleUrl = pathToFileURL(
         path.join(repoRoot, "javascript", "iroha_js", "src", "norito.js"),
       ).href;
+      const nativeRuntimeUrl = pathToFileURL(
+        path.join(repoRoot, "javascript", "iroha_js", "src", "nativeRuntime.js"),
+      ).href;
       const script = `
-        const { noritoDecodeInstruction } = await import(${JSON.stringify(moduleUrl)});
+        const { createNativeRuntime } = await import(${JSON.stringify(nativeRuntimeUrl)});
+        const { _createNoritoInstructionApi } = await import(${JSON.stringify(moduleUrl)});
+        const nativeRuntime = createNativeRuntime(Object.freeze({
+          noritoEncodeInstruction() { throw new Error("Native binding required"); },
+          noritoDecodeInstruction() { throw new Error("Native binding required"); },
+        }));
+        const { noritoDecodeInstruction } = _createNoritoInstructionApi(nativeRuntime);
         const decoded = noritoDecodeInstruction(
           Buffer.from(${JSON.stringify(encoded.toString("base64"))}, "base64"),
-          753,
           { parseJson: false },
         );
         process.stdout.write(decoded);
@@ -961,7 +980,7 @@ baseTest("native instruction decoding is deterministic across process history", 
   }
 });
 
-test("contract activation lifecycle instructions reject omitted CAS revisions", () => {
+baseTest("contract activation lifecycle instructions reject omitted CAS revisions", () => {
   const contractAddress =
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw";
   for (const instruction of [
@@ -997,46 +1016,48 @@ test("contract activation lifecycle instructions reject omitted CAS revisions", 
     },
   ]) {
     assert.throws(
-      () => boundNoritoEncodeInstruction(instruction, 753),
+      () => withMissingNativeBinding(() => pureNoritoEncodeInstruction(instruction)),
       /expected_revision/u,
     );
   }
 });
 
 test("norito encode/decode supports account registration", () => {
-  const encoded = noritoEncodeInstruction(REGISTER_ACCOUNT, 753);
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = noritoEncodeInstruction(REGISTER_ACCOUNT);
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded, REGISTER_ACCOUNT);
 });
 
 test("norito encode/decode supports asset definition registration", () => {
-  const encoded = noritoEncodeInstruction(REGISTER_ASSET, 753);
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = noritoEncodeInstruction(REGISTER_ASSET);
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded, REGISTER_ASSET);
 });
 
-baseTest("injected native codec roundtrips asset definition registration", () => {
-  {
-    const encoded = boundNoritoEncodeInstruction(REGISTER_ASSET, 753);
-    const decoded = boundNoritoDecodeInstruction(encoded, 753);
+baseTest("pure JS Norito codec supports asset definition registration without native binding", () => {
+  withMissingNativeBinding(() => {
+    const encoded = pureNoritoEncodeInstruction(REGISTER_ASSET);
+    const decoded = pureNoritoDecodeInstruction(encoded);
     assert.deepEqual(decoded, REGISTER_ASSET);
-  }
+  });
 });
 
-baseTest("native asset definition codec preserves optional registration fields", () => {
-  {
-    const encoded = boundNoritoEncodeInstruction(REGISTER_ASSET_WITH_OPTIONAL_FIELDS, 753);
-    const decoded = boundNoritoDecodeInstruction(encoded, 753);
+baseTest("pure JS Norito asset definition codec preserves optional registration fields", () => {
+  withMissingNativeBinding(() => {
+    const encoded = pureNoritoEncodeInstruction(REGISTER_ASSET_WITH_OPTIONAL_FIELDS);
+    const decoded = pureNoritoDecodeInstruction(encoded);
     assert.deepEqual(decoded, REGISTER_ASSET_WITH_OPTIONAL_FIELDS);
-  }
+  });
 });
 
-test("public native decoder accepts injected native asset definition frames", () => {
-  const encoded = boundNoritoEncodeInstruction(REGISTER_ASSET_WITH_OPTIONAL_FIELDS, 753);
-  assert.deepEqual(noritoDecodeInstruction(encoded, 753), REGISTER_ASSET_WITH_OPTIONAL_FIELDS);
+test("native Norito decoder accepts pure JS asset definition frames", () => {
+  const encoded = withMissingNativeBinding(() =>
+    pureNoritoEncodeInstruction(REGISTER_ASSET_WITH_OPTIONAL_FIELDS),
+  );
+  assert.deepEqual(noritoDecodeInstruction(encoded), REGISTER_ASSET_WITH_OPTIONAL_FIELDS);
 });
 
-baseTest("native asset definition codec rejects adversarial fields", () => {
+baseTest("pure JS Norito asset definition codec rejects adversarial fields", () => {
   const withAssetPatch = (patch) => ({
     Register: {
       AssetDefinition: {
@@ -1045,65 +1066,65 @@ baseTest("native asset definition codec rejects adversarial fields", () => {
       },
     },
   });
-  {
+  withMissingNativeBinding(() => {
     const missingOwnership = withAssetPatch({});
     delete missingOwnership.Register.AssetDefinition.owning_domain;
     assert.throws(
-      () => boundNoritoEncodeInstruction(missingOwnership, 753),
-      /missing field `owning_domain`/u,
+      () => pureNoritoEncodeInstruction(missingOwnership),
+      /owning_domain is required/u,
     );
     const missingBalancePolicy = withAssetPatch({});
     delete missingBalancePolicy.Register.AssetDefinition.balance_scope_policy;
     assert.throws(
-      () => boundNoritoEncodeInstruction(missingBalancePolicy, 753),
-      /missing field `balance_scope_policy`/u,
+      () => pureNoritoEncodeInstruction(missingBalancePolicy),
+      /balance_scope_policy is required/u,
     );
     assert.throws(
-      () => boundNoritoEncodeInstruction(withAssetPatch({ mintable: "Limited(0)" }), 753),
-      /invalid field `Mintable`: Limited mintability token count `0` is invalid/u,
+      () => pureNoritoEncodeInstruction(withAssetPatch({ mintable: "Limited(0)" })),
+      /positive unsigned 32-bit integer/,
     );
     assert.throws(
       () =>
-        boundNoritoEncodeInstruction(
-          withAssetPatch({ mintable: { kind: "Limited", tokens: 5 } }), 753,
+        pureNoritoEncodeInstruction(
+          withAssetPatch({ mintable: { kind: "Limited", tokens: 5 } }),
         ),
-      /JSON error: unexpected character `\{`/u,
+      /must be a non-empty string/u,
     );
     assert.throws(
       () =>
-        boundNoritoEncodeInstruction(
-          withAssetPatch({ mintable: { kind: "Limited", value: "5" } }), 753,
+        pureNoritoEncodeInstruction(
+          withAssetPatch({ mintable: { kind: "Limited", value: "5" } }),
         ),
-      /JSON error: unexpected character `\{`/u,
+      /must be a non-empty string/u,
     );
     assert.throws(
       () =>
-        boundNoritoEncodeInstruction(
-          withAssetPatch({ balance_scope_policy: "ObserverScoped" }), 753,
+        pureNoritoEncodeInstruction(
+          withAssetPatch({ balance_scope_policy: "ObserverScoped" }),
         ),
-      /invalid field `AssetBalancePolicy`: unknown variant 'ObserverScoped'/u,
+      /Global or DataspaceRestricted/,
     );
     assert.throws(
       () =>
-        boundNoritoEncodeInstruction(
+        pureNoritoEncodeInstruction(
           withAssetPatch({
             confidential_policy: { mode: "Convertible" },
-          }), 753,
+          }),
         ),
-      /unknown field `confidential_policy`/u,
+      /cannot carry confidential policy/,
     );
     assert.throws(
-      () => boundNoritoEncodeInstruction(withAssetPatch({ logo: "https://example.invalid/logo.png" }), 753),
-      { message: "Logo URI must use `sorafs://` scheme" },
+      () => pureNoritoEncodeInstruction(withAssetPatch({ logo: "https://example.invalid/logo.png" })),
+      /sorafs:\/\/ URI/,
     );
     assert.throws(
       () =>
-        boundNoritoEncodeInstruction(
-          withAssetPatch({ id: "62Fk4FPcMuLvW5QjDGNF2a4jAmxM" }), 753,
+        pureNoritoEncodeInstruction(
+          withAssetPatch({ id: "62Fk4FPcMuLvW5QjDGNF2a4jAmxM" }),
         ),
       /checksum is invalid/,
     );
-  }
+  });
 });
 
 test("norito encode/decode supports mint asset instructions", () => {
@@ -1115,8 +1136,8 @@ test("norito encode/decode supports mint asset instructions", () => {
       },
     },
   };
-  const encoded = noritoEncodeInstruction(instruction, 753);
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = noritoEncodeInstruction(instruction);
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded, instruction);
 });
 
@@ -1130,12 +1151,12 @@ test("norito encode/decode supports transfer asset instructions", () => {
       },
     },
   };
-  const encoded = noritoEncodeInstruction(instruction, 753);
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = noritoEncodeInstruction(instruction);
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded, instruction);
 });
 
-baseTest("injected native codec encodes supported instruction JSON", () => {
+baseTest("noritoEncodeInstruction uses the pure JS codec for supported instruction JSON", () => {
   const instruction = {
     Transfer: {
       Asset: {
@@ -1146,15 +1167,15 @@ baseTest("injected native codec encodes supported instruction JSON", () => {
     },
   };
   let encoded;
-  {
-    encoded = Buffer.from(boundNoritoEncodeInstruction(instruction, 753));
-  }
+  withMissingNativeBinding(() => {
+    encoded = Buffer.from(pureNoritoEncodeInstruction(instruction));
+  });
   assert.ok(encoded.length > 32);
-  assert.deepEqual(noritoDecodeInstruction(encoded, 753), instruction);
+  assert.deepEqual(noritoDecodeInstruction(encoded), instruction);
 
 });
 
-test("contract manifest codec preserves the canonical seiyaku name", () => {
+baseTest("contract manifest codec preserves the canonical seiyaku name", () => {
   const instruction = {
     RegisterSmartContractCode: {
       manifest: {
@@ -1165,10 +1186,10 @@ test("contract manifest codec preserves the canonical seiyaku name", () => {
     },
   };
   let encoded;
-  {
-    encoded = Buffer.from(boundNoritoEncodeInstruction(instruction, 753));
-  }
-  assert.deepEqual(noritoDecodeInstruction(encoded, 753), {
+  withMissingNativeBinding(() => {
+    encoded = Buffer.from(pureNoritoEncodeInstruction(instruction));
+  });
+  assert.deepEqual(noritoDecodeInstruction(encoded), {
     RegisterSmartContractCode: {
       manifest: {
         seiyaku_name: "Ledger",
@@ -1187,21 +1208,23 @@ test("contract manifest codec preserves the canonical seiyaku name", () => {
   });
 });
 
-test("contract manifest codec matches Rust V1 trigger bytes", () => {
+baseTest("contract manifest codec matches Rust V1 trigger bytes", () => {
   const fixture = JSON.parse(
     fs.readFileSync(path.join(__dirname, "fixtures", "contract_manifest_v1.json"), "utf8"),
   );
   const instruction = {
     RegisterSmartContractCode: { manifest: fixture.manifest },
   };
-  const encoded = Buffer.from(boundNoritoEncodeInstruction(instruction, 753));
+  const encoded = withMissingNativeBinding(() =>
+    Buffer.from(pureNoritoEncodeInstruction(instruction)),
+  );
   const rustManifest = Buffer.from(fixture.manifest_compact_hex, "hex");
   assert.notEqual(
     encoded.indexOf(rustManifest),
     -1,
     "instruction embeds the exact Rust-generated compact manifest payload",
   );
-  assert.deepEqual(noritoDecodeInstruction(encoded, 753), instruction);
+  assert.deepEqual(noritoDecodeInstruction(encoded), instruction);
 
   const signedInstruction = {
     RegisterSmartContractCode: {
@@ -1211,16 +1234,18 @@ test("contract manifest codec matches Rust V1 trigger bytes", () => {
       },
     },
   };
-  const signedEncoded = Buffer.from(boundNoritoEncodeInstruction(signedInstruction, 753));
+  const signedEncoded = withMissingNativeBinding(() =>
+    Buffer.from(pureNoritoEncodeInstruction(signedInstruction)),
+  );
   assert.notEqual(
     signedEncoded.indexOf(Buffer.from(fixture.signed_manifest_compact_hex, "hex")),
     -1,
     "provenance uses the exact Rust PublicKey and Signature wire layout",
   );
-  assert.deepEqual(noritoDecodeInstruction(signedEncoded, 753), signedInstruction);
+  assert.deepEqual(noritoDecodeInstruction(signedEncoded), signedInstruction);
 });
 
-test("contract manifest codec roundtrips every V1 descriptor field", () => {
+baseTest("contract manifest codec roundtrips every V1 descriptor field", () => {
   const filterFixture = JSON.parse(
     fs.readFileSync(path.join(__dirname, "fixtures", "contract_manifest_v1.json"), "utf8"),
   ).manifest.entrypoints[0].triggers[0].filter;
@@ -1229,8 +1254,8 @@ test("contract manifest codec roundtrips every V1 descriptor field", () => {
   });
   const manifest = {
     seiyaku_name: "Ledger",
-    code_hash: "hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB#3E38",
-    abi_hash: "hash:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB#ABA2",
+    code_hash: `${"aa".repeat(31)}ab`,
+    abi_hash: "bb".repeat(32),
     compiler_fingerprint: "kotodama_lang",
     features_bitmap: 42,
     access_set_hints: {
@@ -1309,10 +1334,12 @@ test("contract manifest codec roundtrips every V1 descriptor field", () => {
       signature: "22".repeat(64).toUpperCase(),
     },
   };
-  const encoded = Buffer.from(
-      boundNoritoEncodeInstruction({ RegisterSmartContractCode: { manifest } }, 753),
-    );
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = withMissingNativeBinding(() =>
+    Buffer.from(
+      pureNoritoEncodeInstruction({ RegisterSmartContractCode: { manifest } }),
+    ),
+  );
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded.RegisterSmartContractCode.manifest, {
     ...manifest,
     code_hash: "hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB#3E38",
@@ -1320,16 +1347,18 @@ test("contract manifest codec roundtrips every V1 descriptor field", () => {
   });
 });
 
-test("contract manifest codec rejects noncanonical and retired layouts", () => {
+baseTest("contract manifest codec rejects noncanonical and retired layouts", () => {
   const fixture = JSON.parse(
     fs.readFileSync(path.join(__dirname, "fixtures", "contract_manifest_v1.json"), "utf8"),
   );
   const encodeManifest = (manifest) =>
-    boundNoritoEncodeInstruction({ RegisterSmartContractCode: { manifest } }, 753);
+    withMissingNativeBinding(() =>
+      pureNoritoEncodeInstruction({ RegisterSmartContractCode: { manifest } }),
+    );
 
   assert.throws(
     () => encodeManifest({ ...fixture.manifest, contract_name: "Legacy" }),
-    /unknown field `contract_name`/u,
+    /unknown field contract_name/u,
   );
   assert.throws(
     () =>
@@ -1339,7 +1368,7 @@ test("contract manifest codec rejects noncanonical and retired layouts", () => {
           { ...fixture.manifest.entrypoints[0], kind: { kind: "Public", value: null } },
         ],
       }),
-    { message: "unknown JSON enum variant" },
+    /Kotoage, View, Hajimari, or Kaizen/u,
   );
   assert.throws(
     () =>
@@ -1363,7 +1392,7 @@ test("contract manifest codec rejects noncanonical and retired layouts", () => {
           },
         ],
       }),
-    { message: "unknown JSON enum variant" },
+    /unsupported value kind Opaque|not a canonical V1 entrypoint value kind/u,
   );
   assert.throws(
     () =>
@@ -1400,7 +1429,7 @@ test("contract manifest codec rejects noncanonical and retired layouts", () => {
           },
         ],
       }),
-    /unknown field `element`/u,
+    /unknown field element|contain (?:only|exactly) capacity/u,
   );
 
   const badFilter = Buffer.from(
@@ -1424,7 +1453,7 @@ test("contract manifest codec rejects noncanonical and retired layouts", () => {
           },
         ],
       }),
-    { message: "schema mismatch" },
+    /schema hash did not match/u,
   );
   assert.throws(
     () =>
@@ -1439,7 +1468,7 @@ test("contract manifest codec rejects noncanonical and retired layouts", () => {
   );
 });
 
-test("contract manifest codec validates every flat query schema and ordinary structs", () => {
+baseTest("contract manifest codec validates every flat query schema and ordinary structs", () => {
   const fixture = JSON.parse(
     fs.readFileSync(path.join(__dirname, "fixtures", "contract_manifest_v1.json"), "utf8"),
   );
@@ -1449,7 +1478,7 @@ test("contract manifest codec validates every flat query schema and ordinary str
     ["AssetView", ["id", "amount"], [leaf("AssetId"), leaf("Quantity")]],
     [
       "AssetDefinitionView",
-      ["id", "name", "description", "owned_by", "total_quantity", "metadata"],
+      ["id", "name", "description", "owned_by", "total_quantity", "numeric_scale", "metadata"],
       [
         leaf("AssetDefinitionId"),
         leaf("String"),
@@ -1457,6 +1486,8 @@ test("contract manifest codec validates every flat query schema and ordinary str
         leaf("String"),
         leaf("AccountId"),
         leaf("Quantity"),
+        { kind: "Option", value: null },
+        leaf("Int"),
         leaf("Json"),
       ],
     ],
@@ -1491,8 +1522,8 @@ test("contract manifest codec validates every flat query schema and ordinary str
   });
   const roundtrip = (returnType, nodes) => {
     const value = instruction(returnType, nodes);
-    const encoded = boundNoritoEncodeInstruction(value, 753);
-    assert.deepEqual(noritoDecodeInstruction(encoded, 753), value);
+    const encoded = withMissingNativeBinding(() => pureNoritoEncodeInstruction(value));
+    assert.deepEqual(noritoDecodeInstruction(encoded), value);
   };
 
   for (const [name, fields, children] of layouts) {
@@ -1517,13 +1548,14 @@ test("contract manifest codec validates every flat query schema and ordinary str
   ]);
 });
 
-test("contract manifest codec rejects malformed and forged flat schema tapes", () => {
+baseTest("contract manifest codec rejects malformed and forged flat schema tapes", () => {
   const fixture = JSON.parse(
     fs.readFileSync(path.join(__dirname, "fixtures", "contract_manifest_v1.json"), "utf8"),
   );
   const leaf = (kind) => ({ kind: "Leaf", value: { kind, value: null } });
   const encodeNodes = (nodes, returnType = "schema-under-test") =>
-    boundNoritoEncodeInstruction({
+    withMissingNativeBinding(() =>
+      pureNoritoEncodeInstruction({
         RegisterSmartContractCode: {
           manifest: {
             ...fixture.manifest,
@@ -1540,12 +1572,17 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
             ],
           },
         },
-      }, 753);
+      }),
+    );
 
   for (const malformed of [
     [],
     [{ kind: "List", value: { capacity: 1 } }],
     [leaf("Int"), leaf("Bool")],
+    [
+      { kind: "List", value: { capacity: 1, element: { nodes: [leaf("Int")] } } },
+      leaf("Int"),
+    ],
     [{ kind: "List", value: { capacity: 0 } }, leaf("Int")],
     [{ kind: "List", value: { capacity: 65 } }, leaf("Int")],
     [
@@ -1556,23 +1593,15 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
       leaf("Int"),
     ],
   ]) {
-    assert.throws(() => encodeNodes(malformed), { message: "invalid V1 entrypoint value schema" });
+    assert.throws(() => encodeNodes(malformed), /canonical|capacity|complete|exactly capacity/u);
   }
-
-  assert.throws(
-    () => encodeNodes([
-      { kind: "List", value: { capacity: 1, element: { nodes: [leaf("Int")] } } },
-      leaf("Int"),
-    ]),
-    { message: "JSON error: unknown field `element`" },
-  );
 
   const reservedViews = [
     ["AccountView", ["id", "metadata"], [leaf("AccountId"), leaf("Json")]],
     ["AssetView", ["id", "amount"], [leaf("AssetId"), leaf("Quantity")]],
     [
       "AssetDefinitionView",
-      ["id", "name", "description", "owned_by", "total_quantity", "metadata"],
+      ["id", "name", "description", "owned_by", "total_quantity", "numeric_scale", "metadata"],
       [
         leaf("AssetDefinitionId"),
         leaf("String"),
@@ -1580,6 +1609,8 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
         leaf("String"),
         leaf("AccountId"),
         leaf("Quantity"),
+        { kind: "Option", value: null },
+        leaf("Int"),
         leaf("Json"),
       ],
     ],
@@ -1600,7 +1631,7 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
       ...structuredClone(children),
     ];
     forged[1].value.kind = "Bool";
-    assert.throws(() => encodeNodes(forged), { message: "invalid V1 entrypoint value schema" });
+    assert.throws(() => encodeNodes(forged), /forged reserved query-view/u);
 
     const forgedPage = [
       {
@@ -1613,7 +1644,7 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
       { kind: "Option", value: null },
       leaf("Int"),
     ];
-    assert.throws(() => encodeNodes(forgedPage), { message: "invalid V1 entrypoint value schema" });
+    assert.throws(() => encodeNodes(forgedPage), /forged QueryPage/u);
   }
 
   const validCapacity = Buffer.from(
@@ -1631,8 +1662,8 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
     forged[capacityOffsets[0]] = invalidCapacity;
     rewriteNestedInstructionFrameCrcs(forged);
     assert.throws(
-      () => boundNoritoDecodeInstruction(forged, 753),
-      { message: "invalid V1 entrypoint value schema" },
+      () => withMissingNativeBinding(() => pureNoritoDecodeInstruction(forged)),
+      /capacity.*1\.\.64/u,
     );
   }
 
@@ -1654,175 +1685,87 @@ test("contract manifest codec rejects malformed and forged flat schema tapes", (
   forgedViewWire[nameOffset + forgedName.length - 1] = "w".charCodeAt(0);
   rewriteNestedInstructionFrameCrcs(forgedViewWire);
   assert.throws(
-    () => boundNoritoDecodeInstruction(forgedViewWire, 753),
-    { message: "invalid V1 entrypoint value schema" },
+    () => withMissingNativeBinding(() => pureNoritoDecodeInstruction(forgedViewWire)),
+    /forged reserved query-view/u,
   );
 });
 
-baseTest("native multisig proposal DTO embeds canonical instructions with compact inner frames", () => {
-  const sourceAssetId = loadAssetIdFromFixture("mint_asset_quantity.json");
+baseTest("native multisig proposal V1 DTO binds the typed assessment and compact instructions", () => {
+  const feeFixture = JSON.parse(fs.readFileSync(
+    new URL("./fixtures/retail_fee_codec_v1.json", import.meta.url), "utf8",
+  ));
   const instruction = {
-    Transfer: {
-      Asset: {
-        source: sourceAssetId,
-        object: "7",
-        destination: MULTISIG_SIGNER_ID,
-      },
-    },
+    Transfer: { Asset: {
+      source: loadAssetIdFromFixture("mint_asset_quantity.json"),
+      object: "7",
+      destination: MULTISIG_SIGNER_ID,
+    } },
   };
-  const request = {
-    multisig_account_alias: "cbdc@hbl.sbp",
-    signer_account_id: MULTISIG_SIGNER_ID,
-    fee_payment: authorityFeePayment(),
-    validation_fee_policy_version: "7",
-    validation_fee_policy_hash: "ab".repeat(32),
-    validation_fee_hijiri_fee_quote_hash: "CD".repeat(32),
-    validation_fee_instruction_index: "1",
-    validation_fee_transfer_entry_index: "2",
-    instructions: [instruction],
-  };
-  const nativeBody = Buffer.from(noritoEncodeMultisigProposeRequest(request, 753));
-  const body = Buffer.from(boundNoritoEncodeMultisigProposeRequest(request, 753));
-  assert.deepEqual(body, nativeBody);
-
-  const outer = noritoFramePayload(body, "MultisigProposeDto");
-  const outerUsesCompactLengths = (outer.flags & 0x02) !== 0;
-  assert.equal(outerUsesCompactLengths, true);
-  let offset = 0;
-  for (const fieldName of [
-    "multisig_account_id",
-    "multisig_account_alias",
-    "signer_account_id",
-    "public_key_hex",
-    "signature_b64",
-    "creation_time_ms",
-    "fee_payment",
-    "memo",
-    "validation_fee_policy_version",
-    "validation_fee_policy_hash",
+  for (const assessment of [
+    { ...feeFixture.assessment, qualifying_payments: 1 },
+    { ...feeFixture.assessment, qualifying_payments: 3, fee_minor: 20 },
   ]) {
-    offset = readNoritoFieldPayload(
-      outer.payload,
-      offset,
-      `MultisigProposeDto.${fieldName}`,
-      outerUsesCompactLengths,
-    ).offset;
+    const request = {
+      multisig_account_alias: "cbdc@hbl.sbp",
+      signer_account_id: MULTISIG_SIGNER_ID,
+      fee_payment: authorityFeePayment(),
+      memo: "reviewed payment",
+      validation_fee_assessment: assessment,
+      instructions: [instruction],
+    };
+    const body = Buffer.from(noritoEncodeMultisigProposeRequest(request));
+    assert.deepEqual(body, withMissingNativeBinding(() =>
+      Buffer.from(pureNoritoEncodeMultisigProposeRequest(request)),
+    ));
+    const schemaName = "iroha_torii::routing::MultisigProposeDtoV1";
+    const outer = validateNoritoFrame(body, { expectedTypeName: schemaName });
+    assert.equal(outer.schemaHash.toString("hex"), "b6ec3f91a7336cdced7608106a30976b");
+    assert.throws(() => validateNoritoFrame(body, {
+      expectedTypeName: "iroha_torii::routing::MultisigProposeDto",
+    }), /schema hash did not match/);
+    const outerUsesCompactLengths = (outer.flags & 0x02) !== 0;
+    assert.equal(outerUsesCompactLengths, true);
+    let offset = 0;
+    for (const fieldName of [
+      "multisig_account_id", "multisig_account_alias", "signer_account_id",
+      "public_key_hex", "signature_b64", "creation_time_ms", "fee_payment", "memo",
+    ]) {
+      offset = readNoritoFieldPayload(
+        outer.payload, offset, `MultisigProposeDtoV1.${fieldName}`, outerUsesCompactLengths,
+      ).offset;
+    }
+    const reviewed = readNoritoFieldPayload(
+      outer.payload, offset, "MultisigProposeDtoV1.validation_fee_assessment", outerUsesCompactLengths,
+    );
+    assert.equal(reviewed.payload[0], 1, "included payments retain Some(zero assessment)");
+    const reviewedValue = readNoritoFieldPayload(
+      reviewed.payload, 1, "MultisigProposeDtoV1.validation_fee_assessment.value", outerUsesCompactLengths,
+    );
+    assert.equal(reviewedValue.offset, reviewed.payload.length);
+    assert.deepEqual(reviewedValue.payload, noritoFramePayload(
+      encodeRetailFeeAssessmentV1(assessment), "RetailFeeAssessmentV1",
+    ).payload);
+    const instructions = readNoritoFieldPayload(
+      outer.payload, reviewed.offset, "MultisigProposeDtoV1.instructions", outerUsesCompactLengths,
+    );
+    assert.equal(instructions.offset, outer.payload.length, "no retired trailing fee fields");
+    const count = readU64Length(instructions.payload, 0, "MultisigProposeDtoV1.instructions.count");
+    assert.equal(count.length, 1);
+    const firstInstruction = readNoritoFieldPayload(
+      instructions.payload, count.bytes, "MultisigProposeDtoV1.instructions[0]", outerUsesCompactLengths,
+    );
+    assert.equal(firstInstruction.offset, instructions.payload.length);
+    const wireId = readNoritoFieldPayload(
+      firstInstruction.payload, 0, "instruction.wire_id", outerUsesCompactLengths,
+    );
+    const wireIdValue = readNoritoFieldPayload(wireId.payload, 0, "instruction.wire_id.value", outerUsesCompactLengths);
+    assert.equal(wireIdValue.payload.toString("utf8"), "iroha.transfer");
+    const embedded = readNoritoFieldPayload(
+      firstInstruction.payload, wireId.offset, "instruction.payload", outerUsesCompactLengths,
+    );
+    const frame = readNoritoFieldPayload(embedded.payload, 0, "instruction.payload.frame", false);
+    assert.equal((noritoFramePayload(frame.payload, "instruction").flags & 0x02) !== 0, true);
   }
-  const hijiriFeeQuoteHash = readNoritoFieldPayload(
-    outer.payload,
-    offset,
-    "MultisigProposeDto.validation_fee_hijiri_fee_quote_hash",
-    outerUsesCompactLengths,
-  );
-  assert.equal(hijiriFeeQuoteHash.payload[0], 1);
-  const hijiriFeeQuoteHashValue = readNoritoFieldPayload(
-    hijiriFeeQuoteHash.payload,
-    1,
-    "MultisigProposeDto.validation_fee_hijiri_fee_quote_hash.value",
-    outerUsesCompactLengths,
-  );
-  const hijiriFeeQuoteHashString = readNoritoFieldPayload(
-    hijiriFeeQuoteHashValue.payload,
-    0,
-    "MultisigProposeDto.validation_fee_hijiri_fee_quote_hash.value.string",
-    outerUsesCompactLengths,
-  );
-  assert.equal(hijiriFeeQuoteHashString.payload.toString("utf8"), "cd".repeat(32));
-  offset = hijiriFeeQuoteHash.offset;
-  const instructions = readNoritoFieldPayload(
-    outer.payload,
-    offset,
-    "MultisigProposeDto.instructions",
-    outerUsesCompactLengths,
-  );
-  const count = readU64Length(instructions.payload, 0, "MultisigProposeDto.instructions.count");
-  assert.equal(count.length, 1);
-  const firstInstruction = readNoritoFieldPayload(
-    instructions.payload,
-    count.bytes,
-    "MultisigProposeDto.instructions[0]",
-    outerUsesCompactLengths,
-  );
-  assert.deepEqual(
-    firstInstruction.payload,
-    Buffer.from(nativeBinding.noritoEncodeInstructionBoxArchive(JSON.stringify(instruction), 753)),
-    "proposal embeds the canonical native instruction archive unchanged",
-  );
-  const wireId = readNoritoFieldPayload(
-    firstInstruction.payload,
-    0,
-    "MultisigProposeDto.instructions[0].wire_id",
-    outerUsesCompactLengths,
-  );
-  const wireIdValue = readNoritoFieldPayload(
-    wireId.payload,
-    0,
-    "MultisigProposeDto.instructions[0].wire_id.value",
-    outerUsesCompactLengths,
-  );
-  assert.equal(wireIdValue.payload.toString("utf8"), "iroha.transfer");
-  const embeddedFrameField = readNoritoFieldPayload(
-    firstInstruction.payload,
-    wireId.offset,
-    "MultisigProposeDto.instructions[0].payload",
-    outerUsesCompactLengths,
-  );
-  const embeddedFrame = readNoritoFieldPayload(
-    embeddedFrameField.payload,
-    0,
-    "MultisigProposeDto.instructions[0].payload.frame",
-    false,
-  );
-  const inner = noritoFramePayload(
-    embeddedFrame.payload,
-    "MultisigProposeDto.instructions[0].payload.frame",
-  );
-  assert.equal((inner.flags & 0x02) !== 0, true);
-  const feeInstructionIndex = readNoritoFieldPayload(
-    outer.payload,
-    instructions.offset,
-    "MultisigProposeDto.validation_fee_instruction_index",
-    outerUsesCompactLengths,
-  );
-  assert.equal(feeInstructionIndex.payload[0], 1);
-  const feeInstructionIndexValue = readNoritoFieldPayload(
-    feeInstructionIndex.payload,
-    1,
-    "MultisigProposeDto.validation_fee_instruction_index.value",
-    outerUsesCompactLengths,
-  );
-  const feeInstructionIndexString = readNoritoFieldPayload(
-    feeInstructionIndexValue.payload,
-    0,
-    "MultisigProposeDto.validation_fee_instruction_index.value.string",
-    outerUsesCompactLengths,
-  );
-  assert.equal(feeInstructionIndexString.payload.toString("utf8"), "1");
-  assert.equal(feeInstructionIndexString.offset, feeInstructionIndexValue.payload.length);
-  assert.equal(feeInstructionIndexValue.offset, feeInstructionIndex.payload.length);
-  const feeTransferEntryIndex = readNoritoFieldPayload(
-    outer.payload,
-    feeInstructionIndex.offset,
-    "MultisigProposeDto.validation_fee_transfer_entry_index",
-    outerUsesCompactLengths,
-  );
-  assert.equal(feeTransferEntryIndex.offset, outer.payload.length);
-  assert.equal(feeTransferEntryIndex.payload[0], 1);
-  const feeTransferEntryIndexValue = readNoritoFieldPayload(
-    feeTransferEntryIndex.payload,
-    1,
-    "MultisigProposeDto.validation_fee_transfer_entry_index.value",
-    outerUsesCompactLengths,
-  );
-  const feeTransferEntryIndexString = readNoritoFieldPayload(
-    feeTransferEntryIndexValue.payload,
-    0,
-    "MultisigProposeDto.validation_fee_transfer_entry_index.value.string",
-    outerUsesCompactLengths,
-  );
-  assert.equal(feeTransferEntryIndexString.payload.toString("utf8"), "2");
-  assert.equal(feeTransferEntryIndexString.offset, feeTransferEntryIndexValue.payload.length);
-  assert.equal(feeTransferEntryIndexValue.offset, feeTransferEntryIndex.payload.length);
 });
 
 test("native multisig DTO encoders reject inline private-key fields", () => {
@@ -1831,165 +1774,43 @@ test("native multisig DTO encoders reject inline private-key fields", () => {
       noritoEncodeMultisigProposeRequest({
         instructions: [],
         private_key: "secret",
-      }, 753),
+      }),
     /does not accept private-key fields/,
   );
   assert.throws(
     () =>
       noritoEncodeMultisigContractCallProposeRequest({
         privateKeyHex: "11".repeat(32),
-      }, 753),
+      }),
     /does not accept private-key fields/,
   );
   assert.throws(
     () =>
       noritoEncodeMultisigContractCallApproveRequest({
         private_key_bytes: [1],
-      }, 753),
+      }),
     /does not accept private-key fields/,
   );
 });
 
-test("contract-call propose Norito encoder requires alias and object payload", () => {
-  const request = {
-    multisig_account_alias: "treasury@north.test",
-    signer_account_id: MULTISIG_SIGNER_ID,
-    contract_alias: "apps_review::universal",
-    entrypoint: "execute",
-    payload: { probe: true },
-    fee_payment: authorityFeePayment(10_000),
-  };
-  assert.throws(
-    () => noritoEncodeMultisigContractCallProposeRequest({
-      ...request,
-      contract_alias: null,
-      contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
-    }, 753),
-    /exact contract_alias/,
-  );
-  assert.throws(
-    () => noritoEncodeMultisigContractCallProposeRequest({ ...request, payload: null }, 753),
-    /exact object payload/,
-  );
-});
-
-test("native multisig proposal DTO rejects malformed validation-fee metadata", () => {
-  const request = {
-    multisig_account_alias: "cbdc@hbl.sbp",
-    signer_account_id: MULTISIG_SIGNER_ID,
-    fee_payment: authorityFeePayment(),
-    instructions: [
-      {
-        Transfer: {
-          Asset: {
-            source: loadAssetIdFromFixture("mint_asset_quantity.json"),
-            object: "7",
-            destination: ACCOUNT_ID,
-          },
-        },
-      },
-    ],
-  };
-
-  for (const [fieldName, value] of Object.entries({
-    validationFeePolicyVersion: "7",
-    validationFeePolicyHash: "ab".repeat(32),
-    validationFeeHijiriFeeQuoteHash: "cd".repeat(32),
-    validationFeeInstructionIndex: "1",
-    validationFeeTransferEntryIndex: "2",
-  })) {
-    assert.throws(
-      () =>
-        noritoEncodeMultisigProposeRequest({
-          ...request,
-          [fieldName]: value,
-        }, 753),
-      /unsupported camelCase validation fee field/,
-    );
+baseTest("native multisig proposal V1 DTO rejects retired fee fields and assessment aliases", () => {
+  const request = { instructions: [] };
+  for (const fieldName of [
+    "validationFeeAssessment",
+    "validationFeePolicyVersion", "validationFeePolicyHash", "validationFeeHijiriFeeQuoteHash",
+    "validationFeeInstructionIndex", "validationFeeTransferEntryIndex",
+    "validation_fee_policy_version", "validation_fee_policy_hash", "validation_fee_hijiri_fee_quote_hash",
+    "validation_fee_instruction_index", "validation_fee_transfer_entry_index",
+  ]) {
+    assert.throws(() => noritoEncodeMultisigProposeRequest({ ...request, [fieldName]: "1" }),
+      /unsupported fee field/);
   }
-
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_hijiri_fee_quote_hash: "cd".repeat(32),
-      }, 753),
-    /requires validation fee policy metadata/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_instruction_index: "1",
-      }, 753),
-    /requires validation fee policy metadata/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_policy_version: "7",
-        validation_fee_policy_hash: "ab".repeat(32),
-        validation_fee_hijiri_fee_quote_hash: "not-a-hash",
-      }, 753),
-    /32-byte hex string/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_transfer_entry_index: "2",
-      }, 753),
-    /requires validation fee policy metadata/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_policy_version: "7",
-      }, 753),
-    /must be provided together/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_policy_version: "7",
-        validation_fee_policy_hash: "ab",
-      }, 753),
-    /32-byte hex string/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_policy_version: "7",
-        validation_fee_policy_hash: "ab".repeat(32),
-        validation_fee_transfer_entry_index: "2",
-      }, 753),
-    /requires validation_fee_instruction_index/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_policy_version: "7",
-        validation_fee_policy_hash: "ab".repeat(32),
-        validation_fee_instruction_index: "-1",
-      }, 753),
-    /must be a bigint, integer number, or decimal string/,
-  );
-  assert.throws(
-    () =>
-      noritoEncodeMultisigProposeRequest({
-        ...request,
-        validation_fee_policy_version: "7",
-        validation_fee_policy_hash: "ab".repeat(32),
-        validation_fee_instruction_index: "1",
-        validation_fee_transfer_entry_index: "-2",
-      }, 753),
-    /must be a bigint, integer number, or decimal string/,
-  );
+  assert.throws(() => noritoEncodeMultisigProposeRequest({
+    ...request, validation_fee_assessment: null, validationFeeAssessment: null,
+  }), /unsupported fee field/);
+  assert.throws(() => noritoEncodeMultisigProposeRequest({
+    ...request, validation_fee_assessment: undefined,
+  }), /typed assessment or null/);
 });
 
 test("native multisig proposal DTO preserves native instruction frames without JS schema entries", () => {
@@ -2006,7 +1827,7 @@ test("native multisig proposal DTO preserves native instruction frames without J
     ],
   };
 
-  const body = Buffer.from(noritoEncodeMultisigProposeRequest(request, 753));
+  const body = Buffer.from(noritoEncodeMultisigProposeRequest(request));
   assert.ok(body.length > 32);
 });
 
@@ -2032,7 +1853,7 @@ baseTest("native multisig DTO encoders reject noncanonical signature_b64 text", 
               },
             },
           ],
-        }, 753),
+        }),
       /exact standard-base64/,
     );
     assert.throws(
@@ -2041,11 +1862,11 @@ baseTest("native multisig DTO encoders reject noncanonical signature_b64 text", 
           multisig_account_alias: "cbdc@hbl.sbp",
           signer_account_id: MULTISIG_SIGNER_ID,
           signature_b64,
-          contract_alias: "apps_review::universal",
+          contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
           entrypoint: "execute",
           payload: { probe: true },
           fee_payment: authorityFeePayment(10_000),
-        }, 753),
+        }),
       /exact standard-base64/,
     );
     assert.throws(
@@ -2056,55 +1877,25 @@ baseTest("native multisig DTO encoders reject noncanonical signature_b64 text", 
           signature_b64,
           instructions_hash: "aa".repeat(32),
           fee_payment: authorityFeePayment(),
-        }, 753),
+        }),
       /exact standard-base64/,
     );
   }
 });
 
-baseTest("canonical instruction decoding requires the native binding", () => {
+baseTest("noritoDecodeInstruction decodes supported canonical bytes without native binding", () => {
   const bytes = loadInstructionBytes("mint_asset_quantity.json");
-  assert.throws(() => UNAVAILABLE_NORITO_API.noritoDecodeInstruction(bytes, 753), /Native binding required/u);
-  assert.ok(boundNoritoDecodeInstruction(bytes, 753)?.Mint?.Asset);
+  const decoded = withMissingNativeBinding(() => pureNoritoDecodeInstruction(bytes));
+  assert.ok(decoded?.Mint?.Asset);
 });
 
-baseTest("pre-encoded instructions require native canonical validation", () => {
-  const payload = loadInstructionBytes("mint_asset_quantity.json");
-  for (const input of [payload, payload.toString("base64"), `0x${payload.toString("hex")}`]) {
-    assert.throws(() => UNAVAILABLE_NORITO_API.noritoEncodeInstruction(input, 753), /Native binding required/u);
-    assert.deepEqual(boundNoritoEncodeInstruction(input, 753), payload);
-  }
-  for (const input of [Buffer.from([1, 2, 3, 4]), "AQIDBA==", "0x01020304"]) {
-    assert.throws(() => boundNoritoEncodeInstruction(input, 753));
-  }
-});
-
-baseTest("pre-encoded instruction representations are exact and unambiguous", () => {
-  const payload = loadInstructionBytes("mint_asset_quantity.json");
-  const hex = `0x${payload.toString("hex")}`;
-  const base64 = payload.toString("base64");
-  // The old base64-first dispatch accepted this hex text as base64 and then
-  // rejected its bytes even though it carries a valid native instruction frame.
-  assert.equal(Buffer.from(hex, "base64").toString("base64"), hex);
-  assert.deepEqual(boundNoritoEncodeInstruction(hex, 753), payload);
-  assert.deepEqual(boundNoritoEncodeInstruction(base64, 753), payload);
-  assert.match(base64, /=+$/u);
-  for (const input of [
-    ` ${hex}`, `${hex} `, `${hex}\n`,
-    `0x${payload.toString("hex").toUpperCase()}`,
-    `0X${payload.toString("hex")}`, hex.slice(0, -1), "0x",
-    payload.toString("hex"),
-    ` ${base64}`, `${base64} `, `${base64}\n`,
-    `${base64.slice(0, 4)}\n${base64.slice(4)}`,
-    base64.replace(/=+$/u, ""), `${base64}=`,
-  ]) {
-    assert.throws(() => boundNoritoEncodeInstruction(input, 753), undefined, input);
-  }
-  for (const frame of [payload.subarray(0, -1), Buffer.concat([payload, Buffer.from([0])])]) {
-    for (const input of [frame.toString("base64"), `0x${frame.toString("hex")}`]) {
-      assert.throws(() => boundNoritoEncodeInstruction(input, 753));
-    }
-  }
+baseTest("noritoEncodeInstruction passes pre-encoded payloads through without native binding", () => {
+  const payload = Buffer.from([1, 2, 3, 4]);
+  withMissingNativeBinding(() => {
+    assert.strictEqual(pureNoritoEncodeInstruction(payload), payload);
+    assert.deepEqual(pureNoritoEncodeInstruction(payload.toString("base64")), payload);
+    assert.deepEqual(pureNoritoEncodeInstruction(`0x${payload.toString("hex")}`), payload);
+  });
 });
 
 test("norito encode/decode supports ExecuteTrigger instructions", () => {
@@ -2117,14 +1908,14 @@ test("norito encode/decode supports ExecuteTrigger instructions", () => {
       },
     },
   };
-  const encoded = noritoEncodeInstruction(instruction, 753);
-  const decoded = noritoDecodeInstruction(encoded, 753);
+  const encoded = noritoEncodeInstruction(instruction);
+  const decoded = noritoDecodeInstruction(encoded);
   assert.deepEqual(decoded, instruction);
 });
 
 test("noritoDecodeInstruction keeps canonical asset-holding ids without @domain rewrites", () => {
   const bytes = loadInstructionBytes("mint_asset_quantity.json");
-  const decoded = noritoDecodeInstruction(bytes, 753);
+  const decoded = noritoDecodeInstruction(bytes);
   const assetId = decoded?.Mint?.Asset?.destination;
   assert.equal(typeof assetId, "string");
   assert.equal(assetId.includes("#"), true);
@@ -2133,7 +1924,7 @@ test("noritoDecodeInstruction keeps canonical asset-holding ids without @domain 
 
 test("noritoDecodeInstruction preserves nested asset-holding identifiers", () => {
   const bytes = loadInstructionBytes("burn_asset_quantity.json");
-  const decoded = noritoDecodeInstruction(bytes, 753);
+  const decoded = noritoDecodeInstruction(bytes);
   const assetId = decoded?.Burn?.Asset?.destination;
   assert.equal(typeof assetId, "string");
   assert.equal(assetId.includes("#"), true);
@@ -2141,8 +1932,8 @@ test("noritoDecodeInstruction preserves nested asset-holding identifiers", () =>
 });
 
 test("noritoDecodeInstruction can return raw JSON string", () => {
-  const encoded = noritoEncodeInstruction(REGISTER_DOMAIN, 753);
-  const json = noritoDecodeInstruction(encoded, 753, { parseJson: false });
+  const encoded = noritoEncodeInstruction(REGISTER_DOMAIN);
+  const json = noritoDecodeInstruction(encoded, { parseJson: false });
   assert.equal(typeof json, "string");
   const parsed = JSON.parse(json);
   assert.deepEqual(parsed, REGISTER_DOMAIN);
@@ -2150,10 +1941,10 @@ test("noritoDecodeInstruction can return raw JSON string", () => {
 
 test("burn asset fixture matches canonical Norito bytes", () => {
   const bytes = loadInstructionBytes("burn_asset_quantity.json");
-  const instruction = noritoDecodeInstruction(bytes, 753);
+  const instruction = noritoDecodeInstruction(bytes);
   const expectedHex = bytes.toString("hex");
   assert.equal(typeof expectedHex, "string");
-  const encoded = noritoEncodeInstruction(instruction, 753);
+  const encoded = noritoEncodeInstruction(instruction);
   assert.ok(Buffer.isBuffer(encoded));
   const encodedHex = encoded.toString("hex");
   assert.equal(encodedHex, expectedHex);
@@ -2161,10 +1952,10 @@ test("burn asset fixture matches canonical Norito bytes", () => {
 
 test("burn asset fractional fixture matches canonical Norito bytes", () => {
   const bytes = loadInstructionBytes("burn_asset_fractional.json");
-  const instruction = noritoDecodeInstruction(bytes, 753);
+  const instruction = noritoDecodeInstruction(bytes);
   const expectedHex = bytes.toString("hex");
   assert.equal(typeof expectedHex, "string");
-  const encoded = noritoEncodeInstruction(instruction, 753);
+  const encoded = noritoEncodeInstruction(instruction);
   assert.ok(Buffer.isBuffer(encoded));
   const encodedHex = encoded.toString("hex");
   assert.equal(encodedHex, expectedHex);
@@ -2172,10 +1963,10 @@ test("burn asset fractional fixture matches canonical Norito bytes", () => {
 
 test("mint asset fixture matches canonical Norito bytes", () => {
   const bytes = loadInstructionBytes("mint_asset_quantity.json");
-  const instruction = noritoDecodeInstruction(bytes, 753);
+  const instruction = noritoDecodeInstruction(bytes);
   const expectedHex = bytes.toString("hex");
   assert.equal(typeof expectedHex, "string");
-  const encoded = noritoEncodeInstruction(instruction, 753);
+  const encoded = noritoEncodeInstruction(instruction);
   assert.ok(Buffer.isBuffer(encoded));
   const encodedHex = encoded.toString("hex");
   assert.equal(encodedHex, expectedHex);
@@ -2183,20 +1974,28 @@ test("mint asset fixture matches canonical Norito bytes", () => {
 
 test("burn trigger fixture matches canonical Norito bytes", () => {
   const bytes = loadInstructionBytes("burn_trigger_repetitions.json");
-  const instruction = noritoDecodeInstruction(bytes, 753);
+  const instruction = noritoDecodeInstruction(bytes);
   const expectedHex = bytes.toString("hex");
   assert.equal(typeof expectedHex, "string");
-  const encoded = noritoEncodeInstruction(instruction, 753);
+  const encoded = noritoEncodeInstruction(instruction);
   assert.ok(Buffer.isBuffer(encoded));
   const encodedHex = encoded.toString("hex");
   assert.equal(encodedHex, expectedHex);
 });
 
-baseTest("instruction encoding never substitutes a codec when native execution is unavailable", () => {
-  for (const instruction of [REGISTER_DOMAIN, { Log: { level: "INFO", message: "native codec required" } }]) {
-    assert.throws(() => UNAVAILABLE_NORITO_API.noritoEncodeInstruction(instruction, 753), /Native binding required/u);
-    assert.throws(() => UNAVAILABLE_NORITO_API.noritoEncodeInstructionBoxArchive(instruction, 753), /Native binding required/u);
-  }
+baseTest("noritoEncodeInstruction requires native binding for unsupported instruction JSON", () => {
+  const instruction = {
+    Log: {
+      level: "INFO",
+      message: "unsupported by the pure JS fallback",
+    },
+  };
+  withMissingNativeBinding(() => {
+    assert.throws(
+      () => pureNoritoEncodeInstruction(instruction),
+      /Native binding required/,
+    );
+  });
 });
 
 baseTest("noritoEncodeInstruction propagates native schema rejection exactly", () => {
@@ -2214,7 +2013,7 @@ baseTest("noritoEncodeInstruction propagates native schema rejection exactly", (
     () =>
       api.noritoEncodeInstruction({
         Log: { level: "INFO", message: "must not be re-encoded" },
-      }, 753),
+      }),
     (error) => error === nativeError,
   );
   assert.equal(calls, 1);

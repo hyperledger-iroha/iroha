@@ -23,43 +23,131 @@ const _: () = assert!(norito::core::default_encode_flags() == V1_FLAGS);
 const BORROWED_CONTAINER_DEPTH: usize = 3;
 
 pub(super) fn decode_staged(bytes: &[u8]) -> Result<StagedKagemushaFinalitySidecarV1, Error> {
-    decode_sidecar(bytes, |fields| {
-        Ok(StagedKagemushaFinalitySidecarV1 {
-            version: fields.version()?,
-            height: fields.decode()?,
-            block_hash: fields.decode()?,
-            ordinary_writes_root: fields.decode()?,
-            post_state_root: fields.decode()?,
-            lane_consensus_contexts_witness: fields.decode()?,
-            validation_fee_policy_witness: fields.decode()?,
-            parliament_timed_ovn_casting_witness: fields.decode()?,
-            parliament_timed_ovn_casting_bindings: fields.bindings()?,
-            kagemusha_reserve_receipts: fields.decode()?,
-        })
+    let (
+        version,
+        height,
+        block_hash,
+        ordinary_writes_root,
+        post_state_root,
+        lane_consensus_contexts_witness,
+        validation_fee_policy_witness,
+        fee_bytes,
+        parliament_timed_ovn_casting_witness,
+        parliament_timed_ovn_casting_bindings,
+        kagemusha_reserve_receipts,
+    ) = decode_sidecar(bytes, |fields| {
+        Ok((
+            fields.version()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.take()?,
+            fields.decode()?,
+            fields.bindings()?,
+            fields.decode()?,
+        ))
+    })?;
+    let fee_evidence = decode_fee_evidence(fee_bytes)?;
+    Ok(StagedKagemushaFinalitySidecarV1 {
+        version,
+        height,
+        block_hash,
+        ordinary_writes_root,
+        post_state_root,
+        lane_consensus_contexts_witness,
+        validation_fee_policy_witness,
+        fee_evidence,
+        parliament_timed_ovn_casting_witness,
+        parliament_timed_ovn_casting_bindings,
+        kagemusha_reserve_receipts,
     })
 }
 
 pub(super) fn decode_finalized(bytes: &[u8]) -> Result<KagemushaFinalitySidecarV1, Error> {
-    decode_sidecar(bytes, |fields| {
-        Ok(KagemushaFinalitySidecarV1 {
-            version: fields.version()?,
-            height: fields.decode()?,
-            block_hash: fields.decode()?,
-            ordinary_writes_root: fields.decode()?,
-            post_state_root: fields.decode()?,
-            finality_artifact_hash: fields.decode()?,
-            lane_consensus_contexts_witness: fields.decode()?,
-            validation_fee_policy_witness: fields.decode()?,
-            parliament_timed_ovn_casting_witness: fields.decode()?,
-            parliament_timed_ovn_casting_bindings: fields.bindings()?,
-            kagemusha_reserve_receipts: fields.decode()?,
-        })
+    let (
+        version,
+        height,
+        block_hash,
+        ordinary_writes_root,
+        post_state_root,
+        finality_artifact_hash,
+        lane_consensus_contexts_witness,
+        validation_fee_policy_witness,
+        fee_bytes,
+        parliament_timed_ovn_casting_witness,
+        parliament_timed_ovn_casting_bindings,
+        kagemusha_reserve_receipts,
+    ) = decode_sidecar(bytes, |fields| {
+        Ok((
+            fields.version()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.decode()?,
+            fields.take()?,
+            fields.decode()?,
+            fields.bindings()?,
+            fields.decode()?,
+        ))
+    })?;
+    let fee_evidence = decode_fee_evidence(fee_bytes)?;
+    Ok(KagemushaFinalitySidecarV1 {
+        version,
+        height,
+        block_hash,
+        ordinary_writes_root,
+        post_state_root,
+        finality_artifact_hash,
+        lane_consensus_contexts_witness,
+        validation_fee_policy_witness,
+        fee_evidence,
+        parliament_timed_ovn_casting_witness,
+        parliament_timed_ovn_casting_bindings,
+        kagemusha_reserve_receipts,
     })
 }
 
-fn decode_sidecar<T>(
+/// The new fee corpus has an independent bounded field budget; it cannot relax
+/// the preexisting casting/receipt decoder. No enclosing caller budget is reset.
+fn decode_fee_evidence(
     bytes: &[u8],
-    decode: impl FnOnce(&mut Fields<'_>) -> Result<T, Error>,
+) -> Result<iroha_data_model::fee_evidence::FeeEvidenceBlockProofV1, Error> {
+    use iroha_data_model::fee_evidence::{
+        FeeEvidenceBlockProofV1, MAX_FEE_EVIDENCE_BLOCK_BYTES_V1, MAX_FEE_EVIDENCE_RECORDS_V1,
+    };
+    if bytes.len() > MAX_FEE_EVIDENCE_BLOCK_BYTES_V1 {
+        return Err(Error::FieldLengthExceeded {
+            length: bytes.len() as u64,
+            limit: MAX_FEE_EVIDENCE_BLOCK_BYTES_V1 as u64,
+        });
+    }
+    let limits = norito::DecodeLimits::new(
+        MAX_FEE_EVIDENCE_RECORDS_V1 as usize,
+        MAX_FEE_EVIDENCE_BLOCK_BYTES_V1,
+        1_000_000,
+        64 * 1024 * 1024,
+        32,
+    );
+    let _flags = norito::core::DecodeFlagsGuard::enter(V1_FLAGS);
+    let _payload = norito::core::PayloadCtxGuard::enter_with_flags(bytes, V1_FLAGS);
+    norito::with_decode_limits(limits, || {
+        let (value, used) = norito::core::decode_field_canonical::<FeeEvidenceBlockProofV1>(bytes)?;
+        if used != bytes.len() {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(value)
+    })
+}
+
+fn decode_sidecar<'a, T>(
+    bytes: &'a [u8],
+    decode: impl FnOnce(&mut Fields<'a>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if bytes.len() > MAX_KAGEMUSHA_FINALITY_SIDECAR_BYTES {
         return Err(Error::FieldLengthExceeded {

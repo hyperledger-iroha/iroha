@@ -229,6 +229,8 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                     .map_err(|reason| (reason, Some(step)))
             }
         };
+        let execution = execution
+            .and_then(|()| crate::retail_fee::finalize(tx).map_err(|reason| (reason, None)));
         if tx.tx_call_hash != Some(call)
             || tx.current_tx_hash.is_some()
             || tx.current_entrypoint_index.is_some()

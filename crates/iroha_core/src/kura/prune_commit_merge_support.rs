@@ -813,6 +813,8 @@ pub struct KagemushaFinalitySidecarV1 {
     pub(crate) lane_consensus_contexts_witness: crate::state::LaneConsensusContextsWitnessV1,
     /// Fixed-key sparse-SMT proof and exact encoded validation-fee commitment.
     pub validation_fee_policy_witness: ValidationFeePolicyWitnessProofV1,
+    /// Complete immutable native receipts, allocations, claims and custody snapshot.
+    pub fee_evidence: iroha_data_model::fee_evidence::FeeEvidenceBlockProofV1,
     /// Fixed-key sparse-SMT proof and exact encoded Parliament casting commitment.
     pub parliament_timed_ovn_casting_witness: ParliamentTimedOvnCastingWitnessProofV1,
     /// Exact bounded compact leaves needed to build historical membership proofs.
@@ -835,6 +837,7 @@ struct StagedKagemushaFinalitySidecarV1 {
     post_state_root: Hash,
     lane_consensus_contexts_witness: crate::state::LaneConsensusContextsWitnessV1,
     validation_fee_policy_witness: ValidationFeePolicyWitnessProofV1,
+    fee_evidence: iroha_data_model::fee_evidence::FeeEvidenceBlockProofV1,
     parliament_timed_ovn_casting_witness: ParliamentTimedOvnCastingWitnessProofV1,
     parliament_timed_ovn_casting_bindings: Vec<ParliamentTimedOvnCastingContextBindingV1>,
     kagemusha_reserve_receipts: Vec<KagemushaReserveReceiptWitnessV1>,

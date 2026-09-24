@@ -2483,6 +2483,13 @@ pub mod account {
         executor: &mut V,
         isi: &SetKeyValue<Account>,
     ) {
+        // Native enrollment validates the issuer's exact registration domain and
+        // protected wallet identity. Ordinary metadata ownership cannot grant it.
+        if isi.key().as_ref()
+            == iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY
+        {
+            execute!(executor, isi);
+        }
         if isi.key().as_ref() == iroha_data_model::asset::ASSET_TRANSFER_CONTROL_METADATA_KEY {
             deny!(
                 executor,

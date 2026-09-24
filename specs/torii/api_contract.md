@@ -4,11 +4,9 @@ Torii publishes one application API under `/v1`. Because this is the first
 release, clients do not negotiate minor protocol versions and the server does
 not carry compatibility routes or DTOs for earlier pre-release designs.
 
-The former `x-iroha-api-version` request header and the API-version response
-headers are not part of the contract. Torii ignores unknown request headers in
-the usual HTTP manner. `/v1/api/versions` is unmounted, and proof endpoints are
-available according to their authentication and rate-limit policies without a
-separate minimum-version gate.
+Torii ignores unknown request headers in the usual HTTP manner. Proof
+endpoints are available according to their authentication and rate-limit
+policies under the single `/v1` contract.
 
 `GET /v1/api/version` remains a node-information endpoint. It reports the
 active block-header/genesis version; it does not select an HTTP API variant.

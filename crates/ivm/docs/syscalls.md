@@ -29,6 +29,12 @@ ABI policy
   and runtime upgrades must keep `abi_version = 1` without expanding the syscall or pointer‑ABI
   surface. Tightening the unreleased V1 descriptor changes its hash, not its version; artifacts with
   any older V1 hash fail closed at admission.
+- The typed `AssetDefinitionView` returned by Core queries includes `numeric_scale: Option<int>`
+  after `total_quantity` and before `metadata`. A present scale is the native definition's maximum
+  fractional decimal places; `None` means the unconstrained numeric domain. The seven-field
+  layout and nested option are committed by the V1 ABI descriptor. Contracts use this authenticated
+  definition to round transfers to actual asset units. This changes the first-release ABI hash
+  without introducing a syscall or an alternative ABI; affected contracts must be rebuilt.
 
 Admission/host guardrails
 - Admission enforces manifest `code_hash`/`abi_hash` equality for both inline metadata manifests and

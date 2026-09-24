@@ -445,23 +445,6 @@ include a positive gas bound in the intent.
 The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
 rejected. A sponsor rejection never falls back to charging the authority.
 
-For a live aggregate Hijiri adjustment, use the separate native-Norito route:
-
-```kotlin
-val request = ValidationFeeHijiriQuoteRequestV1(accountId, qualifyingTransferCount)
-val quote = transport.postValidationFeeHijiriQuote(request, canonicalAuth).join()
-```
-
-This operation requires `libconnect_norito_bridge` ABI 23 and an HTTPS Torii
-base URL. It signs the exact bounded Norito request with `Cache-Control: no-store`,
-requires a private, non-stored, uncompressed `application/x-norito` response,
-and exposes the typed projection only after native canonical decode,
-arithmetic/hash validation, and exact request binding. `canonicalAuth` may be
-the quoted account or a direct signatory of that multisig account; Torii checks
-the live relationship. The returned assurance explicitly describes an
-authenticated live evaluation, not an independently witness-verified proof;
-admission-bound policy and Hijiri hashes detect a quote that became stale.
-
 ### Atomic mixed executable batches
 
 Use `Executable.batchBuilder()` when one transaction must interleave native

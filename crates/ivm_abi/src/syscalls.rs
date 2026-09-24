@@ -1912,6 +1912,10 @@ fn core_query_projection_surface_v1() -> Vec<AbiCoreQueryProjectionSurface> {
                     ty: "Quantity",
                 },
                 AbiNamedTypeSurface {
+                    name: "numeric_scale",
+                    ty: "Option<int>",
+                },
+                AbiNamedTypeSurface {
                     name: "metadata",
                     ty: "Json",
                 },
@@ -4593,6 +4597,7 @@ mod tests {
                         ("description", "Option<String>"),
                         ("owned_by", "AccountId"),
                         ("total_quantity", "Quantity"),
+                        ("numeric_scale", "Option<int>"),
                         ("metadata", "Json"),
                     ]
                 ),

@@ -345,3 +345,12 @@ with those superseded Java suites. Remaining duplicate Java implementation
 retirement still requires its other consumers to migrate. This ownership change
 does not complete candidate-specific JVM/Android execution, device qualification,
 SDK package provenance, or the full SCCP production release gate.
+## Retail monthly fee policy and assessments
+
+Kotlin owns monthly fee proposal validation, the native assessment codec bridge,
+and the signed multisig proposal request. The retired evaluated Hijiri quote
+models and routes, fixed fee proposal schemas, and positional multisig fee
+coordinates have been removed from the Java SDK. Java consumers call the
+Kotlin `org.hyperledger.iroha.sdk.client.MultisigProposeRequest` and
+`org.hyperledger.iroha.sdk.validationfee.RetailFeeAssessmentBridge` directly.
+No Java proposal facade, compatibility alias, or second fee codec is retained.

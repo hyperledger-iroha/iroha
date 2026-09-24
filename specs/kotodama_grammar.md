@@ -744,6 +744,7 @@ AssetDefinitionView {
     Option<string> description,
     AccountId owned_by,
     quantity total_quantity,
+    Option<int> numeric_scale,
     Json metadata,
 }
 DomainView {

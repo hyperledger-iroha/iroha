@@ -37,6 +37,10 @@ pub enum ExecutionWitnessKeyTagV1 {
     KagemushaReserveReceipt = 0xD6,
     /// Fixed ordinary FASTPQ source-statement manifest, derived by validator execution.
     FastpqOrdinarySourceStatements = 0xD7,
+    /// Fixed native fee receipts/reward root and count.
+    FeeEvidenceSnapshot = 0xD8,
+    /// Canonical fee evidence records carried by ordinary execution.
+    FeeEvidenceRecord = 0xD9,
 }
 
 const fn tagged_fixed_key<const N: usize>(
@@ -143,3 +147,11 @@ mod tests {
         }
     }
 }
+
+/// Fixed per-block native fee accounting snapshot key.
+pub const FEE_EVIDENCE_WITNESS_KEY_V1: &[u8] = &tagged_fixed_key(
+    ExecutionWitnessKeyTagV1::FeeEvidenceSnapshot,
+    *b"\0iroha:fee-evidence:root:v1",
+);
+/// Reserved family for native fee record bytes in an execution witness.
+pub const FEE_EVIDENCE_RECORD_TAG_V1: u8 = ExecutionWitnessKeyTagV1::FeeEvidenceRecord as u8;
