@@ -25745,6 +25745,224 @@
         ],
         "type": "object"
       },
+      "NativeAmxApplicationManifestLeafV1": {
+        "additionalProperties": false,
+        "description": "One canonical Native AMX participant route, dataspace, carrier and ordered transaction/result membership committed by the global execution QC.",
+        "properties": {
+          "application_block_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "application_block_height": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "dataspace_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "descriptor_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "executed_block_wire_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "lane_id": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lane_incarnation": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/NativeAmxApplicationManifestMemberV1"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          },
+          "participant_height": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "participant_view": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "predecessor_descriptor_hash": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "predecessor_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "previous_native_settlement_hash": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposal_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "settlement_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "version": {
+            "enum": [
+              1
+            ],
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "application_block_hash",
+          "application_block_height",
+          "dataspace_id",
+          "descriptor_hash",
+          "executed_block_wire_hash",
+          "lane_id",
+          "lane_incarnation",
+          "members",
+          "participant_height",
+          "participant_view",
+          "predecessor_descriptor_hash",
+          "predecessor_height",
+          "previous_native_settlement_hash",
+          "proposal_hash",
+          "settlement_hash",
+          "version"
+        ],
+        "type": "object"
+      },
+      "NativeAmxApplicationManifestMemberV1": {
+        "additionalProperties": false,
+        "description": "One canonical source transaction/result pair in a Native AMX participant route.",
+        "properties": {
+          "entrypoint_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "entrypoint_index": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "source_id": {
+            "description": "Canonical 32-byte source identity as uppercase hexadecimal.",
+            "pattern": "^[0-9A-F]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entrypoint_index",
+          "source_id",
+          "entrypoint_hash",
+          "result_hash"
+        ],
+        "type": "object"
+      },
+      "NativeAmxApplicationManifestProofV1": {
+        "additionalProperties": false,
+        "description": "Canonical Iroha application-Merkle path for a Native AMX participant leaf. A null sibling denotes the canonical ragged right edge.",
+        "properties": {
+          "audit_path": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Hash"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "leaf_index": {
+            "format": "uint32",
+            "maximum": 1023,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "leaf_index",
+          "audit_path"
+        ],
+        "type": "object"
+      },
+      "NativeAmxApplicationManifestWitnessV1": {
+        "additionalProperties": false,
+        "description": "Canonical typed Native AMX participant leaf and Merkle path for exactly one committed transaction and result. The client verifies the leaf against an independently authenticated global protocol-4 execution commitment and checks its expected dataspace.",
+        "properties": {
+          "block_height": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "entrypoint_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "finality_artifact_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "leaf": {
+            "$ref": "#/components/schemas/NativeAmxApplicationManifestLeafV1"
+          },
+          "leaf_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "manifest_leaf_count": {
+            "maximum": 1024,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "manifest_root": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/NativeAmxApplicationManifestProofV1"
+          },
+          "result_hash": {
+            "$ref": "#/components/schemas/Hash"
+          }
+        },
+        "required": [
+          "block_height",
+          "entrypoint_hash",
+          "finality_artifact_hash",
+          "leaf",
+          "leaf_index",
+          "manifest_leaf_count",
+          "manifest_root",
+          "proof",
+          "result_hash"
+        ],
+        "type": "object"
+      },
       "NativeAmxAttestationBody": {
         "additionalProperties": false,
         "properties": {
@@ -26374,6 +26592,128 @@
           "lane_block_view",
           "coordinator_proposal_hash",
           "legs"
+        ],
+        "type": "object"
+      },
+      "NativeAmxScopedNetworkOutputV1": {
+        "additionalProperties": false,
+        "description": "Full typed Network output for the exact requested input; no signed entrypoint payload is included.",
+        "properties": {
+          "detail": {
+            "additionalProperties": false,
+            "properties": {
+              "completions": {
+                "items": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "array"
+              },
+              "input_index": {
+                "format": "uint32",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "result": {
+                "$ref": "#/components/schemas/JsonValue"
+              }
+            },
+            "required": [
+              "input_index",
+              "result",
+              "completions"
+            ],
+            "type": "object"
+          },
+          "kind": {
+            "const": "network",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "NativeAmxScopedTransactionEvidenceV1": {
+        "additionalProperties": false,
+        "description": "One scoped, authenticated transaction inclusion and Native AMX dataspace witness. The signed input body stays with the caller.",
+        "properties": {
+          "inclusion": {
+            "$ref": "#/components/schemas/NativeAmxScopedTransactionInclusionV1"
+          },
+          "witness": {
+            "$ref": "#/components/schemas/NativeAmxApplicationManifestWitnessV1"
+          }
+        },
+        "required": [
+          "inclusion",
+          "witness"
+        ],
+        "type": "object"
+      },
+      "NativeAmxScopedTransactionInclusionV1": {
+        "additionalProperties": false,
+        "description": "Selective exact input/output inclusion without the signed transaction payload. The client supplies and verifies its own signed transaction.",
+        "properties": {
+          "block_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "entrypoint_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "entrypoint_proof": {
+            "$ref": "#/components/schemas/NativeAmxScopedTransactionProofV1"
+          },
+          "output": {
+            "$ref": "#/components/schemas/NativeAmxScopedNetworkOutputV1"
+          },
+          "output_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "output_proof": {
+            "$ref": "#/components/schemas/NativeAmxScopedTransactionProofV1"
+          }
+        },
+        "required": [
+          "block_hash",
+          "entrypoint_hash",
+          "entrypoint_proof",
+          "output_hash",
+          "output_proof",
+          "output"
+        ],
+        "type": "object"
+      },
+      "NativeAmxScopedTransactionProofV1": {
+        "additionalProperties": false,
+        "description": "Exact canonical input or typed-output Merkle path under an independently authenticated execution commitment.",
+        "properties": {
+          "audit_path": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Hash"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "leaf_index": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "leaf_index",
+          "audit_path"
         ],
         "type": "object"
       },
@@ -85744,6 +86084,112 @@
           "stableRouteId": "pipeline.transaction.submit"
         },
         "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/pipeline/transactions/amx-manifest-witness/{dataspace_id}": {
+      "post": {
+        "description": "Submit a canonical one-shot SignedQuery containing FindTransactions with exactly one entrypoint_hash equality predicate and default selector/parameters. Torii verifies the exact NetworkId, freshness, signature, nonce and committed carrier. The signed account must be involved in the requested transaction or hold a current CanReadRestrictedDataspace grant for the selected dataspace; CanReadAllLedgerData alone is insufficient. Every sibling member hash in the Native AMX route leaf requires independent involvement or that same exact dataspace grant. A grant-only signer receives the full typed output only when the canonical source receipt coordinator and every Native leg remain inside the selected dataspace; cross-dataspace and merge-only sources fail closed for that signer. Missing and unauthorized targets have the same unavailable response. The response omits the signed entrypoint body and returns selective input/output inclusion plus a route witness. Clients must supply their own signed transaction and verify the global protocol-4 CommitQC, both exact transaction/output inclusion paths, and this manifest path against an independently pinned finality context.",
+        "parameters": [
+          {
+            "description": "Exact numeric dataspace whose QC-authenticated participant leaf is requested. The signed query authorizes the transaction; this selector grants no read permission.",
+            "in": "path",
+            "name": "dataspace_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionedSignedQueryJson"
+              }
+            },
+            "application/x-norito": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeAmxScopedTransactionEvidenceV1"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeAmxScopedTransactionEvidenceV1"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Bad request"
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Requested content type is not acceptable; supported: application/json, application/x-norito."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported request content type."
+          }
+        },
+        "summary": "Fetch an authorized Native AMX dataspace manifest witness.",
+        "tags": [
+          "Transactions"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_signed_body",
+          "schemaVersion": 1,
+          "stableRouteId": "pipeline.transaction_amx_manifest_witness"
+        },
+        "x-iroha-tool-effect": "read"
       }
     },
     "/v1/pipeline/transactions/batch": {

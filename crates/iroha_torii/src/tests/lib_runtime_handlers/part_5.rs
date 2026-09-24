@@ -3109,6 +3109,285 @@ async fn transaction_details_allows_operator_and_rejects_wrong_network_and_repla
     };
     assert!(format!("{error:?}").contains("different network genesis"));
 }
+
+#[tokio::test]
+async fn native_amx_manifest_witness_rejects_global_operator_and_absent_native_route() {
+    let sender_key = checked_torii_test_ed25519_keypair(0x24, "Native witness sender");
+    let operator_key = checked_torii_test_ed25519_keypair(0x37, "Native witness operator");
+    let sender = AccountId::new(sender_key.public_key().clone());
+    let operator = AccountId::new(operator_key.public_key().clone());
+    let app = mk_app_state_for_tests_with_world(transaction_details_test_world(&[
+        sender,
+        operator.clone(),
+    ]));
+    let (block, entrypoint_hash) = make_signed_block(1, None);
+    store_and_index_transaction_details_block(&app, block, entrypoint_hash);
+    grant_account_permission_for_test(&app, &operator, CanReadAllLedgerData.into());
+    for (path, selector) in [
+        ("/v1/pipeline/transactions/amx-manifest-witness/0", "0"),
+        ("/v1/pipeline/transactions/amx-manifest-witness/03", "03"),
+        ("/v1/pipeline/transactions/amx-manifest-witness/%33", "3"),
+    ] {
+        let error = super::handler_pipeline_transaction_amx_manifest_witness(
+            State(app.clone()),
+            path.parse().unwrap(),
+            HeaderMap::new(),
+            crate::loopback_connect_info(),
+            None,
+            axum::extract::Path(selector.to_owned()),
+            versioned_query_for_test(signed_transaction_details_query(
+                &sender_key,
+                entrypoint_hash,
+            )),
+        )
+        .await
+        .expect_err("noncanonical or universal dataspace selector must fail closed");
+        assert!(format!("{error:?}").contains("canonical restricted dataspace selector"));
+    }
+    let error = super::handler_pipeline_transaction_amx_manifest_witness(
+        State(app.clone()),
+        "/v1/pipeline/transactions/amx-manifest-witness/3"
+            .parse()
+            .unwrap(),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+        None,
+        axum::extract::Path("3".to_owned()),
+        versioned_query_for_test(signed_transaction_details_query(
+            &operator_key,
+            entrypoint_hash,
+        )),
+    )
+    .await
+    .expect_err("global operator may not read a witness without transaction involvement");
+    assert!(format!("{error:?}").contains("transaction_amx_manifest_witness_not_found"));
+    let absent_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::new(
+        b"absent Native AMX witness target",
+    ));
+    let absent = super::handler_pipeline_transaction_amx_manifest_witness(
+        State(app.clone()),
+        "/v1/pipeline/transactions/amx-manifest-witness/3"
+            .parse()
+            .unwrap(),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+        None,
+        axum::extract::Path("3".to_owned()),
+        versioned_query_for_test(signed_transaction_details_query(&operator_key, absent_hash)),
+    )
+    .await
+    .expect_err("absent hash must not have a distinct witness response");
+    assert!(format!("{absent:?}").contains("transaction_amx_manifest_witness_not_found"));
+    grant_account_permission_for_test(
+        &app,
+        &operator,
+        CanReadRestrictedDataspace {
+            dataspace: DataSpaceId::new(3),
+        }
+        .into(),
+    );
+    assert!(super::account_has_exact_dataspace_read_grant(
+        &app,
+        &operator,
+        DataSpaceId::new(3)
+    ));
+    let error = super::handler_pipeline_transaction_amx_manifest_witness(
+        State(app.clone()),
+        "/v1/pipeline/transactions/amx-manifest-witness/3"
+            .parse()
+            .unwrap(),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+        None,
+        axum::extract::Path("3".to_owned()),
+        versioned_query_for_test(signed_transaction_details_query(
+            &operator_key,
+            entrypoint_hash,
+        )),
+    )
+    .await
+    .expect_err("exact dataspace grant passes target auth, but ordinary tx lacks Native proof");
+    assert!(format!("{error:?}").contains("transaction_amx_manifest_witness_not_found"));
+    let error = super::handler_pipeline_transaction_amx_manifest_witness(
+        State(app),
+        "/v1/pipeline/transactions/amx-manifest-witness/3"
+            .parse()
+            .unwrap(),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+        None,
+        axum::extract::Path("3".to_owned()),
+        versioned_query_for_test(signed_transaction_details_query(
+            &sender_key,
+            entrypoint_hash,
+        )),
+    )
+    .await
+    .expect_err("ordinary committed transaction has no Native AMX route witness");
+    assert!(format!("{error:?}").contains("transaction_amx_manifest_witness_not_found"));
+}
+
+#[test]
+fn native_amx_manifest_member_disclosure_requires_each_involvement_or_exact_dataspace_grant() {
+    use iroha_data_model::block::execution_output::{ExecutionOutputV1, NetworkExecutionOutputV1};
+
+    let sender_key = checked_torii_test_ed25519_keypair(0x24, "Native manifest target sender");
+    let other_key = checked_torii_test_ed25519_keypair(0x38, "Native manifest unrelated sender");
+    let sender = AccountId::new(sender_key.public_key().clone());
+    let other = AccountId::new(other_key.public_key().clone());
+    let app = mk_app_state_for_tests_with_world(transaction_details_test_world(&[
+        sender.clone(),
+        other.clone(),
+    ]));
+    let transactions = [
+        (&sender_key, "Native target"),
+        (&other_key, "Native unrelated sibling"),
+        (&sender_key, "Native involved sibling"),
+    ]
+    .map(|(key, label)| {
+        checked_torii_test_transaction(
+            TransactionBuilder::new(
+                signed_query_test_network_id(),
+                AccountId::new(key.public_key().clone()),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([iroha_data_model::prelude::InstructionBox::from(
+                Log::new(iroha_data_model::Level::INFO, label.to_owned()),
+            )]),
+            key,
+            "sign exact Native member-disclosure transaction",
+        )
+    });
+    let hashes = transactions
+        .iter()
+        .map(|transaction| transaction.hash_as_entrypoint())
+        .collect::<Vec<_>>();
+    let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, 0, 0);
+    let mut builder = iroha_data_model::block::builder::BlockBuilder::new(header.clone());
+    for transaction in transactions {
+        builder.push_transaction(transaction);
+    }
+    let mut block = builder.build_with_signature(0, sender_key.private_key());
+    crate::test_utils::attach_fixture_execution_outputs(
+        &mut block,
+        (0..3)
+            .map(|index| {
+                ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
+                    input_index: index,
+                    result: iroha_data_model::transaction::TransactionResult::new(Ok(vec![])),
+                    completions: vec![],
+                })
+            })
+            .collect(),
+    );
+    let block_hash = store_finalized_history_fixture(&app, block);
+    let mut state_block = app.state.block(header.clone());
+    state_block.block_hashes.push_for_tests(block_hash);
+    state_block.transactions.insert_block(
+        hashes.iter().copied().collect(),
+        NonZeroUsize::new(1).unwrap(),
+    );
+    state_block
+        .commit()
+        .expect("commit all Native member indexes");
+    app.state.update_latest_block_header_cache_for_tests(header);
+
+    let target = pipeline_transaction_details_response(&app, &sender, hashes[0])
+        .expect("sender reads own target")
+        .transaction;
+    let unrelated = pipeline_transaction_details_response(&app, &other, hashes[1])
+        .expect("unrelated sender reads own transaction")
+        .transaction;
+    let involved = pipeline_transaction_details_response(&app, &sender, hashes[2])
+        .expect("sender reads own sibling")
+        .transaction;
+    let member = |transaction: &CommittedTransaction| {
+        iroha_data_model::block::consensus_v2::NativeAmxApplicationManifestMemberV1 {
+            entrypoint_index: u64::from(transaction.entrypoint_proof().leaf_index()),
+            source_id: [0x42; Hash::LENGTH],
+            entrypoint_hash: *transaction.entrypoint_hash(),
+            result_hash: transaction.result().hash(),
+        }
+    };
+    let target_member = member(&target);
+    let unrelated_member = member(&unrelated);
+    let involved_member = member(&involved);
+    let dataspace = DataSpaceId::new(7);
+    assert!(
+        super::authorize_native_amx_manifest_member_disclosure(
+            &app,
+            &sender,
+            &target,
+            dataspace,
+            &[target_member.clone(), involved_member],
+        )
+        .is_ok(),
+        "every member is independently readable by the same account"
+    );
+    let mixed = [target_member, unrelated_member];
+    let may_read_mixed = || {
+        super::authorize_native_amx_manifest_member_disclosure(
+            &app, &sender, &target, dataspace, &mixed,
+        )
+    };
+    assert!(may_read_mixed().is_err(), "unrelated member is private");
+    grant_account_permission_for_test(&app, &sender, CanReadAllLedgerData.into());
+    assert!(
+        may_read_mixed().is_err(),
+        "global ledger read cannot disclose a restricted participant leaf"
+    );
+    grant_account_permission_for_test(
+        &app,
+        &sender,
+        CanReadRestrictedDataspace {
+            dataspace: DataSpaceId::new(8),
+        }
+        .into(),
+    );
+    assert!(
+        may_read_mixed().is_err(),
+        "a different dataspace grant cannot disclose this leaf"
+    );
+    grant_account_permission_for_test(
+        &app,
+        &sender,
+        CanReadRestrictedDataspace { dataspace }.into(),
+    );
+    assert!(
+        may_read_mixed().is_ok(),
+        "the exact dataspace grant permits the complete participant leaf"
+    );
+    grant_account_permission_for_test(
+        &app,
+        &other,
+        CanReadRestrictedDataspace { dataspace }.into(),
+    );
+    assert!(super::account_has_exact_dataspace_read_grant(
+        &app, &other, dataspace
+    ));
+    assert!(
+        super::authorize_native_amx_scoped_output_disclosure(
+            &app, &other, &target, dataspace, false,
+        )
+        .is_err(),
+        "a scoped-only service signer cannot receive another dataspace's full result"
+    );
+    assert!(
+        super::authorize_native_amx_scoped_output_disclosure(
+            &app, &sender, &target, dataspace, false,
+        )
+        .is_ok(),
+        "an involved account may receive its own full cross-dataspace result"
+    );
+    assert!(
+        super::authorize_native_amx_scoped_output_disclosure(
+            &app, &other, &target, dataspace, true,
+        )
+        .is_ok(),
+        "an exact grant may receive an exclusive-dataspace result"
+    );
+}
+
 #[test]
 fn transaction_details_rejects_unsigned_and_broadened_queries() {
     let key_pair = checked_torii_test_ed25519_keypair(0x39, "derive transaction-details shape key");

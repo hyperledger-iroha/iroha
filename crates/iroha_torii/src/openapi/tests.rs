@@ -2580,6 +2580,49 @@ fn incoming_static_openapi_contracts_remain_bound_to_runtime_routes() {
         details.get(TOOL_EFFECT_EXTENSION).and_then(Value::as_str),
         Some("read")
     );
+    let native_witness = openapi_operation(
+        &document,
+        "/v1/pipeline/transactions/amx-manifest-witness/{dataspace_id}",
+        "post",
+    );
+    assert_eq!(
+        operation_request_schema_ref(native_witness, "Native AMX manifest witness"),
+        "#/components/schemas/VersionedSignedQueryJson"
+    );
+    assert_eq!(
+        operation_response_schema_ref(native_witness, "200", "Native AMX manifest witness"),
+        "#/components/schemas/NativeAmxScopedTransactionEvidenceV1"
+    );
+    assert_eq!(
+        native_witness["parameters"][0]["name"].as_str(),
+        Some("dataspace_id")
+    );
+    let schemas = openapi_schemas();
+    for schema in [
+        "NativeAmxApplicationManifestWitnessV1",
+        "NativeAmxApplicationManifestLeafV1",
+        "NativeAmxApplicationManifestMemberV1",
+        "NativeAmxApplicationManifestProofV1",
+        "NativeAmxScopedTransactionEvidenceV1",
+        "NativeAmxScopedTransactionInclusionV1",
+        "NativeAmxScopedTransactionProofV1",
+        "NativeAmxScopedNetworkOutputV1",
+    ] {
+        assert_eq!(
+            schemas[schema]["additionalProperties"].as_bool(),
+            Some(false)
+        );
+    }
+    assert_eq!(
+        schemas["NativeAmxApplicationManifestWitnessV1"]["properties"]["leaf"]["$ref"].as_str(),
+        Some("#/components/schemas/NativeAmxApplicationManifestLeafV1")
+    );
+    let inclusion = &schemas["NativeAmxScopedTransactionInclusionV1"];
+    assert!(inclusion["properties"].get("entrypoint").is_none());
+    assert_eq!(
+        inclusion["properties"]["output"]["$ref"].as_str(),
+        Some("#/components/schemas/NativeAmxScopedNetworkOutputV1")
+    );
     let connect = openapi_operation(&document, "/v1/connect/session", "post");
     assert_eq!(
         operation_request_schema_ref(connect, "Connect session"),

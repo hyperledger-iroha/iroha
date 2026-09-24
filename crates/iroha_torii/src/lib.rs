@@ -342,6 +342,10 @@ use iroha_torii_shared::{
     SORACLOUD_SERVED_REPLICA_SLOT_HEADER, SORACLOUD_SERVED_SERVICE_NAME_HEADER,
     SORACLOUD_SERVED_SERVICE_VERSION_HEADER, TriggerCompletionListResponse,
     TriggerCompletionRecord, TriggerCompletionSummary,
+    native_amx_manifest::{
+        NativeAmxApplicationManifestWitnessV1, NativeAmxScopedTransactionEvidenceV1,
+        NativeAmxScopedTransactionInclusionV1,
+    },
     route_catalog::{self, RouteCatalog},
     uri,
 };
@@ -44594,6 +44598,7 @@ impl Torii {
             builder, pipeline;
             TRANSACTION_STATUS => public_get(handler_pipeline_transaction_status);
             TRANSACTION_DETAILS => canonical_signed_post(handler_pipeline_transaction_details);
+            TRANSACTION_AMX_MANIFEST_WITNESS => canonical_signed_post(handler_pipeline_transaction_amx_manifest_witness);
             PREFLIGHT => operator_get(handler_pipeline_preflight, app_state);
             TRIGGER_COMPLETIONS => operator_get(handler_trigger_completions, app_state);
             RECOVERY => operator_get(handler_pipeline_recovery, app_state);
