@@ -5388,7 +5388,16 @@
         "properties": {
           "instructions": {
             "items": {
-              "type": "object"
+              "oneOf": [
+                {
+                  "type": "object"
+                },
+                {
+                  "type": "string",
+                  "format": "byte",
+                  "description": "One bounded canonical InstructionBox frame."
+                }
+              ]
             },
             "maxItems": 16,
             "minItems": 1,
@@ -5434,13 +5443,23 @@
           },
           "schema": {
             "const": "iroha.browser_instructions_codec.v1"
+          },
+          "instructions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object"
+            },
+            "description": "Native semantic projection bound to exact canonical frames; independently review operation semantics before signing."
           }
         },
         "required": [
           "schema",
           "network_id",
           "network_prefix",
-          "instruction_frames_b64"
+          "instruction_frames_b64",
+          "instructions"
         ],
         "type": "object"
       },
@@ -22880,7 +22899,7 @@
       },
       "KagemushaOperationResultV1": {
         "additionalProperties": false,
-        "description": "A constant-shape top-up or redemption result carrying its exact request, pooled-reserve receipt, consensus finality, and\u2014only for top-up\u2014the byte-identical mint credit.",
+        "description": "A constant-shape top-up or redemption result carrying its exact request, pooled-reserve receipt, consensus finality, and—only for top-up—the byte-identical mint credit.",
         "properties": {
           "kind": {
             "$ref": "#/components/schemas/KagemushaOperationKindV1"
@@ -49524,7 +49543,7 @@
         "additionalProperties": false,
         "properties": {
           "confidence_ms": {
-            "description": "Confidence interval (\u00b1ms) reported by the network time service.",
+            "description": "Confidence interval (±ms) reported by the network time service.",
             "format": "uint64",
             "type": "integer"
           },
@@ -49599,7 +49618,7 @@
         "additionalProperties": false,
         "properties": {
           "confidence_ms": {
-            "description": "Confidence interval (\u00b1ms) reported by the network time service.",
+            "description": "Confidence interval (±ms) reported by the network time service.",
             "format": "uint64",
             "type": "integer"
           },
@@ -69741,7 +69760,7 @@
     },
     "/v1/gov/parliament/attempts/{governance_attempt_id}/plan": {
       "get": {
-        "description": "Returns the transitions the Parliament reducer accepts at the execution height of a transaction submitted now, the exact-height checkpoints, and the ballots waiting for a corpus relay or the combined TLE release (`specs/sccp.md` \u00a74.14.5 item 4). The plan is advice for a driver; consensus rechecks every submitted transition.",
+        "description": "Returns the transitions the Parliament reducer accepts at the execution height of a transaction submitted now, the exact-height checkpoints, and the ballots waiting for a corpus relay or the combined TLE release (`specs/sccp.md` §4.14.5 item 4). The plan is advice for a driver; consensus rechecks every submitted transition.",
         "operationId": "governanceParliamentAttemptPlanV1",
         "parameters": [
           {
@@ -117928,7 +117947,7 @@
       "name": "Applications"
     },
     {
-      "description": "SCCP v1 public read API under `/v1/sccp/*` (`specs/sccp.md` \u00a76). Every peer serves identical bytes derived from committed state; readers verify every proof themselves.",
+      "description": "SCCP v1 public read API under `/v1/sccp/*` (`specs/sccp.md` §6). Every peer serves identical bytes derived from committed state; readers verify every proof themselves.",
       "name": "SCCP"
     }
   ]

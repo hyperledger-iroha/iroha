@@ -389,6 +389,7 @@ struct InstructionResponse {
     network_id: NetworkId,
     network_prefix: u16,
     instruction_frames_b64: Vec<String>,
+    instructions: Vec<norito::json::Value>,
 }
 fn prepare_instructions(
     request: InstructionRequest,
@@ -405,13 +406,44 @@ fn prepare_instructions(
         ));
     }
     let mut total_bytes = 0usize;
+    let mut views = Vec::with_capacity(request.instructions.len());
     let instruction_frames_b64 = request
         .instructions
         .into_iter()
         .map(|instruction| {
-            let json = norito::json::to_json(&instruction).map_err(|e| invalid(e.to_string()))?;
-            let frame = iroha_js_codec::encode_instruction_frame(&json, prefix)
+            let frame = if let Some(encoded) = instruction.as_str() {
+                let frame = STANDARD
+                    .decode(encoded)
+                    .map_err(|e| invalid(e.to_string()))?;
+                if frame.is_empty()
+                    || frame.len() > MAX_PAYLOAD_BYTES
+                    || STANDARD.encode(&frame) != encoded
+                {
+                    return Err(invalid(
+                        "instruction input frame requires bounded canonical base64",
+                    ));
+                }
+                frame
+            } else {
+                let json =
+                    norito::json::to_json(&instruction).map_err(|e| invalid(e.to_string()))?;
+                iroha_js_codec::encode_instruction_frame(&json, prefix)
+                    .map_err(|e| invalid(e.to_string()))?
+            };
+            let view = iroha_js_codec::decode_instruction_frame(&frame, prefix)
                 .map_err(|e| invalid(e.to_string()))?;
+            let projection = norito::json::from_str::<norito::json::Value>(&view)
+                .map_err(|e| invalid(e.to_string()))?;
+            // The native public JSON projection must reconstruct these exact canonical bytes.
+            if iroha_js_codec::encode_instruction_frame(&view, prefix)
+                .map_err(|e| invalid(e.to_string()))?
+                != frame
+            {
+                return Err(invalid(
+                    "instruction projection changed its exact native frame",
+                ));
+            }
+            views.push(projection);
             total_bytes = total_bytes
                 .checked_add(frame.len())
                 .ok_or_else(|| invalid("instruction frame length overflow"))?;
@@ -426,6 +458,7 @@ fn prepare_instructions(
         network_id,
         network_prefix: prefix,
         instruction_frames_b64,
+        instructions: views,
     })
 }
 /// Encode a bounded native instruction batch without signing, submitting or reading ledger state.
@@ -705,6 +738,30 @@ mod tests {
                 .as_str()
                 .expect("frame text")
         );
+        assert_eq!(
+            response.instructions[0],
+            fixture
+                .get("instruction")
+                .expect("native semantic projection")
+                .clone()
+        );
+        let projected = prepare_instructions(
+            InstructionRequest {
+                network_id: original.network_id,
+                network_prefix: 753,
+                instructions: vec![norito::json::Value::String(
+                    response.instruction_frames_b64[0].clone(),
+                )],
+            },
+            original.network_id,
+            753,
+        )
+        .expect("native frame projection");
+        assert_eq!(
+            projected.instruction_frames_b64,
+            response.instruction_frames_b64
+        );
+        assert_eq!(projected.instructions, response.instructions);
         assert!(
             prepare_accounts(
                 AccountAdmissionRequest {

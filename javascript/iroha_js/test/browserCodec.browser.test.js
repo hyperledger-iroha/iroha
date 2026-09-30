@@ -148,7 +148,7 @@ test("native multisig admission and instruction frames work in the actual browse
       schema: "iroha.browser_accounts_codec.v1", network_id: nativeFixture.request.network_id,
       network_prefix: 753, accounts: [accountInstructionFixture.multisig],
     } : { schema: "iroha.browser_instructions_codec.v1", network_id: nativeFixture.request.network_id,
-      network_prefix: 753, instruction_frames_b64: [accountInstructionFixture.instruction_frame_b64] }),
+      network_prefix: 753, instruction_frames_b64: [accountInstructionFixture.instruction_frame_b64], instructions:[accountInstructionFixture.instruction] }),
     { headers: { "Content-Type": "application/json" } });
   } });
   const [account] = await codec.admitAccounts(realm({ networkId: transfer.networkId, networkPrefix: 753,
@@ -207,4 +207,17 @@ test("native compiled ABI arguments bind exact artifact, reviewed JSON and canon
   }
   const secret = makeInput(); secret.privateKeyHex = "secret";
   await assert.rejects(codec().encodeContractArguments(secret),/unsupported field/u);
+});
+
+
+test("native frame projection preserves exact frames in the real browser",async()=>{
+ const frames=[Uint8Array.from(Buffer.from(accountInstructionFixture.instruction_frame_b64,"base64"))];
+ const make=(change=(v)=>v)=>new sdk.ToriiBrowserCodec("https://torii.example",{fetch:async(url,init)=>{
+  assert.equal(url,"https://torii.example/v1/codec/instructions");assert.deepEqual(JSON.parse(init.body).instructions,[accountInstructionFixture.instruction_frame_b64]);
+  return new Response(JSON.stringify(change({schema:"iroha.browser_instructions_codec.v1",network_id:nativeFixture.request.network_id,network_prefix:753,instruction_frames_b64:[accountInstructionFixture.instruction_frame_b64],instructions:[accountInstructionFixture.instruction]})),{headers:{"Content-Type":"application/json"}});
+ }});
+ const request=realm({networkId:input().networkId,networkPrefix:753});request.instructionFrames=frames;
+ assert.equal(JSON.stringify(await make().decodeInstructions(request)),JSON.stringify([accountInstructionFixture.instruction]));
+ await assert.rejects(make(v=>({...v,instruction_frames_b64:[nativeFixture.response.transaction_payload_b64]})).decodeInstructions(request));
+ await assert.rejects(make(v=>({...v,network_prefix:369})).decodeInstructions(request));
 });

@@ -54,6 +54,7 @@ export class ToriiBrowserCodec {
   encodeInstructions(input: { networkId: NetworkId; networkPrefix: number; instructions: readonly object[] },
     options?: { signal?: AbortSignal }): Promise<readonly Uint8Array[]>;
   /** Native codec admission bound to the independently hashed complete compiled artifact and reviewed JSON. */
+  decodeInstructions(input: { networkId: NetworkId; networkPrefix: number; instructionFrames: readonly Uint8Array[] }, options?: { signal?: AbortSignal }): Promise<readonly Readonly<Record<string, unknown>>[]>;
   encodeContractArguments(input: { networkId: NetworkId; networkPrefix: number; artifact: Uint8Array;
     codeHashHex: string; entrypoint: string; payload: Readonly<Record<string, unknown>> | null }, options?: { signal?: AbortSignal }):
     Promise<Readonly<{ codeHashHex: string; entrypoint: string; payloadJson: string; argumentRecordBytes: Uint8Array | null; argumentSchemaBytes: Uint8Array | null }>>;

@@ -213,7 +213,7 @@ export class ToriiBrowserCodec {
       signal: signal ?? AbortSignal.timeout(30_000), cache: "no-store", credentials: "omit", redirect: "error" });
     if (!response.ok) throw new Error(`native instruction codec HTTP ${response.status}`);
     const result = record(parseStrictLosslessIntegerJson(await readResponse(response), "native instruction codec response"),
-      ["schema", "network_id", "network_prefix", "instruction_frames_b64"], "native instruction codec response");
+      ["schema", "network_id", "network_prefix", "instruction_frames_b64", "instructions"], "native instruction codec response");
     if (result.schema !== "iroha.browser_instructions_codec.v1" || result.network_id !== input.networkId.toString()
         || result.network_prefix !== input.networkPrefix || !Array.isArray(result.instruction_frames_b64)
         || result.instruction_frames_b64.length !== input.instructions.length) {
@@ -232,6 +232,20 @@ export class ToriiBrowserCodec {
     }));
   }
   /** Native argument admission is tied to the independently hashed complete compiled artifact. */
+  /** Project canonical native input frames for operation-specific local semantic review. */
+  async decodeInstructions(value, { signal } = {}) {
+    const input = record(value,["networkId","networkPrefix","instructionFrames"],"instruction projection request");
+    if (!(input.networkId instanceof NetworkId) || !Number.isInteger(input.networkPrefix) || input.networkPrefix < 0 || input.networkPrefix > 65535 || !Array.isArray(input.instructionFrames) || input.instructionFrames.length < 1 || input.instructionFrames.length > 16) throw new TypeError("instruction projection requires the selected network and 1..16 frames");
+    const encoded = input.instructionFrames.map((bytes) => { const frame = Buffer.from(bytes); validateNoritoFrame(frame,{expectedSchemaHash:Buffer.from("862a7d77075d4d23ff6c1261db027811","hex"),expectedPaddingLength:0,requireNonEmptyPayload:true});return frame.toString("base64"); });
+    const body = stringifyStrictLosslessIntegerJson({network_id:input.networkId.toString(),network_prefix:input.networkPrefix,instructions:encoded},"instruction projection request");
+    if (Buffer.byteLength(body,"utf8") > 1024*1024) throw new RangeError("instruction projection request exceeds one MiB");
+    const response = await this.#fetch(this.#url.replace(/transfer$/u,"instructions"),{method:"POST",headers:{...this.#headers},body,signal:signal??AbortSignal.timeout(30000),cache:"no-store",credentials:"omit",redirect:"error"});
+    if (!response.ok) throw new Error(`native instruction projection HTTP ${response.status}`);
+    const result = record(parseStrictLosslessIntegerJson(await readResponse(response),"native instruction projection"),["schema","network_id","network_prefix","instruction_frames_b64","instructions"],"native instruction projection");
+    if (result.schema!=="iroha.browser_instructions_codec.v1" || result.network_id!==input.networkId.toString() || result.network_prefix!==input.networkPrefix || !Array.isArray(result.instruction_frames_b64) || result.instruction_frames_b64.length!==encoded.length || result.instruction_frames_b64.some((frame,index)=>frame!==encoded[index]) || !Array.isArray(result.instructions) || result.instructions.length!==encoded.length) throw new Error("native instruction projection changed the selected network or exact frames");
+    return Object.freeze(result.instructions.map((value)=>Object.freeze(record(value,Object.keys(value),"native instruction projection value"))));
+  }
+
   async encodeContractArguments(value, { signal } = {}) {
     const input = record(value, ["networkId", "networkPrefix", "artifact", "codeHashHex", "entrypoint", "payload"], "native argument request");
     if (!(input.networkId instanceof NetworkId) || !Number.isInteger(input.networkPrefix) || input.networkPrefix < 0 || input.networkPrefix > 65535
