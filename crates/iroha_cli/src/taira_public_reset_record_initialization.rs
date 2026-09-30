@@ -372,7 +372,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn completed_initialization_is_bound_to_state_inode_and_original_authorization() {
-        let directory = tempfile::tempdir().unwrap();
+        let parent = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("taira-record-initialization-")
+            .tempdir_in(parent)
+            .unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let intent = intent();
         let completed = CompletedInitialization {
