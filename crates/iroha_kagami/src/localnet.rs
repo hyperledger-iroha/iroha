@@ -98,7 +98,7 @@ use iroha_primitives::numeric::{Numeric, Quantity};
 use iroha_test_samples::{ALICE_ID, REAL_GENESIS_ACCOUNT_KEYPAIR};
 use rand::{TryRngCore as _, rngs::OsRng};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     io::{BufWriter, Write},
@@ -3351,7 +3351,35 @@ fn extend_genesis(
 ) -> Result<RawGenesisTransaction> {
     let taira = genesis.chain_id().to_string() == PUBLIC_TAIRA_CHAIN_ID;
     let mut registrations = BootstrapRegistrations::from_manifest(&genesis);
-    let mut builder = genesis.into_builder().next_transaction();
+    let mut domain_batches = BTreeMap::<_, Vec<DomainId>>::new();
+    for asset in assets {
+        if let Some(alias_literal) = asset.alias.as_deref() {
+            let alias = alias_literal
+                .parse::<AssetDefinitionAlias>()
+                .wrap_err("invalid asset definition alias")?;
+            if let Some(domain_name) = alias.domain_segment() {
+                let domain = DomainId::try_new(domain_name, alias.dataspace_segment())?;
+                if domain.dataspace().as_ref() != "universal"
+                    && registrations.domains.insert(domain.clone())
+                {
+                    domain_batches
+                        .entry(domain.dataspace().clone())
+                        .or_default()
+                        .push(domain);
+                }
+            }
+        }
+    }
+    let mut builder = genesis.into_builder();
+    // Global asset registration and minting execute in the universal dataspace.
+    // Register other alias namespaces first, with one physical route per batch.
+    for domains in domain_batches.into_values() {
+        builder = builder.next_transaction();
+        for domain in domains {
+            builder = builder.append_instruction(Register::domain(Domain::new(domain)));
+        }
+    }
+    builder = builder.next_transaction();
     for idx in 0..extra_accounts {
         let (pk, _) = generate_account_key_pair(seed_bytes, &format!("acct{idx}").into_bytes())
             .wrap_err_with(|| format!("failed to generate localnet extra account key {idx}"))?;

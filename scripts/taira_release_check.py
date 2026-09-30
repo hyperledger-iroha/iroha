@@ -879,6 +879,14 @@ CONFIG_FIXTURE_STAGES = (("application rate defaults through minimal configurati
 )),)
 GENESIS_STAGES = (("one signed current epoch authority", (
     "tests::genesis_rejects_contradictory_signed_epoch_lengths",
+)), ("physical-route-preserving genesis packing", (
+    "pack_genesis_batches_tests::packs_to_the_limit_preserving_order",
+    "pack_genesis_batches_tests::keeps_a_leading_executor_upgrade_alone",
+    "pack_genesis_batches_tests::leaves_small_genesis_unchanged",
+    "pack_genesis_batches_tests::preserves_both_sides_of_non_universal_domain_batches",
+    "pack_genesis_batches_tests::universal_domain_batches_remain_mergeable",
+    "pack_genesis_batches_tests::rejects_budget_that_requires_crossing_a_domain_boundary",
+    "pack_genesis_batches_tests::rejects_budget_that_requires_crossing_the_executor_boundary",
 )),)
 
 CONFIG_UNIT_STAGES = (("explicit onboarding permission configuration", (

@@ -2392,13 +2392,13 @@ impl RawGenesisTransaction {
         Self::inject_crypto_manifest_param(&mut instructions_list, &manifest.crypto)?;
         let registry = GenesisVkRegistry::build(instructions_list.iter().flatten())?;
         Self::inject_confidential_registry_param(&mut instructions_list, registry.vk_set_hash());
-        Ok(pack_genesis_batches(
+        pack_genesis_batches(
             instructions_list,
             usize::try_from(
                 iroha_data_model::parameter::FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS,
             )
             .expect("the bootstrap input count fits usize"),
-        ))
+        )
     }
     fn inject_confidential_registry_param(
         instructions_list: &mut Vec<Vec<InstructionBox>>,
@@ -4268,26 +4268,45 @@ mod tests {
 /// requirements). While there are more batches than `limit`, the smallest adjacent pair is
 /// merged (the earlier one on ties). Instruction order is preserved; a leading executor upgrade
 /// stays a transaction of its own, since it changes the executor for the instructions after it.
+/// Batches registering non-universal domains retain both adjacent boundaries so packing cannot
+/// combine their physical dataspace route with another batch.
+///
+/// Returns an error if the input budget cannot be met without crossing a protected boundary.
 fn pack_genesis_batches(
     mut batches: Vec<Vec<InstructionBox>>,
     limit: usize,
-) -> Vec<Vec<InstructionBox>> {
+) -> Result<Vec<Vec<InstructionBox>>> {
     let pinned = usize::from(batches.first().is_some_and(|first| {
         first
             .iter()
             .any(|instruction| instruction.as_any().is::<Upgrade>())
     }));
-    let limit = limit.max(pinned.saturating_add(1));
+    let protected_domain_batch = |batch: &[InstructionBox]| {
+        batch.iter().any(|instruction| {
+            matches!(instruction.as_any().downcast_ref::<RegisterBox>(),
+                Some(RegisterBox::Domain(register))
+                    if register.object().id().dataspace().as_ref() != "universal")
+        })
+    };
     while batches.len() > limit {
         let Some(at) = (pinned..batches.len().saturating_sub(1))
+            .filter(|&index| {
+                !protected_domain_batch(&batches[index])
+                    && !protected_domain_batch(&batches[index + 1])
+            })
             .min_by_key(|&index| batches[index].len() + batches[index + 1].len())
         else {
-            break;
+            return Err(eyre!(
+                "cannot pack genesis into {limit} transactions: {} batches remain and every \
+                 adjacent merge would cross a protected executor-upgrade or non-universal \
+                 domain boundary",
+                batches.len()
+            ));
         };
         let next = batches.remove(at + 1);
         batches[at].extend(next);
     }
-    batches
+    Ok(batches)
 }
 
 #[cfg(test)]
@@ -4295,7 +4314,7 @@ mod pack_genesis_batches_tests {
     use iroha_data_model::{
         Level,
         isi::{InstructionBox, Log},
-        prelude::{Executor, Upgrade},
+        prelude::{Domain, DomainId, Executor, Register, Upgrade},
         transaction::IvmBytecode,
     };
 
@@ -4322,7 +4341,7 @@ mod pack_genesis_batches_tests {
         let batches: Vec<Vec<InstructionBox>> =
             (0..15).map(|i| vec![log(&i.to_string())]).collect();
         let flat = messages(&batches).concat();
-        let packed = pack_genesis_batches(batches, 11);
+        let packed = pack_genesis_batches(batches, 11).expect("unprotected batches fit the budget");
         assert_eq!(packed.len(), 11);
         assert_eq!(messages(&packed).concat(), flat, "order is preserved");
     }
@@ -4333,7 +4352,7 @@ mod pack_genesis_batches_tests {
             IvmBytecode::from_compiled(vec![1, 2, 3]),
         )))]];
         batches.extend((0..5).map(|i| vec![log(&i.to_string())]));
-        let packed = pack_genesis_batches(batches, 2);
+        let packed = pack_genesis_batches(batches, 2).expect("remaining batches can merge");
         assert_eq!(packed.len(), 2);
         assert_eq!(packed[0].len(), 1, "the executor upgrade stays alone");
         assert_eq!(packed[1].len(), 5);
@@ -4343,6 +4362,81 @@ mod pack_genesis_batches_tests {
     fn leaves_small_genesis_unchanged() {
         let batches: Vec<Vec<InstructionBox>> = (0..3).map(|i| vec![log(&i.to_string())]).collect();
         let before = messages(&batches);
-        assert_eq!(messages(&pack_genesis_batches(batches, 11)), before);
+        assert_eq!(
+            messages(&pack_genesis_batches(batches, 11).expect("small genesis fits")),
+            before
+        );
+    }
+
+    #[test]
+    fn preserves_both_sides_of_non_universal_domain_batches() {
+        let namespace = vec![InstructionBox::from(Register::domain(Domain::new(
+            DomainId::try_new("boi", "IS").expect("canonical domain"),
+        )))];
+        let batches = vec![
+            vec![log("before namespace")],
+            namespace.clone(),
+            vec![log("after namespace")],
+            vec![log("mergeable neighbour")],
+        ];
+        let flat = messages(&batches).concat();
+        let packed = pack_genesis_batches(batches, 3).expect("unprotected right pair can merge");
+        assert_eq!(packed.len(), 3);
+        assert_eq!(messages(&packed[1..2]), messages(&[namespace]));
+        assert_eq!(packed[0].len(), 1, "left boundary remains intact");
+        assert_eq!(packed[2].len(), 2, "only the unprotected pair merges");
+        assert_eq!(messages(&packed).concat(), flat);
+    }
+
+    #[test]
+    fn universal_domain_batches_remain_mergeable() {
+        let batches = vec![
+            vec![log("before namespace")],
+            vec![InstructionBox::from(Register::domain(Domain::new(
+                DomainId::try_new("wonderland", "UNIVERSAL").expect("canonical domain"),
+            )))],
+            vec![log("after namespace")],
+        ];
+        let flat = messages(&batches).concat();
+        let packed = pack_genesis_batches(batches, 1).expect("universal boundaries can merge");
+        assert_eq!(packed.len(), 1);
+        assert_eq!(messages(&packed).concat(), flat);
+    }
+
+    #[test]
+    fn rejects_budget_that_requires_crossing_a_domain_boundary() {
+        let batches = vec![
+            vec![log("before namespace")],
+            vec![InstructionBox::from(Register::domain(Domain::new(
+                DomainId::try_new("boi", "is").expect("canonical domain"),
+            )))],
+            vec![log("after namespace")],
+        ];
+        let error = pack_genesis_batches(batches, 2)
+            .expect_err("neither side of the domain batch may merge");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot pack genesis into 2 transactions")
+        );
+        assert!(error.to_string().contains("non-universal domain boundary"));
+    }
+
+    #[test]
+    fn rejects_budget_that_requires_crossing_the_executor_boundary() {
+        let batches = vec![
+            vec![InstructionBox::from(Upgrade::new(Executor::new(
+                IvmBytecode::from_compiled(vec![1, 2, 3]),
+            )))],
+            vec![log("after upgrade")],
+        ];
+        let error = pack_genesis_batches(batches, 1)
+            .expect_err("the requested budget must not be raised for a pinned upgrade");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot pack genesis into 1 transactions")
+        );
+        assert!(error.to_string().contains("executor-upgrade"));
     }
 }

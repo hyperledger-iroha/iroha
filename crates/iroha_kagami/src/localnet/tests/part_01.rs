@@ -112,6 +112,31 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         .collect::<Vec<_>>();
     let digital_shekel_id = AssetDefinitionId::parse_address_literal(TAIRA_DIGITAL_SHEKEL_ASSET_ID)
         .expect("Digital Shekel identity");
+    let transactions = manifest.transactions();
+    let alias_domain = DomainId::try_new("boi", "is").expect("Digital Shekel namespace");
+    let domain_batch_index = transactions
+        .iter()
+        .position(|transaction| {
+            transaction.instructions().iter().any(|instruction| {
+                matches!(instruction.as_any().downcast_ref::<RegisterBox>(),
+                    Some(RegisterBox::Domain(register)) if register.object().id() == &alias_domain)
+            })
+        })
+        .expect("Digital Shekel namespace transaction");
+    assert!(transactions[domain_batch_index].instructions().iter().all(|instruction| {
+        matches!(instruction.as_any().downcast_ref::<RegisterBox>(),
+            Some(RegisterBox::Domain(register)) if register.object().id().dataspace() == alias_domain.dataspace())
+    }), "non-universal namespaces must have their own physical route");
+    let asset_batch_index = transactions
+        .iter()
+        .position(|transaction| {
+            transaction.instructions().iter().any(|instruction| {
+                matches!(instruction.as_any().downcast_ref::<RegisterBox>(),
+                    Some(RegisterBox::AssetDefinition(register)) if register.object().id == digital_shekel_id)
+            })
+        })
+        .expect("Digital Shekel asset transaction");
+    assert!(domain_batch_index < asset_batch_index);
     let digital_shekels = definitions
         .iter()
         .filter(|definition| definition.id == digital_shekel_id)
@@ -378,6 +403,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     // ValidBlock validation; require the persisted result to retain that success.
     let signed = read_signed_genesis(&temp.path().join("genesis.signed.nrt"))
         .expect("read native executed Taira genesis");
+    assert_eq!(signed.network_entrypoint_count(), 11);
     signed
         .validate_output_merkle_cache()
         .expect("generated genesis has complete typed execution outputs");

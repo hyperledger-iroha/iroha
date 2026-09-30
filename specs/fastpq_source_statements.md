@@ -243,6 +243,13 @@ the same frozen policy. The bootstrap ordinary prefix is conservatively eleven
 Network entries; it is not a qualified throughput optimum. In-genesis parameter
 changes cannot enlarge that carrier's pre-frozen capacity.
 
+Genesis batch packing preserves the boundaries of non-universal domain
+registration batches and the leading executor upgrade. Namespace setup must
+precede universal asset registration in a separate physical-route transaction.
+If preserving those boundaries prevents packing into eleven Network inputs,
+generation fails instead of merging incompatible routes or enlarging the
+bootstrap capacity.
+
 TODO: complete current-source Core execution and genesis qualification, then bind
 these journals to atomic D7 publication. The combined implementation is applied;
 its actual Core tests remain pending. Truncation or omission of an applied source
