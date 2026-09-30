@@ -871,11 +871,34 @@ fn production_beacon_initialization_receipts_require_exact_native_binding() -> R
 async fn production_beacon_offline_children_enforce_output_exit_and_deadline_bounds() -> Result<()>
 {
     let directory = tempfile::tempdir()?;
+    let expected = RecordInitializationReceipt {
+        schema: "iroha.sumeragi.record-initialization.v1".into(),
+        chain_id: CHAIN.into(),
+        genesis_hash: iroha_crypto::Hash::new(b"fixture genesis").to_string(),
+        instance: "1".repeat(64),
+        public_key: "native key".into(),
+        records_dir: "/state/records".into(),
+        installation_log: "/state/installation.log".into(),
+        store_id: "2".repeat(32),
+        record_sha256: "3".repeat(64),
+    };
+    let receipt = json::to_json(&expected)?;
     let mut bounded = command(Path::new("/usr/bin/printf"), directory.path());
-    bounded.arg("%s").arg("public receipt");
-    assert_eq!(
-        run_record_initialization(bounded, Instant::now() + Duration::from_secs(5)).await?,
-        b"public receipt"
+    bounded.arg("%s\n").arg(&receipt);
+    let bytes = run_record_initialization(bounded, Instant::now() + Duration::from_secs(5)).await?;
+    assert_eq!(bytes, format!("{receipt}\n").as_bytes());
+    assert_eq!(initialization_receipt(&bytes, &expected)?, expected);
+    let mut contaminated = command(Path::new("/usr/bin/printf"), directory.path());
+    contaminated
+        .arg("%s\n%s\n")
+        .arg("Using 16 cores")
+        .arg(&receipt);
+    let bytes =
+        run_record_initialization(contaminated, Instant::now() + Duration::from_secs(5)).await?;
+    assert_eq!(bytes, format!("Using 16 cores\n{receipt}\n").as_bytes());
+    assert!(
+        initialization_receipt(&bytes, &expected).is_err(),
+        "an exit-zero child must emit only its machine-readable receipt"
     );
     let mut oversized = command(Path::new("/usr/bin/printf"), directory.path());
     oversized

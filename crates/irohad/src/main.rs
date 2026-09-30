@@ -6081,10 +6081,13 @@ fn read_config_and_genesis_with_filesystem_space(
     if config.kura.init_mode != InitMode::Fast {
         preflight_fastpq_bn254_poseidon_words(&config.zk.fastpq);
     }
-    // An offline configuration or storage check never starts a VM or worker pool. Keep
-    // stdout reserved for its single result, and leave scheduler setup to the real
-    // daemon startup path.
-    if !args.startup.check_config && !args.startup.check_storage {
+    // Offline checks and safety-record actions reserve stdout for their single
+    // result. Scheduler and worker-pool setup belong to normal daemon startup.
+    if !args.startup.check_config
+        && !args.startup.check_storage
+        && !args.startup.initialize_sumeragi_records
+        && !args.startup.check_sumeragi_records_initialization
+    {
         if config.kura.init_mode == InitMode::Fast {
             // Fast constructs one inert State VM for structural completeness. Cap
             // that VM at one minimum-stack worker and leave the global Rayon pool
@@ -10331,7 +10334,7 @@ mod tests {
         ));
         assert!(
             compact_source
-                .contains("if!args.startup.check_config&&!args.startup.check_storage{ifconfig.kura.init_mode==InitMode::Fast{")
+                .contains("if!args.startup.check_config&&!args.startup.check_storage&&!args.startup.initialize_sumeragi_records&&!args.startup.check_sumeragi_records_initialization{ifconfig.kura.init_mode==InitMode::Fast{")
         );
         assert!(compact_source.contains(
             "let_=ivm::apply_stack_sizes(ivm::MIN_STACK_BYTES,ivm::MIN_STACK_BYTES);ivm::set_scheduler_thread_limits(Some(1),Some(1));println!(\"{}\",scheduler_banner_line(1));}else{apply_concurrency_config(&config.concurrency);}}"
