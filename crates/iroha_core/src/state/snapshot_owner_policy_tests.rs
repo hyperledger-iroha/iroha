@@ -263,7 +263,7 @@ fn snapshot_owner_policy_fixture_with_stored_history(
         Some(&expected_runtime),
         "refused snapshot decoding must not alter the original owner policy"
     );
-    (directory, state, configured)
+    (directory, Box::new(state), configured)
 }
 
 state_test! { sync snapshot_owner_policy_survives_startup_with_live_nondefault_staking

@@ -2150,7 +2150,7 @@ mod tests {
     #[test]
     fn empty_and_encoded_zero_transaction_payloads_are_invalid_without_state_work() {
         use iroha_sumeragi::{
-            availability::PayloadBytes, bytes::ByteAdmissionError, preimage::payload_hash,
+            availability::PayloadBytes, message::ByteAdmissionError, preimage::payload_hash,
         };
         use std::collections::BTreeSet;
 
