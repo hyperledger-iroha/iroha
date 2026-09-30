@@ -163,10 +163,13 @@ fn current_admission_rejects_actual_multiroute_before_queue_custody() {
 
 #[test]
 fn current_payload_selects_full_block_gas_call_with_idle_catalog_route() {
-    let busy_route = RoutingDecision::new(LaneId::new(1), DataSpaceId::new(7));
+    // The global selector owns direct universal inputs. A catalog-only private
+    // route has no native lane policy or admitted record and cannot carry work.
+    let busy_route = RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL);
+    let idle_route = RoutingDecision::new(LaneId::new(1), DataSpaceId::new(7));
     let mut nexus = test_nexus_for_routes(&[
-        (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
         (busy_route.lane_id, busy_route.dataspace_id),
+        (idle_route.lane_id, idle_route.dataspace_id),
     ]);
     nexus.routing_policy.default_lane = busy_route.lane_id;
     nexus.routing_policy.default_dataspace = busy_route.dataspace_id;
@@ -189,39 +192,88 @@ fn current_payload_selects_full_block_gas_call_with_idle_catalog_route() {
     assert_eq!(state.nexus_snapshot().lane_catalog.lanes().len(), 2);
     let block_gas = crate::state::gas_limit_from_parameters(state.world_view().parameters());
     let (_, time) = TimeSource::new_mock(Duration::ZERO);
+    let full_gas_call = |route: RoutingDecision| {
+        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
+            state.network_id_ref(),
+            &authority_id,
+            1,
+            route.dataspace_id,
+        )
+        .unwrap();
+        let signed = TransactionBuilder::new_with_time_source(
+            *state.network_id_ref(),
+            authority_id.clone(),
+            &time,
+            FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(block_gas)),
+        )
+        .with_executable(Executable::ContractCall(
+            iroha_data_model::transaction::executable::ContractInvocation {
+                contract_address,
+                expected_code_hash: Hash::new(b"current-full-block-gas-call"),
+                entrypoint: "configure".to_owned(),
+                arguments: None,
+            },
+        ))
+        .sign(authority_keypair.private_key());
+        AcceptedTransaction::accept_with_time_source(
+            signed,
+            state.network_id_ref(),
+            Duration::from_millis(10),
+            TransactionParameters::default(),
+            &iroha_config::parameters::actual::Crypto::default(),
+            &time,
+        )
+        .unwrap()
+    };
+    {
+        let accepted = full_gas_call(idle_route);
+        assert_eq!(Queue::compute_proposal_gas_cost(&accepted), Ok(block_gas));
+        let view = state.view();
+        let routing = crate::sumeragi::lanes::routing::RoutingSnapshot::of(&view);
+        assert_eq!(
+            routing.inputs(view.world()).execution_route(&accepted, 1),
+            None,
+            "a catalog-only private route has no admitted native execution owner"
+        );
+        drop(view);
+        let queue = Arc::new(Queue::test(config_factory(), &time));
+        let original = accepted.entrypoint_bytes();
+        let hash = accepted.hash_as_entrypoint();
+        let max_bytes = accepted.encoded_len();
+        let plan = queue.route_plan_with_state(&accepted, &state).unwrap();
+        assert_eq!(plan, RoutingPlan::single(idle_route));
+        queue
+            .push_with_lane_with_state_and_routing_plan(accepted, &state, plan.clone())
+            .unwrap();
+        for _ in 0..2 {
+            assert!(crate::sumeragi::payload::select(&state, &queue, max_bytes, 0).is_empty());
+            let pending = queue
+                .bounded_pending_snapshot(&state.view(), nonzero!(1_usize))
+                .expect("refused selection preserves healthy pending custody");
+            assert_eq!(pending.len(), 1);
+            assert!(Arc::ptr_eq(&pending[0].entrypoint_bytes(), &original));
+            assert_eq!(
+                pending[0].entrypoint_bytes().as_slice(),
+                original.as_slice()
+            );
+            assert_eq!(Queue::compute_proposal_gas_cost(&pending[0]), Ok(block_gas));
+            assert_eq!(queue.routing_plans.get(&hash).unwrap().value(), &plan);
+            assert_eq!((queue.active_len(), queue.queued_len()), (1, 1));
+        }
+    }
     let queue = Arc::new(Queue::test(config_factory(), &time));
-    let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-        state.network_id_ref(),
-        &authority_id,
-        1,
-        busy_route.dataspace_id,
-    )
-    .unwrap();
-    let signed = TransactionBuilder::new_with_time_source(
-        *state.network_id_ref(),
-        authority_id,
-        &time,
-        FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(block_gas)),
-    )
-    .with_executable(Executable::ContractCall(
-        iroha_data_model::transaction::executable::ContractInvocation {
-            contract_address,
-            expected_code_hash: Hash::new(b"current-full-block-gas-call"),
-            entrypoint: "configure".to_owned(),
-            arguments: None,
-        },
-    ))
-    .sign(authority_keypair.private_key());
-    let accepted = AcceptedTransaction::accept_with_time_source(
-        signed,
-        state.network_id_ref(),
-        Duration::from_millis(10),
-        TransactionParameters::default(),
-        &iroha_config::parameters::actual::Crypto::default(),
-        &time,
-    )
-    .unwrap();
+    let accepted = full_gas_call(busy_route);
     assert_eq!(Queue::compute_proposal_gas_cost(&accepted), Ok(block_gas));
+    {
+        let view = state.view();
+        let routing = crate::sumeragi::lanes::routing::RoutingSnapshot::of(&view);
+        assert_eq!(
+            routing.inputs(view.world()).execution_route(&accepted, 1),
+            Some(busy_route),
+            "the full-gas call has the exact native global execution route"
+        );
+        assert_eq!(view.world().peers().iter().count(), 4);
+    }
     let original = accepted.entrypoint_bytes().to_vec();
     let hash = accepted.hash_as_entrypoint();
     let max_bytes = accepted.encoded_len();

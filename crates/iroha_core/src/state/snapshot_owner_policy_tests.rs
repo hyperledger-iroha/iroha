@@ -267,32 +267,48 @@ fn snapshot_owner_policy_fixture_with_stored_history(
 }
 
 state_test! { sync snapshot_owner_policy_survives_startup_with_live_nondefault_staking
-    let (_directory, mut restored, configured) = snapshot_owner_policy_fixture();
+    let (directory, mut state, configured) = snapshot_owner_policy_fixture();
     let owner = LaneId::new(3);
-    let before_policy = SnapshotNexusOwnerPolicy::from_nexus(&restored.nexus_snapshot());
+    let before_policy = SnapshotNexusOwnerPolicy::from_nexus(&state.nexus_snapshot());
     assert_eq!(before_policy, SnapshotNexusOwnerPolicy::from_nexus(&configured));
     assert_eq!(
-        nexus_staking_authority_lane_at_height(owner, &restored.nexus_snapshot(), 5),
+        nexus_staking_authority_lane_at_height(owner, &state.nexus_snapshot(), 5),
         Some(owner),
-        "the loaded snapshot already identifies the nondefault dataspace owner"
+        "the original structural State identifies the nondefault dataspace owner"
     );
-    let before = norito::json::to_json(&restored).expect("capture restored custody");
-    restored
+    assert!(!state.nexus_runtime_restored_from_snapshot());
+    let before = norito::json::to_json(&state).expect("capture structural owner-policy custody");
+    let journal = state.kura.lane_geometry_journal_state_for_test()
+        .expect("capture prior durable geometry");
+    let store_root = directory.path().join("kura");
+    let tree = exact_test_tree_fingerprint(&store_root);
+    let error = state
         .prepare_restored_configured_primary_geometry_anchor(&configured.configured_lane_catalog)
-        .expect("authenticate unchanged configured primary baseline");
-    restored
-        .restore_kura_lane_segments_from_nexus()
-        .expect("restore snapshot-authenticated lane geometry");
-    restored
+        .expect_err("structural State cannot authenticate snapshot startup");
+    assert!(matches!(
+        &error,
+        LaneLifecycleError::ConfiguredCatalogBaseline(reason)
+            if reason == "restored configured-primary anchor requires a decoded Nexus runtime snapshot"
+    ), "{error}");
+    assert_eq!(
+        norito::json::to_json(&state).expect("unchanged structural custody"),
+        before,
+    );
+    assert_eq!(
+        state.kura.lane_geometry_journal_state_for_test().expect("unchanged durable geometry"),
+        journal,
+    );
+    assert_eq!(exact_test_tree_fingerprint(&store_root), tree);
+    state
         .set_nexus_from_config(configured.clone())
-        .expect("same static policy must preserve live nondefault staking on restart");
-    restored
+        .expect("same configuration must preserve live nondefault staking");
+    state
         .set_nexus_from_config(configured)
         .expect("repeated same-policy installation is idempotent");
     assert_eq!(
-        norito::json::to_json(&restored).expect("capture post-startup custody"),
+        norito::json::to_json(&state).expect("capture post-reconciliation custody"),
         before,
-        "startup must preserve the snapshot World, lineage and owner policy"
+        "configuration reconciliation must preserve World, lineage and owner policy"
     );
 }
 
