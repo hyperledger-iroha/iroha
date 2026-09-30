@@ -17,6 +17,26 @@ def names(stages):
 
 
 class PriorityPartitionTests(unittest.TestCase):
+    def test_first_boot_custody_and_readiness_are_mandatory_in_both_scopes(self):
+        required = {
+            "cli": GATE.RECORD_INITIALIZATION_CLI_STAGES + GATE.DOCTOR_READINESS_STAGES,
+            "daemon": GATE.RECORD_INITIALIZATION_DAEMON_STAGES,
+            "core": GATE.RECORD_INITIALIZATION_CORE_STAGES,
+        }
+        for scope in ("basic", "full"):
+            with self.subTest(scope=scope):
+                selected = GATE.qualification_stages(scope)
+                for harness, stages in required.items():
+                    selected_names = names(selected[harness])
+                    for test in names(stages):
+                        self.assertEqual(selected_names.count(test), 1, (harness, test))
+                self.assertEqual(GATE.HARNESS_TARGETS["daemon"][3],
+                                 ["-p", "irohad", "--lib"])
+                self.assertTrue(set(names(required["daemon"]))
+                                <= set(names(GATE.DAEMON_STARTUP_STAGES)))
+                self.assertTrue(set(names(required["core"]))
+                                <= set(names(GATE.CORE_STARTUP_STAGES)))
+
     def test_both_scopes_preserve_the_complete_native_census(self):
         for scope in ("basic", "full"):
             with self.subTest(scope=scope):

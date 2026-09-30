@@ -576,7 +576,7 @@ fn aggregate_timeout_budget_rejects_assembly_and_authorization_before_input_or_c
     );
 
     let draft = root.join("draft.json");
-    let topology = ResetTopologyIntentV1::from(&inventory);
+    let topology = ResetTopologyIntentV1::from_execution_inventory(&inventory);
     let draft_bytes = canonical_bytes(&topology).unwrap();
     write_new_private(&draft, &draft_bytes).expect("private topology intent");
     let signed_inventory = root.join("signed-inventory.json");
@@ -744,7 +744,7 @@ fn topology_intent_forbids_generated_pins_and_plans() {
     let inventory = sample_inventory_fixture();
     let signed = canonical_inventory_bytes(&inventory).unwrap();
     assert!(decode_reset_topology_intent(&signed).is_err());
-    let topology = ResetTopologyIntentV1::from(&inventory);
+    let topology = ResetTopologyIntentV1::from_execution_inventory(&inventory);
     let bytes = canonical_bytes(&topology).unwrap();
     let (decoded, _guard) = decode_reset_topology_intent(&bytes).unwrap();
     assert_eq!(canonical_bytes(&decoded).unwrap(), bytes);
@@ -786,13 +786,30 @@ fn topology_intent_forbids_generated_pins_and_plans() {
 }
 
 #[test]
+fn topology_fresh_key_assertion_is_explicit_and_cannot_come_from_history() {
+    let inventory = sample_inventory_fixture();
+    let historical = ResetTopologyIntentV1::from(&inventory);
+    assert!(!historical.sumeragi_assert_fresh_key);
+    assert!(reset_context::validate_topology_intent(&historical).is_err());
+    let current = ResetTopologyIntentV1::from_execution_inventory(&inventory);
+    assert!(current.sumeragi_assert_fresh_key);
+    reset_context::validate_topology_intent(&current).unwrap();
+    let mut value = json::to_value(&current).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("sumeragi_assert_fresh_key");
+    assert!(decode_reset_topology_intent(&canonical_bytes(&value).unwrap()).is_err());
+}
+
+#[test]
 fn topology_context_checks_scope_and_budget_before_custody() {
     let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
     let inventory = sample_inventory_fixture();
-    let mut intent = ResetTopologyIntentV1::from(&inventory);
+    let mut intent = ResetTopologyIntentV1::from_execution_inventory(&inventory);
     intent.validators.pop();
     assert!(reset_context::validate_topology_intent(&intent).is_err());
-    intent = ResetTopologyIntentV1::from(&inventory);
+    intent = ResetTopologyIntentV1::from_execution_inventory(&inventory);
     intent.validators.swap(0, 1);
     assert!(reset_context::validate_topology_intent(&intent).is_err());
 }
@@ -802,7 +819,7 @@ fn topology_context_checks_scope_and_budget_before_custody() {
 fn native_context_rejects_scope_before_opening_actual_inputs() {
     let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
     let inventory = sample_inventory_fixture();
-    let mut intent = ResetTopologyIntentV1::from(&inventory);
+    let mut intent = ResetTopologyIntentV1::from_execution_inventory(&inventory);
     intent.qualification_scope = QualificationScopeV1::CoreTestnet;
     let path = PathBuf::from("/absent-reset-context-inputs");
     let inputs = ResetContextInputs {

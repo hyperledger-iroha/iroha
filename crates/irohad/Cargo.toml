@@ -148,6 +148,7 @@ maintenance = { status = "actively-developed" }
 iroha_model_base = { workspace = true }
 iroha_musubi_service = { workspace = true }
 iroha_storage_client = { workspace = true }
+iroha_sumeragi = { workspace = true }
 iroha_core = { workspace = true, default-features = false }
 iroha_core_zk = { workspace = true, default-features = false, features = ["proofs-halo2"] }
 iroha_logger = { workspace = true }

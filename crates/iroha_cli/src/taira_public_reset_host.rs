@@ -14,6 +14,8 @@ pub(super) mod stopped_runtime;
 
 #[path = "taira_public_reset_occupied.rs"]
 pub(super) mod occupied;
+#[path = "taira_public_reset_record_initialization.rs"]
+mod record_initialization;
 
 use super::executor_model::{ExecutionStep, RecoveryProgress, ResetTransport};
 use super::{
@@ -5680,6 +5682,7 @@ fn revalidate_cached_action_postcondition(
             } else {
                 "restart"
             };
+            record_initialization::verify_completed(admitted, validator)?;
             require_session_manager_operation_applied(
                 admitted,
                 label,
@@ -5982,6 +5985,7 @@ fn execute_host_action(
                     verify_preseed_barrier_for_start(admitted)?;
                 }
             }
+            record_initialization::initialize_before_start(admitted, validator)?;
             start_unit(admitted, "start", &validator.systemd_unit)?;
             let release = Path::new(&validator.service_root)
                 .join("releases")

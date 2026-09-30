@@ -166,17 +166,17 @@ fn state_paths(peer: usize) -> Vec<(Vec<&'static str>, PathBuf, &'static str)> {
         (
             vec!["sumeragi", "records_dir"],
             state.join("sumeragi-records"),
-            "sumeragi-records",
+            "storage/sumeragi-records",
         ),
         (
             vec!["sumeragi", "installation_log"],
             state.join("sumeragi-installation.log"),
-            "sumeragi-installation.log",
+            "storage/sumeragi-installation.log",
         ),
         (
             vec!["kura", "store_dir"],
             PathBuf::from(format!("storage/peer{peer}")),
-            "storage",
+            "storage/kura",
         ),
         (
             vec!["soracloud_runtime", "state_dir"],
@@ -681,6 +681,20 @@ mod tests {
                     .to_str()
             );
         }
+    }
+
+    #[test]
+    fn safety_records_stay_inside_the_reset_storage_namespace() {
+        let actual = project(&source(0), VALIDATOR_SLUGS[0]).unwrap();
+        let storage = Path::new("/var/lib/taira/taira-validator-1/storage");
+        let records = Path::new(actual["sumeragi"]["records_dir"].as_str().unwrap());
+        let log = Path::new(actual["sumeragi"]["installation_log"].as_str().unwrap());
+        assert_eq!(records, storage.join("sumeragi-records"));
+        assert_eq!(log, storage.join("sumeragi-installation.log"));
+        assert!(!log.starts_with(records));
+        let kura = Path::new(actual["kura"]["store_dir"].as_str().unwrap());
+        assert_eq!(kura, storage.join("kura"));
+        assert!(!records.starts_with(kura));
     }
 
     #[test]

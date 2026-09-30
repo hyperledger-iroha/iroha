@@ -413,8 +413,10 @@ def require_candidate_probe_inventory(inventory):
         origins.add(origin)
 
 
-def fresh_inventory(previous, attempt_id, nonce):
+def fresh_inventory(previous, attempt_id, nonce, *, sumeragi_assert_fresh_key):
     """Project explicit topology intent only; native code derives every release pin."""
+    require(sumeragi_assert_fresh_key is True,
+            "explicit fresh consensus-key assertion required for new topology")
     require_candidate_probe_inventory(previous)
     require(re.fullmatch(r"retry-[0-9]{16,24}-[0-9a-f]{8}", attempt_id) is not None,
             "fresh generated attempt identity required")
@@ -431,6 +433,7 @@ def fresh_inventory(previous, attempt_id, nonce):
         "validator_clients", "canary_onboarding_request", "faucet_policy", "fee_intent",
         "cleanup", "timeouts"))
     value.update(schema="iroha.taira.public-reset.topology-intent.v1",
+        sumeragi_assert_fresh_key=sumeragi_assert_fresh_key,
         deployment_id="taira-" + attempt_id, authorization_nonce=nonce,
         revision=project(previous["revision"], ("source_root", "source_manifest_path")),
         validators=[host(row, ("slug", "endpoint", "platform", "service_root", "state_root",
@@ -4838,6 +4841,7 @@ def guest_locked(request, capacity, root):
             "binary_manifest_sha256": request["binary_sha256"],
             "source_manifest_sha256": request["source_sha256"],
             "private_inputs_read_by_python": False,
+            "sumeragi_assert_fresh_key": request.get("sumeragi_assert_fresh_key"),
         }
         if resume_id is None:
             write_public(attempt / "request.json", admission)
@@ -4862,7 +4866,8 @@ def guest_locked(request, capacity, root):
             )
             nonce = operation["nonce"]
             preserve_preapply_outputs(attempt)
-        draft = fresh_inventory(inventory, attempt_id, nonce)
+        draft = fresh_inventory(inventory, attempt_id, nonce,
+                                sumeragi_assert_fresh_key=request.get("sumeragi_assert_fresh_key"))
         assembly = attempt / "assembly"
         assembly.mkdir(mode=0o700)
         write_public(assembly / "topology-intent.json", draft)
@@ -5510,6 +5515,10 @@ def main():
         type=Path,
         help="existing owner-only local evidence directory",
     )
+    parser.add_argument(
+        "--sumeragi-assert-fresh-key", action="store_true", required=True,
+        help="explicitly assert each imported consensus key has never signed this fresh genesis instance",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     plan = decode(public_record(args.plan, private=True, limit=1024 * 1024))
@@ -5532,6 +5541,7 @@ def main():
         Path(__file__).resolve().with_name("taira_seed_observation.py"), limit=256 * 1024
     )
     request = {
+        "sumeragi_assert_fresh_key": args.sumeragi_assert_fresh_key,
         "seed_observation_source": base64.b64encode(seed_observation_source).decode(),
         "seed_observation_sha256": hashlib.sha256(seed_observation_source).hexdigest(),
         "plan": plan["guest"],

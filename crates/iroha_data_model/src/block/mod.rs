@@ -3194,7 +3194,12 @@ mod tests {
     }
 
     fn sample_commit_certificate() -> CommitCertificate {
-        CommitCertificate::from_untrusted_parts(vec![0xA1; 97], vec![0xB2; 140], vec![0xC3; 480])
+        CommitCertificate::from_untrusted_parts(
+            vec![0xA1; 97],
+            vec![0xB2; 140],
+            vec![0xC3; 480],
+            vec![0xD4; 320],
+        )
     }
     #[test]
     fn commit_certificate_accessors() {
@@ -3538,7 +3543,7 @@ mod tests {
             let expected = (u64::try_from(wire.len()).unwrap(), Hash::new(&wire));
             assert_eq!(block.executed_block_wire_identity().unwrap(), expected);
             let certified = block.clone().with_commit_certificate(Some(
-                CommitCertificate::from_untrusted_parts(vec![1], vec![2], vec![3]),
+                CommitCertificate::from_untrusted_parts(vec![1], vec![2], vec![3], vec![4]),
             ));
             assert_eq!(certified.executed_block_wire_identity().unwrap(), expected);
             assert_eq!(certified.executed_block_wire_hash().unwrap(), expected.1);

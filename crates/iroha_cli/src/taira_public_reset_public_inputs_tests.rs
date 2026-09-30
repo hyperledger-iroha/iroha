@@ -1002,7 +1002,10 @@ fn public_bundle_derives_canary_from_topology_intent_without_key_file() {
     let mut args = fixture.write(directory.path());
     let mut inventory = sample_inventory_fixture();
     inventory.canary_onboarding_request = fixture.derive().unwrap().canary_onboarding_request;
-    let mut value = json::to_value(&inputs::ResetTopologyIntentV1::from(&inventory)).unwrap();
+    let mut value = json::to_value(&inputs::ResetTopologyIntentV1::from_execution_inventory(
+        &inventory,
+    ))
+    .unwrap();
     let draft = directory.path().join("intent.json");
     inputs::write_new_private(&draft, &json_line(&value).unwrap()).unwrap();
     let key_path = args.canary_public_key.take().unwrap();

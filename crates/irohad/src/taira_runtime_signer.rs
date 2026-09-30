@@ -59,7 +59,16 @@ pub use disposable_broker::load_disposable_runtime_provider_broker_v1;
 fn invocation_does_not_start_a_node(argument: &OsStr) -> bool {
     matches!(
         argument.to_str(),
-        Some("--check-config" | "--help" | "-h" | "--version" | "-V")
+        Some(
+            "--check-config"
+                | "--check-storage"
+                | "--initialize-sumeragi-records"
+                | "--check-sumeragi-records-initialization"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        )
     )
 }
 
@@ -764,7 +773,16 @@ mod tests {
 
     #[test]
     fn offline_introspection_never_requires_the_runtime_signer() {
-        for argument in ["--check-config", "--help", "-h", "--version", "-V"] {
+        for argument in [
+            "--check-config",
+            "--check-storage",
+            "--initialize-sumeragi-records",
+            "--check-sumeragi-records-initialization",
+            "--help",
+            "-h",
+            "--version",
+            "-V",
+        ] {
             assert!(invocation_does_not_start_a_node(OsStr::new(argument)));
         }
         for argument in ["--config", "--sora", "--genesis-manifest-json"] {

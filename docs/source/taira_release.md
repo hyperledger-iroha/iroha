@@ -8,6 +8,11 @@ Native checks also require executable `lsof` at `/usr/sbin/lsof` on macOS or
 `/usr/bin/lsof` on Linux. Both full and focused gates reject a missing or
 nonexecutable inspector before compilation; install this prerequisite first.
 
+Both doctor scopes require `GET /readyz` to return HTTP 200 with the exact
+plain-text `Ready` response. A healthy status or mounted MCP route does not
+substitute for admission readiness. Failed readiness reports only a bounded
+machine error code; arbitrary upstream message or data fields are omitted.
+
 The compiled `iroha taira doctor` checks `GET /v1/accounts/faucet/policy` in
 both basic and full scopes without a client configuration or authentication.
 A successful response must contain the exact canonical V1 policy. Missing
@@ -449,7 +454,10 @@ Derive the complete public identity bundle using the maintained CLI:
       --output-dir /absolute/private/public-inputs
 
 The closed `iroha.taira.public-reset.topology-intent.v1` contains topology, paths
-and explicit authority only. Computed release/config/artifact pins and generated
+and explicit authority, including required `sumeragi_assert_fresh_key: true` for the
+new genesis. Native `prepare-topology-intent` requires the explicit
+`--sumeragi-assert-fresh-key` argument; retained predecessor custody never supplies
+that assertion. Computed release/config/artifact pins and generated
 beacon plans are not fields. Native validation extracts the
 canary public identity from its exact onboarding request and validates the signed
 genesis against the generated raw manifest. The command atomically writes five
@@ -476,6 +484,13 @@ the exact native `credential_path` with `--global-beacon-credential` and
 `--config-file beacon.toml`. The [maintained retry caller](taira_retry.md) verifies
 the pinned renderer and initial units before rendering these four final mode0644
 units. The native request is not hand-authored JSON.
+
+The signed current inventory binds the assertion in its bootstrap execution plan.
+Before the first persistent start, the native dispatcher invokes the pinned daemon's
+offline safety-record initializer and retains request-bound completion. An existing
+initialization intent permits read-only checks only. Persistent units and every later
+restart omit the freshness flag; see the source-coupled
+[record provenance runbook](../../specs/runbooks/sumeragi_taira_reset.md).
 
 `public-reset assemble --intent PATH` and `authorize` require the same
 `--public-inputs DIR`, `--beacon-inputs PATH`, four ordered
@@ -690,6 +705,7 @@ runtime evidence:
 
     python3 scripts/taira_retry.py \
       --plan /private/runtime/taira-retry/operator-plan.json \
+      --sumeragi-assert-fresh-key \
       --output-root /private/runtime/taira-retry/local-evidence
 
 It allocates a new attempt automatically, preserves completed rollback history,

@@ -45,6 +45,7 @@ pub(in super::super) struct ResetEdgeIntentV1 {
 #[norito(deny_unknown_fields)]
 pub(in super::super) struct ResetTopologyIntentV1 {
     pub(in super::super) schema: String,
+    pub(in super::super) sumeragi_assert_fresh_key: bool,
     pub(in super::super) qualification_scope: QualificationScopeV1,
     pub(in super::super) deployment_id: String,
     pub(in super::super) previous_genesis_hash: String,
@@ -117,6 +118,11 @@ pub(in super::super) fn decode_reset_topology_intent(
     Ok((intent, guard))
 }
 pub(in super::super) fn validate_topology_intent(intent: &ResetTopologyIntentV1) -> Result<()> {
+    if !intent.sumeragi_assert_fresh_key {
+        return Err(eyre!(
+            "fresh topology requires an explicit Sumeragi fresh-key assertion"
+        ));
+    }
     if intent.schema != "iroha.taira.public-reset.topology-intent.v1"
         || intent.validators.len() != 4
         || intent.validator_clients.len() != 4
@@ -166,6 +172,11 @@ impl DerivedResetContext {
         beacon_bootstrap: host::beacon::BeaconBootstrapPlanV1,
     ) -> Result<InventoryV1> {
         self.revalidate()?;
+        if beacon_bootstrap.sumeragi_assert_fresh_key != self.intent.sumeragi_assert_fresh_key {
+            return Err(eyre!(
+                "fresh-key assertion differs from the reviewed topology intent"
+            ));
+        }
         let mut value = InventoryV1 {
             schema: INVENTORY_SCHEMA_V1.into(),
             qualification_scope: self.intent.qualification_scope.clone(),
@@ -452,6 +463,8 @@ impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
         };
         Self {
             schema: "iroha.taira.public-reset.topology-intent.v1".into(),
+            // Historical custody never asserts freshness for a successor chain.
+            sumeragi_assert_fresh_key: false,
             qualification_scope: value.qualification_scope,
             deployment_id: value.deployment_id.clone(),
             previous_genesis_hash: value.previous_genesis_hash.clone(),
@@ -493,5 +506,14 @@ impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
             cleanup: value.cleanup.clone(),
             timeouts: value.timeouts.clone(),
         }
+    }
+}
+
+impl ResetTopologyIntentV1 {
+    /// Preserve the assertion already reviewed in a current executable inventory.
+    pub(in super::super) fn from_execution_inventory(value: &InventoryV1) -> Self {
+        let mut intent = Self::from(value);
+        intent.sumeragi_assert_fresh_key = value.beacon_bootstrap.sumeragi_assert_fresh_key;
+        intent
     }
 }

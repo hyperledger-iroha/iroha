@@ -342,6 +342,23 @@ impl FileRecordStore {
         &self.log_path
     }
 
+    /// Whether the existing installation log consists entirely of canonical entries.
+    ///
+    /// Unlike startup's valid-prefix reader, offline initialization reconciliation must
+    /// refuse a missing log or any torn/corrupt tail without repairing it.
+    ///
+    /// # Errors
+    /// An I/O failure while reading the log or its file length.
+    pub fn installation_log_is_complete(&self) -> io::Result<bool> {
+        let _lock = self.log_lock.lock();
+        let (_, valid) = self.read_log()?;
+        match fs::metadata(&self.log_path) {
+            Ok(metadata) => Ok(metadata.is_file() && metadata.len() == valid),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The directory of the records of `instance`.
     pub fn instance_dir(&self, instance: &Hash32) -> PathBuf {
         self.records_dir.join(hex::encode(instance.0))
@@ -724,6 +741,39 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let nested = node.records().join("a").join("..").join("log");
         assert!(FileRecordStore::open(node.records(), nested).is_err());
+    }
+
+    #[test]
+    fn initialization_log_completeness_refuses_missing_torn_and_corrupt_without_repair() {
+        let node = Node::new();
+        let store = node.open();
+        assert!(!store.installation_log_is_complete().unwrap());
+        let entry = LogEntry::Key {
+            key: key(1),
+            generated: false,
+            store_id: 1,
+        };
+        store.append_log(&entry).unwrap();
+        let complete = fs::read(node.log()).unwrap();
+        assert!(store.installation_log_is_complete().unwrap());
+        for tail in [
+            vec![0x01],
+            vec![0xff; 12],
+            encode_log_entry(&entry).unwrap()[..8].to_vec(),
+        ] {
+            let mut bytes = complete.clone();
+            bytes.extend_from_slice(&tail);
+            fs::write(node.log(), &bytes).unwrap();
+            assert!(!store.installation_log_is_complete().unwrap());
+            assert_eq!(fs::read(node.log()).unwrap(), bytes, "read-only check");
+        }
+        let mut corrupt = complete.clone();
+        corrupt[8] ^= 0xff;
+        fs::write(node.log(), &corrupt).unwrap();
+        assert!(!store.installation_log_is_complete().unwrap());
+        assert_eq!(fs::read(node.log()).unwrap(), corrupt);
+        fs::write(node.log(), complete).unwrap();
+        assert!(store.installation_log_is_complete().unwrap());
     }
 
     #[test]

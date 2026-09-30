@@ -159,7 +159,7 @@ pub(super) fn authorize(args: &Authorize) -> Result<()> {
     let bytes = pinned_bytes(&input, MAX_JSON_BYTES)?;
     let (inventory, _guard) = decode_inventory(&bytes, "retained inventory")?;
     validate_inventory(&inventory)?;
-    let intent = ResetTopologyIntentV1::from(&inventory);
+    let intent = ResetTopologyIntentV1::from_execution_inventory(&inventory);
     let (derived, context) = derive_inventory_from_intent(&intent, &args.local)?;
     if canonical_inventory_bytes(&derived)? != canonical_inventory_bytes(&inventory)? {
         return Err(eyre!(
@@ -210,7 +210,7 @@ fn pinned_bytes(input: &PinnedInput, maximum: u64) -> Result<Zeroizing<Vec<u8>>>
 #[cfg(test)]
 fn derive_inventory(inventory: &mut InventoryV1, inputs: &LocalInputs) -> Result<()> {
     validate_timeout_policy(inventory)?;
-    let intent = ResetTopologyIntentV1::from(&*inventory);
+    let intent = ResetTopologyIntentV1::from_execution_inventory(&*inventory);
     let (derived, context) = derive_inventory_from_intent(&intent, inputs)?;
     context.revalidate()?;
     *inventory = derived;
@@ -227,6 +227,7 @@ fn derive_inventory_from_intent(
     let context = derive_reset_context(intent, &ResetContextInputs::from(inputs))?;
     let beacon = host::beacon::load_plan(
         &context.validators,
+        intent.sumeragi_assert_fresh_key,
         &inputs.beacon_inputs,
         &inputs.public_inputs.join("genesis.json"),
         &inputs.beacon_validator_unit,

@@ -122,7 +122,7 @@ def expected_topology(previous,attempt,nonce):
     # Independent field-list oracle: a predecessor computed pin must never leak through.
     top=("qualification_scope","previous_genesis_hash","validator_clients","faucet_policy","fee_intent","canary_onboarding_request","cleanup","timeouts")
     out={k:copy.deepcopy(previous[k]) for k in top}
-    out.update(schema="iroha.taira.public-reset.topology-intent.v1",deployment_id="taira-"+attempt,authorization_nonce=nonce,revision={k:previous["revision"][k] for k in ("source_root","source_manifest_path")})
+    out.update(schema="iroha.taira.public-reset.topology-intent.v1",sumeragi_assert_fresh_key=True,deployment_id="taira-"+attempt,authorization_nonce=nonce,revision={k:previous["revision"][k] for k in ("source_root","source_manifest_path")})
     fields=("slug","endpoint","platform","service_root","state_root","reset_guard","initial_state")
     def node(v,extra):
         r={k:copy.deepcopy(v[k]) for k in (*fields,extra)}
@@ -434,12 +434,25 @@ class RetryTests(unittest.TestCase):
         previous=complete_previous_fixture()
         before=copy.deepcopy(previous)
         attempt="retry-1788850000000000000-1234abcd"
-        actual=retry.fresh_inventory(previous,attempt,"1"*32)
+        actual=retry.fresh_inventory(previous,attempt,"1"*32,sumeragi_assert_fresh_key=True)
         self.assertEqual(actual,expected_topology(previous,attempt,"1"*32))
         self.assertEqual(previous,before)
         actual["validators"][0]["artifacts"][0]["local_path"]="changed"
         self.assertEqual(previous,before)
-        with self.assertRaises(retry.RetryError):retry.fresh_inventory(previous,attempt,"0"*32)
+        with self.assertRaises(retry.RetryError):retry.fresh_inventory(previous,attempt,"0"*32,sumeragi_assert_fresh_key=True)
+
+    def test_fresh_inventory_never_inherits_a_consensus_key_assertion(self):
+        previous=complete_previous_fixture()
+        previous["sumeragi_assert_fresh_key"]=True
+        previous["beacon_bootstrap"]={"sumeragi_assert_fresh_key":True}
+        before=copy.deepcopy(previous)
+        for assertion in (False, None, 1, "true"):
+            with self.subTest(assertion=assertion), self.assertRaisesRegex(
+                retry.RetryError, "explicit fresh consensus-key assertion"
+            ):
+                retry.fresh_inventory(previous,"retry-1788850000000000000-1234abcd",
+                                      "1"*32,sumeragi_assert_fresh_key=assertion)
+        self.assertEqual(previous,before)
 
 
     def test_candidate_probe_inventory_rejects_obsolete_or_ambiguous_drafts(self):
@@ -1750,6 +1763,7 @@ class WorkflowTests(unittest.TestCase):
         Path(self.plan["previous_inventory"]).write_text(json.dumps(self.inventory))
         self.request = {
             "intent": "deployment",
+            "sumeragi_assert_fresh_key": True,
             "plan": self.plan,
             "binary": self.binary,
             "source": self.source,
@@ -2369,7 +2383,8 @@ class MainOrderTests(unittest.TestCase):
                 if not completed:
                     self.assertEqual(request["retirement_attempt_id"], attempt_id)
                 return {"schema": retry.RESULT_SCHEMA, "passed": True, "commit": build["commit"]}
-            argv = ["taira_retry.py", "--plan", str(planpath), "--output-root", str(root)]
+            argv = ["taira_retry.py", "--plan", str(planpath), "--output-root", str(root),
+                    "--sumeragi-assert-fresh-key"]
             records = {"preparation": build, "binary_transfer": binary, "source_transfer": source}
             with mock.patch.object(retry.sys, "argv", argv), \
                  mock.patch.object(retry, "public_record", side_effect=lambda path, *a, **k: json.dumps(plan).encode() if Path(path) == planpath else b"# public source fixture"), \
@@ -2389,6 +2404,17 @@ class MainOrderTests(unittest.TestCase):
         self.assertEqual([phase for phase, _ in calls], [
             "retirement-admission", "retirement-backing-capacity", "retirement",
             "admission", "backing-capacity", "native-retry"])
+
+    def test_main_requires_explicit_consensus_key_assertion_before_reading_plan(self):
+        argv = ["taira_retry.py", "--plan", "/private/plan.json",
+                "--output-root", "/private/evidence"]
+        with mock.patch.object(retry.sys, "argv", argv), \
+             mock.patch.object(retry, "public_record") as read, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                retry.main()
+        self.assertEqual(raised.exception.code, 2)
+        read.assert_not_called()
 
     def test_failed_fresh_backing_admission_never_runs_native_deployment(self):
         calls, passed = self.run_main(backing_pass=False)

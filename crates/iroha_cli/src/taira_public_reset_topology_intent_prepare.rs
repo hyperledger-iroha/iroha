@@ -24,6 +24,9 @@ use reset::{EdgeInitialStateV1, FeeIntentV1, ValidatorInitialStateV1};
 /// Live predecessor identity comes from the sealed plan, stopped capture and selected inventory.
 #[derive(clap::Args, Debug)]
 pub(in super::super::super::super) struct PrepareTopologyIntent {
+    /// Assert that the candidate validator keys never signed for this new genesis.
+    #[arg(long, required = true)]
+    sumeragi_assert_fresh_key: bool,
     /// Inventory of the terminal predecessor bound to the transition lease.
     #[arg(long)]
     retained_inventory: PathBuf,
@@ -420,8 +423,12 @@ mod tests {
             "/edge.conf",
             "--output",
             "/intent.json",
+            "--sumeragi-assert-fresh-key",
         ];
         assert!(crate::Args::try_parse_from(args.clone()).is_ok());
+        let mut missing_fresh_assertion = args.clone();
+        missing_fresh_assertion.pop();
+        assert!(crate::Args::try_parse_from(missing_fresh_assertion).is_err());
         let mut missing_selected = args.clone();
         missing_selected.drain(8..10);
         assert!(crate::Args::try_parse_from(missing_selected).is_err());
@@ -744,6 +751,7 @@ impl PrepareTopologyIntent {
                 "fresh public genesis must differ from completed predecessor",
             )?;
             let mut intent = reset::inputs::ResetTopologyIntentV1::from(&old);
+            intent.sumeragi_assert_fresh_key = self.sumeragi_assert_fresh_key;
             intent.deployment_id = format!("taira-public-{}-", &revision.commit[..8]);
             let mut nonce = [0_u8; 16];
             OsRng

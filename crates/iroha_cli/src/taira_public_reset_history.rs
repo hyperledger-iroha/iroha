@@ -108,7 +108,8 @@ mod tests {
         let bytes = opaque_inventory_bytes();
         let (inventory, _guard) = decode(&bytes, "terminal").unwrap();
         let intent = inputs::ResetTopologyIntentV1::from(&inventory);
-        inputs::validate_topology_intent(&intent).unwrap();
+        assert!(!intent.sumeragi_assert_fresh_key);
+        assert!(inputs::validate_topology_intent(&intent).is_err());
         assert!(decode_inventory(&bytes, "candidate").is_err());
         let (authorization, trusted) = sign(&inventory, &bytes);
         verify_authorization(&inventory, &sha256_hex(&bytes), &authorization, &trusted).unwrap();

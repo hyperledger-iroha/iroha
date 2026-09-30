@@ -2279,6 +2279,9 @@ KAGAMI_STAGES += (("native beacon history and retired source refusal", (
 DATA_MODEL_STAGES += (("native selective execution inclusion", (
     "query::canonical_output_inclusion_tests::selective_inclusion_binds_both_qc_roots_counts_network_and_source_join",
 )),)
+DATA_MODEL_STAGES += (("native signed availability fixture authority", (
+    "sumeragi_finality::test_fixtures::tests::authored_availability_binds_actual_proposer_payload_header_and_schedule",
+)),)
 
 # Exact native owners supplement the independent application and custody regressions above.
 _NATIVE_CURRENT_STAGES = native_owner_stages(exclude=("native durable archive recovery",))
@@ -4671,6 +4674,44 @@ STAGES += (("retired worker path rejection", (
     'taira_public_reset::host::tests::retired_epoch_worker_paths_reject_existing_state_and_service_without_mutation',
     'taira_public_reset::host::tests::retired_epoch_worker_broken_symlink_blocks_reset',
 )),)
+
+RECORD_INITIALIZATION_CLI_STAGES = (("explicit first-boot authority and immutable host completion", (
+    "taira_public_reset::host::beacon::tests::fresh_key_assertion_is_required_and_bound_in_signed_execution_bytes",
+    "taira_public_reset::inputs::tests::topology_fresh_key_assertion_is_explicit_and_cannot_come_from_history",
+    "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::topology_producer_requires_both_inventory_digests",
+    "taira_public_reset::validator_config::tests::safety_records_stay_inside_the_reset_storage_namespace",
+    "taira_public_reset::host::record_initialization::tests::ambiguous_initialization_never_reasserts_freshness",
+    "taira_public_reset::host::record_initialization::tests::initialization_receipt_rejects_foreign_identity_and_incomplete_evidence",
+    "taira_public_reset::host::record_initialization::tests::completed_initialization_is_bound_to_state_inode_and_original_authorization",
+)),)
+DOCTOR_READINESS_STAGES = (("exact public and validator readiness", (
+    "taira::tests::doctor_readiness_requires_exact_plain_text_ready_in_both_scopes",
+    "taira::tests::doctor_readiness_unavailable_fails_both_scopes_with_only_bounded_error_codes",
+)),)
+STAGES += RECORD_INITIALIZATION_CLI_STAGES + DOCTOR_READINESS_STAGES
+
+RECORD_INITIALIZATION_DAEMON_STAGES = (("offline first-boot initialization and read-only crash reconciliation", (
+    "tests::cli_args::record_initialization_cli_requires_one_shot_assertion_and_separates_read_only_check",
+    "tests::manifest_crypto_checks::offline_record_initialization_binds_executed_genesis_and_reconciles_read_only",
+    "sumeragi_records_init::tests::record_initialization_requires_complete_native_custody_and_checks_without_mutation",
+    "sumeragi_records_init::tests::record_initialization_refuses_record_loss_corruption_progress_and_partial_log",
+    "sumeragi_records_init::tests::record_initialization_read_only_recovery_never_completes_partial_first_boot",
+    "sumeragi_records_init::tests::record_initialization_rejects_foreign_binding_and_history_above_genesis",
+    "sumeragi_records_init::tests::record_initialization_path_checks_refuse_relative_parent_symlink_and_missing_checks",
+    "sumeragi_records_init::tests::record_initialization_refuses_substituted_atomic_write_staging_files",
+)),)
+DAEMON_STAGES += RECORD_INITIALIZATION_DAEMON_STAGES
+DAEMON_STARTUP_STAGES += RECORD_INITIALIZATION_DAEMON_STAGES
+
+RECORD_INITIALIZATION_CORE_STAGES = (("native record installation completeness and crash custody", (
+    "sumeragi::records::tests::initialization_log_completeness_refuses_missing_torn_and_corrupt_without_repair",
+    "sumeragi::records::tests::crash_matrix_first_boot_with_assertion",
+    "sumeragi::records::tests::crash_matrix_installation_never_overwrites_a_record",
+    "sumeragi::records::tests::crash_matrix_store_id_mismatch_marks_every_key_imported",
+)),)
+CORE_STAGES += RECORD_INITIALIZATION_CORE_STAGES
+CORE_STARTUP_STAGES += RECORD_INITIALIZATION_CORE_STAGES
+CORE_ADMISSION_STARTUP_STAGES += RECORD_INITIALIZATION_CORE_STAGES
 
 
 if __name__ == "__main__":

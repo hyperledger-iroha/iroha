@@ -126,11 +126,21 @@ first boot with the assertion.
 networks only: a production launcher must not derive the assertion from a missing directory,
 because a lost record store looks the same.
 
-TODO(S7): the Taira validator unit rendered by `scripts/taira_validator_unit.py` starts
-`iroha3d_taira --config … --sora` and has no first-boot form that adds
-`--sumeragi-assert-fresh-key`, so a public reset cannot yet start a fresh chain that commits. The
-reset needs an explicit one-shot first-boot unit (or reset step) that passes the flag once per
-validator.
+For a native public reset, the reviewed topology intent requires
+`sumeragi_assert_fresh_key: true`; the current execution plan retains that explicit assertion in
+the signed inventory. Historical inventory custody never supplies an assertion for a successor.
+Before starting each persistent validator unit, the host dispatcher binds an offline initialization
+intent to the fresh state directory's device/inode, authorization, genesis, validator key and pinned
+daemon/config artifacts. It runs `--initialize-sumeragi-records --sumeragi-assert-fresh-key` without
+network or consensus workers and retains the exact public completion before starting the unit.
+Kura lives under `storage/kura`; records and their external installation log are siblings under
+`storage`, inside the reset's admitted namespace.
+
+An interrupted initialization with a retained intent permits only
+`--check-sumeragi-records-initialization`, which can prove a complete initial record without
+asserting freshness again. Missing or incomplete evidence refuses startup; it is never repaired by
+recreating a record. Persistent units, cached starts, ordinary restarts and restores omit the flag.
+This initialization path does not satisfy the separate S7 real-network soak and cutover gates.
 
 ## 6. Backups, restores and retired records
 

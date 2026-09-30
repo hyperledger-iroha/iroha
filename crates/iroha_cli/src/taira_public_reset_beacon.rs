@@ -66,6 +66,8 @@ const PROVIDER_FIELDS: [&str; 3] = [
 #[norito(deny_unknown_fields)]
 pub(in super::super) struct BeaconBootstrapPlanV1 {
     pub(in super::super) schema: String,
+    /// Explicit signed assertion that these validator keys never signed for the new genesis.
+    pub(in super::super) sumeragi_assert_fresh_key: bool,
     pub(in super::super) request: NativeRequestV1,
     /// Canonical public manifest bytes; native genesis validation binds them to the signed wire.
     pub(in super::super) genesis_manifest: Vec<u8>,
@@ -386,6 +388,11 @@ fn credential_path(inventory: &InventoryV1, index: usize) -> PathBuf {
 
 pub(in super::super) fn validate_plan(inventory: &InventoryV1) -> Result<()> {
     let plan = &inventory.beacon_bootstrap;
+    if !plan.sumeragi_assert_fresh_key {
+        return Err(eyre!(
+            "fresh reset requires an explicit Sumeragi fresh-key assertion"
+        ));
+    }
     let request = &plan.request;
     let expected_roster = inventory
         .validator_clients
@@ -2169,6 +2176,7 @@ pub(in super::super) fn fixture_plan(
     }).collect();
     BeaconBootstrapPlanV1 {
         schema: PLAN_SCHEMA.into(),
+        sumeragi_assert_fresh_key: true,
         request,
         genesis_manifest: b"{}\n".to_vec(),
         genesis_public_key: iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
@@ -2250,6 +2258,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
 
 pub(in super::super) fn load_plan(
     validators: &[ValidatorV1],
+    sumeragi_assert_fresh_key: bool,
     inputs_path: &Path,
     manifest_path: &Path,
     unit_paths: &[PathBuf],
@@ -2279,6 +2288,7 @@ pub(in super::super) fn load_plan(
     }
     Ok(BeaconBootstrapPlanV1 {
         schema: PLAN_SCHEMA.into(),
+        sumeragi_assert_fresh_key,
         request: inputs.request,
         genesis_manifest: manifest,
         genesis_public_key: genesis_public_key.clone(),
@@ -2296,6 +2306,7 @@ pub(in super::super) fn derive_plan(
     let (inputs, _) = read_public::<PreparedBeaconInputsV1>(inputs_path, "native beacon inputs")?;
     inventory.beacon_bootstrap = load_plan(
         &inventory.validators,
+        inventory.beacon_bootstrap.sumeragi_assert_fresh_key,
         inputs_path,
         manifest_path,
         unit_paths,
@@ -2693,6 +2704,24 @@ mod tests {
         let mut absent = json::to_value(&inventory).unwrap();
         absent.as_object_mut().unwrap().remove("beacon_bootstrap");
         assert!(json::from_value::<InventoryV1>(absent).is_err());
+    }
+
+    #[test]
+    fn fresh_key_assertion_is_required_and_bound_in_signed_execution_bytes() {
+        let inventory = reset::sample_inventory_fixture();
+        let original = reset::canonical_inventory_bytes(&inventory).unwrap();
+        let mut changed = inventory.clone();
+        changed.beacon_bootstrap.sumeragi_assert_fresh_key = false;
+        assert!(validate_plan(&changed).is_err());
+        assert_ne!(
+            reset::canonical_inventory_bytes(&changed).unwrap(),
+            original
+        );
+        let mut plan = json::to_value(&inventory.beacon_bootstrap).unwrap();
+        plan.as_object_mut()
+            .unwrap()
+            .remove("sumeragi_assert_fresh_key");
+        assert!(json::from_value::<BeaconBootstrapPlanV1>(plan).is_err());
     }
 
     #[test]

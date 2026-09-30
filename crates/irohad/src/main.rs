@@ -65,6 +65,8 @@ mod sorafs_stream_token_gateway_runtime;
 /// Bounded local readers for startup trust-root artifacts.
 #[path = "main/startup_artifact.rs"]
 mod startup_artifact;
+/// Offline one-shot imported-key safety-record initialization and read-only reconciliation.
+mod sumeragi_records_init;
 /// Native Falcon-backed standalone Taira Bootle/Lantern issuer broker.
 #[cfg(feature = "daemon")]
 pub mod taira_bootle_lantern_broker;
@@ -786,6 +788,16 @@ pub struct StartupArgs {
     /// `--check-config`).
     #[arg(long, conflicts_with = "check_config")]
     pub check_storage: bool,
+    /// Initialize this imported consensus key's safety record at exact authenticated genesis,
+    /// then exit without opening runtime providers or network sockets.
+    ///
+    /// The assertion is one-shot; after an ambiguous result use the read-only check.
+    #[arg(long, requires = "sumeragi_assert_fresh_key", conflicts_with_all = ["check_config", "check_storage", "check_sumeragi_records_initialization"])]
+    pub initialize_sumeragi_records: bool,
+    /// Read complete existing genesis record/store/log custody and print its public receipt.
+    /// Missing, partial, corrupt, or progressed records fail without repair or a fresh assertion.
+    #[arg(long, conflicts_with_all = ["check_config", "check_storage", "initialize_sumeragi_records", "sumeragi_assert_fresh_key"])]
+    pub check_sumeragi_records_initialization: bool,
     /// Require this registered account to retain SoraCloud deployment authority
     /// after executing the exact signed genesis during offline validation.
     #[arg(long, value_name = "ACCOUNT_ID", requires = "check_config")]
@@ -8409,6 +8421,31 @@ fn run_main_with_config_guard(
         }
         return Ok(());
     }
+    if args.startup.initialize_sumeragi_records
+        || args.startup.check_sumeragi_records_initialization
+    {
+        let authenticated = validate_config_and_genesis_for_check(&config, genesis.as_ref(), None)?
+            .ok_or_else(|| {
+                Report::new(MainError::Config).attach(
+                    "safety-record initialization requires locally available signed genesis",
+                )
+            })?;
+        let genesis = genesis.as_ref().ok_or_else(|| {
+            Report::new(MainError::Config)
+                .attach("safety-record initialization requires locally available signed genesis")
+        })?;
+        let mode = if args.startup.initialize_sumeragi_records {
+            sumeragi_records_init::Mode::Initialize
+        } else {
+            sumeragi_records_init::Mode::Check
+        };
+        let receipt = sumeragi_records_init::run(&config, genesis, &authenticated, mode)
+            .map_err(|error| Report::new(MainError::Config).attach(error))?;
+        let json = norito::json::to_json(&receipt)
+            .map_err(|error| Report::new(MainError::Config).attach(error.to_string()))?;
+        println!("{json}");
+        return Ok(());
+    }
     // Resolve deployment-owned executable providers only after the complete
     // static configuration has passed the same offline checks as
     // `--check-config`, and before Tokio or node-owned durable state starts.
@@ -11158,6 +11195,37 @@ mod tests {
         #[allow(unused_imports)]
         use super::*;
         #[test]
+        fn record_initialization_cli_requires_one_shot_assertion_and_separates_read_only_check() {
+            let initialize = "--initialize-sumeragi-records";
+            let check = "--check-sumeragi-records-initialization";
+            let assertion = "--sumeragi-assert-fresh-key";
+            assert_eq!(
+                Args::try_parse_from(["iroha3d", initialize])
+                    .unwrap_err()
+                    .kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+            let parsed = Args::try_parse_from(["iroha3d", initialize, assertion]).unwrap();
+            assert!(parsed.startup.initialize_sumeragi_records);
+            assert!(parsed.startup.sumeragi_assert_fresh_key);
+            let parsed = Args::try_parse_from(["iroha3d", check]).unwrap();
+            assert!(parsed.startup.check_sumeragi_records_initialization);
+            assert!(!parsed.startup.sumeragi_assert_fresh_key);
+            for args in [
+                vec!["iroha3d", check, assertion],
+                vec!["iroha3d", check, initialize, assertion],
+                vec!["iroha3d", initialize, assertion, "--check-config"],
+                vec!["iroha3d", initialize, assertion, "--check-storage"],
+                vec!["iroha3d", check, "--check-config"],
+                vec!["iroha3d", check, "--check-storage"],
+            ] {
+                assert_eq!(
+                    Args::try_parse_from(args).unwrap_err().kind(),
+                    clap::error::ErrorKind::ArgumentConflict
+                );
+            }
+        }
+        #[test]
         fn inrou_deployment_authority_requires_offline_check_config() {
             let flag = "--require-genesis-inrou-deployment-authority";
             let error = Args::try_parse_from(["iroha3d", flag, "public-account"])
@@ -11752,6 +11820,116 @@ mod tests {
             assert_eq!(ready.gas_schedule_hash, pending.gas_schedule_hash);
         }
         #[test]
+        fn offline_record_initialization_binds_executed_genesis_and_reconciles_read_only() {
+            let _registry_guard = instruction_registry_test_guard();
+            iroha_genesis::init_instruction_registry();
+            let mut fixture = offline_semantic_genesis_fixture([]);
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            fixture.config.common.key_pair =
+                KeyPair::from_seed(vec![0x50; 32], Algorithm::BlsNormal);
+            fixture.config.common.peer.id =
+                PeerId::new(fixture.config.common.key_pair.public_key().clone());
+            fixture.config.kura.store_dir = WithOrigin::inline(root.join("kura"));
+            fixture.config.kura.init_mode = InitMode::Strict;
+            fixture.config.sumeragi.records_dir = root.join("records");
+            fixture.config.sumeragi.installation_log = root.join("installation.log");
+            let bootstrap =
+                validate_available_genesis_for_check(&fixture.config, &fixture.genesis, None)
+                    .unwrap()
+                    .0;
+            assert!(
+                sumeragi_records_init::run(
+                    &fixture.config,
+                    &fixture.genesis,
+                    &bootstrap,
+                    sumeragi_records_init::Mode::Check
+                )
+                .is_err()
+            );
+            assert!(!root.join("kura").exists());
+            assert!(!root.join("records").exists());
+            let receipt = sumeragi_records_init::run(
+                &fixture.config,
+                &fixture.genesis,
+                &bootstrap,
+                sumeragi_records_init::Mode::Initialize,
+            )
+            .unwrap();
+            assert_eq!(receipt.genesis_hash, fixture.genesis.0.hash().to_string());
+            assert_eq!(
+                receipt.public_key,
+                fixture.config.common.key_pair.public_key().to_string()
+            );
+            assert_eq!(receipt.store_id.len(), 32);
+            assert_eq!(receipt.record_sha256.len(), 64);
+            let bytes = fs::read(&fixture.config.sumeragi.installation_log).unwrap();
+            assert_eq!(
+                sumeragi_records_init::run(
+                    &fixture.config,
+                    &fixture.genesis,
+                    &bootstrap,
+                    sumeragi_records_init::Mode::Check
+                )
+                .unwrap(),
+                receipt
+            );
+            assert_eq!(
+                fs::read(&fixture.config.sumeragi.installation_log).unwrap(),
+                bytes
+            );
+            let mut locked_config = fixture.config.kura.clone();
+            locked_config.init_mode = InitMode::Fast;
+            let (held_kura, _) = Kura::new_with_configured_lane_catalog(
+                &locked_config,
+                &fixture.config.nexus.lane_config,
+                &fixture.config.nexus.configured_lane_catalog,
+            )
+            .unwrap();
+            assert!(
+                sumeragi_records_init::run(
+                    &fixture.config,
+                    &fixture.genesis,
+                    &bootstrap,
+                    sumeragi_records_init::Mode::Check,
+                )
+                .is_err(),
+                "a running owner excludes offline record inspection"
+            );
+            drop(held_kura);
+            let json = norito::json::to_vec(&receipt).unwrap();
+            assert_eq!(
+                norito::json::from_slice::<sumeragi_records_init::RecordInitializationV1>(&json)
+                    .unwrap(),
+                receipt
+            );
+            let mut value = norito::json::to_value(&receipt).unwrap();
+            value.as_object_mut().unwrap().insert(
+                "private_key".into(),
+                norito::json::Value::String("must refuse".into()),
+            );
+            assert!(
+                norito::json::from_value::<sumeragi_records_init::RecordInitializationV1>(value)
+                    .is_err()
+            );
+            fixture.config.common.key_pair =
+                KeyPair::from_seed(b"foreign-validator".to_vec(), Algorithm::BlsNormal);
+            assert!(
+                sumeragi_records_init::run(
+                    &fixture.config,
+                    &fixture.genesis,
+                    &bootstrap,
+                    sumeragi_records_init::Mode::Initialize
+                )
+                .unwrap_err()
+                .contains("signed-genesis validator")
+            );
+            assert_eq!(
+                fs::read(&fixture.config.sumeragi.installation_log).unwrap(),
+                bytes
+            );
+        }
+        #[test]
         fn check_config_offline_accepts_final_inrou_deployment_capability() {
             let _registry_guard = instruction_registry_test_guard();
             iroha_genesis::init_instruction_registry();
@@ -12200,6 +12378,8 @@ mod tests {
                     check_config: false,
                     json: false,
                     check_storage: false,
+                    initialize_sumeragi_records: false,
+                    check_sumeragi_records_initialization: false,
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
@@ -12268,6 +12448,8 @@ mod tests {
                     check_config: false,
                     json: false,
                     check_storage: false,
+                    initialize_sumeragi_records: false,
+                    check_sumeragi_records_initialization: false,
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
