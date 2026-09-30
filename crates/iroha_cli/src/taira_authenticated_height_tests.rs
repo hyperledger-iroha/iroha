@@ -929,6 +929,10 @@ mod deployment_prefix {
     fn trust() -> TrustV1 {
         let fixture = fixture();
         TrustV1 {
+            observer_routing:
+                crate::taira_dataspace_deploy::DeploymentObserverRoutingV1::ValidatorGuestLoopback {
+                    host_identity_sha256: "1".repeat(64),
+                },
             chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
             account_chain_discriminant: 369,
             genesis_public_key: fixture.genesis.public_key().clone(),

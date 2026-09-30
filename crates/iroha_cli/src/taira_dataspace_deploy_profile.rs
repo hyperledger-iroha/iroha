@@ -1,11 +1,18 @@
-//! Credential-free export of explicitly selected public deployment expectations.
+//! Credential-free export of explicitly selected deployment and observer expectations.
 //!
 //! Retaining a network does not require a reset inventory. The operator selects
-//! the public genesis and peer pins independently; later deployment preflight
-//! checks fresh signed attestations against these expectations.
+//! the public genesis, peer pins and observer role independently; later deployment
+//! preflight checks fresh signed attestations against these expectations.
 
 use super::*;
 use iroha_crypto::PublicKey;
+
+/// Explicit execution role for the selected observer origins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ObserverRoutingMode {
+    RemoteHttps,
+    ValidatorGuestLoopback,
+}
 
 /// Export the existing native trust format without resetting or contacting a network.
 #[derive(Debug, clap::Args)]
@@ -28,6 +35,9 @@ pub(crate) struct ExportProfile {
     /// Public JSON array of the existing four deployment peer records.
     #[arg(long, value_name = "FILE")]
     peers: PathBuf,
+    /// Observe remote HTTPS peers or the four private sockets on this validator guest.
+    #[arg(long, value_enum)]
+    observer_routing: ObserverRoutingMode,
     /// New profile file under an existing current-owner private directory.
     #[arg(long, value_name = "FILE")]
     output: PathBuf,
@@ -62,6 +72,7 @@ fn derive_profile(
     wire: &[u8],
     key_bytes: &[u8],
     peer_bytes: &[u8],
+    observer_routing: DeploymentObserverRoutingV1,
 ) -> Result<DeploymentTrustV1> {
     let text = std::str::from_utf8(key_bytes).wrap_err("public genesis key is not UTF-8")?;
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -73,6 +84,7 @@ fn derive_profile(
     let peers: Vec<DeploymentPeerV1> =
         json::from_slice(peer_bytes).wrap_err("invalid public deployment peer array")?;
     let profile = DeploymentTrustV1 {
+        observer_routing,
         chain: chain.clone(),
         account_chain_discriminant,
         genesis_public_key: key,
@@ -214,7 +226,27 @@ fn publish_profile(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl ExportProfile {
     #[cfg(unix)]
-    pub(crate) fn run_without_client_config(&self, mut output: impl std::io::Write) -> Result<()> {
+    pub(crate) fn run_without_client_config(&self, output: impl std::io::Write) -> Result<()> {
+        self.run_with_host_observer(
+            output,
+            crate::taira_public_reset::observe_validator_guest_host_identity,
+        )
+    }
+
+    #[cfg(unix)]
+    fn run_with_host_observer(
+        &self,
+        mut output: impl std::io::Write,
+        observe: impl FnOnce() -> Result<String>,
+    ) -> Result<()> {
+        let observer_routing = match self.observer_routing {
+            ObserverRoutingMode::RemoteHttps => DeploymentObserverRoutingV1::RemoteHttps,
+            ObserverRoutingMode::ValidatorGuestLoopback => {
+                DeploymentObserverRoutingV1::ValidatorGuestLoopback {
+                    host_identity_sha256: observe()?,
+                }
+            }
+        };
         let wire = PublicInput::read(&self.genesis_signed)?;
         let key = PublicInput::read(&self.genesis_public_key)?;
         let peers = PublicInput::read(&self.peers)?;
@@ -225,6 +257,7 @@ impl ExportProfile {
             &wire.bytes,
             &key.bytes,
             &peers.bytes,
+            observer_routing,
         )?;
         let mut bytes = json::to_vec(&profile)?;
         bytes.push(b'\n');
@@ -266,7 +299,11 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, ExportProfile, DeploymentTrustV1) {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let trust = finality::test_trust();
+        let mut trust = finality::test_trust();
+        trust.observer_routing = DeploymentObserverRoutingV1::RemoteHttps;
+        for (index, peer) in trust.peers.iter_mut().enumerate() {
+            peer.torii_origin = format!("https://validator-{}.example.org/", index + 1);
+        }
         let args = ExportProfile {
             network_id: finality::test_network_id(),
             chain: trust.chain.clone(),
@@ -274,6 +311,7 @@ mod tests {
             genesis_signed: directory.path().join("genesis.signed.nrt"),
             genesis_public_key: directory.path().join("genesis.public_key"),
             peers: directory.path().join("peers.json"),
+            observer_routing: ObserverRoutingMode::RemoteHttps,
             output: directory.path().join("profile.json"),
         };
         fs::write(
@@ -312,6 +350,12 @@ mod tests {
             args.genesis_public_key.display().to_string(),
             "--peers".into(),
             args.peers.display().to_string(),
+            "--observer-routing".into(),
+            match args.observer_routing {
+                ObserverRoutingMode::RemoteHttps => "remote-https",
+                ObserverRoutingMode::ValidatorGuestLoopback => "validator-guest-loopback",
+            }
+            .into(),
             "--output".into(),
             args.output.display().to_string(),
         ])
@@ -359,6 +403,100 @@ mod tests {
     }
 
     #[test]
+    fn retained_profile_export_requires_explicit_observer_routing_cli() {
+        let (_directory, args, _trust) = fixture();
+        let argv = arguments(&args);
+        let position = argv
+            .iter()
+            .position(|arg| arg == "--observer-routing")
+            .unwrap();
+        let mut absent = argv.clone();
+        absent.drain(position..position + 2);
+        assert!(crate::Args::try_parse_from(absent).is_err());
+        let mut unknown = argv.clone();
+        unknown[position + 1] = "automatic".into();
+        assert!(crate::Args::try_parse_from(unknown).is_err());
+        let mut supplied_pin = argv.clone();
+        supplied_pin.extend(["--observer-host-identity-sha256".into(), "1".repeat(64)]);
+        assert!(crate::Args::try_parse_from(supplied_pin).is_err());
+        let mut private = argv;
+        private[position + 1] = "validator-guest-loopback".into();
+        assert!(crate::Args::try_parse_from(private).is_ok());
+        assert!(!args.output.exists());
+    }
+
+    #[test]
+    fn retained_profile_export_observes_private_guest_and_skips_remote_observation() {
+        let (_directory, args, trust) = fixture();
+        let mut output = Vec::new();
+        args.run_with_host_observer(&mut output, || -> Result<String> {
+            panic!("remote HTTPS must not observe a local guest identity")
+        })
+        .unwrap();
+        let actual: DeploymentTrustV1 = json::from_slice(&fs::read(&args.output).unwrap()).unwrap();
+        assert_eq!(actual, trust);
+
+        let (_directory, mut args, mut trust) = fixture();
+        args.observer_routing = ObserverRoutingMode::ValidatorGuestLoopback;
+        let identity = "a".repeat(64);
+        trust.observer_routing = DeploymentObserverRoutingV1::ValidatorGuestLoopback {
+            host_identity_sha256: identity.clone(),
+        };
+        for (index, peer) in trust.peers.iter_mut().enumerate() {
+            peer.torii_origin = format!("http://127.0.0.1:{}/", 8080 + index);
+        }
+        fs::write(&args.peers, json::to_vec(&trust.peers).unwrap()).unwrap();
+        let observed = std::cell::Cell::new(false);
+        let mut output = Vec::new();
+        args.run_with_host_observer(&mut output, || {
+            observed.set(true);
+            Ok(identity)
+        })
+        .unwrap();
+        assert!(observed.get());
+        let actual: DeploymentTrustV1 = json::from_slice(&fs::read(&args.output).unwrap()).unwrap();
+        assert_eq!(actual, trust);
+        validate_deployment_trust(&actual, args.network_id).unwrap();
+        assert!(!output.is_empty());
+    }
+
+    #[test]
+    fn retained_profile_export_rejects_unobserved_or_malformed_private_host_and_mixed_routes() {
+        for defect in 0..8 {
+            let (_directory, mut args, mut trust) = fixture();
+            args.observer_routing = ObserverRoutingMode::ValidatorGuestLoopback;
+            for (index, peer) in trust.peers.iter_mut().enumerate() {
+                peer.torii_origin = format!("http://127.0.0.1:{}/", 8080 + index);
+            }
+            match defect {
+                3 => trust.peers[0].torii_origin = "https://validator.example.org/".into(),
+                4 => trust.peers[0].torii_origin = "http://validator.example.org:8080/".into(),
+                5 => trust.peers[0].torii_origin = "http://localhost:8080/".into(),
+                6 => args.observer_routing = ObserverRoutingMode::RemoteHttps,
+                7 => {
+                    args.observer_routing = ObserverRoutingMode::RemoteHttps;
+                    for (index, peer) in trust.peers.iter_mut().enumerate() {
+                        peer.torii_origin = format!("https://validator-{}.example.org/", index + 1);
+                    }
+                    trust.peers[0].torii_origin = "http://validator-1.example.org/".into();
+                }
+                _ => {}
+            }
+            fs::write(&args.peers, json::to_vec(&trust.peers).unwrap()).unwrap();
+            let mut output = Vec::new();
+            let result = args.run_with_host_observer(&mut output, || match defect {
+                0 => Err(eyre!("guest public identity is unavailable")),
+                1 => Ok("A".repeat(64)),
+                2 => Ok("a".repeat(63)),
+                _ => Ok("a".repeat(64)),
+            });
+            assert!(result.is_err(), "defect {defect}");
+            assert!(output.is_empty(), "defect {defect}");
+            assert!(!args.output.exists(), "defect {defect}");
+        }
+    }
+
+    #[test]
     fn retained_profile_export_rejects_unbound_or_malformed_public_inputs() {
         let (_directory, args, trust) = fixture();
         let wire = fs::read(&args.genesis_signed).unwrap();
@@ -374,7 +512,8 @@ mod tests {
                 args.chain_discriminant,
                 &wire,
                 &key,
-                &peers
+                &peers,
+                trust.observer_routing.clone()
             )
             .is_err()
         );
@@ -389,7 +528,8 @@ mod tests {
                 args.chain_discriminant,
                 &wire,
                 wrong_key.as_bytes(),
-                &peers
+                &peers,
+                trust.observer_routing.clone()
             )
             .is_err()
         );
@@ -400,7 +540,8 @@ mod tests {
                 args.chain_discriminant,
                 &[],
                 &key,
-                &peers
+                &peers,
+                trust.observer_routing.clone()
             )
             .is_err()
         );
@@ -413,7 +554,8 @@ mod tests {
                 args.chain_discriminant,
                 &wire,
                 &padded_key,
-                &peers
+                &peers,
+                trust.observer_routing.clone()
             )
             .is_err()
         );
@@ -426,7 +568,8 @@ mod tests {
                 args.chain_discriminant,
                 &altered_wire,
                 &key,
-                &peers
+                &peers,
+                trust.observer_routing.clone()
             )
             .is_err()
         );
@@ -437,7 +580,8 @@ mod tests {
                 args.chain_discriminant,
                 &wire,
                 &key,
-                b"{}"
+                b"{}",
+                trust.observer_routing.clone()
             )
             .is_err()
         );
@@ -466,7 +610,8 @@ mod tests {
                     args.chain_discriminant,
                     &wire,
                     &key,
-                    &json::to_vec(&changed).unwrap()
+                    &json::to_vec(&changed).unwrap(),
+                    trust.observer_routing.clone()
                 )
                 .is_err()
             );
@@ -483,7 +628,8 @@ mod tests {
                 args.chain_discriminant,
                 &wire,
                 &key,
-                &json::to_vec(&unknown).unwrap()
+                &json::to_vec(&unknown).unwrap(),
+                trust.observer_routing.clone()
             )
             .is_err()
         );

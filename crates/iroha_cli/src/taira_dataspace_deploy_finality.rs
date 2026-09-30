@@ -71,11 +71,25 @@ fn read_four_peers<T: Sync, R: Send>(
 }
 
 fn peer_clients<C: RunContext>(context: &C, trust: &TrustV1) -> Result<Vec<Client>> {
+    peer_clients_with_host_observer(
+        context,
+        trust,
+        crate::taira_public_reset::observe_validator_guest_host_identity,
+    )
+}
+
+fn peer_clients_with_host_observer<C: RunContext>(
+    context: &C,
+    trust: &TrustV1,
+    observe_host: impl FnOnce() -> Result<String>,
+) -> Result<Vec<Client>> {
     require(
         context.config().chain == trust.chain
             && context.config().account_chain_discriminant == trust.account_chain_discriminant,
         "runtime chain identity differs from the selected public trust profile",
     )?;
+    trust.observer_routing.validate(&trust.peers)?;
+    trust.observer_routing.require_execution_host(observe_host)?;
     trust
         .peers
         .iter()
@@ -89,10 +103,95 @@ fn peer_clients<C: RunContext>(context: &C, trust: &TrustV1) -> Result<Vec<Clien
         .collect()
 }
 
-/// Public target profile selected independently of the server's proof responses.
+/// Observer routing selected independently of the server's proof responses.
+#[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub(crate) enum ObserverRoutingV1 {
+    /// Direct remote HTTPS observations, with no local host assertion.
+    #[norito(rename = "remote_https")]
+    RemoteHttps,
+    /// Direct loopback observations on the independently pinned validator guest.
+    #[norito(rename = "validator_guest_loopback")]
+    ValidatorGuestLoopback {
+        /// SHA256 of the canonical public Ed25519 SSH host-key identity.
+        host_identity_sha256: String,
+    },
+}
+
+impl ObserverRoutingV1 {
+    fn validate(&self, peers: &[PeerV1]) -> Result<()> {
+        require(
+            peers.len() == VERIFICATION_PEERS,
+            "observer routing requires exactly four validator origins",
+        )?;
+        if let Self::ValidatorGuestLoopback {
+            host_identity_sha256,
+        } = self
+        {
+            require(
+                host_identity_sha256.len() == 64
+                    && host_identity_sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "validator guest observer requires a canonical SSH host identity SHA256",
+            )?;
+        }
+        let mut origins = BTreeSet::new();
+        for peer in peers {
+            let origin: url::Url = peer.torii_origin.parse()?;
+            let loopback = match origin.host() {
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                Some(url::Host::Domain(domain)) => {
+                    domain == "localhost" || domain.ends_with(".localhost")
+                }
+                None => false,
+            };
+            let route_matches = match self {
+                Self::RemoteHttps => {
+                    origin.scheme() == "https" && origin.host().is_some() && !loopback
+                }
+                Self::ValidatorGuestLoopback { .. } => {
+                    origin.scheme() == "http"
+                        && origin.host_str() == Some("127.0.0.1")
+                        && origin.port().is_some_and(|port| port != 0)
+                }
+            };
+            require(
+                route_matches
+                    && origins.insert(origin.as_str().to_owned())
+                    && origin.path() == "/"
+                    && origin.username().is_empty()
+                    && origin.password().is_none()
+                    && origin.query().is_none()
+                    && origin.fragment().is_none()
+                    && origin.as_str() == peer.torii_origin,
+                "validator origins differ from the explicit observer routing role",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn require_execution_host(&self, observe_host: impl FnOnce() -> Result<String>) -> Result<()> {
+        if let Self::ValidatorGuestLoopback {
+            host_identity_sha256,
+        } = self
+        {
+            require(
+                observe_host()? == *host_identity_sha256,
+                "validator loopback observations must execute on the pinned guest SSH host",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Target and observer profile selected independently of server proof responses.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub(crate) struct TrustV1 {
+    /// Mandatory observer transport and execution-host policy.
+    pub(crate) observer_routing: ObserverRoutingV1,
     /// Explicit network-operator pin; chain IDs are not encoded in signed genesis.
     pub(crate) chain: iroha_model_base::chain::ChainId,
     /// Explicit address-format pin selected with the network profile.
@@ -159,6 +258,7 @@ impl TrustV1 {
             .map(|(key, pop)| (PeerId::new(key), pop))
             .collect();
         validate_peer_selection(&self.peers, &validators)?;
+        self.observer_routing.validate(&self.peers)?;
         Ok(Authority {
             chain: self.chain.clone(),
             network,
@@ -1406,6 +1506,9 @@ pub(super) fn test_trust() -> TrustV1 {
     let (block, key) = crate::taira_public_reset::deployment_genesis_fixture();
     let validators = iroha_genesis::signed_genesis_validator_pops(&block).unwrap();
     TrustV1 {
+        observer_routing: ObserverRoutingV1::ValidatorGuestLoopback {
+            host_identity_sha256: "1".repeat(64),
+        },
         chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
         account_chain_discriminant: 369,
         genesis_public_key: key.public_key().clone(),

@@ -65,6 +65,18 @@ fn runtime_path(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validator signers operate only at their distinct authenticated guest sockets.
+fn validator_client_origin(index: usize) -> Result<String> {
+    if index >= VALIDATOR_SLUGS.len() {
+        return Err(eyre!(
+            "validator client index is outside the four-peer bundle"
+        ));
+    }
+    let origin = format!("http://127.0.0.1:{}/", 8080 + index);
+    validate_candidate_probe_origin(&origin)?;
+    Ok(origin)
+}
+
 fn private_bytes(path: &Path, maximum: u64, label: &str) -> Result<Zeroizing<Vec<u8>>> {
     let pinned = pin_owner_private_file(path, label)?;
     if pinned.snapshot.len == 0 {
@@ -532,7 +544,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
                 return Err(eyre!("generated validator faucet policies differ"));
             }
             faucet = Some(policy);
-            let origin = format!("https://{}.sora.org/", VALIDATOR_SLUGS[index]);
+            let origin = validator_client_origin(index)?;
             files.push((
                 [
                     "validator-client-1.toml",
@@ -544,8 +556,8 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             ));
             clients.push(ValidatorClientV1 {
                 slug: VALIDATOR_SLUGS[index].into(),
-                torii_origin: origin,
-                probe_origin: format!("http://127.0.0.1:{}/", 8080 + index),
+                torii_origin: origin.clone(),
+                probe_origin: origin,
                 account_id: row.validator.clone(),
                 peer_id: row.peer_id.clone(),
             });
@@ -777,6 +789,38 @@ mod tests {
             Some("fixture-secret-marker")
         );
         assert!(!rendered.contains_key("network_id_file"));
+        for (index, expected) in [
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.1:8081/",
+            "http://127.0.0.1:8082/",
+            "http://127.0.0.1:8083/",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let origin = validator_client_origin(index).unwrap();
+            assert_eq!(origin, expected);
+            let private = render_client(
+                &parsed,
+                &network,
+                &origin,
+                kp.public_key(),
+                "fixture-secret-marker",
+            )
+            .unwrap();
+            let private: toml::Table =
+                toml::from_str(std::str::from_utf8(&private).unwrap()).unwrap();
+            assert_eq!(
+                private.get("torii_url").and_then(toml::Value::as_str),
+                Some(expected)
+            );
+            assert_eq!(
+                private.get("network_id").and_then(toml::Value::as_str),
+                Some(network_text.as_str())
+            );
+        }
+        assert!(validator_client_origin(4).is_err());
+        assert!(validator_client_origin(usize::MAX).is_err());
         crate::soracloud::zeroize_taira_toml_table(&mut parsed);
     }
 

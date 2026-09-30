@@ -272,6 +272,25 @@ fn distinct_new_clients(
     )
 }
 
+/// Fresh client routing comes from the native daemon, never a predecessor's public alias.
+#[cfg(any(target_os = "linux", test))]
+fn candidate_client_origin(
+    selected_probe_origin: &str,
+    derived_probe_origin: &str,
+    client_origin: &str,
+) -> Result<String> {
+    reset::validate_candidate_probe_origin(derived_probe_origin)?;
+    need(
+        derived_probe_origin == selected_probe_origin,
+        "candidate probe origin differs from retained topology and daemon bind",
+    )?;
+    need(
+        client_origin == derived_probe_origin,
+        "candidate client Torii origin differs from its native private probe socket",
+    )?;
+    Ok(derived_probe_origin.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,6 +568,53 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn topology_candidate_uses_native_private_origin_without_operationalizing_retained_alias() {
+        let mut selected = terminal_fixture();
+        for (index, expected) in [
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.1:8081/",
+            "http://127.0.0.1:8082/",
+            "http://127.0.0.1:8083/",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let old = &mut selected.validator_clients[index];
+            old.torii_origin = format!("https://taira-validator-{}.sora.org/", index + 1);
+            let retained_alias = old.torii_origin.clone();
+            assert_eq!(
+                candidate_client_origin(&old.probe_origin, expected, expected).unwrap(),
+                expected
+            );
+            assert_eq!(old.torii_origin, retained_alias);
+            assert!(candidate_client_origin(&old.probe_origin, expected, &retained_alias).is_err());
+        }
+    }
+
+    #[test]
+    fn topology_candidate_rejects_substituted_probe_and_client_sockets() {
+        let selected = "http://127.0.0.1:8080/";
+        assert!(candidate_client_origin(selected, "http://127.0.0.1:8081/", selected).is_err());
+        for foreign in [
+            "http://192.168.64.3:8080/",
+            "http://localhost:8080/",
+            "http://127.0.0.1:8080/prefix/",
+            "http://operator@127.0.0.1:8080/",
+            "https://taira.sora.org/",
+            "http://127.0.0.1:8081/",
+        ] {
+            assert!(
+                candidate_client_origin(selected, selected, foreign).is_err(),
+                "{foreign}"
+            );
+            assert!(
+                candidate_client_origin(selected, foreign, foreign).is_err(),
+                "{foreign}"
+            );
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -798,20 +864,16 @@ impl PrepareTopologyIntent {
                     "candidate validator client",
                     &public.genesis_hash,
                 )?;
-                let origin = old.validator_clients[index].torii_origin.clone();
-                need(
-                    client.torii_api_url.as_str() == origin.as_str(),
-                    "candidate client Torii origin differs from retained topology",
-                )?;
                 let (peer_id, probe_origin, current_policy) = daemon_identity(
                     &self.validator_config[index],
                     &release,
                     &public,
                     &mut observed,
                 )?;
-                need(
-                    probe_origin == old.validator_clients[index].probe_origin,
-                    "candidate probe origin differs from retained topology and daemon bind",
+                let origin = candidate_client_origin(
+                    &old.validator_clients[index].probe_origin,
+                    &probe_origin,
+                    client.torii_api_url.as_str(),
                 )?;
                 if let Some(expected) = &policy {
                     need(

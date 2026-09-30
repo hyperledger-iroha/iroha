@@ -91,6 +91,7 @@ mod host;
 #[path = "taira_public_reset_validator_config.rs"]
 mod validator_config;
 pub(crate) use host::maintenance::StoppedOwnerMaintenance;
+pub(crate) use host::observe_validator_guest_host_identity;
 #[path = "taira_public_reset_deployment_profile.rs"]
 mod deployment_profile;
 #[path = "taira_public_reset_inputs.rs"]
@@ -1132,6 +1133,7 @@ struct ValidatorV1 {
 #[norito(deny_unknown_fields)]
 struct ValidatorClientV1 {
     slug: String,
+    /// Private client origin on the authenticated execution host, equal to the candidate probe.
     torii_origin: String,
     /// Direct local candidate Torii origin, bound to the admitted validator socket.
     probe_origin: String,
@@ -1830,6 +1832,7 @@ fn validate_inventory_with_revision(
 ) -> Result<()> {
     let _chain_guard = enter_inventory_chain_discriminant(inventory)?;
     validate_inventory_custody_with_revision(inventory, validate_revision)?;
+    validate_validator_client_origins(&inventory.validator_clients)?;
     host::beacon::validate_plan(inventory)?;
     validate_timeout_policy(inventory)
 }
@@ -1926,20 +1929,10 @@ fn validate_inventory_custody_with_revision<Beacon>(
     }
     let mut client_accounts = BTreeSet::new();
     let mut client_peers = BTreeSet::new();
-    let mut probe_origins = BTreeSet::new();
-    let mut public_origins = BTreeSet::new();
     let mut client_placement_targets = BTreeSet::new();
     for (client, expected_slug) in inventory.validator_clients.iter().zip(VALIDATOR_SLUGS) {
-        validate_validator_public_origin(&client.torii_origin)?;
-        if !public_origins.insert(&client.torii_origin) {
-            return Err(eyre!("validator public Torii origins must be distinct"));
-        }
-        validate_candidate_probe_origin(&client.probe_origin)?;
-        if !probe_origins.insert(&client.probe_origin) {
-            return Err(eyre!(
-                "candidate Torii origins must bind four distinct sockets"
-            ));
-        }
+        // A terminal predecessor's URLs are inert signed metadata. Only the current
+        // execution inventory interprets them through validate_validator_client_origins.
         if client.slug != expected_slug
             || client.account_id.is_empty()
             || client.peer_id.is_empty()
@@ -1947,7 +1940,7 @@ fn validate_inventory_custody_with_revision<Beacon>(
             || !client_peers.insert(client.peer_id.clone())
         {
             return Err(eyre!(
-                "validator client identities must bind four distinct ordered account/peer pairs and Torii origins"
+                "validator client identities must bind four distinct ordered account/peer pairs"
             ));
         }
         let account = AccountId::parse_encoded(&client.account_id)
@@ -2501,33 +2494,26 @@ fn validate_platform(platform: &PlatformV1, required_kvm_api_version: Option<u32
     Ok(())
 }
 
-/// Public validator routing is selected by the reviewed inventory, independently
-/// of role slugs. Preserve the signed request path by admitting HTTPS roots only.
-fn validate_validator_public_origin(origin: &str) -> Result<()> {
-    let url = url::Url::parse(origin).wrap_err("validator public Torii origin is invalid")?;
-    let Some(url::Host::Domain(host)) = url.host() else {
+/// Current validator clients use the four candidate sockets on the authenticated guest.
+fn validate_validator_client_origins(clients: &[ValidatorClientV1]) -> Result<()> {
+    if clients.len() != VALIDATOR_SLUGS.len() {
         return Err(eyre!(
-            "validator public Torii origin requires a DNS hostname"
+            "validator clients require exactly four private Torii origins"
         ));
-    };
-    validate_hostname(host).wrap_err("validator public Torii hostname is invalid")?;
-    if host.split('.').any(|label| {
-        label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
-    }) || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-        || url.port() == Some(0)
-        || url.as_str() != origin
-    {
-        return Err(eyre!(
-            "validator public Torii origin must be one canonical HTTPS DNS root without credentials, query, fragment, or path prefix"
-        ));
+    }
+    let mut origins = BTreeSet::new();
+    for (index, client) in clients.iter().enumerate() {
+        validate_candidate_probe_origin(&client.probe_origin)?;
+        if !origins.insert(&client.probe_origin) {
+            return Err(eyre!("validator client Torii origins must be distinct"));
+        }
+        if client.probe_origin != format!("http://127.0.0.1:{}/", 8080 + index)
+            || client.torii_origin != client.probe_origin
+        {
+            return Err(eyre!(
+                "validator client Torii origin must equal its exact ordered private candidate socket"
+            ));
+        }
     }
     Ok(())
 }
@@ -9439,15 +9425,14 @@ mod executor_model {
         }
 
         #[test]
-        fn validator_public_origins_require_distinct_canonical_https_roots() {
-            let mut inventory = sample_inventory();
-            validate_inventory_structure(&inventory).expect("existing canonical HTTPS roots");
-            for (index, client) in inventory.validator_clients.iter_mut().enumerate() {
-                client.torii_origin = format!("https://test.example.org:{}/", 8443 + index);
-            }
-            validate_inventory_structure(&inventory)
-                .expect("four authenticated peers on distinct HTTPS ports");
+        fn validator_client_origins_require_exact_private_candidate_sockets() {
+            let inventory = sample_inventory();
+            validate_inventory_structure(&inventory).expect("four exact private candidate sockets");
+            validate_validator_client_origins(&inventory.validator_clients).unwrap();
+            assert!(validate_validator_client_origins(&inventory.validator_clients[..3]).is_err());
             let mut duplicate = inventory.clone();
+            duplicate.validator_clients[1].probe_origin =
+                duplicate.validator_clients[0].probe_origin.clone();
             duplicate.validator_clients[1].torii_origin =
                 duplicate.validator_clients[0].torii_origin.clone();
             assert!(
@@ -9468,7 +9453,19 @@ mod executor_model {
                 assert!(validate_inventory_structure(&duplicate).is_err(), "{field}");
             }
             for origin in [
+                "http://127.0.0.1:8081/",
+                "http://127.0.0.1:8084/",
+                "http://127.0.0.1:0/",
+                "http://127.0.0.1:80/",
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8080/path",
+                "http://127.0.0.1:8080/?query=1",
+                "http://127.0.0.1:8080/#fragment",
+                "http://user@127.0.0.1:8080/",
+                "http://localhost:8080/",
+                "http://192.0.2.1:8080/",
                 "http://test.example.org:8443/",
+                "https://taira-validator-1.sora.org/",
                 "https://test.example.org:0/",
                 "https://test.example.org:443/",
                 "https://test.example.org:8443",
@@ -9486,13 +9483,36 @@ mod executor_model {
                 "https://test..example.org:8443/",
                 "https://-test.example.org:8443/",
             ] {
-                assert!(
-                    validate_validator_public_origin(origin).is_err(),
-                    "{origin}"
-                );
                 let mut invalid = inventory.clone();
                 invalid.validator_clients[0].torii_origin = origin.to_owned();
                 assert!(validate_inventory_structure(&invalid).is_err(), "{origin}");
+                invalid.validator_clients[0].probe_origin = origin.to_owned();
+                assert!(validate_inventory_structure(&invalid).is_err(), "{origin}");
+            }
+        }
+
+        #[test]
+        fn historical_validator_origins_are_inert_signed_custody_metadata() {
+            let mut inventory = sample_inventory();
+            for (index, client) in inventory.validator_clients.iter_mut().enumerate() {
+                client.torii_origin = format!("https://taira-validator-{}.sora.org/", index + 1);
+            }
+            assert!(validate_inventory_structure(&inventory).is_err());
+            let mut value: Value =
+                json::from_slice(&canonical_inventory_bytes(&inventory).unwrap()).unwrap();
+            value.as_object_mut().unwrap().insert(
+                "beacon_bootstrap".into(),
+                norito::json!({"uninterpreted_terminal_evidence": {"round": 17}}),
+            );
+            let bytes = json::to_vec(&value).unwrap();
+            let (retained, _guard) = history::decode(&bytes, "terminal inventory").unwrap();
+            for (original, retained) in inventory
+                .validator_clients
+                .iter()
+                .zip(retained.validator_clients)
+            {
+                assert_eq!(retained.torii_origin, original.torii_origin);
+                assert_eq!(retained.probe_origin, original.probe_origin);
             }
         }
 
@@ -9795,7 +9815,7 @@ mod executor_model {
                     .expect("deterministic validator peer key");
                     ValidatorClientV1 {
                         slug: (*slug).to_owned(),
-                        torii_origin: format!("https://taira-validator-{}.sora.org/", index + 1),
+                        torii_origin: format!("http://127.0.0.1:{}/", 8080 + index),
                         probe_origin: format!("http://127.0.0.1:{}/", 8080 + index),
                         account_id: AccountId::new(account_key.public_key().clone()).to_string(),
                         peer_id: PeerId::from(peer_key.public_key().clone()).to_string(),

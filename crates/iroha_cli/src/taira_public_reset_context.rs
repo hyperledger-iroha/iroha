@@ -260,6 +260,7 @@ pub(in super::super) fn derive_reset_context(
         &public.canary_onboarding_request,
         &release.validators,
         &intent.validator_clients,
+        &release.edge.endpoint.host_identity_sha256,
         &public,
         &wire_bytes,
     )?;

@@ -41,6 +41,7 @@ iroha dataspace export-profile \
   --genesis-signed /PUBLIC/genesis.signed.nrt \
   --genesis-public-key /PUBLIC/genesis.public_key \
   --peers /PUBLIC/peers.json \
+  --observer-routing remote-https \
   --output /PRIVATE/network-profile.json
 ```
 
@@ -52,6 +53,14 @@ The chain ID and account discriminant are independent operator pins: signed
 genesis does not contain them. Do not obtain expected pins from an untrusted
 endpoint. Existing public-reset preparation can produce the same profile through
 `iroha taira public-reset export-deployment-profile`.
+
+Observer routing is mandatory. `remote-https` admits four distinct HTTPS roots
+outside loopback. For four private loopback sockets, select
+`--observer-routing validator-guest-loopback` on the validator guest: native
+export pins its fixed public SSH host key, and later verification checks that
+host before creating peer clients. The Taira public-reset exporter derives this
+guest-local role from the common signed host identity of its four validators and
+edge. The public consumer endpoint remains `https://taira.sora.org/`.
 
 ## Planning, execution and recovery
 

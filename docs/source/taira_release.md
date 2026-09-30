@@ -523,15 +523,30 @@ The certificate must be committed on all four validators, followed by all four
 observes complete authenticated Retain transitions on finalized workload
 blocks; it never creates empty blocks.
 
-Public validator client settings can reference the native-generated
+Validator client settings can reference the native-generated
 `runtime/taira-runtime-signers/peerN.private_key` sidecar through
 `account.private_key_file`. Use the exact checked `network_id_file`, account
-`chain_discriminant = 369`, and each validator's Torii origin. Extract the
+`chain_discriminant = 369`, and each validator's private Torii origin. Extract the
 canonical public key from its generated public manifest account with the native
 `iroha tools address convert ACCOUNT --profile taira --format public-key`.
 This representation requires a single-signatory account and rejects multisig
 controllers. No private configuration parsing is needed to construct these
 public fields and file references; native loading validates the key pair.
+
+The consumer endpoint is `https://taira.sora.org/`. Native validator clients use
+the four ordered guest sockets `http://127.0.0.1:8080/` through
+`http://127.0.0.1:8083/`, equal to their admitted probe origins. Successor topology
+derives those origins from the exact daemon configuration and retained probe
+sockets; predecessor public aliases remain inert signed custody metadata. The
+canary client continues to use the public endpoint.
+
+An exported deployment trust profile declares its observer routing explicitly.
+The Taira exporter binds guest-local observers to the common signed SSH host
+identity of all four validators and the edge. Dataspace verification checks that
+identity through the fixed public host-key file before creating any peer client;
+run this operator workflow on the admitted Linux guest. Remote HTTPS observer
+profiles use their separate explicit routing mode. Neither mode substitutes
+repeated public-root reads for four independently authenticated validators.
 
 Each candidate validator includes eight exact artifact roles, including same-release
 Kagami and the `validator_unit` artifact at

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::taira_dataspace_deploy::{
-    DeploymentPeerV1, DeploymentTrustV1, validate_deployment_trust,
+    DeploymentObserverRoutingV1, DeploymentPeerV1, DeploymentTrustV1, validate_deployment_trust,
 };
 use iroha_data_model::NetworkId;
 
@@ -30,6 +30,7 @@ fn derive_profile(
         &inventory.canary_onboarding_request,
         &inventory.validators,
         &inventory.validator_clients,
+        &inventory.edge.endpoint.host_identity_sha256,
         public,
         wire,
     )
@@ -43,6 +44,7 @@ pub(super) fn derive_admitted_profile(
     canary_onboarding_request: &AccountOnboardingPlanRequestV1,
     validators: &[ValidatorV1],
     validator_clients: &[ValidatorClientV1],
+    edge_host_identity_sha256: &str,
     public: &public_inputs::PublicInputsV1,
     wire: &[u8],
 ) -> Result<DeploymentTrustV1> {
@@ -52,6 +54,14 @@ pub(super) fn derive_admitted_profile(
     {
         return Err(eyre!(
             "inventory differs from the selected native public input bundle"
+        ));
+    }
+    if validators
+        .iter()
+        .any(|validator| validator.endpoint.host_identity_sha256 != edge_host_identity_sha256)
+    {
+        return Err(eyre!(
+            "guest-local deployment profile requires one pinned validator and edge SSH host"
         ));
     }
     // Full inventory admission already enforces this. The standalone public
@@ -100,6 +110,9 @@ pub(super) fn derive_admitted_profile(
         });
     }
     let profile = DeploymentTrustV1 {
+        observer_routing: DeploymentObserverRoutingV1::ValidatorGuestLoopback {
+            host_identity_sha256: edge_host_identity_sha256.to_owned(),
+        },
         chain: CHAIN_ID.into(),
         account_chain_discriminant: CHAIN_DISCRIMINANT,
         genesis_public_key: public.genesis_public_key.clone(),
@@ -118,6 +131,7 @@ struct ExportReceiptV1 {
     profile_sha256: String,
     inventory_sha256: String,
     signed_genesis_sha256: String,
+    observer_routing: DeploymentObserverRoutingV1,
     target_expectation_only: bool,
     authorization_verified: bool,
     deployment_verified: bool,
@@ -152,6 +166,7 @@ pub(super) fn export(args: &ExportDeploymentProfile, output: &mut impl Write) ->
         profile_sha256: sha256_hex(&bytes),
         inventory_sha256: sha256_hex(&inventory_bytes),
         signed_genesis_sha256: public.signed_genesis_sha256,
+        observer_routing: profile.observer_routing.clone(),
         target_expectation_only: true,
         authorization_verified: false,
         deployment_verified: false,
@@ -176,6 +191,7 @@ mod tests {
             &inventory.canary_onboarding_request,
             &inventory.validators,
             &inventory.validator_clients,
+            &inventory.edge.endpoint.host_identity_sha256,
             public,
             wire,
         )
@@ -261,6 +277,39 @@ mod tests {
     }
 
     #[test]
+    fn deployment_profile_binds_private_observer_to_all_five_ssh_host_pins() {
+        let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
+        let (inventory, public, wire) = fixture();
+        let profile = admitted_inventory_profile(&inventory, &public, &wire).unwrap();
+        assert_eq!(
+            profile.observer_routing,
+            DeploymentObserverRoutingV1::ValidatorGuestLoopback {
+                host_identity_sha256: inventory.edge.endpoint.host_identity_sha256.clone(),
+            }
+        );
+        for index in 0..VALIDATOR_SLUGS.len() {
+            let mut wrong = inventory.clone();
+            wrong.validators[index].endpoint.host_identity_sha256 = "a".repeat(64);
+            assert!(
+                admitted_inventory_profile(&wrong, &public, &wire)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("one pinned validator and edge SSH host"),
+                "validator {} must bind the exported observer host",
+                index + 1,
+            );
+        }
+        let mut wrong_edge = inventory;
+        wrong_edge.edge.endpoint.host_identity_sha256 = "a".repeat(64);
+        assert!(
+            admitted_inventory_profile(&wrong_edge, &public, &wire)
+                .unwrap_err()
+                .to_string()
+                .contains("one pinned validator and edge SSH host"),
+        );
+    }
+
+    #[test]
     fn deployment_profile_rejects_genesis_artifact_peer_and_slot_substitution() {
         let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let (inventory, public, wire) = fixture();
@@ -322,6 +371,7 @@ mod tests {
             &inventory.canary_onboarding_request,
             &inventory.validators,
             &inventory.validator_clients,
+            &inventory.edge.endpoint.host_identity_sha256,
             &public,
             &wire,
         )
@@ -347,6 +397,7 @@ mod tests {
                 &inventory.canary_onboarding_request,
                 &validators,
                 &clients,
+                &inventory.edge.endpoint.host_identity_sha256,
                 &public,
                 &wire,
             )

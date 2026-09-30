@@ -56,7 +56,10 @@ mod profile;
 pub(crate) use finality::authenticated_height::{
     AuthenticatedHeightObserverV1, HeightObservationV1, VerifiedCommittedHeightV1,
 };
-pub(crate) use finality::{PeerV1 as DeploymentPeerV1, TrustV1 as DeploymentTrustV1};
+pub(crate) use finality::{
+    ObserverRoutingV1 as DeploymentObserverRoutingV1, PeerV1 as DeploymentPeerV1,
+    TrustV1 as DeploymentTrustV1,
+};
 
 pub(crate) fn validate_deployment_trust(
     trust: &DeploymentTrustV1,

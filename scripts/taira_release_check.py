@@ -170,10 +170,10 @@ STAGES = (
         "taira_public_reset::host::tests::doctor_report_requires_the_exact_first_release_check_surface",
     )),
     ("complete effective account permission reads", (
-        "tests::account_permission_list_reads_complete_effective_fanout_before_global_pagination",
-        "tests::account_permission_list_rejects_partial_or_non_effective_pages_without_output",
-        "tests::account_permission_list_rejects_zero_pagination_before_http",
-        "tests::account_permission_list_propagates_server_page_cap_rejection",
+        "tests::canonical_reads::account_permission_list_reads_complete_effective_fanout_before_global_pagination",
+        "tests::canonical_reads::account_permission_list_rejects_partial_or_non_effective_pages_without_output",
+        "tests::canonical_reads::account_permission_list_rejects_zero_pagination_before_http",
+        "tests::canonical_reads::account_permission_list_propagates_server_page_cap_rejection",
     )),
     ("public account key conversion", (
         "address::tests::public_key_output_roundtrips_taira_i105_and_cli_format",
@@ -344,7 +344,8 @@ STAGES = (
         "taira_public_reset::executor_model::tests::candidate_qualification_completes_before_public_cutover",
         "taira_public_reset::executor_model::tests::candidate_failure_never_exposes_the_public_edge",
         "taira_public_reset::executor_model::tests::candidate_probe_origins_reject_cross_host_or_substituted_sockets",
-        "taira_public_reset::executor_model::tests::validator_public_origins_require_distinct_canonical_https_roots",
+        "taira_public_reset::executor_model::tests::validator_client_origins_require_exact_private_candidate_sockets",
+        "taira_public_reset::executor_model::tests::historical_validator_origins_are_inert_signed_custody_metadata",
         "taira_public_reset::executor_model::tests::public_verification_failure_rolls_back_edge_before_validators",
         "taira_public_reset::executor_model::tests::every_classifier_reachable_recovery_phase_reopens_with_exact_cursor",
         "taira::tests::candidate_inrou_qualifies_runtime_before_public_discovery_exists",
@@ -433,7 +434,7 @@ TORII_STAGES = (("routed onboarding and faucet contracts", (
 )),)
 
 STAGES += (("exact authenticated transaction lookup", (
-    "tests::transaction_get_uses_exact_authenticated_details_and_preserves_rejection",
+    "tests::canonical_reads::transaction_get_uses_exact_authenticated_details_and_preserves_rejection",
 )),)
 
 CRYPTO_STAGES = (("puzzle cancellation and exact solution predicate", (
@@ -558,7 +559,7 @@ CLIENT_STAGES += (("canonical executed block execution commitments", (
 )),)
 
 STAGES += (("exact signed asset lookup and native missing-asset diagnostics", (
-    "tests::ledger_asset_get_uses_exact_singular_query_and_preserves_missing_asset_diagnostic",
+    "tests::canonical_reads::ledger_asset_get_uses_exact_singular_query_and_preserves_missing_asset_diagnostic",
 )),)
 
 DAEMON_STAGES = (("offline final genesis deployment authority", (
@@ -1068,6 +1069,7 @@ CLIENT_STAGES += (("challenge-bound public finality attestations", (
 
 STAGES += (("native public deployment profile export", (
     'taira_public_reset::deployment_profile::tests::deployment_profile_binds_native_genesis_and_ordered_inventory_peers',
+    'taira_public_reset::deployment_profile::tests::deployment_profile_binds_private_observer_to_all_five_ssh_host_pins',
     'taira_public_reset::deployment_profile::tests::deployment_profile_rejects_genesis_artifact_peer_and_slot_substitution',
     'taira_public_reset::deployment_profile::tests::deployment_profile_command_parses_without_private_or_runtime_arguments',
 )), )
@@ -1152,6 +1154,20 @@ STAGES += (("retained-network public deployment profile export", (
     'taira_dataspace_deploy::profile::tests::retained_profile_export_rejects_unbound_or_malformed_public_inputs',
     'taira_dataspace_deploy::profile::tests::retained_profile_export_rejects_changed_linked_and_unsafe_files',
     'taira_dataspace_deploy::profile::tests::retained_profile_export_dispatch_rejects_credential_and_transaction_globals',
+    'taira_dataspace_deploy::profile::tests::retained_profile_export_requires_explicit_observer_routing_cli',
+    'taira_dataspace_deploy::profile::tests::retained_profile_export_observes_private_guest_and_skips_remote_observation',
+    'taira_dataspace_deploy::profile::tests::retained_profile_export_rejects_unobserved_or_malformed_private_host_and_mixed_routes',
+)), )
+
+STAGES += (("explicit private validator observer custody", (
+    'taira_public_reset::runtime_clients::tests::rendered_clients_bind_exact_identity_and_hide_input_secret_on_error',
+    'taira_public_reset::host::tests::validator_guest_public_host_identity_is_bounded_and_preserves_exact_key_hash',
+    'taira_public_reset::host::dispatcher_transition::prepare::topology::tests::topology_candidate_uses_native_private_origin_without_operationalizing_retained_alias',
+    'taira_public_reset::host::dispatcher_transition::prepare::topology::tests::topology_candidate_rejects_substituted_probe_and_client_sockets',
+    'taira_dataspace_deploy::finality::tests::deployment_observer_routing_requires_explicit_mode_and_canonical_host_pin',
+    'taira_dataspace_deploy::finality::tests::deployment_observer_routing_rejects_missing_duplicate_and_mixed_origins',
+    'taira_dataspace_deploy::finality::tests::deployment_peer_clients_require_exact_guest_host_before_requests',
+    'taira_dataspace_deploy::finality::tests::deployment_remote_peer_clients_never_observe_local_guest_host',
 )), )
 
 CLIENT_STAGES += (("blocking SDK transport ownership between calls", (
@@ -1694,10 +1710,10 @@ CORE_ADMISSION_STARTUP_STAGES += CORE_STATE_CAPTURE_STAGES
 
 
 CORE_STATE_ACQUISITION_STAGES = (("original State acquisition and executing-block retirement", (
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::pristine_stage_refusal_releases_membership_before_world_notification',
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::complete_state_block_drop_releases_membership_before_world_notification',
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::pristine_stage_panic_releases_healthy_membership_before_world_notification',
-    'state::carrier_preparation::tests::state_acquisition_drop_tests::acquired_runtime_result_drop_releases_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::pristine_stage_refusal_releases_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::complete_state_block_drop_releases_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::pristine_stage_panic_releases_healthy_membership_before_world_notification',
+    'state::acquisition_fixture_tests::state_acquisition_drop_tests::acquired_runtime_result_drop_releases_membership_before_world_notification',
 )), )
 CORE_STAGES += CORE_STATE_ACQUISITION_STAGES
 CORE_STARTUP_STAGES += CORE_STATE_ACQUISITION_STAGES
@@ -1949,7 +1965,7 @@ CORE_ZK_STAGES = (
         'zkparse::production_parameter_cache_tests::finite_production_cache_rejects_unadmitted_domains_without_construction',
         'halo2_ipa_parameter_source_tests::production_parameter_source_rejects_duplicate_and_mismatched_metadata',
         'halo2_ipa_parameter_source_tests::production_parameter_source_rejects_unbounded_k_before_construction',
-        'debug_backend_tests::preverify_rejects_retired_ivm_stark_relation_before_dedup',
+        'preverify_tests::preverify_rejects_retired_ivm_stark_relation_before_dedup',
     )),
     ('authenticated indexed polynomial key ownership', (
         'kagemusha_polynomial_store_v1::tests::key_roles::key_roles_roundtrip_both_fields_bases_and_chunk_boundaries_with_shared_ordinals',
@@ -2480,7 +2496,7 @@ class CargoBuildProgress:
 
 
 def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
-    """Share the package/target/default-feature union for check and build.
+    """Share the package, target and qualification feature union for check/build.
 
     Cargo applies --lib to every selected package; requested harnesses are the
     qualification census, not an exact count of compiler targets. Progress uses
@@ -2508,9 +2524,15 @@ def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
     # The portable proof fixtures use the model's explicit deterministic constructors.
     # Select the feature even for a focused model-only graph; dependency unification
     # must not decide whether required cryptographic regressions exist.
-    features = (["--features", "iroha_data_model/transparent_api"]
-                if "data-model" in harnesses else [])
-    return [*selection, *targets, *features]
+    features = []
+    if "data-model" in harnesses:
+        features.append("iroha_data_model/transparent_api")
+    # The opt-in CPU replay fixtures must be registered whenever their harness
+    # is compiled. Shipping-only graphs do not select this test harness.
+    if "proof-flows" in harnesses:
+        features.append("fastpq_prover/dev-tools")
+    feature_arguments = ["--features", ",".join(features)] if features else []
+    return [*selection, *targets, *feature_arguments]
 
 
 CORE_NORMAL_LIBRARY_PROBE_EXAMPLE = "race_prover"
@@ -4346,7 +4368,23 @@ def run_prequalification(root: Path, *, focused_regressions, qualification_scope
 
 
 PRIORITY_CLI_TESTS = (
+    "taira_public_reset::executor_model::tests::candidate_probe_origins_reject_cross_host_or_substituted_sockets",
+    "taira_public_reset::executor_model::tests::validator_client_origins_require_exact_private_candidate_sockets",
+    "taira_public_reset::executor_model::tests::historical_validator_origins_are_inert_signed_custody_metadata",
+    "taira_public_reset::host::tests::candidate_probe_host_key_rejects_another_host_before_mutation",
     "taira_public_reset::executor_model::tests::qualification_scope_reopens_exact_durable_execution_boundaries",
+    "taira_public_reset::deployment_profile::tests::deployment_profile_binds_private_observer_to_all_five_ssh_host_pins",
+    "taira_dataspace_deploy::profile::tests::retained_profile_export_requires_explicit_observer_routing_cli",
+    "taira_dataspace_deploy::profile::tests::retained_profile_export_observes_private_guest_and_skips_remote_observation",
+    "taira_dataspace_deploy::profile::tests::retained_profile_export_rejects_unobserved_or_malformed_private_host_and_mixed_routes",
+    "taira_public_reset::runtime_clients::tests::rendered_clients_bind_exact_identity_and_hide_input_secret_on_error",
+    "taira_public_reset::host::tests::validator_guest_public_host_identity_is_bounded_and_preserves_exact_key_hash",
+    "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::topology_candidate_uses_native_private_origin_without_operationalizing_retained_alias",
+    "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::topology_candidate_rejects_substituted_probe_and_client_sockets",
+    "taira_dataspace_deploy::finality::tests::deployment_observer_routing_requires_explicit_mode_and_canonical_host_pin",
+    "taira_dataspace_deploy::finality::tests::deployment_observer_routing_rejects_missing_duplicate_and_mixed_origins",
+    "taira_dataspace_deploy::finality::tests::deployment_peer_clients_require_exact_guest_host_before_requests",
+    "taira_dataspace_deploy::finality::tests::deployment_remote_peer_clients_never_observe_local_guest_host",
 )
 PRIORITY_TORII_STAGE_LABELS = (
     "released State snapshots and exact canonical outcome authority",

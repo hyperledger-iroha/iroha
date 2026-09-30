@@ -13325,14 +13325,19 @@ fn mutation_probe_root<'a>(inventory: &'a InventoryV1, phase: &str) -> Result<&'
     Ok(inrou_probe_root(inventory, scope))
 }
 
-fn validate_candidate_probe_host_key(inventory: &InventoryV1, key: &str) -> Result<()> {
+fn validator_guest_public_host_identity(key: &str) -> Result<String> {
     let fields = key.split_ascii_whitespace().collect::<Vec<_>>();
     if fields.len() < 2 || fields[0] != "ssh-ed25519" || fields.len() > 3 {
         return Err(eyre!(
             "candidate coordinator host key is not canonical Ed25519"
         ));
     }
-    let identity = sha256_hex(format!("{} {}", fields[0], fields[1]).as_bytes());
+    Ok(sha256_hex(
+        format!("{} {}", fields[0], fields[1]).as_bytes(),
+    ))
+}
+
+fn validate_candidate_probe_host_identity(inventory: &InventoryV1, identity: &str) -> Result<()> {
     if inventory
         .validators
         .iter()
@@ -13346,8 +13351,12 @@ fn validate_candidate_probe_host_key(inventory: &InventoryV1, key: &str) -> Resu
     Ok(())
 }
 
-fn require_candidate_probe_host(inventory: &InventoryV1) -> Result<()> {
-    let path = Path::new("/etc/ssh/ssh_host_ed25519_key.pub");
+/// Observe the fixed, pinned public SSH host key before any guest-local Torii request.
+pub(crate) fn observe_validator_guest_host_identity() -> Result<String> {
+    read_validator_guest_host_identity(Path::new("/etc/ssh/ssh_host_ed25519_key.pub"))
+}
+
+fn read_validator_guest_host_identity(path: &Path) -> Result<String> {
     let (mut file, snapshot) =
         super::open_pinned_regular(path, "candidate coordinator public host key")?;
     if snapshot.len == 0 || snapshot.len > 4096 {
@@ -13356,14 +13365,30 @@ fn require_candidate_probe_host(inventory: &InventoryV1) -> Result<()> {
         ));
     }
     let mut key = String::new();
-    file.read_to_string(&mut key)?;
+    std::io::Read::by_ref(&mut file)
+        .take(4097)
+        .read_to_string(&mut key)?;
+    if key.len() > 4096 {
+        return Err(eyre!(
+            "candidate coordinator public host key exceeds its bound"
+        ));
+    }
     super::ensure_pinned_unchanged(
         path,
         "candidate coordinator public host key",
         &file,
         &snapshot,
     )?;
-    validate_candidate_probe_host_key(inventory, &key)
+    validator_guest_public_host_identity(&key)
+}
+
+fn require_candidate_probe_host(inventory: &InventoryV1) -> Result<()> {
+    validate_candidate_probe_host_identity(inventory, &observe_validator_guest_host_identity()?)
+}
+
+#[cfg(test)]
+fn validate_candidate_probe_host_key(inventory: &InventoryV1, key: &str) -> Result<()> {
+    validate_candidate_probe_host_identity(inventory, &validator_guest_public_host_identity(key)?)
 }
 
 #[cfg(test)]
@@ -22478,6 +22503,44 @@ time.sleep(30)
     }
 
     #[test]
+    fn validator_guest_public_host_identity_is_bounded_and_preserves_exact_key_hash() {
+        let key = "ssh-ed25519 candidate-public-key";
+        let expected = sha256_hex(key.as_bytes());
+        assert_eq!(validator_guest_public_host_identity(key).unwrap(), expected);
+        assert_eq!(
+            validator_guest_public_host_identity(&format!("{key} host-comment\n")).unwrap(),
+            expected
+        );
+        for invalid in [
+            "",
+            "ssh-rsa candidate-public-key",
+            "ssh-ed25519",
+            "ssh-ed25519 key two comments",
+        ] {
+            assert!(
+                validator_guest_public_host_identity(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        let root = super::super::private_custody_test_dir("taira-guest-public-host-key-");
+        let path = root.path().join("host.pub");
+        assert!(read_validator_guest_host_identity(&path).is_err());
+        fs::write(&path, format!("{key}\n")).unwrap();
+        assert_eq!(read_validator_guest_host_identity(&path).unwrap(), expected);
+        fs::write(&path, format!("ssh-ed25519 {}", "x".repeat(4096))).unwrap();
+        assert!(read_validator_guest_host_identity(&path).is_err());
+        fs::write(&path, "ssh-rsa substituted-key").unwrap();
+        assert!(read_validator_guest_host_identity(&path).is_err());
+        #[cfg(unix)]
+        {
+            fs::write(&path, key).unwrap();
+            let alias = root.path().join("alias.pub");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            assert!(read_validator_guest_host_identity(&alias).is_err());
+        }
+    }
+
+    #[test]
     fn candidate_probe_host_key_rejects_another_host_before_mutation() {
         let mut admitted = admitted_reset_fixture();
         let key = "ssh-ed25519 candidate-public-key";
@@ -22494,6 +22557,11 @@ time.sleep(30)
         admitted.inventory.validators[3]
             .endpoint
             .host_identity_sha256 = "f".repeat(64);
+        assert!(validate_candidate_probe_host_key(&admitted.inventory, key).is_err());
+        admitted.inventory.validators[3]
+            .endpoint
+            .host_identity_sha256 = sha256_hex(key.as_bytes());
+        admitted.inventory.edge.endpoint.host_identity_sha256 = "f".repeat(64);
         assert!(validate_candidate_probe_host_key(&admitted.inventory, key).is_err());
     }
 

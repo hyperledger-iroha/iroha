@@ -17,6 +17,120 @@ def names(stages):
 
 
 class PriorityPartitionTests(unittest.TestCase):
+    def test_private_observer_custody_is_selected_once_and_runs_in_priority_partition(self):
+        groups = {
+            "taira_public_reset::runtime_clients::tests": (
+                "rendered_clients_bind_exact_identity_and_hide_input_secret_on_error",
+            ),
+            "taira_public_reset::executor_model::tests": (
+                "validator_client_origins_require_exact_private_candidate_sockets",
+                "historical_validator_origins_are_inert_signed_custody_metadata",
+            ),
+            "taira_public_reset::host::tests": (
+                "validator_guest_public_host_identity_is_bounded_and_preserves_exact_key_hash",
+            ),
+            "taira_public_reset::host::dispatcher_transition::prepare::topology::tests": (
+                "topology_candidate_uses_native_private_origin_without_operationalizing_retained_alias",
+                "topology_candidate_rejects_substituted_probe_and_client_sockets",
+            ),
+            "taira_public_reset::deployment_profile::tests": (
+                "deployment_profile_binds_private_observer_to_all_five_ssh_host_pins",
+            ),
+            "taira_dataspace_deploy::profile::tests": (
+                "retained_profile_export_requires_explicit_observer_routing_cli",
+                "retained_profile_export_observes_private_guest_and_skips_remote_observation",
+                "retained_profile_export_rejects_unobserved_or_malformed_private_host_and_mixed_routes",
+            ),
+            "taira_dataspace_deploy::finality::tests": (
+                "deployment_observer_routing_requires_explicit_mode_and_canonical_host_pin",
+                "deployment_observer_routing_rejects_missing_duplicate_and_mixed_origins",
+                "deployment_peer_clients_require_exact_guest_host_before_requests",
+                "deployment_remote_peer_clients_never_observe_local_guest_host",
+            ),
+        }
+        required = tuple(f"{module}::{leaf}"
+                         for module, leaves in groups.items() for leaf in leaves)
+        for scope in ("basic", "full"):
+            selected = GATE.qualification_stages(scope)
+            early, later = GATE.partition_priority_stages(
+                selected["cli"], test_names=GATE.PRIORITY_CLI_TESTS)
+            for test in required:
+                with self.subTest(scope=scope, test=test):
+                    self.assertEqual(names(selected["cli"]).count(test), 1)
+                    self.assertEqual(sum(names(stages).count(test)
+                                         for stages in selected.values()), 1)
+                    self.assertEqual(names(early).count(test), 1)
+                    self.assertNotIn(test, names(later))
+            self.assertNotIn(
+                "taira_public_reset::executor_model::tests::validator_public_origins_require_distinct_canonical_https_roots",
+                names(selected["cli"]))
+
+    def test_native_proof_flow_features_are_explicit_and_excluded_from_shipping(self):
+        def features(harnesses):
+            arguments = GATE.native_harness_selection(harnesses)
+            self.assertLessEqual(arguments.count("--features"), 1)
+            return (arguments[arguments.index("--features") + 1].split(",")
+                    if "--features" in arguments else [])
+
+        both = ["iroha_data_model/transparent_api", "fastpq_prover/dev-tools"]
+        for harnesses, expected in (
+            (("data-model",), both[:1]),
+            (("proof-flows",), both[1:]),
+            (("data-model", "proof-flows"), both),
+            (("proof-flows", "data-model"), both),
+            (("cli",), []),
+        ):
+            with self.subTest(harnesses=harnesses):
+                self.assertEqual(features(harnesses), expected)
+        shipping = GATE.shipping_harnesses(SOURCE.parent.parent)
+        self.assertEqual(features(shipping), [])
+        plans = []
+        for scope in ("basic", "full"):
+            _, selections, _ = GATE.native_harness_plan(
+                GATE.qualification_stages(scope), shipping)
+            plans.append(selections)
+            self.assertIn("proof-flows", selections)
+            self.assertEqual(features(selections), both)
+        self.assertEqual(plans[0], plans[1])
+        self.assertEqual(GATE.HARNESS_TARGETS["proof-flows"][3],
+                         ["-p", "fastpq_prover", "--test", "fastpq_integration"])
+        for invalid in ((), ("unknown",), ("proof-flows", "proof-flows")):
+            with self.subTest(invalid=invalid), self.assertRaises(GATE.CheckError):
+                GATE.native_harness_selection(invalid)
+
+    def test_current_refactored_test_modules_are_selected_once_in_both_scopes(self):
+        groups = (
+            ("core", "state::carrier_preparation::tests::state_acquisition_drop_tests",
+             "state::acquisition_fixture_tests::state_acquisition_drop_tests", (
+                 "pristine_stage_refusal_releases_membership_before_world_notification",
+                 "complete_state_block_drop_releases_membership_before_world_notification",
+                 "pristine_stage_panic_releases_healthy_membership_before_world_notification",
+                 "acquired_runtime_result_drop_releases_membership_before_world_notification",
+             )),
+            ("core-zk", "debug_backend_tests", "preverify_tests", (
+                "preverify_rejects_retired_ivm_stark_relation_before_dedup",
+            )),
+            ("cli", "tests", "tests::canonical_reads", (
+                "account_permission_list_reads_complete_effective_fanout_before_global_pagination",
+                "account_permission_list_rejects_partial_or_non_effective_pages_without_output",
+                "account_permission_list_rejects_zero_pagination_before_http",
+                "account_permission_list_propagates_server_page_cap_rejection",
+                "transaction_get_uses_exact_authenticated_details_and_preserves_rejection",
+                "ledger_asset_get_uses_exact_singular_query_and_preserves_missing_asset_diagnostic",
+            )),
+        )
+        for scope in ("basic", "full"):
+            selected = GATE.qualification_stages(scope)
+            for harness, retired_module, current_module, leaves in groups:
+                selected_names = names(selected[harness])
+                for leaf in leaves:
+                    current = f"{current_module}::{leaf}"
+                    with self.subTest(scope=scope, harness=harness, test=current):
+                        self.assertEqual(selected_names.count(current), 1)
+                        self.assertEqual(sum(names(stages).count(current)
+                                             for stages in selected.values()), 1)
+                        self.assertNotIn(f"{retired_module}::{leaf}", selected_names)
+
     def test_current_availability_lane_and_payload_custody_are_selected_once_in_both_scopes(self):
         required = (
             "sumeragi::executor::publication_tests::availability_encoding_refusal_retains_original_header_qc_and_execution",

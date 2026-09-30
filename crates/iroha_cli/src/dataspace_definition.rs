@@ -343,6 +343,10 @@ mod tests {
             })
             .collect();
         let mut trust = DeploymentTrustV1 {
+            observer_routing:
+                crate::taira_dataspace_deploy::DeploymentObserverRoutingV1::ValidatorGuestLoopback {
+                    host_identity_sha256: "1".repeat(64),
+                },
             chain: "explicit-selected-chain".into(),
             account_chain_discriminant: 901,
             genesis_public_key: signer.public_key().clone(),

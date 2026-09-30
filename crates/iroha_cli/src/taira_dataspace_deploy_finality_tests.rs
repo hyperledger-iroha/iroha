@@ -181,7 +181,7 @@ fn deployment_trust_uses_explicit_chain_and_requires_address_profile() {
     );
     trust.account_chain_discriminant = 0;
     assert!(trust.authority(test_network_id()).is_err());
-    for key in ["chain", "account_chain_discriminant"] {
+    for key in ["chain", "account_chain_discriminant", "observer_routing"] {
         let mut profile = json::to_value(&test_trust()).unwrap();
         profile.as_object_mut().unwrap().remove(key);
         assert!(
@@ -214,12 +214,150 @@ fn deployment_peer_clients_reject_runtime_chain_pin_mismatch_before_io() {
         output_format: crate::CliOutputFormat::Json,
         i18n: iroha_i18n::Localizer::new(iroha_i18n::Bundle::Cli, iroha_i18n::Language::English),
     };
-    assert_eq!(peer_clients(&context, &trust).unwrap().len(), 4);
+    assert_eq!(
+        peer_clients_with_host_observer(&context, &trust, || Ok("1".repeat(64)))
+            .unwrap()
+            .len(),
+        4
+    );
     context.config.chain = "other-chain".into();
     assert!(peer_clients(&context, &trust).is_err());
     context.config.chain = trust.chain.clone();
     context.config.account_chain_discriminant = 901;
     assert!(peer_clients(&context, &trust).is_err());
+}
+
+#[test]
+fn deployment_observer_routing_requires_explicit_mode_and_canonical_host_pin() {
+    let trust = test_trust();
+    let encoded = json::to_vec(&trust).unwrap();
+    assert_eq!(json::from_slice::<TrustV1>(&encoded).unwrap(), trust);
+    let mut missing = json::to_value(&trust).unwrap();
+    missing.as_object_mut().unwrap().remove("observer_routing");
+    assert!(json::from_value::<TrustV1>(missing).is_err());
+    let mut unknown = json::to_value(&trust).unwrap();
+    unknown.as_object_mut().unwrap().insert(
+        "observer_routing".into(),
+        json::Value::String("unbound_loopback".into()),
+    );
+    assert!(json::from_value::<TrustV1>(unknown).is_err());
+    for pin in [String::new(), "A".repeat(64), "1".repeat(63), "g".repeat(64)] {
+        let routing = ObserverRoutingV1::ValidatorGuestLoopback {
+            host_identity_sha256: pin,
+        };
+        assert!(routing.validate(&trust.peers).is_err());
+    }
+}
+
+#[test]
+fn deployment_observer_routing_rejects_missing_duplicate_and_mixed_origins() {
+    let trust = test_trust();
+    let routing = &trust.observer_routing;
+    assert!(routing.validate(&[]).is_err());
+    assert!(routing.validate(&trust.peers[..3]).is_err());
+    let mut duplicated = trust.peers.clone();
+    duplicated[1].torii_origin = duplicated[0].torii_origin.clone();
+    assert!(routing.validate(&duplicated).is_err());
+    for origin in [
+        "http://localhost:8080/",
+        "http://127.0.0.2:8080/",
+        "http://[::1]:8080/",
+        "http://127.0.0.1/",
+        "http://127.0.0.1:0/",
+        "http://127.0.0.1:8080/prefix/",
+        "http://operator@127.0.0.1:8080/",
+        "https://validator.example.org/",
+    ] {
+        let mut changed = trust.peers.clone();
+        changed[0].torii_origin = origin.into();
+        assert!(routing.validate(&changed).is_err(), "{origin}");
+    }
+    let mut remote = trust.peers;
+    for (index, peer) in remote.iter_mut().enumerate() {
+        peer.torii_origin = format!("https://validator-{index}.example.org/");
+    }
+    ObserverRoutingV1::RemoteHttps.validate(&remote).unwrap();
+    for origin in [
+        "http://validator.example.org/",
+        "https://localhost/",
+        "https://name.localhost/",
+        "https://127.0.0.1/",
+        "https://[::1]/",
+        "https://validator.example.org/prefix/",
+    ] {
+        let mut changed = remote.clone();
+        changed[0].torii_origin = origin.into();
+        assert!(ObserverRoutingV1::RemoteHttps.validate(&changed).is_err(), "{origin}");
+    }
+}
+
+#[test]
+fn deployment_peer_clients_require_exact_guest_host_before_requests() {
+    let trust = test_trust();
+    let context = peer_context(&trust);
+    let reads = std::cell::Cell::new(0);
+    let clients = peer_clients_with_host_observer(&context, &trust, || {
+        reads.set(reads.get() + 1);
+        Ok("1".repeat(64))
+    })
+    .unwrap();
+    assert_eq!(reads.get(), 1);
+    assert_eq!(clients.len(), 4);
+    let wrong = peer_clients_with_host_observer(&context, &trust, || Ok("2".repeat(64)))
+        .err()
+        .expect("another guest must fail before client construction");
+    assert!(wrong.to_string().contains("pinned guest SSH host"));
+    assert!(peer_clients_with_host_observer(&context, &trust, || {
+        Err(eyre!("public host identity unavailable"))
+    })
+    .is_err());
+    let mut malformed = trust;
+    malformed.peers.pop();
+    assert!(peer_clients_with_host_observer(&context, &malformed, || {
+        panic!("invalid routing must fail before host observation")
+    })
+    .is_err());
+}
+
+#[test]
+fn deployment_remote_peer_clients_never_observe_local_guest_host() {
+    let mut trust = test_trust();
+    trust.observer_routing = ObserverRoutingV1::RemoteHttps;
+    for (index, peer) in trust.peers.iter_mut().enumerate() {
+        peer.torii_origin = format!("https://validator-{index}.example.org/");
+    }
+    let context = peer_context(&trust);
+    assert_eq!(
+        peer_clients_with_host_observer(&context, &trust, || {
+            panic!("remote HTTPS observation has no local guest host dependency")
+        })
+        .unwrap()
+        .len(),
+        4
+    );
+}
+
+fn peer_context(trust: &TrustV1) -> crate::PrintJsonContext<Vec<u8>, Vec<u8>> {
+    let owner = KeyPair::try_from_seed(vec![0xAF; 32], Algorithm::Ed25519).unwrap();
+    crate::PrintJsonContext {
+        write: Vec::new(),
+        err_write: Vec::new(),
+        config: crate::client_config_with_defaults(
+            trust.chain.clone(),
+            test_network_id(),
+            owner,
+            trust.account_chain_discriminant,
+            trust.peers[0].torii_origin.parse().unwrap(),
+        ),
+        filesystem_config: crate::client_config::FilesystemConfig::default(),
+        operator_key_pair: None,
+        transaction_metadata: None,
+        fee_payment: crate::FeePaymentArgs::default(),
+        input_instructions: false,
+        output_instructions: false,
+        output_format: crate::CliOutputFormat::Json,
+        i18n: iroha_i18n::Localizer::new(iroha_i18n::Bundle::Cli, iroha_i18n::Language::English),
+    }
 }
 
 #[test]
