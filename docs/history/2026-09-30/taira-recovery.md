@@ -49,11 +49,19 @@ definition-command zero-budget no-I/O regression also passes. The native gate
 now selects the current consensus/definition tests instead of three retired test
 names, and both source censuses pass (basic 1,488; full 1,521). These are focused
 and source-inventory checks, not completed release or network qualification.
+All eight focused daemon initialization tests also pass. Their positive full-entry
+fixture uses a genuinely executed, re-signed genesis and matching signed/configured
+crypto policy; resultless drafts and mismatched crypto remain refused.
 
 Fresh storage observations show 11.53 GiB guest and 8.35 GiB backing free.
 The safe maintenance synchronization returned a filesystem I/O error; TRIM was
 not invoked, no space was credited, and no data was deleted. Storage health and
 the actual successor's required capacity remain unresolved before import/reset.
+One bounded synchronization retry succeeded without new kernel storage errors,
+then TRIM reported a 2.13 GB logical range and measured only 343,228,416 bytes of
+additional physical free space. No files were deleted or retired, and the two
+maintenance attempts remain separate evidence. This gain does not establish
+successor capacity admission or ledger integrity.
 
 ## Superseded status paragraph, retained verbatim
 

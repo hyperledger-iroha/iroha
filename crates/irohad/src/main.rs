@@ -11404,9 +11404,10 @@ mod tests {
             raw: &RawGenesisTransaction,
             signer: &KeyPair,
             config: &Config,
-        ) -> (Hash, Hash) {
-            // Derive only an unpublished signing draft's policy commitments.
-            // The final signed block must pass the unchanged native validator.
+        ) -> (Hash, Hash, Option<GenesisBlock>) {
+            // A policy mismatch derives only the unpublished draft's commitments.
+            // A bound draft returns the actual native executed block, signed after
+            // execution just like Kagami's final genesis publication.
             let provisional = sign_configured_genesis_for_test(raw.clone(), signer, config);
             let root = DisposableValidationRoot::create().expect("temporary genesis storage");
             let kura = open_disposable_validation_kura(config, &root).expect("genesis Kura");
@@ -11467,17 +11468,36 @@ mod tests {
             )
             .unpack(|_| {})
             {
-                Ok((_, staged)) => (
-                    iroha_core::sumeragi::staged_genesis_nexus_amx_context_hash(&staged),
-                    iroha_core::sumeragi::staged_genesis_execution_policy_hash(&staged)
-                        .expect("executed genesis policy"),
-                ),
+                Ok((valid, staged)) => {
+                    let context_hash =
+                        iroha_core::sumeragi::staged_genesis_nexus_amx_context_hash(&staged);
+                    let execution_policy_hash =
+                        iroha_core::sumeragi::staged_genesis_execution_policy_hash(&staged)
+                            .expect("executed genesis policy");
+                    let mut executed: SignedBlock = valid.into();
+                    let signature = iroha_data_model::block::BlockSignature::new(
+                        0,
+                        iroha_crypto::SignatureOf::try_from_hash(
+                            signer.private_key(),
+                            executed.hash(),
+                        )
+                        .expect("sign genuinely executed genesis fixture"),
+                    );
+                    executed
+                        .replace_signatures([signature].into_iter().collect())
+                        .expect("replace proposal signature after native execution");
+                    (
+                        context_hash,
+                        execution_policy_hash,
+                        Some(GenesisBlock(executed)),
+                    )
+                }
                 Err((_, error)) => match *error {
                     iroha_core::block::BlockValidationError::GenesisPolicyMismatch {
                         actual_nexus,
                         actual_execution,
                         ..
-                    } => (actual_nexus, actual_execution),
+                    } => (actual_nexus, actual_execution, None),
                     error => panic!("genesis signing draft failed native validation: {error}"),
                 },
             }
@@ -11645,6 +11665,8 @@ mod tests {
         struct LocalSemanticGenesisFixture {
             config: Config,
             genesis: GenesisBlock,
+            raw: RawGenesisTransaction,
+            genesis_signer: KeyPair,
             authority: AccountId,
             mode: iroha_data_model::block::consensus::ConsensusMode,
             parameters: iroha_data_model::block::consensus::SumeragiGenesisContextParameters,
@@ -11696,11 +11718,18 @@ mod tests {
             let base_genesis = complete_test_genesis_builder_for_topology(
                 GenesisBuilder::new_without_executor(chain_id, "."),
                 topology,
-            );
+            )
+            // Match the configured BLS admission policy in the signed manifest,
+            // as Kagami localnet does before deriving native genesis commitments.
+            .with_crypto(ManifestCrypto {
+                allowed_signing: config.crypto.allowed_signing.clone(),
+                allowed_curve_ids: config.crypto.allowed_curve_ids.clone(),
+                ..ManifestCrypto::default()
+            });
             let base_raw = base_genesis
                 .build_raw()
                 .expect("build complete offline semantic genesis manifest");
-            let (context_hash, execution_policy_hash) =
+            let (context_hash, execution_policy_hash, _) =
                 staged_context_hashes_for_test(&base_raw, &genesis_authority, &config);
             let mut parameters = base_raw.sumeragi_context_parameters();
             parameters.nexus_amx_context_hash = context_hash.into();
@@ -11713,11 +11742,9 @@ mod tests {
             for instruction in extra_instructions {
                 builder = builder.append_instruction(instruction);
             }
-            let genesis = sign_configured_genesis_for_test(
-                builder.build_raw().expect("build final genesis fixture"),
-                &genesis_authority,
-                &config,
-            );
+            let raw = builder.build_raw().expect("build final genesis fixture");
+            let genesis =
+                sign_configured_genesis_for_test(raw.clone(), &genesis_authority, &config);
             config.genesis.expected_hash = genesis.0.hash();
             let (mode, parameters) =
                 signed_genesis_context_metadata(&genesis).expect("signed genesis context metadata");
@@ -11728,6 +11755,8 @@ mod tests {
             LocalSemanticGenesisFixture {
                 config,
                 genesis,
+                raw,
+                genesis_signer: genesis_authority,
                 authority,
                 mode,
                 parameters,
@@ -11834,6 +11863,16 @@ mod tests {
             fixture.config.kura.init_mode = InitMode::Strict;
             fixture.config.sumeragi.records_dir = root.join("records");
             fixture.config.sumeragi.installation_log = root.join("installation.log");
+            // Materialize the bound signing draft through the same native executor
+            // as the check-config fixtures, then sign its actual result-bearing block.
+            let (_, _, executed) = staged_context_hashes_for_test(
+                &fixture.raw,
+                &fixture.genesis_signer,
+                &fixture.config,
+            );
+            fixture.genesis = executed.expect("bound genesis executes with genuine results");
+            fixture.config.genesis.expected_hash = fixture.genesis.0.hash();
+            assert!(fixture.genesis.0.has_results());
             let bootstrap =
                 validate_available_genesis_for_check(&fixture.config, &fixture.genesis, None)
                     .unwrap()
