@@ -4314,11 +4314,11 @@ mod pack_genesis_batches_tests {
     use iroha_data_model::{
         Level,
         isi::{InstructionBox, Log},
-        prelude::{Domain, DomainId, Executor, Register, Upgrade},
+        prelude::{Domain, Executor, Register, Upgrade},
         transaction::IvmBytecode,
     };
 
-    use super::pack_genesis_batches;
+    use super::{DomainId, pack_genesis_batches};
 
     fn log(message: &str) -> InstructionBox {
         Log::new(Level::INFO, message.to_owned()).into()
