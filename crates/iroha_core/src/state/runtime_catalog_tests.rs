@@ -196,17 +196,67 @@ fn catalog_fixture(invalid: InvalidMember) -> (State, Vec<iroha_crypto::KeyPair>
     nexus.dataspace_catalog = dataspaces;
     nexus.staking.public_validator_mode =
         iroha_config::parameters::actual::LaneValidatorMode::AdminManaged;
-    let state = State::new_with_nexus_for_testing(
+    // The global epoch is authenticated independently of the live participant
+    // registrations below, including each deliberately invalid registration.
+    let genesis = crate::sumeragi::epoch::tests::genesis_fixture(
+        iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
+        10,
+        false,
+    );
+    let epoch = crate::sumeragi::epoch::genesis_epoch(&genesis)
+        .expect("the exact four fixture keys authenticate the global epoch");
+    let mut expected_committee = keys
+        .iter()
+        .map(|key| PeerId::new(key.public_key().clone()))
+        .collect::<Vec<_>>();
+    expected_committee.sort();
+    assert_eq!(
+        epoch
+            .committee
+            .iter()
+            .map(|member| member.validator.clone())
+            .collect::<Vec<_>>(),
+        expected_committee,
+    );
+    let (state, _) = State::new_with_chain_and_network_id_and_pre_genesis_nexus_for_testing(
         World::with([], accounts, []),
         nexus.clone(),
         LiveQueryStore::start_test(),
+        (*DEFAULT_TEST_CHAIN_ID).clone(),
+        epoch.network_id,
     );
     state.install_lane_manifests_for_testing(&Arc::new(LaneManifestRegistry::from_config(
         &nexus.lane_catalog,
         &nexus.governance,
         &nexus.registry,
     )));
+    // Native participant policy derives its DA layout from the authenticated
+    // global schedule. Live registrations alone cannot supply that authority.
+    assert_eq!(*state.network_id_ref(), epoch.network_id);
+    let params = crate::sumeragi::schedule::ChainParamsRecord::from_parameters(
+        &state.world.view().parameters().sumeragi,
+    );
+    let schedule = crate::sumeragi::schedule::ConsensusSchedule::from_owned_entries(
+        (1..=3)
+            .map(|height| {
+                crate::sumeragi::schedule::ScheduledSlot::Ready(
+                    crate::sumeragi::schedule::ScheduledConfig {
+                        height,
+                        epoch: epoch.clone(),
+                        params,
+                    },
+                )
+            })
+            .collect(),
+    )
+    .expect("canonical initial global schedule");
     let mut world = state.world.block();
+    *world.consensus_schedule.get_mut() =
+        crate::sumeragi::schedule::RetainedConsensusSchedule::admit(
+            &schedule,
+            &state.ivm_execution_budget(),
+        )
+        .expect("original State pool admits the signed global schedule");
     {
         let mut peers = world.peers_mut_for_testing().transaction();
         for (index, key) in keys.iter().enumerate() {

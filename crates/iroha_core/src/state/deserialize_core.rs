@@ -1156,6 +1156,15 @@ fn emergency_fast_block_hashes(
         },
     )
 }
+/// Exercise the production runtime-policy parser without admitting a decoded State.
+#[cfg(test)]
+pub(super) fn validate_snapshot_nexus_runtime_for_testing(
+    runtime: SnapshotNexusRuntime,
+    committed_block_hashes: &(impl crate::state::BlockHashRead + ?Sized),
+) -> Result<(), json::Error> {
+    nexus_from_snapshot_runtime(runtime, committed_block_hashes, None).map(|_| ())
+}
+
 fn nexus_from_snapshot_runtime(
     runtime: SnapshotNexusRuntime,
     committed_block_hashes: &(impl crate::state::BlockHashRead + ?Sized),

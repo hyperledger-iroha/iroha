@@ -245,18 +245,25 @@ fn snapshot_owner_policy_fixture_with_stored_history(
         .get("nexus_runtime")
         .expect("snapshot runtime")
         .clone();
-    let restored = deserialize_state_snapshot_value_with_kura(value, Arc::clone(&kura))
-        .expect("restore actual prior owner policy before startup reconciliation");
-    let roundtrip = norito::json::to_value(&restored).expect("reserialize restored State");
+    let error = deserialize_state_snapshot_value_with_kura(value, Arc::clone(&kura))
+        .err()
+        .expect("decoded committed World cannot replace native execution replay");
+    assert!(matches!(
+        error,
+        deserialize::StateRestoreError::NativeExecutionReplayRequired
+    ));
+    // This fixture is structural owner-policy input, not an authenticated
+    // snapshot restore. Keep the original State for the pure policy checks.
+    let roundtrip = norito::json::to_value(&state).expect("serialize original structural State");
     assert_eq!(
         roundtrip
             .as_object()
             .expect("State object")
             .get("nexus_runtime"),
         Some(&expected_runtime),
-        "snapshot decoding must not normalize the committed owner policy"
+        "refused snapshot decoding must not alter the original owner policy"
     );
-    (directory, restored, configured)
+    (directory, state, configured)
 }
 
 state_test! { sync snapshot_owner_policy_survives_startup_with_live_nondefault_staking
@@ -289,7 +296,7 @@ state_test! { sync snapshot_owner_policy_survives_startup_with_live_nondefault_s
     );
 }
 
-state_test! { sync snapshot_runtime_catalog_restart_authenticates_full_configured_dataspace_baseline
+state_test! { sync snapshot_runtime_catalog_requires_replay_and_full_configured_dataspace_baseline
     use iroha_data_model::nexus::{
         NexusRuntimeCatalogV1, RuntimeDataSpaceAdditionV1, dataspace_catalog_hash,
     };
@@ -342,14 +349,18 @@ state_test! { sync snapshot_runtime_catalog_restart_authenticates_full_configure
         #[cfg(feature = "telemetry")]
         telemetry: crate::telemetry::StateTelemetry::default(),
     };
-    let restored = seed()
+    let error = seed()
         .into_state_from_json_str_with_configured_nexus_without_durable_recovery(
             &snapshot,
             configured.clone(),
         )
-        .expect("full startup baseline restores the committed runtime catalog");
-    assert_eq!(restored.nexus_snapshot().configured_dataspace_catalog, baseline);
-    assert_eq!(restored.nexus_snapshot().dataspace_catalog, effective);
+        .err()
+        .expect("even matching baseline metadata cannot authenticate a decoded committed World");
+    assert!(matches!(error, deserialize::StateRestoreError::NativeExecutionReplayRequired));
+    let reconstructed = state.nexus_with_committed_catalog(configured.clone())
+        .expect("the structural catalog projection binds the full configured baseline");
+    assert_eq!(reconstructed.configured_dataspace_catalog, baseline);
+    assert_eq!(reconstructed.dataspace_catalog, effective);
 
     let mut changed_config = configured;
     let mut entries = baseline.entries().to_vec();
@@ -357,19 +368,19 @@ state_test! { sync snapshot_runtime_catalog_restart_authenticates_full_configure
         Some("different configured description".to_owned());
     changed_config.configured_dataspace_catalog =
         DataSpaceCatalog::new(entries).expect("same physical geometry, changed baseline bytes");
-    let error = seed()
-        .into_state_from_json_str_with_configured_nexus_without_durable_recovery(
-            &snapshot,
-            changed_config,
-        )
+    let error = state.nexus_with_committed_catalog(changed_config)
         .err()
         .expect("changed full baseline must fail catalog authentication");
     assert!(error.to_string().contains("configured dataspace baseline differs"), "{error}");
+    let runtime = runtime_catalog_from_world(&state.world.view())
+        .expect("structural protected catalog").expect("catalog exists");
+    assert!(runtime_catalog_dataspaces(&DataSpaceCatalog::default(), Some(&runtime)).is_err(),
+        "an incomplete configured baseline cannot reconstruct this catalog");
     let error = seed()
         .into_state_from_json_str_without_durable_recovery(&snapshot)
         .err()
-        .expect("catalog restore without full configured baseline must fail closed");
-    assert!(error.to_string().contains("requires the complete configured dataspace baseline"), "{error}");
+        .expect("omitting baseline metadata cannot bypass native replay");
+    assert!(matches!(error, deserialize::StateRestoreError::NativeExecutionReplayRequired));
 }
 
 state_test! { sync snapshot_owner_policy_rejects_changed_owner_before_and_after_hydration
@@ -407,6 +418,18 @@ state_test! { sync snapshot_owner_policy_rejects_changed_owner_before_and_after_
 state_test! { sync snapshot_owner_policy_requires_complete_canonical_fields
     let (_directory, state, _) = snapshot_owner_policy_fixture();
     let snapshot = norito::json::to_value(&state).expect("canonical snapshot");
+    let validate_runtime = |value: &norito::json::Value| -> Result<(), norito::json::Error> {
+        let runtime = value.as_object().expect("State object")
+            .get("nexus_runtime").expect("runtime").as_object().expect("runtime object")
+            .get("blocks").expect("current runtime");
+        let runtime = norito::json::from_value::<SnapshotNexusRuntime>(runtime.clone())?;
+        deserialize::validate_snapshot_nexus_runtime_for_testing(runtime, &state.block_hashes.view())
+    };
+    validate_runtime(&snapshot).expect("unchanged owner policy passes the real pure runtime validator");
+    assert!(matches!(
+        deserialize_state_snapshot_value_with_kura(snapshot.clone(), Arc::clone(&state.kura)),
+        Err(deserialize::StateRestoreError::NativeExecutionReplayRequired)
+    ), "structural policy validity does not authorize restoring a decoded committed State");
     let runtime = snapshot.as_object().expect("State object")
         .get("nexus_runtime").expect("runtime").as_object().expect("runtime object");
     let policy = runtime.get("blocks").expect("current runtime").as_object().expect("runtime record")
@@ -421,7 +444,8 @@ state_test! { sync snapshot_owner_policy_requires_complete_canonical_fields
             .get_mut("blocks").expect("current runtime").as_object_mut().expect("runtime record")
             .get_mut("owner_policy").expect("policy").as_object_mut().expect("policy object")
             .remove(&field);
-        assert!(deserialize_state_snapshot_value_with_kura(missing, Arc::clone(&state.kura)).is_err(),
+        assert!(matches!(validate_runtime(&missing),
+            Err(norito::json::Error::MissingField { field: missing_field }) if missing_field == field),
             "missing owner policy field {field} must not select a default");
     }
     let mut absent = snapshot.clone();
@@ -429,7 +453,8 @@ state_test! { sync snapshot_owner_policy_requires_complete_canonical_fields
         .get_mut("nexus_runtime").expect("runtime").as_object_mut().expect("runtime object")
             .get_mut("blocks").expect("current runtime").as_object_mut().expect("runtime record")
         .remove("owner_policy");
-    assert!(deserialize_state_snapshot_value_with_kura(absent, Arc::clone(&state.kura)).is_err());
+    assert!(matches!(validate_runtime(&absent),
+        Err(norito::json::Error::MissingField { field }) if field == "owner_policy"));
     for (field, invalid) in [
         ("max_validators", norito::json::Value::from(0_u64)),
         ("autoscale_min_lane_id", norito::json::Value::from(0_u64)),
@@ -448,8 +473,20 @@ state_test! { sync snapshot_owner_policy_requires_complete_canonical_fields
             .get_mut("blocks").expect("current runtime").as_object_mut().expect("runtime record")
             .get_mut("owner_policy").expect("policy").as_object_mut().expect("policy object")
             .insert(field.to_owned(), invalid);
-        assert!(deserialize_state_snapshot_value_with_kura(changed, Arc::clone(&state.kura)).is_err(),
-            "malformed owner policy field {field} must fail");
+        let error = validate_runtime(&changed).expect_err("malformed owner policy must fail");
+        if field == "public_validator_mode" {
+            // Unknown modes are refused by the actual closed typed JSON decoder.
+            assert!(matches!(error, norito::json::Error::Message(message)
+                if message.contains("unknown") && message.contains("variant")),
+                "{field} must fail the closed typed enum decoder");
+        } else {
+            // Valid JSON integers and lists must reach the production semantic
+            // owner/bounds/geometry/routing validator, not a State replay refusal.
+            assert!(matches!(error, norito::json::Error::InvalidField { field: invalid_field, .. }
+                if invalid_field == "nexus_runtime.owner_policy"
+                    || invalid_field == "nexus_runtime.owner_policy.dataspaces"),
+                "malformed owner policy field {field} must fail its runtime semantic boundary");
+        }
     }
     let mut noncanonical = snapshot;
     let dataspaces = noncanonical.as_object_mut().expect("State object")
@@ -459,7 +496,10 @@ state_test! { sync snapshot_owner_policy_requires_complete_canonical_fields
         .get_mut("dataspaces").expect("dataspaces");
     let norito::json::Value::Array(entries) = dataspaces else { panic!("dataspace array"); };
     entries.reverse();
-    assert!(deserialize_state_snapshot_value_with_kura(noncanonical, Arc::clone(&state.kura)).is_err());
+    assert!(matches!(validate_runtime(&noncanonical),
+        Err(norito::json::Error::InvalidField { field, message })
+            if field == "nexus_runtime.owner_policy"
+                && message.contains("strict canonical id order")));
     let before = crate::snapshot::canonical_state_snapshot_hash(&state).expect("stable valid fixture snapshot");
     let mut descriptions = state.nexus_snapshot().dataspace_catalog.entries().to_vec();
     for entry in &mut descriptions {

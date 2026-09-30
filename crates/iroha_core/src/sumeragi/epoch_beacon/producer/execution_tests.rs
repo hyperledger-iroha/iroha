@@ -78,6 +78,15 @@ fn same_predecessor(fixture: &Fixture, demand: bool) -> CertifiedTestChain {
 }
 
 fn executor(chain: &CertifiedTestChain) -> StateExecutor {
+    let crypto = Arc::new(crate::sumeragi::crypto::BlsCrypto::new());
+    crypto
+        .admit_committee(
+            chain
+                .validators()
+                .iter()
+                .map(|(peer, pop)| (peer.public_key(), pop.as_slice())),
+        )
+        .expect("the replay fixture owns the exact genuine committee proofs");
     StateExecutor::spawn(ExecutorContext {
         state: Arc::clone(chain.state()),
         native_context_archive: Arc::new(
@@ -94,7 +103,7 @@ fn executor(chain: &CertifiedTestChain) -> StateExecutor {
         genesis_account: chain.genesis_account().clone(),
         consensus_mode: ConsensusMode::Permissioned,
         applied: (8, chain.committed(8).core_hash()),
-        crypto: None,
+        crypto: Some(crypto),
         applied_watch: Arc::new(crate::sumeragi::lanes::global::AppliedWatch::new(
             8,
             Some(chain.committed(8).block_hash()),

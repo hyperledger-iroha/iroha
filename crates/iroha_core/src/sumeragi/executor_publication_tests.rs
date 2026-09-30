@@ -138,7 +138,7 @@ pub(super) fn proposal(chain: &CertifiedTestChain, worker: &Worker<'_>) -> Avail
     let crypto = worker.context.crypto.as_ref().unwrap();
     let view = chain.state().view();
     let parent = view.latest_block().unwrap();
-    let cadence = Duration::from_millis(worker.scheduled(2).unwrap().params.block_time_ms);
+    let cadence = Duration::from_millis(scheduled.params.block_time_ms);
     let block_time = parent.header().creation_time() + cadence;
     let tx = chain.tick(u64::try_from(block_time.as_millis()).unwrap() - 1);
     let (_, time) = iroha_primitives::time::TimeSource::new_mock(block_time);
@@ -369,9 +369,20 @@ fn preparation_pins_original_even_against_discard_replacement_and_another_valid_
             &original
         ));
         blocks.append(&block, &qc).unwrap();
-        assert!(
-            blocks.append(&block, &alternate).is_err(),
-            "durable retry cannot replace the prepared certificate"
+        let original_wire = original.executed.encode_wire().unwrap();
+        // A separately valid quorum for the same already committed decision is
+        // an idempotent readback. It must preserve the first exact certificate.
+        blocks.append(&block, &alternate).unwrap();
+        assert_eq!(blocks.entry(2).unwrap().unwrap().commit_qc, qc);
+        assert_eq!(
+            chain
+                .kura()
+                .get_block(std::num::NonZeroUsize::new(2).unwrap())
+                .unwrap()
+                .encode_wire()
+                .unwrap(),
+            original_wire,
+            "durable retry cannot replace the prepared certificate or frame"
         );
         worker.commit(&block, &qc).unwrap();
     });
@@ -1769,7 +1780,16 @@ fn native_context_archive_capacity_retry_retains_original_overlay_and_result() {
                 .is_local_refusal()
         );
         let overlay = std::ptr::from_ref(original.overlay.as_ref());
-        let result = std::ptr::from_ref(original.phase.ready().unwrap().get());
+        let result = iroha_crypto::HashOf::new(original.phase.ready().unwrap().get());
+        let authority = original
+            .phase
+            .ready()
+            .unwrap()
+            .get()
+            .schedule
+            .current
+            .committee
+            .as_ptr();
         let witness = iroha_crypto::HashOf::new(&original.witness);
         let budget = worker.state.ivm_execution_budget();
         let held = budget.reserved_bytes();
@@ -1781,8 +1801,20 @@ fn native_context_archive_capacity_retry_retains_original_overlay_and_result() {
             let retained = worker.finishing.as_ref().unwrap();
             assert_eq!(std::ptr::from_ref(retained.overlay.as_ref()), overlay);
             assert_eq!(
-                std::ptr::from_ref(retained.phase.ready().unwrap().get()),
+                iroha_crypto::HashOf::new(retained.phase.ready().unwrap().get()),
                 result
+            );
+            assert_eq!(
+                retained
+                    .phase
+                    .ready()
+                    .unwrap()
+                    .get()
+                    .schedule
+                    .current
+                    .committee
+                    .as_ptr(),
+                authority
             );
             assert_eq!(iroha_crypto::HashOf::new(&retained.witness), witness);
             assert!(
@@ -1807,7 +1839,12 @@ fn native_context_archive_capacity_retry_retains_original_overlay_and_result() {
             std::ptr::from_ref(live.overlay.as_deref().unwrap()),
             overlay
         );
-        assert_eq!(std::ptr::from_ref(live.commitment.get()), result);
+        assert_eq!(iroha_crypto::HashOf::new(live.commitment.get()), result);
+        assert_eq!(
+            live.commitment.get().schedule.current.committee.as_ptr(),
+            authority,
+            "the movable result owner retains its original canonical allocation"
+        );
         assert_eq!(iroha_crypto::HashOf::new(&live.witness), witness);
         let source = live.native_contexts.as_ref().unwrap();
         let bytes = source.canonical_bytes().to_vec();
@@ -1939,13 +1976,28 @@ fn native_context_archive_preparation_refuses_foreign_pool_without_reexecuting()
             chain.kura().native_context_archive_max_bytes(),
         )
         .unwrap();
+        let archive_directory = chain.kura().store_root().join("native-contexts");
+        let archived_before = std::fs::read_dir(&archive_directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(
+            !archived_before.is_empty(),
+            "the genuine executed genesis already owns its native context archive"
+        );
         let mut original_overlay = None;
         let mut original_result = None;
+        let mut original_authority = None;
         let outcome = worker.run_execution_with_finisher(&block, block_hash, |worker| {
             worker.prepare_original_result().unwrap();
             let original = worker.finishing.as_ref().unwrap();
             original_overlay = Some(std::ptr::from_ref(original.overlay.as_ref()));
-            original_result = Some(std::ptr::from_ref(original.phase.ready().unwrap().get()));
+            let result = original.phase.ready().unwrap().get();
+            original_result = Some(iroha_crypto::HashOf::new(result));
+            original_authority = Some(result.schedule.current.committee.as_ptr());
             assert!(matches!(
                 foreign.prepare(
                     &original.overlay,
@@ -1957,11 +2009,16 @@ fn native_context_archive_preparation_refuses_foreign_pool_without_reexecuting()
             ));
             assert_eq!(foreign_budget.reserved_bytes(), 0);
             assert!(original.native_contexts.is_none());
-            assert!(
-                std::fs::read_dir(chain.kura().store_root().join("native-contexts"))
+            assert_eq!(
+                std::fs::read_dir(&archive_directory)
                     .unwrap()
-                    .next()
-                    .is_none()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        (entry.file_name(), std::fs::read(entry.path()).unwrap())
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+                archived_before,
+                "foreign preparation neither adds nor replaces an original archive"
             );
             worker.finish_execution_with_encoder(encode_result_preimage)
         });
@@ -1972,8 +2029,20 @@ fn native_context_archive_preparation_refuses_foreign_pool_without_reexecuting()
             original_overlay
         );
         assert_eq!(
-            Some(std::ptr::from_ref(retained.commitment.get())),
+            Some(iroha_crypto::HashOf::new(retained.commitment.get())),
             original_result
+        );
+        assert_eq!(
+            Some(
+                retained
+                    .commitment
+                    .get()
+                    .schedule
+                    .current
+                    .committee
+                    .as_ptr()
+            ),
+            original_authority
         );
         assert!(retained.native_contexts.is_some());
         assert_eq!(foreign_budget.reserved_bytes(), 0);

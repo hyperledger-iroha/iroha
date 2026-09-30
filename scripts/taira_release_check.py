@@ -831,8 +831,8 @@ CORE_MONETARY_AUTHORITY_STAGES = (("exact signed staking and reward monetary aut
 )), )
 CORE_ADMISSION_STARTUP_STAGES += CORE_MONETARY_AUTHORITY_STAGES
 
-CORE_ADMISSION_STARTUP_STAGES += (("committed catalog snapshot restart with complete configured baseline", (
-    "state::tests::snapshot_runtime_catalog_restart_authenticates_full_configured_dataspace_baseline",
+CORE_ADMISSION_STARTUP_STAGES += (("committed catalog snapshot replay requirement and complete configured baseline", (
+    "state::tests::snapshot_runtime_catalog_requires_replay_and_full_configured_dataspace_baseline",
 )),)
 
 
@@ -1369,6 +1369,7 @@ TORII_UNIT_STAGES += (("permanent current queue admission errors", (
 
 DATA_MODEL_STAGES += (("portable current certificate cryptography and attestation", (
     'block::proposal_wire_hash_tests::current_beacon_pulse_is_bound_by_header_payload_and_canonical_wire',
+    'block::proposal_wire_hash_tests::merged_lane_proposal_writer_borrows_original_prefix_and_refuses_malformed_custody',
     'sumeragi_finality::tests::current_proofs_roundtrip_and_verify_successful_exact_execution',
     'sumeragi_finality::tests::alternate_current_quorum_witnesses_have_one_authenticated_execution',
     'sumeragi_finality::tests::current_proof_rejects_tampered_qc_result_committee_parent_and_wire',

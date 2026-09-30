@@ -146,6 +146,7 @@ pub enum SetExecutionOutputsError {
     },
 }
 /// Private payload-only forwarding adapter; no extra codec field/frame is introduced.
+#[derive(PartialEq)]
 struct OutputFieldRef<'a, T>(&'a T);
 impl<T: norito::core::SerializePayload> norito::core::SerializePayload for OutputFieldRef<'_, T> {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
@@ -176,6 +177,8 @@ impl norito::NoritoSchema for SignedBlockOutputCandidate<'_> {
         <SignedBlock as norito::NoritoSchema>::frame_name()
     }
 }
+mod resultless_projection;
+use resultless_projection::ResultlessProjection;
 impl SignedBlock {
     /// Create new block with a given signature
     ///
@@ -574,8 +577,9 @@ impl SignedBlock {
     /// Compare the exact canonical resultless proposals while borrowing both source graphs.
     ///
     /// Both proposals undergo real canonical payload counting and the active archive-limit
-    /// check before comparison. All signatures and all seven payload fields participate;
-    /// only the execution result is ignored. This avoids whole-proposal encoding buffers,
+    /// check before comparison. All signatures and payload fields participate;
+    /// execution results and appended lane-execution inputs are projected out, retaining the
+    /// original proposal prefix and merge metadata. This avoids whole-proposal encoding buffers,
     /// but instruction equality can still allocate each instruction's encoded payload.
     ///
     /// # Errors
@@ -585,16 +589,10 @@ impl SignedBlock {
         let original_len = self.checked_resultless_payload_len()?;
         let candidate_len = other.checked_resultless_payload_len()?;
         Ok(original_len == candidate_len
-            && self.signatures == other.signatures
-            && self.payload == other.payload)
+            && ResultlessProjection::new(self)?.same_proposal(&ResultlessProjection::new(other)?))
     }
     fn checked_resultless_payload_len(&self) -> Result<usize, NoritoFrameError> {
-        let proposal = SignedBlockOutputCandidate {
-            signatures: OutputFieldRef(&self.signatures),
-            payload: OutputFieldRef(&self.payload),
-            result: None,
-            commit_certificate: None,
-        };
+        let proposal = ResultlessProjection::new(self)?;
         let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
         let payload_len = norito::core::encoded_payload_len(&proposal)?;
         // Match the canonical writer's payload-length conversion and archive ceiling.
@@ -629,12 +627,7 @@ impl SignedBlock {
         writer: &mut W,
     ) -> Result<(), NoritoFrameError> {
         self.resultless_proposal_wire_len()?;
-        let proposal = SignedBlockOutputCandidate {
-            signatures: OutputFieldRef(&self.signatures),
-            payload: OutputFieldRef(&self.payload),
-            result: None,
-            commit_certificate: None,
-        };
+        let proposal = ResultlessProjection::new(self)?;
         writer.write_all(&[self.version()])?;
         norito::core::write_canonical_to_writer(&proposal, writer)
     }
@@ -651,12 +644,7 @@ impl SignedBlock {
             return Ok(false);
         }
         self.checked_resultless_payload_len()?;
-        let proposal = SignedBlockOutputCandidate {
-            signatures: OutputFieldRef(&self.signatures),
-            payload: OutputFieldRef(&self.payload),
-            result: None,
-            commit_certificate: None,
-        };
+        let proposal = ResultlessProjection::new(self)?;
         struct Compare<'a> {
             expected: &'a [u8],
             position: usize,

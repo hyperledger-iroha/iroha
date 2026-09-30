@@ -674,6 +674,7 @@ fn unsigned_genesis_result_cannot_substitute_the_signed_epoch_root() {
     let mut changed = result.schedule.current.clone();
     changed.leader_seed[0] ^= 1;
     result.schedule = outcome(1, &changed, None);
+    result.validate().unwrap();
     let certificate = CommitCertificate::from_untrusted_parts(
         certificate.consensus_header().to_vec(),
         certificate.commit_qc().to_vec(),
@@ -684,8 +685,8 @@ fn unsigned_genesis_result_cannot_substitute_the_signed_epoch_root() {
     let state = state_with_history(&history);
     let view = state.view();
     assert!(
-        committed_block(&view, 1).is_ok(),
-        "local deterministic State trust is separate"
+        committed_block(&view, 1).is_err(),
+        "a structural hash-only State has no authenticated native execution tip"
     );
     assert!(matches!(
         CertifiedChain::new(&view)

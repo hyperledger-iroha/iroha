@@ -43,7 +43,9 @@ fn unsigned_changed_genesis_result_cannot_be_exported_by_streamed_reader() {
     let original = frame(&chain, 1);
     let certificate = original.commit_certificate().unwrap();
     let mut result = ExecutionResultCommitment::decode(certificate.result_preimage()).unwrap();
-    result.execution.ordinary_writes_root = Hash::new(b"unsigned genesis result replacement");
+    // The native context proof remains well formed; H2 must authenticate the original Rg.
+    result.execution.world_state_root = Hash::new(b"unsigned genesis result replacement");
+    result.validate().unwrap();
     let changed = Arc::new(original.as_ref().clone().with_commit_certificate(Some(
         CommitCertificate::from_untrusted_parts(
             Vec::new(),
@@ -59,7 +61,7 @@ fn unsigned_changed_genesis_result_cannot_be_exported_by_streamed_reader() {
         Err(ChainReadError::Discontinuous { height: 2 })
     ));
     let mut foreign = CertifiedPrefix::new(
-        &ChainId::from("foreign instance"),
+        &ChainId::from("foreign-instance"),
         chain.network_id(),
         original,
     )

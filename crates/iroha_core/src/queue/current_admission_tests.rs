@@ -108,21 +108,26 @@ fn current_admission_rejects_actual_multiroute_before_queue_custody() {
         (LaneId::new(1), DataSpaceId::new(7)),
     ]));
     let signed = TransactionBuilder::new(
-        *fixture.state.network_id_ref(), fixture.authority_id.clone(),
+        *fixture.state.network_id_ref(),
+        fixture.authority_id.clone(),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    ).with_instructions([
-        Register::domain(Domain::new(DomainId::try_new("coordinator", "universal").unwrap())),
-        Register::domain(Domain::new(DomainId::try_new("participant", "test-dataspace-7").unwrap())),
-    ]).sign(fixture.authority_keypair.private_key());
+    )
+    .with_instructions([
+        Register::domain(Domain::new(
+            DomainId::try_new("coordinator", "universal").unwrap(),
+        )),
+        Register::domain(Domain::new(
+            DomainId::try_new("participant", "test-dataspace-7").unwrap(),
+        )),
+    ])
+    .sign(fixture.authority_keypair.private_key());
     let tx = AcceptedTransaction::new_unchecked(Cow::Owned(signed));
     let queue = Queue::test(config_factory(), &time);
     let actual = queue.route_plan_with_state(&tx, &fixture.state).unwrap();
     assert!(!matches!(actual, RoutingPlan::Single(_)));
     for boundary in 0..3 {
         let failure = match boundary {
-            0 => queue
-                .push(tx.clone(), fixture.state.view())
-                .map(|_| ()),
+            0 => queue.push(tx.clone(), fixture.state.view()).map(|_| ()),
             1 => queue
                 .push_with_lane_with_state_and_routing_plan(
                     tx.clone(),
@@ -171,6 +176,16 @@ fn current_payload_selects_full_block_gas_call_with_idle_catalog_route() {
         authority_keypair,
     } = nexus_routing_fixture_with_nexus(nexus);
     install_single_validator_topology_for_queue_test(&mut state, 0xB8);
+    let nexus = state.nexus_snapshot();
+    let manifests = Arc::new(LaneManifestRegistry::from_config(
+        &nexus.lane_catalog,
+        &nexus.governance,
+        &nexus.registry,
+    ));
+    manifests
+        .validate_materialized_source_projection()
+        .expect("the proposal fixture owns the frozen catalog source");
+    state.install_lane_manifests_for_testing(&manifests);
     assert_eq!(state.nexus_snapshot().lane_catalog.lanes().len(), 2);
     let block_gas = crate::state::gas_limit_from_parameters(state.world_view().parameters());
     let (_, time) = TimeSource::new_mock(Duration::ZERO);

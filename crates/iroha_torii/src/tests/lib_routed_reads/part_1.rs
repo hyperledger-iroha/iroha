@@ -1240,15 +1240,29 @@ async fn protected_contract_views_ignore_unsigned_public_upstream() {
         world_with_account(&authority),
         crate::tests_runtime_handlers::private_ingress_with_offline_foreign_nexus_for_test(),
     );
-    let _ = crate::tests_runtime_handlers::configure_private_ingress_with_offline_foreign_route_for_test(&mut app);
+    let (route, _) = crate::tests_runtime_handlers::configure_private_ingress_with_offline_foreign_route_for_test(&mut app);
     Arc::get_mut(&mut app)
         .expect("unique app state")
         .public_dataspace_upstreams = Arc::new(BTreeMap::from([(
-        DataSpaceId::UNIVERSAL,
+        route.dataspace_id,
         "http://127.0.0.1:9".to_owned(),
     )]));
-    let route = resolve_torii_route_for_dataspace_id(app.as_ref(), DataSpaceId::UNIVERSAL)
-        .expect("universal route");
+    assert_eq!(
+        resolve_torii_route_for_dataspace_id(app.as_ref(), route.dataspace_id)
+            .expect("authenticated local participant route"),
+        route,
+    );
+    assert_eq!(
+        app.state
+            .resolve_route_authority(iroha_core::state::LaneAuthorityRoute::new(
+                route.lane_id,
+                route.dataspace_id,
+            ))
+            .expect("the protected read owns the exact participant committee")
+            .validators()
+            .len(),
+        4,
+    );
     assert!(is_local_authoritative_for_route(app.as_ref(), route));
     for endpoint in [
         ToriiReadEndpointV1::ContractViewPost,

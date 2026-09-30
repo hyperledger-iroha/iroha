@@ -29,7 +29,8 @@ fn plain_signed_block() -> SignedBlock {
 }
 
 fn assert_exact_borrowed_proposal_wire(block: &SignedBlock) {
-    let reference = block.canonical_resultless_proposal().encode_wire().unwrap();
+    let original_proposal = block.canonical_resultless_proposal();
+    let reference = original_proposal.encode_wire().unwrap();
     assert_eq!(reference[0], block.version());
     assert_eq!(
         block.resultless_proposal_wire_len().unwrap(),
@@ -46,13 +47,12 @@ fn assert_exact_borrowed_proposal_wire(block: &SignedBlock) {
         "version, SignedBlock header and payload"
     );
     let candidate = SignedBlockOutputCandidate {
-        signatures: OutputFieldRef(&block.signatures),
-        payload: OutputFieldRef(&block.payload),
+        signatures: OutputFieldRef(&original_proposal.signatures),
+        payload: OutputFieldRef(&original_proposal.payload),
         result: None,
         commit_certificate: None,
     };
     let payload_len = {
-        norito::core::reset_decode_state();
         let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
         norito::core::encoded_payload_len(&candidate).unwrap()
     };
@@ -87,6 +87,197 @@ fn borrowed_proposal_hash_matches_exact_resultless_and_executed_layouts() {
         executed.executed_block_wire_hash().unwrap(),
         proposal.executed_block_wire_hash().unwrap(),
     );
+}
+
+#[test]
+fn merged_lane_proposal_writer_borrows_original_prefix_and_refuses_malformed_custody() {
+    use iroha_model_base::topology::{DataSpaceId, LaneId};
+
+    struct ComparisonSink<'a> {
+        expected: &'a [u8],
+        position: usize,
+        refuse_at: usize,
+    }
+    impl std::io::Write for ComparisonSink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.position == self.refuse_at {
+                return Err(std::io::Error::other("bounded destination refused"));
+            }
+            let accepted = bytes.len().min(self.refuse_at - self.position);
+            assert_eq!(
+                &bytes[..accepted],
+                &self.expected[self.position..self.position + accepted],
+                "the destination observes only the original canonical proposal",
+            );
+            self.position += accepted;
+            Ok(accepted)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Actual signed entrypoints plus complete native option/merge fields exercise
+    // empty and ragged proposal prefixes. Core separately authenticates the lane
+    // certificates and executes real merges in its native merge regression.
+    for own_count in [0, 1, 3, 5] {
+        let mut original = complete_comparison_proposal();
+        let input = original.payload.external_entrypoints[0].clone();
+        let context = original
+            .payload
+            .execution_context
+            .as_ref()
+            .unwrap()
+            .external[0]
+            .clone();
+        original.payload.external_entrypoints = vec![input.clone(); own_count];
+        original
+            .payload
+            .execution_context
+            .as_mut()
+            .unwrap()
+            .external = vec![context; own_count];
+        SignedBlock::refresh_entrypoint_roots(&mut original.payload);
+        let expected = original.encode_wire().unwrap();
+        let merged = vec![input; 3];
+        let contexts = merged
+            .iter()
+            .map(|input| {
+                ExternalExecutionContext::new(input.hash(), LaneId::new(7), DataSpaceId::new(2))
+            })
+            .collect();
+        let mut executed = original
+            .clone()
+            .with_merged_entrypoints(merged, contexts)
+            .unwrap();
+        executed.result = Some(BlockResult::default());
+        assert_eq!(executed.canonical_resultless_proposal(), original);
+        let before = executed.clone();
+        let entrypoints = executed.payload.external_entrypoints.as_ptr();
+        let context_rows = executed
+            .payload
+            .execution_context
+            .as_ref()
+            .unwrap()
+            .external
+            .as_ptr();
+        let merge_rows = executed.lane_merge().unwrap().merges.as_ptr();
+        let route_legs = executed
+            .payload
+            .execution_context
+            .as_ref()
+            .unwrap()
+            .external[0]
+            .routing_plan_legs
+            .as_ptr();
+        let ambient =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _flags = norito::core::DecodeFlagsGuard::enter(ambient);
+        let before_flags = norito::core::get_decode_flags();
+        assert_exact_borrowed_proposal_wire(&executed);
+        assert_checked_comparison_matches_wire(&original, &executed);
+        assert!(original.checked_resultless_proposal_eq(&executed).unwrap());
+        let expanded = executed.clone().into_resultless_proposal();
+        assert!(
+            expanded
+                .matches_resultless_proposal_wire(&expected)
+                .unwrap()
+        );
+
+        for refuse_at in [0, 1, norito::core::Header::SIZE, expected.len() - 1] {
+            let mut sink = ComparisonSink {
+                expected: &expected,
+                position: 0,
+                refuse_at,
+            };
+            assert!(executed.write_resultless_proposal_wire(&mut sink).is_err());
+            assert_eq!(sink.position, refuse_at);
+            // Destination reset permits the same untouched source to be retried.
+            sink.position = 0;
+            sink.refuse_at = expected.len();
+            executed.write_resultless_proposal_wire(&mut sink).unwrap();
+            assert_eq!(sink.position, expected.len());
+        }
+        assert_eq!(executed, before);
+        assert_eq!(executed.payload.external_entrypoints.as_ptr(), entrypoints);
+        assert_eq!(
+            executed
+                .payload
+                .execution_context
+                .as_ref()
+                .unwrap()
+                .external
+                .as_ptr(),
+            context_rows
+        );
+        assert_eq!(executed.lane_merge().unwrap().merges.as_ptr(), merge_rows);
+        assert_eq!(
+            executed
+                .payload
+                .execution_context
+                .as_ref()
+                .unwrap()
+                .external[0]
+                .routing_plan_legs
+                .as_ptr(),
+            route_legs
+        );
+        assert_eq!(norito::core::get_decode_flags(), before_flags);
+
+        let mut changed = executed.clone();
+        changed
+            .payload
+            .execution_context
+            .as_mut()
+            .unwrap()
+            .lane_merge
+            .as_mut()
+            .unwrap()
+            .time_floor_ms += 1;
+        assert!(!original.checked_resultless_proposal_eq(&changed).unwrap());
+        assert_ne!(
+            original.canonical_proposal_wire_hash().unwrap(),
+            changed.canonical_proposal_wire_hash().unwrap()
+        );
+
+        for invalid in 0..3 {
+            let mut malformed = executed.clone();
+            let context = malformed.payload.execution_context.as_mut().unwrap();
+            match invalid {
+                0 => {
+                    context.lane_merge.as_mut().unwrap().merged_count =
+                        u32::try_from(own_count + 4).unwrap()
+                }
+                1 => {
+                    context.external.pop();
+                }
+                _ => {
+                    malformed.payload.external_entrypoints.clear();
+                    context.external.clear();
+                    context.lane_merge.as_mut().unwrap().merged_count = 1;
+                }
+            }
+            let mut sink = ComparisonSink {
+                expected: &expected,
+                position: 0,
+                refuse_at: expected.len(),
+            };
+            assert!(matches!(
+                malformed.resultless_proposal_wire_len(),
+                Err(NoritoFrameError::LengthMismatch)
+            ));
+            assert!(matches!(
+                malformed.write_resultless_proposal_wire(&mut sink),
+                Err(NoritoFrameError::LengthMismatch)
+            ));
+            assert_eq!(
+                sink.position, 0,
+                "malformed custody is refused before the first destination byte"
+            );
+            assert!(original.checked_resultless_proposal_eq(&malformed).is_err());
+            assert!(malformed.canonical_proposal_wire_hash().is_err());
+        }
+    }
 }
 
 #[test]

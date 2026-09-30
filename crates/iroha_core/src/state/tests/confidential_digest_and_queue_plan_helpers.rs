@@ -197,12 +197,18 @@ fn component_commit_topology_preserves_scheduled_network_authority_on_consensus_
         before
     );
     assert_eq!(
-        view.resolve_lane_committee_at_height(
-            LaneAuthorityRoute::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-            1,
-        )
-        .expect("component signing metadata does not alter route authority")
-        .into_validators(),
+        state
+            .resolve_route_authority_at_height(
+                LaneAuthorityRoute::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+                1,
+            )
+            .expect("component signing metadata does not alter route authority")
+            .into_validators(),
+        expected,
+    );
+    assert_eq!(
+        crate::sumeragi::schedule::scheduled_committee(view.world(), 1)
+            .expect("component metadata preserves the authenticated schedule"),
         expected,
     );
     assert_eq!(

@@ -713,6 +713,27 @@ impl CertifiedTestChain {
             ..SumeragiNposParameters::default()
         };
         policy.validate().expect("bounded ten-block fixture policy");
+        assert!(
+            config
+                .world
+                .asset_definitions
+                .view()
+                .get(&policy.xor_asset_definition_id)
+                .is_none(),
+            "the boundary fixture registers its canonical XOR exactly once"
+        );
+        config.genesis_instructions.push(
+            iroha_data_model::isi::Register::asset_definition(
+                iroha_data_model::asset::AssetDefinition::new(
+                    policy.xor_asset_definition_id.clone(),
+                    "Network XOR",
+                    iroha_primitives::numeric::NumericSpec::fractional(9),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    None,
+                ),
+            )
+            .into(),
+        );
         config.genesis_parameters.extend([
             Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
                 policy.epoch_length_blocks,

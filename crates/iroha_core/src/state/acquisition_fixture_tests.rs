@@ -124,13 +124,34 @@ fn fixture_with_topology() -> (Box<State>, SignedBlock, Topology) {
     {
         let (proposal, topology) = genesis(parameters, &[], &nexus);
         let state = state_for(&proposal, &nexus);
-        let (_, staged) = signed_genesis_execution(&state, proposal, &topology);
-        parameters.nexus_amx_context_hash =
-            *crate::sumeragi::staged_genesis_nexus_amx_context_hash(&staged).as_ref();
-        parameters.execution_policy_hash =
-            *crate::sumeragi::staged_genesis_execution_policy_hash(&staged)
-                .unwrap()
-                .as_ref();
+        // The provisional source can disclose only the typed policy digests from
+        // the refusing native validator. It never supplies an accepted overlay.
+        let (execution, nexus_hash) = match ValidBlock::validate_signed_genesis(
+            proposal,
+            &topology,
+            &SAMPLE_GENESIS_ACCOUNT_ID,
+            &TimeSource::new_system(),
+            &state,
+            ConsensusMode::Permissioned,
+        )
+        .unpack(|_| {})
+        {
+            Ok((_, staged)) => (
+                crate::sumeragi::staged_genesis_execution_policy_hash(&staged).unwrap(),
+                crate::sumeragi::staged_genesis_nexus_amx_context_hash(&staged),
+            ),
+            Err((_, error)) => match *error {
+                crate::block::BlockValidationError::GenesisPolicyMismatch {
+                    actual_execution,
+                    actual_nexus,
+                    ..
+                } => (actual_execution, actual_nexus),
+                error => panic!("provisional native genesis execution: {error}"),
+            },
+        };
+        parameters.execution_policy_hash = *execution.as_ref();
+        parameters.nexus_amx_context_hash = *nexus_hash.as_ref();
+        assert_eq!(state.committed_height(), 0);
     }
     let (proposal, topology) = genesis(parameters, &[], &nexus);
     let state = state_for(&proposal, &nexus);
