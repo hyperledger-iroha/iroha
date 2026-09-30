@@ -1376,6 +1376,7 @@ fn generate_localnet_inner<T: Write>(
             seed_bytes,
             opts.extra_accounts,
             &assets,
+            opts.sora_profile,
         )?;
     }
     genesis = append_localnet_service_accounts(
@@ -3348,6 +3349,7 @@ fn extend_genesis(
     seed_bytes: Option<&[u8]>,
     extra_accounts: u16,
     assets: &[AssetSpec],
+    sora_profile: Option<SoraProfile>,
 ) -> Result<RawGenesisTransaction> {
     let taira = genesis.chain_id().to_string() == PUBLIC_TAIRA_CHAIN_ID;
     let mut registrations = BootstrapRegistrations::from_manifest(&genesis);
@@ -3371,12 +3373,48 @@ fn extend_genesis(
         }
     }
     let mut builder = genesis.into_builder();
-    // Global asset registration and minting execute in the universal dataspace.
-    // Register other alias namespaces first, with one physical route per batch.
+    let dataspace_catalog = localnet_dataspace_catalog(sora_profile, 1, taira);
+    // Namespace leases use the universal registry before native lanes become active.
+    // The authenticated genesis pre-seeds these exact owner-bound leases; EnsureAlias
+    // repairs their derived domain records under the same ordinary registry contract.
     for domains in domain_batches.into_values() {
+        let dataspace_name = domains[0].dataspace().clone();
+        let dataspace_id = dataspace_catalog
+            .iter()
+            .find(|entry| entry["alias"].as_str() == Some(dataspace_name.as_ref()))
+            .and_then(|entry| entry["id"].as_integer())
+            .and_then(|id| u64::try_from(id).ok())
+            .map(DataSpaceId::new)
+            .ok_or_else(|| {
+                eyre!(
+                    "asset alias namespace references unknown localnet dataspace `{dataspace_name}`"
+                )
+            })?;
+        let quote_guard = AliasQuoteGuardV1 {
+            expected_policy_version: LOCALNET_ALIAS_SETUP_POLICY_VERSION,
+            expected_payment_asset: localnet_xor_asset_definition_id(),
+            max_amount: Quantity::zero(),
+            valid_until_ms: u64::MAX,
+        };
+        let acquisition = AliasLeaseAcquisitionV1::new(1, None);
         builder = builder.next_transaction();
+        builder = builder.append_instruction(EnsureAlias::new(
+            AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
+                dataspace: ResolvedDataSpaceV1::new(dataspace_name, dataspace_id),
+                owner: genesis_account_id.clone(),
+            }),
+            acquisition,
+            quote_guard.clone(),
+        ));
         for domain in domains {
-            builder = builder.append_instruction(Register::domain(Domain::new(domain)));
+            builder = builder.append_instruction(EnsureAlias::new(
+                AliasIntentV1::Domain(AliasDomainIntentV1 {
+                    domain: ResolvedDomainV1::new(domain, dataspace_id),
+                    owner: genesis_account_id.clone(),
+                }),
+                acquisition,
+                quote_guard.clone(),
+            ));
         }
     }
     builder = builder.next_transaction();

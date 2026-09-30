@@ -244,8 +244,9 @@ Network entries; it is not a qualified throughput optimum. In-genesis parameter
 changes cannot enlarge that carrier's pre-frozen capacity.
 
 Genesis batch packing preserves the boundaries of non-universal domain
-registration batches and the leading executor upgrade. Namespace setup must
-precede universal asset registration in a separate physical-route transaction.
+registration batches and the leading executor upgrade. Localnet initializes
+non-universal alias namespaces through the universal lease registry before
+asset registration, since private native lanes are not active during genesis.
 If preserving those boundaries prevents packing into eleven Network inputs,
 generation fails instead of merging incompatible routes or enlarging the
 bootstrap capacity.

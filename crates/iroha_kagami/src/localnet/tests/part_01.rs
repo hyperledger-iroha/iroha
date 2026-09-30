@@ -118,15 +118,15 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         .iter()
         .position(|transaction| {
             transaction.instructions().iter().any(|instruction| {
-                matches!(instruction.as_any().downcast_ref::<RegisterBox>(),
-                    Some(RegisterBox::Domain(register)) if register.object().id() == &alias_domain)
+                matches!(instruction.as_any().downcast_ref::<EnsureAlias>(),
+                    Some(ensure) if matches!(&ensure.intent, AliasIntentV1::Domain(intent) if intent.domain.canonical_name == alias_domain))
             })
         })
         .expect("Digital Shekel namespace transaction");
     assert!(transactions[domain_batch_index].instructions().iter().all(|instruction| {
-        matches!(instruction.as_any().downcast_ref::<RegisterBox>(),
-            Some(RegisterBox::Domain(register)) if register.object().id().dataspace() == alias_domain.dataspace())
-    }), "non-universal namespaces must have their own physical route");
+        matches!(instruction.as_any().downcast_ref::<EnsureAlias>(),
+            Some(ensure) if ensure.intent.target().dataspace_id() == DataSpaceId::new(TAIRA_IS_DATASPACE_ID))
+    }), "non-universal namespaces must use the universal lease registry before native activation");
     let asset_batch_index = transactions
         .iter()
         .position(|transaction| {
@@ -346,6 +346,11 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
                 registered_domains.insert(register.object().id().clone()),
                 "duplicate genesis domain"
             );
+        }
+        if let Some(ensure) = instruction.as_any().downcast_ref::<EnsureAlias>()
+            && let AliasIntentV1::Domain(intent) = &ensure.intent
+        {
+            registered_domains.insert(intent.domain.canonical_name.clone());
         }
         if let Some(binding) = instruction
             .as_any()
@@ -806,6 +811,7 @@ fn localnet_genesis_for_opts_and_client(
             seed_bytes,
             opts.extra_accounts,
             &assets,
+            opts.sora_profile,
         )
         .expect("extend genesis");
     }
