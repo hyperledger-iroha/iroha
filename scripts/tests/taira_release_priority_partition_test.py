@@ -17,6 +17,21 @@ def names(stages):
 
 
 class PriorityPartitionTests(unittest.TestCase):
+    def test_current_availability_lane_and_payload_custody_are_selected_once_in_both_scopes(self):
+        required = (
+            "sumeragi::executor::publication_tests::availability_encoding_refusal_retains_original_header_qc_and_execution",
+            "sumeragi::certified_chain::tests::certified_reader_rejects_missing_foreign_and_corrupt_signed_availability",
+            "sumeragi::lanes::merge::tests::leader_proposal_preserves_local_storage_error_instead_of_omitting_lane_work",
+            "sumeragi::driver::tests::kernel::core_discard_routes_the_same_authorized_keep_set_to_payload_lifetime",
+        )
+        for scope in ("basic", "full"):
+            selected = GATE.qualification_stages(scope)
+            for test in required:
+                with self.subTest(scope=scope, test=test):
+                    self.assertEqual(names(selected["core"]).count(test), 1)
+                    self.assertEqual(sum(names(stages).count(test)
+                                         for stages in selected.values()), 1)
+
     def test_current_definition_and_consensus_guards_are_selected_once_in_both_scopes(self):
         replacements = {
             "daemon": {

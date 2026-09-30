@@ -23,6 +23,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'result_encoding_foreign_pool_requires_recovery_and_retains_original_execution',
         'qc_encoding_refusal_retains_original_header_result_and_execution_until_capacity_returns',
         'certificate_control_refusal_retains_every_original_part_through_publication_retry',
+        'availability_encoding_refusal_retains_original_header_qc_and_execution',
         'native_control_is_attached_once_and_remote_refusal_preserves_the_original_owner',
         'native_control_never_displaces_the_original_prepared_publication',
         'quarantine_requires_the_exact_control_free_transaction_rejection_hash',
@@ -57,6 +58,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'uncommitted_heights_are_not_read',
         'frames_without_a_matching_header_preimage_or_certificate_are_refused',
         'certificates_that_do_not_certify_the_stored_block_are_refused',
+        'certified_reader_rejects_missing_foreign_and_corrupt_signed_availability',
         'two_valid_certificates_of_one_block_give_one_consensus_receipt',
         'a_view_of_another_network_is_refused',
         'historical_committee_material_cannot_bypass_global_voting_geometry',
@@ -107,6 +109,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'closed_instance_releases_original_witnesses_even_with_a_retained_handle',
     )),
     ('native lane merge authority', 'sumeragi/lanes/merge.rs', 'sumeragi/lanes/merge_tests.rs', 'tests', 'sumeragi::lanes::merge::tests', (
+        'leader_proposal_preserves_local_storage_error_instead_of_omitting_lane_work',
         'global_blocks_merge_fresh_lane_blocks_and_drop_what_they_must_not_execute',
         'malformed_merges_are_invalid_and_missing_blocks_pending',
         'expansion_consumes_only_the_exact_original_proposal',
@@ -188,6 +191,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'failing_disk_bounds_the_queues_and_releases_in_batches',
         'publication_recovery_halts_before_poll_and_preserves_safety_persistence',
         'frame_limits_cover_both_atomic_boundary_configs_without_pending_fallback',
+        'core_discard_routes_the_same_authorized_keep_set_to_payload_lifetime',
     )),
     ('native driver fault conformance', 'sumeragi/driver/tests/mod.rs', 'sumeragi/driver/tests/conformance.rs', 'conformance', 'sumeragi::driver::tests::conformance', (
         'f09_loss_duplication_reordering',
