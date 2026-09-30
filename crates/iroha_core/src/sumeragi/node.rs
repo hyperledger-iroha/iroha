@@ -323,7 +323,15 @@ impl NodeHandle {
         self.halted().is_some() || (self.status().is_some() && !self.driver.ready())
     }
 
-    /// The core started, has not halted, and the instance runs.
+    /// The initialized consensus driver runs without a halt or stopped worker.
+    ///
+    /// Beacon installation uses this admission path. [`Self::ready`] additionally
+    /// requires the current generation's threshold-beacon custody to be ready.
+    pub fn admission_ready(&self) -> bool {
+        self.driver.ready()
+    }
+
+    /// The core runs with its current threshold-beacon custody ready.
     pub fn ready(&self) -> bool {
         self.driver.ready()
             && self.status().is_some_and(|status| {

@@ -13622,7 +13622,7 @@ async fn handler_readyz(State(app): State<SharedAppState>) -> AxResponse {
     if app
         .sumeragi
         .as_ref()
-        .is_some_and(|sumeragi| !sumeragi.ready())
+        .is_some_and(|sumeragi| !sumeragi.admission_ready())
     {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

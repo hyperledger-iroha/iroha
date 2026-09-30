@@ -238,8 +238,8 @@ async fn readiness_content_negotiation_preserves_consensus_failure() {
 
 /// A real production consensus instance for the HTTP readiness boundary. The
 /// transport is disconnected; the driver, genesis execution, Kura and safety
-/// records use the node's normal startup path. This observer cannot manufacture
-/// a quorum or a committed block merely to make readiness pass.
+/// records use the node's normal startup path. The disconnected transport cannot
+/// manufacture a quorum or a committed block merely to make readiness pass.
 pub(crate) struct ReadinessNode {
     pub(crate) app: SharedAppState,
     node: Option<iroha_core::sumeragi::node::RunningNode>,
@@ -252,6 +252,18 @@ impl ReadinessNode {
     }
 
     pub(crate) fn start_at_tip(with_transaction: bool) -> Self {
+        Self::start_with_mode_and_validator(
+            with_transaction,
+            iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+            false,
+        )
+    }
+
+    fn start_with_mode_and_validator(
+        with_transaction: bool,
+        consensus_mode: iroha_data_model::parameter::system::ConsensusMode,
+        anchored_validator: bool,
+    ) -> Self {
         use iroha_core::sumeragi::{
             driver::traits::{Frame, Net, NoObserver, SendOutcome},
             node::{NodeConfig, NodeInputs},
@@ -263,16 +275,53 @@ impl ReadinessNode {
                 SendOutcome::Admitted
             }
         }
-        let prepared = CertifiedTestChain::prepare(TestChainConfig::new(World::default(), 10_000))
+        let chain_config = || {
+            let mut config = TestChainConfig::new(World::default(), 10_000);
+            config.consensus_mode = consensus_mode.into();
+            if consensus_mode == iroha_data_model::parameter::system::ConsensusMode::Npos {
+                let policy = SumeragiNposParameters {
+                    epoch_length_blocks: NonZeroU64::new(10).unwrap(),
+                    epoch_seed: [0x61; 32],
+                    evidence_horizon_blocks: 1,
+                    slashing_delay_blocks: 1,
+                    ..SumeragiNposParameters::default()
+                };
+                policy.validate().expect("bounded ten-block NPoS readiness policy");
+                config.genesis_instructions.push(
+                    Register::asset_definition(AssetDefinition::new(
+                        policy.xor_asset_definition_id.clone(),
+                        "Network XOR",
+                        iroha_primitives::numeric::NumericSpec::fractional(9),
+                        iroha_data_model::asset::AssetBalancePolicy::Global,
+                        None,
+                    ))
+                    .into(),
+                );
+                config.genesis_parameters.extend([
+                    Parameter::Sumeragi(
+                        iroha_data_model::parameter::system::SumeragiParameter::EpochLengthBlocks(
+                            policy.epoch_length_blocks,
+                        ),
+                    ),
+                    Parameter::Custom(policy.into_custom_parameter()),
+                ]);
+            }
+            config
+        };
+        let prepared = CertifiedTestChain::prepare(chain_config())
             .expect("original signed genesis and pristine State");
         let genesis = prepared.genesis.block().clone();
         let genesis_account = AccountId::new(prepared.genesis.public_key().clone());
+        let node_key = if anchored_validator {
+            prepared.validator_keys[0].clone()
+        } else {
+            KeyPair::from_seed(vec![0xD9; 32], Algorithm::BlsNormal)
+        };
         let state = prepared.state;
         let kura = prepared.kura;
         if with_transaction {
-            let mut chain =
-                CertifiedTestChain::start(TestChainConfig::new(World::default(), 10_000))
-                    .expect("original certified history");
+            let mut chain = CertifiedTestChain::start(chain_config())
+                .expect("original certified history");
             assert_eq!(chain.genesis(), &genesis, "exact original replay source");
             chain.commit_at(20_000, Vec::new());
             for height in 1..=chain.height() {
@@ -282,7 +331,6 @@ impl ReadinessNode {
         }
         let mut app = mk_app_state_for_tests();
         let directory = tempfile::tempdir().expect("production readiness node files");
-        let node_key = KeyPair::from_seed(vec![0xD9; 32], Algorithm::BlsNormal);
         let node = iroha_core::sumeragi::node::start(NodeInputs {
             state: Arc::clone(&state),
             kura: Arc::clone(&kura),
@@ -295,7 +343,7 @@ impl ReadinessNode {
             beacon_signer: None,
             mint_finality_authority: None,
             genesis_account,
-            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+            consensus_mode,
             config: NodeConfig {
                 records_dir: directory.path().join("records"),
                 installation_log: directory.path().join("keys/installation.log"),
@@ -377,7 +425,11 @@ async fn readyz_rejects_stopped_consensus_driver() {
 #[tokio::test]
 async fn readyz_tracks_live_consensus_without_gating_beacon_setup() {
     use iroha_core::state::WorldReadOnly as _;
-    let fixture = ReadinessNode::start();
+    let mut fixture = ReadinessNode::start_with_mode_and_validator(
+        false,
+        iroha_data_model::parameter::system::ConsensusMode::Npos,
+        true,
+    );
     assert!(
         fixture
             .app
@@ -388,8 +440,29 @@ async fn readyz_tracks_live_consensus_without_gating_beacon_setup() {
             .is_none()
     );
     let handle = fixture.app.sumeragi.as_ref().unwrap();
-    assert!(handle.ready());
-    assert_eq!(handle.status().unwrap().committed_height, 1);
+    assert!(handle.admission_ready());
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = handle.status_dto()
+                && status.beacon_horizon.is_some()
+            {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("original native producer must report its current future pulse demand");
+    assert_eq!(status.committed_height, 1);
+    assert!(status.signer.is_some(), "use the original genesis committee key");
+    assert!(!status.abstaining && !status.unanchored);
+    let horizon = status.beacon_horizon.unwrap();
+    assert_eq!(horizon.epoch_length_blocks, 10);
+    assert_eq!(horizon.next_required_pulse_height, Some(9));
+    assert!(horizon.active_session_id.is_none());
+    assert!(!horizon.session_covers_next_pulse && !horizon.local_provider_ready);
+    assert!(handle.admission_ready());
+    assert!(!handle.ready(), "future pulse custody remains unproven");
     let response = fixture.response().await;
     assert_eq!(
         response.status(),
@@ -406,6 +479,24 @@ async fn readyz_tracks_live_consensus_without_gating_beacon_setup() {
             .unwrap()
             .as_ref(),
         b"Ready"
+    );
+    fixture.stop();
+    let handle = fixture.app.sumeragi.as_ref().unwrap();
+    assert!(!handle.admission_ready());
+    assert!(!handle.ready());
+    let response = fixture.response().await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let envelope: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        envelope.get("code").and_then(norito::json::Value::as_str),
+        Some("service_unavailable")
     );
 }
 
