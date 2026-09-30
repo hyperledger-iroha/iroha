@@ -59,8 +59,8 @@ const KEY_RETENTION_AFTER_EXPIRY_MS: u64 = 86_400_000;
 /// Tick interval of the attestor loop.
 const TICK: Duration = Duration::from_millis(500);
 
-/// Start the attestor, or return `None` when it is disabled or its key directory is unusable.
-pub(crate) fn start(
+/// Start the attestor, or return `None` when disabled or its local providers are unusable.
+pub(crate) async fn start(
     state: Arc<State>,
     queue: Arc<Queue>,
     peer_key_pair: KeyPair,
@@ -84,6 +84,18 @@ pub(crate) fn start(
             return None;
         }
     };
+    // Reqwest's blocking client constructor must run outside async execution. Retain the
+    // existing nonfatal SCCP provider boundary without changing its supervised tick/drain task.
+    let keeper = match keeper::Keeper::initialize(keeper_config).await {
+        Ok(keeper) => keeper,
+        Err(_panic) => {
+            iroha_logger::error!(
+                health = "sccp_attestor_unconfigured",
+                "SCCP attestor is inert: keeper initialization panicked"
+            );
+            return None;
+        }
+    };
     let attestor = Arc::new(Attestor {
         state,
         queue,
@@ -91,7 +103,7 @@ pub(crate) fn start(
         config,
         store,
         memory: Mutex::new(Memory::default()),
-        keeper: Mutex::new(keeper::Keeper::new(keeper_config)),
+        keeper: Mutex::new(keeper),
     });
     let task = tokio::task::spawn(attestor.run(shutdown_signal));
     Some(Child::new(task, OnShutdown::Wait(Duration::from_secs(1))))
@@ -565,5 +577,90 @@ impl Attestor {
             .push_with_lane_with_state(accepted, self.state.as_ref())
             .map(|_| ())
             .map_err(|failure| eyre::eyre!("enqueue SCCP transaction: {}", failure.err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_config::{base::WithOrigin, parameters::actual};
+    use iroha_core::{kura::Kura, query::store::LiveQueryStore, state::World};
+    use iroha_futures::supervisor::Supervisor;
+
+    fn startup_state_and_queue() -> (Arc<State>, Arc<Queue>) {
+        let state = Arc::new(State::new_for_testing(
+            World::new(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let queue = Arc::new(Queue::from_config(
+            actual::Queue::default(),
+            tokio::sync::broadcast::channel(32).0,
+        ));
+        (state, queue)
+    }
+
+    #[tokio::test]
+    async fn default_enabled_start_from_async_context_joins_supervisor_shutdown() {
+        let directory = tempfile::tempdir().expect("isolated SCCP startup storage");
+        let config = actual::SccpAttestor::defaults_for_kura_store_dir(&WithOrigin::inline(
+            directory.path().to_path_buf(),
+        ));
+        let keeper_config = actual::SccpLightClientKeeper::default();
+        assert!(config.enabled);
+        assert!(keeper_config.enabled);
+        let (state, queue) = startup_state_and_queue();
+        assert!(store::parameters::get(state.view().world()).is_none());
+        let peer_key = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519)
+            .expect("derive SCCP startup fixture identity");
+        let mut supervisor = Supervisor::new();
+        let shutdown = supervisor.shutdown_signal();
+        // Empty State has no SCCP parameters, so ticks and drain never generate keys or
+        // fetch RPC data. The actual default-enabled constructor still builds all clients.
+        let child = start(
+            state,
+            queue,
+            peer_key,
+            config,
+            keeper_config,
+            shutdown.clone(),
+        )
+        .await
+        .expect("default-enabled SCCP startup must produce a supervised child");
+        supervisor.monitor(child);
+        shutdown.send();
+        tokio::time::timeout(Duration::from_secs(10), supervisor.start())
+            .await
+            .expect("SCCP supervisor shutdown must finish")
+            .expect("SCCP child must finish without a startup or shutdown panic");
+    }
+
+    #[tokio::test]
+    async fn disabled_start_from_async_context_leaves_key_directory_absent() {
+        let directory = tempfile::tempdir().expect("isolated disabled SCCP startup storage");
+        let mut config = actual::SccpAttestor::defaults_for_kura_store_dir(&WithOrigin::inline(
+            directory.path().to_path_buf(),
+        ));
+        config.enabled = false;
+        let key_dir = config.key_dir_path();
+        let (state, queue) = startup_state_and_queue();
+        let peer_key = KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Ed25519)
+            .expect("derive disabled SCCP startup fixture identity");
+        assert!(
+            start(
+                state,
+                queue,
+                peer_key,
+                config,
+                actual::SccpLightClientKeeper::default(),
+                ShutdownSignal::new(),
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            !key_dir.exists(),
+            "disabled startup must not open a bridge-key directory"
+        );
     }
 }

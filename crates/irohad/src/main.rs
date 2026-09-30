@@ -4587,6 +4587,7 @@ impl Iroha {
                 config.sccp.light_client_keeper.clone(),
                 supervisor.shutdown_signal(),
             )
+            .await
         {
             supervisor.monitor(child);
         }

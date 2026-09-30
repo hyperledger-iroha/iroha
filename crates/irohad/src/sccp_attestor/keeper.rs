@@ -35,6 +35,16 @@ pub(super) struct Keeper {
 }
 
 impl Keeper {
+    /// Initialize blocking HTTP clients on a provider worker before async startup continues.
+    pub(super) async fn initialize(
+        config: SccpLightClientKeeper,
+    ) -> Result<Self, crate::panic_recovery::RecoverablePanic> {
+        crate::panic_recovery::join_recoverable(
+            crate::panic_recovery::spawn_blocking_recoverable(move || Self::new(config)),
+        )
+        .await
+    }
+
     /// Build the keeper from `config`; a disabled keeper or unusable endpoints leave it idle.
     pub(super) fn new(config: SccpLightClientKeeper) -> Self {
         let seed = u64::from(std::process::id());
@@ -275,5 +285,24 @@ mod tests {
         let mut keeper = Keeper::new(config);
         assert!(!keeper.due());
         assert!(keeper.advances(&[light_client(0)], u64::MAX).is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_enabled_keeper_initializes_from_async_context_without_rpc_calls() {
+        let config = SccpLightClientKeeper::default();
+        assert!(config.enabled);
+        let keeper = Keeper::initialize(config.clone())
+            .await
+            .expect("default-enabled keeper construction must not panic");
+        assert_eq!(keeper.config, config);
+        assert!(
+            keeper.ethereum.is_some(),
+            "both Ethereum HTTP clients must initialize"
+        );
+        assert!(keeper.bsc.is_some(), "the BSC HTTP client must initialize");
+        assert!(keeper.tron.is_some(), "the TRON HTTP client must initialize");
+        // Construction and destruction perform no RPC requests. Reqwest drops its own
+        // runtime on its internal thread when these blocking client handles are released.
+        drop(keeper);
     }
 }
