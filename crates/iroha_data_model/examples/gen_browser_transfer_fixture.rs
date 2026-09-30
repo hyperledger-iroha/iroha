@@ -49,14 +49,16 @@ fn main() {
     let multisig = AccountId::new_multisig(MultisigPolicy::new(2, members).expect("multisig"));
     let multisig_address = AccountAddress::from_account_id(&multisig).expect("multisig address");
     let account_record = format!(
-        "{{\"account_id\":{},\"public_key_hex\":null,\"canonical_hex\":{}}}",
+        "{{\"account_id\":{},\"public_key_hex\":null,\"canonical_hex\":{},\"account_archive_b64\":{}}}",
         norito::json::to_json(
             &multisig_address
                 .to_i105_for_discriminant(753)
                 .expect("I105")
         )
         .expect("literal"),
-        norito::json::to_json(&multisig_address.canonical_hex().expect("canonical")).expect("hex")
+        norito::json::to_json(&multisig_address.canonical_hex().expect("canonical")).expect("hex"),
+        norito::json::to_json(&STANDARD.encode(norito::codec::Encode::encode(&multisig)))
+            .expect("archive")
     );
     let instruction_json = format!(
         "{{\"Transfer\":{{\"Asset\":{{\"source\":{},\"object\":\"1.25\",\"destination\":{}}}}}}}",
@@ -110,10 +112,19 @@ fn main() {
     };
     let output_account = |id: &str, key: &str, canonical: &str| {
         format!(
-            "{{\"account_id\":{},\"public_key_hex\":{},\"canonical_hex\":{}}}",
+            "{{\"account_id\":{},\"public_key_hex\":{},\"canonical_hex\":{},\"account_archive_b64\":{}}}",
             norito::json::to_json(id).expect("literal"),
             norito::json::to_json(key).expect("key"),
-            norito::json::to_json(canonical).expect("canonical")
+            norito::json::to_json(canonical).expect("canonical"),
+            norito::json::to_json(
+                &STANDARD.encode(norito::codec::Encode::encode(
+                    &AccountAddress::parse_encoded(id, Some(753))
+                        .expect("native account")
+                        .to_account_id()
+                        .expect("id")
+                ))
+            )
+            .expect("archive")
         )
     };
     let sponsor_input = if sponsored {

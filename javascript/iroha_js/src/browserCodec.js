@@ -3,6 +3,8 @@ import { validateNoritoFrame } from "./norito.js";
 import { AdmittedBrowserAccount, _createAdmittedBrowserAccount } from "./browserAdmittedAccount.js";
 export { AdmittedBrowserAccount };
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
+import { computeIvmArtifactHashes } from "./ivmArtifact.js";
+import { canonicalContractPayloadJson } from "./contractPayload.js";
 import { NetworkId } from "./networkId.js";
 import { _createTransactionCodecWithAccounts } from "./transactionCodec.js";
 import {
@@ -13,6 +15,7 @@ import {
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 1500 * 1024;
 const preparedStorage = new WeakMap();
+const ARGUMENT_RECORD_SCHEMA_HASH = "87eabd05a0dae4719e421ca815f34449";
 
 function record(value, allowed, context) {
   if (!value || typeof value !== "object" || Array.isArray(value)
@@ -83,13 +86,14 @@ function pinnedAccounts(input) {
   return _createTransactionCodecWithAccounts(AccountAddress);
 }
 
-function checkAccount(value, literal, keyHex) {
-  const account = record(value, ["account_id", "public_key_hex", "canonical_hex"], "native account response");
+function checkAccount(value, literal, keyHex, networkId, networkPrefix) {
+  const account = record(value, ["account_id", "public_key_hex", "canonical_hex", "account_archive_b64"], "native account response");
   // The fixed single-Ed25519 address header is part of the native account contract.
   if (account.account_id !== literal || account.public_key_hex !== keyHex
       || account.canonical_hex !== `0x02000120${keyHex}`) {
     throw new Error("native account admission does not match the pinned controller");
   }
+  _createAdmittedBrowserAccount({ accountId: literal, publicKeyHex: keyHex, canonicalHex: account.canonical_hex, accountArchiveBase64: account.account_archive_b64, networkId, networkPrefix });
 }
 
 async function readResponse(response) {
@@ -183,7 +187,7 @@ export class ToriiBrowserCodec {
       throw new Error("native account admission returned a different schema, network or account count");
     }
     return Object.freeze(result.accounts.map((value, index) => {
-      const account = record(value, ["account_id", "public_key_hex", "canonical_hex"], "native account");
+      const account = record(value, ["account_id", "public_key_hex", "canonical_hex", "account_archive_b64"], "native account");
       if (account.public_key_hex !== null) publicKey(account.public_key_hex);
       if (typeof account.account_id !== "string" || Buffer.byteLength(account.account_id, "utf8") > 8192
           || (accounts[index].account_id !== null && account.account_id !== accounts[index].account_id)
@@ -191,7 +195,7 @@ export class ToriiBrowserCodec {
         throw new Error("native account admission changed the pinned identity");
       }
       return _createAdmittedBrowserAccount({ accountId: account.account_id, publicKeyHex: account.public_key_hex,
-        canonicalHex: account.canonical_hex, networkId: input.networkId, networkPrefix: input.networkPrefix });
+        canonicalHex: account.canonical_hex, accountArchiveBase64: account.account_archive_b64, networkId: input.networkId, networkPrefix: input.networkPrefix });
     }));
   }
   /** Return native frames for independent, operation-specific draft validation before signing. */
@@ -226,6 +230,40 @@ export class ToriiBrowserCodec {
       if (parsed.flags !== 2) throw new Error("native instruction frame must use current compact lengths");
       return frame;
     }));
+  }
+  /** Native argument admission is tied to the independently hashed complete compiled artifact. */
+  async encodeContractArguments(value, { signal } = {}) {
+    const input = record(value, ["networkId", "networkPrefix", "artifact", "codeHashHex", "entrypoint", "payload"], "native argument request");
+    if (!(input.networkId instanceof NetworkId) || !Number.isInteger(input.networkPrefix) || input.networkPrefix < 0 || input.networkPrefix > 65535
+        || typeof input.entrypoint !== "string" || input.entrypoint.length < 1 || Buffer.byteLength(input.entrypoint, "utf8") > 256 || input.entrypoint.trim() !== input.entrypoint) throw new TypeError("native argument codec requires a pinned network and exact entrypoint");
+    const artifact = Buffer.from(input.artifact);
+    if (computeIvmArtifactHashes(artifact).codeHashHex !== input.codeHashHex) throw new Error("contract artifact does not match the pinned code hash");
+    const payloadJson = input.payload === null ? "null" : canonicalContractPayloadJson(input.payload);
+    if (Buffer.byteLength(payloadJson, "utf8") > 65536) throw new RangeError("reviewed contract argument JSON exceeds 64 KiB");
+    const request = { network_id: input.networkId.toString(), network_prefix: input.networkPrefix,
+      code_b64: artifact.toString("base64"), code_hash_hex: input.codeHashHex, entrypoint: input.entrypoint, payload: JSON.parse(payloadJson) };
+    const response = await this.#fetch(this.#url.replace(/transfer$/u, "arguments"), { method: "POST", headers: { ...this.#headers }, body: JSON.stringify(request),
+      signal: signal ?? AbortSignal.timeout(30_000), cache: "no-store", credentials: "omit", redirect: "error" });
+    if (!response.ok) throw new Error(`native argument codec HTTP ${response.status}`);
+    const result = record(parseStrictLosslessIntegerJson(await readResponse(response), "native argument codec response"),
+      ["schema", "network_id", "network_prefix", "code_hash_hex", "entrypoint", "payload", "argument_record_b64", "argument_schema_b64"], "native argument response");
+    if (result.schema !== "iroha.browser_arguments_codec.v1" || result.network_id !== input.networkId.toString() || result.network_prefix !== input.networkPrefix
+        || result.code_hash_hex !== input.codeHashHex || result.entrypoint !== input.entrypoint || (result.payload === null ? "null" : canonicalContractPayloadJson(result.payload)) !== payloadJson) throw new Error("native argument admission changed the pinned artifact, entrypoint or reviewed payload");
+    const decode = (value, limit, schemaHash) => {
+      if (value === null) return null;
+      if (typeof value !== "string") throw new TypeError("native argument frame must be canonical base64");
+      const bytes = Buffer.from(value, "base64");
+      if (bytes.length > limit || bytes.toString("base64") !== value) throw new RangeError("native argument frame is oversized or noncanonical");
+      const frame = validateNoritoFrame(bytes, { expectedSchemaHash: Buffer.from(schemaHash, "hex"), expectedPaddingLength: 0, requireNonEmptyPayload: true });
+      if (frame.flags !== 2) throw new Error("native argument frame must use compact canonical lengths");
+      return bytes;
+    };
+    const argumentRecord = decode(result.argument_record_b64, 1024 * 1024, ARGUMENT_RECORD_SCHEMA_HASH);
+    const argumentSchema = decode(result.argument_schema_b64, 65536, "c87966a4103ad5d1ce81ead2de65b1ed");
+    if ((argumentRecord === null) !== (argumentSchema === null) || (argumentRecord === null) !== (input.payload === null)) throw new Error("native argument admission changed payload or schema presence");
+    return Object.freeze({ codeHashHex: input.codeHashHex, entrypoint: input.entrypoint, payloadJson,
+      get argumentRecordBytes() { return argumentRecord === null ? null : Buffer.from(argumentRecord); },
+      get argumentSchemaBytes() { return argumentSchema === null ? null : Buffer.from(argumentSchema); } });
   }
   async prepareTransfer(value, { signal } = {}) {
     const input = record(value, ["networkId", "networkPrefix", "authority", "authorityPublicKeyHex",
@@ -279,9 +317,9 @@ export class ToriiBrowserCodec {
         || result.network_id !== input.networkId.toString() || result.network_prefix !== input.networkPrefix) {
       throw new Error("native transfer codec returned a different schema or network identity");
     }
-    checkAccount(result.authority, input.authority, input.authorityPublicKeyHex);
-    checkAccount(result.destination, input.destinationAccountId, input.destinationPublicKeyHex);
-    if (fee.payer === "sponsor") checkAccount(result.sponsor, feePayment.programId.split("/")[0], input.sponsorPublicKeyHex);
+    checkAccount(result.authority, input.authority, input.authorityPublicKeyHex, input.networkId, input.networkPrefix);
+    checkAccount(result.destination, input.destinationAccountId, input.destinationPublicKeyHex, input.networkId, input.networkPrefix);
+    if (fee.payer === "sponsor") checkAccount(result.sponsor, feePayment.programId.split("/")[0], input.sponsorPublicKeyHex, input.networkId, input.networkPrefix);
     else if (result.sponsor !== null) throw new Error("authority-paid native response includes a sponsor");
     if (typeof result.payload_b64 !== "string" || result.payload_b64.length > MAX_RESPONSE_BYTES) throw new Error("invalid native payload encoding");
     const nativePayload = Buffer.from(result.payload_b64, "base64");

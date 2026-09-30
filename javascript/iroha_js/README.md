@@ -5004,3 +5004,7 @@ See `test/fixtures/game-v1-codec.json` for generic wire and gameplay digest vect
 and `test/fixtures/race-v1-codec.json` for compiled application value vectors.
 Qualification and authenticated block finality are separate from codec round trips
 or endpoint-reported transaction status.
+
+Admitted accounts expose `accountArchiveBytes()` as a defensive copy of the exact native compact AccountId value. Single Ed25519 account values are independently checked against the pinned public key. Generic controllers remain an explicit native-owner admission bound to the selected genesis, prefix and canonical literal; operation verifiers bind those exact bytes in authorities and filters.
+
+`codec.encodeContractArguments` accepts the complete compiled artifact, its independently computed code hash, an exact entrypoint and reviewed object payload. `/v1/codec/arguments` validates the native embedded schema and returns the canonical schema-bound argument record without state access, signing or submission. Browser callers pin the artifact hash and response network, entrypoint and payload, then compare the admitted record against the exact invocation before local signing.

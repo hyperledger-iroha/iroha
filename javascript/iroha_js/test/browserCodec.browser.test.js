@@ -9,6 +9,7 @@ import { ed25519 } from "@noble/curves/ed25519";
 const nativeFixture = JSON.parse(await readFile(new URL("../../../fixtures/norito_rpc/browser_transfer_codec_v1.json", import.meta.url), "utf8"));
 const sponsorFixture = JSON.parse(await readFile(new URL("../../../fixtures/norito_rpc/browser_transfer_sponsor_codec_v1.json", import.meta.url), "utf8"));
 const accountInstructionFixture = JSON.parse(await readFile(new URL("../../../fixtures/norito_rpc/browser_accounts_instructions_codec_v1.json", import.meta.url), "utf8"));
+const argumentFixture = JSON.parse(await readFile(new URL("../../../fixtures/norito_rpc/browser_arguments_codec_v1.json", import.meta.url), "utf8"));
 const source = `import { NetworkId, ToriiBrowserCodec, ToriiBrowserClient, browserSignedTransactionHashHex } from "@iroha/iroha-js/browser";
 import { buildCanonicalJsonRequest } from "@iroha/iroha-js/canonical-request";
 globalThis.sdk = { NetworkId, ToriiBrowserCodec, ToriiBrowserClient, browserSignedTransactionHashHex, buildCanonicalJsonRequest };`;
@@ -125,6 +126,9 @@ test("native account admission supports actual browser canonical auth and reject
   assert.equal(admissionRequest.accounts[0].public_key_hex, transfer.authorityPublicKeyHex);
   assert.equal(account.toI105(), transfer.authority);
   assert.equal(account.canonicalHex(), nativeFixture.response.authority.canonical_hex);
+  assert.equal(Buffer.from(account.accountArchiveBytes()).toString("base64"), nativeFixture.response.authority.account_archive_b64);
+  account.accountArchiveBytes().fill(0);
+  assert.equal(Buffer.from(account.accountArchiveBytes()).toString("base64"), nativeFixture.response.authority.account_archive_b64);
   assert.throws(() => account.toI105(369), /prefix/u);
   const request = await sdk.buildCanonicalJsonRequest({ accountId: account, networkId: transfer.networkId,
     path: "/v1/accounts/query", body: {}, timestampMs: 123, nonce: "browser-test",
@@ -150,6 +154,9 @@ test("native multisig admission and instruction frames work in the actual browse
   const [account] = await codec.admitAccounts(realm({ networkId: transfer.networkId, networkPrefix: 753,
     accounts: [{ accountId: accountInstructionFixture.multisig.account_id }] }));
   assert.equal(account.publicKeyHex, null);
+  assert.equal(Buffer.from(account.accountArchiveBytes()).toString("base64"), accountInstructionFixture.multisig.account_archive_b64);
+  account.accountArchiveBytes().fill(0);
+  assert.equal(Buffer.from(account.accountArchiveBytes()).toString("base64"), accountInstructionFixture.multisig.account_archive_b64);
   assert.equal(account.canonicalHex(), accountInstructionFixture.multisig.canonical_hex);
   const canonical = account.canonicalBytes(); canonical.fill(0);
   assert.equal(account.canonicalHex(), accountInstructionFixture.multisig.canonical_hex);
@@ -160,4 +167,44 @@ test("native multisig admission and instruction frames work in the actual browse
   assert.deepEqual(calls[1].body.instructions, [accountInstructionFixture.instruction]);
   await assert.rejects(codec.admitAccounts(realm({ networkId: transfer.networkId, networkPrefix: 753,
     accounts: [{ accountId: transfer.authority }] })), /pinned identity/u);
+});
+
+test("native account archive substitution and noncanonical base64 fail before local signing", async () => {
+  for (const account_archive_b64 of [nativeFixture.response.destination.account_archive_b64,
+    nativeFixture.response.authority.account_archive_b64 + "=", Buffer.alloc(8193).toString("base64")]) {
+    await assert.rejects(client((value) => ({ ...value, authority: { ...value.authority, account_archive_b64 } })).prepareTransfer(input()));
+  }
+});
+
+
+test("native compiled ABI arguments bind exact artifact, reviewed JSON and canonical frames in the browser", async () => {
+  const makeInput = () => {
+    const request = argumentFixture.request;
+    const value = realm({ networkId: request.network_id, networkPrefix: request.network_prefix,
+      codeHashHex: request.code_hash_hex, entrypoint: request.entrypoint, payload: request.payload });
+    value.artifact = Uint8Array.from(Buffer.from(request.code_b64,"base64"));
+    return value;
+  };
+  let calls = 0;
+  const codec = (change = (response) => response) => new sdk.ToriiBrowserCodec("https://torii.example", { fetch: async(url,options) => {
+    calls += 1; assert.equal(url,"https://torii.example/v1/codec/arguments");
+    assert.deepEqual(JSON.parse(options.body),argumentFixture.request);
+    return new Response(JSON.stringify(change(structuredClone(argumentFixture.response))), { headers:{"Content-Type":"application/json"} });
+  } });
+  const admitted = await codec().encodeContractArguments(makeInput());
+  assert.equal(Buffer.from(admitted.argumentRecordBytes).toString("base64"),argumentFixture.response.argument_record_b64);
+  assert.equal(Buffer.from(admitted.argumentSchemaBytes).toString("base64"),argumentFixture.response.argument_schema_b64);
+  admitted.argumentRecordBytes.fill(0);
+  assert.equal(Buffer.from(admitted.argumentRecordBytes).toString("base64"),argumentFixture.response.argument_record_b64);
+  const changed = makeInput(); changed.artifact[20] ^= 1;
+  const before = calls; await assert.rejects(codec().encodeContractArguments(changed),/pinned code hash/u); assert.equal(calls,before);
+  for (const change of [(response) => ({...response,entrypoint:"other"}),
+    (response) => ({...response,payload:{...response.payload,memo:"changed"}}),
+    (response) => ({...response,argument_record_b64:response.argument_record_b64+"="}),
+    (response) => ({...response,argument_schema_b64:response.argument_record_b64}),
+    (response) => ({...response,argument_record_b64:null})]) {
+    await assert.rejects(codec(change).encodeContractArguments(makeInput()));
+  }
+  const secret = makeInput(); secret.privateKeyHex = "secret";
+  await assert.rejects(codec().encodeContractArguments(secret),/unsupported field/u);
 });

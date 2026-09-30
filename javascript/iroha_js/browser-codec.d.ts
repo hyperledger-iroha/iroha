@@ -13,6 +13,8 @@ export class AdmittedBrowserAccount {
   readonly networkPrefix: number;
   canonicalHex(): string;
   canonicalBytes(): Uint8Array;
+  /** Exact native compact AccountId value for binding instruction authorities and filters. */
+  accountArchiveBytes(): Uint8Array;
   toI105(prefix?: number): string;
   controllerInfo(): Readonly<{ tag: 0; curve: 1; publicKey: Uint8Array }>;
   toString(): string;
@@ -51,5 +53,9 @@ export class ToriiBrowserCodec {
   /** Frame/schema checks do not approve an instruction's semantic intent; bind it in the operation verifier. */
   encodeInstructions(input: { networkId: NetworkId; networkPrefix: number; instructions: readonly object[] },
     options?: { signal?: AbortSignal }): Promise<readonly Uint8Array[]>;
+  /** Native codec admission bound to the independently hashed complete compiled artifact and reviewed JSON. */
+  encodeContractArguments(input: { networkId: NetworkId; networkPrefix: number; artifact: Uint8Array;
+    codeHashHex: string; entrypoint: string; payload: Readonly<Record<string, unknown>> | null }, options?: { signal?: AbortSignal }):
+    Promise<Readonly<{ codeHashHex: string; entrypoint: string; payloadJson: string; argumentRecordBytes: Uint8Array | null; argumentSchemaBytes: Uint8Array | null }>>;
   prepareTransfer(input: NativeBrowserTransferInput, options?: { signal?: AbortSignal }): Promise<PreparedBrowserTransfer>;
 }

@@ -26,6 +26,8 @@ use crate::{Error, JsonBody, SharedAppState};
 pub(super) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Bounded native instruction batch input, including proof-bearing instructions.
 pub(super) const MAX_INSTRUCTION_REQUEST_BYTES: usize = 1024 * 1024;
+/// Complete bounded compiled artifact and reviewed argument JSON.
+pub(super) const MAX_ARGUMENT_REQUEST_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, norito::derive::JsonDeserialize, norito::derive::JsonSerialize)]
@@ -57,6 +59,7 @@ struct AccountRecord {
     account_id: String,
     public_key_hex: Option<String>,
     canonical_hex: String,
+    account_archive_b64: String,
 }
 
 #[derive(Debug, norito::derive::JsonSerialize)]
@@ -77,6 +80,14 @@ fn invalid(message: impl Into<String>) -> Error {
         code: "invalid_transfer_codec_input",
         message: message.into(),
     }
+}
+
+fn account_archive(id: &AccountId) -> Result<String, Error> {
+    let bytes = norito::codec::Encode::encode(id);
+    if bytes.len() > 8192 {
+        return Err(invalid("native account archive exceeds eight KiB"));
+    }
+    Ok(STANDARD.encode(bytes))
 }
 
 fn admit_account(input: &AccountInput, prefix: u16) -> Result<(AccountId, AccountRecord), Error> {
@@ -113,12 +124,14 @@ fn admit_account(input: &AccountInput, prefix: u16) -> Result<(AccountId, Accoun
     if parsed.canonical_hex().map_err(|e| invalid(e.to_string()))? != canonical_hex {
         return Err(invalid("canonical account reconstruction changed identity"));
     }
+    let account_archive_b64 = account_archive(&id)?;
     Ok((
         id,
         AccountRecord {
             account_id: encoded,
             public_key_hex: Some(input.public_key_hex.clone()),
             canonical_hex,
+            account_archive_b64,
         },
     ))
 }
@@ -290,6 +303,7 @@ fn prepare_accounts(
                         canonical_hex: address
                             .canonical_hex()
                             .map_err(|e| invalid(e.to_string()))?,
+                        account_archive_b64: account_archive(&id)?,
                     });
                 }
             };
@@ -437,6 +451,147 @@ pub(super) async fn instructions_handler(
                 .map_err(|e| invalid(e.to_string()))?;
             let mut response =
                 JsonBody(prepare_instructions(request, network_id, prefix)?).into_response();
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            Ok(response)
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Clone, norito::derive::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct ArgumentRequest {
+    network_id: NetworkId,
+    network_prefix: u16,
+    code_b64: String,
+    code_hash_hex: String,
+    entrypoint: String,
+    payload: Option<norito::json::Value>,
+}
+#[derive(Debug, norito::derive::JsonSerialize)]
+struct ArgumentResponse {
+    schema: &'static str,
+    network_id: NetworkId,
+    network_prefix: u16,
+    code_hash_hex: String,
+    entrypoint: String,
+    payload: Option<norito::json::Value>,
+    argument_record_b64: Option<String>,
+    argument_schema_b64: Option<String>,
+}
+fn prepare_arguments(
+    request: ArgumentRequest,
+    network_id: NetworkId,
+    prefix: u16,
+) -> Result<ArgumentResponse, Error> {
+    if request.network_id != network_id
+        || request.network_prefix != prefix
+        || request.code_b64.len() > 5_592_408
+        || request.entrypoint.is_empty()
+        || request.entrypoint.len() > 256
+        || request.entrypoint.trim() != request.entrypoint
+        || request.code_hash_hex.len() != 64
+        || !request
+            .code_hash_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid(
+            "argument codec requires the selected network, bounded artifact, exact code hash and entrypoint",
+        ));
+    }
+    let artifact = STANDARD
+        .decode(&request.code_b64)
+        .map_err(|e| invalid(e.to_string()))?;
+    if artifact.len() > 4 * 1024 * 1024
+        || STANDARD.encode(&artifact) != request.code_b64
+        || hex::encode(iroha_data_model::smart_contract::contract_code_hash(&artifact).as_ref())
+            != request.code_hash_hex
+    {
+        return Err(invalid(
+            "contract artifact does not match its exact canonical base64 and pinned code hash",
+        ));
+    }
+    let metadata = ivm::ProgramMetadata::parse(&artifact).map_err(|e| invalid(e.to_string()))?;
+    let interface = metadata
+        .contract_interface
+        .ok_or_else(|| invalid("contract artifact requires its native embedded interface"))?;
+    let entrypoint = interface
+        .entrypoints
+        .iter()
+        .find(|item| item.name == request.entrypoint)
+        .ok_or_else(|| invalid("entrypoint is absent from the exact compiled artifact"))?;
+    let (argument_record_b64, argument_schema_b64) =
+        match (&entrypoint.argument_schema, &request.payload) {
+            (None, None) => (None, None),
+            (Some(schema), Some(payload)) => {
+                if norito::json::to_vec(payload)
+                    .map_err(|e| invalid(e.to_string()))?
+                    .len()
+                    > 64 * 1024
+                {
+                    return Err(invalid("reviewed contract argument JSON exceeds 64 KiB"));
+                }
+                let bytes = ivm::encode_argument_record_from_json(
+                    schema,
+                    &iroha_primitives::json::Json::from(payload.clone()),
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+                let schema_bytes =
+                    norito::encode_canonical(schema).map_err(|e| invalid(e.to_string()))?;
+                if bytes.len() > MAX_PAYLOAD_BYTES || schema_bytes.len() > 64 * 1024 {
+                    return Err(invalid(
+                        "native contract argument record or schema exceeds its bound",
+                    ));
+                }
+                (
+                    Some(STANDARD.encode(bytes)),
+                    Some(STANDARD.encode(schema_bytes)),
+                )
+            }
+            _ => {
+                return Err(invalid(
+                    "reviewed payload presence does not match the exact compiled entrypoint schema",
+                ));
+            }
+        };
+    Ok(ArgumentResponse {
+        schema: "iroha.browser_arguments_codec.v1",
+        network_id,
+        network_prefix: prefix,
+        code_hash_hex: request.code_hash_hex,
+        entrypoint: request.entrypoint,
+        payload: request.payload,
+        argument_record_b64,
+        argument_schema_b64,
+    })
+}
+/// Admit schema-bound native arguments from a pinned compiled artifact without ledger reads or mutation.
+pub(super) async fn arguments_handler(
+    State(app): State<SharedAppState>,
+    headers: HeaderMap,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Response, Error> {
+    use axum::response::IntoResponse as _;
+    crate::check_access(&app, &headers, Some(remote.ip()), "v1/codec/arguments").await?;
+    if body.len() > MAX_ARGUMENT_REQUEST_BYTES {
+        return Err(invalid("argument codec request exceeds six MiB"));
+    }
+    let admission = crate::acquire_query_admission(app.as_ref(), false).await?;
+    let network_id = *app.state.network_id_ref();
+    let prefix = iroha_data_model::account::address::chain_discriminant();
+    crate::routing::run_admitted_blocking(
+        admission,
+        "browser argument codec worker failed",
+        move || {
+            let request = norito::json::from_slice::<ArgumentRequest>(&body)
+                .map_err(|e| invalid(e.to_string()))?;
+            let mut response =
+                JsonBody(prepare_arguments(request, network_id, prefix)?).into_response();
             response.headers_mut().insert(
                 axum::http::header::CACHE_CONTROL,
                 axum::http::HeaderValue::from_static("no-store"),
@@ -650,6 +805,44 @@ mod tests {
             norito::json::from_str(&norito::json::to_json(&response).expect("response JSON"))
                 .expect("response");
         assert_eq!(&value, fixture.get("response").expect("response golden"));
+    }
+    #[test]
+    fn native_arguments_bind_exact_artifact_entrypoint_and_reviewed_json() {
+        let fixture: norito::json::Value = norito::json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/norito_rpc/browser_arguments_codec_v1.json"),
+            )
+            .expect("native compiled argument golden"),
+        )
+        .expect("golden JSON");
+        let input: ArgumentRequest =
+            norito::json::from_value(fixture.get("request").expect("request").clone())
+                .expect("native request");
+        let response = prepare_arguments(input.clone(), input.network_id, 753)
+            .expect("native argument admission");
+        let actual: norito::json::Value =
+            norito::json::from_str(&norito::json::to_json(&response).expect("response JSON"))
+                .expect("response");
+        assert_eq!(&actual, fixture.get("response").expect("native golden"));
+        let mut changed = input.clone();
+        changed.network_prefix = 369;
+        assert!(prepare_arguments(changed, input.network_id, 753).is_err());
+        let mut changed = input.clone();
+        changed.code_hash_hex = "00".repeat(32);
+        assert!(prepare_arguments(changed, input.network_id, 753).is_err());
+        let mut changed = input.clone();
+        changed.entrypoint = "unreviewed_entrypoint".into();
+        assert!(prepare_arguments(changed, input.network_id, 753).is_err());
+        let mut changed = input.clone();
+        changed.payload = None;
+        assert!(prepare_arguments(changed, input.network_id, 753).is_err());
+        let mut changed = input.clone();
+        changed.payload = Some(norito::json::from_str(r#"{"unknown":true}"#).expect("JSON"));
+        assert!(prepare_arguments(changed, input.network_id, 753).is_err());
+        let mut changed = input.clone();
+        changed.code_b64.push('=');
+        assert!(prepare_arguments(changed, input.network_id, 753).is_err());
     }
     #[test]
     fn transfer_rejects_changed_intent_and_invalid_lifetime() {

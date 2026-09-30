@@ -5221,6 +5221,110 @@
         ],
         "type": "object"
       },
+      "BrowserArgumentsCodecRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "code_b64": {
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "type": "string"
+          },
+          "code_hash_hex": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "entrypoint": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload": {
+            "description": "Reviewed JSON arguments for the exact compiled entrypoint, or null for an entrypoint without arguments."
+          }
+        },
+        "required": [
+          "network_id",
+          "network_prefix",
+          "code_b64",
+          "code_hash_hex",
+          "entrypoint",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "BrowserArgumentsCodecResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "argument_record_b64": {
+            "anyOf": [
+              {
+                "contentEncoding": "base64",
+                "maxLength": 1398104,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "argument_schema_b64": {
+            "anyOf": [
+              {
+                "contentEncoding": "base64",
+                "maxLength": 87384,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code_hash_hex": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "entrypoint": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload": {
+            "description": "Reviewed JSON arguments for the exact compiled entrypoint, or null for an entrypoint without arguments."
+          },
+          "schema": {
+            "const": "iroha.browser_arguments_codec.v1"
+          }
+        },
+        "required": [
+          "network_id",
+          "network_prefix",
+          "code_hash_hex",
+          "entrypoint",
+          "payload",
+          "schema",
+          "argument_record_b64",
+          "argument_schema_b64"
+        ],
+        "type": "object"
+      },
       "BrowserCodecAccountInputV1": {
         "additionalProperties": false,
         "properties": {
@@ -5243,6 +5347,12 @@
       "BrowserCodecAccountV1": {
         "additionalProperties": false,
         "properties": {
+          "account_archive_b64": {
+            "contentEncoding": "base64",
+            "description": "Exact native compact-length AccountId Norito value.",
+            "maxLength": 10924,
+            "type": "string"
+          },
           "account_id": {
             "maxLength": 8192,
             "minLength": 1,
@@ -5268,7 +5378,8 @@
         "required": [
           "account_id",
           "public_key_hex",
-          "canonical_hex"
+          "canonical_hex",
+          "account_archive_b64"
         ],
         "type": "object"
       },
@@ -22769,7 +22880,7 @@
       },
       "KagemushaOperationResultV1": {
         "additionalProperties": false,
-        "description": "A constant-shape top-up or redemption result carrying its exact request, pooled-reserve receipt, consensus finality, and—only for top-up—the byte-identical mint credit.",
+        "description": "A constant-shape top-up or redemption result carrying its exact request, pooled-reserve receipt, consensus finality, and\u2014only for top-up\u2014the byte-identical mint credit.",
         "properties": {
           "kind": {
             "$ref": "#/components/schemas/KagemushaOperationKindV1"
@@ -49413,7 +49524,7 @@
         "additionalProperties": false,
         "properties": {
           "confidence_ms": {
-            "description": "Confidence interval (±ms) reported by the network time service.",
+            "description": "Confidence interval (\u00b1ms) reported by the network time service.",
             "format": "uint64",
             "type": "integer"
           },
@@ -49488,7 +49599,7 @@
         "additionalProperties": false,
         "properties": {
           "confidence_ms": {
-            "description": "Confidence interval (±ms) reported by the network time service.",
+            "description": "Confidence interval (\u00b1ms) reported by the network time service.",
             "format": "uint64",
             "type": "integer"
           },
@@ -59117,6 +59228,78 @@
           }
         ],
         "summary": "admitBrowserAccountsV1",
+        "tags": [
+          "Browser codec"
+        ],
+        "x-iroha-tool-effect": "read-only"
+      }
+    },
+    "/v1/codec/arguments": {
+      "post": {
+        "description": "Encode reviewed JSON arguments using the embedded native ABI schema of the exact caller-pinned compiled artifact. Artifact bytes are bounded to four MiB, JSON arguments to 64 KiB and the record to one MiB. This signing-neutral operation performs no ledger reads, VM execution, signing, submission or state mutation.",
+        "operationId": "encodeBrowserArgumentsV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserArgumentsCodecRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserArgumentsCodecResponseV1"
+                }
+              }
+            },
+            "description": "Native schema-bound argument record and exact embedded schema; no signature or submission."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed or unknown query field."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Required API authentication is absent or invalid."
+          },
+          "413": {
+            "description": "Request exceeds six MiB."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finality query admission or rate budget is exhausted."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "encodeBrowserArgumentsV1",
         "tags": [
           "Browser codec"
         ],
@@ -69558,7 +69741,7 @@
     },
     "/v1/gov/parliament/attempts/{governance_attempt_id}/plan": {
       "get": {
-        "description": "Returns the transitions the Parliament reducer accepts at the execution height of a transaction submitted now, the exact-height checkpoints, and the ballots waiting for a corpus relay or the combined TLE release (`specs/sccp.md` §4.14.5 item 4). The plan is advice for a driver; consensus rechecks every submitted transition.",
+        "description": "Returns the transitions the Parliament reducer accepts at the execution height of a transaction submitted now, the exact-height checkpoints, and the ballots waiting for a corpus relay or the combined TLE release (`specs/sccp.md` \u00a74.14.5 item 4). The plan is advice for a driver; consensus rechecks every submitted transition.",
         "operationId": "governanceParliamentAttemptPlanV1",
         "parameters": [
           {
@@ -117745,7 +117928,7 @@
       "name": "Applications"
     },
     {
-      "description": "SCCP v1 public read API under `/v1/sccp/*` (`specs/sccp.md` §6). Every peer serves identical bytes derived from committed state; readers verify every proof themselves.",
+      "description": "SCCP v1 public read API under `/v1/sccp/*` (`specs/sccp.md` \u00a76). Every peer serves identical bytes derived from committed state; readers verify every proof themselves.",
       "name": "SCCP"
     }
   ]

@@ -491,6 +491,7 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/codec/accounts"
                     | "/v1/codec/transfer"
                     | "/v1/codec/instructions"
+                    | "/v1/codec/arguments"
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"
                     | "/v1/rwas/query"

@@ -1583,6 +1583,18 @@ pub mod core {
     )
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
+    /// Admit bounded schema-bound arguments from an exact compiled contract artifact.
+    pub const BROWSER_ARGUMENTS_CODEC: RouteDescriptor = RouteDescriptor::new(
+        "codec.arguments",
+        HttpMethod::Post,
+        "/v1/codec/arguments",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
     /// Encode one fixed transfer for browser-local signing without ledger mutation.
     pub const BROWSER_TRANSFER_CODEC: RouteDescriptor = RouteDescriptor::new(
         "codec.transfer",
@@ -1876,6 +1888,7 @@ pub mod core {
         NEXUS_VALIDATOR_COMMITTEE_GET,
         BROWSER_ACCOUNTS_CODEC,
         BROWSER_INSTRUCTIONS_CODEC,
+        BROWSER_ARGUMENTS_CODEC,
         BROWSER_TRANSFER_CODEC,
         NEXUS_STAKING_PREPARATION_POST,
         LEDGER_HEADERS,

@@ -38100,6 +38100,7 @@ impl Torii {
             NEXUS_LIFECYCLE_GET => public_get(handler_get_nexus_lane_lifecycle);
             NEXUS_VALIDATOR_COMMITTEE_GET => public_get(handler_validator_committee_status);
             BROWSER_ACCOUNTS_CODEC => limited_public_post(browser_codec::accounts_handler, browser_codec::MAX_REQUEST_BYTES);
+            BROWSER_ARGUMENTS_CODEC => limited_public_post(browser_codec::arguments_handler, browser_codec::MAX_ARGUMENT_REQUEST_BYTES);
             BROWSER_INSTRUCTIONS_CODEC => limited_public_post(browser_codec::instructions_handler, browser_codec::MAX_INSTRUCTION_REQUEST_BYTES);
             BROWSER_TRANSFER_CODEC => limited_public_post(browser_codec::handler, browser_codec::MAX_REQUEST_BYTES);
             NEXUS_STAKING_PREPARATION_POST => limited_public_post(handler_staking_preparation, iroha_data_model::nexus::PUBLIC_LANE_PREPARATION_REQUEST_MAX_BYTES);
