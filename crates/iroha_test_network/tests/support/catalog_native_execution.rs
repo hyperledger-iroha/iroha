@@ -148,10 +148,11 @@ mod tests {
             test_chain::{CertifiedTestChain, TestChainConfig},
         },
     };
-    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_crypto::{Algorithm, KeyPair, Signature};
     use iroha_data_model::{
-        block::CommitCertificate, sumeragi_finality::SumeragiFinalityVerifier,
-        transaction::TransactionBuilder,
+        block::CommitCertificate,
+        sumeragi_finality::SumeragiFinalityVerifier,
+        transaction::{TransactionBuilder, signed::TransactionSignatureError},
     };
 
     fn fixture() -> (
@@ -256,9 +257,17 @@ mod tests {
             .is_err()
         );
         let signer = KeyPair::from_seed(vec![0xCF; 32], Algorithm::Ed25519);
-        let changed_signer = TransactionBuilder::from_payload(transaction.payload().clone())
-            .unwrap()
-            .sign(signer.private_key());
+        let builder = TransactionBuilder::from_payload(transaction.payload().clone()).unwrap();
+        assert!(matches!(
+            builder.clone().try_sign(signer.private_key()),
+            Err(TransactionSignatureError::AuthorityKeyMismatch)
+        ));
+        // An untrusted external signer can return a signature for the wrong key.
+        let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
+            .expect("sign the original payload hash with the substituted key");
+        let changed_signer = builder.build_with_signature(signature);
+        assert_eq!(changed_signer.payload(), transaction.payload());
+        assert!(changed_signer.verify_signature().is_err());
         assert!(
             verify_ordinary_execution(
                 &verified,

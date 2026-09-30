@@ -806,11 +806,9 @@ impl JsonDeserialize for QualificationScopeV1 {
     }
 }
 
-type InventoryV1 = InventoryRecordV1<host::beacon::BeaconBootstrapPlanV1>;
-
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields, no_fast_from_json)]
-struct InventoryRecordV1<Beacon> {
+struct InventoryV1 {
     schema: String,
     qualification_scope: QualificationScopeV1,
     deployment_id: String,
@@ -831,7 +829,7 @@ struct InventoryRecordV1<Beacon> {
     faucet_policy: FaucetPolicyV1,
     fee_intent: FeeIntentV1,
     /// Exact fresh ceremony and final provider units authorized before execution.
-    beacon_bootstrap: Beacon,
+    beacon_bootstrap: host::beacon::BeaconBootstrapPlanV1,
     cleanup: CleanupV1,
     timeouts: TimeoutsV1,
     artifact_closure_sha256: String,
@@ -842,7 +840,77 @@ struct InventoryRecordV1<Beacon> {
     inrou_stage_tree_sha256: Option<String>,
 }
 
-impl<Beacon> InventoryRecordV1<Beacon> {
+/// Borrow only immutable V1 custody metadata; completed execution payloads are excluded.
+#[derive(Clone, Copy)]
+struct InventoryCustodyRef<'a> {
+    schema: &'a String,
+    qualification_scope: QualificationScopeV1,
+    deployment_id: &'a String,
+    chain_id: &'a String,
+    chain_discriminant: u16,
+    previous_genesis_hash: &'a String,
+    next_genesis_hash: &'a String,
+    authorization_nonce: &'a String,
+    revision: &'a RevisionV1,
+    validators: &'a Vec<ValidatorV1>,
+    validator_clients: &'a Vec<ValidatorClientV1>,
+    operator_public_key: &'a String,
+    edge: &'a EdgeV1,
+    inrou_canary: &'a Option<InrouCanaryV1>,
+    canary_onboarding_request: &'a AccountOnboardingPlanRequestV1,
+    faucet_policy: &'a FaucetPolicyV1,
+    fee_intent: &'a FeeIntentV1,
+    cleanup: &'a CleanupV1,
+    timeouts: &'a TimeoutsV1,
+    artifact_closure_sha256: &'a String,
+    runtime_client_config_sha256: &'a String,
+    onboarding_token_sha256: &'a String,
+    validator_client_configs_sha256: &'a String,
+    inrou_stage_tree_sha256: &'a Option<String>,
+}
+
+trait InventoryCustody {
+    fn custody(&self) -> InventoryCustodyRef<'_>;
+}
+
+impl InventoryCustody for InventoryCustodyRef<'_> {
+    fn custody(&self) -> InventoryCustodyRef<'_> {
+        *self
+    }
+}
+
+impl InventoryCustody for InventoryV1 {
+    fn custody(&self) -> InventoryCustodyRef<'_> {
+        InventoryCustodyRef {
+            schema: &self.schema,
+            qualification_scope: self.qualification_scope,
+            deployment_id: &self.deployment_id,
+            chain_id: &self.chain_id,
+            chain_discriminant: self.chain_discriminant,
+            previous_genesis_hash: &self.previous_genesis_hash,
+            next_genesis_hash: &self.next_genesis_hash,
+            authorization_nonce: &self.authorization_nonce,
+            revision: &self.revision,
+            validators: &self.validators,
+            validator_clients: &self.validator_clients,
+            operator_public_key: &self.operator_public_key,
+            edge: &self.edge,
+            inrou_canary: &self.inrou_canary,
+            canary_onboarding_request: &self.canary_onboarding_request,
+            faucet_policy: &self.faucet_policy,
+            fee_intent: &self.fee_intent,
+            cleanup: &self.cleanup,
+            timeouts: &self.timeouts,
+            artifact_closure_sha256: &self.artifact_closure_sha256,
+            runtime_client_config_sha256: &self.runtime_client_config_sha256,
+            onboarding_token_sha256: &self.onboarding_token_sha256,
+            validator_client_configs_sha256: &self.validator_client_configs_sha256,
+            inrou_stage_tree_sha256: &self.inrou_stage_tree_sha256,
+        }
+    }
+}
+
+impl InventoryV1 {
     fn validate_inrou_scope(&self) -> Result<()> {
         match (
             self.qualification_scope,
@@ -1590,6 +1658,8 @@ fn verify_authorization_window(
     now_ms: u64,
     admission_window: bool,
 ) -> Result<()> {
+    // Live authorization interprets execution scope; historical signed custody does not.
+    inventory.validate_inrou_scope()?;
     verify_authorization_claims(inventory, inventory_sha256, envelope, trusted)?;
     let claims = &envelope.claims;
     let required_execution_expiry = claims
@@ -1615,12 +1685,13 @@ fn verify_authorization_window(
 }
 
 /// Verify signed custody metadata independently of the candidate's execution schema.
-fn verify_authorization_claims<Beacon>(
-    inventory: &InventoryRecordV1<Beacon>,
+fn verify_authorization_claims<Inventory: InventoryCustody>(
+    inventory: &Inventory,
     inventory_sha256: &str,
     envelope: &AuthorizationEnvelopeV1,
     trusted: &TrustedKeyV1,
 ) -> Result<()> {
+    let inventory = inventory.custody();
     if envelope.schema != AUTHORIZATION_SCHEMA_V1 {
         return Err(eyre!(
             "authorization schema must be `{AUTHORIZATION_SCHEMA_V1}`"
@@ -1634,16 +1705,16 @@ fn verify_authorization_claims<Beacon>(
     let claims = &envelope.claims;
     if claims.action != "reset_and_deploy"
         || claims.qualification_scope != inventory.qualification_scope
-        || claims.deployment_id != inventory.deployment_id
+        || &claims.deployment_id != inventory.deployment_id
         || claims.inventory_sha256 != inventory_sha256
-        || claims.artifact_closure_sha256 != inventory.artifact_closure_sha256
-        || claims.runtime_client_config_sha256 != inventory.runtime_client_config_sha256
-        || claims.onboarding_token_sha256 != inventory.onboarding_token_sha256
-        || claims.validator_client_configs_sha256 != inventory.validator_client_configs_sha256
-        || claims.inrou_stage_tree_sha256 != inventory.inrou_stage_tree_sha256
-        || claims.faucet_policy != inventory.faucet_policy
-        || claims.fee_intent != inventory.fee_intent
-        || claims.authorization_nonce != inventory.authorization_nonce
+        || &claims.artifact_closure_sha256 != inventory.artifact_closure_sha256
+        || &claims.runtime_client_config_sha256 != inventory.runtime_client_config_sha256
+        || &claims.onboarding_token_sha256 != inventory.onboarding_token_sha256
+        || &claims.validator_client_configs_sha256 != inventory.validator_client_configs_sha256
+        || &claims.inrou_stage_tree_sha256 != inventory.inrou_stage_tree_sha256
+        || &claims.faucet_policy != inventory.faucet_policy
+        || &claims.fee_intent != inventory.fee_intent
+        || &claims.authorization_nonce != inventory.authorization_nonce
     {
         return Err(eyre!(
             "authorization claims do not exactly bind this reset inventory"
@@ -1670,7 +1741,6 @@ fn verify_authorization_claims<Beacon>(
     ] {
         validate_lower_hex(label, value, 64)?;
     }
-    inventory.validate_inrou_scope()?;
     if claims.not_before_unix_ms < claims.issued_at_unix_ms
         || claims.expires_at_unix_ms <= claims.not_before_unix_ms
         || claims.expires_at_unix_ms - claims.issued_at_unix_ms > MAX_AUTHORIZATION_LIFETIME_MS
@@ -1831,22 +1901,27 @@ fn validate_inventory_with_revision(
     validate_revision: impl FnOnce(&RevisionV1) -> Result<()>,
 ) -> Result<()> {
     let _chain_guard = enter_inventory_chain_discriminant(inventory)?;
+    // Completed execution metadata stays inert in terminal custody. Only this
+    // current execution admission requires the exact nullable Inrou closure.
+    inventory.validate_inrou_scope()?;
     validate_inventory_custody_with_revision(inventory, validate_revision)?;
+    validate_inventory_execution_artifacts(inventory)?;
     validate_validator_client_origins(&inventory.validator_clients)?;
     host::beacon::validate_plan(inventory)?;
     validate_timeout_policy(inventory)
 }
 
 /// Common topology and custody checks; this never admits an execution payload.
-fn validate_inventory_custody_with_revision<Beacon>(
-    inventory: &InventoryRecordV1<Beacon>,
+fn validate_inventory_custody_with_revision<Inventory: InventoryCustody>(
+    inventory: &Inventory,
     validate_revision: impl FnOnce(&RevisionV1) -> Result<()>,
 ) -> Result<()> {
-    if inventory.schema != INVENTORY_SCHEMA_V1 {
+    let inventory = inventory.custody();
+    if inventory.schema.as_str() != INVENTORY_SCHEMA_V1 {
         return Err(eyre!("inventory schema must be `{INVENTORY_SCHEMA_V1}`"));
     }
     validator_operator_public_key(&inventory.operator_public_key)?;
-    let _chain_guard = enter_inventory_chain_discriminant(inventory)?;
+    let _chain_guard = enter_inventory_chain_discriminant(&inventory)?;
     validate_slug("deployment_id", &inventory.deployment_id)?;
     for (label, value) in [
         (
@@ -1864,7 +1939,6 @@ fn validate_inventory_custody_with_revision<Beacon>(
     ] {
         validate_lower_hex(label, value, 64)?;
     }
-    inventory.validate_inrou_scope()?;
     for (label, value) in [
         (
             "previous genesis hash",
@@ -1873,6 +1947,16 @@ fn validate_inventory_custody_with_revision<Beacon>(
         ("next genesis hash", inventory.next_genesis_hash.as_str()),
     ] {
         validate_canonical_iroha_hash(label, value)?;
+    }
+    if let Some(hash) = inventory.inrou_stage_tree_sha256 {
+        validate_lower_hex("recorded Inrou stage closure SHA-256", hash, 64)?;
+    }
+    if let Some(canary) = inventory.inrou_canary {
+        validate_lower_hex(
+            "recorded Inrou canary stage SHA-256",
+            &canary.stage_tree_sha256,
+            64,
+        )?;
     }
     if inventory.previous_genesis_hash == inventory.next_genesis_hash {
         return Err(eyre!(
@@ -1900,7 +1984,7 @@ fn validate_inventory_custody_with_revision<Beacon>(
     let mut build_fingerprint = None;
     let mut config_fingerprint = None;
     for (validator, expected_slug) in inventory.validators.iter().zip(VALIDATOR_SLUGS) {
-        validate_validator(
+        validate_validator_custody(
             validator,
             expected_slug,
             &inventory.revision,
@@ -1971,7 +2055,7 @@ fn validate_inventory_custody_with_revision<Beacon>(
             "Inrou canary placement targets must equal the exact four validator client identities"
         ));
     }
-    validate_edge(&inventory.edge, &inventory.revision)?;
+    validate_edge_custody(&inventory.edge, &inventory.revision)?;
     if !hostnames.insert(inventory.edge.endpoint.hostname.clone()) {
         return Err(eyre!("edge hostname must be distinct from every validator"));
     }
@@ -1989,8 +2073,8 @@ fn validate_inventory_custody_with_revision<Beacon>(
         &inventory.artifact_closure_sha256,
         64,
     )?;
-    let computed = artifact_closure_sha256(inventory);
-    if computed != inventory.artifact_closure_sha256 {
+    let computed = artifact_closure_sha256(&inventory);
+    if &computed != inventory.artifact_closure_sha256 {
         return Err(eyre!(
             "artifact closure SHA-256 mismatch: inventory `{}`, computed `{computed}`",
             inventory.artifact_closure_sha256
@@ -1999,8 +2083,12 @@ fn validate_inventory_custody_with_revision<Beacon>(
     Ok(())
 }
 
-fn validate_inventory_chain_identity<Beacon>(inventory: &InventoryRecordV1<Beacon>) -> Result<()> {
-    if inventory.chain_id != CHAIN_ID || inventory.chain_discriminant != CHAIN_DISCRIMINANT {
+fn validate_inventory_chain_identity<Inventory: InventoryCustody>(
+    inventory: &Inventory,
+) -> Result<()> {
+    let inventory = inventory.custody();
+    if inventory.chain_id.as_str() != CHAIN_ID || inventory.chain_discriminant != CHAIN_DISCRIMINANT
+    {
         return Err(eyre!(
             "inventory must target the canonical Taira V1 chain identity"
         ));
@@ -2008,8 +2096,8 @@ fn validate_inventory_chain_identity<Beacon>(inventory: &InventoryRecordV1<Beaco
     Ok(())
 }
 
-fn enter_inventory_chain_discriminant<Beacon>(
-    inventory: &InventoryRecordV1<Beacon>,
+fn enter_inventory_chain_discriminant<Inventory: InventoryCustody>(
+    inventory: &Inventory,
 ) -> Result<ChainDiscriminantGuard> {
     validate_inventory_chain_identity(inventory)?;
     Ok(ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT))
@@ -2319,7 +2407,7 @@ fn source_closure_sha256(manifest: &SourceManifestV1) -> String {
     hex::encode(digest.finalize())
 }
 
-fn validate_validator(
+fn validate_validator_custody(
     validator: &ValidatorV1,
     slug: &str,
     revision: &RevisionV1,
@@ -2356,10 +2444,58 @@ fn validate_validator(
         &validator.systemd_unit_sha256,
         64,
     )?;
-    validate_artifacts(
+    validate_artifact_custody(
         &validator.artifacts,
         &VALIDATOR_ARTIFACT_ROLES,
         &service_root,
+        revision,
+    )?;
+    let release_root = format!("{service_root}/releases/{}", revision.commit);
+    if validator.endpoint.remote_cli != format!("{release_root}/bin/iroha") {
+        return Err(eyre!(
+            "validator `{slug}` remote CLI is not the exact same-revision artifact"
+        ));
+    }
+    if validator.is_vacant() {
+        return Ok(());
+    }
+    let release = validator.admitted_release()?;
+    validate_lower_hex("admitted validator release commit", &release.commit, 40)?;
+    if release.commit == revision.commit
+        || release.release_root != format!("{service_root}/releases/{}", release.commit)
+    {
+        return Err(eyre!(
+            "validator `{slug}` admitted release is not a distinct canonical prior release"
+        ));
+    }
+    host::occupied::validate_occupied_binding(validator)
+}
+
+/// Only a current execution admits the complete artifact roles and install paths.
+fn validate_inventory_execution_artifacts(inventory: &InventoryV1) -> Result<()> {
+    for validator in &inventory.validators {
+        validate_validator(
+            validator,
+            &validator.slug,
+            &inventory.revision,
+            inventory.qualification_scope,
+        )?;
+    }
+    validate_edge(&inventory.edge, &inventory.revision)
+}
+
+fn validate_validator(
+    validator: &ValidatorV1,
+    slug: &str,
+    revision: &RevisionV1,
+    scope: QualificationScopeV1,
+) -> Result<()> {
+    validate_validator_custody(validator, slug, revision, scope)?;
+    let service_root = &validator.service_root;
+    validate_artifacts(
+        &validator.artifacts,
+        &VALIDATOR_ARTIFACT_ROLES,
+        service_root,
         revision,
     )?;
     let release_root = format!("{service_root}/releases/{}", revision.commit);
@@ -2408,27 +2544,31 @@ fn validate_validator(
             "candidate unit pin differs from its installed artifact"
         ));
     }
-    if validator.endpoint.remote_cli != format!("{release_root}/bin/iroha") {
-        return Err(eyre!(
-            "validator `{slug}` remote CLI is not the exact same-revision artifact"
-        ));
-    }
-    if validator.is_vacant() {
-        return Ok(());
-    }
-    let release = validator.admitted_release()?;
-    validate_lower_hex("admitted validator release commit", &release.commit, 40)?;
-    if release.commit == revision.commit
-        || release.release_root != format!("{service_root}/releases/{}", release.commit)
-    {
-        return Err(eyre!(
-            "validator `{slug}` admitted release is not a distinct canonical prior release"
-        ));
-    }
-    host::occupied::validate_occupied_binding(validator)
+    Ok(())
 }
 
 fn validate_edge(edge: &EdgeV1, revision: &RevisionV1) -> Result<()> {
+    validate_edge_custody(edge, revision)?;
+    validate_artifacts(
+        &edge.artifacts,
+        &EDGE_ARTIFACT_ROLES,
+        &edge.service_root,
+        revision,
+    )?;
+    let release_root = format!("{}/releases/{}", edge.service_root, revision.commit);
+    require_remote_artifact(
+        &edge.artifacts,
+        "iroha_cli",
+        &format!("{release_root}/bin/iroha"),
+    )?;
+    require_remote_artifact(
+        &edge.artifacts,
+        "edge_config",
+        &format!("{release_root}/taira.conf"),
+    )
+}
+
+fn validate_edge_custody(edge: &EdgeV1, revision: &RevisionV1) -> Result<()> {
     if edge.slug != "taira-edge"
         || edge.service_root != "/srv/taira/edge"
         || edge.state_root != "/var/lib/taira/edge"
@@ -2454,23 +2594,13 @@ fn validate_edge(edge: &EdgeV1, revision: &RevisionV1) -> Result<()> {
     }
     validate_platform(&edge.platform, Some(0))?;
     validate_endpoint(&edge.endpoint, &edge.service_root, revision)?;
-    validate_artifacts(
+    validate_artifact_custody(
         &edge.artifacts,
         &EDGE_ARTIFACT_ROLES,
         &edge.service_root,
         revision,
     )?;
     let release_root = format!("{}/releases/{}", edge.service_root, revision.commit);
-    require_remote_artifact(
-        &edge.artifacts,
-        "iroha_cli",
-        &format!("{release_root}/bin/iroha"),
-    )?;
-    require_remote_artifact(
-        &edge.artifacts,
-        "edge_config",
-        &format!("{release_root}/taira.conf"),
-    )?;
     if edge.endpoint.remote_cli != format!("{release_root}/bin/iroha") {
         return Err(eyre!(
             "edge remote CLI is not the exact same-revision artifact"
@@ -2585,12 +2715,42 @@ fn validate_artifacts(
             "artifact list must contain the exact V1 role closure"
         ));
     }
-    let release_root = format!("{service_root}/releases/{}/", revision.commit);
-    let mut remote_paths = BTreeSet::new();
     for (artifact, role) in artifacts.iter().zip(roles.iter().copied()) {
         if artifact.role != role {
             return Err(eyre!("artifact order is canonical; expected role `{role}`"));
         }
+    }
+    validate_artifact_custody(artifacts, roles, service_root, revision)
+}
+
+/// Validate recorded V1 metadata without claiming the current executor's role closure.
+/// Historical artifacts remain signed evidence and are never installed by this path.
+fn validate_artifact_custody(
+    artifacts: &[ArtifactV1],
+    roles: &[&str],
+    service_root: &str,
+    revision: &RevisionV1,
+) -> Result<()> {
+    if artifacts.is_empty() || artifacts.len() > roles.len() {
+        return Err(eyre!(
+            "recorded artifact custody must be nonempty and bounded"
+        ));
+    }
+    let release_root = format!("{service_root}/releases/{}/", revision.commit);
+    let mut remote_paths = BTreeSet::new();
+    let mut previous_role = None;
+    for artifact in artifacts {
+        let role_index = roles
+            .iter()
+            .position(|role| *role == artifact.role)
+            .ok_or_else(|| eyre!("recorded artifact custody contains an unknown role"))?;
+        if previous_role.is_some_and(|previous| previous >= role_index) {
+            return Err(eyre!(
+                "recorded artifact roles must be unique and canonically ordered"
+            ));
+        }
+        previous_role = Some(role_index);
+        let role = artifact.role.as_str();
         validate_lower_hex("artifact SHA-256", &artifact.sha256, 64)?;
         let (expected_mode, maximum) = artifact_role_policy(role)?;
         if artifact.size == 0
@@ -3339,7 +3499,8 @@ fn validate_timeouts(timeouts: &TimeoutsV1) -> Result<()> {
     Ok(())
 }
 
-fn artifact_closure_sha256<Beacon>(inventory: &InventoryRecordV1<Beacon>) -> String {
+fn artifact_closure_sha256<Inventory: InventoryCustody>(inventory: &Inventory) -> String {
+    let inventory = inventory.custody();
     let mut digest = Sha256::new();
     digest.update(b"iroha:taira:public-reset:artifact-closure:v1\0");
     for value in [
@@ -7122,9 +7283,7 @@ mod executor_model {
                     }
                     "next" => {
                         inventory.next_genesis_hash = unmarked.clone();
-                        // The beacon plan already binds the canonical next hash;
-                        // admission checks that exact binding before hash labels.
-                        "beacon bootstrap plan differs from the exact signed four-validator deployment"
+                        label
                     }
                     _ => unreachable!("closed genesis-hash fixture field"),
                 };

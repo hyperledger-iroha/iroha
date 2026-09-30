@@ -455,8 +455,9 @@ impl From<&LocalInputs> for ResetContextInputs {
         }
     }
 }
-impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
-    fn from(value: &InventoryRecordV1<Beacon>) -> Self {
+impl<Inventory: InventoryCustody> From<&Inventory> for ResetTopologyIntentV1 {
+    fn from(value: &Inventory) -> Self {
+        let value = value.custody();
         let artifact = |a: &ArtifactV1| ResetArtifactIntentV1 {
             role: a.role.clone(),
             local_path: a.local_path.clone(),
@@ -467,9 +468,9 @@ impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
             // Historical custody never asserts freshness for a successor chain.
             sumeragi_assert_fresh_key: false,
             qualification_scope: value.qualification_scope,
-            deployment_id: value.deployment_id.clone(),
-            previous_genesis_hash: value.previous_genesis_hash.clone(),
-            authorization_nonce: value.authorization_nonce.clone(),
+            deployment_id: (*value.deployment_id).clone(),
+            previous_genesis_hash: (*value.previous_genesis_hash).clone(),
+            authorization_nonce: (*value.authorization_nonce).clone(),
             revision: ResetRevisionIntentV1 {
                 source_root: value.revision.source_root.clone(),
                 source_manifest_path: value.revision.source_manifest_path.clone(),
@@ -489,7 +490,7 @@ impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
                     initial_state: v.initial_state.clone(),
                 })
                 .collect(),
-            validator_clients: value.validator_clients.clone(),
+            validator_clients: (*value.validator_clients).clone(),
             edge: ResetEdgeIntentV1 {
                 slug: value.edge.slug.clone(),
                 endpoint: value.edge.endpoint.clone(),
@@ -501,11 +502,11 @@ impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
                 artifacts: value.edge.artifacts.iter().map(&artifact).collect(),
                 initial_state: value.edge.initial_state.clone(),
             },
-            canary_onboarding_request: value.canary_onboarding_request.clone(),
-            faucet_policy: value.faucet_policy.clone(),
-            fee_intent: value.fee_intent.clone(),
-            cleanup: value.cleanup.clone(),
-            timeouts: value.timeouts.clone(),
+            canary_onboarding_request: (*value.canary_onboarding_request).clone(),
+            faucet_policy: (*value.faucet_policy).clone(),
+            fee_intent: (*value.fee_intent).clone(),
+            cleanup: (*value.cleanup).clone(),
+            timeouts: (*value.timeouts).clone(),
         }
     }
 }

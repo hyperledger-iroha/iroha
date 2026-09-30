@@ -2552,7 +2552,7 @@ mod tests {
         );
         assert!(validated_unit_credential_paths(&inputs).is_err());
         inputs.final_units[0].credential_path = canonical;
-        inputs.authorization_nonce = "differentauthorizationnonce12345678".into();
+        inputs.authorization_nonce = "differentauthorizationnonce12345".into();
         assert_eq!(validated_unit_credential_paths(&inputs).unwrap(), paths);
         inputs.final_units[1].signer_index = 1;
         assert!(validated_unit_credential_paths(&inputs).is_err());
@@ -2618,6 +2618,11 @@ mod tests {
                 program_revision: None,
             },
         };
+        let foreign_network =
+            NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                b"foreign beacon install genesis fixture",
+            )));
+        assert_ne!(foreign_network, network);
         for case in 0..4 {
             let mut selected = instructions.clone();
             if case == 2 {
@@ -2626,10 +2631,14 @@ mod tests {
                 selected.clear();
                 selected.push(Log::new(Level::INFO, "substituted instruction".to_owned()).into());
             }
-            let transaction = TransactionBuilder::new(network, authority.clone(), fees.clone())
-                .with_instructions(selected)
-                .try_sign(key.private_key())
-                .unwrap();
+            let transaction = TransactionBuilder::new(
+                if case == 1 { foreign_network } else { network },
+                authority.clone(),
+                fees.clone(),
+            )
+            .with_instructions(selected)
+            .try_sign(key.private_key())
+            .unwrap();
             let envelope = InstallEnvelopeV1 {
                 schema: "iroha.taira.public-reset.beacon-install-envelope.v1".into(),
                 authorization_sha256: "a".repeat(64),

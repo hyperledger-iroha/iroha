@@ -28,8 +28,8 @@ EXPECTED_BEACON_NETWORK_TEST = (
     'production_beacon_bootstrap::four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse'
 )
 PLATFORM_REGRESSION_COUNT = 1 if sys.platform == "linux" else 0
-EXPECTED_BASIC_REGRESSION_COUNT = 1508 + PLATFORM_REGRESSION_COUNT
-EXPECTED_REGRESSION_COUNT = 1541 + PLATFORM_REGRESSION_COUNT
+EXPECTED_BASIC_REGRESSION_COUNT = 1511 + PLATFORM_REGRESSION_COUNT
+EXPECTED_REGRESSION_COUNT = 1544 + PLATFORM_REGRESSION_COUNT
 
 REWARD_ACCOUNTING_SOURCE_TESTS = {
     'domain.rs': ('smartcontracts::isi::domain::tests::', (
@@ -1413,6 +1413,34 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                     with self.assertRaisesRegex(gate.CheckError, "required regressions missing"):
                         gate.require_tests(listing, stages)
         self.assertEqual(gate.HARNESS_TARGETS["cli"][3], ["-p", "iroha_cli", "--bin", "iroha"])
+
+    def test_both_scopes_require_all_six_unique_terminal_custody_leaves(self):
+        prefix = "taira_public_reset::history::tests::"
+        required = tuple(prefix + leaf for leaf in (
+            "terminal_custody_does_not_admit_an_opaque_execution_payload",
+            "terminal_custody_still_binds_exact_raw_bytes_claims_and_signer",
+            "terminal_custody_rejects_wrong_chain_roles_artifacts_and_unknown_metadata",
+            "completed_beacon_payload_is_optional_opaque_raw_custody",
+            "completed_core_inrou_metadata_is_signed_custody_only",
+            "completed_sparse_artifact_metadata_is_signed_custody_only",
+        ))
+        source = SCRIPT.resolve().parents[1] / "crates/iroha_cli/src/taira_public_reset_history.rs"
+        body = source.read_text()
+        for name in required:
+            self.assertEqual(len(re.findall(r"\bfn " + re.escape(name.rsplit("::", 1)[-1]) + r"\(", body)), 1)
+        for scope in gate.QUALIFICATION_SCOPES:
+            stages = gate.qualification_stages(scope)["cli"]
+            names = [name for _, tests in stages for name in tests]
+            history = [name for name in names if name.startswith(prefix)]
+            with self.subTest(scope=scope):
+                self.assertEqual(set(history), set(required))
+                self.assertEqual(len(history), len(required))
+            for name in required:
+                with self.subTest(scope=scope, regression=name):
+                    self.assertEqual(names.count(name), 1)
+                    listing = "\n".join(leaf + ": test" for leaf in names if leaf != name)
+                    with self.assertRaisesRegex(gate.CheckError, "required regressions missing"):
+                        gate.require_tests(listing, stages)
 
     def test_both_scopes_require_exact_native_public_input_preparation(self):
         required = (

@@ -4706,6 +4706,9 @@ STAGES += (("authenticated terminal inventory custody", (
     'taira_public_reset::history::tests::terminal_custody_does_not_admit_an_opaque_execution_payload',
     'taira_public_reset::history::tests::terminal_custody_still_binds_exact_raw_bytes_claims_and_signer',
     'taira_public_reset::history::tests::terminal_custody_rejects_wrong_chain_roles_artifacts_and_unknown_metadata',
+    'taira_public_reset::history::tests::completed_beacon_payload_is_optional_opaque_raw_custody',
+    'taira_public_reset::history::tests::completed_core_inrou_metadata_is_signed_custody_only',
+    'taira_public_reset::history::tests::completed_sparse_artifact_metadata_is_signed_custody_only',
 )), )
 
 

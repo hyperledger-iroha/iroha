@@ -9,7 +9,79 @@
 use super::*;
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) type TerminalInventory = InventoryRecordV1<Value>;
+/// A closed evidence projection, never an executable inventory or serialized authority.
+#[derive(Clone, Debug, JsonDeserialize)]
+#[norito(deny_unknown_fields, no_fast_from_json)]
+pub(super) struct TerminalInventory {
+    pub(super) schema: String,
+    pub(super) qualification_scope: QualificationScopeV1,
+    pub(super) deployment_id: String,
+    pub(super) chain_id: String,
+    pub(super) chain_discriminant: u16,
+    pub(super) previous_genesis_hash: String,
+    pub(super) next_genesis_hash: String,
+    pub(super) authorization_nonce: String,
+    pub(super) revision: RevisionV1,
+    pub(super) validators: Vec<ValidatorV1>,
+    pub(super) validator_clients: Vec<ValidatorClientV1>,
+    pub(super) operator_public_key: String,
+    pub(super) edge: EdgeV1,
+    #[norito(required)]
+    pub(super) inrou_canary: Option<InrouCanaryV1>,
+    pub(super) canary_onboarding_request: AccountOnboardingPlanRequestV1,
+    pub(super) faucet_policy: FaucetPolicyV1,
+    pub(super) fee_intent: FeeIntentV1,
+    pub(super) cleanup: CleanupV1,
+    pub(super) timeouts: TimeoutsV1,
+    pub(super) artifact_closure_sha256: String,
+    pub(super) runtime_client_config_sha256: String,
+    pub(super) onboarding_token_sha256: String,
+    pub(super) validator_client_configs_sha256: String,
+    #[norito(required)]
+    pub(super) inrou_stage_tree_sha256: Option<String>,
+    /// Opaque completed execution evidence, optional because it is never admitted to execution.
+    #[norito(rename = "beacon_bootstrap")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "completed execution evidence is authenticated only through original inventory bytes"
+        )
+    )]
+    completed_beacon_payload: Option<Value>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl InventoryCustody for TerminalInventory {
+    fn custody(&self) -> InventoryCustodyRef<'_> {
+        InventoryCustodyRef {
+            schema: &self.schema,
+            qualification_scope: self.qualification_scope,
+            deployment_id: &self.deployment_id,
+            chain_id: &self.chain_id,
+            chain_discriminant: self.chain_discriminant,
+            previous_genesis_hash: &self.previous_genesis_hash,
+            next_genesis_hash: &self.next_genesis_hash,
+            authorization_nonce: &self.authorization_nonce,
+            revision: &self.revision,
+            validators: &self.validators,
+            validator_clients: &self.validator_clients,
+            operator_public_key: &self.operator_public_key,
+            edge: &self.edge,
+            inrou_canary: &self.inrou_canary,
+            canary_onboarding_request: &self.canary_onboarding_request,
+            faucet_policy: &self.faucet_policy,
+            fee_intent: &self.fee_intent,
+            cleanup: &self.cleanup,
+            timeouts: &self.timeouts,
+            artifact_closure_sha256: &self.artifact_closure_sha256,
+            runtime_client_config_sha256: &self.runtime_client_config_sha256,
+            onboarding_token_sha256: &self.onboarding_token_sha256,
+            validator_client_configs_sha256: &self.validator_client_configs_sha256,
+            inrou_stage_tree_sha256: &self.inrou_stage_tree_sha256,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn decode(
@@ -116,6 +188,239 @@ mod tests {
     }
 
     #[test]
+    fn completed_beacon_payload_is_optional_opaque_raw_custody() {
+        let original: Value = json::from_slice(&opaque_inventory_bytes()).unwrap();
+        for payload in [
+            None,
+            Some(norito::json!({"completed_execution": {"round": 17}})),
+        ] {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove("beacon_bootstrap");
+            if let Some(payload) = &payload {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("beacon_bootstrap".into(), payload.clone());
+            }
+            let bytes = json::to_vec(&value).unwrap();
+            let (retained, _guard) = decode(&bytes, "completed beacon evidence").unwrap();
+            assert_eq!(retained.completed_beacon_payload, payload);
+            let (authorization, trusted) = sign(&retained, &bytes);
+            verify_authorization(&retained, &sha256_hex(&bytes), &authorization, &trusted).unwrap();
+            assert!(decode_inventory(&bytes, "current inventory").is_err());
+            value.as_object_mut().unwrap().insert(
+                "beacon_bootstrap".into(),
+                norito::json!({"completed_execution": {"round": 18}}),
+            );
+            let changed = json::to_vec(&value).unwrap();
+            let (changed_inventory, _changed_guard) =
+                decode(&changed, "changed beacon evidence").unwrap();
+            assert!(
+                verify_authorization(
+                    &changed_inventory,
+                    &sha256_hex(&changed),
+                    &authorization,
+                    &trusted,
+                )
+                .is_err()
+            );
+        }
+        for field in [
+            "qualification_scope",
+            "revision",
+            "validators",
+            "inrou_canary",
+            "inrou_stage_tree_sha256",
+        ] {
+            let mut missing = original.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                decode(&json::to_vec(&missing).unwrap(), field).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_core_inrou_metadata_is_signed_custody_only() {
+        let mut current = sample_inventory_fixture();
+        current.qualification_scope = QualificationScopeV1::CoreTestnet;
+        assert!(current.inrou_canary.is_some());
+        assert!(current.inrou_stage_tree_sha256.is_some());
+        let bytes = canonical_inventory_bytes(&current).unwrap();
+        let (retained, _guard) = decode(&bytes, "completed core inventory").unwrap();
+        let (authorization, trusted) = sign(&retained, &bytes);
+        verify_authorization(&retained, &sha256_hex(&bytes), &authorization, &trusted).unwrap();
+        assert_eq!(
+            retained.inrou_stage_tree_sha256,
+            current.inrou_stage_tree_sha256
+        );
+        assert_eq!(
+            retained.inrou_canary.as_ref().unwrap().stage_tree_sha256,
+            current.inrou_canary.as_ref().unwrap().stage_tree_sha256
+        );
+        let intent = inputs::ResetTopologyIntentV1::from(&retained);
+        assert_eq!(
+            intent.qualification_scope,
+            QualificationScopeV1::CoreTestnet
+        );
+        assert!(!intent.sumeragi_assert_fresh_key);
+        for error in [
+            validate_inventory_structure(&current).unwrap_err(),
+            super::super::verify_authorization_at_signed_instant(
+                &current,
+                &sha256_hex(&bytes),
+                &authorization,
+                &trusted,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("core_testnet requires null Inrou fields")
+            );
+        }
+        for (field, replacement) in [
+            ("qualification_scope", Value::from("full_inrou")),
+            ("inrou_stage_tree_sha256", Value::from("b".repeat(64))),
+        ] {
+            let mut changed: Value = json::from_slice(&bytes).unwrap();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .insert(field.into(), replacement);
+            let changed = json::to_vec(&changed).unwrap();
+            let (changed_inventory, _changed_guard) = decode(&changed, "changed custody").unwrap();
+            assert!(
+                verify_authorization(
+                    &changed_inventory,
+                    &sha256_hex(&changed),
+                    &authorization,
+                    &trusted,
+                )
+                .is_err()
+            );
+        }
+        for field in ["inrou_stage_tree_sha256", "canary_stage_tree_sha256"] {
+            let mut malformed: Value = json::from_slice(&bytes).unwrap();
+            if field == "inrou_stage_tree_sha256" {
+                malformed
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(field.into(), Value::from("invalid digest"));
+            } else {
+                malformed
+                    .get_mut("inrou_canary")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("stage_tree_sha256".into(), Value::from("invalid digest"));
+            }
+            assert!(
+                decode(&json::to_vec(&malformed).unwrap(), field).is_err(),
+                "{field}"
+            );
+        }
+        let mut changed_claims = authorization.clone();
+        changed_claims.claims.inrou_stage_tree_sha256 = Some("b".repeat(64));
+        assert!(
+            verify_authorization(&retained, &sha256_hex(&bytes), &changed_claims, &trusted,)
+                .is_err()
+        );
+        let mut wrong_signer = trusted.clone();
+        wrong_signer.public_key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .to_string();
+        assert!(
+            verify_authorization(
+                &retained,
+                &sha256_hex(&bytes),
+                &authorization,
+                &wrong_signer,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn completed_sparse_artifact_metadata_is_signed_custody_only() {
+        let mut current = sample_inventory_fixture();
+        for validator in &mut current.validators {
+            validator
+                .artifacts
+                .retain(|artifact| !matches!(artifact.role.as_str(), "kagami" | "validator_unit"));
+        }
+        current.artifact_closure_sha256 = artifact_closure_sha256(&current);
+        let bytes = canonical_inventory_bytes(&current).unwrap();
+        let (retained, _guard) = decode(&bytes, "completed sparse artifacts").unwrap();
+        let (authorization, trusted) = sign(&retained, &bytes);
+        verify_authorization(&retained, &sha256_hex(&bytes), &authorization, &trusted).unwrap();
+        assert_eq!(
+            retained.artifact_closure_sha256,
+            current.artifact_closure_sha256
+        );
+        assert!(
+            validate_inventory_structure(&current)
+                .unwrap_err()
+                .to_string()
+                .contains("exact V1 role closure")
+        );
+        let mut omitted = current.clone();
+        omitted.validators[0].artifacts.remove(0);
+        assert!(
+            decode(
+                &canonical_inventory_bytes(&omitted).unwrap(),
+                "omitted artifact"
+            )
+            .is_err()
+        );
+        for mutation in [
+            "duplicate",
+            "unknown",
+            "source",
+            "target",
+            "mode",
+            "size",
+            "path",
+        ] {
+            let mut changed = current.clone();
+            let artifacts = &mut changed.validators[0].artifacts;
+            match mutation {
+                "duplicate" => artifacts.push(artifacts[0].clone()),
+                "unknown" => artifacts[0].role = "unknown-role".into(),
+                "source" => artifacts[0].source_commit = "b".repeat(40),
+                "target" => artifacts[0].target = "unknown-target".into(),
+                "mode" => artifacts[0].mode = 0o777,
+                "size" => artifacts[0].size = 0,
+                "path" => artifacts[0].remote_path.push_str("/../substitution"),
+                _ => unreachable!(),
+            }
+            changed.artifact_closure_sha256 = artifact_closure_sha256(&changed);
+            assert!(
+                decode(&canonical_inventory_bytes(&changed).unwrap(), mutation).is_err(),
+                "{mutation}"
+            );
+        }
+        let mut substituted = current.clone();
+        substituted.validators[0].artifacts[0].sha256 = "b".repeat(64);
+        substituted.artifact_closure_sha256 = artifact_closure_sha256(&substituted);
+        let substituted = canonical_inventory_bytes(&substituted).unwrap();
+        let (substituted_inventory, _substituted_guard) =
+            decode(&substituted, "substituted artifact").unwrap();
+        assert!(
+            verify_authorization(
+                &substituted_inventory,
+                &sha256_hex(&substituted),
+                &authorization,
+                &trusted,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn terminal_custody_still_binds_exact_raw_bytes_claims_and_signer() {
         let bytes = opaque_inventory_bytes();
         let (inventory, _guard) = decode(&bytes, "terminal").unwrap();
@@ -172,6 +477,7 @@ mod tests {
     fn terminal_custody_rejects_wrong_chain_roles_artifacts_and_unknown_metadata() {
         let bytes = opaque_inventory_bytes();
         for (field, replacement) in [
+            ("schema", Value::from("unknown-schema")),
             ("chain_id", Value::from("wrong-chain")),
             ("chain_discriminant", Value::from(753_u16)),
             ("authorization_nonce", Value::from("bad")),
