@@ -1908,7 +1908,15 @@ fn append_canonical_outcome_test_block(
 }
 #[tokio::test]
 async fn canonical_outcome_releases_state_snapshot_before_kura_authentication() {
-    let (app, hash, _chain) = canonical_outcome_test_fixture(false);
+    let (app, hash, chain) = canonical_outcome_test_fixture(false);
+    let carrier = chain.committed(2);
+    assert_eq!(carrier.block().header().height().get(), 2);
+    let carrier_time = carrier.block().header().creation_time();
+    assert!(
+        carrier_time >= Duration::from_millis(1_002),
+        "the native cadence and transaction input floor determine the certified time"
+    );
+    let expected_settled_at = UNIX_EPOCH + carrier_time;
     // Give this State a unique configuration allocation, then prove a real
     // StateView retains it. No timer, reclamation schedule, or global counter
     // is involved in the release assertion at the actual auth handoff.
@@ -1941,7 +1949,7 @@ async fn canonical_outcome_releases_state_snapshot_before_kura_authentication() 
     assert!(matches!(
         outcome,
         CanonicalTransactionOutcome::Applied { height, settled_at }
-            if height.get() == 2 && settled_at == UNIX_EPOCH + Duration::from_millis(1_002)
+            if height.get() == 2 && settled_at == expected_settled_at
     ));
     assert_eq!(Arc::strong_count(&crypto), baseline);
 }
@@ -2141,7 +2149,12 @@ async fn canonical_outcome_rejects_result_substitution_under_the_same_header_has
 }
 #[tokio::test]
 async fn canonical_outcome_authentication_error_cannot_fall_back_to_terminal_cache() {
-    let (app, hash, _chain) = canonical_outcome_test_fixture(false);
+    let (app, hash, chain) = canonical_outcome_test_fixture(false);
+    let original = canonical_transaction_anchor(&app.state, &hash)
+        .expect("consistent native membership")
+        .expect("indexed transaction");
+    assert_eq!(original.height.get(), 2);
+    assert_eq!(original.block_hash, chain.committed(2).block_hash());
     app.pipeline_status_cache.record_entry(
         hash,
         PipelineStatusEntry::fresh(
@@ -2155,16 +2168,26 @@ async fn canonical_outcome_authentication_error_cannot_fall_back_to_terminal_cac
         b"mismatched State authority",
     )));
     journal.commit_for_tests();
+    let mismatched = canonical_transaction_anchor(&app.state, &hash)
+        .expect("retained same-height membership")
+        .expect("indexed transaction");
+    assert_eq!(mismatched.height, original.height);
+    assert_ne!(mismatched.block_hash, original.block_hash);
+    assert_eq!(
+        app.kura.get_block(original.height).unwrap().hash(),
+        original.block_hash,
+        "the actual durable carrier remains unchanged"
+    );
     let error = pipeline_status_terminal_or_state_entry(&app, &hash)
         .expect_err("a cached terminal result must not mask canonical authentication failure");
-    let unavailable = iroha_data_model::query::error::QueryExecutionFail::Conversion(
-        "canonical Network transaction history is inconsistent: finalized carrier is unavailable"
-            .to_owned(),
-    );
+    let mismatch = iroha_core::kura::Error::CanonicalBlockWireMismatch { height: 2 };
+    let mismatched_carrier = iroha_data_model::query::error::QueryExecutionFail::Conversion(format!(
+        "canonical Network transaction history is inconsistent: {mismatch}"
+    ));
     assert_eq!(
         query_conversion_message(&error).expect("projection error"),
-        format!("committed transaction status projection is inconsistent: {unavailable}"),
-        "an unavailable exact canonical hash cannot inherit a cached terminal result",
+        format!("committed transaction status projection is inconsistent: {mismatched_carrier}"),
+        "a mismatched exact canonical hash cannot inherit a cached terminal result",
     );
     assert_eq!(
         app.pipeline_status_cache

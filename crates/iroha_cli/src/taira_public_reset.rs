@@ -9841,7 +9841,15 @@ mod executor_model {
                 next_genesis_hash: Hash::new(b"fixture next Taira genesis").to_string(),
                 authorization_nonce: "abcdefghijklmnopqrstuvwx12345678".to_owned(),
                 revision: revision.clone(),
-                beacon_bootstrap: host::beacon::fixture_plan(&validators, &validator_clients),
+                beacon_bootstrap: host::beacon::fixture_plan(
+                    &validators,
+                    &validator_clients,
+                    iroha::data_model::NetworkId::from_genesis_hash(
+                        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
+                            b"fixture next Taira genesis",
+                        )),
+                    ),
+                ),
 
                 validators,
                 validator_clients,

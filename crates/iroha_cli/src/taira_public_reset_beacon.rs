@@ -2126,15 +2126,13 @@ pub(super) fn revalidate_provider(admitted: &HostAdmission, validator: &Validato
 pub(in super::super) fn fixture_plan(
     validators: &[ValidatorV1],
     clients: &[reset::ValidatorClientV1],
+    network_id: NetworkId,
 ) -> BeaconBootstrapPlanV1 {
     let mut roster = clients
         .iter()
         .map(|client| client.peer_id.parse::<PeerId>().unwrap())
         .collect::<Vec<_>>();
     roster.sort();
-    let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
-        Hash::new(b"fixture next Taira genesis"),
-    ));
     let request = NativeRequestV1 {
         schema: REQUEST_SCHEMA.into(),
         dkg_session: GlobalThresholdBeaconDkgSessionV1 {
