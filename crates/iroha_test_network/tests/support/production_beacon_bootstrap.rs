@@ -536,46 +536,371 @@ impl Peers {
         Ok(())
     }
 }
-// Only the fixture's first launch owns the assertion that its freshly generated keys never
-// signed. A later launch must preserve that distinction even if safety files were lost.
-fn configure_consensus_boot(
-    command: &mut Command,
-    records_dir: &Path,
-    installation_log: &Path,
-    first_launch: bool,
-) -> Result<()> {
-    if first_launch {
-        for path in [records_dir, installation_log] {
-            ensure!(
-                matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-                "initial fixture launch requires absent consensus history: {}",
-                path.display(),
-            );
-        }
-        command.arg("--sumeragi-assert-fresh-key");
+// Freshness belongs only to the offline one-shot action. Every running daemon,
+// including the first launch, consumes the completed record without reasserting it.
+const RECORD_INITIALIZATION_RECEIPT_LIMIT: usize = 8 * 1024;
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, norito::derive::JsonSerialize, norito::derive::JsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+struct RecordInitializationReceipt {
+    schema: String,
+    chain_id: String,
+    genesis_hash: String,
+    instance: String,
+    public_key: String,
+    records_dir: String,
+    installation_log: String,
+    store_id: String,
+    record_sha256: String,
+}
+
+fn consensus_daemon_command(daemon: &Path, directory: &Path, config: &Path) -> Command {
+    let mut child = command(daemon, directory);
+    child
+        .args(["--sora", "--config"])
+        .arg(config)
+        .stdin(Stdio::null());
+    child
+}
+
+fn record_initialization_command(
+    daemon: &Path,
+    directory: &Path,
+    config: &Path,
+    initialize: bool,
+) -> Command {
+    let mut child = consensus_daemon_command(daemon, directory, config);
+    if initialize {
+        child.args([
+            "--initialize-sumeragi-records",
+            "--sumeragi-assert-fresh-key",
+        ]);
+    } else {
+        child.arg("--check-sumeragi-records-initialization");
+    }
+    child
+}
+
+fn require_absent_consensus_history(records_dir: &Path, installation_log: &Path) -> Result<()> {
+    for path in [records_dir, installation_log] {
+        ensure!(
+            matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "offline first initialization requires absent consensus history: {}",
+            path.display(),
+        );
     }
     Ok(())
 }
 
+fn initialization_receipt(
+    bytes: &[u8],
+    expected: &RecordInitializationReceipt,
+) -> Result<RecordInitializationReceipt> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= RECORD_INITIALIZATION_RECEIPT_LIMIT,
+        "offline initialization receipt exceeds its bound or is empty"
+    );
+    let receipt: RecordInitializationReceipt = json::from_slice(bytes)?;
+    ensure!(
+        receipt.schema == expected.schema
+            && receipt.chain_id == expected.chain_id
+            && receipt.genesis_hash == expected.genesis_hash
+            && receipt.instance == expected.instance
+            && receipt.public_key == expected.public_key
+            && receipt.records_dir == expected.records_dir
+            && receipt.installation_log == expected.installation_log,
+        "offline initialization receipt differs from the exact native peer/genesis/state"
+    );
+    for (value, length) in [
+        (&receipt.instance, 64),
+        (&receipt.store_id, 32),
+        (&receipt.record_sha256, 64),
+    ] {
+        ensure!(
+            value.len() == length
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "offline initialization receipt contains noncanonical custody identity"
+        );
+    }
+    Ok(receipt)
+}
+
+fn reconcile_initialization_receipts(
+    initialized: &RecordInitializationReceipt,
+    checked: &RecordInitializationReceipt,
+) -> Result<()> {
+    ensure!(
+        initialized == checked,
+        "read-only reconciliation changed native initialization evidence"
+    );
+    Ok(())
+}
+
+async fn run_record_initialization(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| eyre!("offline initializer stdout absent"))?;
+    timeout_at(deadline, async {
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::take(stdout, (RECORD_INITIALIZATION_RECEIPT_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(
+            bytes.len() <= RECORD_INITIALIZATION_RECEIPT_LIMIT,
+            "offline initializer stdout exceeds receipt bound"
+        );
+        ensure!(
+            child.wait().await?.success(),
+            "offline initializer failed; private stderr retained"
+        );
+        Ok::<_, eyre::Report>(bytes)
+    })
+    .await
+    .wrap_err("offline initialization exceeded its fixed deadline")?
+}
+
+async fn initialize_consensus_records(
+    prepared: &prepare::Prepared,
+    daemon: &Path,
+    deadline: Instant,
+) -> Result<()> {
+    let directory = &prepared.directory;
+    let manifest = iroha_genesis::RawGenesisTransaction::from_path(
+        prepared.genesis_directory.join("genesis.json"),
+    )?;
+    let wire = fs::read(prepared.genesis_directory.join("genesis.signed.nrt"))?;
+    let genesis = iroha_genesis::validate_prepared_genesis_bundle(
+        &wire,
+        &manifest,
+        &prepared.genesis_public_key,
+        prepared.network_id.into_genesis_hash(),
+    )?;
+    for peer in 0..4 {
+        let path = directory.join(format!("peer{peer}.toml"));
+        let config_digest = iroha_crypto::sha256(fs::read(&path)?);
+        let native = config(&path)?;
+        require_absent_consensus_history(
+            &native.sumeragi.records_dir,
+            &native.sumeragi.installation_log,
+        )?;
+        let expected = RecordInitializationReceipt {
+            schema: "iroha.sumeragi.record-initialization.v1".into(),
+            chain_id: native.common.chain.to_string(),
+            genesis_hash: genesis.block().hash().to_string(),
+            instance: hex(&iroha_core::sumeragi::node::global_instance(
+                genesis.block(),
+                &native.common.chain.to_string(),
+            )
+            .0),
+            public_key: native.common.key_pair.public_key().to_string(),
+            records_dir: native.sumeragi.records_dir.to_string_lossy().into_owned(),
+            installation_log: native
+                .sumeragi
+                .installation_log
+                .to_string_lossy()
+                .into_owned(),
+            store_id: String::new(),
+            record_sha256: String::new(),
+        };
+        let mut initialized = None;
+        for (initialize, action) in [(true, "initialize"), (false, "check")] {
+            // Broker staging added FD199 to this exact config. Use the same stock
+            // shipping daemon as live peers, without inherited signing descriptors;
+            // the Taira wrapper's pre-staging profile check remains independent.
+            let mut child = record_initialization_command(daemon, directory, &path, initialize);
+            child.stderr(Stdio::from(private_file(
+                &directory.join(format!("peer{peer}-records-{action}-stderr.log")),
+                &[],
+            )?));
+            let bytes = run_record_initialization(child, deadline).await?;
+            private_file(
+                &directory.join(format!("peer{peer}-records-{action}.json")),
+                &bytes,
+            )?;
+            let receipt = initialization_receipt(&bytes, &expected)?;
+            if let Some(first) = &initialized {
+                reconcile_initialization_receipts(first, &receipt)?;
+            } else {
+                initialized = Some(receipt);
+            }
+        }
+        ensure!(
+            iroha_crypto::sha256(fs::read(&path)?) == config_digest,
+            "offline initialization changed the final running config"
+        );
+    }
+    eprintln!(
+        "all four stock shipping daemons initialized and read-only reconciled exact records before flag-free node startup"
+    );
+    Ok(())
+}
+
 #[test]
-fn production_beacon_fresh_key_assertion_is_only_for_the_original_launch() -> Result<()> {
+fn production_beacon_records_are_initialized_offline_before_flag_free_launches() -> Result<()> {
     let directory = tempfile::tempdir()?;
+    let path = directory.path().join("peer.toml");
+    let daemon = Path::new("iroha3d");
+    let arguments = |child: Command| {
+        child
+            .as_std()
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let common = vec![
+        "--sora".to_owned(),
+        "--config".to_owned(),
+        path.to_string_lossy().into_owned(),
+    ];
+    for _ in 0..2 {
+        assert_eq!(
+            arguments(consensus_daemon_command(daemon, directory.path(), &path)),
+            common,
+            "first start and restart must be flag-free"
+        );
+    }
+    assert_eq!(
+        arguments(record_initialization_command(
+            daemon,
+            directory.path(),
+            &path,
+            true
+        )),
+        [
+            common.clone(),
+            vec![
+                "--initialize-sumeragi-records".into(),
+                "--sumeragi-assert-fresh-key".into()
+            ]
+        ]
+        .concat()
+    );
+    assert_eq!(
+        arguments(record_initialization_command(
+            daemon,
+            directory.path(),
+            &path,
+            false
+        )),
+        [
+            common,
+            vec!["--check-sumeragi-records-initialization".into()]
+        ]
+        .concat()
+    );
     let records = directory.path().join("sumeragi-records");
     let log = directory.path().join("sumeragi-installation.log");
-    let mut first = Command::new("iroha3d");
-    configure_consensus_boot(&mut first, &records, &log, true)?;
-    assert_eq!(
-        first.as_std().get_args().collect::<Vec<_>>(),
-        ["--sumeragi-assert-fresh-key"]
-    );
-    let mut restart = Command::new("iroha3d");
-    configure_consensus_boot(&mut restart, &records, &log, false)?;
-    assert_eq!(restart.as_std().get_args().count(), 0);
+    require_absent_consensus_history(&records, &log)?;
     fs::create_dir(&records)?;
-    assert!(configure_consensus_boot(&mut Command::new("iroha3d"), &records, &log, true).is_err());
+    assert!(require_absent_consensus_history(&records, &log).is_err());
     fs::remove_dir(&records)?;
     fs::write(&log, b"retained installation")?;
-    assert!(configure_consensus_boot(&mut Command::new("iroha3d"), &records, &log, true).is_err());
+    assert!(require_absent_consensus_history(&records, &log).is_err());
+    Ok(())
+}
+
+#[test]
+fn production_beacon_initialization_receipts_require_exact_native_binding() -> Result<()> {
+    let expected = RecordInitializationReceipt {
+        schema: "iroha.sumeragi.record-initialization.v1".into(),
+        chain_id: CHAIN.into(),
+        genesis_hash: iroha_crypto::Hash::new(b"fixture genesis").to_string(),
+        instance: "1".repeat(64),
+        public_key: "native key".into(),
+        records_dir: "/state/records".into(),
+        installation_log: "/state/installation.log".into(),
+        store_id: "2".repeat(32),
+        record_sha256: "3".repeat(64),
+    };
+    let bytes = json::to_vec(&expected)?;
+    assert_eq!(initialization_receipt(&bytes, &expected)?, expected);
+    for field in [
+        "schema",
+        "chain_id",
+        "genesis_hash",
+        "instance",
+        "public_key",
+        "records_dir",
+        "installation_log",
+        "store_id",
+        "record_sha256",
+    ] {
+        let mut changed: Value = json::from_slice(&bytes)?;
+        changed
+            .as_object_mut()
+            .unwrap()
+            .insert(field.into(), "foreign".into());
+        assert!(
+            initialization_receipt(&json::to_vec(&changed)?, &expected).is_err(),
+            "changed {field}"
+        );
+    }
+    let mut changed: Value = json::from_slice(&bytes)?;
+    changed
+        .as_object_mut()
+        .unwrap()
+        .insert("private_key".into(), "unexpected".into());
+    assert!(initialization_receipt(&json::to_vec(&changed)?, &expected).is_err());
+    let mut changed = expected.clone();
+    changed.store_id = "4".repeat(32);
+    let checked = initialization_receipt(&json::to_vec(&changed)?, &expected)?;
+    assert!(reconcile_initialization_receipts(&expected, &checked).is_err());
+    changed = expected.clone();
+    changed.record_sha256 = "5".repeat(64);
+    let checked = initialization_receipt(&json::to_vec(&changed)?, &expected)?;
+    assert!(reconcile_initialization_receipts(&expected, &checked).is_err());
+    reconcile_initialization_receipts(&expected, &expected)?;
+    assert!(initialization_receipt(&[], &expected).is_err());
+    assert!(
+        initialization_receipt(
+            &vec![b' '; RECORD_INITIALIZATION_RECEIPT_LIMIT + 1],
+            &expected
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_beacon_offline_children_enforce_output_exit_and_deadline_bounds() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let mut bounded = command(Path::new("/usr/bin/printf"), directory.path());
+    bounded.arg("%s").arg("public receipt");
+    assert_eq!(
+        run_record_initialization(bounded, Instant::now() + Duration::from_secs(5)).await?,
+        b"public receipt"
+    );
+    let mut oversized = command(Path::new("/usr/bin/printf"), directory.path());
+    oversized
+        .arg("%s")
+        .arg("x".repeat(RECORD_INITIALIZATION_RECEIPT_LIMIT + 1));
+    assert!(
+        run_record_initialization(oversized, Instant::now() + Duration::from_secs(5))
+            .await
+            .is_err()
+    );
+    assert!(
+        run_record_initialization(
+            command(Path::new("/usr/bin/false"), directory.path()),
+            Instant::now() + Duration::from_secs(5)
+        )
+        .await
+        .is_err()
+    );
+    let mut late = command(Path::new("/bin/sleep"), directory.path());
+    late.arg("1");
+    assert!(
+        run_record_initialization(late, Instant::now() + Duration::from_millis(1))
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -602,11 +927,8 @@ fn spawn_peers(
             &directory.join(format!("runtime/peer{index}-run{run_number}.fd199")),
             32,
         )?;
-        let mut child = command(daemon, directory);
+        let mut child = consensus_daemon_command(daemon, directory, &path);
         child
-            .arg("--sora")
-            .arg("--config")
-            .arg(&path)
             .stdout(private_file(
                 &directory.join(format!("peer{index}-run{run_number}-stdout.log")),
                 &[],
@@ -615,12 +937,6 @@ fn spawn_peers(
                 &directory.join(format!("peer{index}-run{run_number}-stderr.log")),
                 &[],
             )?);
-        configure_consensus_boot(
-            &mut child,
-            &native.sumeragi.records_dir,
-            &native.sumeragi.installation_log,
-            run_number == 1,
-        )?;
         let descriptors = vec![(mint.file.as_raw_fd(), 199)];
         inherit(&mut child, &descriptors)?;
         peers.children.push(child.spawn()?);
@@ -1990,15 +2306,27 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         .map_err(|_| eyre!("faucet policy length"))?;
     drop(table);
     drop(reservations);
-    // Native genesis generation is a separate bounded phase. Listener availability
-    // and exact committed genesis are separate observations under one startup deadline.
-    let startup_started = Instant::now();
-    let startup = startup_started + PHASE_BUDGET;
     eprintln!(
-        "beacon fixture starting four validators: budget={:.3}s",
+        "beacon fixture initializing four records offline: budget={:.3}s",
         PHASE_BUDGET.as_secs_f64()
     );
     let mut brokers = stage_initial_provider_brokers(directory, &broker_binary).await?;
+    if let Err(error) =
+        initialize_consensus_records(&prepared, &daemon, Instant::now() + PHASE_BUDGET).await
+    {
+        for broker in &mut brokers {
+            let _ = broker.stop(Instant::now() + Duration::from_secs(10)).await;
+        }
+        eprintln!(
+            "offline record handoff evidence retained at {}",
+            workspace.keep().display()
+        );
+        return Err(error);
+    }
+    // Offline execution is its own finite phase; listener and height admission
+    // retain the complete startup budget after all four checks have finished.
+    let startup_started = Instant::now();
+    let startup = startup_started + PHASE_BUDGET;
     let mut peers = spawn_peers(directory, &daemon, &prepared.roster, 1)?;
     let mut outcome: Result<()> = async {
         listeners_started(&mut peers, api, startup).await?;

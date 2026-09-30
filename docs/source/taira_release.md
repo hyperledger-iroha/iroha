@@ -315,6 +315,11 @@ completed are released before shipping codegen. Shipping targets without selecte
 compilation evidence, with no invented test passes. The native production build
 uses the same four shipping packages and binaries, plus the ordinary `iroha3d`
 fixture launcher; the four-peer test continues to launch that ordinary binary.
+Before the first running launch, the fixture uses that daemon and each final
+staged configuration to initialize consensus records offline, then reconcile
+the bounded public receipt through the read-only check without inherited signer
+descriptors. Both actions must identify the same genesis, key, instance and
+record custody. Every running launch and restart omits the fresh-key assertion.
 The Linux release command and its production features remain unchanged. Proof
 harnesses are not rebuilt separately after the network test. This reduces repeated
 dependency work; it does not promise a fixed build duration.

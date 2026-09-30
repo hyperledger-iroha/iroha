@@ -134,17 +134,25 @@ fn synthetic_executed_commitment(
 ) -> iroha_data_model::sumeragi_finality::ExecutionCommitment {
     let wire = block.encode_wire().expect("fixture executed wire");
     // HTTP tests supply an independent root; this does not grant consensus authority.
-    iroha_data_model::sumeragi_finality::ExecutionCommitment {
+    let commitment = iroha_data_model::sumeragi_finality::ExecutionCommitment {
         parent_state_root: Hash::new(b"fixture parent state"),
         post_state_root: Hash::new(b"fixture post state"),
         ordinary_writes_root: Hash::new(b"fixture ordinary writes"),
         kagemusha_top_up_root: None,
         kagemusha_top_up_count: 0,
+        parent_world_state_root: Hash::new(b"fixture parent world"),
+        world_state_root: Hash::new(b"fixture world"),
+        // These structural transport fixtures model no execution events.
+        event_commitment: None,
         executed_block_wire_len: wire.len() as u64,
         executed_block_wire_hash: Hash::new(&wire),
         transaction_input_commitment: block.network_input_merkle_commitment(),
         transaction_output_commitment: block.output_merkle_commitment(),
-    }
+    };
+    commitment
+        .validate()
+        .expect("structural HTTP fixture has valid current commitment geometry");
+    commitment
 }
 
 #[test]

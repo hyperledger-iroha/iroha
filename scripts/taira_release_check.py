@@ -959,7 +959,9 @@ NETWORK_OBSERVATION_STAGES = (("signed genesis paid authority and public failure
 )), ("exact retained-height replay observation", (
     "production_beacon_bootstrap::production_beacon_exact_height_wait_preserves_retained_tip",
 )), ("native beacon configuration and original signing custody", (
-    "production_beacon_bootstrap::production_beacon_fresh_key_assertion_is_only_for_the_original_launch",
+    "production_beacon_bootstrap::production_beacon_records_are_initialized_offline_before_flag_free_launches",
+    "production_beacon_bootstrap::production_beacon_initialization_receipts_require_exact_native_binding",
+    "production_beacon_bootstrap::production_beacon_offline_children_enforce_output_exit_and_deadline_bounds",
     "production_beacon_bootstrap::production_beacon_stock_config_preserves_providers_and_configures_seed_custody",
 )),)
 # Every platform qualifies retained authority generations against the same four
