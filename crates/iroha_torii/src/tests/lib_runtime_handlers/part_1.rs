@@ -317,6 +317,22 @@ impl ReadinessNode {
         } else {
             KeyPair::from_seed(vec![0xD9; 32], Algorithm::BlsNormal)
         };
+        let mint_finality_authority = anchored_validator.then(|| {
+            // The original signed committee seat also requires its separately
+            // provisioned Pasta seed; a BLS key alone is not validator custody.
+            Arc::new(
+                iroha_core::zk::kagemusha_v1_recursion::KagemushaMintFinalityLocalAuthorityV1::new(
+                    Arc::new(
+                        iroha_data_model::sumeragi_finality::genesis_epoch(&genesis)
+                            .expect("original signed genesis authority")
+                            .authority,
+                    ),
+                    prepared.pasta_seeds[0].clone(),
+                    0,
+                )
+                .expect("original Pasta custody matches the signed validator seat"),
+            )
+        });
         let state = prepared.state;
         let kura = prepared.kura;
         if with_transaction {
@@ -341,7 +357,7 @@ impl ReadinessNode {
             chain_id: state.chain_id_ref().to_string(),
             genesis: Some(genesis),
             beacon_signer: None,
-            mint_finality_authority: None,
+            mint_finality_authority,
             genesis_account,
             consensus_mode,
             config: NodeConfig {
