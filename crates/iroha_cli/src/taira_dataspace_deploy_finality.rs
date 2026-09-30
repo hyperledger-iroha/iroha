@@ -89,7 +89,9 @@ fn peer_clients_with_host_observer<C: RunContext>(
         "runtime chain identity differs from the selected public trust profile",
     )?;
     trust.observer_routing.validate(&trust.peers)?;
-    trust.observer_routing.require_execution_host(observe_host)?;
+    trust
+        .observer_routing
+        .require_execution_host(observe_host)?;
     trust
         .peers
         .iter()
@@ -105,7 +107,7 @@ fn peer_clients_with_host_observer<C: RunContext>(
 
 /// Observer routing selected independently of the server's proof responses.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
-#[norito(deny_unknown_fields)]
+#[norito(tag = "mode", content = "binding", deny_unknown_fields)]
 pub(crate) enum ObserverRoutingV1 {
     /// Direct remote HTTPS observations, with no local host assertion.
     #[norito(rename = "remote_https")]

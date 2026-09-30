@@ -232,16 +232,47 @@ fn deployment_observer_routing_requires_explicit_mode_and_canonical_host_pin() {
     let trust = test_trust();
     let encoded = json::to_vec(&trust).unwrap();
     assert_eq!(json::from_slice::<TrustV1>(&encoded).unwrap(), trust);
+    assert_eq!(
+        json::from_slice::<ObserverRoutingV1>(br#"{"mode":"remote_https","binding":null}"#,)
+            .unwrap(),
+        ObserverRoutingV1::RemoteHttps,
+    );
+    assert_eq!(
+        json::to_json(&trust.observer_routing).unwrap(),
+        format!(
+            "{{\"mode\":\"validator_guest_loopback\",\"binding\":{{\"host_identity_sha256\":\"{}\"}}}}",
+            "1".repeat(64),
+        ),
+    );
+    for invalid in [
+        r#"{"binding":null}"#,
+        r#"{"mode":"remote_https"}"#,
+        r#"{"mode":"unbound_loopback","binding":null}"#,
+        r#"{"mode":"remote_https","binding":null,"fallback":true}"#,
+        r#"{"mode":"remote_https","binding":{}}"#,
+        r#"{"mode":"validator_guest_loopback","binding":{}}"#,
+        r#"{"mode":"validator_guest_loopback","binding":{"host_identity_sha256":"1111111111111111111111111111111111111111111111111111111111111111","fallback":true}}"#,
+    ] {
+        assert!(
+            json::from_slice::<ObserverRoutingV1>(invalid.as_bytes()).is_err(),
+            "{invalid}",
+        );
+    }
     let mut missing = json::to_value(&trust).unwrap();
     missing.as_object_mut().unwrap().remove("observer_routing");
     assert!(json::from_value::<TrustV1>(missing).is_err());
     let mut unknown = json::to_value(&trust).unwrap();
     unknown.as_object_mut().unwrap().insert(
         "observer_routing".into(),
-        json::Value::String("unbound_loopback".into()),
+        json::from_slice::<json::Value>(br#"{"mode":"unbound_loopback","binding":null}"#).unwrap(),
     );
     assert!(json::from_value::<TrustV1>(unknown).is_err());
-    for pin in [String::new(), "A".repeat(64), "1".repeat(63), "g".repeat(64)] {
+    for pin in [
+        String::new(),
+        "A".repeat(64),
+        "1".repeat(63),
+        "g".repeat(64),
+    ] {
         let routing = ObserverRoutingV1::ValidatorGuestLoopback {
             host_identity_sha256: pin,
         };
@@ -287,7 +318,10 @@ fn deployment_observer_routing_rejects_missing_duplicate_and_mixed_origins() {
     ] {
         let mut changed = remote.clone();
         changed[0].torii_origin = origin.into();
-        assert!(ObserverRoutingV1::RemoteHttps.validate(&changed).is_err(), "{origin}");
+        assert!(
+            ObserverRoutingV1::RemoteHttps.validate(&changed).is_err(),
+            "{origin}"
+        );
     }
 }
 
@@ -307,16 +341,20 @@ fn deployment_peer_clients_require_exact_guest_host_before_requests() {
         .err()
         .expect("another guest must fail before client construction");
     assert!(wrong.to_string().contains("pinned guest SSH host"));
-    assert!(peer_clients_with_host_observer(&context, &trust, || {
-        Err(eyre!("public host identity unavailable"))
-    })
-    .is_err());
+    assert!(
+        peer_clients_with_host_observer(&context, &trust, || {
+            Err(eyre!("public host identity unavailable"))
+        })
+        .is_err()
+    );
     let mut malformed = trust;
     malformed.peers.pop();
-    assert!(peer_clients_with_host_observer(&context, &malformed, || {
-        panic!("invalid routing must fail before host observation")
-    })
-    .is_err());
+    assert!(
+        peer_clients_with_host_observer(&context, &malformed, || {
+            panic!("invalid routing must fail before host observation")
+        })
+        .is_err()
+    );
 }
 
 #[test]
