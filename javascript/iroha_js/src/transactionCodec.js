@@ -10,13 +10,13 @@ import {
   UTF8_ENCODING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3";
-import { AccountAddress } from "./address.js";
+import { AccountAddress as DefaultAccountAddress } from "./address.js";
 import { blake2b256 } from "./blake2b.js";
-import { verifyEd25519Strict as verifyEd25519 } from "./ed25519Strict.js";
+import { assertValidEd25519PublicKey, verifyEd25519Strict as verifyEd25519 } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import {
-  encodeAccountIdNoritoValue,
+  encodeAccountIdNoritoValue as defaultEncodeAccountIdNoritoValue,
   noritoDecodeInstructionBoxArchive,
   noritoEncodeInstructionBoxArchive,
 } from "./norito.js";
@@ -256,6 +256,9 @@ class BrowserTransactionCodecError extends TypeError {
   }
 }
 
+/** @internal Capture admitted account dependencies without changing the default native owner. */
+export function _createTransactionCodecWithAccounts(AccountAddress = DefaultAccountAddress, encodeAccountIdNoritoValue = defaultEncodeAccountIdNoritoValue) {
+
 class Reader {
   constructor(bytes, context, compactLengths = true) {
     this.bytes = bytes;
@@ -335,6 +338,7 @@ class Reader {
     }
   }
 }
+
 
 function fail(code, message) {
   throw new BrowserTransactionCodecError(code, message);
@@ -1682,7 +1686,7 @@ function validateAccountArchive(payload, context) {
   }
   const publicKey = controller.subarray(1);
   try {
-    AccountAddress.fromAccount({ algorithm: ED25519_ALGORITHM, publicKey });
+    assertValidEd25519PublicKey(publicKey);
   } catch (error) {
     fail(INVALID_PUBLIC_KEY, `${context} contains an invalid Ed25519 key: ${error.message}`);
   }
@@ -2370,7 +2374,7 @@ function validateTransactionPayloadEnvelope(
  *   metadataArchive: Buffer,
  * }}
  */
-export function inspectCanonicalTransactionPayloadBindings(
+function inspectCanonicalTransactionPayloadBindings(
   payloadBytes,
   expectedAuthority,
 
@@ -2390,7 +2394,7 @@ export function inspectCanonicalTransactionPayloadBindings(
  * @internal Multisig and contract-call drafts retain the ordinary payload bound;
  * their complete canonical fields remain bound to the caller's explicit expectation.
  */
-export function _inspectOrdinaryCanonicalTransactionPayloadBindings(
+function _inspectOrdinaryCanonicalTransactionPayloadBindings(
   payloadBytes,
   expectedAuthority,
 
@@ -2486,7 +2490,7 @@ function inspectTransactionPayloadBindings(
  * }} constraints
  * @returns {object}
  */
-export function decodeCanonicalVerifyingKeyTransactionPayload(
+function decodeCanonicalVerifyingKeyTransactionPayload(
   payloadBytes,
   constraints,
 ) {
@@ -2696,7 +2700,7 @@ function transactionHashFromPayload(payload) {
  * @param {object} input
  * @returns {Buffer}
  */
-export function buildBrowserTransferPayload(input) {
+function buildBrowserTransferPayload(input) {
   const normalized = normalizeTransferInput(input);
   const payload = encodeTransferPayload(normalized);
   validateTransactionPayload(
@@ -2716,7 +2720,7 @@ export function buildBrowserTransferPayload(input) {
  * @param {object} input
  * @returns {Buffer}
  */
-export function buildBrowserInstructionTransactionPayload(input) {
+function buildBrowserInstructionTransactionPayload(input) {
   const normalized = normalizeInstructionTransactionInput(input);
   const payload = encodeInstructionTransactionPayload(normalized);
   validateInstructionTransactionPayload(
@@ -2737,7 +2741,7 @@ export function buildBrowserInstructionTransactionPayload(input) {
  * @param {"register" | "update"} operation
  * @returns {Buffer}
  */
-export function buildBrowserVerifyingKeyTransactionPayload(input, operation) {
+function buildBrowserVerifyingKeyTransactionPayload(input, operation) {
   const normalized = normalizeInstructionTransactionInput(input);
   if (normalized.instructions.length !== 1) {
     fail(
@@ -2762,7 +2766,7 @@ export function buildBrowserVerifyingKeyTransactionPayload(input, operation) {
  * @param {object} input
  * @returns {Buffer}
  */
-export function buildBrowserExecutableBatchPayload(input) {
+function buildBrowserExecutableBatchPayload(input) {
   const normalized = normalizeExecutableBatchTransactionInput(input);
   const payload = encodeExecutableBatchTransactionPayload(normalized);
   validateInstructionTransactionPayload(
@@ -2779,7 +2783,7 @@ export function buildBrowserExecutableBatchPayload(input) {
  * @param {ArrayBufferView | ArrayBuffer | Buffer} payloadBytes
  * @returns {string}
  */
-export function browserTransactionPayloadHashHex(payloadBytes, networkPrefix) {
+function browserTransactionPayloadHashHex(payloadBytes, networkPrefix) {
   const payload = bytes(payloadBytes, "payloadBytes", {
     maxBytes: MAX_EXECUTION_PAYLOAD_BYTES,
   });
@@ -2799,7 +2803,7 @@ export function browserTransactionPayloadHashHex(payloadBytes, networkPrefix) {
  * @param {{networkId?: import("./networkId.js").NetworkId | null, authority?: string | null, signingPublicKey?: ArrayBufferView | ArrayBuffer | Buffer | string | null}} constraints
  * @returns {{networkId: import("./networkId.js").NetworkId, payloadBytes: Buffer, payloadHashHex: string, authority: string, signingPublicKey: Buffer, signatureAlgorithm: ED25519_ALGORITHM}}
  */
-export function validateBrowserTransferSignable(signable, constraints = {}) {
+function validateBrowserTransferSignable(signable, constraints = {}) {
   return validateBrowserTransactionSignable(
     signable,
     constraints,
@@ -2919,7 +2923,7 @@ function validateBrowserTransactionSignable(
 }
 
 /** Snapshot and validate a smart-contract deployment transaction signable. */
-export function validateBrowserInstructionTransactionSignable(
+function validateBrowserInstructionTransactionSignable(
   signable,
   constraints = {},
 ) {
@@ -2938,7 +2942,7 @@ export function validateBrowserInstructionTransactionSignable(
  * @param {ArrayBufferView | ArrayBuffer | Buffer | string} signingPublicKey
  * @returns {{signedTransaction: Buffer, hash: Buffer, hashHex: string}}
  */
-export function finalizeBrowserSignedTransaction(
+function finalizeBrowserSignedTransaction(
   signable,
   signature,
   signingPublicKey,
@@ -3032,7 +3036,7 @@ function finalizeBrowserTransaction(
 }
 
 /** Verify and finalize an externally signed deployment-instruction transaction. */
-export function finalizeBrowserInstructionTransaction(
+function finalizeBrowserInstructionTransaction(
   signable,
   signature,
   signingPublicKey,
@@ -3046,7 +3050,7 @@ export function finalizeBrowserInstructionTransaction(
 }
 
 /** Validate an externally signed mixed executable-batch payload. */
-export function validateBrowserExecutableBatchSignable(
+function validateBrowserExecutableBatchSignable(
   signable,
   constraints = {},
 ) {
@@ -3054,7 +3058,7 @@ export function validateBrowserExecutableBatchSignable(
 }
 
 /** Verify and finalize an externally signed mixed executable-batch payload. */
-export function finalizeBrowserExecutableBatchTransaction(
+function finalizeBrowserExecutableBatchTransaction(
   signable,
   signature,
   signingPublicKey,
@@ -3112,14 +3116,14 @@ function signedTransactionPayload(signedTransaction) {
 }
 
 /** @internal Exact Transfer::Asset hash for the transfer-only Nexus contract. */
-export function _browserSignedTransferTransactionHashHex(signedTransaction, networkPrefix) {
+function _browserSignedTransferTransactionHashHex(signedTransaction, networkPrefix) {
   const payload = signedTransactionPayload(signedTransaction);
   validateTransactionPayload(payload, null, null, networkPrefix);
   return transactionHashFromPayload(payload).toString(HEX_ENCODING);
 }
 
 /** Compute the pipeline hash after validating the complete supported transaction. */
-export function browserSignedTransactionHashHex(signedTransaction, networkPrefix) {
+function browserSignedTransactionHashHex(signedTransaction, networkPrefix) {
   const payload = signedTransactionPayload(signedTransaction);
   let transferError;
   try {
@@ -3147,7 +3151,7 @@ export function browserSignedTransactionHashHex(signedTransaction, networkPrefix
 }
 
 /** Browser-safe codec implementing the Nexus transaction-codec contract. */
-export const browserTransactionCodec = /* @__PURE__ */ Object.freeze({
+const browserTransactionCodec = /* @__PURE__ */ Object.freeze({
   buildTransferPayload: buildBrowserTransferPayload,
   buildInstructionPayload: buildBrowserInstructionTransactionPayload,
   buildExecutableBatchPayload: buildBrowserExecutableBatchPayload,
@@ -3160,5 +3164,30 @@ export const browserTransactionCodec = /* @__PURE__ */ Object.freeze({
   validateInstructionSignable: validateBrowserInstructionTransactionSignable,
   validateExecutableBatchSignable: validateBrowserExecutableBatchSignable,
 });
+
+
+
+return Object.freeze({inspectCanonicalTransactionPayloadBindings, _inspectOrdinaryCanonicalTransactionPayloadBindings, decodeCanonicalVerifyingKeyTransactionPayload, buildBrowserTransferPayload, buildBrowserInstructionTransactionPayload, buildBrowserVerifyingKeyTransactionPayload, buildBrowserExecutableBatchPayload, browserTransactionPayloadHashHex, validateBrowserTransferSignable, validateBrowserInstructionTransactionSignable, finalizeBrowserSignedTransaction, finalizeBrowserInstructionTransaction, validateBrowserExecutableBatchSignable, finalizeBrowserExecutableBatchTransaction, _browserSignedTransferTransactionHashHex, browserSignedTransactionHashHex, browserTransactionCodec});
+}
+
+export const {
+  inspectCanonicalTransactionPayloadBindings,
+  _inspectOrdinaryCanonicalTransactionPayloadBindings,
+  decodeCanonicalVerifyingKeyTransactionPayload,
+  buildBrowserTransferPayload,
+  buildBrowserInstructionTransactionPayload,
+  buildBrowserVerifyingKeyTransactionPayload,
+  buildBrowserExecutableBatchPayload,
+  browserTransactionPayloadHashHex,
+  validateBrowserTransferSignable,
+  validateBrowserInstructionTransactionSignable,
+  finalizeBrowserSignedTransaction,
+  finalizeBrowserInstructionTransaction,
+  validateBrowserExecutableBatchSignable,
+  finalizeBrowserExecutableBatchTransaction,
+  _browserSignedTransferTransactionHashHex,
+  browserSignedTransactionHashHex,
+  browserTransactionCodec
+} = /* @__PURE__ */ _createTransactionCodecWithAccounts();
 
 export { BrowserTransactionCodecError };

@@ -5134,6 +5134,347 @@
         ],
         "type": "object"
       },
+      "BrowserAccountsCodecRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "account_id": {
+                  "anyOf": [
+                    {
+                      "maxLength": 8192,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "public_key_hex": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "network_id",
+          "network_prefix",
+          "accounts"
+        ],
+        "type": "object"
+      },
+      "BrowserAccountsCodecResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/BrowserCodecAccountV1"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema": {
+            "const": "iroha.browser_accounts_codec.v1"
+          }
+        },
+        "required": [
+          "schema",
+          "network_id",
+          "network_prefix",
+          "accounts"
+        ],
+        "type": "object"
+      },
+      "BrowserCodecAccountInputV1": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "public_key_hex": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "public_key_hex"
+        ],
+        "type": "object"
+      },
+      "BrowserCodecAccountV1": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "maxLength": 8192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canonical_hex": {
+            "maxLength": 16386,
+            "pattern": "^0x(?:[0-9a-f]{2})+$",
+            "type": "string"
+          },
+          "public_key_hex": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "account_id",
+          "public_key_hex",
+          "canonical_hex"
+        ],
+        "type": "object"
+      },
+      "BrowserInstructionsCodecRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "instructions": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "network_id",
+          "network_prefix",
+          "instructions"
+        ],
+        "type": "object"
+      },
+      "BrowserInstructionsCodecResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "instruction_frames_b64": {
+            "items": {
+              "contentEncoding": "base64",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema": {
+            "const": "iroha.browser_instructions_codec.v1"
+          }
+        },
+        "required": [
+          "schema",
+          "network_id",
+          "network_prefix",
+          "instruction_frames_b64"
+        ],
+        "type": "object"
+      },
+      "BrowserTransferCodecRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "authority": {
+            "$ref": "#/components/schemas/BrowserCodecAccountInputV1"
+          },
+          "creation_time_ms": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/BrowserCodecAccountInputV1"
+          },
+          "fee_payment": {
+            "$ref": "#/components/schemas/FeePaymentIntent"
+          },
+          "metadata": {
+            "description": "Native Metadata with signature-bound integer-only JSON values; retired fee fields are rejected.",
+            "maxProperties": 64,
+            "type": "object"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nonce": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "quantity": {
+            "maxLength": 156,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_asset_holding_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sponsor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserCodecAccountInputV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttl_ms": {
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "network_id",
+          "network_prefix",
+          "authority",
+          "destination",
+          "source_asset_holding_id",
+          "sponsor",
+          "quantity",
+          "fee_payment",
+          "metadata",
+          "creation_time_ms",
+          "ttl_ms",
+          "nonce"
+        ],
+        "type": "object"
+      },
+      "BrowserTransferCodecResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "authority": {
+            "$ref": "#/components/schemas/BrowserCodecAccountV1"
+          },
+          "destination": {
+            "$ref": "#/components/schemas/BrowserCodecAccountV1"
+          },
+          "network_id": {
+            "description": "Exact genesis-derived checksummed NetworkId hash literal.",
+            "type": "string"
+          },
+          "network_prefix": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload_b64": {
+            "contentEncoding": "base64",
+            "maxLength": 1398104,
+            "type": "string"
+          },
+          "payload_hash_hex": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "schema": {
+            "const": "iroha.browser_transfer_codec.v1"
+          },
+          "sponsor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserCodecAccountV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "submitted": {
+            "const": false
+          }
+        },
+        "required": [
+          "schema",
+          "submitted",
+          "network_id",
+          "network_prefix",
+          "authority",
+          "destination",
+          "sponsor",
+          "payload_b64",
+          "payload_hash_hex"
+        ],
+        "type": "object"
+      },
       "CanonicalAccountAliasLiteral": {
         "description": "Canonical account alias in `label@dataspace` or `label@domain.dataspace` form. Runtime admission also verifies exact UTS-46/NFC canonicalization.",
         "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?$",
@@ -58708,6 +59049,222 @@
           "stableRouteId": "bridge.finality_proof.read"
         },
         "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/codec/accounts": {
+      "post": {
+        "description": "Admit 1..16 single Ed25519 accounts using the native address owner. Returns exact canonical account/controller records for the node network. No ledger state is read or mutated.",
+        "operationId": "admitBrowserAccountsV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserAccountsCodecRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserAccountsCodecResponseV1"
+                }
+              }
+            },
+            "description": "Native codec result; no signature or submission."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed or unknown query field."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Required API authentication is absent or invalid."
+          },
+          "413": {
+            "description": "Request exceeds 65536 bytes."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finality query admission or rate budget is exhausted."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "admitBrowserAccountsV1",
+        "tags": [
+          "Browser codec"
+        ],
+        "x-iroha-tool-effect": "read-only"
+      }
+    },
+    "/v1/codec/instructions": {
+      "post": {
+        "description": "Encode 1..16 current native instruction JSON objects. Request and aggregate output frames are bounded to one MiB. The operation does not sign, submit, read or mutate ledger state. Browser callers must independently verify operation intent before signing any transaction carrying these frames.",
+        "operationId": "encodeBrowserInstructionsV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserInstructionsCodecRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserInstructionsCodecResponseV1"
+                }
+              }
+            },
+            "description": "Native instruction frames; no signature or submission."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed or unknown query field."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Required API authentication is absent or invalid."
+          },
+          "413": {
+            "description": "Request exceeds one MiB."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finality query admission or rate budget is exhausted."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "encodeBrowserInstructionsV1",
+        "tags": [
+          "Browser codec"
+        ],
+        "x-iroha-tool-effect": "read-only"
+      }
+    },
+    "/v1/codec/transfer": {
+      "post": {
+        "description": "Encode one fixed transparent Ed25519 typed-fee transfer. Authority, destination and optional fee sponsor account keys, exact account literals, node network, fee limits, metadata, time, lifetime and nonce are pinned by the request. Returns unsigned native bytes only; the browser independently reproduces the complete payload before any local signature. No ledger state is read or mutated.",
+        "operationId": "prepareBrowserTransferV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserTransferCodecRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserTransferCodecResponseV1"
+                }
+              }
+            },
+            "description": "Native codec result; no signature or submission."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed or unknown query field."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Required API authentication is absent or invalid."
+          },
+          "413": {
+            "description": "Request exceeds 65536 bytes."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Finality query admission or rate budget is exhausted."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "prepareBrowserTransferV1",
+        "tags": [
+          "Browser codec"
+        ],
+        "x-iroha-tool-effect": "read-only"
       }
     },
     "/v1/confidential/assets/{definition_id}/transitions": {

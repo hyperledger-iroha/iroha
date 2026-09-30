@@ -1,4 +1,5 @@
 import { Buffer } from "buffer";
+import { _assertAdmittedBrowserAccountNetwork } from "./browserAdmittedAccount.js";
 import {
   canonicalAuthAccountHeaderValue,
   requireCanonicalAuthAccount,
@@ -118,6 +119,7 @@ export function buildCanonicalRequestHeaders({
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
+  _assertAdmittedBrowserAccountNetwork(accountId, networkId);
   const checkedAccount = requireCanonicalAuthAccount(
     accountId,
     "accountId",
@@ -303,6 +305,7 @@ export async function buildCanonicalJsonRequest({
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
+  _assertAdmittedBrowserAccountNetwork(accountId, networkId);
   const checkedAccount = requireCanonicalAuthAccount(
     accountId,
     "accountId",

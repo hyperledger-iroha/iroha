@@ -1559,6 +1559,42 @@ pub mod core {
     )
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
+    /// Admit bounded native accounts without reading or mutating ledger state.
+    pub const BROWSER_ACCOUNTS_CODEC: RouteDescriptor = RouteDescriptor::new(
+        "codec.accounts",
+        HttpMethod::Post,
+        "/v1/codec/accounts",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
+    /// Encode a bounded native instruction batch without ledger mutation.
+    pub const BROWSER_INSTRUCTIONS_CODEC: RouteDescriptor = RouteDescriptor::new(
+        "codec.instructions",
+        HttpMethod::Post,
+        "/v1/codec/instructions",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
+    /// Encode one fixed transfer for browser-local signing without ledger mutation.
+    pub const BROWSER_TRANSFER_CODEC: RouteDescriptor = RouteDescriptor::new(
+        "codec.transfer",
+        HttpMethod::Post,
+        "/v1/codec/transfer",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
     /// Prepare exact staking monetary inputs without submitting a transaction.
     pub const NEXUS_STAKING_PREPARATION_POST: RouteDescriptor = RouteDescriptor::new(
         "nexus.staking.prepare",
@@ -1838,6 +1874,9 @@ pub mod core {
         CONFIGURATION_GET,
         NEXUS_LIFECYCLE_GET,
         NEXUS_VALIDATOR_COMMITTEE_GET,
+        BROWSER_ACCOUNTS_CODEC,
+        BROWSER_INSTRUCTIONS_CODEC,
+        BROWSER_TRANSFER_CODEC,
         NEXUS_STAKING_PREPARATION_POST,
         LEDGER_HEADERS,
         LEDGER_STATE_ROOT,

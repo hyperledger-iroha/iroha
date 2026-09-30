@@ -1,4 +1,5 @@
 import { Buffer } from "buffer";
+import { _admittedBrowserAccountInfo } from "./browserAdmittedAccount.js";
 
 import { parseCanonicalI105AccountLiteral } from "./address.js";
 import { CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 } from "./canonicalLimits.js";
@@ -35,6 +36,7 @@ function isCanonicalAccountAlias(value) {
 
 /** Validate the exact account identity carried by canonical request auth. */
 export function requireCanonicalAuthAccount(value, context) {
+  if (_admittedBrowserAccountInfo(value)) return value;
   if (typeof value !== "string" || value.length === 0 || value.trim() !== value) {
     throw new TypeError(
       `${context} must be an exact canonical I105 account or ASCII account alias`,
@@ -61,6 +63,8 @@ export function requireCanonicalAuthAccount(value, context) {
 
 /** Render the account header after {@link requireCanonicalAuthAccount}. */
 export function canonicalAuthAccountHeaderValue(accountId) {
+  const admitted = _admittedBrowserAccountInfo(accountId);
+  if (admitted) return admitted.canonicalHex;
   return isCanonicalAccountAlias(accountId)
     ? accountId
     : parseCanonicalI105AccountLiteral(accountId).canonicalHex;

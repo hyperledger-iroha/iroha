@@ -98,3 +98,6 @@ export {
 export { Kagemusha } from "./kagemusha.js";
 
 export { buildCanonicalMultisigContractCall } from "./index.js";
+
+export { AdmittedBrowserAccount, PreparedBrowserTransfer, ToriiBrowserCodec } from "./browser-codec.js";
+export type { NativeBrowserTransferInput } from "./browser-codec.js";

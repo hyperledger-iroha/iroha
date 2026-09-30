@@ -2361,7 +2361,7 @@ export class ToriiBrowserClient {
       rejectType(`${method} ${path} ${TEXT_REQUIRES_TORII_BROWSER_CLIENT_OPTIONS_NETWORK_ID}`);
     }
     const signed = await buildCanonicalJsonRequest({
-      accountId: requireNonEmptyString(opts.authAccountId, `${method} ${path} options.authAccountId`),
+      accountId: requireCanonicalAuthAccount(opts.authAccountId, `${method} ${path} options.authAccountId`),
       networkId: this.#networkId,
       method,
       path,
@@ -2383,7 +2383,7 @@ export class ToriiBrowserClient {
 
   _canonicalQueryJson(path, options, body) {
     const opts = requireSupportedOptions(options, `${path} query options`, TRANSACTION_QUERY_OPTION_KEYS);
-    const accountId = ensureCanonicalAccountId(opts.authAccountId, `${path} query options.authAccountId`);
+    const accountId = requireCanonicalAuthAccount(opts.authAccountId, `${path} query options.authAccountId`);
     if (accountId !== opts.authAccountId) {
       rejectType(`${path} query authAccountId${TEXT_MUST_BE_AN}exact canonical I105 account id`);
     }

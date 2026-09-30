@@ -123,8 +123,10 @@ The registry tarball intentionally contains no platform-specific `.node`
 binary, Cargo workspace, install hook, or implicit downloader. Consequently,
 `npm run build:native` is a source-checkout command, not a supported operation
 inside a clean registry installation. Canonical account admission and instruction
-frame/archive APIs require the native Rust codec in Node.js and are unavailable
-in browsers. Browser HTTP clients, local cryptography, and portable data helpers
+frame/archive APIs require the native Rust codec in Node.js. Browser wallets
+admit account identities asynchronously through the native Torii codec and
+independently verify fixed transfer drafts before local signing. Browser HTTP
+clients, local cryptography, and portable data helpers
 remain available where they do not require native account or instruction admission.
 Node applications that use native APIs must
 provide a separately built and checksum-verified host through
@@ -500,6 +502,54 @@ from the selected deployment alongside its exact `NetworkId`; there is no
 implicit network default. Decoders take `(bytes, networkPrefix, options)`.
 
 ### External transaction signing
+
+Browser wallets use the asynchronous native Torii account and transfer codecs.
+`/v1/codec/accounts` admits at most 16 exact native account identities, including
+multisig accounts, against the
+node's genesis identity and address prefix. `/v1/codec/transfer` returns one
+unsigned transparent transfer with authority or typed sponsor fee payment. Both endpoints are stateless,
+accept at most 64 KiB of JSON, and never receive private keys or signatures.
+The SDK independently encodes the complete caller-pinned transfer and compares
+its bytes and hash with the native response before invoking a local signer.
+
+```js
+import { NetworkId, ToriiBrowserClient } from "@iroha/iroha-js/browser";
+import { ToriiBrowserCodec } from "@iroha/iroha-js/browser-codec";
+
+const networkId = NetworkId.parse(pinnedGenesisNetworkId);
+const codec = new ToriiBrowserCodec(toriiUrl);
+const [authority, destination] = await codec.admitAccounts({
+  networkId, networkPrefix: 753,
+  accounts: [{ publicKeyHex: walletPublicKeyHex }, { accountId: recipientI105 }],
+});
+const prepared = await codec.prepareTransfer({
+  networkId, networkPrefix: 753,
+  authority: authority.accountId, authorityPublicKeyHex: authority.publicKeyHex,
+  destinationAccountId: destination.accountId,
+  destinationPublicKeyHex: destination.publicKeyHex,
+  sourceAssetHoldingId: `${assetDefinitionId}#${authority.accountId}`,
+  quantity: "1.25", feePayment: { payer: "authority", chargeLimits: [] },
+  creationTimeMs: Date.now(), ttlMs: 60_000, nonce: 42,
+});
+const signed = await prepared.sign((payloadHash) => wallet.signEd25519(payloadHash));
+const torii = new ToriiBrowserClient(toriiUrl, { networkId, networkPrefix: 753 });
+await torii.submitTransaction(signed.signedTransaction);
+```
+
+`AdmittedBrowserAccount` also works as `accountId` in
+`buildCanonicalJsonRequest` and `ToriiBrowserClient`'s `canonicalRequestAuth`.
+The SDK rejects using that identity to sign for another genesis. Its account
+bytes and controller key are immutable, and every exposed signing buffer is a
+copy. Await native admission when working with browser account literals;
+synchronous `AccountAddress` operations still require the verified native host.
+Single-key Ed25519 admissions expose their controller key; other native controllers
+return `null` for `publicKeyHex`. Native admission is the identity trust boundary.
+
+`codec.encodeInstructions({ networkId, networkPrefix, instructions })` encodes up to
+16 strict native instruction JSON values through `/v1/codec/instructions`, with
+a 1 MiB bound. Its returned frames pass canonical schema and checksum checks.
+Applications must independently bind instruction semantics to the approved
+operation before signing; receiving a valid native frame does not approve it.
 
 Use `@iroha/iroha-js/transaction-codec` in a Node runtime with the verified
 native account owner to build and finalize canonical transparent transfers.

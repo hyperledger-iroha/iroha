@@ -139,6 +139,11 @@
       "types": "./game.d.ts",
       "browser": "./dist/game.js",
       "import": "./dist/game.js"
+    },
+    "./browser-codec": {
+      "types": "./browser-codec.d.ts",
+      "browser": "./dist/browserCodec.js",
+      "import": "./dist/browserCodec.js"
     }
   },
   "typesVersions": {
@@ -223,6 +228,9 @@
       ],
       "game": [
         "./game.d.ts"
+      ],
+      "browser-codec": [
+        "./browser-codec.d.ts"
       ]
     }
   },
@@ -308,7 +316,8 @@
     "classed-race.d.ts",
     "game.d.ts",
     "game-resources.d.ts",
-    "nft.d.ts"
+    "nft.d.ts",
+    "browser-codec.d.ts"
   ],
   "browser": {
     "./dist/authenticatedBlockProofs.js": "./dist/authenticatedBlockProofs.browser.js",

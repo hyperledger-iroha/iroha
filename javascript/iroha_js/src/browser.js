@@ -128,3 +128,5 @@ export {
 } from "./normalizers.js";
 
 export { buildCanonicalMultisigContractCall } from "./multisigContractCall.js";
+
+export { AdmittedBrowserAccount, PreparedBrowserTransfer, ToriiBrowserCodec } from "./browserCodec.js";

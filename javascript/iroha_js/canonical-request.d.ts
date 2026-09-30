@@ -1,3 +1,4 @@
+import type { AdmittedBrowserAccount } from "./browser-codec.js";
 import type { Buffer } from "buffer";
 
 /** Exact immutable genesis-header hash used as the canonical request domain. */
@@ -49,7 +50,7 @@ export interface CanonicalRequestSignatureMessageInput
 export interface CanonicalRequestHeadersInput
   extends CanonicalRequestMessageInput {
   /** Exact canonical I105 account or structurally bounded ASCII alias header. */
-  accountId: string;
+  accountId: string | AdmittedBrowserAccount;
   /** Exact genesis-derived network domain for every authenticated route. */
   networkId: NetworkId;
   /** Caller query prepared with WHATWG URL wire encoding before signing. */
@@ -89,7 +90,7 @@ export type CanonicalJsonRequestSignature =
 
 export interface CanonicalJsonRequestInput {
   /** Exact canonical I105 account or structurally bounded ASCII alias header. */
-  accountId: string;
+  accountId: string | AdmittedBrowserAccount;
   /** Exact genesis-derived network domain for the signed request. */
   networkId: NetworkId;
   method?: string;

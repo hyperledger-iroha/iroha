@@ -624,3 +624,5 @@ export {
 export { buildCanonicalMultisigContractCall } from "./multisigContractCall.js";
 
 export { ConfidentialProver, ConfidentialProverError, computeConfidentialRoot, defaultConfidentialDiversifier, confidentialChangeToInput } from "./confidentialProofBuilders.js";
+
+export { AdmittedBrowserAccount, PreparedBrowserTransfer, ToriiBrowserCodec } from "./browserCodec.js";

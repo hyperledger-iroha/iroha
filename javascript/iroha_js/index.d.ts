@@ -1,3 +1,4 @@
+import type { AdmittedBrowserAccount } from "./browser-codec.js";
 import type { Buffer } from "buffer";
 import type { BrowserFeePayment } from "./transaction-codec.js";
 import type { Kagemusha } from "./kagemusha.js";
@@ -9728,7 +9729,7 @@ export type CanonicalJsonRequestSignature =
 /** Browser-keystore identity used for optional canonical Torii reads. */
 export interface ToriiBrowserCanonicalRequestAuth {
   /** Exact canonical I105 account or canonical ASCII account alias. */
-  readonly accountId: string;
+  readonly accountId: string | AdmittedBrowserAccount;
   /** Sign one freshly constructed exact-network canonical request message. */
   readonly sign: (
     input: CanonicalJsonRequestSignerInput,
@@ -9747,7 +9748,7 @@ export interface ToriiBrowserContractDeploymentStateOptions
 
 export interface ToriiBrowserCanonicalRequestOptions
   extends ToriiBrowserRequestOptions {
-  authAccountId: string;
+  authAccountId: string | AdmittedBrowserAccount;
   sign: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
@@ -13591,3 +13592,6 @@ export function defaultConfidentialDiversifier(): Buffer;
  * Does not consume the opening or authenticate membership. Private strings remain caller-owned.
  */
 export function confidentialChangeToInput(change: ConfidentialUnshieldProofOutputV3, leafIndex: number): ConfidentialTransferProofInputV2;
+
+export { AdmittedBrowserAccount, PreparedBrowserTransfer, ToriiBrowserCodec } from "./browser-codec.js";
+export type { NativeBrowserTransferInput } from "./browser-codec.js";

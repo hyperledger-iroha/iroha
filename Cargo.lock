@@ -5771,6 +5771,7 @@ dependencies = [
  "iroha_data_model",
  "iroha_executor_data_model",
  "iroha_futures",
+ "iroha_js_codec",
  "iroha_logger",
  "iroha_model_base",
  "iroha_p2p",
