@@ -1317,6 +1317,8 @@ async fn spawn_provider_broker(
         .ok_or_else(|| eyre!("stock broker stdin handoff absent"))?;
     stdin.write_all(credentials).await?;
     stdin.shutdown().await?;
+    // Unix pipe shutdown does not close the writer; the broker requires EOF before Ready.
+    drop(stdin);
     let mut stdout = child
         .stdout
         .take()
