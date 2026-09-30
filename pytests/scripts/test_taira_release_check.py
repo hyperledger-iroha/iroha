@@ -28,8 +28,8 @@ EXPECTED_BEACON_NETWORK_TEST = (
     'production_beacon_bootstrap::four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse'
 )
 PLATFORM_REGRESSION_COUNT = 1 if sys.platform == "linux" else 0
-EXPECTED_BASIC_REGRESSION_COUNT = 1518 + PLATFORM_REGRESSION_COUNT
-EXPECTED_REGRESSION_COUNT = 1551 + PLATFORM_REGRESSION_COUNT
+EXPECTED_BASIC_REGRESSION_COUNT = 1519 + PLATFORM_REGRESSION_COUNT
+EXPECTED_REGRESSION_COUNT = 1552 + PLATFORM_REGRESSION_COUNT
 
 REWARD_ACCOUNTING_SOURCE_TESTS = {
     'domain.rs': ('smartcontracts::isi::domain::tests::', (
@@ -568,6 +568,7 @@ class BeaconGateTests(unittest.TestCase):
             "production_beacon_bootstrap::production_beacon_records_are_initialized_offline_before_flag_free_launches",
             "production_beacon_bootstrap::production_beacon_initialization_receipts_require_exact_native_binding",
             "production_beacon_bootstrap::production_beacon_offline_children_enforce_output_exit_and_deadline_bounds",
+            "production_beacon_bootstrap::production_beacon_offline_actions_each_receive_their_own_finite_budget",
             "production_beacon_bootstrap::production_beacon_stock_config_preserves_providers_and_configures_seed_custody",
         )
         seam = "taira_runtime_signer::tests::disposable_broker_composes_exact_soracloud_and_threshold_catalogs"

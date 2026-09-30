@@ -640,7 +640,13 @@ fn reconcile_initialization_receipts(
     Ok(())
 }
 
-async fn run_record_initialization(mut command: Command, deadline: Instant) -> Result<Vec<u8>> {
+async fn run_record_initialization(
+    mut command: Command,
+    action_budget: Duration,
+) -> Result<Vec<u8>> {
+    // Each independent one-shot validates the complete genesis. Earlier peers' successful
+    // initialization/check actions must not consume this child's finite execution budget.
+    let deadline = Instant::now() + action_budget;
     let mut child = command.spawn()?;
     let stdout = child
         .stdout
@@ -668,7 +674,7 @@ async fn run_record_initialization(mut command: Command, deadline: Instant) -> R
 async fn initialize_consensus_records(
     prepared: &prepare::Prepared,
     daemon: &Path,
-    deadline: Instant,
+    action_budget: Duration,
 ) -> Result<()> {
     let directory = &prepared.directory;
     let manifest = iroha_genesis::RawGenesisTransaction::from_path(
@@ -718,7 +724,7 @@ async fn initialize_consensus_records(
                 &directory.join(format!("peer{peer}-records-{action}-stderr.log")),
                 &[],
             )?));
-            let bytes = run_record_initialization(child, deadline).await?;
+            let bytes = run_record_initialization(child, action_budget).await?;
             private_file(
                 &directory.join(format!("peer{peer}-records-{action}.json")),
                 &bytes,
@@ -885,7 +891,7 @@ async fn production_beacon_offline_children_enforce_output_exit_and_deadline_bou
     let receipt = json::to_json(&expected)?;
     let mut bounded = command(Path::new("/usr/bin/printf"), directory.path());
     bounded.arg("%s\n").arg(&receipt);
-    let bytes = run_record_initialization(bounded, Instant::now() + Duration::from_secs(5)).await?;
+    let bytes = run_record_initialization(bounded, Duration::from_secs(5)).await?;
     assert_eq!(bytes, format!("{receipt}\n").as_bytes());
     assert_eq!(initialization_receipt(&bytes, &expected)?, expected);
     let mut contaminated = command(Path::new("/usr/bin/printf"), directory.path());
@@ -893,8 +899,7 @@ async fn production_beacon_offline_children_enforce_output_exit_and_deadline_bou
         .arg("%s\n%s\n")
         .arg("Using 16 cores")
         .arg(&receipt);
-    let bytes =
-        run_record_initialization(contaminated, Instant::now() + Duration::from_secs(5)).await?;
+    let bytes = run_record_initialization(contaminated, Duration::from_secs(5)).await?;
     assert_eq!(bytes, format!("Using 16 cores\n{receipt}\n").as_bytes());
     assert!(
         initialization_receipt(&bytes, &expected).is_err(),
@@ -905,14 +910,14 @@ async fn production_beacon_offline_children_enforce_output_exit_and_deadline_bou
         .arg("%s")
         .arg("x".repeat(RECORD_INITIALIZATION_RECEIPT_LIMIT + 1));
     assert!(
-        run_record_initialization(oversized, Instant::now() + Duration::from_secs(5))
+        run_record_initialization(oversized, Duration::from_secs(5))
             .await
             .is_err()
     );
     assert!(
         run_record_initialization(
             command(Path::new("/usr/bin/false"), directory.path()),
-            Instant::now() + Duration::from_secs(5)
+            Duration::from_secs(5)
         )
         .await
         .is_err()
@@ -920,9 +925,44 @@ async fn production_beacon_offline_children_enforce_output_exit_and_deadline_bou
     let mut late = command(Path::new("/bin/sleep"), directory.path());
     late.arg("1");
     assert!(
-        run_record_initialization(late, Instant::now() + Duration::from_millis(1))
+        run_record_initialization(late, Duration::from_millis(1))
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_beacon_offline_actions_each_receive_their_own_finite_budget() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let action_budget = Duration::from_secs(2);
+    let started = Instant::now();
+    // Eight real, ordered children take longer together than one child's budget, while
+    // each child stays well within it. A shared deadline would refuse the later actions.
+    for action in 0..8 {
+        let expected = format!("action-{action}\n");
+        let mut child = command(Path::new("/bin/sh"), directory.path());
+        child
+            .args([
+                "-c",
+                r#"/bin/sleep 0.4; /usr/bin/printf '%s\n' "$1""#,
+                "offline-record-action",
+            ])
+            .arg(format!("action-{action}"));
+        let bytes = run_record_initialization(child, action_budget).await?;
+        assert_eq!(bytes, expected.as_bytes());
+    }
+    assert!(
+        started.elapsed() > action_budget,
+        "completed earlier actions must not consume the next child's timeout"
+    );
+    let mut late = command(Path::new("/bin/sleep"), directory.path());
+    late.arg("1");
+    assert!(
+        run_record_initialization(late, Duration::from_millis(1))
+            .await
+            .is_err(),
+        "an individual child still has a finite timeout"
     );
     Ok(())
 }
@@ -2332,13 +2372,11 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     drop(table);
     drop(reservations);
     eprintln!(
-        "beacon fixture initializing four records offline: budget={:.3}s",
+        "beacon fixture initializing four records offline: actions=8 per_action_budget={:.3}s",
         PHASE_BUDGET.as_secs_f64()
     );
     let mut brokers = stage_initial_provider_brokers(directory, &broker_binary).await?;
-    if let Err(error) =
-        initialize_consensus_records(&prepared, &daemon, Instant::now() + PHASE_BUDGET).await
-    {
+    if let Err(error) = initialize_consensus_records(&prepared, &daemon, PHASE_BUDGET).await {
         for broker in &mut brokers {
             let _ = broker.stop(Instant::now() + Duration::from_secs(10)).await;
         }
