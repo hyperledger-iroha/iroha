@@ -8,10 +8,11 @@ use iroha_data_model::{
         address::{AccountAddress, ChainDiscriminantGuard},
     },
     asset::id::AssetId,
-    isi::{InstructionBox, Transfer},
+    isi::{CustomInstruction, InstructionBox, Transfer},
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
 use iroha_model_base::metadata::Metadata;
+use iroha_primitives::json::Json;
 use iroha_primitives::numeric::Quantity;
 use std::{num::NonZeroU32, time::Duration};
 
@@ -161,4 +162,94 @@ fn main() {
         .join("../../fixtures/norito_rpc")
         .join(filename);
     std::fs::write(path, fixture).expect("write native golden");
+
+    // Deterministic test key only. Emit the complete native V1 wire for SDK
+    // signature verification and crash/restart journals, never release custody.
+    let signing_key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
+    // An actual browser approval draft exercises the native default lifetime,
+    // exact custom request encoding, and sponsor selection before local signing.
+    let approval_text = format!(
+        "{{\"Approve\":{{\"account\":{},\"instructions_hash\":{}}}}}",
+        norito::json::to_json(
+            &multisig_address
+                .to_i105_for_discriminant(753)
+                .expect("multisig literal")
+        )
+        .expect("literal"),
+        norito::json::to_json(&hex::encode(iroha_crypto::Hash::new([1]).as_ref())).expect("hash")
+    );
+    let approval: Json = approval_text.parse().expect("approval JSON");
+    let approval_fee_text = format!(
+        "{{\"payer\":\"sponsor\",\"value\":{{\"program_id\":{{\"sponsor\":{},\"name\":\"cbsi_web\"}},\"program_revision\":1,\"charge_limits\":[],\"gas_limit\":null}}}}",
+        norito::json::to_json(&destination_id).expect("sponsor")
+    );
+    let mut approval_builder = TransactionBuilder::new(
+        network,
+        AccountId::new(signing_key.public_key().clone()),
+        norito::json::from_str::<FeePaymentIntent>(&approval_fee_text).expect("approval fee"),
+    )
+    .with_instructions([CustomInstruction::new(approval)]);
+    approval_builder.set_creation_time(Duration::from_millis(1_700_000_000_000));
+    let approval_payload = STANDARD.encode(approval_builder.encode_payload());
+    let approval_hash = hex::encode(approval_builder.payload_hash_bytes());
+    let approval_signed = approval_builder.sign(signing_key.private_key());
+    std::fs::write(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/norito_rpc/browser_signed_multisig_approve_v1.json"),
+        format!("{{\"schema\":\"iroha.browser_signed_multisig_approve_fixture.v1\",\"test_only\":true,\"network_id\":{network_text},\"network_prefix\":753,\"creation_time_ms\":1700000000000,\"ttl_ms\":100000,\"approve_payload\":{approval_text},\"fee_payment\":{approval_fee_text},\"payload_b64\":{},\"payload_hash_hex\":{},\"signature_b64\":{},\"signed_wire_b64\":{},\"transaction_hash_hex\":{}}}\n",
+            norito::json::to_json(&approval_payload).expect("payload"),norito::json::to_json(&approval_hash).expect("hash"),
+            norito::json::to_json(&STANDARD.encode(approval_signed.signature().payload().payload())).expect("signature"),
+            norito::json::to_json(&STANDARD.encode(approval_signed.encode_wire_v1().expect("wire"))).expect("wire base64"),
+            norito::json::to_json(&approval_signed.hash_as_entrypoint().to_string()).expect("entrypoint"))).expect("write approval fixture");
+    let payload_hash = hex::encode(builder.payload_hash_bytes());
+    let payload_b64 = STANDARD.encode(builder.encode_payload());
+    let mut retail_builder = builder.clone();
+    let signed = builder.sign(signing_key.private_key());
+    let signed_wire = signed.encode_wire_v1().expect("canonical signed V1 wire");
+    let signed_fixture = format!(
+        "{{\"schema\":\"iroha.browser_signed_transfer_fixture.v1\",\"test_only\":true,\"network_id\":{network_text},\"network_prefix\":753,\"authority\":{},\"authority_public_key_hex\":{},\"creation_time_ms\":1700000000000,\"ttl_ms\":5000,\"nonce\":42,\"payload_b64\":{},\"payload_hash_hex\":{},\"signature_b64\":{},\"signed_wire_b64\":{},\"transaction_hash_hex\":{}}}\n",
+        norito::json::to_json(&authority_id).expect("authority"),
+        norito::json::to_json(&authority_key).expect("public key"),
+        norito::json::to_json(&payload_b64).expect("payload"),
+        norito::json::to_json(&payload_hash).expect("payload hash"),
+        norito::json::to_json(&STANDARD.encode(signed.signature().payload().payload()))
+            .expect("signature"),
+        norito::json::to_json(&STANDARD.encode(signed_wire)).expect("signed wire"),
+        norito::json::to_json(&signed.hash_as_entrypoint().to_string()).expect("entrypoint hash")
+    );
+    let signed_filename = if sponsored {
+        "browser_signed_transfer_sponsor_v1.json"
+    } else {
+        "browser_signed_transfer_v1.json"
+    };
+    std::fs::write(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/norito_rpc")
+            .join(signed_filename),
+        signed_fixture,
+    )
+    .expect("write native signed transfer golden");
+    retail_builder.set_ttl(Duration::from_millis(100_000));
+    let retail_payload = STANDARD.encode(retail_builder.encode_payload());
+    let retail_payload_hash = hex::encode(retail_builder.payload_hash_bytes());
+    let retail_signed = retail_builder.sign(signing_key.private_key());
+    let retail_fixture = format!(
+        "{{\"schema\":\"iroha.browser_signed_retail_transfer_fixture.v1\",\"test_only\":true,\"network_id\":{network_text},\"network_prefix\":753,\"authority\":{},\"authority_public_key_hex\":{},\"creation_time_ms\":1700000000000,\"ttl_ms\":100000,\"nonce\":42,\"payload_b64\":{},\"payload_hash_hex\":{},\"signature_b64\":{},\"signed_wire_b64\":{},\"transaction_hash_hex\":{}}}\n",
+        norito::json::to_json(&authority_id).expect("authority"),
+        norito::json::to_json(&authority_key).expect("key"),
+        norito::json::to_json(&retail_payload).expect("payload"),
+        norito::json::to_json(&retail_payload_hash).expect("hash"),
+        norito::json::to_json(&STANDARD.encode(retail_signed.signature().payload().payload()))
+            .expect("signature"),
+        norito::json::to_json(
+            &STANDARD.encode(retail_signed.encode_wire_v1().expect("retail wire"))
+        )
+        .expect("wire"),
+        norito::json::to_json(&retail_signed.hash_as_entrypoint().to_string())
+            .expect("entrypoint hash")
+    );
+    std::fs::write(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/norito_rpc/browser_signed_retail_transfer_v1.json"),
+        retail_fixture,
+    )
+    .expect("write native retail signed golden");
 }
