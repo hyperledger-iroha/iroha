@@ -545,7 +545,27 @@ mod tests {
             fs::hard_link(&file, &alias).unwrap();
             assert!(require_absolute_direct(&file, false, false).is_err());
             let fifo = root.join("fifo");
-            rustix::fs::mkfifo(&fifo, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
+            #[cfg(target_vendor = "apple")]
+            #[allow(unsafe_code)]
+            // rustix does not expose mkfifoat on Apple; this test owns the path.
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                unsafe extern "C" {
+                    // Apple's SDK declares mode_t as __darwin_mode_t (u16).
+                    fn mkfifo(path: *const std::ffi::c_char, mode: u16) -> std::ffi::c_int;
+                }
+                let fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+                // SAFETY: the NUL-terminated path lives through the call; the exact
+                // Apple POSIX signature creates only this task-owned test FIFO.
+                assert_eq!(unsafe { mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .unwrap();
             assert!(require_absolute_direct(&fifo, false, false).is_err());
             let socket = root.join("socket");
             let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();

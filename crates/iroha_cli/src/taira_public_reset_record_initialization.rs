@@ -185,8 +185,26 @@ fn expected_intent(
 }
 
 fn validate_completed(directory: &Path, intent: &InitializationIntent) -> Result<()> {
+    validate_completed_with_sync(directory, intent, sync_private_regular, sync_directory)
+}
+
+fn validate_completed_with_sync(
+    directory: &Path,
+    intent: &InitializationIntent,
+    sync_file: impl Fn(&Path, &str) -> Result<()>,
+    sync_parent: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let intent_path = directory.join(INTENT_FILE);
+    let completed_path = directory.join(COMPLETED_FILE);
+    let (retained, _) =
+        read_private_json::<InitializationIntent>(&intent_path, "offline safety-record intent")?;
+    if retained != *intent {
+        return Err(eyre!(
+            "offline safety-record intent differs from the current reset state identity"
+        ));
+    }
     let (completed, _) = read_private_json::<CompletedInitialization>(
-        &directory.join(COMPLETED_FILE),
+        &completed_path,
         "offline safety-record completion",
     )?;
     if completed.schema != "iroha.taira.public-reset.sumeragi-initialize-applied.v1"
@@ -196,22 +214,19 @@ fn validate_completed(directory: &Path, intent: &InitializationIntent) -> Result
             "offline safety-record completion belongs to another initialization"
         ));
     }
-    validate_initialization_receipt(intent, &completed.report)
+    validate_initialization_receipt(intent, &completed.report)?;
+    // A retained completion rename may be visible before its directory fsync.
+    // Finish both verified file barriers and the namespace before allowing Start,
+    // including when the live safety record has already progressed.
+    sync_file(&intent_path, "offline safety-record intent")?;
+    sync_file(&completed_path, "offline safety-record completion")?;
+    sync_parent(directory)
 }
 
 /// Validate immutable initialization custody without replaying an assertion or inspecting a live record.
 pub(super) fn verify_completed(admitted: &HostAdmission, validator: &ValidatorV1) -> Result<()> {
     let directory = ensure_host_receipt_dir(admitted)?;
     let expected = expected_intent(admitted, validator)?;
-    let (retained, _) = read_private_json::<InitializationIntent>(
-        &directory.join(INTENT_FILE),
-        "offline safety-record intent",
-    )?;
-    if retained != expected {
-        return Err(eyre!(
-            "offline safety-record intent differs from the current reset state identity"
-        ));
-    }
     validate_completed(&directory, &expected)
 }
 
@@ -395,6 +410,11 @@ mod tests {
             },
         };
         super::super::super::inputs::write_new_private(
+            &directory.path().join(INTENT_FILE),
+            json::to_json(&intent).unwrap().as_bytes(),
+        )
+        .unwrap();
+        super::super::super::inputs::write_new_private(
             &directory.path().join(COMPLETED_FILE),
             json::to_json(&completed).unwrap().as_bytes(),
         )
@@ -412,6 +432,120 @@ mod tests {
                 validate_completed(directory.path(), &changed).is_err(),
                 "case {case}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_initialization_completion_requires_file_and_namespace_durability() {
+        use std::cell::RefCell;
+
+        let parent = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("taira-record-initialization-replay-")
+            .tempdir_in(parent)
+            .unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let intent = intent();
+        let completed = CompletedInitialization {
+            schema: "iroha.taira.public-reset.sumeragi-initialize-applied.v1".into(),
+            intent_sha256: sha256_hex(json::to_json(&intent).unwrap().as_bytes()),
+            report: InitializationReceipt {
+                schema: "iroha.sumeragi.record-initialization.v1".into(),
+                chain_id: intent.chain_id.clone(),
+                genesis_hash: intent.genesis_hash.clone(),
+                instance: "2".repeat(64),
+                public_key: intent.public_key.clone(),
+                records_dir: intent.records_dir.clone(),
+                installation_log: intent.installation_log.clone(),
+                store_id: "3".repeat(32),
+                record_sha256: "4".repeat(64),
+            },
+        };
+        let intent_path = directory.path().join(INTENT_FILE);
+        let completed_path = directory.path().join(COMPLETED_FILE);
+        let staging_path = directory.path().join(format!(".{COMPLETED_FILE}.next"));
+        super::super::super::inputs::write_new_private(
+            &intent_path,
+            json::to_json(&intent).unwrap().as_bytes(),
+        )
+        .unwrap();
+        super::super::super::inputs::write_new_private(
+            &staging_path,
+            json::to_json(&completed).unwrap().as_bytes(),
+        )
+        .unwrap();
+        fs::rename(&staging_path, &completed_path).unwrap();
+        let progressed_record = directory.path().join("progressed.record");
+        fs::write(&progressed_record, b"existing progressed safety record").unwrap();
+        let retained: Vec<_> = [&intent_path, &completed_path, &progressed_record]
+            .into_iter()
+            .map(|path| {
+                (
+                    path,
+                    fs::read(path).unwrap(),
+                    path.metadata().unwrap().ino(),
+                )
+            })
+            .collect();
+        for failed_barrier in 0..3 {
+            let observed = RefCell::new(Vec::new());
+            let error = validate_completed_with_sync(
+                directory.path(),
+                &intent,
+                |path, label| {
+                    observed
+                        .borrow_mut()
+                        .push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    if observed.borrow().len() - 1 == failed_barrier {
+                        return Err(eyre!("injected initialization durability failure"));
+                    }
+                    sync_private_regular(path, label)
+                },
+                |path| {
+                    observed.borrow_mut().push("directory".into());
+                    if failed_barrier == 2 {
+                        Err(eyre!("injected initialization durability failure"))
+                    } else {
+                        sync_directory(path)
+                    }
+                },
+            )
+            .expect_err("every failed barrier must block completion admission before Start");
+            assert!(error.to_string().contains("durability failure"));
+            assert_eq!(
+                *observed.borrow(),
+                [INTENT_FILE, COMPLETED_FILE, "directory"][..=failed_barrier]
+            );
+            for (path, bytes, inode) in &retained {
+                assert_eq!(&fs::read(path).unwrap(), bytes);
+                assert_eq!(path.metadata().unwrap().ino(), *inode);
+            }
+        }
+        let observed = RefCell::new(Vec::new());
+        validate_completed_with_sync(
+            directory.path(),
+            &intent,
+            |path, label| {
+                observed
+                    .borrow_mut()
+                    .push(path.file_name().unwrap().to_string_lossy().into_owned());
+                sync_private_regular(path, label)
+            },
+            |path| {
+                observed.borrow_mut().push("directory".into());
+                sync_directory(path)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *observed.borrow(),
+            [INTENT_FILE, COMPLETED_FILE, "directory"]
+        );
+        validate_completed(directory.path(), &intent).unwrap();
+        for (path, bytes, inode) in retained {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(path.metadata().unwrap().ino(), inode);
         }
     }
 }

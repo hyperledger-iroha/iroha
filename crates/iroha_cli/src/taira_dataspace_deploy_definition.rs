@@ -635,6 +635,65 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn zero_budget_stops_before_journal_or_client_access() {
+        struct NoIoContext;
+        impl RunContext for NoIoContext {
+            fn config(&self) -> &iroha::config::Config {
+                panic!("zero-budget operation accessed configuration")
+            }
+            fn transaction_metadata(&self) -> Option<&Metadata> {
+                panic!("zero-budget operation accessed metadata")
+            }
+            fn input_instructions(&self) -> bool {
+                panic!("zero-budget operation accessed instructions")
+            }
+            fn output_instructions(&self) -> bool {
+                panic!("zero-budget operation accessed instructions")
+            }
+            fn i18n(&self) -> &iroha_i18n::Localizer {
+                panic!("zero-budget operation accessed localization")
+            }
+            fn print_data<T: JsonSerialize + ?Sized>(&mut self, _: &T) -> Result<()> {
+                panic!("zero-budget operation printed success")
+            }
+            fn println(&mut self, _: impl std::fmt::Display) -> Result<()> {
+                panic!("zero-budget operation printed success")
+            }
+        }
+        let directory = private_tempdir();
+        let state = directory.path().join("state-must-not-be-created");
+        let definition = definition();
+        let trust = fixture_plan().manifest.finality;
+        for action in [
+            DefinitionAction::Plan,
+            DefinitionAction::Apply,
+            DefinitionAction::Status,
+        ] {
+            let args = DefinitionArgs {
+                definition: PathBuf::from("/definition-must-not-be-read"),
+                trust: PathBuf::from("/trust-must-not-be-read"),
+                state: Some(state.clone()),
+                timeout_ms: 0,
+            };
+            let command = match action {
+                DefinitionAction::Plan => Command::Plan(args),
+                DefinitionAction::Apply => Command::Apply(args),
+                DefinitionAction::Status => Command::Status(args),
+            };
+            let error = run(&mut NoIoContext, &command, &definition, trust.clone()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("--timeout-ms must be greater than zero")
+            );
+            assert!(
+                !state.exists(),
+                "zero-budget operation created journal state"
+            );
+        }
+    }
+
     fn binding(definition: &DataspaceDefinition) -> DefinitionBinding {
         let reference = fixture_plan().manifest;
         DefinitionBinding::new(

@@ -17,12 +17,37 @@ def names(stages):
 
 
 class PriorityPartitionTests(unittest.TestCase):
+    def test_current_definition_and_consensus_guards_are_selected_once_in_both_scopes(self):
+        replacements = {
+            "daemon": {
+                "tests::manifest_crypto_checks::consensus_config_caps_use_canonical_v2_fields":
+                    "tests::manifest_crypto_checks::consensus_config_caps_use_canonical_fields",
+            },
+            "cli": {
+                "taira_dataspace_deploy::tests::init_rejects_policy_drift_and_parses_explicit_caps":
+                    "taira_dataspace_deploy::tests::definition_command_rejects_retired_inputs_and_policy_drift",
+                "taira_dataspace_deploy::tests::saved_zero_budget_stops_before_journal_or_client_access":
+                    "taira_dataspace_deploy::definition::tests::zero_budget_stops_before_journal_or_client_access",
+            },
+        }
+        for scope in ("basic", "full"):
+            selected = GATE.qualification_stages(scope)
+            for harness, mappings in replacements.items():
+                selected_names = names(selected[harness])
+                for retired, current in mappings.items():
+                    with self.subTest(scope=scope, harness=harness, test=current):
+                        self.assertEqual(selected_names.count(current), 1)
+                        self.assertNotIn(retired, selected_names)
+
     def test_first_boot_custody_and_readiness_are_mandatory_in_both_scopes(self):
         required = {
             "cli": GATE.RECORD_INITIALIZATION_CLI_STAGES + GATE.DOCTOR_READINESS_STAGES,
             "daemon": GATE.RECORD_INITIALIZATION_DAEMON_STAGES,
             "core": GATE.RECORD_INITIALIZATION_CORE_STAGES,
         }
+        self.assertEqual(names(required["cli"]).count(
+            "taira_public_reset::host::record_initialization::tests::retained_initialization_completion_requires_file_and_namespace_durability"
+        ), 1)
         for scope in ("basic", "full"):
             with self.subTest(scope=scope):
                 selected = GATE.qualification_stages(scope)

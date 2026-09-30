@@ -43,6 +43,18 @@ and 22 remain pending. An isolated local Linux qualification VM is provisioned;
 production validators remain on the approved MacStadium host. The live
 ledger remains preserved until a concrete replacement decision is authorized.
 
+Four focused initialization-receipt tests now pass, including retained-completion
+file and directory durability after an ambiguous publication; the current
+definition-command zero-budget no-I/O regression also passes. The native gate
+now selects the current consensus/definition tests instead of three retired test
+names, and both source censuses pass (basic 1,488; full 1,521). These are focused
+and source-inventory checks, not completed release or network qualification.
+
+Fresh storage observations show 11.53 GiB guest and 8.35 GiB backing free.
+The safe maintenance synchronization returned a filesystem I/O error; TRIM was
+not invoked, no space was credited, and no data was deleted. Storage health and
+the actual successor's required capacity remain unresolved before import/reset.
+
 ## Superseded status paragraph, retained verbatim
 
 Public Taira remains bound to source42 (`d085418a382e831875731144436c174d8621cdd6`); the last funding-policy probe returned HTTP 502. Verified off-host archives precede inactive source85–93 and selected binary retirement; current runtime, ledger, configuration and history remain preserved. The user explicitly authorized clearing a 24.38 GB IPFS stderr log on the same Mac. Exact held-inode truncation increased measured Mac free space from 2.66 GB to 27.05 GB, preserving the active append writer and permissions without restart. A dedicated logrotate job now checks the exact log every minute at a 64 MiB threshold with seven gzip archives. Nine installed-utility controls and two natural launchd runs passed; the same Kubo process and log inode remain active, with 26.90 GB free at the scheduled observation. Deployment remains gated on native qualification, concrete fresh inputs and an explicit shared-ledger replacement decision. See the [incident record](docs/history/2026-09-20/dpn-live-recovery.md).
