@@ -1235,18 +1235,44 @@ async fn routed_contract_views_require_bound_caller() {
 #[cfg(feature = "app_api")]
 #[tokio::test]
 async fn protected_contract_views_ignore_unsigned_public_upstream() {
+    use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
     let authority = routed_read_test_account(0xb7);
+    let nexus =
+        crate::tests_runtime_handlers::private_ingress_with_offline_foreign_nexus_for_test();
+    let mut config = TestChainConfig::new(world_with_account(&authority), 1);
+    config.nexus = Some(nexus.clone());
+    let chain = CertifiedTestChain::start(config)
+        .expect("original signed genesis authenticates the restricted route and global committee");
     let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
         world_with_account(&authority),
-        crate::tests_runtime_handlers::private_ingress_with_offline_foreign_nexus_for_test(),
+        nexus.clone(),
     );
-    let (route, _) = crate::tests_runtime_handlers::configure_private_ingress_with_offline_foreign_route_for_test(&mut app);
-    Arc::get_mut(&mut app)
-        .expect("unique app state")
-        .public_dataspace_upstreams = Arc::new(BTreeMap::from([(
+    let route = RoutingDecision {
+        lane_id: LaneId::new(1),
+        dataspace_id: DataSpaceId::new(10),
+    };
+    let app_mut = Arc::get_mut(&mut app).expect("unique app state");
+    app_mut.state = chain.state().clone();
+    app_mut.kura = chain.kura().clone();
+    app_mut.chain_id = Arc::new(chain.state().chain_id_ref().clone());
+    app_mut.local_peer_id = Some(chain.validators()[0].0.clone());
+    app_mut
+        .queue
+        .reconfigure_nexus(&nexus, &app_mut.state.view(), None);
+    app_mut.public_dataspace_upstreams = Arc::new(BTreeMap::from([(
         route.dataspace_id,
         "http://127.0.0.1:9".to_owned(),
     )]));
+    assert_eq!(
+        app.state
+            .nexus_snapshot()
+            .lane_catalog
+            .by_alias("local-restricted")
+            .expect("original restricted lane")
+            .visibility,
+        iroha_data_model::nexus::LaneVisibility::Restricted,
+    );
     assert_eq!(
         resolve_torii_route_for_dataspace_id(app.as_ref(), route.dataspace_id)
             .expect("authenticated local participant route"),
@@ -1258,11 +1284,16 @@ async fn protected_contract_views_ignore_unsigned_public_upstream() {
                 route.lane_id,
                 route.dataspace_id,
             ))
-            .expect("the protected read owns the exact participant committee")
+            .expect("the protected read owns the exact signed global committee")
+            .validators(),
+        chain
             .validators()
-            .len(),
-        4,
+            .iter()
+            .map(|(peer, _)| peer.clone())
+            .collect::<Vec<_>>()
+            .as_slice(),
     );
+    assert_eq!(chain.validators().len(), 4);
     assert!(is_local_authoritative_for_route(app.as_ref(), route));
     for endpoint in [
         ToriiReadEndpointV1::ContractViewPost,
