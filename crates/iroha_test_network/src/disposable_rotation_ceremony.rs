@@ -333,28 +333,38 @@ fn advance_native_phase(
     journal: &NativeFinalityJournal,
     height: u64,
 ) -> Result<()> {
-    ensure!(
-        u64::try_from(journal.blocks.len())? == height,
-        "native phase source count differs from requested height"
-    );
-    ensure!(
-        cursor
-            .tip()
-            .map(|tip| tip.height())
-            .unwrap_or(1)
-            .checked_add(1)
-            == Some(height),
-        "native phase is not consecutive"
-    );
-    ensure!(
-        cursor
-            .advance(journal)
-            .map_err(|error| eyre!(error))?
-            .height()
-            == height,
-        "native phase source differs from requested height"
-    );
-    Ok(())
+    // Verify on a joined default-stack worker rather than accumulating the native
+    // verifier's frames beneath the ceremony's async poll frames. The original
+    // borrowed cursor remains the sole phase clock, including on verification refusal.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                ensure!(
+                    u64::try_from(journal.blocks.len())? == height,
+                    "native phase source count differs from requested height"
+                );
+                ensure!(
+                    cursor
+                        .tip()
+                        .map(|tip| tip.height())
+                        .unwrap_or(1)
+                        .checked_add(1)
+                        == Some(height),
+                    "native phase is not consecutive"
+                );
+                ensure!(
+                    cursor
+                        .advance(journal)
+                        .map_err(|error| eyre!(error))?
+                        .height()
+                        == height,
+                    "native phase source differs from requested height"
+                );
+                Ok(())
+            })
+            .join()
+            .map_err(|_| eyre!("native phase verification worker panicked"))?
+    })
 }
 
 fn encode_phase_journal(

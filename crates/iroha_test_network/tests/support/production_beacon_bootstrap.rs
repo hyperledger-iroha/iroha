@@ -1651,25 +1651,38 @@ fn journal_from_store(store: &mut BlockStore, height: u64) -> Result<NativeFinal
 }
 
 fn read_exact_finality(config_path: &Path, height: u64) -> Result<NativeFinalityJournal> {
-    let native = config(config_path)?;
-    let mut store =
-        BlockStore::open_read_only(Kura::canonical_storage_path(native.kura.store_dir.value()))?;
-    let journal = journal_from_store(&mut store, height)?;
-    let mut cursor = NativeJournalCursor::new(
-        native.common.chain.clone(),
-        iroha_data_model::NetworkId::from_genesis_hash(native.genesis.expected_hash),
-        native_finality_limits(),
-    )
-    .map_err(|error| eyre!(error))?;
-    ensure!(
-        cursor
-            .advance(&journal)
-            .map_err(|error| eyre!(error))?
-            .height()
-            == height,
-        "native finality differs from requested phase"
-    );
-    Ok(journal)
+    // Native decoding and certificate verification must not share the accumulated
+    // async fixture poll frames. Borrow the original source on a joined default-stack
+    // worker; no journal, custody input, verification rule or resource bound changes.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<NativeFinalityJournal> {
+                let _profile =
+                    iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+                let native = config(config_path)?;
+                let mut store = BlockStore::open_read_only(Kura::canonical_storage_path(
+                    native.kura.store_dir.value(),
+                ))?;
+                let journal = journal_from_store(&mut store, height)?;
+                let mut cursor = NativeJournalCursor::new(
+                    native.common.chain.clone(),
+                    iroha_data_model::NetworkId::from_genesis_hash(native.genesis.expected_hash),
+                    native_finality_limits(),
+                )
+                .map_err(|error| eyre!(error))?;
+                ensure!(
+                    cursor
+                        .advance(&journal)
+                        .map_err(|error| eyre!(error))?
+                        .height()
+                        == height,
+                    "native finality differs from requested phase"
+                );
+                Ok(journal)
+            })
+            .join()
+            .map_err(|_| eyre!("native finality read worker panicked"))?
+    })
 }
 
 fn verify_pulse(
@@ -1677,189 +1690,198 @@ fn verify_pulse(
     bundle: &Value,
     catalog_entrypoint_hash: HashOf<TransactionEntrypoint>,
 ) -> Result<()> {
-    let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
-    iroha_genesis::init_instruction_registry();
-    let record: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
-        json::from_value(field(bundle, "record")?.clone())?;
-    record.validate()?;
-    let genesis = field(bundle, "genesis")?;
-    let manifest: iroha_genesis::RawGenesisTransaction =
-        json::from_value(field(genesis, "manifest")?.clone())?;
-    let signed_wire: Vec<u8> = json::from_value(field(genesis, "signed_wire")?.clone())?;
-    let public_key: iroha_crypto::PublicKey =
-        json::from_value(field(genesis, "public_key")?.clone())?;
-    iroha_genesis::validate_prepared_genesis_bundle(
-        &signed_wire,
-        &manifest,
-        &public_key,
-        record.session.network_id.into_genesis_hash(),
-    )?;
-    let parameters = manifest.effective_parameters()?;
-    let epoch_length = parameters.sumeragi().epoch_length_blocks.get();
-    ensure!(
-        epoch_length == epoch_retention::EPOCH_LENGTH,
-        "fixture must exercise the native catalog decision at mandatory height 6"
-    );
-    let pulse_height = epoch_length
-        .checked_sub(1)
-        .filter(|height| *height > 1)
-        .ok_or_else(|| eyre!("signed genesis has no first mandatory pulse anchor"))?;
-    let anchor_height = pulse_height - 1;
-    let session = beacon::validate_global_threshold_beacon_session_v1(
-        record.session.clone(),
-        &beacon::GlobalThresholdBeaconSessionBindingV1 {
-            network_id: record.session.network_id,
-            session_id: record.session.session_id,
-            roster_hash: record.session.roster_hash,
-            transcript_hash: record.session.transcript_hash,
-        },
-    )?;
-    let mut common = None;
-    for config_path in peer_configs {
-        // All fixture children have stopped. This is a strict read-only native
-        // journal reader, so validation cannot repair or rewrite the evidence.
-        let native = config(config_path)?;
-        let mut store = BlockStore::open_read_only(Kura::canonical_storage_path(
-            native.kura.store_dir.value(),
-        ))?;
-        ensure!(
-            store.read_index_count()? > epoch_length,
-            "paid deployment did not cross the mandatory epoch boundary"
-        );
-        ensure!(
-            iroha_data_model::NetworkId::from_genesis_hash(native.genesis.expected_hash)
-                == record.session.network_id
-                && native.common.chain == *manifest.chain_id(),
-            "peer configuration differs from independently signed ceremony source"
-        );
-        let journal = journal_from_store(&mut store, epoch_length + 1)?;
-        let cursor = NativeJournalCursor::new(
-            native.common.chain.clone(),
-            record.session.network_id,
-            native_finality_limits(),
-        )
-        .map_err(|error| eyre!(error))?;
-        let certified = with_verified_native_journal(
-            &journal,
-            &native.common.chain,
-            &record.session.network_id,
-            native_finality_limits(),
-            cursor.attestations(),
-            |reader| {
-                reader
-                    .walk(1, epoch_length + 1)
-                    .collect::<std::result::Result<Vec<CertifiedBlock>, _>>()
-                    .map_err(|error| error.to_string())
-            },
-        )
-        .map_err(|error| eyre!(error))?;
-        let anchor = certified[usize::try_from(anchor_height - 1)?].block();
-        let pulse_source = &certified[usize::try_from(pulse_height - 1)?];
-        let block = pulse_source.block();
-        // Native completion authenticated this exact catalog transaction on all
-        // four peers. Bind its sole direct input and committed route to the pulse.
-        let context = block
-            .execution_context()
-            .ok_or_else(|| eyre!("mandatory pulse has no certified execution context"))?;
-        ensure!(
-            context.lane_merge.is_none()
-                && block.external_entrypoint_count() == 1
-                && context.external.len() == 1
-                && context.external[0].entrypoint_hash == catalog_entrypoint_hash
-                && context.external[0].lane_id == LaneId::SINGLE
-                && context.external[0].dataspace_id == DataSpaceId::UNIVERSAL,
-            "mandatory pulse carrier is not the exact one-transaction catalog execution"
-        );
-        let initial_authority = &certified[0].commitment().schedule.current.authority;
-        let mut prior_authorization = None;
-        for proof in certified.iter().skip(1) {
-            let height = proof.height();
-            let context = &proof.commitment().schedule.current;
-            ensure!(
-                &context.authority == initial_authority,
-                "unchanged committee must retain the same immutable authority generation"
-            );
-            if height == epoch_length {
-                prior_authorization = Some(context.authorization);
-            }
-            if height == epoch_length + 1 {
-                let authorization = &context.authorization;
-                ensure!(
-                    authorization.epoch == 1,
-                    "scheduling epoch must advance after retained boundary"
-                );
-                ensure!(
-                    authorization.decision == KagemushaMintFinalityEpochDecisionV1::Retain,
-                    "unchanged committee must authenticate a retain decision"
-                );
-                ensure!(
-                    authorization.beacon
-                        == BeaconEpochBindingV1::Installed(
-                            iroha_data_model::isi::kagemusha_v1::InstalledBeaconEpochBindingV1 {
-                                session_id: record.session.session_id,
-                                transcript_hash: record.session.transcript_hash
-                            }
-                        ),
-                    "retained epoch must bind installed beacon authority"
-                );
-                authorization.validate_successor(
-                    prior_authorization
-                        .as_ref()
-                        .ok_or_else(|| eyre!("missing certified boundary authorization"))?,
+    // Keep the complete native pulse audit off the accumulated async fixture
+    // poll frames while borrowing the original evidence until the worker joins.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+                iroha_genesis::init_instruction_registry();
+                let record: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
+                    json::from_value(field(bundle, "record")?.clone())?;
+                record.validate()?;
+                let genesis = field(bundle, "genesis")?;
+                let manifest: iroha_genesis::RawGenesisTransaction =
+                    json::from_value(field(genesis, "manifest")?.clone())?;
+                let signed_wire: Vec<u8> = json::from_value(field(genesis, "signed_wire")?.clone())?;
+                let public_key: iroha_crypto::PublicKey =
+                    json::from_value(field(genesis, "public_key")?.clone())?;
+                iroha_genesis::validate_prepared_genesis_bundle(
+                    &signed_wire,
+                    &manifest,
+                    &public_key,
+                    record.session.network_id.into_genesis_hash(),
                 )?;
-            }
-        }
-        // Native completion already authenticated this catalog transaction as Applied
-        // on every peer. Bind its sole network entrypoint to the real pulse block.
-        ensure!(
-            block.network_entrypoint_count() == 1
-                && block
-                    .network_entrypoint_at(0)
-                    .is_some_and(|entrypoint| entrypoint.hash() == catalog_entrypoint_hash),
-            "mandatory pulse block is not the exact catalog transaction"
-        );
-        let pulse = pulse_source.commitment().beacon.as_ref().ok_or_else(|| {
-            eyre!("mandatory pulse absent from native certified result at height {pulse_height}")
-        })?;
-        ensure!(
-            pulse.height == pulse_height,
-            "mandatory pulse height differs"
-        );
-        beacon::verify_finalized_global_threshold_beacon_pulse_v1(
-            &session,
-            pulse,
-            GlobalThresholdBeaconChainAnchorV1 {
-                height: anchor_height,
-                block_hash: anchor.hash(),
-            },
-            &{
-                let header = pulse_source
-                    .header()
-                    .ok_or_else(|| eyre!("native pulse header is absent"))?;
-                iroha_data_model::consensus::GlobalThresholdBeaconPulseContextV1 {
-                    instance: header.instance.0,
-                    epoch: header.epoch.epoch,
-                    epoch_context_id: header.epoch.context.0,
-                    parent_consensus_hash: header.parent_hash.0,
-                    parent_result: header.parent_result.0,
+                let parameters = manifest.effective_parameters()?;
+                let epoch_length = parameters.sumeragi().epoch_length_blocks.get();
+                ensure!(
+                    epoch_length == epoch_retention::EPOCH_LENGTH,
+                    "fixture must exercise the native catalog decision at mandatory height 6"
+                );
+                let pulse_height = epoch_length
+                    .checked_sub(1)
+                    .filter(|height| *height > 1)
+                    .ok_or_else(|| eyre!("signed genesis has no first mandatory pulse anchor"))?;
+                let anchor_height = pulse_height - 1;
+                let session = beacon::validate_global_threshold_beacon_session_v1(
+                    record.session.clone(),
+                    &beacon::GlobalThresholdBeaconSessionBindingV1 {
+                        network_id: record.session.network_id,
+                        session_id: record.session.session_id,
+                        roster_hash: record.session.roster_hash,
+                        transcript_hash: record.session.transcript_hash,
+                    },
+                )?;
+                let mut common = None;
+                for config_path in peer_configs {
+                    // All fixture children have stopped. This is a strict read-only native
+                    // journal reader, so validation cannot repair or rewrite the evidence.
+                    let native = config(config_path)?;
+                    let mut store = BlockStore::open_read_only(Kura::canonical_storage_path(
+                        native.kura.store_dir.value(),
+                    ))?;
+                    ensure!(
+                        store.read_index_count()? > epoch_length,
+                        "paid deployment did not cross the mandatory epoch boundary"
+                    );
+                    ensure!(
+                        iroha_data_model::NetworkId::from_genesis_hash(native.genesis.expected_hash)
+                            == record.session.network_id
+                            && native.common.chain == *manifest.chain_id(),
+                        "peer configuration differs from independently signed ceremony source"
+                    );
+                    let journal = journal_from_store(&mut store, epoch_length + 1)?;
+                    let cursor = NativeJournalCursor::new(
+                        native.common.chain.clone(),
+                        record.session.network_id,
+                        native_finality_limits(),
+                    )
+                    .map_err(|error| eyre!(error))?;
+                    let certified = with_verified_native_journal(
+                        &journal,
+                        &native.common.chain,
+                        &record.session.network_id,
+                        native_finality_limits(),
+                        cursor.attestations(),
+                        |reader| {
+                            reader
+                                .walk(1, epoch_length + 1)
+                                .collect::<std::result::Result<Vec<CertifiedBlock>, _>>()
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                    .map_err(|error| eyre!(error))?;
+                    let anchor = certified[usize::try_from(anchor_height - 1)?].block();
+                    let pulse_source = &certified[usize::try_from(pulse_height - 1)?];
+                    let block = pulse_source.block();
+                    // Native completion authenticated this exact catalog transaction on all
+                    // four peers. Bind its sole direct input and committed route to the pulse.
+                    let context = block
+                        .execution_context()
+                        .ok_or_else(|| eyre!("mandatory pulse has no certified execution context"))?;
+                    ensure!(
+                        context.lane_merge.is_none()
+                            && block.external_entrypoint_count() == 1
+                            && context.external.len() == 1
+                            && context.external[0].entrypoint_hash == catalog_entrypoint_hash
+                            && context.external[0].lane_id == LaneId::SINGLE
+                            && context.external[0].dataspace_id == DataSpaceId::UNIVERSAL,
+                        "mandatory pulse carrier is not the exact one-transaction catalog execution"
+                    );
+                    let initial_authority = &certified[0].commitment().schedule.current.authority;
+                    let mut prior_authorization = None;
+                    for proof in certified.iter().skip(1) {
+                        let height = proof.height();
+                        let context = &proof.commitment().schedule.current;
+                        ensure!(
+                            &context.authority == initial_authority,
+                            "unchanged committee must retain the same immutable authority generation"
+                        );
+                        if height == epoch_length {
+                            prior_authorization = Some(context.authorization);
+                        }
+                        if height == epoch_length + 1 {
+                            let authorization = &context.authorization;
+                            ensure!(
+                                authorization.epoch == 1,
+                                "scheduling epoch must advance after retained boundary"
+                            );
+                            ensure!(
+                                authorization.decision == KagemushaMintFinalityEpochDecisionV1::Retain,
+                                "unchanged committee must authenticate a retain decision"
+                            );
+                            ensure!(
+                                authorization.beacon
+                                    == BeaconEpochBindingV1::Installed(
+                                        iroha_data_model::isi::kagemusha_v1::InstalledBeaconEpochBindingV1 {
+                                            session_id: record.session.session_id,
+                                            transcript_hash: record.session.transcript_hash
+                                        }
+                                    ),
+                                "retained epoch must bind installed beacon authority"
+                            );
+                            authorization.validate_successor(
+                                prior_authorization
+                                    .as_ref()
+                                    .ok_or_else(|| eyre!("missing certified boundary authorization"))?,
+                            )?;
+                        }
+                    }
+                    // Native completion already authenticated this catalog transaction as Applied
+                    // on every peer. Bind its sole network entrypoint to the real pulse block.
+                    ensure!(
+                        block.network_entrypoint_count() == 1
+                            && block
+                                .network_entrypoint_at(0)
+                                .is_some_and(|entrypoint| entrypoint.hash() == catalog_entrypoint_hash),
+                        "mandatory pulse block is not the exact catalog transaction"
+                    );
+                    let pulse = pulse_source.commitment().beacon.as_ref().ok_or_else(|| {
+                        eyre!("mandatory pulse absent from native certified result at height {pulse_height}")
+                    })?;
+                    ensure!(
+                        pulse.height == pulse_height,
+                        "mandatory pulse height differs"
+                    );
+                    beacon::verify_finalized_global_threshold_beacon_pulse_v1(
+                        &session,
+                        pulse,
+                        GlobalThresholdBeaconChainAnchorV1 {
+                            height: anchor_height,
+                            block_hash: anchor.hash(),
+                        },
+                        &{
+                            let header = pulse_source
+                                .header()
+                                .ok_or_else(|| eyre!("native pulse header is absent"))?;
+                            iroha_data_model::consensus::GlobalThresholdBeaconPulseContextV1 {
+                                instance: header.instance.0,
+                                epoch: header.epoch.epoch,
+                                epoch_context_id: header.epoch.context.0,
+                                parent_consensus_hash: header.parent_hash.0,
+                                parent_result: header.parent_result.0,
+                            }
+                        },
+                    )?;
+                    let proof = (block.hash(), pulse.clone());
+                    if let Some(expected) = &common {
+                        ensure!(
+                            expected == &proof,
+                            "validators disagree on the real threshold pulse"
+                        );
+                    } else {
+                        common = Some(proof);
+                    }
                 }
-            },
-        )?;
-        let proof = (block.hash(), pulse.clone());
-        if let Some(expected) = &common {
-            ensure!(
-                expected == &proof,
-                "validators disagree on the real threshold pulse"
-            );
-        } else {
-            common = Some(proof);
-        }
-    }
-    ensure!(
-        peer_configs.len() == 4,
-        "pulse verification needs every validator"
-    );
-    Ok(())
+                ensure!(
+                    peer_configs.len() == 4,
+                    "pulse verification needs every validator"
+                );
+                Ok(())
+            })
+            .join()
+            .map_err(|_| eyre!("native pulse verification worker panicked"))?
+    })
 }
 
 fn set_snapshot_mode(peer_configs: &[PathBuf], mode: &str) -> Result<()> {
