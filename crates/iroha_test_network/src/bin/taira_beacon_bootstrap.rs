@@ -567,7 +567,7 @@ fn scrub_table(value: &mut toml::Value) {
     match value {
         toml::Value::String(value) => value.zeroize(),
         toml::Value::Array(values) => values.iter_mut().for_each(scrub_table),
-        toml::Value::Table(values) => values.values_mut().for_each(scrub_table),
+        toml::Value::Table(values) => values.iter_mut().for_each(|(_, value)| scrub_table(value)),
         _ => {}
     }
 }
