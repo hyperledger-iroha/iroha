@@ -573,6 +573,29 @@ impl FinalizedExecutionCarrier {
     pub fn work_items(&self) -> u64 {
         self.work_items
     }
+    /// Project one exact Network input and its joined output from this authenticated carrier.
+    ///
+    /// No auxiliary transaction index or additional storage read is consulted. The complete row
+    /// is measured before its source and output are cloned.
+    ///
+    /// # Errors
+    /// Rejects a missing input, invalid source/output proofs, or a zero/exceeded row byte limit.
+    pub fn transaction_at(
+        &self,
+        input_index: u32,
+        max_row_bytes: u64,
+    ) -> Result<CommittedTransaction, QueryExecutionFail> {
+        if max_row_bytes == 0 {
+            return Err(QueryExecutionFail::GasBudgetExceeded);
+        }
+        let projection = NetworkCarrierProjection::new(std::sync::Arc::clone(&self.block))?;
+        projection.transaction_at(input_index, |bytes| {
+            if bytes > max_row_bytes {
+                return Err(QueryExecutionFail::GasBudgetExceeded);
+            }
+            Ok(())
+        })
+    }
     /// Consume the read result and retain its immutable authenticated body.
     pub fn into_block(self) -> std::sync::Arc<SignedBlock> {
         self.block
@@ -1923,6 +1946,84 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected_rows);
         assert_eq!(read.into_block().hash(), expected.hash());
+    }
+
+    #[test]
+    fn finalized_carrier_projects_exact_transaction_without_a_complete_auxiliary_index() {
+        use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+        let config = TestChainConfig::new(World::new(), 1_000);
+        let key = config.genesis_key.clone();
+        let mut chain = CertifiedTestChain::start(config).unwrap();
+        let signed = chain.sign(
+            &key,
+            [iroha_data_model::isi::Log::new(
+                iroha_data_model::Level::INFO,
+                "exact cold carrier".into(),
+            )
+            .into()],
+            1_001,
+        );
+        let hash = signed.hash_as_entrypoint();
+        let saved_wire = signed.encode_wire_v1().unwrap();
+        chain.commit(vec![signed]);
+        let (work, bytes) = super::native_carrier_reader_tests::bounds(&chain, 2);
+        let fixture = crate::kura::tests::CommittedNetworkProofFixture::from_chain(chain);
+        fixture.make_target_cold();
+        assert!(
+            fixture
+                .kura
+                .get_block_heights_by_entrypoint_hash(hash)
+                .is_none()
+        );
+        let index_before = fixture.index_image();
+        let height = NonZeroUsize::new(2).unwrap();
+        let view = fixture.state.view();
+        assert!(matches!(
+            committed_transactions_indexed_snapshot(
+                &view,
+                CompoundPredicate::from_filters(CommittedTxFilters {
+                    entry_eq: Some(hash),
+                    ..CommittedTxFilters::default()
+                }),
+                query_work_limits(),
+                1,
+                TRANSACTION_HISTORY_MAX_BYTES,
+            ),
+            Err(QueryExecutionFail::Conversion(_))
+        ));
+        drop(view);
+        fixture.kura.reset_canonical_query_reads_for_test();
+        let carrier = fixture
+            .state
+            .read_finalized_execution_carrier(height, work, bytes)
+            .unwrap();
+        let input_index = carrier
+            .block()
+            .network_entrypoints()
+            .position(|entrypoint| entrypoint.hash() == hash)
+            .unwrap() as u32;
+        let details = carrier.transaction_at(input_index, bytes).unwrap();
+        assert_eq!(details.entrypoint_hash, hash);
+        assert!(details.result().is_ok());
+        let TransactionEntrypoint::External(committed) = details.entrypoint() else {
+            panic!("exact external transaction");
+        };
+        assert_eq!(committed.encode_wire_v1().unwrap(), saved_wire);
+        let row_bytes = details.encode().len() as u64;
+        assert_eq!(
+            carrier.transaction_at(input_index, row_bytes).unwrap(),
+            details
+        );
+        for limit in [0, row_bytes - 1] {
+            assert!(matches!(
+                carrier.transaction_at(input_index, limit),
+                Err(QueryExecutionFail::GasBudgetExceeded)
+            ));
+        }
+        assert!(carrier.transaction_at(u32::MAX, bytes).is_err());
+        assert_eq!(fixture.kura.canonical_query_reads_for_test(), (2, bytes));
+        assert_eq!(fixture.index_image(), index_before);
+        assert!(!fixture.target_cached());
     }
 
     #[test]
