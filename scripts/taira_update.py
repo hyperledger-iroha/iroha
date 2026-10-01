@@ -12,6 +12,9 @@ Both pinned guest and Mac backing routes are required. Storage admission runs
 before transfers and again before apply; no cleanup or alternate route is inferred.
 --bind-backing-storage authors a fresh local deployment record from an explicit
 pinned Mac SSH route and VM backing directory; it contacts no host.
+--first-activation --plan-only binds the exact four-role adoption originals to
+the maintained two-bin dev carrier. First-activation mutation is refused until
+the genuine serving-revision native verifier boundary is integrated.
 """
 import argparse
 import contextlib
@@ -20,7 +23,9 @@ from urllib.parse import urlsplit
 import taira_retry as retry
 from taira_update_guest import (COHORT_MAX_TIMEOUT_SECONDS, MAX_FAILED_START_ATTEMPTS,
                                 reject_retired_worker_plan, reject_unadapted_adoption,
-                                validate_update_plan_shape)
+                                validate_update_plan_shape, FIRST_ACTIVATION_SCHEMA,
+                                FIRST_ACTIVATION_INPUT_SCHEMA, first_activation,
+                                require_first_activation_native_boundary)
 import base64
 import hashlib
 import importlib.util
@@ -99,7 +104,7 @@ def module(path, name):
     return value
 
 
-def validate_deployment(value):
+def validate_deployment(value, *, adoption_predecessor=False):
     """Admit one explicit owner-public first-release Taira installation."""
     need(set(value) == {'schema', 'guest_ssh', 'backing_ssh', 'backing_path',
          'runtime_root', 'state_root', 'config_root',
@@ -125,16 +130,25 @@ def validate_deployment(value):
     need(type(value['replay_floor']) is int and value['replay_floor'] > 0,
          'explicit retained replay floor required')
     current = value['current']
-    reject_unadapted_adoption(current.get('plan_schema'))
-    reject_unadapted_adoption(current.get('result_schema'))
-    need(set(current) == {'commit', 'daemon', 'attempt_name', 'plan_schema', 'result_schema',
-                         'local_plan', 'local_plan_sha256'}, 'current installation fields differ')
+    fields = {'commit', 'attempt_name', 'plan_schema', 'result_schema', 'local_plan', 'local_plan_sha256'}
+    if adoption_predecessor:
+        fields |= {'local_baseline', 'local_baseline_sha256'}
+        need(current.get('plan_schema') == 'taira.ledger-adoption.plan.v1'
+             and current.get('result_schema') == 'taira.ledger-adoption.baseline.v1'
+             and re.fullmatch('[0-9a-f]{64}', current.get('local_baseline_sha256', '')),
+             'exact first-activation adoption predecessor required')
+    else:
+        fields |= {'daemon'}
+        reject_unadapted_adoption(current.get('plan_schema'))
+        reject_unadapted_adoption(current.get('result_schema'))
+    need(set(current) == fields, 'current installation fields differ')
     need(re.fullmatch('[0-9a-f]{40}', current['commit']) is not None
          and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', current['attempt_name']) is not None,
          'exact current installation required')
-    daemon = Path(current['daemon'])
-    need(daemon.is_absolute() and daemon.is_relative_to(Path(value['runtime_root']))
-         and '..' not in daemon.parts, 'current daemon escapes approved runtime root')
+    if not adoption_predecessor:
+        daemon = Path(current['daemon'])
+        need(daemon.is_absolute() and daemon.is_relative_to(Path(value['runtime_root']))
+             and '..' not in daemon.parts, 'current daemon escapes approved runtime root')
     for key in ('plan_schema', 'result_schema'):
         need(isinstance(current[key], str) and re.fullmatch(r'taira\.[a-z0-9.-]+\.v1', current[key]),
              'explicit retained receipt schema required')
@@ -187,6 +201,136 @@ def validate_build(build, commit):
              'invalid candidate artifact identity: ' + name)
         selected.append(artifact)
     return selected
+
+
+def canonical_public(value):
+    """Use the maintained adoption/carrier exact JSON bytes for original bindings."""
+    return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+
+
+def validate_native_carrier(build, carrier_plan):
+    """Join an actual two-bin dev manifest to the maintained signed-source build plan.
+
+    This checks its closed retained contract; native signature, descriptor and
+    live-tip authentication remain required at first-activation admission.
+    """
+    carrier = module(HERE / 'taira_native_carrier_build.py', 'taira_update_native_carrier_contract')
+    carrier.validate_plan(carrier_plan)
+    fields = {'schema', 'profile', 'target', 'checks_run', 'native_release_qualified',
+              'application_ready', 'deployed', 'jobs', 'warm_target_reused', 'repo_root',
+              'source_root', 'target_dir', 'lane_owner_repo_root', 'plan_sha256', 'cwd',
+              'argv', 'environment', 'tools', 'source_before', 'frozen_snapshot_sha256',
+              'capacity_observation', 'source_public_key', 'exit_code', 'source_after',
+              'source_final', 'source_unchanged', 'toolchain_unchanged', 'artifacts',
+              'cargo_emissions', 'finished_ns'}
+    need(set(build) == fields and build['schema'] == carrier.RESULT_SCHEMA
+         and build['profile'] == 'dev' and build['target'] == carrier.TARGET
+         and type(build['exit_code']) is int and build['exit_code'] == 0 and build['jobs'] == 6
+         and all(build[key] is False for key in ('checks_run', 'native_release_qualified',
+                                                'application_ready', 'deployed'))
+         and all(build[key] is True for key in ('warm_target_reused', 'source_unchanged', 'toolchain_unchanged')),
+         'completed unqualified native two-carrier build required')
+    source = carrier_plan['source']
+    target = Path(carrier_plan['target_dir'])
+    frozen = target / 'taira-release-sources' / sha(os.fsencode(target))[:24] / 'source'
+    need(build['plan_sha256'] == sha(canonical_public(carrier_plan))
+         and build['repo_root'] == source['repo_root'] and build['source_root'] == str(frozen)
+         and all(build[key] == carrier_plan[key] for key in ('target_dir', 'lane_owner_repo_root', 'environment'))
+         and build['cwd'] == '/'
+         and build['argv'] == carrier.build_command(frozen, target, carrier_plan['environment']['CARGO'])
+         and build['source_before'] == build['source_after'] == build['source_final'],
+         'native carrier plan/source/build invocation differs')
+    final = build['source_final']
+    need(set(final) == {'commit', 'tree', 'signer', 'cargo_lock_sha256',
+                        'checkout_snapshot_sha256', 'controller_sha256'}
+         and all(final[key] == source[key] for key in ('commit', 'tree', 'signer', 'cargo_lock_sha256'))
+         and re.fullmatch('[0-9a-f]{64}', final['checkout_snapshot_sha256'])
+         and re.fullmatch('[0-9a-f]{64}', build['frozen_snapshot_sha256'])
+         and set(final['controller_sha256']) == set(carrier.LOADED_SOURCE)
+         and final['controller_sha256'] == {name: sha(raw) for name, raw in carrier.LOADED_SOURCE.items()},
+         'native carrier signed source/controller pins differ')
+    need(set(build['tools']) == set(carrier_plan['tools']), 'native carrier tool set differs')
+    for name, pin in carrier_plan['tools'].items():
+        observed = build['tools'][name]
+        identity = observed.get('identity')
+        need(set(observed) == set(pin) | {'identity'}
+             and all(observed[key] == value for key, value in pin.items())
+             and isinstance(identity, list) and len(identity) == 9
+             and all(type(value) is int for value in identity)
+             and identity[6] == pin['size'] and identity[4] >= 0
+             and stat.S_ISREG(identity[2]) and identity[2] & stat.S_IXUSR
+             and not identity[2] & 0o022, 'native carrier tool identity differs: ' + name)
+    need(build['source_public_key'] == dict(source['public_key'],
+         retained_path=str(Path(carrier_plan['output_dir']) / 'source-signer-public-key.gpg'))
+         and type(build['finished_ns']) is int and build['finished_ns'] > 0,
+         'native carrier retained public key or completion differs')
+    guest = module(HERE / 'taira_update_guest.py', 'taira_update_two_carrier_contract')
+    guest.first_activation_artifact_identity(build['artifacts'])
+    need(set(build['cargo_emissions']) == {'iroha3d_taira', 'iroha'}, 'two carrier emissions required')
+    for artifact in build['artifacts']:
+        name, package = artifact['name'], artifact['package']
+        emission = build['cargo_emissions'][name]
+        executable = str(target / 'debug' / name)
+        need(artifact['path'] == str(Path(carrier_plan['output_dir']) / 'bin' / name)
+             and emission.get('reason') == 'compiler-artifact'
+             and emission.get('manifest_path') == str(frozen / 'crates' / package / 'Cargo.toml')
+             and emission.get('target', {}).get('name') == name
+             and emission['target'].get('kind') == ['bin']
+             and emission.get('profile', {}).get('test') is False
+             and emission.get('executable') == executable and executable in emission.get('filenames', []),
+             'native carrier artifact/build emission differs: ' + name)
+    return build['artifacts']
+
+
+def make_first_activation_plan(build, carrier_plan, deployment, adopted, baseline,
+                               originals, guest, operation, owner_signer, *, now_ns=None):
+    """Plan the first real stop without inventing completed-update ancestry."""
+    validate_deployment(deployment, adoption_predecessor=True)
+    adoption = module(HERE / 'taira_adoption.py', 'taira_update_adoption_contract')
+    adoption.validate_plan(adopted, now_ns=baseline['published_at_ns'])
+    artifacts = validate_native_carrier(build, carrier_plan)
+    commit = carrier_plan['source']['commit']
+    need(commit != deployment['current']['commit'] and re.fullmatch('update-[0-9a-f]{32}', operation),
+         'fresh first-activation source and operation required')
+    need(set(originals) == {'schema', 'units'}
+         and originals['schema'] == 'taira.first-activation.unit-originals.v1'
+         and [row['role'] for row in originals['units']] == deployment['roles'],
+         'exact original four-role unit collection required')
+    units, roles = [], []
+    candidate = str(Path(deployment['runtime_root']) / ('release-' + commit + '-' + operation) / 'bin/iroha3d_taira')
+    for row, original, captured, peer in zip(adopted['roles'], originals['units'],
+                                            baseline['after'], baseline['peers'], strict=True):
+        need(set(original) == {'role', 'bytes', 'sha256'}, 'unit original fields differ')
+        raw = base64.b64decode(original['bytes'], validate=True)
+        need(sha(raw) == original['sha256'] == row['unit']['sha256']
+             and len(raw) == row['unit']['size'], 'retained original unit differs')
+        after = guest.replace_first_activation_daemon(raw, row, candidate)
+        units.append({'role': row['role'], 'before': original['bytes'],
+                      'after': base64.b64encode(after).decode(),
+                      'before_sha256': sha(raw), 'after_sha256': sha(after)})
+        retained = {key: row[key] for key in ('role', 'daemon', 'cli', 'unit', 'argv', 'selector',
+                      'config', 'beacon', 'genesis', 'node_fingerprint', 'build_fingerprint', 'config_fingerprint')}
+        retained.update(store=captured['store'], systemd=captured['systemd'],
+                        tip={'height': peer['height'], 'hash': peer['tip_hash'], 'context_id': peer['context_id']})
+        roles.append(retained)
+    now_ns = time.time_ns() if now_ns is None else now_ns
+    value = {'schema': FIRST_ACTIVATION_SCHEMA, 'commit': commit,
+             'operation': operation, 'network_id': deployment['network_id'], 'deployment': deployment,
+             'artifacts': artifacts, 'units': units, 'created_at_ns': now_ns,
+             'expires_at_ns': now_ns + 300 * 10**9,
+             'first_activation': {'schema': FIRST_ACTIVATION_INPUT_SCHEMA, 'owner_signer': owner_signer,
+                 'adoption_plan': adopted, 'adoption_plan_sha256': sha(canonical_public(adopted)),
+                 'adoption_baseline': baseline, 'adoption_baseline_sha256': sha(canonical_public(baseline)),
+                 'roles': roles, 'carrier_plan': carrier_plan, 'carrier_plan_sha256': sha(canonical_public(carrier_plan))},
+             'retained_predecessor': {'attempt_name': adopted['operation'],
+                                     'intent_sha256': sha(canonical_public(adopted))},
+             'guest_sha256': sha(read_public(HERE / 'taira_update_guest.py')),
+             'capacity_sha256': sha(read_public(HERE / 'taira_disk_capacity.py')),
+             'runner_sha256': sha(read_public(HERE / 'taira_update.py')),
+             'renderer_sha256': deployment['renderer_sha256'], 'secret_contents_read': False,
+             'transaction_submission': False, 'python_transaction_submission': False}
+    guest.validate_update_plan_shape(value)
+    return value
 
 
 def failed_start_inputs(reference, deployment, prior, guest, operation, candidate):
@@ -454,6 +598,7 @@ def apply_plan(args):
     plan = json.loads(raw)
     reject_retired_worker_plan(plan)
     validate_update_plan_shape(plan)
+    require_first_activation_native_boundary(plan)
     validate_deployment(plan['deployment'])
     build_raw = read_public(Path(plan['build_result_path']))
     need(sha(build_raw) == plan['build_result_sha256'], 'bound preparation result changed')
@@ -526,12 +671,28 @@ def main():
     parser.add_argument('--plan-only', action='store_true', help='write the exact local plan without SSH')
     parser.add_argument('--failed-start-chain', type=Path,
                         help='ordered digest-bound failed attempts since the last completed deployment')
+    parser.add_argument('--first-activation', action='store_true',
+                        help='plan the explicit per-role adoption-to-dev-carrier first activation')
+    parser.add_argument('--carrier-plan', type=Path,
+                        help='exact maintained native two-carrier build plan original')
+    parser.add_argument('--unit-originals', type=Path,
+                        help='exact original four-role public unit byte collection')
+    parser.add_argument('--owner-fingerprint',
+                        help='independent full owner signing fingerprint for first activation')
     parser.add_argument('--bind-backing-storage', action='store_true',
                         help='author a fresh local deployment record with the explicit Mac binding; no SSH')
     parser.add_argument('--backing-route', type=Path,
                         help='owner-public JSON containing the approved Mac SSH argv and exact host-key pins')
     parser.add_argument('--backing-path', help='canonical absolute Mac VM backing directory')
     args = parser.parse_args()
+    need(not args.first_activation or (args.carrier_plan is not None and args.unit_originals is not None
+         and args.owner_fingerprint is not None and args.failed_start_chain is None
+         and not args.prepare_artifacts and not args.bind_backing_storage),
+         'first activation requires carrier-plan, unit-originals and independent owner; '
+         'completed-update recovery and artifact preparation are separate contracts')
+    need(args.first_activation or (args.carrier_plan is None and args.unit_originals is None
+                                  and args.owner_fingerprint is None),
+         'first-activation controls require the explicit variant')
     if args.bind_backing_storage:
         need(args.backing_route is not None and args.backing_path is not None
              and args.prepared_result is None and args.operation is None
@@ -550,7 +711,8 @@ def main():
     if args.bind_backing_storage:
         bind_backing_storage(args)
         return
-    deployment = validate_deployment(retry.decode(read_public(args.deployment)))
+    deployment = validate_deployment(retry.decode(read_public(args.deployment)),
+                                     adoption_predecessor=args.first_activation)
     parent = args.output.parent
     info = parent.lstat()
     need(args.output.is_absolute() and parent.resolve() == parent and stat.S_ISDIR(info.st_mode)
@@ -570,15 +732,26 @@ def main():
         prior_raw = retry.public_record(deployment['current']['local_plan'],
                                         deployment['current']['local_plan_sha256'])
         guest = module(HERE / 'taira_update_guest.py', 'runtime_update_guest')
-        value = make_plan(retry.decode(build_raw), deployment, retry.decode(prior_raw), guest,
-                          args.operation,
-                          retry.decode(read_public(args.failed_start_chain))
-                          if args.failed_start_chain is not None else None)
+        if args.first_activation:
+            current = deployment['current']
+            baseline_raw = retry.public_record(current['local_baseline'], current['local_baseline_sha256'])
+            value = make_first_activation_plan(retry.decode(build_raw),
+                retry.decode(read_public(args.carrier_plan)), deployment, retry.decode(prior_raw),
+                retry.decode(baseline_raw), retry.decode(read_public(args.unit_originals)), guest,
+                args.operation, args.owner_fingerprint)
+        else:
+            value = make_plan(retry.decode(build_raw), deployment, retry.decode(prior_raw), guest,
+                              args.operation,
+                              retry.decode(read_public(args.failed_start_chain))
+                              if args.failed_start_chain is not None else None)
         value.update(build_result_path=str(args.prepared_result), build_result_sha256=sha(build_raw))
         raw = (json.dumps(value, sort_keys=True)+'\n').encode()
         if args.plan_only:
             write_new(args.output, raw)
-            print(json.dumps({'plan':str(args.output), 'host_contacted':False}))
+            print(json.dumps({'plan':str(args.output), 'host_contacted':False,
+                              **({'runtime_update_available': False,
+                                  'required_boundary': 'genuine same-revision C2 native verification'}
+                                 if args.first_activation else {})}))
         else:
             path = parent / (value['operation']+'.plan.json')
             write_new(path, raw)

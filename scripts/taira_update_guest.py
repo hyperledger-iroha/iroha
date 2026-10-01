@@ -39,12 +39,163 @@ DEPLOYMENT_LOCK_FD = None
 RETIRED_WORKER_STATE = Path('/var/lib/taira-epoch-supervisor')
 RETIRED_WORKER_UNIT = Path('/etc/systemd/system/iroha-taira-epoch-supervisor.service')
 ADOPTION_PREDECESSOR_SCHEMA = 'taira.ledger-adoption.baseline.v1'
+FIRST_ACTIVATION_SCHEMA = 'taira.first-activation.plan.v1'
+FIRST_ACTIVATION_RESULT_SCHEMA = 'taira.first-activation.result.v1'
+FIRST_ACTIVATION_INPUT_SCHEMA = 'taira.first-activation.inputs.v1'
+NATIVE_REPLAY_EVENT = 'Sumeragi rebuilt the state from genesis and Kura'
+FIRST_ACTIVATION_ROLES = {}
+FIRST_ADOPTED_GENESIS_HASH = None
+
+
+def first_activation(plan):
+    """Select the closed first-activation variant by its explicit schema only."""
+    return isinstance(plan, dict) and plan.get('schema') == FIRST_ACTIVATION_SCHEMA
+
+
+def require_first_activation_native_boundary(plan):
+    """Refuse mutation until the genuine serving-revision verifier is integrated.
+
+    A current helper decoding a different signed body is not authentication of
+    C2. A copied receipt or caller-provided success flag cannot open this gate.
+    """
+    if first_activation(plan):
+        # TODO: The native operator owns the same-revision C2 verifier and its source-bound,
+        # descriptor-held invocation contract. Integrate it here before enabling
+        # transfer, locks, stop, unit installation or first-start recovery.
+        raise RuntimeError('first activation unavailable: genuine same-revision C2 native '
+                           'verification and fresh candidate committed/applied-tip boundary required; '
+                           'no stop, installation or recovery is authorized by a JSON claim')
+
+
+def validate_first_activation_roles(plan):
+    """Bind per-role predecessors to the unchanged adoption originals, not a global daemon."""
+    inputs = plan['first_activation']
+    need(set(inputs) == {'schema', 'owner_signer', 'adoption_plan', 'adoption_plan_sha256',
+                         'adoption_baseline', 'adoption_baseline_sha256', 'roles',
+                         'carrier_plan', 'carrier_plan_sha256'}, 'first-activation input fields differ')
+    need(inputs['schema'] == FIRST_ACTIVATION_INPUT_SCHEMA
+         and re.fullmatch(r'(?:[0-9A-F]{40}|[0-9A-F]{64})', inputs['owner_signer']),
+         'independent first-activation owner required')
+    adopted, baseline = inputs['adoption_plan'], inputs['adoption_baseline']
+    canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+    for value, field in ((adopted, 'adoption_plan_sha256'),
+                         (baseline, 'adoption_baseline_sha256'),
+                         (inputs['carrier_plan'], 'carrier_plan_sha256')):
+        need(hashlib.sha256(canonical(value)).hexdigest() == inputs[field],
+             'first-activation original bytes differ: ' + field)
+    deployment, current = plan['deployment'], plan['deployment']['current']
+    need(current['plan_schema'] == 'taira.ledger-adoption.plan.v1'
+         and current['result_schema'] == ADOPTION_PREDECESSOR_SCHEMA
+         and current['local_plan_sha256'] == inputs['adoption_plan_sha256']
+         and current['local_baseline_sha256'] == inputs['adoption_baseline_sha256']
+         and adopted['schema'] == current['plan_schema']
+         and baseline['schema'] == current['result_schema']
+         and adopted['operation'] == baseline['operation'] == current['attempt_name']
+         and adopted['source']['commit'] == baseline['commit'] == current['commit']
+         and baseline['network_id'] == adopted['genesis']['network_id'] == plan['network_id']
+         and adopted['runtime_root'] == deployment['config_root'] == deployment['runtime_root']
+         and adopted['source']['commit'] == deployment['config_release']
+         and adopted['genesis']['artifact']['path'] == deployment['genesis_manifest']
+         and [row['port'] for row in adopted['roles']] == deployment['ports']
+         and adopted['state_root'] == deployment['state_root']
+         and plan['retained_predecessor'] == {'attempt_name': adopted['operation'],
+                                             'intent_sha256': inputs['adoption_plan_sha256']},
+         'first-activation adoption/deployment binding differs')
+    auth = baseline['authorization']
+    need(set(baseline) == {'schema', 'operation', 'commit', 'network_id', 'authorization',
+         'authorization_originals', 'inspection', 'peers', 'before', 'after', 'release_classification',
+         'signed_genesis_stamp', 'current_state_invariance_verified', 'baseline_published',
+         'native_release_qualified', 'runtime_update_complete', 'historical_stop_or_restore_claimed',
+         'application_ready', 'read_only_observation', 'reset_owner_preserved', 'observation_lease',
+         'validator_state_mutated', 'transaction_submitted', 'published_at_ns'},
+         'first-activation baseline fields differ')
+    originals = baseline['authorization_originals']
+    need(set(auth) == {'plan_sha256', 'signature_sha256', 'owner_key_sha256',
+                      'owner_signer', 'exact_plan_signature_verified'}
+         and set(originals) == {'plan', 'signature', 'owner_public_key'}
+         and auth['exact_plan_signature_verified'] is True
+         and auth['owner_signer'] == adopted['owner_signer'] == inputs['owner_signer']
+         and auth['plan_sha256'] == inputs['adoption_plan_sha256'] == originals['plan']['sha256']
+         and auth['signature_sha256'] == originals['signature']['sha256']
+         and auth['owner_key_sha256'] == originals['owner_public_key']['sha256'],
+         'original adoption authorization binding differs')
+    for ref in originals.values():
+        need(set(ref) == {'path', 'sha256', 'size'} and isinstance(ref['path'], str)
+             and Path(ref['path']).is_absolute() and os.path.normpath(ref['path']) == ref['path']
+             and not re.search(r'[\x00-\x1f\x7f]', ref['path'])
+             and re.fullmatch('[0-9a-f]{64}', ref['sha256'])
+             and type(ref['size']) is int and 0 < ref['size'] <= MAX_FAILED_START_RECORD_BYTES,
+             'original adoption authorization reference differs')
+    # These are retained producer classifications, never independent proof that
+    # this Python adapter has authenticated a signature or native receipt.
+    need(baseline['before'] == baseline['after']
+         and all(baseline[key] is True for key in ('current_state_invariance_verified',
+             'baseline_published', 'read_only_observation', 'reset_owner_preserved'))
+         and all(baseline[key] is False for key in ('native_release_qualified',
+             'runtime_update_complete', 'historical_stop_or_restore_claimed',
+             'application_ready', 'validator_state_mutated', 'transaction_submitted')),
+         'adoption baseline cannot be relabeled as a completed update')
+    roles = deployment['roles']
+    need([row['role'] for row in inputs['roles']] == roles
+         == [row['role'] for row in adopted['roles']]
+         == [row['role'] for row in baseline['after']]
+         == [row['role'] for row in baseline['peers']], 'first-activation cohort differs')
+    tips = set()
+    fields = {'role', 'daemon', 'cli', 'unit', 'argv', 'selector', 'config', 'beacon',
+              'genesis', 'store', 'systemd', 'tip', 'node_fingerprint',
+              'build_fingerprint', 'config_fingerprint'}
+    for retained, source, observed, peer, unit in zip(inputs['roles'], adopted['roles'],
+            baseline['after'], baseline['peers'], plan['units'], strict=True):
+        role = source['role']
+        need(set(retained) == fields and unit['role'] == role,
+             'first-activation predecessor fields differ')
+        for key in ('role', 'daemon', 'cli', 'unit', 'argv', 'selector', 'config', 'beacon',
+                    'genesis', 'node_fingerprint', 'build_fingerprint', 'config_fingerprint'):
+            need(retained[key] == source[key], 'per-role predecessor differs: ' + key)
+        need(retained['store'] == observed['store'] and retained['systemd'] == observed['systemd']
+             and source['selector']['target'] == observed['selector_target']
+             and re.fullmatch('[0-9a-f]{32}', retained['systemd']['InvocationID'])
+             and retained['tip'] == {'height': peer['height'], 'hash': peer['tip_hash'],
+                                     'context_id': peer['context_id']}
+             and type(peer['height']) is int and peer['height'] >= deployment['replay_floor']
+             and re.fullmatch('[0-9a-f]{64}', peer['tip_hash']),
+             'per-role store/process/native-tip binding differs')
+        raw = base64.b64decode(unit['before'], validate=True)
+        changed = base64.b64decode(unit['after'], validate=True)
+        candidate = str(Path(deployment['runtime_root']) / ('release-' + plan['commit'] + '-'
+                         + plan['operation']) / 'bin/iroha3d_taira')
+        need(set(unit) == {'role', 'before', 'after', 'before_sha256', 'after_sha256'}
+             and hashlib.sha256(raw).hexdigest() == unit['before_sha256'] == source['unit']['sha256']
+             and len(raw) == source['unit']['size'] and unit_command(raw) == source['argv'],
+             'original per-role unit bytes differ')
+        need(hashlib.sha256(changed).hexdigest() == unit['after_sha256']
+             and replace_first_activation_daemon(raw, source, candidate) == changed,
+             'first-activation unit exceeds the exact executable replacement')
+        tips.add((peer['height'], peer['tip_hash'], peer['context_id']))
+    need(len(tips) == 1, 'adopted native tips disagree')
+
+
+def first_activation_artifact_identity(artifacts):
+    """Admit exactly the two maintained native dev carriers, with no release claim."""
+    need(isinstance(artifacts, list) and len(artifacts) == 2, 'exact two native dev carriers required')
+    result = []
+    for row, (name, package) in zip(artifacts,
+            (('iroha3d_taira', 'irohad'), ('iroha', 'iroha_cli')), strict=True):
+        need(set(row) == {'name', 'package', 'path', 'sha256', 'size'}
+             and row['name'] == name and row['package'] == package
+             and isinstance(row['path'], str) and Path(row['path']).is_absolute()
+             and re.fullmatch('[0-9a-f]{64}', row['sha256'])
+             and type(row['size']) is int and 64 <= row['size'] <= 4 * 1024**3,
+             'invalid ordered native dev carrier')
+        result.append((name, package, row['sha256'], row['size']))
+    return tuple(result)
 
 
 def reject_unadapted_adoption(schema):
     """Keep a new observation baseline distinct from completed update receipts."""
-    # TODO: implement the per-role daemon predecessor and first real stopped
-    # checkpoint adapter before accepting an adoption baseline as update input.
+    # The explicit first-activation plan owns per-role planning. Its native
+    # authority/locked mutation integration remains refused; an adoption record
+    # must never masquerade as completed-update history here.
     need(schema not in (ADOPTION_PREDECESSOR_SCHEMA, 'taira.ledger-adoption.plan.v1'),
          'adoption baseline requires the per-role predecessor/first-stop checkpoint adapter; '
          'it is not a completed daemon update receipt')
@@ -68,11 +219,19 @@ def configure(plan):
     global BOUND, BASE, OLD, CANDIDATE_COMMIT, CONFIG_RELEASE, PREVIOUS_DAEMON, DAEMON, CLI, KAGAMI
     global ATTEMPT, NETWORK, ROLES, UNITS, REPLAY_BARRIER, PUBLIC_ORIGIN
     global STATE_ROOT, CONFIG_ROOT, GENESIS_MANIFEST, PORTS, PREDECESSOR
+    global FIRST_ACTIVATION_ROLES, FIRST_ADOPTED_GENESIS_HASH
     need(not BOUND, 'one deployment per guest process')
     reject_retired_worker_plan(plan)
     deployment = plan['deployment']
-    reject_unadapted_adoption(deployment['current']['plan_schema'])
-    reject_unadapted_adoption(deployment['current']['result_schema'])
+    FIRST_ACTIVATION_ROLES = {}
+    FIRST_ADOPTED_GENESIS_HASH = None
+    if first_activation(plan):
+        validate_first_activation_roles(plan)
+        FIRST_ACTIVATION_ROLES = {row['role']: row for row in plan['first_activation']['roles']}
+        FIRST_ADOPTED_GENESIS_HASH = plan['first_activation']['adoption_plan']['genesis']['block_hash']
+    else:
+        reject_unadapted_adoption(deployment['current']['plan_schema'])
+        reject_unadapted_adoption(deployment['current']['result_schema'])
     BASE = Path(deployment['runtime_root'])
     STATE_ROOT = Path(deployment['state_root'])
     CONFIG_ROOT = Path(deployment['config_root'])
@@ -82,7 +241,7 @@ def configure(plan):
     installed = plan.get('failed_start', {}).get('installed', PREDECESSOR)
     OLD = installed['commit']
     CANDIDATE_COMMIT = plan['commit']
-    PREVIOUS_DAEMON = Path(installed['daemon'])
+    PREVIOUS_DAEMON = None if first_activation(plan) else Path(installed['daemon'])
     DAEMON = BASE / ('release-' + plan['commit'] + '-' + plan['operation']) / 'bin/iroha3d_taira'
     CLI = DAEMON.with_name('iroha')
     KAGAMI = DAEMON.with_name('kagami')
@@ -105,19 +264,28 @@ def need(value, reason):
 
 
 def validate_update_plan_shape(plan):
-    """Admit the sole update contract before dispatch or failed-start recovery."""
+    """Admit the explicit completed-update or authenticated first-activation contract."""
     required = {'schema', 'commit', 'network_id', 'artifacts', 'operation', 'deployment',
                 'units', 'retained_predecessor', 'guest_sha256', 'capacity_sha256',
                 'runner_sha256', 'renderer_sha256', 'secret_contents_read',
                 'transaction_submission', 'python_transaction_submission'}
     optional = {'failed_start', 'build_result_path', 'build_result_sha256'}
+    if first_activation(plan):
+        required |= {'first_activation', 'created_at_ns', 'expires_at_ns'}
+        optional -= {'failed_start'}
     need(isinstance(plan, dict) and required <= set(plan) <= required | optional,
          'update plan fields differ from the canonical contract')
-    need(plan['schema'] == 'taira.daemon-update.plan.v1'
+    need(plan['schema'] in ('taira.daemon-update.plan.v1', FIRST_ACTIVATION_SCHEMA)
          and ('build_result_path' in plan) == ('build_result_sha256' in plan)
          and all(plan[field] is False for field in
                  ('secret_contents_read', 'transaction_submission', 'python_transaction_submission')),
          'update plan schema or read-only custody claims differ')
+    if first_activation(plan):
+        need(type(plan['created_at_ns']) is int and type(plan['expires_at_ns']) is int
+             and 0 < plan['expires_at_ns'] - plan['created_at_ns'] <= 300 * 10**9,
+             'first-activation owner authorization interval differs')
+        first_activation_artifact_identity(plan['artifacts'])
+        validate_first_activation_roles(plan)
 
 
 def load_capacity(plan, capacity_source):
@@ -133,7 +301,8 @@ def storage_capacity(plan, capacity_source, phase):
     """Observe every allocating guest filesystem through the maintained checker."""
     need(phase in ('prepare', 'apply'), 'unknown update storage phase')
     capacity = load_capacity(plan, capacity_source)
-    identity = artifact_identity(plan['artifacts'])
+    identity = (first_activation_artifact_identity(plan['artifacts']) if first_activation(plan)
+                else artifact_identity(plan['artifacts']))
     runtime = plan['deployment']['runtime_root']
     # Evidence allowances are explicit working budgets, not a promise that an
     # arbitrary service can run forever without consuming its filesystem reserve.
@@ -181,6 +350,7 @@ def storage_capacity_locked(request):
     """Return a metadata-only allocation observation under the existing update locks."""
     plan = request['plan']
     reject_retired_worker_plan(plan)
+    require_first_activation_native_boundary(plan)
     with deployment_locks(plan):
         result = storage_capacity(plan, base64.b64decode(request['capacity_source'], validate=True),
                                   request['phase'])
@@ -502,6 +672,8 @@ def unit_command(raw):
 
 
 def replace_daemon(raw, role):
+    if FIRST_ACTIVATION_ROLES:
+        return replace_first_activation_daemon(raw, FIRST_ACTIVATION_ROLES[role], str(DAEMON))
     old = str(PREVIOUS_DAEMON)
     cmd = [old, '--config', str(CONFIG_ROOT / role / 'current/config/config.toml'), '--sora']
     need(unit_command(raw) == cmd and raw.count(old.encode()) == 1, 'old unit command differs')
@@ -509,6 +681,21 @@ def replace_daemon(raw, role):
     need(unit_command(changed) == [str(DAEMON), *cmd[1:]], 'new unit command differs')
     need(changed.replace(str(DAEMON).encode(), old.encode(), 1) == raw,
          'unit change exceeds daemon path')
+    return changed
+
+
+def replace_first_activation_daemon(raw, predecessor, candidate):
+    """Replace cmd[0] only in the original role unit, retaining its beacon argv."""
+    old, argv = predecessor['daemon']['path'], predecessor['argv']
+    need(isinstance(candidate, str) and Path(candidate).is_absolute()
+         and not re.search(r'[\x00-\x1f\x7f]', candidate)
+         and candidate != old and argv[0] == old
+         and unit_command(raw) == argv and raw.count(old.encode()) == 1,
+         'original per-role daemon command differs')
+    changed = raw.replace(old.encode(), candidate.encode(), 1)
+    need(unit_command(changed) == [candidate, *argv[1:]]
+         and changed.replace(candidate.encode(), old.encode(), 1) == raw,
+         'first-activation unit change exceeds cmd[0]')
     return changed
 
 
@@ -601,16 +788,22 @@ def retained_identity(row, *, after=False):
     expected = base64.b64decode(row['after' if after else 'before'], validate=True)
     need(raw == expected, 'unit bytes differ: ' + role)
     cmd = unit_command(raw)
-    release = CONFIG_ROOT / role / 'releases' / CONFIG_RELEASE
-    selector = CONFIG_ROOT / role / 'current'
+    predecessor = FIRST_ACTIVATION_ROLES.get(role)
+    release = (Path(predecessor['selector']['target']) if predecessor
+               else CONFIG_ROOT / role / 'releases' / CONFIG_RELEASE)
+    selector = Path(predecessor['selector']['path']) if predecessor else CONFIG_ROOT / role / 'current'
     need(os.readlink(selector) == str(release), 'current selector changed: ' + role)
-    expected_exe = str(DAEMON if after else PREVIOUS_DAEMON)
-    config = release / 'config/config.toml'
+    expected_exe = str(DAEMON if after else (predecessor['daemon']['path'] if predecessor else PREVIOUS_DAEMON))
+    config = release / 'config' / Path(predecessor['argv'][2]).name if predecessor else release / 'config/config.toml'
     need(Path(cmd[2]).resolve() == config, 'config resolution changed: ' + role)
-    return {'role': role, 'unit_stamp': stamp(fragment),
+    result = {'role': role, 'unit_stamp': stamp(fragment),
             'config_stamp': stamp(config),
             'state_root_identity': stamp(STATE_ROOT / role, True)[:2],
             'current_target': os.readlink(selector), 'executable': expected_exe}
+    if predecessor:
+        result['retained_files'] = {key: stamp(Path(predecessor[key]['path']))
+                                   for key in ('config', 'beacon', 'genesis')}
+    return result
 
 
 def process_summary(props):
@@ -696,7 +889,8 @@ def snapshot_events(role, invocation):
                'Failed to create a snapshot of state|Deferring snapshot until commit evidence is complete|'
                'Successfully loaded the state from a snapshot|Validated snapshot block hashes against Kura|'
                'Failed to load state snapshot|creating an empty state|Snapshot restore is disabled|'
-               'emergency Fast|Replaying authenticated complete Kura prefix')
+               'emergency Fast|Replaying authenticated complete Kura prefix|'
+               + NATIVE_REPLAY_EVENT)
     query = subprocess.run(['/usr/bin/journalctl', '--no-pager', '-o', 'json', '-n', '64',
                             '-u', f'iroha3d-{role}.service', '_SYSTEMD_INVOCATION_ID=' + invocation,
                             '--grep=' + pattern], stdin=subprocess.DEVNULL,
@@ -857,6 +1051,92 @@ def verify_restored_checkpoint(observation, checkpoint):
                  'historical replay crosses the authenticated retained checkpoint')
     return {'role': observation['role'], 'restored_height': height,
             'native_strict_checkpoint_verified': True, 'events': events}
+
+
+def first_activation_snapshot_metadata(role):
+    """Preserve actual snapshot custody without requiring it to authorize state."""
+    root = STATE_ROOT / role / 'snapshots'
+    if not os.path.lexists(root):
+        return {'root_identity': None, 'selection': None}
+    identity = stamp(root, True)[:2]
+    selected = snapshot_selection(role) if os.path.lexists(root / 'current') else None
+    need(stamp(root, True)[:2] == identity, 'snapshot root changed during first-stop capture')
+    return {'root_identity': identity, 'selection': selected}
+
+
+def first_stop_checkpoint(observation, predecessor, stopped):
+    """Capture a real stopped prefix; never invent a previous stop or snapshot proof."""
+    role = observation['role']
+    invocation = observation['systemd']['InvocationID']
+    need(role == predecessor['role'] and stopped['unit'] == f'iroha3d-{role}.service'
+         and re.fullmatch('[0-9a-f]{32}', invocation)
+         and invocation == predecessor['systemd']['InvocationID'],
+         'first-stop predecessor invocation differs')
+    props = stopped['systemd']
+    need((props['ActiveState'], props['SubState']) in (('inactive', 'dead'), ('failed', 'failed'))
+         and props['MainPID'] == props['ControlPID'] == '0' and props['Job'] == ''
+         and systemd(stopped['unit']) == props, 'first checkpoint requires the actual stopped role')
+    selected = first_activation_snapshot_metadata(role)
+    journal = STATE_ROOT / role / 'storage/kura/blocks/canonical/blocks.hashes'
+    before = stamp(journal)
+    tip = native_kura_tip(role)
+    prior_tip = predecessor['tip']
+    need(tip['height'] >= max(REPLAY_BARRIER, prior_tip['height']),
+         'first-stop Kura lost the authenticated adopted prefix')
+    require_retained_tip(role, prior_tip)
+    genesis_hash = native_kura_hash(role, 1)
+    need(genesis_hash == FIRST_ADOPTED_GENESIS_HASH, 'stopped Kura signed-genesis binding differs')
+    events = snapshot_events(role, invocation)
+    need(stamp(journal) == before and native_kura_tip(role) == tip
+         and first_activation_snapshot_metadata(role) == selected
+         and systemd(stopped['unit']) == props, 'stopped prefix changed during capture')
+    return {'schema': 'taira.first-stop-checkpoint.v1', 'role': role,
+            'invocation_id': invocation, 'kura_tip': tip, 'kura_journal_stamp': before,
+            'genesis_hash': genesis_hash, 'adopted_tip': prior_tip,
+            'selection': selected, 'native_events': events, 'cohort_stopped': True,
+            'checkpoint_height': 1, 'proof_kind': 'native_complete_kura_replay_required',
+            'snapshot_authorizes_state': False, 'standalone_native_manifest_verification': False}
+
+
+def first_replay_evidence(observation, checkpoint):
+    """Bind the genuine replay event to a new process and the retained Kura prefix.
+
+    This local event is necessary evidence, not a substitute for the fresh
+    native signed committed/applied-tip verifier at the activation boundary.
+    """
+    role, process = observation['role'], observation['systemd']
+    need(checkpoint['schema'] == 'taira.first-stop-checkpoint.v1'
+         and role == checkpoint['role'] and checkpoint['cohort_stopped'] is True
+         and re.fullmatch('[0-9a-f]{32}', process['InvocationID'])
+         and process['InvocationID'] != checkpoint['invocation_id']
+         and process['ActiveState'] == 'active' and process['SubState'] == 'running'
+         and process['ControlPID'] == '0' and int(process['MainPID']) > 0
+         and process['NRestarts'] == '0', 'first replay requires a genuine new invocation')
+    events = snapshot_events(role, process['InvocationID'])
+    rebuilt = [event for event in events if NATIVE_REPLAY_EVENT in event['message']]
+    need(len(rebuilt) == 1, 'native complete-Kura replay completion is missing or ambiguous')
+    message = rebuilt[0]['message']
+    heights = re.findall(r'\bheight=([1-9][0-9]*)\b', message)
+    # Hash32 Debug in the signed daemon exposes only four bytes plus '..'. Keep
+    # this as a debug projection; never relabel it as a full instance commitment.
+    instances = re.findall(r'\binstance=([0-9a-f]{8}\.\.)(?![0-9a-f.])', message)
+    need(len(heights) == len(instances) == 1
+         and int(heights[0]) >= checkpoint['kura_tip']['height'],
+         'native replay completion height or instance projection differs')
+    journal = STATE_ROOT / role / 'storage/kura/blocks/canonical/blocks.hashes'
+    current = stamp(journal)
+    need(tuple(current[:6]) == tuple(checkpoint['kura_journal_stamp'][:6])
+         and current[6] >= checkpoint['kura_journal_stamp'][6]
+         and native_kura_hash(role, 1) == checkpoint['genesis_hash'],
+         'first replay replaced the retained Kura journal or genesis')
+    require_retained_tip(role, checkpoint['kura_tip'])
+    require_retained_tip(role, checkpoint['adopted_tip'])
+    need(systemd(f'iroha3d-{role}.service') == process, 'native replay process changed')
+    return {'role': role, 'invocation_id': process['InvocationID'],
+            'restored_height': int(heights[0]), 'instance_debug': instances[0],
+            'native_complete_kura_replay_observed': True, 'retained_kura_prefix_preserved': True,
+            'native_signed_tip_verified': False, 'snapshot_authorizes_state': False,
+            'events': events}
 
 
 def install_unit(path, raw, expected, mode):
@@ -1274,6 +1554,7 @@ def retained_attempt(plan):
 
 def apply(plan, capacity_source):
     validate_update_plan_shape(plan)
+    require_first_activation_native_boundary(plan)
     configure(plan)
     need(os.geteuid() == 0 and plan['network_id'] == NETWORK, 'guest or network differs')
     need(plan['commit'] != PREDECESSOR['commit'], 'candidate cannot repeat the completed runtime')
@@ -1473,6 +1754,7 @@ def apply(plan, capacity_source):
 def verify_prepared_artifacts(plan):
     """Observe all three preprovisioned binaries; never create or replace one."""
     import fcntl
+    require_first_activation_native_boundary(plan)
     need(os.geteuid() == 0, 'artifact verification requires root')
     reject_retired_worker_plan(plan)
     identity = artifact_identity(plan['artifacts'])
@@ -1599,5 +1881,6 @@ def deployment_locks(plan, *, read_only_observation=False, observation_owner=Non
 
 def apply_locked(plan, capacity_source):
     """Hold both update flocks across stop, publication, restart and containment."""
+    require_first_activation_native_boundary(plan)
     with deployment_locks(plan):
         apply(plan, capacity_source)

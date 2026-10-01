@@ -87,11 +87,60 @@ future consensus activity.
 
 The baseline is a new present-state observation. It contains no fabricated
 `after.json`, `checkpoint-stopped.json`, `checkpoint-restored.json`, or completed
-update result. The existing updater explicitly refuses both adoption schema
-types: its separate per-role predecessor/first-real-stop adapter remains a
-TODO. A future adapter must take a real new stop checkpoint and require the
-ordinary authenticated Strict restoration before issuing update completion.
-Existing completed-update proof requirements remain intact.
+update result. Ordinary completed-update inputs still refuse adoption schemas.
+The canonical updater now has a separate `taira.first-activation.plan.v1`
+planning variant. Its deployment `current` has the adoption commit/operation,
+plan and baseline schema, and exact local plan/baseline paths and SHA256s; it has
+no fabricated shared predecessor daemon.
 
-Focused controls: `python3 -m pytest -q pytests/scripts/test_taira_adoption.py`.
+`scripts/taira_update.py --first-activation --plan-only` additionally requires
+`--carrier-plan`, `--unit-originals`, and an independently supplied
+`--owner-fingerprint`, with the ordinary deployment/prepared-result/operation/
+output arguments. Unit originals use the closed
+`taira.first-activation.unit-originals.v1` record with four ordered `units`, each
+containing `role`, base64 `bytes`, and `sha256`. They must match the adoption
+plan's actual unit hashes/sizes and literal argv. The replacement changes only
+the executable in that original unit; config versus beacon arguments remain
+exact. The activation plan binds the original adoption plan, baseline,
+authorization references, and each role's daemon, CLI, selector, config, beacon,
+genesis, unit, store metadata, InvocationID, and native observed tip.
+
+This variant admits the maintained `taira.native-carrier-build.result.v1`
+two-bin development manifest against its exact canonical build plan, signed
+source/tree/full signer/Cargo.lock/controller pins, unchanged source and tool
+observations, native Cargo argv/emissions, and daemon/CLI artifact hashes/sizes.
+Its dev, unchecked, unqualified, undeployed classifications remain explicit.
+It does not infer an unexecuted Kagami or SoraFS artifact or a release build.
+Plan construction is static input binding, not signature authentication or
+deployment authority. A fresh exact-plan owner authorization must be integrated
+at admission; the five-minute plan interval is authorization freshness.
+
+The first-stop/replay helpers capture actual inactive systemd observations and
+preserve the canonical Kura journal identity, genesis hash, adopted prefix,
+stopped tip and snapshot metadata. They require the genuine new-InvocationID
+`Sumeragi rebuilt the state from genesis and Kura` completion event with height
+at least the stopped tip, and reject restarted processes, changed journal
+identity and rewritten retained hashes. The event's `Hash32` Debug value exposes
+only four bytes plus `..`; it is retained as `instance_debug`, never as a full
+cryptographic commitment. Complete native replay reexecutes signed genesis and
+each certified Kura block and verifies resulting state commitments. A positive
+snapshot does not authorize complete native state; this recovery path requires
+fresh native signed committed/applied-tip validation after replay.
+
+First activation is **not runnable yet**. `require_first_activation_native_boundary`
+refuses before SSH, deployment locks, transfer, stop, installation or recovery.
+The native operator owns the missing genuine serving-C2 native verification invocation and
+receipt contract. C2's signed attestation body has no `observed_at_unix_ms`; the
+new helper's mandatory signed-clock body cannot authenticate it through a
+synthetic clock, decoder fallback or caller-provided success flag. Admission must
+reauthenticate the original detached owner signature and held C2 native
+originals, then integrate real first-stop intent/checkpoint records and fresh
+candidate native verification into the existing locked containment state
+machine. A failed first start needs its own complete actual stopped ancestry;
+the plan refuses the completed-update `failed_start` contract rather than
+inventing historical completion. Existing completed-update/recovery custody
+requirements remain intact, including reset-owner refusal.
+
+Focused controls: `python3 -m pytest -q pytests/scripts/test_taira_adoption.py
+pytests/scripts/test_taira_first_activation.py`.
 No full regression or fixed 24-hour test is a prerequisite for this producer.
