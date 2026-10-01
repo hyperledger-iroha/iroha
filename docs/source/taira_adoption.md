@@ -1,0 +1,97 @@
+# Current-state Taira adoption producer
+
+[`scripts/taira_adoption.py`](../../scripts/taira_adoption.py) creates a new
+`taira.ledger-adoption.baseline.v1` for an already running four-validator ledger.
+It does not replay public reset, stop validators, restore a snapshot, switch
+selectors, submit transactions, sign with runtime keys, or qualify a release.
+The serving development profile remains explicitly unqualified.
+
+The three actions are separate:
+
+- `plan-only --plan <draft> --output <new-file>` validates and canonicalizes a
+  closed local intent without inspecting files or contacting hosts. Sign those
+  exact bytes through the approved owner signing procedure.
+- `inspect --plan <signed-plan> --signature <detached-signature> --owner-key
+  <public-export> --owner-fingerprint <independent-fingerprint>` verifies the
+  exact plan signature and public source/build/byte closure without contacting
+  nodes. This is public-input admission, not a live observation.
+- `apply` takes the same four authorization arguments and runs directly on the
+  approved AArch64 Linux guest as root. The signed boot ID and existing native
+  deployment locks must match. Use the approved pinned MacStadium SSH route to
+  execute the signed controller; this script discovers no route or credential.
+
+All control files must be canonical absolute, owner-owned, unlinked regular
+files in safe directories. Caller-selected plan/signature/public-key controls
+are mode `0600`. An exported key containing private packets is rejected. The
+owner fingerprint comes independently from the caller, never from the plan or
+the node response. Only a five-minute authorization interval is admitted; this
+is replay/freshness protection for this observation, not a deployment soak.
+
+The closed plan pins the source and controller commits/trees/full GPG signers,
+public key exports, and the complete five-module executed source closure. The
+loader executes source bytes rather than adjacent cached Python bytecode.
+The installed build uses the existing exact carrier manifest and original
+build-result digest. Daemon and CLI hashes/sizes must join that actual dev
+manifest. Owner authorization binds this source/binary selection independently;
+an offline finality helper does not authenticate that mapping.
+
+Every role pins its distinct C2 release selector, executable and CLI, generated
+unit and literal process argv, config and beacon files, serving signed genesis,
+BLS node identity, and native node/build/effective-config fingerprints. Role
+ports are exactly `8080`, `8081`, `8082`, `8083`. The shared genesis also pins the
+canonical network/chain identity, original signing public key, independently
+selected genesis context, ordered validator roster and operation anchor. An
+optional original native checkpoint has its own digest/height/context; proof
+prefixes are bounded by the helper's 128 successors.
+
+The helper descriptor pins the actual binary, independently GPG-authenticated
+source, exact helper source blob and a `taira.adoption-helper-build.v1` public
+observation. That observation has `source_commit`, `source_tree`, `target`,
+`build_exit_code`, `artifact_sha256`, `artifact_size`, `command_receipt` (an exact
+public `{path, sha256, size}` whose actual `exit_code` is zero), and
+`native_release_qualified: false`. Guest execution requires an AArch64 Linux
+helper. A separately built Linux x64 consumer verifier is a different artifact.
+
+Apply seals originals under `.routine-update.lock` and the existing native
+`.deployment.lock`. A retained reset owner is permitted only through the
+explicit read-only lease: the owner-signed `reset_owner` descriptor binds the
+exact fixed marker path, opaque SHA256 and size. Its sealed descriptor and
+metadata are checked before/after; its body never enters Python. The marker is
+never cleared, rewritten or reclaimed. A held deployment flock still refuses
+the operation. Mutating updater/storage callers retain their unconditional
+reset-owner refusal. Native hashing receives
+private config descriptors directly. Config validation sends native diagnostics
+directly to private files. Python reads no config, key, ledger or safety body.
+Daemon/CLI bytes are hashed at admission and completion; intermediate GETs check
+the exact retained file/process/selector/store metadata without repeatedly
+hashing gigabyte binaries.
+
+Each node gets a distinct freshly generated challenge. The maintained bounded
+direct-loopback HTTP observer retains exact status, attestation and per-height
+proof response bytes. The new prefix envelope embeds the validated original
+proof JSON slices. Status responses are bounded to 1 MiB, attestations and each
+proof to 8 MiB, and the complete proof chain to 64 MiB. The pinned native
+`taira_finality_verify` verifies node signatures, signed genesis and the entire
+selected prefix through the observed tip. The original native report retains
+its false owner-authority/source-mapping/mutation claims. It is never relabeled
+as deployment acceptance. Native verified tip hashes must also match each
+retained canonical Kura journal.
+
+Only after four equal verified tips, fresh readiness, unchanged process,
+selector/config/genesis/store metadata, and final held-descriptor checks pass
+does the operation publish `baseline.json`. It retains the original signed
+intent, detached signature, public key and native HTTP/helper originals. Failed
+directories remain evidence; an operation name is never reused. These advisory
+locks do not claim a continuous fence against unrelated root actors or normal
+future consensus activity.
+
+The baseline is a new present-state observation. It contains no fabricated
+`after.json`, `checkpoint-stopped.json`, `checkpoint-restored.json`, or completed
+update result. The existing updater explicitly refuses both adoption schema
+types: its separate per-role predecessor/first-real-stop adapter remains a
+TODO. A future adapter must take a real new stop checkpoint and require the
+ordinary authenticated Strict restoration before issuing update completion.
+Existing completed-update proof requirements remain intact.
+
+Focused controls: `python3 -m pytest -q pytests/scripts/test_taira_adoption.py`.
+No full regression or fixed 24-hour test is a prerequisite for this producer.

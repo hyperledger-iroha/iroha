@@ -38,6 +38,16 @@ BOUND = False
 DEPLOYMENT_LOCK_FD = None
 RETIRED_WORKER_STATE = Path('/var/lib/taira-epoch-supervisor')
 RETIRED_WORKER_UNIT = Path('/etc/systemd/system/iroha-taira-epoch-supervisor.service')
+ADOPTION_PREDECESSOR_SCHEMA = 'taira.ledger-adoption.baseline.v1'
+
+
+def reject_unadapted_adoption(schema):
+    """Keep a new observation baseline distinct from completed update receipts."""
+    # TODO: implement the per-role daemon predecessor and first real stopped
+    # checkpoint adapter before accepting an adoption baseline as update input.
+    need(schema not in (ADOPTION_PREDECESSOR_SCHEMA, 'taira.ledger-adoption.plan.v1'),
+         'adoption baseline requires the per-role predecessor/first-stop checkpoint adapter; '
+         'it is not a completed daemon update receipt')
 
 
 def reject_retired_worker_plan(plan):
@@ -61,6 +71,8 @@ def configure(plan):
     need(not BOUND, 'one deployment per guest process')
     reject_retired_worker_plan(plan)
     deployment = plan['deployment']
+    reject_unadapted_adoption(deployment['current']['plan_schema'])
+    reject_unadapted_adoption(deployment['current']['result_schema'])
     BASE = Path(deployment['runtime_root'])
     STATE_ROOT = Path(deployment['state_root'])
     CONFIG_ROOT = Path(deployment['config_root'])
@@ -525,7 +537,8 @@ def public_probe(index, route, *, name=None):
     label = f'role={ROLES[index]} endpoint={route}'
     accept = 'text/plain' if route == '/readyz' else 'application/json'
     try:
-        raw = command(['/usr/bin/curl', '--fail', '--silent', '--show-error', '--max-time', '8',
+        raw = command(['/usr/bin/curl', '-q', '--noproxy', '*', '--proto', '=http',
+                       '--max-filesize', '2097152', '--fail', '--silent', '--show-error', '--max-time', '8',
                        '--write-out', '\n%{http_code}', '-H', 'Accept: ' + accept,
                        f'http://127.0.0.1:{PORTS[index]}{route}'],
                       timeout=10, name=name, allowed_exit_codes=(0, 22))
@@ -1187,6 +1200,7 @@ def retained_attempt(plan):
         return retained_public_record(directory, name)
 
     intent = public_record('intent.json')
+    reject_unadapted_adoption(intent.get('schema'))
     reject_retired_worker_plan(intent)
     digest = hashlib.sha256(json.dumps(intent, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     need(digest == prior['intent_sha256'], 'predecessor intent differs')
@@ -1497,12 +1511,44 @@ def verify_prepared_artifacts(plan):
         os.close(fd)
 
 
+def observation_owner_identity(reference, fd):
+    """Native-hash a sealed retained reset owner without reading its private body."""
+    need(isinstance(reference, dict) and set(reference) == {'path', 'sha256', 'size'}
+         and reference['path'] == str(DEPLOYMENT_STATE_ROOT / '.reset-owner.json')
+         and isinstance(reference['sha256'], str) and re.fullmatch('[0-9a-f]{64}', reference['sha256'])
+         and type(reference['size']) is int and 0 < reference['size'] <= 65536,
+         'read-only reset owner reference differs')
+    info = os.fstat(fd)
+    before = [info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+              info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    need(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and info.st_nlink == 1
+         and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == reference['size']
+         and before == stamp(reference['path']), 'retained read-only reset owner custody differs')
+    os.lseek(fd, 0, os.SEEK_SET)
+    result = subprocess.run(['/usr/bin/sha256sum'], stdin=fd, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=10, env=ENV)
+    need(result.returncode == 0 and result.stdout == (reference['sha256'] + '  -\n').encode(),
+         'retained read-only reset owner digest differs')
+    after = os.fstat(fd)
+    need(before == [after.st_dev, after.st_ino, after.st_mode, after.st_uid, after.st_gid,
+                    after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns]
+         == stamp(reference['path']), 'retained read-only reset owner changed')
+    return before
+
+
 @contextlib.contextmanager
-def deployment_locks(plan):
-    """Hold the same two exact owner locks for storage admission and mutation."""
+def deployment_locks(plan, *, read_only_observation=False, observation_owner=None):
+    """Hold exact owner locks; a read-only lease may preserve a pinned reset owner.
+
+    Mutation/storage callers use the unchanged default and refuse every reset
+    owner. The observation exception only hashes an owner-authorized descriptor;
+    it never reads, clears, rewrites or reclaims the native owner token.
+    """
     import fcntl
     global DEPLOYMENT_LOCK_FD
+    need(type(read_only_observation) is bool, 'explicit read-only observation mode required')
     held = []
+    owner_fd = None
     try:
         for root, name in ((Path(plan['deployment']['runtime_root']), '.routine-update.lock'),
                            (DEPLOYMENT_STATE_ROOT, '.deployment.lock')):
@@ -1525,11 +1571,28 @@ def deployment_locks(plan):
                  'guest deployment lock changed')
         DEPLOYMENT_LOCK_FD = held[-1]
         reject_retired_epoch_worker()
-        need(not os.path.lexists(DEPLOYMENT_STATE_ROOT / '.reset-owner.json'),
-             'retained reset owner blocks updater; never reclaim or clear it')
-        yield
+        marker = DEPLOYMENT_STATE_ROOT / '.reset-owner.json'
+        owner_stamp = None
+        if read_only_observation and observation_owner is not None:
+            need(observation_owner.get('path') == str(marker), 'read-only reset owner path differs')
+            stamp(marker)
+            owner_fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            owner_stamp = observation_owner_identity(observation_owner, owner_fd)
+        else:
+            need(observation_owner is None and not os.path.lexists(marker),
+                 'retained reset owner blocks updater; never reclaim or clear it')
+        yield {'read_only_observation': read_only_observation, 'reset_owner_reference': observation_owner,
+               'reset_owner_stamp': owner_stamp}
+        if read_only_observation:
+            if owner_fd is not None:
+                need(observation_owner_identity(observation_owner, owner_fd) == owner_stamp,
+                     'retained reset owner changed across observation lease')
+            else:
+                need(not os.path.lexists(marker), 'reset owner appeared during observation lease')
     finally:
         DEPLOYMENT_LOCK_FD = None
+        if owner_fd is not None:
+            os.close(owner_fd)
         for fd in reversed(held):
             os.close(fd)
 

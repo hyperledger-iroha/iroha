@@ -19,7 +19,8 @@ import fcntl
 from urllib.parse import urlsplit
 import taira_retry as retry
 from taira_update_guest import (COHORT_MAX_TIMEOUT_SECONDS, MAX_FAILED_START_ATTEMPTS,
-                                reject_retired_worker_plan, validate_update_plan_shape)
+                                reject_retired_worker_plan, reject_unadapted_adoption,
+                                validate_update_plan_shape)
 import base64
 import hashlib
 import importlib.util
@@ -124,6 +125,8 @@ def validate_deployment(value):
     need(type(value['replay_floor']) is int and value['replay_floor'] > 0,
          'explicit retained replay floor required')
     current = value['current']
+    reject_unadapted_adoption(current.get('plan_schema'))
+    reject_unadapted_adoption(current.get('result_schema'))
     need(set(current) == {'commit', 'daemon', 'attempt_name', 'plan_schema', 'result_schema',
                          'local_plan', 'local_plan_sha256'}, 'current installation fields differ')
     need(re.fullmatch('[0-9a-f]{40}', current['commit']) is not None
@@ -206,6 +209,7 @@ def failed_start_inputs(reference, deployment, prior, guest, operation, candidat
 
 
 def make_plan(build, deployment, prior, guest, operation, failed_start=None):
+    reject_unadapted_adoption(prior.get('schema'))
     reject_retired_worker_plan(prior)
     commit = build['commit']
     artifacts = validate_build(build, commit)

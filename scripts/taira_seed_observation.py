@@ -150,9 +150,11 @@ def _constant(value):
     raise SeedObservationError('invalid public JSON number')
 
 
-def _get(node, path, headers, deadline):
+def _get(node, path, headers, deadline, *, retain_bytes=False, maximum=MAX_BYTES):
     """One bounded direct request, including identity rechecks on every failure."""
     _identity(node, deadline)
+    _need(type(maximum) is int and 0 < maximum <= 8 * 1024 * 1024,
+          'invalid public response byte bound')
     connection = timer = response = None
     expired = threading.Event()
     try:
@@ -183,7 +185,7 @@ def _get(node, path, headers, deadline):
         transfers = response.headers.get_all('Transfer-Encoding', [])
         _need(len(lengths) <= 1 and len(transfers) <= 1 and not (lengths and transfers),
               'ambiguous public response framing')
-        _need(not lengths or (re.fullmatch('[0-9]+', lengths[0]) and int(lengths[0]) <= MAX_BYTES),
+        _need(not lengths or (re.fullmatch('[0-9]+', lengths[0]) and int(lengths[0]) <= maximum),
               'public response exceeds bound')
         _need(not transfers or transfers[0].lower() == 'chunked', 'invalid public response encoding')
         _need(response.headers.get('Content-Encoding', 'identity').lower() == 'identity'
@@ -194,16 +196,16 @@ def _get(node, path, headers, deadline):
             # HTTPConnection may detach its socket for Connection: close. The
             # response retains that same socket until its final byte is read.
             response.fp.raw._sock.settimeout(timeout)
-            block = response.read1(min(65536, MAX_BYTES + 1 - len(body)))
+            block = response.read1(min(65536, maximum + 1 - len(body)))
             if not block:
                 break
             body.extend(block)
-            _need(len(body) <= MAX_BYTES, 'public response exceeds bound')
+            _need(len(body) <= maximum, 'public response exceeds bound')
         _need(not lengths or len(body) == int(lengths[0]), 'truncated public response')
         _remaining(request_deadline)
         document = json.loads(body.decode('utf-8'), object_pairs_hook=_object, parse_constant=_constant)
         _remaining(request_deadline)
-        return document
+        return (document, bytes(body)) if retain_bytes else document
     except _Retryable:
         raise
     except (TimeoutError, ConnectionError, http.client.RemoteDisconnected, http.client.IncompleteRead):
@@ -233,6 +235,15 @@ def _get(node, path, headers, deadline):
                     connection.close()
             finally:
                 _identity(node, deadline)
+
+
+def get_public_original(node, path, headers, deadline, *, maximum=MAX_BYTES):
+    """Return validated JSON and exact body bytes through the same bounded GET.
+
+    This preserves node-produced attestation/proof originals without rebuilding
+    signed public input. Existing callers retain the parsed-only contract.
+    """
+    return _get(node, path, headers, deadline, retain_bytes=True, maximum=maximum)
 
 
 def _hash(value):
