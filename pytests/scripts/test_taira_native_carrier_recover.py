@@ -217,6 +217,90 @@ def test_descriptor_custody_detects_replacement_before_acceptance(inputs):
             replacement.replace(p)
 
 
+def test_public_original_signature_worker_preserves_original_path_bytes_and_mode(inputs, monkeypatch):
+    mock_native(monkeypatch, inputs)
+    row = inputs.plan["original_files"]["build_signature"]
+    path = Path(row["path"]); path.chmod(0o644)
+    original = path.read_bytes()
+    identity = owner.release.file_identity(path.stat())
+    result = owner.execute(inputs.plan, b.canonical(inputs.plan), inputs.signature,
+                           b.sha(b.canonical(inputs.plan)), inputs.plan["owner"]["signer"])
+    assert {k: result["original_files"]["build_signature"][k] for k in row} == row
+    assert Path(result["original_files"]["build_signature"]["retained_path"]).read_bytes() == original
+    assert path.read_bytes() == original and owner.release.file_identity(path.stat()) == identity
+    assert result["original_producer_exit"] == 1 and result["cargo_rerun"] is False
+
+
+def test_generic_original_reader_still_rejects_public0644_signature(inputs):
+    import contextlib
+    row = inputs.plan["original_files"]["build_signature"]
+    Path(row["path"]).chmod(0o644)
+    with contextlib.ExitStack() as held, pytest.raises(RuntimeError, match="custody"):
+        owner.pin_original(held, row)
+
+
+def test_other_original_roles_do_not_receive_public_signature_exception(inputs, monkeypatch):
+    mock_native(monkeypatch, inputs)
+    Path(inputs.plan["original_files"]["build_stderr"]["path"]).chmod(0o644)
+    with pytest.raises(RuntimeError, match="custody"):
+        owner.execute(inputs.plan, b.canonical(inputs.plan), inputs.signature,
+                      b.sha(b.canonical(inputs.plan)), inputs.plan["owner"]["signer"])
+    assert not Path(inputs.plan["output_dir"], "custody.json").exists()
+
+
+@pytest.mark.parametrize("change", ["anchor_mode", "parent_mode", "parent_symlink", "file_symlink",
+                                   "file_owner", "hardlink", "bytes", "size", "outside", "wrong_suffix"])
+def test_public_signature_reader_rejects_unprotected_or_changed_inputs(tmp_path, monkeypatch, change):
+    anchor = tmp_path / "runtime"; anchor.mkdir(mode=0o700)
+    parent = anchor / "preparation"; parent.mkdir(mode=0o700)
+    path = parent / "original.json.asc"
+    row = public_file(path, b"public detached signature", 0o644)
+    if change == "anchor_mode": anchor.chmod(0o755)
+    elif change == "parent_mode": parent.chmod(0o750)
+    elif change == "parent_symlink":
+        parent.rename(anchor / "retained"); parent.symlink_to(anchor / "retained", target_is_directory=True)
+    elif change == "file_symlink":
+        path.rename(parent / "retained.asc"); path.symlink_to(parent / "retained.asc")
+    elif change == "file_owner":
+        original_fstat = owner.os.fstat
+        def wrong_owner(fd):
+            info = original_fstat(fd)
+            if owner.stat.S_ISREG(info.st_mode):
+                fields = {name: getattr(info, name) for name in ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid",
+                          "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns")}
+                return SimpleNamespace(**dict(fields, st_uid=info.st_uid + 1))
+            return info
+        monkeypatch.setattr(owner.os, "fstat", wrong_owner)
+    elif change == "hardlink": os.link(path, parent / "alias.asc")
+    elif change == "bytes": row["sha256"] = "0" * 64
+    elif change == "size": row["size"] += 1
+    elif change == "outside": anchor = tmp_path / "other"; anchor.mkdir(mode=0o700)
+    elif change == "wrong_suffix": path.rename(path.with_suffix(".log")); row["path"] = str(path.with_suffix(".log"))
+    with pytest.raises((RuntimeError, OSError, owner.contract.ReleaseArtifactError)):
+        with owner.public_build_signature_original(row, anchor): pytest.fail("invalid signature must not be yielded")
+
+
+@pytest.mark.parametrize("change", ["bytes", "file_replace", "file_mode", "parent_mode", "ancestor_mode", "parent_replace", "anchor_replace"])
+def test_public_signature_lease_rechecks_bytes_named_file_and_every_held_ancestor(tmp_path, change):
+    anchor = tmp_path / "runtime"; anchor.mkdir(mode=0o700)
+    parent = anchor / "preparation"; parent.mkdir(mode=0o700)
+    path = parent / "original.json.asc"
+    row = public_file(path, b"public detached signature", 0o644)
+    with pytest.raises((RuntimeError, OSError, owner.contract.ReleaseArtifactError)):
+        with owner.public_build_signature_original(row, anchor) as (fd, info):
+            assert owner.read_fd(fd, info.size) == path.read_bytes()
+            if change == "bytes": path.write_bytes(b"changed detached contents")
+            elif change == "file_replace":
+                replacement = parent / "replacement.asc"; public_file(replacement, path.read_bytes(), 0o644); replacement.replace(path)
+            elif change == "file_mode": path.chmod(0o600)
+            elif change == "parent_mode": parent.chmod(0o755); parent.chmod(0o700)
+            elif change == "ancestor_mode": anchor.chmod(0o755); anchor.chmod(0o700)
+            elif change == "parent_replace":
+                parent.rename(anchor / "retained"); parent.mkdir(mode=0o700); public_file(path, b"public detached signature", 0o644)
+            elif change == "anchor_replace":
+                anchor.rename(tmp_path / "retained"); anchor.mkdir(mode=0o700)
+
+
 def test_missing_or_changed_existing_lock_fails_without_creating_output(inputs):
     row = inputs.plan["locks"]["lane_session"]; Path(row["path"]).unlink()
     with pytest.raises((OSError, RuntimeError, owner.contract.ReleaseArtifactError)):

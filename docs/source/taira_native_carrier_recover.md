@@ -34,6 +34,13 @@ The closed fields are defined and checked by `validate_plan`:
   failure, and original before/after source-signature exits/stderr. Build/launch
   roles must have their exact maintained filenames beneath their retained roots.
   The worker retains descriptors and copies their exact bytes into `originals`.
+  Only the original `build_signature` may retain mode 0644: its original path
+  must remain beneath the shared original build/source runtime, with every
+  ancestor from that runtime to its parent held as owner-only 0700. The reader
+  holds the original regular file without following links and rechecks its
+  owner, single link, exact metadata, named path and signed hash/size, plus all
+  held ancestor metadata and paths, before accepting the copy. Other originals
+  and the new recovery signature retain their owner-only file requirement.
 - `locks`: `lane_role`, `lane_session`, `source_session`, `attempt_session`.
   Each reference additionally supplies the independently observed nine-element
   `taira_release.file_identity` list: device, inode, mode, link count, UID, GID,

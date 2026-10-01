@@ -186,6 +186,61 @@ def pin_original(stack, row, *, limit=MAX_RECORD):
     return fd, info
 
 
+@contextlib.contextmanager
+def public_build_signature_original(row, anchor, *, limit=MAX_RECORD):
+    """Lease only an original public 0644 signature behind held 0700 ancestors."""
+    path = release.real_path(build.absolute(row["path"]))
+    anchor = release.real_path(build.absolute(str(anchor)))
+    build.need(path.is_relative_to(anchor) and path != anchor and path.suffix == ".asc",
+               "public build signature must stay below its original private runtime")
+    directories, fd, reopened = [], -1, -1
+    try:
+        root, _, root_info = contract._open_absolute_directory(anchor, "public build signature runtime")
+        directories.append((root, None, None, release.file_identity(root_info)))
+        build.need(root_info.st_uid == os.geteuid() and stat.S_IMODE(root_info.st_mode) == 0o700,
+                   "public build signature ancestor must remain owner-held 0700")
+        parent = root
+        for component in path.relative_to(anchor).parts[:-1]:
+            named = os.stat(component, dir_fd=parent, follow_symlinks=False)
+            child = os.open(component, contract._directory_open_flags(), dir_fd=parent)
+            opened = os.fstat(child)
+            directories.append((child, parent, component, release.file_identity(opened)))
+            build.need(release.file_identity(named) == release.file_identity(opened)
+                       and stat.S_ISDIR(opened.st_mode) and opened.st_uid == os.geteuid()
+                       and stat.S_IMODE(opened.st_mode) == 0o700,
+                       "public build signature ancestor must remain owner-held 0700")
+            parent = child
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
+        before = os.fstat(fd)
+        identity = release.file_identity(before)
+        build.need(identity == release.file_identity(named) and stat.S_ISREG(before.st_mode)
+                   and before.st_uid == os.geteuid() and before.st_nlink == 1
+                   and stat.S_IMODE(before.st_mode) == 0o644 and 0 < before.st_size == row["size"] <= limit,
+                   "public build signature custody/size differs")
+        build.need(build.sha(read_fd(fd, before.st_size)) == row["sha256"], "public build signature bytes differ")
+        info = contract.StableFile(sha256=row["sha256"], size=before.st_size, mode=0o644, device=before.st_dev,
+                                   inode=before.st_ino, mtime_ns=before.st_mtime_ns, ctime_ns=before.st_ctime_ns, link_count=1)
+        yield fd, info
+        build.need(build.sha(read_fd(fd, info.size)) == info.sha256
+                   and identity == release.file_identity(os.fstat(fd))
+                   == release.file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
+                   "public build signature changed during observation")
+        reopened, _, current = contract._open_absolute_directory(anchor, "public build signature runtime")
+        build.need(release.file_identity(current) == directories[0][3], "public build signature runtime path changed")
+        for held, held_parent, component, original in directories:
+            build.need(release.file_identity(os.fstat(held)) == original,
+                       "public build signature ancestor changed during observation")
+            if held_parent is not None:
+                build.need(release.file_identity(os.stat(component, dir_fd=held_parent, follow_symlinks=False)) == original,
+                           "public build signature ancestor path changed")
+    finally:
+        for value in (fd, reopened):
+            if value >= 0: os.close(value)
+        for held, _, _, _ in reversed(directories): os.close(held)
+
+
 def read_fd(fd, size):
     """Read public bytes through their held descriptor, excluding growth."""
     raw = os.pread(fd, size + 1, 0)
@@ -199,7 +254,13 @@ def retain_originals(stack, plan, output):
     raw, inventory = {}, {}
     for name, row in plan["original_files"].items():
         limit = MAX_LOG if name.endswith(("stdout", "stderr")) else MAX_RECORD
-        fd, info = pin_original(stack, row, limit=limit)
+        if name == "build_signature" and stat.S_IMODE(Path(row["path"]).lstat().st_mode) == 0o644:
+            anchor = Path(plan["build_dir"]).parent
+            build.need(anchor == Path(plan["built_source"]["repo_root"]).parent,
+                       "public build signature requires the original shared private runtime")
+            fd, info = stack.enter_context(public_build_signature_original(row, anchor, limit=limit))
+        else:
+            fd, info = pin_original(stack, row, limit=limit)
         raw[name] = read_fd(fd, info.size)
         dest = directory / name
         contract.exclusive_write_bytes(dest, raw[name], mode=0o600); release.freeze(dest)
