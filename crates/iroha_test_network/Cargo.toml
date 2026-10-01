@@ -48,6 +48,9 @@ nonzero_ext = { workspace = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+iroha_deploy = { workspace = true }
 iroha_sumeragi = { workspace = true }
 iroha_core = { workspace = true, default-features = false, features = ["iroha-core-tests"] }
 irohad = { path = "../irohad", default-features = false, features = ["daemon"] }
+rcgen = "0.14.5"
+tokio-rustls = { workspace = true, features = ["ring"] }

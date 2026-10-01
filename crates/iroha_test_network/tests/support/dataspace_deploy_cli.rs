@@ -25,8 +25,10 @@ use std::{
     path::PathBuf,
 };
 
+#[path = "dataspace_deploy_tls.rs"]
+mod tls;
+
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-const OPERATION: &str = "clean-client-dpn";
 const CADENCE: Duration = Duration::from_secs(2);
 const PHASES: [&str; 3] = ["catalog", "bootstrap", "aliases"];
 
@@ -83,9 +85,59 @@ struct TrustPeer {
 
 #[derive(JsonSerialize)]
 struct Trust {
+    observer_routing: ObserverRouting,
+    chain: iroha_model_base::chain::ChainId,
+    account_chain_discriminant: u16,
     genesis_public_key: PublicKey,
     genesis_signed_wire_hex: String,
     peers: Vec<TrustPeer>,
+}
+
+#[derive(JsonSerialize)]
+#[norito(tag = "mode", content = "binding")]
+enum ObserverRouting {
+    #[norito(rename = "validator_guest_loopback")]
+    ValidatorGuestLoopback { host_identity_sha256: String },
+}
+
+fn fixture_host_identity() -> Result<String> {
+    use std::{
+        io::Read as _,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    };
+    let path = Path::new("/etc/ssh/ssh_host_ed25519_key.pub");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    let before = file.metadata()?;
+    ensure!(
+        before.is_file() && before.len() > 0 && before.len() <= 4096,
+        "fixture public SSH host identity is not a bounded regular file"
+    );
+    let mut text = String::new();
+    std::io::Read::by_ref(&mut file)
+        .take(4097)
+        .read_to_string(&mut text)?;
+    let fields = text.split_ascii_whitespace().collect::<Vec<_>>();
+    let after = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    ensure!(
+        fields.len() >= 2
+            && fields.len() <= 3
+            && fields[0] == "ssh-ed25519"
+            && before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.modified()? == after.modified()?
+            && named.is_file()
+            && named.dev() == before.dev()
+            && named.ino() == before.ino(),
+        "fixture public SSH host identity changed or is not canonical Ed25519"
+    );
+    Ok(hex(&iroha_crypto::sha256(
+        format!("{} {}", fields[0], fields[1]).as_bytes(),
+    )))
 }
 
 /// Exact fresh fixture inputs supplied after native beacon installation.
@@ -186,6 +238,11 @@ fn fixture_trust(
     )?;
     Ok((
         Trust {
+            observer_routing: ObserverRouting::ValidatorGuestLoopback {
+                host_identity_sha256: fixture_host_identity()?,
+            },
+            chain: owner.chain.clone(),
+            account_chain_discriminant: owner.account_chain_discriminant,
             genesis_public_key: fixture.genesis_public_key.clone(),
             genesis_signed_wire_hex: hex(fixture.genesis_wire),
             peers,
@@ -282,11 +339,11 @@ fn assert_generated_lane_manifest(
             && descriptor.protected_namespaces.is_none()
             && descriptor.hooks.is_none()
             && descriptor.privacy_commitments.is_none(),
-        "native init changed the requested DPN lane manifest policy"
+        "native plan changed the requested DPN lane manifest policy"
     );
     let bindings = descriptor
         .validators
-        .ok_or_else(|| eyre!("native init omitted validator bindings"))?;
+        .ok_or_else(|| eyre!("native plan omitted validator bindings"))?;
     let expected = trust
         .peers
         .iter()
@@ -297,7 +354,7 @@ fn assert_generated_lane_manifest(
             && expected.len() == 4
             && authorities.len() == 4
             && bindings.len() == 4,
-        "native init must retain all four independently selected validator bindings"
+        "native plan must retain all four independently selected validator bindings"
     );
     let mut observed = BTreeSet::new();
     for binding in bindings {
@@ -308,17 +365,17 @@ fn assert_generated_lane_manifest(
         let peer: PeerId = literal.parse()?;
         let authority = authorities
             .get(&peer)
-            .ok_or_else(|| eyre!("native init substituted a peer outside signed genesis"))?;
+            .ok_or_else(|| eyre!("native plan substituted a peer outside signed genesis"))?;
         let endpoint = expected
             .get(&peer)
-            .ok_or_else(|| eyre!("native init selected a peer outside its trust profile"))?;
+            .ok_or_else(|| eyre!("native plan selected a peer outside its trust profile"))?;
         ensure!(
             peer.to_string() == literal
                 && observed.insert(peer)
                 && binding.validator.as_deref()
                     == Some(authority.to_i105_for_discriminant(369)?.as_str())
                 && binding.torii_url.as_deref() == Some(endpoint.as_str()),
-            "native init changed or duplicated the signed authority/peer/endpoint binding"
+            "native plan changed or duplicated the signed authority/peer/endpoint binding"
         );
     }
     Ok(runtime)
@@ -374,34 +431,44 @@ fn public_phase_summary(report: Option<&Value>) -> Vec<Value> {
 
 struct Cli {
     binary: PathBuf,
-    config: PathBuf,
     operator: PathBuf,
+    definition: PathBuf,
+    trust: PathBuf,
+    state: PathBuf,
+    tls_certificate: PathBuf,
 }
 
 impl Cli {
-    async fn run(&self, arguments: &[&str], deadline: Instant) -> Result<Value> {
+    fn command(&self, operation: &str, timeout_ms: u64) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.binary);
+        command
+            .env_clear()
+            .env("SSL_CERT_FILE", &self.tls_certificate)
+            .arg("--machine")
+            .arg("--operator-private-key-file")
+            .arg(&self.operator)
+            .args(["dataspace", operation])
+            .arg(&self.definition)
+            .arg("--trust")
+            .arg(&self.trust)
+            .arg("--state")
+            .arg(&self.state)
+            .arg("--timeout-ms")
+            .arg(timeout_ms.to_string())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn run(&self, operation: &str, deadline: Instant) -> Result<Value> {
         let started = Instant::now();
-        let operation = arguments.first().copied().unwrap_or("unknown");
         eprintln!(
             "clean-client CLI {operation}: start, remaining {}ms",
             deadline.saturating_duration_since(started).as_millis()
         );
-        let mut command = tokio::process::Command::new(&self.binary);
+        let mut command = self.command(operation, remaining_cli_budget_ms(deadline, started)?);
         command
-            .env_clear()
-            .args(["--machine", "--config"])
-            .arg(&self.config)
-            .arg("--operator-private-key-file")
-            .arg(&self.operator)
-            .args(["taira", "dataspace-deploy"])
-            .args(arguments)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        if matches!(arguments.first(), Some(&"apply" | &"status")) {
-            let remaining_ms = remaining_cli_budget_ms(deadline, Instant::now())?;
-            command.args(["--timeout-ms", &remaining_ms.to_string()]);
-        }
+            .stderr(std::process::Stdio::inherit());
         let child = command
             .spawn()
             .wrap_err("failed to start native deployment CLI")?;
@@ -439,6 +506,73 @@ fn remaining_cli_budget_ms(deadline: Instant, now: Instant) -> Result<u64> {
         "native deployment deadline exhausted before child dispatch"
     );
     Ok(remaining_ms)
+}
+
+fn definition_text(
+    owner_key: &Path,
+    endpoint: &str,
+    network_id: iroha_data_model::NetworkId,
+) -> Result<String> {
+    let mut dataspace = toml::Table::new();
+    for (name, value) in [
+        ("name", "dpn"),
+        ("network", endpoint),
+        (
+            "owner_key",
+            owner_key
+                .to_str()
+                .ok_or_else(|| eyre!("fixture owner path is not UTF-8"))?,
+        ),
+        ("account_alias", "admin"),
+        ("visibility", "restricted"),
+        ("max_fee", "100"),
+    ] {
+        dataspace.insert(name.into(), toml::Value::String(value.into()));
+    }
+    dataspace.insert(
+        "network_id".into(),
+        toml::Value::String(network_id.to_string()),
+    );
+    dataspace.insert("lease_years".into(), toml::Value::Integer(1));
+    let mut definition = toml::Table::new();
+    definition.insert("dataspace".into(), toml::Value::Table(dataspace));
+    Ok(toml::to_string(&definition)?)
+}
+
+#[test]
+fn canonical_definition_binds_https_owner_network_and_paid_intent() {
+    use iroha_deploy::definition::{CommitteeSource, DataspaceDefinition, NetworkRef, Visibility};
+    let network_id = iroha_data_model::NetworkId::from_genesis_hash(
+        HashOf::from_untyped_unchecked(Hash::new(b"definition fixture genesis")),
+    );
+    let owner_key = Path::new("/fixture/runtime/ledger-signer.key");
+    let text = definition_text(owner_key, "https://127.0.0.1:9443/", network_id).unwrap();
+    let definition = DataspaceDefinition::parse(&text, "/fixture/dpn.toml", None).unwrap();
+    assert_eq!(definition.dataspace.name.to_string(), "dpn");
+    assert_eq!(definition.dataspace.network_id, Some(network_id));
+    assert_eq!(definition.dataspace.owner_key, owner_key);
+    assert_eq!(definition.dataspace.visibility, Visibility::Restricted);
+    assert_eq!(
+        definition.dataspace.account_alias.unwrap().to_string(),
+        "admin"
+    );
+    assert_eq!(definition.dataspace.lease_years, 1);
+    assert_eq!(
+        definition.dataspace.max_fee,
+        "100"
+            .parse::<iroha_primitives::numeric::Quantity>()
+            .unwrap()
+    );
+    assert_eq!(definition.committee.source, CommitteeSource::Network);
+    assert!(matches!(definition.dataspace.network, NetworkRef::Url(_)));
+    assert!(
+        DataspaceDefinition::parse(
+            &definition_text(owner_key, "http://127.0.0.1:9443/", network_id).unwrap(),
+            "/fixture/dpn.toml",
+            None,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -490,6 +624,7 @@ fn retained_transactions(
     plan: &Value,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+    let operation_id = text_field(plan, "operation_id")?;
     let transition: NexusCatalogTransitionV1 =
         json::from_value(field(plan, "catalog_transition")?.clone())?;
     let grant: AliasDataspaceBootstrapGrantV1 =
@@ -501,7 +636,7 @@ fn retained_transactions(
         let prepared: Value = json::from_slice(&bytes)?;
         ensure!(
             text_field(&prepared, "phase")? == phase
-                && text_field(&prepared, "operation_id")? == OPERATION,
+                && text_field(&prepared, "operation_id")? == operation_id,
             "retained phase identity differs"
         );
         let wire = unhex(text_field(&prepared, "signed_transaction_wire_hex")?)?;
@@ -686,68 +821,63 @@ where
     let journal = root.join("journal");
     fs::create_dir(&journal)?;
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700))?;
-    let cli = Cli {
-        binary: fixture.binary.to_owned(),
-        config: fixture.config.to_owned(),
-        operator: fixture.operator.to_owned(),
-    };
     let startup = Instant::now() + Duration::from_secs(180);
     let trust_path = root.join("trust.json");
     write_private(&trust_path, &json::to_vec(&trust)?)?;
-    let bundle = root.join("intent");
+    let parent = tls::Forwarder::start(root, &trust.peers[0].torii_origin).await?;
+    // Kagami's generated ledger signer is the exact owner of client.toml. The
+    // definition supplies that existing private path; no credential is copied.
+    let owner_key = fixture
+        .config
+        .parent()
+        .ok_or_else(|| eyre!("fixture client has no parent"))?
+        .join("runtime/ledger-signer.key");
+    let definition = root.join("dpn.toml");
+    write_private(
+        &definition,
+        definition_text(&owner_key, &parent.endpoint, owner.network_id)?.as_bytes(),
+    )?;
+    let cli = Cli {
+        binary: fixture.binary.to_owned(),
+        operator: fixture.operator.to_owned(),
+        definition,
+        trust: trust_path,
+        state: journal.clone(),
+        tls_certificate: parent.certificate.clone(),
+    };
     let payment = iroha_config::parameters::defaults::nexus::fees::fee_asset_id();
     let idle_before = drained(fixture.clients, startup).await?;
     let deadline = Instant::now() + Duration::from_secs(180);
-    let intent = cli
-        .run(
-            &[
-                "init",
-                "--dataspace",
-                "dpn",
-                "--lane-id",
-                "6",
-                "--lane-profile",
-                "restricted-full-replica",
-                "--account-alias",
-                "admin",
-                "--trust",
-                trust_path.to_str().unwrap(),
-                "--payment-asset",
-                &payment,
-                "--alias-create-maximum",
-                "0.5",
-                "--transaction-fee-maximum",
-                "100",
-                "--lease-years",
-                "1",
-                "--quote-lifetime-secs",
-                "3600",
-                "--operation-id",
-                OPERATION,
-                "--output-dir",
-                bundle.to_str().unwrap(),
-            ],
-            deadline,
+    let plan_report = cli.run("plan", deadline).await?;
+    let operation_id = hex(&iroha_crypto::sha256(
+        (
+            "iroha:dataspace-operation:v1",
+            owner.network_id,
+            owner.account.clone(),
+            "dpn".to_owned(),
         )
-        .await?;
-    let generated_manifest = assert_generated_lane_manifest(&intent, &trust, &authorities)?;
-    let deployment = bundle.join("deployment.json");
+            .encode(),
+    ));
+    let operation = journal.join(&operation_id);
     ensure!(
-        json::from_slice::<Value>(&fs::read(&deployment)?)? == intent,
-        "native init retained a different deployment intent from its reported output"
+        text_field(&plan_report, "schema")? == "iroha.dataspace.plan.v1"
+            && text_field(&plan_report, "operation_id")? == operation_id
+            && Path::new(text_field(&plan_report, "state_path")?) == operation
+            && field(&plan_report, "deployment_complete")?.as_bool() == Some(false),
+        "native definition plan changed its independently derived operation or state binding"
     );
-    let plan = cli
-        .run(
-            &[
-                "plan",
-                "--manifest",
-                deployment.to_str().unwrap(),
-                "--journal-dir",
-                journal.to_str().unwrap(),
-            ],
-            deadline,
-        )
-        .await?;
+    let plan: Value = json::from_slice(&fs::read(operation.join("plan.json"))?)?;
+    ensure!(
+        text_field(&plan, "operation_id")? == operation_id,
+        "retained plan differs from its native report operation"
+    );
+    let manifest = field(&plan, "manifest")?;
+    let generated_manifest = assert_generated_lane_manifest(manifest, &trust, &authorities)?;
+    ensure!(
+        text_field(field(manifest, "spending")?, "asset_definition_id")? == payment
+            && text_field(field(manifest, "spending")?, "max_fee")? == "100",
+        "native definition must retain the current fee asset and explicit spending cap"
+    );
     let baseline: LaneLifecycleStatusV1 = json::from_value(field(&plan, "baseline")?.clone())?;
     ensure!(
         baseline.validate()? == expected_catalog
@@ -762,9 +892,8 @@ where
     );
     ensure!(
         drained(fixture.clients, deadline).await? == idle_before,
-        "init/plan submitted a transaction"
+        "definition plan submitted a transaction"
     );
-    let operation = journal.join(OPERATION);
     // A real catalog operation reaches the first mandatory pulse while the installed
     // session has no local provider. Only this deliberate observation deadline is resumed;
     // malformed proof, rejection, or any other native error remains a test failure.
@@ -772,16 +901,8 @@ where
         idle_before.iter().all(|(height, _, _)| *height == 5),
         "missing-provider test must start at certified install height 5"
     );
-    let mut pending = tokio::process::Command::new(&cli.binary);
+    let mut pending = cli.command("apply", 15_000);
     pending
-        .env_clear()
-        .args(["--machine", "--config"])
-        .arg(&cli.config)
-        .arg("--operator-private-key-file")
-        .arg(&cli.operator)
-        .args(["taira", "dataspace-deploy", "apply", "--journal-dir"])
-        .arg(&journal)
-        .args(["--operation-id", OPERATION, "--timeout-ms", "15000"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -798,18 +919,7 @@ where
                 .contains("dataspace deployment deadline elapsed during phase catalog observation"),
         "provider-unavailable catalog must fail only its bounded pending observation; see retained native stderr"
     );
-    let before_recovery = cli
-        .run(
-            &[
-                "status",
-                "--journal-dir",
-                journal.to_str().unwrap(),
-                "--operation-id",
-                OPERATION,
-            ],
-            deadline,
-        )
-        .await?;
+    let before_recovery = cli.run("status", deadline).await?;
     ensure!(
         text_field(&before_recovery, "state")? == "pending",
         "missing provider cannot complete or reject useful catalog work"
@@ -867,16 +977,7 @@ where
     );
     activate_providers().await?;
     let report = cli
-        .run(
-            &[
-                "apply",
-                "--journal-dir",
-                journal.to_str().unwrap(),
-                "--operation-id",
-                OPERATION,
-            ],
-            deadline,
-        )
+        .run("apply", deadline)
         .await
         .wrap_err("single bounded native apply failed")?;
     assert_completed(&report, &operation, &trust)?;
@@ -888,18 +989,7 @@ where
     let retained = retained_transactions(&operation, &owner, &plan)?;
     let idle_after = drained(fixture.clients, deadline).await?;
     for command in ["apply", "status", "apply", "status"] {
-        let report = cli
-            .run(
-                &[
-                    command,
-                    "--journal-dir",
-                    journal.to_str().unwrap(),
-                    "--operation-id",
-                    OPERATION,
-                ],
-                deadline,
-            )
-            .await?;
+        let report = cli.run(command, deadline).await?;
         assert_completed(&report, &operation, &trust)?;
         ensure!(
             retained_transactions(&operation, &owner, &plan)? == retained,
@@ -918,6 +1008,7 @@ where
     eprintln!(
         "clean client completed three paid deployment phases on all four peers; repeats and idle remained unchanged"
     );
+    parent.stop().await?;
     // Return the exact catalog identity already checked against owner, network,
     // instructions, dispatch claim and all-four authenticated completion above.
     let catalog: Value = json::from_slice(&retained["catalog.prepared.json"])?;
@@ -1041,6 +1132,11 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::nexus::NativeLaneValidatorBindingV1;
     let trust = Trust {
+        observer_routing: ObserverRouting::ValidatorGuestLoopback {
+            host_identity_sha256: hex(&iroha_crypto::sha256(b"binding unit fixture host")),
+        },
+        chain: CHAIN.parse().unwrap(),
+        account_chain_discriminant: 369,
         genesis_public_key: KeyPair::from_seed(vec![50; 32], Algorithm::Ed25519)
             .public_key()
             .clone(),
