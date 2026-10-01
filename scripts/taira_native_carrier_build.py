@@ -251,6 +251,7 @@ def git_runner(plan, env):
     """Construct pinned native Git calls, excluding replace objects and local hooks."""
     def git(root, *args):
         command = [plan["tools"]["git"]["path"], "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+                   "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "credential.helper=",
                    "-c", "gpg.format=openpgp", "-c", "gpg.program=" + plan["tools"]["gpg"]["path"], *args]
         result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, check=False, timeout=60)
@@ -259,8 +260,13 @@ def git_runner(plan, env):
     return git
 
 
-def verify_source(plan, git, env, output, label):
-    """Prove the exact clean signed HEAD, tree, Cargo.lock and executed source closure."""
+def verify_source(plan, git, env, output, label, *, executed_controller=True):
+    """Verify a signed checkout; builds additionally require the executed closure.
+
+    Postcheck recovery verifies the original built checkout separately from its
+    newer executed controller. Its recorded module hashes always come from the
+    selected signed checkout, never from a different controller's loaded bytes.
+    """
     source = plan["source"]
     root, commit = absolute(source["repo_root"]), source["commit"]
     private_directory(root)
@@ -282,15 +288,20 @@ def verify_source(plan, git, env, output, label):
     rows = release.source_snapshot(root, entries)
     by_path = {row["path"]: row for row in rows}
     need(by_path["Cargo.lock"]["sha256"] == source["cargo_lock_sha256"], "Cargo.lock differs from plan")
-    need(Path(__file__).resolve() == root / "scripts/taira_native_carrier_build.py",
-         "controller must execute from the selected signed checkout")
+    if executed_controller:
+        need(Path(__file__).resolve() == root / "scripts/taira_native_carrier_build.py",
+             "controller must execute from the selected signed checkout")
+    module_hashes = {}
     for name, raw in LOADED_SOURCE.items():
         expected = by_path.get("scripts/" + name)
-        need(expected is not None and expected.get("kind") == "regular" and expected["sha256"] == sha(raw)
-             and (root / "scripts" / name).read_bytes() == raw, "executed controller source differs from signed objects")
+        need(expected is not None and expected.get("kind") == "regular", "signed controller source is missing")
+        module_hashes[name] = expected["sha256"]
+        if executed_controller:
+            need(expected["sha256"] == sha(raw) and (root / "scripts" / name).read_bytes() == raw,
+                 "executed controller source differs from signed objects")
     return {"commit": commit, "tree": source["tree"], "signer": source["signer"],
             "cargo_lock_sha256": source["cargo_lock_sha256"], "checkout_snapshot_sha256": sha(canonical(rows)),
-            "controller_sha256": {name: sha(raw) for name, raw in LOADED_SOURCE.items()}}, entries
+            "controller_sha256": module_hashes}, entries
 
 
 def check_cargo_home(plan):

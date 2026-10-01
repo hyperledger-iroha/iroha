@@ -332,6 +332,8 @@ def test_pinned_git_program_and_public_keyring_are_explicit(plan, monkeypatch):
     assert seen["argv"][0] == plan["tools"]["git"]["path"]
     assert "gpg.program=" + plan["tools"]["gpg"]["path"] in seen["argv"]
     assert "--no-replace-objects" in seen["argv"] and seen["env"] == {"GNUPGHOME": "/owned/public-keyring"}
+    assert "core.fsmonitor=false" in seen["argv"] and "core.untrackedCache=false" in seen["argv"]
+    assert "credential.helper=" in seen["argv"]
 
 
 def test_metadata_original_streams_and_offline_closure_are_required(tmp_path, monkeypatch):
