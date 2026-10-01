@@ -77,6 +77,15 @@ and artifact paths/SHA256/sizes. `profile=dev`, `checks_run=false`,
 `native_release_qualified=false`, `application_ready=false`, and `deployed=false`
 are unconditional. These observations confer no rollout or update authority.
 
+The current attestation body requires a nonzero `observed_at_unix_ms`, sampled
+from the reporting node's software wall clock immediately before signing. Its
+signature binds that reading separately from the certified block timestamp.
+An older carrier that omits this field cannot supply current helper health
+observations. A source capture or completed build does not establish that the
+installed validators serve the new body; actual deployment and fresh signed
+observations must establish that separately. There is no missing-field decoder
+or clock value inferred from a retained block.
+
 Failures retain `failure.json`, original streams and any partial capture, with
 no artifact manifest. An interrupted observer never signals Cargo or rustc;
 the actual child inherits its lane locks and original log descriptors. Its

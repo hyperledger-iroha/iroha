@@ -571,6 +571,7 @@ impl Chain {
     fn attest(&self, k: &KeyPair, height: u64) -> SumeragiFinalityAttestation {
         let body = SumeragiFinalityAttestationBody {
             challenge: CHALLENGE,
+            observed_at_unix_ms: 1_000_000,
             network_id: self.anchor.network_id,
             node_id: peer(k),
             node_fingerprint: Hash::new(peer(k).encode()),

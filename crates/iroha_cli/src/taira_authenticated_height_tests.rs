@@ -224,6 +224,7 @@ impl Fixture {
         };
         let body = SumeragiFinalityAttestationBody {
             challenge,
+            observed_at_unix_ms: 1_000_000,
             network_id: NetworkId::from_genesis_hash(self.genesis.expected_hash()),
             node_fingerprint: peer.node_fingerprint,
             node_id: peer.peer_id.clone(),
