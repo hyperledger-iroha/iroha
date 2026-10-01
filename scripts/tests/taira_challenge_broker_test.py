@@ -338,6 +338,30 @@ class SocketDeadlineTest(unittest.TestCase):
 class UpstreamTest(unittest.TestCase):
     """Bound loopback upstreams and preserve native JSON bytes, never sign them."""
 
+    def fetch_chunk_fixture(self, wire, *, headers=None, challenge=None, bound=1024):
+        class Fixture(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json;charset=utf-8")
+                for name, value in headers if headers is not None else [("Transfer-Encoding", "chunked")]:
+                    self.send_header(name, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(wire)
+                self.close_connection = True
+            def log_message(self, *_args):
+                pass
+        with local_server(Fixture) as server:
+            real_connection = broker.http.client.HTTPConnection
+            def fixture_connection(host, port, **kwargs):
+                self.assertEqual((host, port), ("127.0.0.1", 8080))
+                return real_connection("127.0.0.1", server.server_port, **kwargs)
+            with patch.object(broker.http.client, "HTTPConnection", side_effect=fixture_connection):
+                return broker.fetch_upstream(config_fixture()["roles"][0],
+                                             "/v1/bridge/finality/attestation/8" if challenge else "/status",
+                                             challenge, max_bytes=bound)
+
     def fetch_fixture(self, body, *, status=200, headers=None, challenge=None, bound=1024):
         class Fixture(BaseHTTPRequestHandler):
             seen = []
@@ -372,6 +396,35 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(seen[0][1][broker.CHALLENGE_HEADER], challenge)
         self.assertEqual(set(name.lower() for name in seen[0][1]),
                          {"host", "accept", "connection", "accept-encoding", broker.CHALLENGE_HEADER})
+
+    def test_native_chunked_json_bytes_remain_exact(self):
+        challenge = "ab" * 32
+        body = ('{ "body": {"challenge":"' + challenge.upper() +
+                '"},\n "signature": "fixture-unverified" }\n').encode()
+        parts = [body[:9], body[9:37], body[37:]]
+        wire = b"".join(f"{len(part):x}\r\n".encode() + part + b"\r\n" for part in parts) + b"0\r\n\r\n"
+        status, actual = self.fetch_chunk_fixture(wire, challenge=challenge)
+        self.assertEqual((status, actual), (200, body))
+
+    def test_malformed_truncated_chunks_mixed_and_duplicate_framing_are_invalid(self):
+        valid_wire = b"2\r\n{}\r\n0\r\n\r\n"
+        cases = [(b"9\r\n{}\r\n", None), (b"Z\r\n{}\r\n0\r\n\r\n", None),
+                 (b"2\r\n{}xx0\r\n\r\n", None), (b"2\r\n{}\r\n0\r\n", None),
+                 (valid_wire, [("Transfer-Encoding", "chunked"), ("Content-Length", "2")]),
+                 (valid_wire, [("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")]),
+                 (valid_wire, [("Transfer-Encoding", "gzip, chunked")]),
+                 (valid_wire, [("Transfer-Encoding", "gzip")]),
+                 (valid_wire, [("Transfer-Encoding", "chunked"), ("Content-Encoding", "gzip")]),
+                 (b"{}", [])]
+        for wire, headers in cases:
+            with self.subTest(wire=wire, headers=headers), self.assertRaises(broker.ReceivedInvalid):
+                self.fetch_chunk_fixture(wire, headers=headers)
+
+    def test_decoded_chunked_body_limit_is_enforced(self):
+        body = b'{"long":"' + b"a" * 100 + b'"}'
+        wire = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+        with self.assertRaises(broker.ReceivedInvalid):
+            self.fetch_chunk_fixture(wire, bound=16)
 
     def test_native500_json_preserved_and_received_non_json_is_invalid(self):
         body = b'{ "native-error": "fixture", "details": [1, 2] }\n'

@@ -60,7 +60,13 @@ routes reject that header. Native Norito JSON returns uppercase challenge hex.
 
 Upstream requests send only generated Host/JSON Accept/close Connection/identity
 Accept-Encoding and the validated challenge. Redirect allowance is zero hops.
-Responses must be unambiguous uncompressed JSON, at most 8 MiB within a total
+Responses must be unambiguous uncompressed JSON with either one canonical
+Content-Length or exactly one `Transfer-Encoding: chunked`, never both. Other
+transfer encodings, duplicate/mixed framing and compression are rejected. The
+stdlib HTTP body decoder removes chunk framing while preserving the native JSON
+bytes exactly; the broker also requires exact chunk delimiters, bounded plain
+hexadecimal chunk sizes and a complete terminal CRLF without trailer metadata.
+Decoded JSON is at most 8 MiB within a total
 10-second monotonic request deadline. A request-owned watchdog shuts down/closes
 only its exact connected downstream/upstream socket at that deadline, including
 blocked header reads; it is cancelled and joined when the request completes.

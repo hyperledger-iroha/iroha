@@ -398,6 +398,21 @@ def metadata_tree(root):
     return sorted(result, key=lambda row: row["path"])
 
 
+def native_process_argv(pid, argv):
+    """Compare public expected argv through a pipe; native cmp reads procfs.
+
+    Procfs cmdline has a reported regular-file size of zero. A regular stdin
+    file lets GNU cmp reject unequal stat sizes before comparing actual bytes.
+    A pipe forces the exact native byte comparison without reading procfs into
+    Python or exposing unexpected process argument bytes.
+    """
+    checked = subprocess.run(["/usr/bin/cmp", "-s", "-", f"/proc/{pid}/cmdline"],
+                             input=("\0".join(argv) + "\0").encode(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             timeout=5, env=guest.ENV)
+    need(checked.returncode == 0, "installed process arguments differ")
+
+
 def capture_role(plan, row, *, rehash=True):
     """Bind process, selectors, native-hashed config and retained store metadata."""
     unit = f'iroha3d-{row["role"]}.service'
@@ -410,13 +425,7 @@ def capture_role(plan, row, *, rehash=True):
     selector_info = selector.lstat()
     need(stat.S_ISLNK(selector_info.st_mode) and selector_info.st_uid == selector_info.st_gid == 0
          and os.readlink(selector) == row["selector"]["target"], "installed selector changed")
-    with tempfile.TemporaryFile() as expected:
-        expected.write(("\0".join(row["argv"]) + "\0").encode())
-        expected.flush()
-        expected.seek(0)
-        checked = subprocess.run(["/usr/bin/cmp", "-s", "-", f"/proc/{pid}/cmdline"],
-                                 stdin=expected, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        need(checked.returncode == 0, "installed process arguments differ")
+    native_process_argv(pid, row["argv"])
     files = {}
     for field in ("daemon", "cli", "config", "beacon", "genesis", "unit"):
         with held(row[field], private=field in ("config", "beacon"), hash_bytes=rehash) as fd:

@@ -15,6 +15,7 @@ import os
 import fcntl
 from pathlib import Path
 import sys
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -132,6 +133,41 @@ def test_source_only_loader_pins_actual_executed_bytes():
     for name in owner.MODULES:
         assert owner.LOADED_SOURCE[name] == (ROOT / "scripts" / name).read_bytes()
     assert not getattr(owner.source, "__cached__", None)
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_process_arguments_use_pipe_input_and_exact_native_comparison(monkeypatch, returncode):
+    calls = []
+    def native(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(returncode=returncode)
+    monkeypatch.setattr(owner.subprocess, "run", native)
+    argv = ["/public/daemon", "--config", "/private/current/config.toml", "--sora"]
+    if returncode:
+        with pytest.raises(RuntimeError, match="process arguments differ"):
+            owner.native_process_argv("123", argv)
+    else:
+        owner.native_process_argv("123", argv)
+    args, kwargs = calls[0]
+    assert args == ["/usr/bin/cmp", "-s", "-", "/proc/123/cmdline"]
+    assert kwargs["input"] == b"/public/daemon\0--config\0/private/current/config.toml\0--sora\0"
+    assert "stdin" not in kwargs and kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="real procfs comparison requires Linux")
+def test_native_pipe_comparison_against_owned_linux_process():
+    argv = [sys.executable, "-I", "-c",
+            "import sys; print('ready', flush=True); sys.stdin.buffer.read()"]
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        assert child.stdout.readline() == b"ready\n"
+        owner.native_process_argv(str(child.pid), argv)
+        with pytest.raises(RuntimeError, match="process arguments differ"):
+            owner.native_process_argv(str(child.pid), [*argv, "different"])
+    finally:
+        child.stdin.close()
+        child.wait(timeout=5)
+        child.stdout.close()
 
 
 def test_source_signature_and_exact_tree_are_native_checked(plan, monkeypatch):

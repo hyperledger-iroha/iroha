@@ -245,6 +245,30 @@ class SocketDeadline:
         self.timer.join()
 
 
+class StrictFramingResponse(http.client.HTTPResponse):
+    """Use stdlib chunk decoding while rejecting incomplete/noncanonical delimiters."""
+
+    def _get_chunk_left(self):
+        if self.chunk_left == 0:
+            need(self._safe_read(2) == b"\r\n", "invalid chunk delimiter")
+            # The parent decoder now reads the next size without discarding twice.
+            self.chunk_left = None
+        return super()._get_chunk_left()
+
+    def _read_next_chunk_size(self):
+        line = self.fp.readline(MAX_HEADER_LINE_BYTES + 1)
+        need(re.fullmatch(rb"[0-9A-Fa-f]{1,16}\r\n", line) is not None,
+             "invalid chunk size framing")
+        size = int(line[:-2], 16)
+        need(size <= MAX_RESPONSE_BYTES, "declared chunk exceeds response bound")
+        return size
+
+    def _read_and_discard_trailer(self):
+        # Native JSON has no trailer metadata. EOF cannot substitute for final CRLF.
+        need(self.fp.readline(MAX_HEADER_LINE_BYTES + 1) == b"\r\n",
+             "unexpected or incomplete chunk trailer")
+
+
 def fetch_upstream(role: dict, path: str, challenge: str | None,
                    *, max_bytes: int = MAX_RESPONSE_BYTES,
                    deadline: float | None = None) -> tuple[int, bytes]:
@@ -259,6 +283,7 @@ def fetch_upstream(role: dict, path: str, challenge: str | None,
     if remaining <= 0:
         raise TransportUnavailable("upstream deadline exceeded")
     connection = http.client.HTTPConnection("127.0.0.1", 8079 + index, timeout=remaining)
+    connection.response_class = StrictFramingResponse
     watchdog, response = None, None
     try:
         connection.connect()
@@ -266,9 +291,12 @@ def fetch_upstream(role: dict, path: str, challenge: str | None,
         connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         need(response.status in (200, 400, 404, 409, 422, 500, 503), "upstream status is not permitted")
+        lengths = response.headers.get_all("Content-Length", [])
+        encodings = response.headers.get_all("Transfer-Encoding", [])
+        need((len(lengths) == 1 and not encodings)
+             or (not lengths and encodings == ["chunked"]), "ambiguous upstream framing")
         need(len(response.headers.get_all("Content-Length", [])) <= 1
              and len(response.headers.get_all("Content-Type", [])) == 1
-             and not response.headers.get_all("Transfer-Encoding", [])
              and not response.headers.get_all("Content-Encoding", []), "ambiguous upstream framing")
         need(response.headers["Content-Type"].split(";", 1)[0].strip() == "application/json",
              "upstream JSON required")
@@ -295,6 +323,7 @@ def fetch_upstream(role: dict, path: str, challenge: str | None,
             chunks.append(chunk)
         body = b"".join(chunks)
         need(length is None or len(body) == int(length), "upstream body is incomplete")
+        need(not encodings or response.isclosed(), "chunk stream did not finish")
         decoded = strict_json(body)
         if challenge is not None and response.status == 200:
             exact_keys(decoded, {"body", "signature"})
