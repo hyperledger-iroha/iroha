@@ -502,7 +502,7 @@ async fn recover_applied(
         outcome.block_height == Some(expected_height),
         "transaction applied at another height"
     );
-    let path = output.join(format!("{label}-applied.json"));
+    let path = output.join(format!("{label}-transaction-applied.json"));
     if !path.try_exists()? {
         write_new(&path, &json::to_vec(&outcome)?)?;
     }
