@@ -460,8 +460,12 @@ impl StateExecutor {
             None => return Err("replayed block no longer executes".into()),
         }
         self.commit(block, commit_qc)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // Startup has no driver to retire its completed execution receipt. Release
+        // the original Published owner only after commit and archive completion;
+        // the serialized discard precedes archive binding or the next replay.
+        self.discard(block.header().height, &[]);
+        Ok(())
     }
 }
 

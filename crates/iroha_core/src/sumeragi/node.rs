@@ -2307,6 +2307,18 @@ mod tests {
             .replay(&body, &commit_qc)
             .expect("the certified result reproduces");
         assert_eq!(startup::applied_height(&state), 2);
+        // Even a deployment without SoraFS archives binds its empty capture
+        // catalog after replay. A completed replay receipt is no live overlay
+        // and must retire before this same-worker startup handoff.
+        executor
+            .attach_finalized_archives(super::super::executor::FinalizedArchives::default())
+            .expect("completed replay permits the once-only archive handoff");
+        assert!(
+            executor
+                .attach_finalized_archives(super::super::executor::FinalizedArchives::default())
+                .is_err(),
+            "replay retirement must preserve once-only archive custody"
+        );
     }
 
     #[test]
