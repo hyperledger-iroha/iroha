@@ -474,9 +474,9 @@ from the later Linux release artifacts.
 
 Authenticated `prepare` retains the repository's `target/` lane and its fixed
 Git-object source capture. The live preparation bootstrap must match its selected
-signed source. Native qualification loads the gate from the authenticated capture,
-so unrelated edits to the checkout's development gate do not alter release test
-selection or require copying older checks into the checkout. Its explicit `--target-dir` override remains available;
+signed source. Build-only `prepare` does not run native qualification or select
+regression tests; optional development diagnostics use the checkout's current
+gate. Its explicit `--target-dir` override remains available;
 the development environment selector does not affect preparation. Checks refuse
 the exact repository `target/`, existing source capture lanes, and lanes marked
 for release. Preparation refuses the routine lane and lanes marked for development.
@@ -613,4 +613,5 @@ killed or restarted. Start a new explicit check against the intended source.
 Unchanged tracked files are represented by Git HEAD and its diff, rather than
 rehashing the entire tree. This is a race detector, not proof of the source consumed
 by Cargo; it provides no release qualification. Immutable `prepare` retains its
-existing authenticated source and complete gates.
+authenticated source, pinned tools and artifact custody without running
+regression tests.
