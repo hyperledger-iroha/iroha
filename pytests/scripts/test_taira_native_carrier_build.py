@@ -136,6 +136,55 @@ def test_success_requires_actual_both_cargo_emissions(tmp_path):
         owner.artifact_emissions(log, Path("/frozen"), Path("/warm"))
 
 
+def library_emission():
+    return {"reason": "compiler-artifact", "target": {"name": "iroha", "kind": ["lib"]},
+            "profile": {"test": False}, "manifest_path": "/frozen/crates/iroha/Cargo.toml",
+            "executable": None, "filenames": ["/warm/debug/deps/libiroha.rlib", "/warm/debug/deps/libiroha.rmeta"],
+            "fresh": False}
+
+
+def test_iroha_library_name_collision_precedes_genuine_cli_and_daemon_bins(tmp_path):
+    log = tmp_path / "stdout"
+    cli, daemon = emission("iroha", "iroha_cli"), emission("iroha3d_taira", "irohad")
+    cli["fresh"] = daemon["fresh"] = False
+    write_emissions(log, [library_emission(), cli, daemon, {"reason": "build-finished", "success": True}])
+    assert owner.artifact_emissions(log, Path("/frozen"), Path("/warm")) == {"iroha": cli, "iroha3d_taira": daemon}
+
+
+@pytest.mark.parametrize("invalid", [
+    {"manifest_path": "/frozen/crates/iroha/Cargo.toml"},
+    {"profile": {"test": True}},
+    {"executable": "/foreign/iroha"},
+    {"filenames": []},
+])
+def test_library_collision_does_not_admit_invalid_cli_bin(tmp_path, invalid):
+    log = tmp_path / "stdout"
+    cli = emission("iroha", "iroha_cli")
+    cli.update(invalid)
+    write_emissions(log, [library_emission(), cli, emission("iroha3d_taira", "irohad"),
+                          {"reason": "build-finished", "success": True}])
+    with pytest.raises(RuntimeError, match="selected signed source"):
+        owner.artifact_emissions(log, Path("/frozen"), Path("/warm"))
+
+
+def test_library_collision_does_not_admit_duplicate_cli_bin(tmp_path):
+    log = tmp_path / "stdout"
+    cli = emission("iroha", "iroha_cli")
+    write_emissions(log, [library_emission(), cli, emission("iroha3d_taira", "irohad"), cli,
+                          {"reason": "build-finished", "success": True}])
+    with pytest.raises(RuntimeError, match="selected signed source"):
+        owner.artifact_emissions(log, Path("/frozen"), Path("/warm"))
+
+
+@pytest.mark.parametrize("finished", [[], [{"reason": "build-finished", "success": False}],
+    [{"reason": "build-finished", "success": True}, {"reason": "build-finished", "success": True}]])
+def test_library_collision_still_requires_one_successful_build_finished(tmp_path, finished):
+    log = tmp_path / "stdout"
+    write_emissions(log, [library_emission(), emission("iroha", "iroha_cli"), emission("iroha3d_taira", "irohad")] + finished)
+    with pytest.raises(RuntimeError, match="both"):
+        owner.artifact_emissions(log, Path("/frozen"), Path("/warm"))
+
+
 def test_run_build_retains_exact_streams_failure_exit_and_inherited_locks(tmp_path, monkeypatch):
     seen = {}
     class Child:

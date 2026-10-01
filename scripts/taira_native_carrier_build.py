@@ -379,8 +379,12 @@ def artifact_emissions(log, source, target):
                 continue
             if value.get("reason") == "build-finished":
                 finished.append(value.get("success"))
-            name = value.get("target", {}).get("name")
-            if value.get("reason") != "compiler-artifact" or name not in wanted:
+            # The iroha library and CLI share a target name. Select executable
+            # emissions before applying the expected carrier names and owners.
+            if value.get("reason") != "compiler-artifact" or value.get("target", {}).get("kind") != ["bin"]:
+                continue
+            name = value["target"].get("name")
+            if name not in wanted:
                 continue
             package = wanted[name]
             executable = str(target / "debug" / name)
