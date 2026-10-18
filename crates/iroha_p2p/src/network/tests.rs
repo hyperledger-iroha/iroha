@@ -161,47 +161,45 @@ fn connect_has_a_separate_reliable_low_priority_frame_bound() {
 #[test]
 fn reliable_progress_class_matches_actor_reservations_exactly() {
     use message::{SubscriberRoute as Route, Topic};
-    for (topic, route, expected) in [
+    for (topic, route, expected, expected_actor) in [
         (
             Topic::ConsensusSafety,
             Route::General,
             Some(ReliableProgressClass::Safety),
+            Some(ActorProgressClass::Safety),
         ),
         (
             Topic::Consensus,
             Route::General,
             Some(ReliableProgressClass::Lane),
+            Some(ActorProgressClass::Lane),
         ),
         (
             Topic::ConsensusPayload,
             Route::General,
             Some(ReliableProgressClass::Bulk),
+            Some(ActorProgressClass::Payload),
         ),
         (
             Topic::ConsensusChunk,
             Route::General,
             Some(ReliableProgressClass::Bulk),
+            Some(ActorProgressClass::Payload),
         ),
         (
             Topic::BlockSync,
             Route::General,
             Some(ReliableProgressClass::Bulk),
+            Some(ActorProgressClass::BlockSync),
         ),
-        (Topic::Control, Route::General, None),
-        (Topic::Health, Route::General, None),
-        (Topic::Connect, Route::Connect, None),
-        (Topic::Other, Route::General, None),
+        (Topic::Control, Route::General, None, None),
+        (Topic::Health, Route::General, None, None),
+        (Topic::Connect, Route::Connect, None, None),
+        (Topic::Other, Route::General, None, None),
     ] {
         assert_eq!(reliable_progress_class(topic, route), expected);
         assert_eq!(is_reliable_progress_route(topic, route), expected.is_some());
-        assert_eq!(
-            ActorProgressClass::for_route(topic, route),
-            expected.map(|class| match class {
-                ReliableProgressClass::Safety => ActorProgressClass::Safety,
-                ReliableProgressClass::Lane => ActorProgressClass::Lane,
-                ReliableProgressClass::Bulk => ActorProgressClass::Bulk,
-            })
-        );
+        assert_eq!(ActorProgressClass::for_route(topic, route), expected_actor);
     }
 }
 #[derive(norito::NoritoSchema)]
