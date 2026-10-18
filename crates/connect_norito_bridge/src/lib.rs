@@ -133,6 +133,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 mod account_onboarding;
 pub use account_onboarding::connect_norito_encode_account_onboarding_plan_body_v1;
+mod arena_join_terms_inspection;
 mod committed_transaction_inclusion;
 pub use committed_transaction_inclusion::{
     connect_norito_committed_transaction_candidate_block_hash_v1,
@@ -2545,6 +2546,106 @@ fn decode_signed_transaction(bytes: &[u8]) -> Result<SignedTransaction, norito::
 fn detached_transaction_hash_hex(bytes: &[u8; 32]) -> JsonValue {
     JsonValue::from(hex::encode(bytes))
 }
+/// Admit the complete native JSON shape, including every optional field, without silently
+/// discarding unknown keys or accepting an alternate spelling of a monetary term.
+fn exact_detached_json<T: norito::json::JsonDeserialize + norito::json::JsonSerialize>(
+    value: &JsonValue,
+) -> BridgeResult<T> {
+    let decoded: T = norito::json::from_value(value.clone())
+        .map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+    let canonical =
+        norito::json::to_value(&decoded).map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+    if canonical != *value {
+        return Err(BridgeError::DetachedTransactionScaffold);
+    }
+    Ok(decoded)
+}
+fn native_wallet_instruction_from_json(value: &JsonValue) -> BridgeResult<InstructionBox> {
+    let object = value
+        .as_object()
+        .ok_or(BridgeError::DetachedTransactionScaffold)?;
+    if object.len() != 2 {
+        return Err(BridgeError::DetachedTransactionScaffold);
+    }
+    let name = object
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .ok_or(BridgeError::DetachedTransactionScaffold)?;
+    let terms = object
+        .get("value")
+        .ok_or(BridgeError::DetachedTransactionScaffold)?;
+    macro_rules! decode_native {
+        ($($name:literal => $ty:path),+ $(,)?) => {
+            match name {
+                $($name => Ok(exact_detached_json::<$ty>(terms)?.into()),)+
+                _ => Err(BridgeError::DetachedTransactionScaffold),
+            }
+        };
+    }
+    decode_native! {
+        "OpenGameSessionV1" => iroha_data_model::isi::game::OpenGameSessionV1,
+        "JoinGameSessionV1" => iroha_data_model::isi::game::JoinGameSessionV1,
+        "ClaimGamePayoutV1" => iroha_data_model::isi::game::ClaimGamePayoutV1,
+        "StakeGameItemV1" => iroha_data_model::isi::game::StakeGameItemV1,
+        "OfferNftV1" => iroha_data_model::isi::nft_market::OfferNftV1,
+        "BuyNftV1" => iroha_data_model::isi::nft_market::BuyNftV1,
+        "CancelNftOfferV1" => iroha_data_model::isi::nft_market::CancelNftOfferV1,
+    }
+}
+fn build_native_detached_transaction_scaffold(bytes: &[u8]) -> BridgeResult<(Vec<u8>, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > DETACHED_TRANSACTION_JSON_MAX_BYTES {
+        return Err(BridgeError::DetachedTransactionScaffold);
+    }
+    let value = norito::json::from_slice_value(bytes)
+        .map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+    let object = value
+        .as_object()
+        .ok_or(BridgeError::DetachedTransactionScaffold)?;
+    if object.len() != 6 {
+        return Err(BridgeError::DetachedTransactionScaffold);
+    }
+    let field = |name| {
+        object
+            .get(name)
+            .ok_or(BridgeError::DetachedTransactionScaffold)
+    };
+    let network_id: NetworkId = exact_detached_json(field("network_id")?)?;
+    let authority: AccountId = exact_detached_json(field("authority")?)?;
+    let fee_payment: FeePaymentIntent = exact_detached_json(field("fee_payment")?)?;
+    let creation_time_ms = field("creation_time_ms")?
+        .as_u64()
+        .ok_or(BridgeError::DetachedTransactionScaffold)?;
+    let ttl_ms = field("time_to_live_ms")?
+        .as_u64()
+        .filter(|ttl| *ttl > 0)
+        .ok_or(BridgeError::DetachedTransactionScaffold)?;
+    let instruction = native_wallet_instruction_from_json(field("instruction")?)?;
+    let mut builder = TransactionBuilder::new(network_id, authority.clone(), fee_payment)
+        .with_instructions([instruction]);
+    builder.set_creation_time(Duration::from_millis(creation_time_ms));
+    builder.set_ttl(Duration::from_millis(ttl_ms));
+    let payload = builder
+        .into_payload()
+        .map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+    // This ephemeral unrelated key supplies only a structurally valid placeholder.
+    // Its signature does not authorize the transaction and is replaced by the wallet.
+    let placeholder = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+    if authority.try_signatory() == Some(placeholder.public_key()) {
+        return Err(BridgeError::DetachedTransactionScaffold);
+    }
+    let placeholder_signature = Signature::try_new(
+        placeholder.private_key(),
+        iroha_crypto::HashOf::new(&payload).as_ref(),
+    )
+    .map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+    let transaction = TransactionBuilder::from_payload(payload)
+        .map_err(|_| BridgeError::DetachedTransactionScaffold)?
+        .build_with_signature(placeholder_signature);
+    let scaffold = transaction.encode_versioned();
+    let (_, inspection) = inspect_detached_transaction_scaffold(&scaffold)?;
+    Ok((scaffold, inspection))
+}
 fn detached_asset_transfer_json(instruction: &InstructionBox) -> BridgeResult<JsonValue> {
     use iroha_data_model::prelude::TransferBox;
     let transfer_box = instruction
@@ -2624,6 +2725,45 @@ fn detached_transaction_executable_json(tx: &SignedTransaction) -> BridgeResult<
                 .iter()
                 .next()
                 .ok_or(BridgeError::DetachedTransactionScaffold)?;
+            // Only typed wallet-authorized game and marketplace operations are admitted.
+            // Their complete native JSON is returned for exact in-game/wallet review.
+            macro_rules! native_instruction {
+                ($ty:path, $name:literal) => {
+                    if let Some(value) = instruction.as_any().downcast_ref::<$ty>() {
+                        return Ok(JsonValue::Object(JsonMap::from_iter([
+                            ("kind".into(), JsonValue::from("native_instruction")),
+                            ("name".into(), JsonValue::from($name)),
+                            (
+                                "value".into(),
+                                norito::json::to_value(value)
+                                    .map_err(|_| BridgeError::DetachedTransactionScaffold)?,
+                            ),
+                        ])));
+                    }
+                };
+            }
+            native_instruction!(
+                iroha_data_model::isi::game::OpenGameSessionV1,
+                "OpenGameSessionV1"
+            );
+            native_instruction!(
+                iroha_data_model::isi::game::JoinGameSessionV1,
+                "JoinGameSessionV1"
+            );
+            native_instruction!(
+                iroha_data_model::isi::game::ClaimGamePayoutV1,
+                "ClaimGamePayoutV1"
+            );
+            native_instruction!(
+                iroha_data_model::isi::game::StakeGameItemV1,
+                "StakeGameItemV1"
+            );
+            native_instruction!(iroha_data_model::isi::nft_market::OfferNftV1, "OfferNftV1");
+            native_instruction!(iroha_data_model::isi::nft_market::BuyNftV1, "BuyNftV1");
+            native_instruction!(
+                iroha_data_model::isi::nft_market::CancelNftOfferV1,
+                "CancelNftOfferV1"
+            );
             detached_asset_transfer_json(instruction)
         }
         Executable::Batch(entries) if entries.len() == 2 => {
@@ -2705,6 +2845,15 @@ fn inspect_detached_transaction_scaffold(
             JsonValue::from(tx.authority().to_string()),
         ),
         ("network_id".into(), network_id),
+        (
+            "fee_payment".into(),
+            norito::json::to_value(tx.fee_payment_intent())
+                .map_err(|_| BridgeError::DetachedTransactionScaffold)?,
+        ),
+        (
+            "payload_bytes_b64".into(),
+            JsonValue::from(b64_encode(&norito::codec::encode_adaptive(tx.payload()))),
+        ),
         ("creation_time_ms".into(), JsonValue::from(creation_time_ms)),
         ("time_to_live_ms".into(), time_to_live_ms),
         ("metadata".into(), metadata),
@@ -2741,6 +2890,40 @@ unsafe fn write_detached_transaction_pair(
         return Err(error);
     }
     Ok(())
+}
+/// Build one explicit native game or NFT wallet action without exposing a wallet key.
+/// The returned scaffold must be wallet-signed and finalized before submission.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_native_transaction_scaffold_build_v1(
+    json_ptr: *const c_uchar,
+    json_len: c_ulong,
+    out_scaffold_ptr: *mut *mut c_uchar,
+    out_scaffold_len: *mut c_ulong,
+    out_json_ptr: *mut *mut c_uchar,
+    out_json_len: *mut c_ulong,
+) -> c_int {
+    clear_bridge_output(out_scaffold_ptr, out_scaffold_len);
+    clear_bridge_output(out_json_ptr, out_json_len);
+    let result = (|| {
+        let json_len =
+            usize::try_from(json_len).map_err(|_| BridgeError::DetachedTransactionScaffold)?;
+        if json_ptr.is_null() || json_len == 0 || json_len > DETACHED_TRANSACTION_JSON_MAX_BYTES {
+            return Err(BridgeError::DetachedTransactionScaffold);
+        }
+        let input = unsafe { slice::from_raw_parts(json_ptr, json_len) };
+        let (scaffold, inspection) = build_native_detached_transaction_scaffold(input)?;
+        unsafe {
+            write_detached_transaction_pair(
+                out_scaffold_ptr,
+                out_scaffold_len,
+                &scaffold,
+                out_json_ptr,
+                out_json_len,
+                &inspection,
+            )
+        }
+    })();
+    bridge_result_to_code(result)
 }
 /// Inspect and type-bind one exact canonical versioned detached transaction scaffold.
 #[unsafe(no_mangle)]
@@ -4974,6 +5157,371 @@ mod detached_transaction_scaffold_tests {
         );
     }
 
+    #[test]
+    fn inspector_exposes_exact_native_game_and_marketplace_terms() {
+        use iroha_data_model::isi::{game::*, nft_market::*};
+        let keypair = fixture_keypair(0x47);
+        let authority = AccountId::new(keypair.public_key().clone());
+        let asset = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wallet", "universal").unwrap(),
+            "xor".parse().unwrap(),
+        );
+        let nft_id: iroha_data_model::nft::NftId = "blade$wallet.universal".parse().unwrap();
+        let offer = iroha_data_model::nft_market::NftSaleOfferV1 {
+            network_id: detached_test_network_id(),
+            offer_id: Hash::new(b"offer"),
+            nft_id: nft_id.clone(),
+            seller: authority.clone(),
+            payment_asset: asset.clone(),
+            price: Quantity::from(25_u32),
+            expires_at_height: 100,
+            reserved_buyer: None,
+            metadata_hash: Hash::new(b"exact metadata"),
+        };
+        let cases: Vec<(&str, InstructionBox)> = vec![
+            (
+                "OpenGameSessionV1",
+                OpenGameSessionV1 {
+                    session_id: Hash::new(b"game"),
+                    manifest: iroha_data_model::game::GameManifestV1 {
+                        version: 1,
+                        application_id: Hash::new(b"application"),
+                        profile_id: Hash::new(b"compiled-profile"),
+                        application_parameters: vec![],
+                        min_participants: 2,
+                        max_participants: 8,
+                        batch_ticks: 6,
+                        max_ticks: 60,
+                        max_input_bytes: 8,
+                        max_participant_data_bytes: 64,
+                        access: iroha_data_model::game::GameAccessV1::Public,
+                        payout_policy:
+                            iroha_data_model::game::GamePayoutPolicyV1::EqualWinnersOrRefund,
+                    },
+                    asset_definition: asset.clone(),
+                    stake: Quantity::from(10_u32),
+                    join_deadline_height: 100,
+                }
+                .into(),
+            ),
+            (
+                "JoinGameSessionV1",
+                JoinGameSessionV1 {
+                    session_id: Hash::new(b"game"),
+                    input_key: fixture_keypair(0x48).public_key().clone(),
+                    application_data: vec![1],
+                    resources: vec![],
+                    invitation: None,
+                    expected_manifest_hash: Hash::new(b"manifest"),
+                    expected_asset_definition: asset.clone(),
+                    expected_stake: Quantity::from(50_u32),
+                }
+                .into(),
+            ),
+            (
+                "ClaimGamePayoutV1",
+                ClaimGamePayoutV1::new(Hash::new(b"game"), 0, authority.clone(), Quantity::one())
+                    .into(),
+            ),
+            (
+                "StakeGameItemV1",
+                StakeGameItemV1::new(Hash::new(b"game"), nft_id.clone(), Hash::new(b"manifest"))
+                    .into(),
+            ),
+            (
+                "OfferNftV1",
+                OfferNftV1::new(
+                    offer.offer_id,
+                    nft_id,
+                    asset,
+                    Quantity::from(25_u32),
+                    100,
+                    None,
+                )
+                .into(),
+            ),
+            ("BuyNftV1", BuyNftV1::new(offer.clone()).into()),
+            (
+                "CancelNftOfferV1",
+                CancelNftOfferV1::new(offer.offer_id, offer.commitment()).into(),
+            ),
+        ];
+        for (name, instruction) in cases {
+            let tx =
+                scaffold_transaction(&keypair, Executable::from([instruction.clone()]), |_| {});
+            let value = inspect_value(&tx);
+            assert_eq!(
+                value["executable"]["kind"].as_str(),
+                Some("native_instruction")
+            );
+            assert_eq!(value["executable"]["name"].as_str(), Some(name));
+            assert!(value["executable"]["value"].is_object());
+            let request = JsonValue::Object(JsonMap::from_iter([
+                ("network_id".into(), value["network_id"].clone()),
+                ("authority".into(), value["authority"].clone()),
+                ("creation_time_ms".into(), value["creation_time_ms"].clone()),
+                ("time_to_live_ms".into(), value["time_to_live_ms"].clone()),
+                ("fee_payment".into(), value["fee_payment"].clone()),
+                (
+                    "instruction".into(),
+                    JsonValue::Object(JsonMap::from_iter([
+                        ("name".into(), JsonValue::from(name)),
+                        ("value".into(), value["executable"]["value"].clone()),
+                    ])),
+                ),
+            ]));
+            let request_bytes = norito::json::to_vec(&request).unwrap();
+            // Duplicate source keys must be rejected before a Value can hide them.
+            let duplicate = format!(
+                "{{\"network_id\":{},{}",
+                norito::json::to_string(&request["network_id"]).unwrap(),
+                std::str::from_utf8(&request_bytes[1..]).unwrap()
+            );
+            assert!(build_native_detached_transaction_scaffold(duplicate.as_bytes()).is_err());
+            let (scaffold, inspection) =
+                build_native_detached_transaction_scaffold(&request_bytes).unwrap();
+            let built = decode_signed_transaction(&scaffold).unwrap();
+            assert!(
+                built.verify_signature().is_err(),
+                "placeholder must not authorize the action"
+            );
+            let review = norito::json::from_slice_value(&inspection).unwrap();
+            assert_eq!(review["executable"], value["executable"]);
+            assert_eq!(review["fee_payment"], value["fee_payment"]);
+            let payload = b64gp::STANDARD
+                .decode(review["payload_bytes_b64"].as_str().unwrap())
+                .unwrap();
+            let payload_builder = TransactionBuilder::decode_payload(&payload).unwrap();
+            assert_eq!(payload_builder.payload(), built.payload());
+            assert_eq!(
+                review["payload_signing_hash_hex"].as_str().unwrap(),
+                hex::encode(iroha_crypto::HashOf::new(built.payload()).as_ref())
+            );
+            let signing_hash = iroha_crypto::HashOf::new(built.payload());
+            let signature = Signature::try_new(keypair.private_key(), signing_hash.as_ref())
+                .expect("wallet signs the exact native action payload");
+            let public_key = keypair.public_key().to_bytes().1;
+            let mut signed_ptr = ptr::null_mut();
+            let mut signed_len = 0;
+            let mut signed_review_ptr = ptr::null_mut();
+            let mut signed_review_len = 0;
+            assert_eq!(
+                unsafe {
+                    connect_norito_detached_transaction_scaffold_finalize_ed25519_v1(
+                        scaffold.as_ptr(),
+                        scaffold.len() as c_ulong,
+                        public_key.as_ptr(),
+                        public_key.len() as c_ulong,
+                        signature.payload().as_ptr(),
+                        signature.payload().len() as c_ulong,
+                        &mut signed_ptr,
+                        &mut signed_len,
+                        &mut signed_review_ptr,
+                        &mut signed_review_len,
+                    )
+                },
+                0,
+                "finalize {name}"
+            );
+            let signed_bytes =
+                unsafe { slice::from_raw_parts(signed_ptr, signed_len as usize) }.to_vec();
+            connect_norito_free(signed_ptr);
+            connect_norito_free(signed_review_ptr);
+            let signed = decode_signed_transaction(&signed_bytes).unwrap();
+            signed
+                .verify_signature()
+                .expect("wallet authority verified");
+            assert_eq!(signed.payload(), built.payload());
+            // Every action uses the same exact review and signing path. Mutating any
+            // typed term must either be rejected here or produce a different payload.
+            for mutation in [
+                "unknown",
+                "missing",
+                "batch",
+                "zero_ttl",
+                "unsupported",
+                "nested_unknown",
+                "nested_missing",
+                "fee_unknown",
+            ] {
+                let mut bad = request.clone();
+                match mutation {
+                    "unknown" => {
+                        bad.as_object_mut()
+                            .unwrap()
+                            .insert("extra".into(), JsonValue::Null);
+                    }
+                    "missing" => {
+                        bad.as_object_mut().unwrap().remove("fee_payment");
+                    }
+                    "batch" => {
+                        let instruction = bad["instruction"].clone();
+                        bad.as_object_mut()
+                            .unwrap()
+                            .insert("instruction".into(), JsonValue::Array(vec![instruction]));
+                    }
+                    "zero_ttl" => {
+                        bad.as_object_mut()
+                            .unwrap()
+                            .insert("time_to_live_ms".into(), JsonValue::from(0_u64));
+                    }
+                    "unsupported" => {
+                        bad.as_object_mut()
+                            .unwrap()
+                            .get_mut("instruction")
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("name".into(), JsonValue::from("SettleGameSessionV1"));
+                    }
+                    "nested_unknown" => {
+                        bad.as_object_mut()
+                            .unwrap()
+                            .get_mut("instruction")
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .get_mut("value")
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("ignored".into(), JsonValue::Null);
+                    }
+                    "nested_missing" => {
+                        let terms = bad
+                            .as_object_mut()
+                            .unwrap()
+                            .get_mut("instruction")
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .get_mut("value")
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap();
+                        let key = terms.keys().next().unwrap().clone();
+                        terms.remove(&key);
+                    }
+                    "fee_unknown" => {
+                        bad.as_object_mut()
+                            .unwrap()
+                            .get_mut("fee_payment")
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("ignored".into(), JsonValue::Null);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    build_native_detached_transaction_scaffold(
+                        &norito::json::to_vec(&bad).unwrap()
+                    )
+                    .is_err(),
+                    "accepted {mutation}"
+                );
+            }
+            let mut out_scaffold = ptr::null_mut();
+            let mut out_scaffold_len = 0;
+            let mut out_review = ptr::null_mut();
+            let mut out_review_len = 0;
+            assert_eq!(
+                unsafe {
+                    connect_norito_native_transaction_scaffold_build_v1(
+                        request_bytes.as_ptr(),
+                        request_bytes.len() as c_ulong,
+                        &mut out_scaffold,
+                        &mut out_scaffold_len,
+                        &mut out_review,
+                        &mut out_review_len,
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                unsafe { slice::from_raw_parts(out_review, out_review_len as usize) },
+                inspection.as_slice()
+            );
+            connect_norito_free(out_scaffold);
+            connect_norito_free(out_review);
+            // Neither a missing result slot nor aliased allocations may leak a partial pair.
+            for aliased in [false, true] {
+                let mut output = ptr::dangling_mut();
+                let mut output_len = 47;
+                let mut other_len = 47;
+                let slot = &mut output as *mut *mut c_uchar;
+                assert_ne!(
+                    unsafe {
+                        connect_norito_native_transaction_scaffold_build_v1(
+                            request_bytes.as_ptr(),
+                            request_bytes.len() as c_ulong,
+                            slot,
+                            &mut output_len,
+                            if aliased { slot } else { ptr::null_mut() },
+                            &mut other_len,
+                        )
+                    },
+                    0
+                );
+                assert!(output.is_null());
+                assert_eq!(output_len, 0);
+                assert_eq!(other_len, 0);
+            }
+            let two = scaffold_transaction(
+                &keypair,
+                Executable::from([instruction.clone(), instruction]),
+                |_| {},
+            );
+            assert!(inspect_detached_transaction_scaffold(&two.encode_versioned()).is_err());
+        }
+    }
+    #[test]
+    fn native_terms_refuse_alternate_monetary_spellings() {
+        assert_eq!(
+            exact_detached_json::<Quantity>(&JsonValue::from("50")).unwrap(),
+            Quantity::from(50_u32)
+        );
+        for spelling in ["050", "50.0", "+50", "5e1"] {
+            assert!(exact_detached_json::<Quantity>(&JsonValue::from(spelling)).is_err());
+        }
+        assert!(exact_detached_json::<Quantity>(&JsonValue::from(50_u64)).is_err());
+    }
+
+    #[test]
+    fn native_builder_ffi_rejects_invalid_inputs_without_stale_outputs() {
+        let malformed = b"{}";
+        for (input, len) in [
+            (ptr::null(), 1),
+            (malformed.as_ptr(), 0),
+            (malformed.as_ptr(), malformed.len() as c_ulong),
+            (
+                malformed.as_ptr(),
+                (DETACHED_TRANSACTION_JSON_MAX_BYTES + 1) as c_ulong,
+            ),
+        ] {
+            let mut scaffold = ptr::dangling_mut();
+            let mut scaffold_len = 47;
+            let mut review = ptr::dangling_mut();
+            let mut review_len = 47;
+            assert_ne!(
+                unsafe {
+                    connect_norito_native_transaction_scaffold_build_v1(
+                        input,
+                        len,
+                        &mut scaffold,
+                        &mut scaffold_len,
+                        &mut review,
+                        &mut review_len,
+                    )
+                },
+                0
+            );
+            assert!(scaffold.is_null());
+            assert!(review.is_null());
+            assert_eq!(scaffold_len, 0);
+            assert_eq!(review_len, 0);
+        }
+    }
     #[test]
     fn inspector_binds_every_contract_call_field_and_exact_metadata() {
         let keypair = fixture_keypair(0x31);

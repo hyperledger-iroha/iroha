@@ -184,12 +184,48 @@ int32_t connect_norito_committed_transaction_query_finalize_v1(
 
 // ---------------- Detached transaction verification ----------------
 
+// Build a single native game or NFT action from exact native JSON:
+// {network_id,authority,creation_time_ms,time_to_live_ms,fee_payment,
+//  instruction:{name,value}}. All six fields are mandatory; TTL is positive.
+// name is exactly OpenGameSessionV1, JoinGameSessionV1, ClaimGamePayoutV1,
+// StakeGameItemV1, OfferNftV1, BuyNftV1 or CancelNftOfferV1. value and fee_payment
+// must contain the complete canonical native JSON shape. Unknown/omitted fields,
+// alternate monetary spellings, arbitrary instructions, and batches are rejected.
+// Returns an UNAUTHORIZED placeholder scaffold plus the same inspection as below.
+// The inspection includes fee_payment and canonical payload_bytes_b64, which bind
+// the wallet review/sign request to payload_signing_hash_hex. Always finalize the
+// wallet signature before submission. Free both successful outputs with connect_norito_free.
+int32_t connect_norito_native_transaction_scaffold_build_v1(
+    const uint8_t* json,
+    unsigned long json_len,
+    uint8_t** out_scaffold,
+    unsigned long* out_scaffold_len,
+    uint8_t** out_json,
+    unsigned long* out_json_len);
+
 // Accepts only exact canonical versioned SignedTransaction bytes with a
 // single-key Ed25519 authority, one primary signature slot, no nonce, no proof
 // attachments, no multisig bundle, and exactly one supported executable:
-// ContractCall or one numeric asset Transfer instruction. Returns compact,
-// key-sorted JSON using schema iroha.detached_transaction_scaffold.v1.
+// ContractCall, one numeric asset Transfer, one typed native Open/Join/Claim/Stake
+// game instruction, one Offer/Buy/Cancel NFT instruction, or a Batch containing
+// exactly two numeric asset Transfers in order. Native instructions return
+// executable={kind:"native_instruction",name:<exact type>,value:<complete terms>}.
+// Other instructions and batches are rejected. Returns compact, key-sorted JSON
+// using schema iroha.detached_transaction_scaffold.v1, including fee_payment and
+// canonical payload_bytes_b64 bound to payload_signing_hash_hex.
 int32_t connect_norito_detached_transaction_scaffold_inspect_v1(
+    const uint8_t* tx,
+    unsigned long tx_len,
+    uint8_t** out_json,
+    unsigned long* out_json_len);
+
+// Re-decodes one canonical JoinGameSessionV1 scaffold and returns bounded JSON
+// schema sora.arena.join_terms_inspection.v1. The exact typed join and fee
+// intent are bound to the payload signing hash and the placeholder scaffold
+// BLAKE3 digest. authorization_ready is always false: no authenticated session
+// state, actual fee quote, NFT ownership, or finalized transaction is proven.
+// This result must never directly enable a wallet signing or bond deposit.
+int32_t connect_norito_arena_join_terms_inspect_v1(
     const uint8_t* tx,
     unsigned long tx_len,
     uint8_t** out_json,
