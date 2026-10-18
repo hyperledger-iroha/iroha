@@ -3726,7 +3726,8 @@ impl NetworkActorAdmittedTicketIdentity {
         projection.push(match self.source.class {
             ActorProgressClass::Safety => 1,
             ActorProgressClass::Lane => 2,
-            ActorProgressClass::Bulk => 3,
+            ActorProgressClass::Payload => 3,
+            ActorProgressClass::BlockSync => 4,
         });
         Hash::new_from_chunks(&[DOMAIN, projection.as_slice()])
     }

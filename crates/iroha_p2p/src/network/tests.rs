@@ -2226,6 +2226,50 @@ fn reply_timeout_attempt_is_retained_by_actor_admission_ticket() {
     assert_eq!(handle.network_actor_progress_budget.retained(), 0);
 }
 #[test]
+fn admitted_ticket_identity_distinguishes_every_progress_class() {
+    let key = KeyPair::try_from_seed(vec![0x29; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+    let peer = PeerId::from(key.public_key().clone());
+    let owner = Arc::new(());
+    let authority = ProgressDeliveryAuthority::Reply(NetworkReplyRoute::new(
+        peer.clone(),
+        test_reply_tenure(&owner, peer.clone(), 1, 1),
+        1,
+    ));
+    let identity = NetworkActorAdmittedTicketIdentity {
+        budget: NetworkActorProgressBudget::new(1024, 4, 4).unwrap(),
+        id: 7,
+        rank: 1,
+        shape: ProgressTicketShape {
+            topic: message::Topic::Consensus,
+            stream_wire_bytes: 16,
+            broadcast: false,
+            reply_writer_timeout_attempt: Some(0),
+            request_digest: Hash::new(b"same admitted ticket"),
+            authority: Some(authority.identity()),
+        },
+        source: ActorProgressSource {
+            target: Some(peer),
+            class: ActorProgressClass::Safety,
+        },
+        authority,
+    };
+    for left_class in ActorProgressClass::ALL {
+        let mut left = identity.clone();
+        left.source.class = left_class;
+        for right_class in ActorProgressClass::ALL {
+            let mut right = identity.clone();
+            right.source.class = right_class;
+            assert_eq!(left.same_ticket(&right), left_class == right_class);
+            assert_eq!(
+                left.process_local_identity_hash() == right.process_local_identity_hash(),
+                left_class == right_class,
+                "only the progress class differs: {left_class:?} vs {right_class:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn reply_flush_identity_binds_ticket_tenure_source_payload_and_delivery_occurrence() {
     let (handle, _safety_rx, mut progress_rx, _high_rx, _low_rx) =
         handle_with_network_receivers::<DeferredProgressMsg>();
