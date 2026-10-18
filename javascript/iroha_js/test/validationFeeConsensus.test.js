@@ -179,13 +179,13 @@ function withNativeBinding(native, body) {
 test("validation-fee consensus factories isolate immutable native runtimes", async () => {
   const checkpoint = { checkpointNorito: Buffer.from([100, 3]) };
   const bindingA = {
-    connectNoritoBridgeAbiVersion: () => 29,
+    connectNoritoBridgeAbiVersion: () => 30,
     validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([0xa1]),
     validationFeeVerifyCurrentPolicyProofV1() {},
   };
   const apiA = createValidationFeeConsensusApi(createNativeRuntime(bindingA));
   const apiB = createValidationFeeConsensusApi(createNativeRuntime({
-    connectNoritoBridgeAbiVersion: () => 29,
+    connectNoritoBridgeAbiVersion: () => 30,
     validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([0xb2]),
     validationFeeVerifyCurrentPolicyProofV1() {},
   }));
@@ -210,7 +210,7 @@ function verifyProjectionFixture(projection) {
   return withNativeBinding(
     {
       connectNoritoBridgeAbiVersion() {
-        return 28;
+        return 30;
       },
       validationFeeCurrentPolicyProofRequestV1() {},
       validationFeeVerifyCurrentPolicyProofV1() {
@@ -261,7 +261,7 @@ test("request encoder delegates only full independently retained checkpoint byte
   checkpoint.checkpointNorito.fill(0);
   withNativeBinding(
     {
-      connectNoritoBridgeAbiVersion: () => 29,
+      connectNoritoBridgeAbiVersion: () => 30,
       validationFeeCurrentPolicyProofRequestV1(checkpointNorito) {
         nativeCalls += 1;
         assert.deepEqual(checkpointNorito, Buffer.from([100, 3]));
@@ -307,7 +307,7 @@ test("native verified projection remains bound to the release checkpoint", () =>
   withNativeBinding(
     {
       connectNoritoBridgeAbiVersion() {
-        return 28;
+        return 30;
       },
       validationFeeCurrentPolicyProofRequestV1() {},
       validationFeeVerifyCurrentPolicyProofV1(
@@ -562,29 +562,29 @@ test("verified current policy rejects missing, extra, and mistyped nested fields
   }
 });
 
-test("validation-fee proof path rejects a stale native bridge ABI", () => {
-  withNativeBinding(
-    {
-      connectNoritoBridgeAbiVersion() {
-        return 20;
+test("validation-fee proof path rejects prior, future and mistyped native bridge ABIs", () => {
+  for (const version of [20, 28, 29, 31, "30", true]) {
+    withNativeBinding(
+      {
+        connectNoritoBridgeAbiVersion: () => version,
+        validationFeeCurrentPolicyProofRequestV1() {
+          assert.fail("wrong ABI must not reach the request encoder");
+        },
+        validationFeeVerifyCurrentPolicyProofV1() {
+          assert.fail("wrong ABI must not reach the proof verifier");
+        },
       },
-      validationFeeCurrentPolicyProofRequestV1() {
-        return Buffer.from([1]);
+      ({ encodeValidationFeeCurrentPolicyProofRequestV1: encode, verifyValidationFeeCurrentPolicyProofV1: verify }) => {
+        assert.throws(() => encode(binding.checkpoint), /ABI 30/u);
+        assert.throws(() => verify(Buffer.from([9]), binding, binding.checkpoint, 753), /ABI 30/u);
       },
-      validationFeeVerifyCurrentPolicyProofV1() {},
-    },
-    ({ encodeValidationFeeCurrentPolicyProofRequestV1: encode }) => {
-      assert.throws(
-        () => encode(binding.checkpoint),
-        /ABI 29/u,
-      );
-    },
-  );
+    );
+  }
 });
 
 test("Torii validation-fee proofs use the client native runtime", async () => {
   const native = {
-    connectNoritoBridgeAbiVersion: () => 29,
+    connectNoritoBridgeAbiVersion: () => 30,
     validationFeeCurrentPolicyProofRequestV1(checkpointNorito) {
       assert.deepEqual(checkpointNorito, binding.checkpoint.checkpointNorito);
       return Buffer.from([1, 2, 3]);
@@ -684,7 +684,7 @@ function proofPageClient(response, verifyProof = () => {
   assert.fail("rejected proof responses must not reach the native verifier");
 }) {
   const native = {
-    connectNoritoBridgeAbiVersion: () => 29,
+    connectNoritoBridgeAbiVersion: () => 30,
     validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([1, 2, 3]),
     validationFeeVerifyCurrentPolicyProofV1(proofNorito) {
       verifyProof(proofNorito);
@@ -876,7 +876,7 @@ test("native promotion is required and cannot be synthesized from projection sca
     nativePage(projection, Buffer.alloc(0)),
   ]) {
     withNativeBinding({
-      connectNoritoBridgeAbiVersion: () => 29,
+      connectNoritoBridgeAbiVersion: () => 30,
       validationFeeCurrentPolicyProofRequestV1() {},
       validationFeeVerifyCurrentPolicyProofV1() { return result; },
     }, ({ verifyValidationFeeCurrentPolicyProofV1: verify }) => {

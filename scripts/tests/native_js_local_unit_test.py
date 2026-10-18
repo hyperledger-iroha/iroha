@@ -79,9 +79,9 @@ def test_wrong_stale_cabi_or_non_napi_emitter_cannot_substitute_for_real_napi(ch
 
 def probe_fixture():
     policy = {'required': ['connectNoritoBridgeAbiVersion', 'securePrivateFileAbiVersion'],
-              'forbidden': ['retiredMethod'], 'abi_version': 29,
-              'required_results': {'connectNoritoBridgeAbiVersion': 29, 'securePrivateFileAbiVersion': 1}}
-    proof = {'abi_version': 29, 'exports': policy['required'], 'forbidden': [],
+              'forbidden': ['retiredMethod'], 'abi_version': 30,
+              'required_results': {'connectNoritoBridgeAbiVersion': 30, 'securePrivateFileAbiVersion': 1}}
+    proof = {'abi_version': 30, 'exports': policy['required'], 'forbidden': [],
              'required_exports': policy['required'], 'required_results': policy['required_results'],
              'signing_independent_emitted': 'a' * 64, 'signing_independent_artifact': 'a' * 64}
     return proof, policy
@@ -89,6 +89,22 @@ def probe_fixture():
 
 def test_inert_native_probe_parser_positive_grants_no_native_qualification():
     unit.check_probe(*probe_fixture())
+
+
+@pytest.mark.parametrize('version', (29, 31, True, 30.0))
+@pytest.mark.parametrize('changed', ('proof', 'policy', 'both'))
+def test_probe_rejects_prior_future_and_noninteger_abi_even_when_policy_is_resealed(version, changed):
+    proof, policy = probe_fixture()
+    proof = copy.deepcopy(proof)
+    policy = copy.deepcopy(policy)
+    if changed in ('proof', 'both'):
+        proof['abi_version'] = version
+        proof['required_results']['connectNoritoBridgeAbiVersion'] = version
+    if changed in ('policy', 'both'):
+        policy['abi_version'] = version
+        policy['required_results']['connectNoritoBridgeAbiVersion'] = version
+    with pytest.raises(RuntimeError):
+        unit.check_probe(proof, policy)
 
 
 @pytest.mark.parametrize('change', ('abi', 'missing-export', 'duplicate-export', 'retired', 'pruned-required',
@@ -109,10 +125,41 @@ def test_real_consumer_abi_export_and_signing_only_derivation_cannot_be_relabell
 
 def test_current_repository_node_policy_combines_all_original_required_methods():
     selected = unit.policy(ROOT)
-    assert selected['abi_version'] == 29
+    assert selected['abi_version'] == 30
     assert {'noritoEncodeInstruction', 'privacyCompiledProfileCatalogV1', 'privateSettlementVerifyCommitteeProofResponseV1',
             'securePrivateFileRead', 'compileKotodama', 'buildKaigiUsageProofV1'} <= set(selected['required'])
-    assert selected['required_results'] == {'connectNoritoBridgeAbiVersion': 29, 'securePrivateFileAbiVersion': 1}
+    assert selected['required_results'] == {'connectNoritoBridgeAbiVersion': 30, 'securePrivateFileAbiVersion': 1}
+
+
+def test_node_runtime_browser_and_types_require_the_same_exact_canonical_abi():
+    package = ROOT / 'javascript/iroha_js'
+    for relative, declaration in (
+        ('src/crypto.js', 'export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 30;'),
+        ('src/crypto.browser.js', 'export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 30;'),
+        ('src/validationFeeConsensus.js', 'export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION = 30;'),
+        ('src/privacyCapabilities.js', 'if (abiVersion !== 30)'),
+        ('index.d.ts', 'export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 30;'),
+        ('index.d.ts', 'export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 30;'),
+        ('scripts/probe-local-native-unit.mjs', 'assert.equal(policy.abi_version, 30);'),
+    ):
+        assert declaration in (package / relative).read_text(), relative
+
+
+@pytest.mark.parametrize('rust,node', ((29, 30), (30, 29), (31, 31)))
+def test_node_policy_refuses_declaration_drift_or_an_unreviewed_future_abi(tmp_path, monkeypatch, rust, node):
+    from types import SimpleNamespace
+    monkeypatch.setattr(unit, 'fixed_module', lambda *_: SimpleNamespace(
+        REQUIRED_SYMBOLS={'node': ['connectNoritoBridgeAbiVersion']},
+        RETIRED_PROTOCOL_SYMBOLS={'node': []}))
+    native = tmp_path / 'crates/iroha_data_model/src/privacy/protocol.rs'
+    native.parent.mkdir(parents=True)
+    native.write_text(f'pub const PRIVACY_BRIDGE_ABI_VERSION_V1: u32 = {rust};\n')
+    consumer = tmp_path / 'javascript/iroha_js/scripts/copy-native.mjs'
+    consumer.parent.mkdir(parents=True)
+    consumer.write_text(f'export const REQUIRED_NATIVE_BRIDGE_ABI_VERSION = {node};\n'
+                        'export const REQUIRED_NATIVE_EXPORTS = Object.freeze(["connectNoritoBridgeAbiVersion"]);\n')
+    with pytest.raises(RuntimeError, match='must both be exactly 30'):
+        unit.policy(tmp_path)
 
 
 def test_alias_receipt_duplicate_and_wrong_digest_refuse(tmp_path):

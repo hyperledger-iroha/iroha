@@ -270,10 +270,16 @@ macOS still validates the embedded signature when the snapshot is loaded. Run
 installing the Rust toolchain. Set `IROHA_JS_NATIVE_DIR` only to a separately
 verified native artifact directory.
 
+The Node consumer requires exact bridge ABI 30, matching the canonical Rust
+declaration; older and future revisions are rejected. The macOS
+`scripts/native_js_local_unit.py` producer retains the actual Cargo output,
+source inputs and consumer probe for Debug local-unit tests. Its result does
+not qualify the separate multi-SDK release artifact lane.
+
 ## Native SoraFS Reference Validation
 
 The repository SoraFS qualification runner pins
-`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-29 host
+`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated native host
 artifact. Plain source-checkout builds remain `debug` unless the profile is
 selected explicitly.
 
@@ -772,7 +778,7 @@ manifest through the Node/N-API client with an HTTPS origin and immutable
 `LocalSigningContext`. Explicit custom fetch implementations are trusted transport
 dependencies and must preserve HTTPS authentication, response URL, and redirect semantics.
 Public archive decoding is inspection-only; copying or re-decoding transport
-bytes loses admission authority. The authenticated ABI29 binding applies
+bytes loses admission authority. The authenticated ABI30 binding applies
 the bounded canonical decoder; transaction construction must then call
 `requirePrivacyExact12CapabilityAdmissionV1`, which requires committed Active
 state, registered production qualification, and byte-exact equality with the
@@ -3776,7 +3782,7 @@ proofs while that relation remains incomplete.
 Validation-fee authority is ledger-native. Applications obtain bounded policy
 proof pages with `ToriiClient.getValidationFeeCurrentPolicyProofPage`, anchored
 to an immutable exact `NetworkId`/policy-chain binding and a durable checkpoint.
-The ABI 29 native bridge verifies the Norito proof against the complete
+The ABI 30 native bridge verifies the Norito proof against the complete
 independently selected native checkpoint and returns the policy projection together
 with its promoted canonical checkpoint bytes. A checkpoint is exactly
 `{ checkpointNorito: bytes }`; a height/context pair cannot replace it. Persist every

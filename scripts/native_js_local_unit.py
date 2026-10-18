@@ -106,6 +106,10 @@ def fixed_module(path, name):
 def policy(root):
     owner = fixed_module(root / "scripts/check_native_sdk_artifact.py", "current_local_napi_policy")
     text = (root / "javascript/iroha_js/scripts/copy-native.mjs").read_text()
+    rust = (root / "crates/iroha_data_model/src/privacy/protocol.rs").read_text()
+    require(re.findall(r"pub const PRIVACY_BRIDGE_ABI_VERSION_V1: u32 = (\d+);", rust) == ["30"]
+            and re.findall(r"export const REQUIRED_NATIVE_BRIDGE_ABI_VERSION = (\d+);", text) == ["30"],
+            "Node and canonical Rust bridge ABI declarations must both be exactly 30")
     selection = re.findall(r"export const REQUIRED_NATIVE_EXPORTS = Object\.freeze\(\[(.*?)\]\);", text, re.S)
     require(len(selection) == 1, "current Node required export policy is not unique")
     literals = "[" + selection[0] + "]"
@@ -114,8 +118,8 @@ def policy(root):
             and all(isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name) for name in required),
             "current Node export policy is not a literal exact inventory")
     return {"required": sorted(set(required) | set(owner.REQUIRED_SYMBOLS["node"])),
-            "forbidden": sorted(owner.RETIRED_PROTOCOL_SYMBOLS["node"]), "abi_version": 29,
-            "required_results": {"connectNoritoBridgeAbiVersion": 29, "securePrivateFileAbiVersion": 1}}
+            "forbidden": sorted(owner.RETIRED_PROTOCOL_SYMBOLS["node"]), "abi_version": 30,
+            "required_results": {"connectNoritoBridgeAbiVersion": 30, "securePrivateFileAbiVersion": 1}}
 
 
 def local_policy(scope, profile):
@@ -323,7 +327,10 @@ def check_child(receipt, argv, root, env, log):
 def check_probe(proof, selected_policy):
     require(set(proof) == {"abi_version", "exports", "forbidden", "required_exports", "required_results",
                           "signing_independent_emitted", "signing_independent_artifact"}
-            and type(proof["abi_version"]) is int and proof["abi_version"] == 29 and proof["forbidden"] == []
+            and type(proof["abi_version"]) is int and proof["abi_version"] == 30 and proof["forbidden"] == []
+            and type(selected_policy["abi_version"]) is int and selected_policy["abi_version"] == 30
+            and type(selected_policy["required_results"].get("connectNoritoBridgeAbiVersion")) is int
+            and selected_policy["required_results"]["connectNoritoBridgeAbiVersion"] == 30
             and proof["required_exports"] == selected_policy["required"]
             and proof["required_results"] == selected_policy["required_results"]
             and all(type(value) is int for value in proof["required_results"].values())
