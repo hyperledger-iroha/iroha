@@ -1,0 +1,74 @@
+{
+  "schema": "iroha.arena.recovered_arithmetic.v1",
+  "recovery_base_commit": "8209033deae7409d800fcc576a63609a0c2c5f9d",
+  "recovery_patch_sha256": "6184269478298e76955f0b8784cbe2823c893c3ffd27ccdbb890cc562307f954",
+  "port_base_commit": "10ad7daddf73212e81496620aba628ebf214ab72",
+  "source_game_repository": "sora-arena",
+  "source_bundle": "docs/recovery/claude-2026-10-18/native-checkpoint",
+  "scope": "Recovered arithmetic and conditional staged-hit component, retained to compose complete admitted Arena execution. No registered Arena profile, full-state proof or settlement authority.",
+  "fixture_metadata": "The fixture bytes and historical source metadata are retained exactly. This record identifies the migrated arithmetic; the fixture does not attest current source or a new proof.",
+  "files": [
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/arena_aim_air.rs",
+      "recovered_sha256": "5238f640c5203abc027868a22c6e4c46e9ecbe92ef239e206abc8c16ca7f0f28",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/arena_aim_air.rs",
+      "current_sha256": "5238f640c5203abc027868a22c6e4c46e9ecbe92ef239e206abc8c16ca7f0f28",
+      "adaptations": []
+    },
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/arena_geometry_air.rs",
+      "recovered_sha256": "74b8073807fccbb1aa2e07104311f3b933e69eb0ba054e312611eab8c18ecc40",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/arena_geometry_air.rs",
+      "current_sha256": "74b8073807fccbb1aa2e07104311f3b933e69eb0ba054e312611eab8c18ecc40",
+      "adaptations": []
+    },
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/arena_damage_air.rs",
+      "recovered_sha256": "7f445bd7d202290053d80e84fba7377cbe29e715d63c18b2e1d5f4447281131c",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/arena_damage_air.rs",
+      "current_sha256": "23ba348c769567bc43cec0ff291ad15fa1a2c3c4b637d5ef930bd5cb7bf9c1f4",
+      "adaptations": [
+        "Clarify recovered bounded damage scope against current charged guard penetration; point to current recovery README."
+      ]
+    },
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/arena_staged_hit_air.rs",
+      "recovered_sha256": "e2d6d84c1a5e511c46552a036bb2044c1d121a32fb91ff2a1fb9a3da289a4a8f",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/arena_staged_hit_air.rs",
+      "current_sha256": "e2d6d84c1a5e511c46552a036bb2044c1d121a32fb91ff2a1fb9a3da289a4a8f",
+      "adaptations": []
+    },
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/arena_staged_hit_stark_research.rs",
+      "recovered_sha256": "05c4e15af2d7b9d0f5674413e46190c58b3e7ab4a0c4d85c88d9b6c8b2e9f846",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/arena_staged_hit_stark_research.rs",
+      "current_sha256": "05c4e15af2d7b9d0f5674413e46190c58b3e7ab4a0c4d85c88d9b6c8b2e9f846",
+      "adaptations": []
+    },
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/integer_air.rs",
+      "recovered_sha256": "106b5589b91be64881a3b8dd522c01bf72d4f04c7dbf6f0cc887d450c0b65446",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/integer_air.rs",
+      "current_sha256": "ddac20132c7f9c4c575feebdd99733248082b50e0cfeaa2ad9da2a04d18b34bb",
+      "adaptations": [
+        "Preserve current first-release safe signed-to-unsigned cast."
+      ]
+    },
+    {
+      "recovered_path": "crates/iroha_core/src/execution_proofs/checked_integer_air.rs",
+      "recovered_sha256": "d362db7c8b537b550f960536f0750ae18b456fa0c41e5be06a3ffa543293c25c",
+      "current_path": "crates/iroha_core_privacy/src/execution_proofs/checked_integer_air.rs",
+      "current_sha256": "4d0559e32c6bbe5db63807726c63bdfe8278c51956a1a7f671e70d266d6f876e",
+      "adaptations": [
+        "Preserve current documentation spelling."
+      ]
+    },
+    {
+      "recovered_path": "crates/iroha_core/tests/fixtures/arena_staged_hit_reference.json",
+      "recovered_sha256": "d0a3443232c3b9440f5cb607861e8459285da7b1184303bbb81c01b61e08d3bf",
+      "current_path": "crates/iroha_core_privacy/tests/fixtures/arena_staged_hit_reference.json",
+      "current_sha256": "d0a3443232c3b9440f5cb607861e8459285da7b1184303bbb81c01b61e08d3bf",
+      "adaptations": []
+    }
+  ]
+}

@@ -48,8 +48,8 @@ enum Operation {
     Bit(Value, u32),
     Digit(Value, u32),
     EqualConstant(Value, i64),
-    Quotient(Value, i64),
-    Remainder(Value, i64),
+    Quotient(Value, Value),
+    Remainder(Value, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -100,7 +100,6 @@ impl IntegerAirV1 {
     pub(super) fn width(&self) -> usize {
         self.operations.len()
     }
-    #[cfg(test)]
     pub(super) fn constraint_count(&self) -> usize {
         self.constraints.len()
     }
@@ -260,13 +259,65 @@ impl IntegerAirV1 {
     /// Exact unsigned Euclidean quotient and remainder, both range constrained.
     pub(super) fn divmod_unsigned(&mut self, value: Value, divisor: i64) -> (Value, Value) {
         assert!(value.low >= 0 && divisor > 0);
-        let quotient = self.push(Operation::Quotient(value, divisor), 0, value.high / divisor);
-        let remainder = self.push(Operation::Remainder(value, divisor), 0, divisor - 1);
+        let quotient = self.push(
+            Operation::Quotient(value, Value::constant(divisor)),
+            0,
+            value.high / divisor,
+        );
+        let remainder = self.push(
+            Operation::Remainder(value, Value::constant(divisor)),
+            0,
+            divisor - 1,
+        );
         self.bits(quotient, Self::bit_width(quotient.high));
         self.bits(remainder, Self::bit_width(remainder.high));
         let remainder_in_range = self.less(remainder, Value::constant(divisor));
         self.equate(remainder_in_range, Value::constant(1));
         let product = self.mul_constant(quotient, divisor);
+        let reconstructed = self.add(product, remainder);
+        self.equate(value, reconstructed);
+        (quotient, remainder)
+    }
+    /// Constrain the actual represented integer to its full nonnegative interval.
+    /// Expanding metadata before the comparison accounts for decomposition slack.
+    fn constrain_unsigned_interval(&mut self, value: Value) {
+        assert!(value.low >= 0);
+        let bits = Self::bit_width(value.high);
+        let decomposed = Value {
+            low: 0,
+            high: (1_i64 << bits) - 1,
+            ..value
+        };
+        self.bits(decomposed, bits);
+        let below_upper = self.less(decomposed, Value::constant(value.high + 1));
+        self.equate(below_upper, Value::constant(1));
+        if value.low > 0 {
+            let below_lower = self.less(decomposed, Value::constant(value.low));
+            self.equate(below_lower, Value::constant(0));
+        }
+    }
+    /// Positive variable-divisor division with an explicit constrained quotient cap.
+    /// The checked wrapper validates construction bounds before any graph mutation.
+    pub(super) fn divmod_unsigned_variable(
+        &mut self,
+        value: Value,
+        divisor: Value,
+        quotient_high: i64,
+    ) -> (Value, Value) {
+        assert!(value.low >= 0 && divisor.low > 0 && quotient_high >= 0);
+        assert!(
+            i128::from(quotient_high) * i128::from(divisor.high) + i128::from(divisor.high - 1)
+                < (1_i128 << 49)
+        );
+        self.constrain_unsigned_interval(value);
+        self.constrain_unsigned_interval(divisor);
+        let quotient = self.push(Operation::Quotient(value, divisor), 0, quotient_high);
+        let remainder = self.push(Operation::Remainder(value, divisor), 0, divisor.high - 1);
+        self.constrain_unsigned_interval(quotient);
+        self.constrain_unsigned_interval(remainder);
+        let inside = self.less(remainder, divisor);
+        self.equate(inside, Value::constant(1));
+        let product = self.mul(quotient, divisor);
         let reconstructed = self.add(product, remainder);
         self.equate(value, reconstructed);
         (quotient, remainder)
@@ -329,8 +380,8 @@ impl IntegerAirV1 {
                 Operation::Sub(a, b) => (1, vec![a, b]),
                 Operation::Mul(a, b) => (2, vec![a, b]),
                 Operation::Select(c, a, b) => (3, vec![c, a, b]),
-                Operation::Quotient(a, d) => (4, vec![a, Value::constant(d)]),
-                Operation::Remainder(a, d) => (5, vec![a, Value::constant(d)]),
+                Operation::Quotient(a, d) => (4, vec![a, d]),
+                Operation::Remainder(a, d) => (5, vec![a, d]),
                 Operation::Bit(a, bit) => (6, vec![a, Value::constant(i64::from(bit))]),
                 Operation::Digit(a, bit) => (7, vec![a, Value::constant(i64::from(bit))]),
                 Operation::EqualConstant(a, value) => (8, vec![a, Value::constant(value)]),
@@ -392,12 +443,47 @@ impl IntegerAirV1 {
                 Operation::Bit(a, bit) => (read(a) >> bit) & 1,
                 Operation::Digit(a, bit) => (read(a) >> bit) & 3,
                 Operation::EqualConstant(a, constant) => i64::from(read(a) == constant),
-                Operation::Quotient(a, d) => read(a) / d,
-                Operation::Remainder(a, d) => read(a) % d,
+                Operation::Quotient(a, d) => read(a).checked_div(read(d)).unwrap_or(0),
+                Operation::Remainder(a, d) => read(a).checked_rem(read(d)).unwrap_or(0),
             };
             row.push(result);
         }
         assert!(input.next().is_none(), "exact input row");
+        row
+    }
+    /// Test-only adversarial field assignment with downstream algebra recomputed.
+    /// Integer auxiliaries use canonical residues; arbitrary overrides therefore
+    /// need not satisfy range equations. This is never a proof witness generator.
+    #[cfg(test)]
+    pub(super) fn field_assignment(&self, inputs: &[F], overrides: &[(usize, F)]) -> Vec<F> {
+        let mut row = Vec::with_capacity(self.width());
+        let mut inputs = inputs.iter();
+        for (index, operation) in self.operations.iter().enumerate() {
+            let read = |value: Value| match value.source {
+                Source::Constant(value) => field(value),
+                Source::Column(column) => row[column],
+                _ => panic!("test field assignment requires same-row operands"),
+            };
+            let result = match *operation {
+                Operation::Input => *inputs.next().expect("complete test inputs"),
+                Operation::Add(a, b) => read(a).add(read(b)),
+                Operation::Sub(a, b) => read(a).sub(read(b)),
+                Operation::Mul(a, b) => read(a).mul(read(b)),
+                Operation::Select(c, a, b) => read(b).add(read(c).mul(read(a).sub(read(b)))),
+                Operation::Bit(a, bit) => F((read(a).0 >> bit) & 1),
+                Operation::Digit(a, bit) => F((read(a).0 >> bit) & 3),
+                Operation::EqualConstant(a, constant) => F(u64::from(read(a) == field(constant))),
+                Operation::Quotient(a, d) => F(read(a).0.checked_div(read(d).0).unwrap_or(0)),
+                Operation::Remainder(a, d) => F(read(a).0.checked_rem(read(d).0).unwrap_or(0)),
+            };
+            row.push(
+                overrides
+                    .iter()
+                    .find(|(column, _)| *column == index)
+                    .map_or(result, |(_, value)| *value),
+            );
+        }
+        assert!(inputs.next().is_none(), "exact test inputs");
         row
     }
     /// Evaluate polynomial residues on arbitrary field points, including extension lifting samples.

@@ -57,8 +57,22 @@ pub(super) fn bounded_input_v1(
     low: i64,
     high: i64,
 ) -> Result<Value, CheckedIntegerAirErrorV1> {
-    let width = validate_bounds(low, high)?;
+    validate_bounds(low, high)?;
     let value = air.input(low, high);
+    bounded_value_v1(air, value, low, high)
+}
+
+/// Constrain an existing column/expression to an exact signed interval. Rebinding
+/// metadata here only sizes the emitted decomposition; the equations prove it.
+/// Rejects unsafe endpoints before mutating the graph.
+pub(super) fn bounded_value_v1(
+    air: &mut IntegerAirV1,
+    value: Value,
+    low: i64,
+    high: i64,
+) -> Result<Value, CheckedIntegerAirErrorV1> {
+    let width = validate_bounds(low, high)?;
+    let value = Value { low, high, ..value };
     let shifted = air.sub_constant(value, low);
     let (decomposed, _) = air.divmod_unsigned(shifted, 1);
     let inside = air.less(decomposed, Value::constant(width + 1));
@@ -118,6 +132,63 @@ pub(super) fn select_v1(
     Ok(air.select(condition.value(), yes, no))
 }
 
+/// Exact variable positive-divisor division. Every operand and result receives
+/// real interval equations, independent of the caller's unproved range metadata.
+///
+/// The maximum possible reconstructed numerator stays below 2^49, excluding
+/// Goldilocks modular aliases even for an adversarial quotient/remainder pair.
+/// Reversed ranges, nonpositive divisors and unsafe product bounds are rejected
+/// before adding any nodes. This is a compiler building block, not a game proof.
+pub(super) fn divmod_unsigned_v1(
+    air: &mut IntegerAirV1,
+    numerator: Value,
+    divisor: Value,
+) -> Result<(Value, Value), CheckedIntegerAirErrorV1> {
+    let quotient_high = numerator
+        .high
+        .checked_div(divisor.low)
+        .ok_or(CheckedIntegerAirErrorV1::Bounds)?;
+    divmod_unsigned_bounded_v1(air, numerator, divisor, quotient_high)
+}
+
+/// Positive-divisor Euclidean division with an explicit, constrained quotient cap.
+///
+/// Unlike interval division, this admits correlated numerator/divisor inputs whose
+/// independent worst-case quotient bound is too large. The cap is a real range
+/// equation: inputs whose quotient exceeds it have no satisfying witness. All
+/// operands receive actual nonnegative range constraints; the reconstruction
+/// remains below 2^49. The <2^47 operand cap also leaves room for the comparison
+/// offset and decomposition slack below the raw compiler's 50-bit boundary.
+///
+/// # Errors
+/// Returns `Bounds` without graph mutation for invalid/unsafe operand intervals,
+/// a negative or excessive quotient cap, or an unsafe reconstruction product.
+pub(super) fn divmod_unsigned_bounded_v1(
+    air: &mut IntegerAirV1,
+    numerator: Value,
+    divisor: Value,
+    max_quotient: i64,
+) -> Result<(Value, Value), CheckedIntegerAirErrorV1> {
+    const LIMIT: i64 = 1_i64 << 47;
+    if numerator.low < 0
+        || numerator.low > numerator.high
+        || numerator.high >= LIMIT
+        || divisor.low <= 0
+        || divisor.low > divisor.high
+        || divisor.high >= LIMIT
+        || !(0..LIMIT).contains(&max_quotient)
+    {
+        return Err(CheckedIntegerAirErrorV1::Bounds);
+    }
+    let quotient_high = max_quotient.min(numerator.high / divisor.low);
+    if i128::from(quotient_high) * i128::from(divisor.high) + i128::from(divisor.high - 1)
+        >= (1_i128 << 49)
+    {
+        return Err(CheckedIntegerAirErrorV1::Bounds);
+    }
+    Ok(air.divmod_unsigned_variable(numerator, divisor, quotient_high))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +213,14 @@ mod tests {
     /// This constructs a complete adversarial assignment, without reusing the
     /// host selector branch that assumes an ordinary Boolean input.
     fn field_assignment(air: &IntegerAirV1, input: F) -> Vec<F> {
+        field_assignment_with_overrides(air, &[input], &[])
+    }
+
+    fn field_assignment_with_overrides(
+        air: &IntegerAirV1,
+        inputs: &[F],
+        overrides: &[(usize, F)],
+    ) -> Vec<F> {
         let outputs = (0..air.width())
             .map(|index| Value {
                 source: Source::Column(index),
@@ -150,30 +229,34 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (nodes, outputs) = air.export_graph(&outputs);
-        fn read(value: &[i64], nodes: &[F], input: F) -> F {
+        fn read(value: &[i64], nodes: &[F], inputs: &[F]) -> F {
             match value[0] {
                 0 => field(value[1]),
                 2 => nodes[value[1] as usize],
-                3 => {
-                    assert_eq!(value[1], 0);
-                    input
-                }
+                3 => inputs[value[1] as usize],
                 _ => panic!("unexpected fixed operand in selector fixture"),
             }
         }
         let mut fields = Vec::new();
-        for node in nodes {
+        for (node_index, node) in nodes.into_iter().enumerate() {
+            if let Some((_, value)) = overrides
+                .iter()
+                .find(|(column, _)| outputs[*column] == [2, node_index as i64])
+            {
+                fields.push(*value);
+                continue;
+            }
             let operands = node[1..]
                 .chunks_exact(2)
-                .map(|operand| read(operand, &fields, input))
+                .map(|operand| read(operand, &fields, inputs))
                 .collect::<Vec<_>>();
             fields.push(match node[0] {
                 0 => operands[0].add(operands[1]),
                 1 => operands[0].sub(operands[1]),
                 2 => operands[0].mul(operands[1]),
                 3 => operands[2].add(operands[0].mul(operands[1].sub(operands[2]))),
-                4 => F(operands[0].0 / operands[1].0),
-                5 => F(operands[0].0 % operands[1].0),
+                4 => F(operands[0].0.checked_div(operands[1].0).unwrap_or(0)),
+                5 => F(operands[0].0.checked_rem(operands[1].0).unwrap_or(0)),
                 6 => F((operands[0].0 >> operands[1].0) & 1),
                 7 => F((operands[0].0 >> operands[1].0) & 3),
                 8 => F(u64::from(operands[0] == operands[1])),
@@ -182,8 +265,183 @@ mod tests {
         }
         outputs
             .iter()
-            .map(|operand| read(operand, &fields, input))
+            .map(|operand| read(operand, &fields, inputs))
             .collect()
+    }
+
+    #[test]
+    fn variable_division_constrains_inputs_outputs_and_exact_remainder() {
+        let mut air = IntegerAirV1::default();
+        // Deliberately unchecked inputs: the division helper must emit their bounds.
+        let numerator = air.input(0, 1000);
+        let denominator = air.input(1, 31);
+        let (q, r) = divmod_unsigned_v1(&mut air, numerator, denominator).unwrap();
+        let Source::Column(qc) = q.source else {
+            panic!("quotient column")
+        };
+        let Source::Column(rc) = r.source else {
+            panic!("remainder column")
+        };
+        for n in [0, 1, 31, 999, 1000] {
+            for d in 1..=31 {
+                let values = air.witness(&[n, d], &[]);
+                assert_eq!((values[qc], values[rc]), (n / d, n % d));
+                let row = values.into_iter().map(field).collect::<Vec<_>>();
+                assert!(air.residues(&row, &row, &[]).iter().all(|x| *x == F::ZERO));
+                for column in [qc, rc] {
+                    let mut forged = row.clone();
+                    forged[column] = forged[column].add(F::ONE);
+                    assert!(
+                        air.residues(&forged, &forged, &[])
+                            .iter()
+                            .any(|x| *x != F::ZERO)
+                    );
+                }
+            }
+        }
+        for input in [[-1, 2], [1001, 2], [100, 0], [100, 32], [100, -1]] {
+            let row = air
+                .witness(&input, &[])
+                .into_iter()
+                .map(field)
+                .collect::<Vec<_>>();
+            assert!(air.residues(&row, &row, &[]).iter().any(|x| *x != F::ZERO));
+        }
+    }
+
+    #[test]
+    fn variable_division_rejects_consistent_false_euclidean_and_field_assignments() {
+        let mut air = IntegerAirV1::default();
+        let n = air.input(0, 1000);
+        let d = air.input(1, 31);
+        let (q, r) = divmod_unsigned_v1(&mut air, n, d).unwrap();
+        let Source::Column(qc) = q.source else {
+            panic!("column")
+        };
+        let Source::Column(rc) = r.source else {
+            panic!("column")
+        };
+        let inputs = [field(100), field(7)];
+        let honest = field_assignment_with_overrides(&air, &inputs, &[]);
+        assert!(
+            air.residues(&honest, &honest, &[])
+                .iter()
+                .all(|v| *v == F::ZERO)
+        );
+        for (quotient, remainder) in [
+            (field(13), field(9)),
+            (field(15), field(-5)),
+            (field(100).mul(field(7).inv().unwrap()), F::ZERO),
+        ] {
+            // Each forgery preserves n=q*d+r, and every downstream auxiliary is
+            // recomputed. Only the Euclidean interval/integrality rules reject it.
+            assert_eq!(quotient.mul(inputs[1]).add(remainder), inputs[0]);
+            let forged =
+                field_assignment_with_overrides(&air, &inputs, &[(qc, quotient), (rc, remainder)]);
+            assert!(
+                air.residues(&forged, &forged, &[])
+                    .iter()
+                    .any(|v| *v != F::ZERO)
+            );
+        }
+    }
+
+    #[test]
+    fn variable_division_rejects_unsafe_graph_before_mutation() {
+        let mut air = IntegerAirV1::default();
+        for (n, d) in [
+            (Value::constant(-1), Value::constant(2)),
+            (Value::constant(1), Value::constant(0)),
+            (
+                Value {
+                    low: 0,
+                    high: 1_i64 << 44,
+                    ..Value::constant(0)
+                },
+                Value {
+                    low: 1,
+                    high: 1_i64 << 30,
+                    ..Value::constant(1)
+                },
+            ),
+        ] {
+            assert!(divmod_unsigned_v1(&mut air, n, d).is_err());
+            assert_eq!(air.width(), 0);
+        }
+    }
+
+    #[test]
+    fn bounded_quotient_admits_correlated_slabs_and_enforces_the_exact_cap() {
+        let mut air = IntegerAirV1::default();
+        let n = air.input(0, 1_i64 << 41);
+        let d = air.input(1, 1_i64 << 21);
+        let before = air.width();
+        assert!(divmod_unsigned_v1(&mut air, n, d).is_err());
+        assert_eq!(air.width(), before);
+        let (q, r) = divmod_unsigned_bounded_v1(&mut air, n, d, 1 << 20).unwrap();
+        let (Source::Column(qc), Source::Column(rc)) = (q.source, r.source) else {
+            panic!("quotient/remainder columns")
+        };
+        for (numerator, divisor) in [(0, 1), (1, 2), (1 << 20, 1), ((1_i64 << 41) - 1, 1 << 21)] {
+            let row = air.field_assignment(&[field(numerator), field(divisor)], &[]);
+            assert_eq!(row[qc], field(numerator / divisor));
+            assert_eq!(row[rc], field(numerator % divisor));
+            assert!(air.residues(&row, &row, &[]).iter().all(|v| *v == F::ZERO));
+        }
+        let inputs = [field((1 << 20) + 1), field(1)];
+        let excessive = air.field_assignment(&inputs, &[]);
+        assert!(
+            air.residues(&excessive, &excessive, &[])
+                .iter()
+                .any(|v| *v != F::ZERO)
+        );
+        // This forged pair preserves n=q*d+r but shifts the excess into r.
+        let forged = air.field_assignment(&inputs, &[(qc, field(1 << 20)), (rc, F::ONE)]);
+        assert!(
+            air.residues(&forged, &forged, &[])
+                .iter()
+                .any(|v| *v != F::ZERO)
+        );
+    }
+
+    #[test]
+    fn bounded_quotient_zero_and_largest_safe_operand_have_actual_range_equations() {
+        let mut air = IntegerAirV1::default();
+        let n = air.input(0, (1_i64 << 47) - 1);
+        let d = air.input(1, 7);
+        divmod_unsigned_bounded_v1(&mut air, n, d, 0).unwrap();
+        for (numerator, divisor, accepted) in
+            [(0, 1, true), (6, 7, true), (7, 7, false), (1, 1, false)]
+        {
+            let row = air.field_assignment(&[field(numerator), field(divisor)], &[]);
+            assert_eq!(
+                air.residues(&row, &row, &[]).iter().all(|v| *v == F::ZERO),
+                accepted
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_quotient_rejects_unsafe_parameters_without_graph_mutation() {
+        let value = |low, high| Value {
+            low,
+            high,
+            ..Value::constant(0)
+        };
+        for (n, d, cap) in [
+            (value(0, 10), value(1, 2), -1),
+            (value(0, 10), value(1, 2), 1_i64 << 47),
+            (value(0, 1_i64 << 47), value(1, 2), 1),
+            (value(0, 10), value(1, 1_i64 << 47), 1),
+            (value(0, (1_i64 << 48) - 1), value(1, 1), 0),
+            (value(0, 1_i64 << 44), value(1, 1_i64 << 30), 1_i64 << 20),
+            (value(0, 10), value(0, 2), 1),
+        ] {
+            let mut air = IntegerAirV1::default();
+            assert!(divmod_unsigned_bounded_v1(&mut air, n, d, cap).is_err());
+            assert_eq!(air.width(), 0);
+            assert_eq!(air.constraint_count(), 0);
+        }
     }
 
     #[test]

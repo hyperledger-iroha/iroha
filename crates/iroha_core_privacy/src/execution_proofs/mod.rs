@@ -1,6 +1,12 @@
 //! Native deterministic execution relations, transparent proofs and public replay verification.
 
+mod arena_aim_air;
 #[cfg(test)]
+mod arena_damage_air;
+mod arena_geometry_air;
+mod arena_staged_hit_air;
+/// Recovered conditional ray-selection component for complete Arena relation composition.
+pub mod arena_staged_hit_stark_research;
 mod checked_integer_air;
 /// Upgraded racing reference computation; its proof profile is not registered.
 pub mod classed_race_v1;

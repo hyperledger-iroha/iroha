@@ -154,3 +154,19 @@ Execution verification rejects malformed wire, transcripts and Merkle openings b
 Current immutable-admission evidence is retained in `sora-cars/output/qualification/native-proof/admission-first-release/20260906T125522Z/qualification.json` for profile `c6b9b7536ca0a1d7c3f25ad67208927d36e79b5385af516cb93177a82eabc925`. Its genuine eight-car/5,400-tick envelope is 3,094,036 bytes. Proving plus internal verification took 525.902 seconds with 25,739,657,216 bytes peak RSS; separate verification took 2.233 seconds with 616,153,088 bytes peak RSS. The fixed-entropy CPU matrix also completed at widths 1, 2 and 16: byte-identical 3,099,124-byte envelopes and three independent CLI verifications. Proving/internal verification took 2,929.937, 1,751.132 and 480.046 seconds, respectively. These shared-host measurements are not isolated throughput or whole-validator costs. The one-worker run exceeds the unchanged 30-minute proof-worker limit.
 
 Browser generation checks the exact repository-relative source inventory shared with the native profile commitment, so unchanged physics cannot conceal stale admission or verifier code. Actual complete CLI33 passes all 13 regular finality tests and genuine proof inclusion in a signed two-height fixture ledger through direct carriers, the first-release tagged file and hashed index. Before funding activation, complete supported-target and accelerated-path qualification, independent soundness review, actual four-validator adversarial settlement and finality verification, deployed wallet interoperability, and deployment qualification. The current execution backend uses scalar arithmetic plus Rayon; unrelated FASTPQ GPU kernels do not establish execution-proof acceleration parity. No profile is marked cryptographically qualified.
+
+## Arena execution recovery
+
+The recovered Arena aim, bounded geometry, damage/parry and staged ray-selection
+arithmetic now lives in this owner crate. The exact source hashes and narrow
+adaptations are in `docs/source/arena_execution_recovery_v1.json`. The retained
+92-case fixture carries historical source metadata; it is reference input, not
+current proof qualification. Variable-divisor and range constraints preserve the
+current safe casts and the native proof driver. Changes to shared integer AIR
+produce a new Race profile identity and require fresh qualification.
+
+The staged-hit adapter remains a conditional public-snapshot component with no
+registry entry. Complete admitted state, consensus-selected controls, all ordered
+combat transitions, conserved allocations, segment composition and settlement
+are still required. The recovered fixed-scene kill proofs inform that work; they
+are not installed as a general Arena execution profile.
