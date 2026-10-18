@@ -2179,6 +2179,17 @@ fn reply_timeout_attempt_is_retained_by_actor_admission_ticket() {
         .expect("first reply occupies the source lane")
         .expect("first reply owns one completion");
     let first_actor_item = progress_rx.try_recv().expect("first reply actor item");
+    let mut source_window_items = Vec::new();
+    for marker in 0..RELIABLE_ACTOR_SOURCE_WINDOW - 1 {
+        let completion = handle
+            .post_reply_recoverable_with_flush_ack_at_attempt(post(marker as u8), &route, None, 0)
+            .expect("the current source window must admit each fixture item")
+            .expect("each fixture item owns one completion");
+        let item = progress_rx
+            .try_recv()
+            .expect("fixture items retain source-window admission after queue removal");
+        source_window_items.push((completion, item));
+    }
     let (second, second_ticket) =
         match handle.post_reply_recoverable_with_flush_ack_at_attempt(post(91), &route, None, 2) {
             Err(NetworkActorAdmissionError::Backpressured {
@@ -2221,6 +2232,7 @@ fn reply_timeout_attempt_is_retained_by_actor_admission_ticket() {
         })
     ));
     drop(second_actor_item);
+    drop(source_window_items);
     assert_eq!(handle.network_actor_progress_budget.retained(), 0);
 }
 #[test]
@@ -2317,6 +2329,25 @@ fn reply_flush_identity_binds_ticket_tenure_source_payload_and_delivery_occurren
     let first_actor_item = progress_rx
         .try_recv()
         .expect("first identity fixture must retain the admitted actor item");
+    let mut source_window_items = Vec::new();
+    for marker in 0..RELIABLE_ACTOR_SOURCE_WINDOW - 1 {
+        let completion = handle
+            .post_reply_recoverable_with_flush_ack(
+                Post {
+                    data: DeferredProgressMsg::Lane(marker as u8),
+                    peer_id: semantic_target.clone(),
+                    priority: Priority::Low,
+                },
+                &first_route,
+                None,
+            )
+            .expect("the current source window must admit each identity fixture item")
+            .expect("each identity fixture item owns one completion");
+        let item = progress_rx
+            .try_recv()
+            .expect("identity fixture items retain source-window admission after queue removal");
+        source_window_items.push((completion, item));
+    }
     let (later_post, later_ticket) = match handle.post_reply_recoverable_with_flush_ack(
         Post {
             data: DeferredProgressMsg::Lane(80),
