@@ -13,7 +13,8 @@ export const GAME_INSTRUCTION_SCHEMAS_V1 = Object.freeze({
   GameCommitmentSetV1: fields((TEXT_SESSION_ID_HASH + "epoch:u64 start_tick:u32 parent_transcript_root:hash commitments:gameHashes signatures:gameSignatures")),
   GameInputCommitmentV1: fields((TEXT_SESSION_ID_HASH + "epoch:u64 start_tick:u32 slot:u8 commitment:hash signature:signature")),
   GameInputRevealV1: fields((TEXT_SESSION_ID_HASH + "epoch:u64 start_tick:u32 slot:u8 payload:opaque salt:hash")),
-  GameOutcomeV1: fields("terminal_tick:u32 winner_slots:gameSlots result:opaque"),
+  GamePayoutAllocationV1: fields("slot:u8 amount:quantity"),
+  GameOutcomeV1: fields("terminal_tick:u32 winner_slots:gameSlots allocations:gameAllocations result:opaque"),
   ExecutionPublicInputsV1: fields(("network_id:hash " + TEXT_SESSION_ID_HASH + "manifest_hash:hash roster_hash:hash transcript_root:hash dispute_root:hash outcome_hash:hash")),
   ExecutionProofEnvelopeV1: fields("version:u16 profile_id:hash statement:ExecutionPublicInputsV1 proof_bytes:proof"),
   OpenGameSessionV1: fields((TEXT_SESSION_ID_HASH + "manifest:GameManifestV1 asset_definition:asset stake:quantity join_deadline_height:u64")),
@@ -36,6 +37,7 @@ export const GAME_INSTRUCTION_VECTORS_V1 = Object.freeze({
   gameSignatures: ["GameSlotSignatureV1", 255],
   gameHashes: ["hash", 255],
   gameSlots: ["u8", 255],
+  gameAllocations: ["GamePayoutAllocationV1", 32],
 });
 function validateRecord(name, value) {
   if ((name === "GameManifestV1" || name === "ExecutionProofEnvelopeV1") && Number(value.version) !== 1) {

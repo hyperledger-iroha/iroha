@@ -9,8 +9,8 @@ use iroha_data_model::{
     },
     game::{
         GameAdmissionBodyV1, GameCheckpointV1, GameInputRevealV1, GameItemStakeV1, GameManifestV1,
-        GameOutcomeV1, GamePayoutClaimV1, GameTranscriptV1, SignedGameCheckpointV1,
-        game_message_hash_v1,
+        GameOutcomeV1, GamePayoutAllocationV1, GamePayoutClaimV1, GameTranscriptV1,
+        SignedGameCheckpointV1, game_message_hash_v1,
     },
     isi::game::{ClaimGamePayoutV1, JoinGameSessionV1, OpenGameSessionV1, StakeGameItemV1},
 };
@@ -107,7 +107,7 @@ fn browser_game_v1_wire_and_gameplay_hash_vectors_match_native() {
     ))
     .expect("public browser fixtures");
     assert_eq!(fixtures.version, 1);
-    assert_eq!(fixtures.vectors.len(), 24);
+    assert_eq!(fixtures.vectors.len(), 27);
     for vector in fixtures.vectors {
         if let Some(source) = &vector.source_proof_sha256 {
             assert_eq!(source.len(), 64);
@@ -131,6 +131,9 @@ fn browser_game_v1_wire_and_gameplay_hash_vectors_match_native() {
                 );
             }
             "GameOutcomeV1" => check::<GameOutcomeV1>(&vector, &fixtures.network_id),
+            "GamePayoutAllocationV1" => {
+                check::<GamePayoutAllocationV1>(&vector, &fixtures.network_id)
+            }
             "RaceResultV1" => check::<RaceResultV1>(&vector, &fixtures.network_id),
             "RaceDnfEventV1" => check::<RaceDnfEventV1>(&vector, &fixtures.network_id),
             "GamePayoutClaimV1" => check::<GamePayoutClaimV1>(&vector, &fixtures.network_id),
@@ -450,6 +453,7 @@ fn join_requires_explicit_resources_and_signed_terms_and_rejects_obsolete_payloa
 #[test]
 fn application_outcome_contains_no_ledger_receipt_or_settlement_height() {
     let outcome = GameOutcomeV1 {
+        allocations: Vec::new(),
         terminal_tick: 180,
         winner_slots: vec![1, 3],
         result: vec![7, 8, 9],
@@ -462,7 +466,10 @@ fn application_outcome_contains_no_ledger_receipt_or_settlement_height() {
         .map(String::as_str)
         .collect::<Vec<_>>();
     fields.sort_unstable();
-    assert_eq!(fields, vec!["result", "terminal_tick", "winner_slots"]);
+    assert_eq!(
+        fields,
+        vec!["allocations", "result", "terminal_tick", "winner_slots"]
+    );
 }
 
 #[path = "full_race_payload_codec.rs"]
@@ -521,6 +528,7 @@ fn export_canonical_game_wire_fixtures_from_semantic_seed() {
             "GameManifestV1" => native!(GameManifestV1),
             "RaceProverRequestV1" => native!(RaceProverRequestV1),
             "GameOutcomeV1" => native!(GameOutcomeV1),
+            "GamePayoutAllocationV1" => native!(GamePayoutAllocationV1),
             "RaceResultV1" => native!(RaceResultV1),
             "RaceDnfEventV1" => native!(RaceDnfEventV1),
             "GamePayoutClaimV1" => native!(GamePayoutClaimV1),
@@ -620,3 +628,6 @@ fn export_canonical_game_wire_fixtures_from_semantic_seed() {
 
 #[path = "game_resources_v1_codec.rs"]
 mod resource_wire;
+
+#[path = "game_allocations_v1.rs"]
+mod allocation_wire;

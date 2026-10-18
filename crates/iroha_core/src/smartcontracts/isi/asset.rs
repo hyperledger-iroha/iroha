@@ -5493,7 +5493,7 @@ pub mod isi {
             ));
         }
         let custody_asset = AssetId::new(session.asset_definition.clone(), expected_custody);
-        if !matches!(&purpose, VerifiedGameMovementPurpose::Funding) {
+        if !matches!(&purpose, VerifiedGameMovementPurpose::Funding { .. }) {
             let resolved = state_transaction
                 .world
                 .resolve_asset_id_for_current_scope(&custody_asset)?;
@@ -5513,13 +5513,14 @@ pub mod isi {
             canonical_numeric_movement_binding(&(session_id, session.revision, legs.clone()))?;
         let may_defer = matches!(&purpose, VerifiedGameMovementPurpose::Settlement);
         let movement = match purpose {
-            VerifiedGameMovementPurpose::Funding => {
+            VerifiedGameMovementPurpose::Funding { amount } => {
                 if legs.as_slice()
                     != [(
                         AssetId::new(session.asset_definition.clone(), authority.clone()),
                         custody_asset,
-                        session.stake.clone(),
+                        amount.clone(),
                     )]
+                    || !crate::smartcontracts::isi::game::admitted_deposit(session, &amount)
                     || session.phase != GamePhaseV1::Lobby
                     || session
                         .participants

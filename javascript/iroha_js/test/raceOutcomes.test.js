@@ -87,7 +87,7 @@ test("native-origin outcome corpus matches every standing, winner and canonical 
   assert.equal(corpus.version, 1); assert.equal(corpus.valid.length, 9); assert.equal(corpus.invalid.length, 5);
   for (const row of corpus.valid) {
     assert.deepEqual(derive(row.state), row.result, `${row.name}: exact corrected native result`);
-    assert.deepEqual(deriveRaceOutcomeV1(row.state), { terminal_tick: row.result.ticks, winner_slots: row.result.winners,
+    assert.deepEqual(deriveRaceOutcomeV1(row.state), { terminal_tick: row.result.ticks, winner_slots: row.result.winners, allocations: [],
       result: Array.from(encodeRaceValueV1("RaceResultV1", row.result)) });
   }
   for (const row of corpus.invalid) assert.throws(() => derive(row.state), undefined, row.name);

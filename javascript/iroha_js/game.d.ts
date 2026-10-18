@@ -20,7 +20,7 @@ import type { GameResourceReservationClauseV1, GameResourceReturnPolicyV1, GameR
 import type { NetworkId } from './index.js';
 export type GameInstructionNameV1 = 'OpenGameSessionV1' | 'JoinGameSessionV1' | 'StartGameSessionV1' | 'CommitGameCheckpointV1' | 'ChallengeGameSessionV1' | 'CommitGameInputsV1' | 'RevealGameInputsV1' | 'AdvanceGameDeadlineV1' | 'SettleGameSessionV1' | 'ExpireGameSessionV1' | 'ClaimGamePayoutV1' | 'StakeGameItemV1' | 'RegisterExecutionProofProfileV1' | 'VerifyExecutionProofV1';
 export type GameAccessV1 = { kind: 'public'; public_key: null } | { kind: 'invite'; public_key: string };
-export type GamePayoutPolicyV1 = { kind: 'no_payout' | 'equal_winners_or_refund'; value: null };
+export type GamePayoutPolicyV1 = { kind: 'no_payout' | 'equal_winners_or_refund' | 'verified_allocations'; value: null };
 export interface GameManifestV1 { version: 1; application_id: string; profile_id: string; application_parameters: number[]; min_participants: number; max_participants: number; batch_ticks: number; max_ticks: number; max_input_bytes: number; max_participant_data_bytes: number; access: GameAccessV1; payout_policy: GamePayoutPolicyV1 }
 export interface GameCheckpointV1 { session_id: string; epoch: string | number | bigint; tick: number; transcript_root: string; state_root: string; terminal: boolean }
 export interface GameSlotSignatureV1 { slot: number; signature: string }
@@ -34,7 +34,8 @@ export interface GamePayoutClaimV1 { slot: number; amount: string; remaining: st
 export interface ClaimGamePayoutV1 { session_id: string; slot: number; destination: string; amount: string }
 /** Mandatory wallet-approved debit and immutable game terms; no endpoint-derived defaults. */
 export interface JoinGameSessionV1 { session_id: string; input_key: string; application_data: number[]; resources: GameResourceReservationClauseV1[]; invitation: string | null; expected_manifest_hash: string; expected_asset_definition: string; expected_stake: string }
-export interface GameOutcomeV1 { terminal_tick: number; winner_slots: number[]; result: number[] }
+export interface GamePayoutAllocationV1 { slot: number; amount: string }
+export interface GameOutcomeV1 { terminal_tick: number; winner_slots: number[]; allocations: GamePayoutAllocationV1[]; result: number[] }
 export interface ExecutionPublicInputsV1 { network_id: string; session_id: string; manifest_hash: string; roster_hash: string; transcript_root: string; dispute_root: string; outcome_hash: string }
 export interface ExecutionProofEnvelopeV1 { version: 1; profile_id: string; statement: ExecutionPublicInputsV1; proof_bytes: number[] }
 export const GAME_INSTRUCTION_NAMES_V1: readonly GameInstructionNameV1[];
@@ -48,10 +49,10 @@ export function gameMessageHashV1(network: NetworkId | string, domain: 'roster' 
 export function buildGameInstructionV1(name: GameInstructionNameV1, value: unknown): object;
 export function buildJoinGameSessionV1(value: JoinGameSessionV1): { JoinGameSessionV1: JoinGameSessionV1 };
 
-export interface GameParticipantV1 { account: string; input_key: string; application_data: number[]; dnf_at_tick: number | null }
+export interface GameParticipantV1 { account: string; input_key: string; application_data: number[]; deposit: string; dnf_at_tick: number | null }
 export interface GameItemStakeV1 { slot: number; nft_id: string; custody: string; metadata_hash: string; recipient: string | null; claimed: boolean }
 export interface StakeGameItemV1 { session_id: string; nft_id: string; expected_manifest_hash: string }
-export interface GameAdmissionParticipantV1 { account: string; input_key: string; application_data: number[] }
+export interface GameAdmissionParticipantV1 { account: string; input_key: string; deposit: string; application_data: number[] }
 export interface GameAdmissionWagerV1 { slot: number; nft_id: string; metadata_hash: string }
 export interface GameAdmissionResourceV1 { slot: number; nft_id: string; metadata_hash: string; role_id: string; policy: GameResourceReturnPolicyV1 }
 export interface GameAdmissionBodyV1 { version: 1; participants: GameAdmissionParticipantV1[]; wagers: GameAdmissionWagerV1[]; resources: GameAdmissionResourceV1[] }

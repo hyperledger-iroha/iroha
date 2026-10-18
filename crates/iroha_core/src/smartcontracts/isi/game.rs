@@ -28,7 +28,7 @@ pub(in crate::smartcontracts::isi) struct VerifiedGameMovement {
 }
 /// Closed native purposes; only initial settlement may defer an inadmissible transfer.
 pub(in crate::smartcontracts::isi) enum VerifiedGameMovementPurpose {
-    Funding,
+    Funding { amount: Quantity },
     Settlement,
     Claim { slot: u8 },
 }
@@ -198,6 +198,23 @@ fn update_session_indexes(
         old.custody != session.custody || old.asset_definition != session.asset_definition
     }) {
         return Err(invalid("game custody and asset identity are immutable"));
+    }
+    if old.is_some_and(|old| {
+        session.participants.len() < old.participants.len()
+            || old
+                .participants
+                .iter()
+                .zip(&session.participants)
+                .any(|(before, after)| {
+                    before.account != after.account
+                        || before.input_key != after.input_key
+                        || before.application_data != after.application_data
+                        || before.deposit != after.deposit
+                })
+    }) {
+        return Err(invalid(
+            "admitted wallet, gameplay authority, data and deposit are immutable",
+        ));
     }
     if old.is_some_and(|old| {
         old.phase != GamePhaseV1::Lobby
@@ -434,7 +451,9 @@ impl Execute for OpenGameSessionV1 {
         st.world.account(authority)?;
         crate::execution_proofs::validate_game_manifest_v1(&self.manifest)
             .map_err(|e| invalid(format!("compiled game manifest rejected: {e}")))?;
-        let payout_scale = if self.stake.is_zero() {
+        let payout_scale = if self.stake.is_zero()
+            && self.manifest.payout_policy != GamePayoutPolicyV1::VerifiedAllocations
+        {
             0
         } else {
             if st
@@ -448,7 +467,9 @@ impl Execute for OpenGameSessionV1 {
             let spec = st.numeric_spec_for(&self.asset_definition)?;
             super::asset::isi::assert_numeric_spec_with(self.stake.as_numeric(), spec)?;
             let scale = spec.scale().unwrap_or(MAX_DECIMAL_SCALE);
-            validate_payout_capacity(&self.stake, self.manifest.max_participants, scale)?;
+            if self.manifest.payout_policy == GamePayoutPolicyV1::EqualWinnersOrRefund {
+                validate_payout_capacity(&self.stake, self.manifest.max_participants, scale)?;
+            }
             scale
         };
         let network = st.network_id().clone();
@@ -522,13 +543,13 @@ impl Execute for JoinGameSessionV1 {
         // Compare the wallet-signed terms before all admission and funding work.
         if self.expected_manifest_hash != session.manifest_hash
             || self.expected_asset_definition != session.asset_definition
-            || self.expected_stake != session.stake
+            || !admitted_deposit(&session, &self.expected_stake)
         {
             return Err(invalid(
                 "wallet-approved game entry terms do not match the session",
             ));
         }
-        if !session.stake.is_zero()
+        if !self.expected_stake.is_zero()
             && st
                 .world
                 .asset_definition(&session.asset_definition)?
@@ -540,7 +561,7 @@ impl Execute for JoinGameSessionV1 {
         let profile =
             crate::execution_proofs::compiled_execution_profile_v1(&session.profile_id)
                 .ok_or_else(|| invalid("execution profile is not compiled in this runtime"))?;
-        if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {
+        if (!self.expected_stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {
             return Err(invalid(
                 "execution proof profile has not passed qualification; funding disabled",
             ));
@@ -572,6 +593,7 @@ impl Execute for JoinGameSessionV1 {
             self.invitation.as_ref(),
         )?;
         let participant = GameParticipantV1 {
+            deposit: self.expected_stake.clone(),
             account: authority.clone(),
             input_key: self.input_key,
             application_data: self.application_data,
@@ -580,19 +602,23 @@ impl Execute for JoinGameSessionV1 {
         let equipment = resources::prepare_admission(st, &session, &participant, &self.resources)?;
         let liability = session
             .liability
-            .checked_add(&session.stake)
+            .checked_add(&self.expected_stake)
             .map_err(|_| invalid("session stake liability overflow"))?;
         let movement = VerifiedGameMovement {
             session_id: session.session_id,
             authority: authority.clone(),
-            purpose: VerifiedGameMovementPurpose::Funding,
+            purpose: VerifiedGameMovementPurpose::Funding {
+                amount: self.expected_stake.clone(),
+            },
             legs: vec![(
                 AssetId::new(session.asset_definition.clone(), authority.clone()),
                 AssetId::new(session.asset_definition.clone(), session.custody.clone()),
-                session.stake.clone(),
+                self.expected_stake.clone(),
             )],
         };
-        if !session.stake.is_zero() {
+        if !self.expected_stake.is_zero() {
+            let spec = st.numeric_spec_for(&session.asset_definition)?;
+            super::asset::isi::assert_numeric_spec_with(self.expected_stake.as_numeric(), spec)?;
             super::asset::isi::execute_verified_game_movement(st, movement)?;
         }
         resources::apply_admission(st, &mut session, equipment);
@@ -1022,76 +1048,136 @@ fn validate_payout_capacity(
     }
     Ok(())
 }
-fn refund_amounts(stake: &Quantity, pool: &Quantity, count: usize) -> Result<Vec<Quantity>, Error> {
-    let mut remaining = pool.clone();
-    let mut amounts = Vec::with_capacity(count);
-    for _ in 0..count {
-        remaining = remaining
-            .checked_sub(stake)
-            .map_err(|_| invalid("session refund exceeds liability"))?;
-        amounts.push(stake.clone());
+/// Validate the exact wallet-approved amount against the immutable funding policy.
+pub(crate) fn admitted_deposit(session: &GameSessionRecordV1, deposit: &Quantity) -> bool {
+    deposit.scale() <= session.payout_scale
+        && match session.manifest.payout_policy {
+            GamePayoutPolicyV1::NoPayout => deposit.is_zero() && session.stake.is_zero(),
+            GamePayoutPolicyV1::EqualWinnersOrRefund => deposit == &session.stake,
+            GamePayoutPolicyV1::VerifiedAllocations => deposit >= &session.stake,
+        }
+}
+
+fn original_pool(session: &GameSessionRecordV1) -> Result<Quantity, Error> {
+    session
+        .participants
+        .iter()
+        .try_fold(Quantity::zero(), |sum, participant| {
+            if !admitted_deposit(session, &participant.deposit) {
+                return Err(invalid(
+                    "retained deposit differs from the immutable funding policy",
+                ));
+            }
+            sum.checked_add(&participant.deposit)
+                .map_err(|_| invalid("game deposit pool overflow"))
+        })
+}
+
+/// Check already proof-authenticated awards against exact original native custody.
+/// Gameplay authorization still requires the complete compiled execution relation.
+fn verified_allocations(
+    session: &GameSessionRecordV1,
+    outcome: &GameOutcomeV1,
+) -> Result<Vec<(u8, Quantity)>, Error> {
+    if outcome.allocations.len() > session.participants.len() {
+        return Err(invalid("game allocation count exceeds its original roster"));
     }
-    if !remaining.is_zero() {
+    let mut sum = Quantity::zero();
+    let mut previous = None;
+    let mut awards = Vec::with_capacity(outcome.allocations.len());
+    for allocation in &outcome.allocations {
+        if usize::from(allocation.slot) >= session.participants.len()
+            || previous.is_some_and(|slot| slot >= allocation.slot)
+            || allocation.amount.is_zero()
+            || allocation.amount.scale() > session.payout_scale
+        {
+            return Err(invalid(
+                "game allocations require ordered unique roster slots and exact positive amounts",
+            ));
+        }
+        sum = sum
+            .checked_add(&allocation.amount)
+            .map_err(|_| invalid("game allocation sum overflow"))?;
+        previous = Some(allocation.slot);
+        awards.push((allocation.slot, allocation.amount.clone()));
+    }
+    if sum != original_pool(session)? {
         return Err(invalid(
-            "session refund liability differs from exact original stakes",
+            "proved allocations do not conserve the exact original deposits",
         ));
     }
-    Ok(amounts)
+    Ok(awards)
+}
+
+fn refund_awards(session: &GameSessionRecordV1) -> Result<Vec<(u8, Quantity)>, Error> {
+    original_pool(session)?;
+    Ok(session
+        .participants
+        .iter()
+        .enumerate()
+        .filter(|(_, participant)| !participant.deposit.is_zero())
+        .map(|(slot, participant)| {
+            u8::try_from(slot)
+                .map(|slot| (slot, participant.deposit.clone()))
+                .map_err(|_| invalid("game refund slot exceeds its wire bound"))
+        })
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+fn outcome_awards(
+    session: &GameSessionRecordV1,
+    outcome: &GameOutcomeV1,
+) -> Result<Vec<(u8, Quantity)>, Error> {
+    if session.manifest.payout_policy == GamePayoutPolicyV1::VerifiedAllocations {
+        return verified_allocations(session, outcome);
+    }
+    if !outcome.allocations.is_empty() {
+        return Err(invalid(
+            "allocation awards are not authorized by the manifest policy",
+        ));
+    }
+    if outcome.winner_slots.is_empty() {
+        return refund_awards(session);
+    }
+    if outcome
+        .winner_slots
+        .iter()
+        .any(|slot| usize::from(*slot) >= session.participants.len())
+        || outcome
+            .winner_slots
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+    {
+        return Err(invalid("closed game awards have invalid owner slots"));
+    }
+    let pool = original_pool(session)?;
+    if pool.is_zero() {
+        return Ok(Vec::new());
+    }
+    let amounts = winner_amounts(&pool, outcome.winner_slots.len(), session.payout_scale)?;
+    Ok(outcome
+        .winner_slots
+        .iter()
+        .copied()
+        .zip(amounts)
+        .filter(|(_, amount)| !amount.is_zero())
+        .collect())
 }
 /// Recompute immutable closed-session awards when rebuilding skipped custody guards.
 pub(crate) fn expected_game_awards_v1(
     session: &GameSessionRecordV1,
 ) -> Result<Vec<(u8, Quantity)>, Error> {
-    let refund = match session.phase {
-        GamePhaseV1::Cancelled => true,
-        GamePhaseV1::Settled => session
-            .result
-            .as_ref()
-            .ok_or_else(|| invalid("settled game has no proved outcome"))?
-            .winner_slots
-            .is_empty(),
-        _ => return Err(invalid("game awards require a closed session")),
-    };
-    let slots = if refund {
-        (0..session.participants.len())
-            .map(|slot| {
-                u8::try_from(slot).map_err(|_| invalid("game refund slot exceeds its wire bound"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        session
-            .result
-            .as_ref()
-            .expect("settled outcome checked")
-            .winner_slots
-            .clone()
-    };
-    if slots
-        .iter()
-        .any(|slot| usize::from(*slot) >= session.participants.len())
-        || slots.windows(2).any(|pair| pair[0] >= pair[1])
-    {
-        return Err(invalid("closed game awards have invalid owner slots"));
+    match session.phase {
+        GamePhaseV1::Cancelled => refund_awards(session),
+        GamePhaseV1::Settled => outcome_awards(
+            session,
+            session
+                .result
+                .as_ref()
+                .ok_or_else(|| invalid("settled game has no proved outcome"))?,
+        ),
+        _ => Err(invalid("game awards require a closed session")),
     }
-    let mut pool = Quantity::zero();
-    for _ in &session.participants {
-        pool = pool
-            .checked_add(&session.stake)
-            .map_err(|_| invalid("game award pool overflow"))?;
-    }
-    if pool.is_zero() {
-        return Ok(Vec::new());
-    }
-    let amounts = if refund {
-        refund_amounts(&session.stake, &pool, slots.len())?
-    } else {
-        winner_amounts(&pool, slots.len(), session.payout_scale)?
-    };
-    Ok(slots
-        .into_iter()
-        .zip(amounts)
-        .filter(|(_, amount)| !amount.is_zero())
-        .collect())
 }
 fn payout(
     st: &mut StateTransaction<'_, '_>,
@@ -1099,30 +1185,64 @@ fn payout(
     recipients: &[usize],
     refund: bool,
 ) -> Result<(), Error> {
+    let awards = if refund {
+        if recipients != (0..session.participants.len()).collect::<Vec<_>>() {
+            return Err(invalid("refund recipients differ from the original roster"));
+        }
+        refund_awards(session)?
+    } else if session.manifest.payout_policy == GamePayoutPolicyV1::VerifiedAllocations {
+        let outcome = session
+            .result
+            .as_ref()
+            .ok_or_else(|| invalid("allocation payout lacks its verified outcome"))?;
+        let awards = verified_allocations(session, outcome)?;
+        if recipients
+            != awards
+                .iter()
+                .map(|(slot, _)| usize::from(*slot))
+                .collect::<Vec<_>>()
+        {
+            return Err(invalid("allocation recipients differ from verified awards"));
+        }
+        awards
+    } else {
+        if recipients.is_empty()
+            || recipients
+                .iter()
+                .any(|slot| *slot >= session.participants.len())
+            || recipients.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid("session payout recipients absent or noncanonical"));
+        }
+        recipients
+            .iter()
+            .map(|slot| {
+                u8::try_from(*slot).map_err(|_| invalid("game payout slot exceeds its wire bound"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .zip(winner_amounts(
+                &original_pool(session)?,
+                recipients.len(),
+                session.payout_scale,
+            )?)
+            .filter(|(_, amount)| !amount.is_zero())
+            .collect()
+    };
+    if original_pool(session)? != session.liability {
+        return Err(invalid(
+            "initial payout liability differs from original deposits",
+        ));
+    }
     if session.liability.is_zero() {
         return Ok(());
     }
-    if recipients.is_empty()
-        || recipients
-            .iter()
-            .any(|slot| *slot >= session.participants.len())
-        || recipients.windows(2).any(|pair| pair[0] >= pair[1])
-        || (refund && recipients != (0..session.participants.len()).collect::<Vec<_>>())
-    {
-        return Err(invalid("session payout recipients absent or noncanonical"));
-    }
-    let amounts = if refund {
-        refund_amounts(&session.stake, &session.liability, recipients.len())?
-    } else {
-        winner_amounts(&session.liability, recipients.len(), session.payout_scale)?
-    };
     let mut legs = Vec::new();
     let mut claims = Vec::with_capacity(recipients.len());
-    for (slot, amount) in recipients.iter().zip(amounts) {
+    for (slot, amount) in awards {
         if !amount.is_zero() {
             claims.push(GamePayoutClaimV1 {
-                slot: u8::try_from(*slot)
-                    .map_err(|_| invalid("game payout slot exceeds its wire bound"))?,
+                slot,
                 amount: amount.clone(),
                 remaining: amount.clone(),
             });
@@ -1130,7 +1250,7 @@ fn payout(
                 AssetId::new(session.asset_definition.clone(), session.custody.clone()),
                 AssetId::new(
                     session.asset_definition.clone(),
-                    session.participants[*slot].account.clone(),
+                    session.participants[usize::from(slot)].account.clone(),
                 ),
                 amount,
             ));
@@ -1159,6 +1279,7 @@ fn validate_statement(
     proof: &ExecutionProofEnvelopeV1,
     outcome: &GameOutcomeV1,
 ) -> Result<(), Error> {
+    outcome_awards(session, outcome)?;
     let statement = &proof.statement;
     let admission = GameAdmissionBodyV1::from_session(session);
     admission.validate().map_err(invalid)?;
@@ -1234,7 +1355,14 @@ impl Execute for SettleGameSessionV1 {
             session.epoch,
         )
         .map_err(|e| invalid(format!("execution proof rejected: {e}")))?;
-        let recipients = if self.outcome.winner_slots.is_empty() {
+        let allocated = session.manifest.payout_policy == GamePayoutPolicyV1::VerifiedAllocations;
+        let recipients = if allocated {
+            self.outcome
+                .allocations
+                .iter()
+                .map(|entry| usize::from(entry.slot))
+                .collect()
+        } else if self.outcome.winner_slots.is_empty() {
             (0..session.participants.len()).collect::<Vec<_>>()
         } else {
             self.outcome
@@ -1245,17 +1373,13 @@ impl Execute for SettleGameSessionV1 {
         };
         let item_payouts = items::prepare_item_payouts(st, &session, &self.outcome.winner_slots)?;
         let verification_id = retain_execution_verification(st, &self.proof);
-        payout(
-            st,
-            &mut session,
-            &recipients,
-            self.outcome.winner_slots.is_empty(),
-        )?;
+        let refund = !allocated && self.outcome.winner_slots.is_empty();
+        session.result = Some(self.outcome);
+        payout(st, &mut session, &recipients, refund)?;
         items::apply_item_payouts(st, &mut session, item_payouts);
         session.verification_id = Some(verification_id);
         session.terminal_at_height = Some(st.block_height());
         session.phase = GamePhaseV1::Settled;
-        session.result = Some(self.outcome);
         save(st, session)
     }
 }
@@ -1481,6 +1605,7 @@ mod tests {
         let custody = game_custody_account_v1(&network, &session_id, &asset_definition);
         let participants = (0..2)
             .map(|slot| GameParticipantV1 {
+                deposit: Quantity::one(),
                 account: AccountId::new(key(slot + 10).public_key().clone()),
                 input_key: key(slot).public_key().clone(),
                 application_data: vec![slot],
@@ -1537,6 +1662,11 @@ mod tests {
         session
     }
     fn refresh_fixture_admission(session: &mut GameSessionRecordV1) {
+        if session.manifest.payout_policy != GamePayoutPolicyV1::VerifiedAllocations {
+            for participant in &mut session.participants {
+                participant.deposit = session.stake.clone();
+            }
+        }
         session.manifest_hash =
             game_message_hash_v1(&session.network_id, "session-manifest", &session.manifest);
         session.roster_hash = game_roster_hash_v1(
@@ -1565,6 +1695,7 @@ mod tests {
         };
         let mut session = fixture();
         session.participants.push(GameParticipantV1 {
+            deposit: Quantity::one(),
             account: AccountId::new(key(12).public_key().clone()),
             input_key: key(2).public_key().clone(),
             application_data: vec![2],
@@ -1648,6 +1779,7 @@ mod tests {
         session.phase = GamePhaseV1::Settled;
         session.terminal_at_height = Some(st.block_height());
         session.result = Some(GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: 5400,
             winner_slots: vec![0, 1],
             result: Vec::new(),
@@ -2884,24 +3016,21 @@ mod tests {
         );
     }
     #[test]
-    fn exact_refunds_preserve_unrestricted_twenty_eight_digit_stakes() {
-        let stake: Quantity = "0.1234567890123456789012345678".parse().unwrap();
-        let pool = stake
-            .checked_add(&stake)
-            .unwrap()
-            .checked_add(&stake)
-            .unwrap();
-        let amounts = refund_amounts(&stake, &pool, 3).unwrap();
-        assert_eq!(amounts, vec![stake.clone(); 3]);
+    fn exact_refunds_preserve_unequal_twenty_eight_digit_deposits() {
+        let mut session = fixture();
+        session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        session.stake = Quantity::zero();
+        session.participants[0].deposit = "0.1234567890123456789012345678".parse().unwrap();
+        session.participants[1].deposit = "1.8765432109876543210987654322".parse().unwrap();
+        session.phase = GamePhaseV1::Cancelled;
+        assert_eq!(original_pool(&session).unwrap(), Quantity::from(2_u32));
         assert_eq!(
-            amounts
-                .iter()
-                .try_fold(Quantity::zero(), |sum, value| sum.checked_add(value))
-                .unwrap(),
-            pool
+            expected_game_awards_v1(&session).unwrap(),
+            vec![
+                (0, session.participants[0].deposit.clone()),
+                (1, session.participants[1].deposit.clone()),
+            ]
         );
-        assert!(refund_amounts(&stake, &pool, 2).is_err());
-        assert!(refund_amounts(&stake, &pool, 4).is_err());
     }
     #[test]
     fn tied_payouts_conserve_pool_and_assign_one_extra_unit_per_ordered_winner() {
@@ -3328,7 +3457,9 @@ mod tests {
                 VerifiedGameMovement {
                     session_id: session.session_id,
                     authority: entrant.clone(),
-                    purpose: VerifiedGameMovementPurpose::Funding,
+                    purpose: VerifiedGameMovementPurpose::Funding {
+                        amount: session.stake.clone()
+                    },
                     legs: vec![(
                         AssetId::of(session.asset_definition.clone(), entrant.clone()),
                         custody_asset.clone(),
@@ -3343,6 +3474,7 @@ mod tests {
             &Quantity::from(2_u32)
         );
         session.participants.push(GameParticipantV1 {
+            deposit: Quantity::one(),
             account: entrant,
             input_key: key(30).public_key().clone(),
             application_data: vec![0],
@@ -3429,6 +3561,7 @@ mod tests {
                     session.manifest.max_participants = 8;
                     session.participants = (0..9_u8)
                         .map(|slot| GameParticipantV1 {
+                            deposit: Quantity::one(),
                             account: AccountId::new(key(slot + 40).public_key().clone()),
                             input_key: key(slot + 60).public_key().clone(),
                             application_data: vec![slot % 6],
@@ -3487,6 +3620,7 @@ mod tests {
         session.phase = GamePhaseV1::Settled;
         session.terminal_at_height = Some(1);
         session.result = Some(GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: 5400,
             winner_slots: vec![0, 1],
             result: Vec::new(),
@@ -3609,6 +3743,16 @@ mod tests {
         altered.participants[0].account = altered.custody.clone();
         variants.push(altered);
         let mut altered = valid.clone();
+        // Even a matching commitment cannot authorize an amount that differs
+        // from the immutable equal-stake funding policy.
+        altered.participants[0].deposit = Quantity::from(2_u32);
+        altered.roster_hash = game_roster_hash_v1(
+            &altered.network_id,
+            &altered.session_id,
+            &GameAdmissionBodyV1::from_session(&altered),
+        );
+        variants.push(altered);
+        let mut altered = valid.clone();
         altered.payout_scale = MAX_DECIMAL_SCALE + 1;
         variants.push(altered);
 
@@ -3633,6 +3777,7 @@ mod tests {
         closed.phase = GamePhaseV1::Settled;
         closed.terminal_at_height = Some(1);
         closed.result = Some(GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: 5400,
             winner_slots: vec![0],
             result: Vec::new(),
@@ -3697,6 +3842,7 @@ mod tests {
         closed.phase = GamePhaseV1::Settled;
         closed.terminal_at_height = Some(1);
         closed.result = Some(GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: 5400,
             winner_slots: vec![0],
             result: vec![],
@@ -3715,5 +3861,222 @@ mod tests {
             Some(&1),
             "asset reference underflow must not partially release retained wallets"
         );
+    }
+
+    #[test]
+    fn retained_admission_rejects_deposit_replacement_without_publishing_indexes() {
+        let state = state();
+        let mut block = state.block(header());
+        let mut st = block.transaction();
+        let session = fixture();
+        seed_session(&mut st, session.clone());
+        for mutation in 0..5 {
+            let mut altered = session.clone();
+            match mutation {
+                0 => altered.participants[0].deposit = Quantity::from(2_u32),
+                1 => altered.participants[0].account = AccountId::new(key(30).public_key().clone()),
+                2 => altered.participants[0].input_key = key(31).public_key().clone(),
+                3 => altered.participants[0].application_data.push(7),
+                _ => {
+                    altered.participants.pop();
+                }
+            }
+            assert!(save(&mut st, altered).is_err(), "mutation {mutation}");
+            assert_eq!(get(&st, &session.session_id).unwrap(), session);
+            assert_eq!(
+                st.world
+                    .game_account_references
+                    .get(&session.participants[0].account),
+                Some(&1)
+            );
+            assert_eq!(
+                st.world
+                    .game_asset_references
+                    .get(&session.asset_definition),
+                Some(&1)
+            );
+        }
+    }
+
+    #[test]
+    fn deposit_policy_requires_exact_wallet_amount_and_frozen_precision() {
+        let mut session = fixture();
+        session.payout_scale = 2;
+        assert!(admitted_deposit(&session, &Quantity::one()));
+        assert!(!admitted_deposit(&session, &Quantity::from(2_u32)));
+        session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        assert!(admitted_deposit(&session, &Quantity::from(2_u32)));
+        assert!(!admitted_deposit(&session, &"0.99".parse().unwrap()));
+        assert!(!admitted_deposit(&session, &"1.001".parse().unwrap()));
+        session.manifest.payout_policy = GamePayoutPolicyV1::NoPayout;
+        session.stake = Quantity::zero();
+        assert!(admitted_deposit(&session, &Quantity::zero()));
+        assert!(!admitted_deposit(&session, &Quantity::one()));
+    }
+
+    #[test]
+    fn proof_allocations_conserve_unequal_deposits_independently_of_winner_slots() {
+        let mut session = fixture();
+        session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        session.participants[1].deposit = Quantity::from(3_u32);
+        session.payout_scale = 2;
+        let outcome = GameOutcomeV1 {
+            terminal_tick: 6,
+            winner_slots: vec![],
+            result: vec![],
+            allocations: vec![
+                GamePayoutAllocationV1 {
+                    slot: 0,
+                    amount: "1.25".parse().unwrap(),
+                },
+                GamePayoutAllocationV1 {
+                    slot: 1,
+                    amount: "2.75".parse().unwrap(),
+                },
+            ],
+        };
+        assert_eq!(
+            outcome_awards(&session, &outcome).unwrap(),
+            vec![(0, "1.25".parse().unwrap()), (1, "2.75".parse().unwrap())]
+        );
+        for mutation in 0..8 {
+            let mut altered = outcome.clone();
+            match mutation {
+                0 => altered.allocations[1].amount = Quantity::from(3_u32),
+                1 => altered.allocations[1].amount = Quantity::from(2_u32),
+                2 => altered.allocations[1].slot = 0,
+                3 => altered.allocations[1].slot = 2,
+                4 => altered.allocations.reverse(),
+                5 => altered.allocations[0].amount = Quantity::zero(),
+                6 => {
+                    altered.allocations[0].amount = "1.251".parse().unwrap();
+                    altered.allocations[1].amount = "2.749".parse().unwrap();
+                }
+                _ => altered.allocations.clear(),
+            }
+            assert!(
+                outcome_awards(&session, &altered).is_err(),
+                "mutation {mutation}"
+            );
+        }
+        session.manifest.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
+        assert!(outcome_awards(&session, &outcome).is_err());
+    }
+
+    #[test]
+    fn allocation_custody_moves_exact_unequal_deposits_and_refunds_original_owners() {
+        for refund in [false, true] {
+            let (state, mut session, _) = payout_state(Quantity::one());
+            session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+            for (participant, amount) in session.participants.iter_mut().zip([2_u32, 3, 4]) {
+                participant.deposit = Quantity::from(amount);
+            }
+            session.liability = Quantity::from(9_u32);
+            let mut block = state.block(header());
+            let mut st = payout_transaction(&mut block);
+            fund_payout_fixture(&mut st, &mut session);
+            let outcome = GameOutcomeV1 {
+                terminal_tick: 5400,
+                winner_slots: vec![2],
+                allocations: vec![
+                    GamePayoutAllocationV1 {
+                        slot: 0,
+                        amount: Quantity::one(),
+                    },
+                    GamePayoutAllocationV1 {
+                        slot: 1,
+                        amount: Quantity::from(8_u32),
+                    },
+                ],
+                result: Vec::new(),
+            };
+            // This is the private post-proof custody stage; it does not bypass the
+            // production instruction's qualified adapter and proof verification.
+            session.result = (!refund).then_some(outcome);
+            let recipients = if refund { vec![0, 1, 2] } else { vec![0, 1] };
+            payout(&mut st, &mut session, &recipients, refund).unwrap();
+            assert!(session.liability.is_zero());
+            let expected: Vec<(u8, u32)> = if refund {
+                vec![(0, 2_u32), (1, 3), (2, 4)]
+            } else {
+                vec![(0, 1_u32), (1, 8)]
+            };
+            assert_eq!(
+                session
+                    .payout_claims
+                    .iter()
+                    .map(|claim| (claim.slot, claim.amount.clone()))
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|(slot, amount)| (*slot, Quantity::from(*amount)))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                session
+                    .payout_claims
+                    .iter()
+                    .all(|claim| claim.remaining.is_zero())
+            );
+            for (slot, participant) in session.participants.iter().enumerate() {
+                let before = if slot == 0 {
+                    Quantity::one()
+                } else {
+                    Quantity::zero()
+                };
+                let award = expected
+                    .iter()
+                    .find(|(owner, _)| usize::from(*owner) == slot)
+                    .map_or_else(Quantity::zero, |(_, amount)| Quantity::from(*amount));
+                let balance = st
+                    .world
+                    .assets
+                    .get(&AssetId::new(
+                        session.asset_definition.clone(),
+                        participant.account.clone(),
+                    ))
+                    .map(|amount| amount.as_ref().clone())
+                    .unwrap_or_else(Quantity::zero);
+                assert_eq!(balance, before.checked_add(&award).unwrap());
+            }
+            session.phase = if refund {
+                GamePhaseV1::Cancelled
+            } else {
+                GamePhaseV1::Settled
+            };
+            session.terminal_at_height = Some(st.block_height());
+            save(&mut st, session.clone()).unwrap();
+            assert_eq!(
+                expected_game_awards_v1(&session).unwrap(),
+                session
+                    .payout_claims
+                    .iter()
+                    .map(|claim| (claim.slot, claim.amount.clone()))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn restored_allocation_awards_reject_changed_deposits_or_extra_entitlements() {
+        let mut session = fixture();
+        session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        session.participants[1].deposit = Quantity::from(3_u32);
+        session.phase = GamePhaseV1::Settled;
+        session.result = Some(GameOutcomeV1 {
+            terminal_tick: 6,
+            winner_slots: vec![],
+            result: vec![],
+            allocations: vec![GamePayoutAllocationV1 {
+                slot: 1,
+                amount: Quantity::from(4_u32),
+            }],
+        });
+        assert_eq!(
+            expected_game_awards_v1(&session).unwrap(),
+            vec![(1, Quantity::from(4_u32))]
+        );
+        session.participants[0].deposit = Quantity::from(2_u32);
+        assert!(expected_game_awards_v1(&session).is_err());
     }
 }

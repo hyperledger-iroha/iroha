@@ -14,7 +14,7 @@ const join = { ...fixture.vectors.find(row => row.name === 'JoinGameSessionV1').
 const hash = n => gameHashLiteralV1(new Uint8Array(32).fill(n | 1));
 const key = n => ed25519.getPublicKey(new Uint8Array(32).fill(n));
 const account = n => AccountAddress.fromAccount({ algorithm: 'ed25519', publicKey: key(n) }).toI105();
-const participant = n => ({ account: account(n), input_key: `ed0120${Buffer.from(key(n)).toString('hex').toUpperCase()}`, application_data: [n % 6] });
+const participant = n => ({ account: account(n), input_key: `ed0120${Buffer.from(key(n)).toString('hex').toUpperCase()}`, deposit: "0", application_data: [n % 6] });
 const policy = { kind: 'return_to_original_owner_at_terminal', value: null };
 const clause = { nft_id: 'kit$equipment.universal', expected_metadata_hash: hash(3), role_id: hash(5), policy };
 const body = () => ({ version: 1, participants: [participant(1), participant(2)], wagers: [{ slot: 0, nft_id: 'prize$equipment.universal', metadata_hash: hash(7) }], resources: [{ slot: 0, nft_id: clause.nft_id, metadata_hash: clause.expected_metadata_hash, role_id: clause.role_id, policy }] });

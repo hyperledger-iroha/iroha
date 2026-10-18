@@ -264,6 +264,7 @@ mod tests {
             policy: GameResourceReturnPolicyV1::ReturnToOriginalOwnerAtTerminal,
         };
         let participant = GameParticipantV1 {
+            deposit: session.stake.clone(),
             account: outsider.clone(),
             input_key: key(29).public_key().clone(),
             application_data: vec![0],

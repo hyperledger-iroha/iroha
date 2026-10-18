@@ -81,7 +81,7 @@ export function deriveRaceResultV1(input) {
   return { ticks: state.tick, standings: ranked, winners };
 }
 function outcome(result) {
-  return { terminal_tick: result.ticks, winner_slots: [...result.winners],
+  return { terminal_tick: result.ticks, winner_slots: [...result.winners], allocations: [],
     result: Array.from(noritoEncodeGameValueV1("RaceResultV1", result)) };
 }
 /** Canonical generic outcome; does not prove terminal admission. */

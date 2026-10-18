@@ -165,6 +165,7 @@ mod tests {
                     let input = KeyPair::try_from_seed(vec![slot + 65; 32], Algorithm::Ed25519)
                         .expect("fixture input key");
                     GameAdmissionParticipantV1 {
+                        deposit: iroha_crypto::numeric::Quantity::zero(),
                         account: AccountId::new(wallet.public_key().clone()),
                         input_key: input.public_key().clone(),
                         application_data: vec![slot % 6],
@@ -238,6 +239,12 @@ mod tests {
             let root = initial_game_state_root_v1(&network, &manifest, &admission).unwrap();
             assert_eq!(*genesis.get_or_insert(root), root);
         }
+        manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        assert!(
+            validate_game_manifest_v1(&manifest).is_err(),
+            "stock Race cannot authenticate allocation awards"
+        );
+        manifest.payout_policy = GamePayoutPolicyV1::NoPayout;
         manifest.profile_id = Hash::new(b"caller-supplied-unknown-profile");
         assert!(validate_game_manifest_v1(&manifest).is_err());
         assert!(validate_game_input_v1(&manifest, &[0; 12]).is_err());

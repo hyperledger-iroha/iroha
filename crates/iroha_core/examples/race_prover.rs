@@ -103,12 +103,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             let network_id=NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"race-prover-local-fixture-network")));
             let manifest=iroha_data_model::game::GameManifestV1{version:1,application_id:Hash::new(b"local-racing-game"),profile_id:race_profile_id_v1(),application_parameters:replay.track.encode(),min_participants:2,max_participants:players,batch_ticks:6,max_ticks:5400,max_input_bytes:12,max_participant_data_bytes:1,access:iroha_data_model::game::GameAccessV1::Public,payout_policy:iroha_data_model::game::GamePayoutPolicyV1::NoPayout};
             let result=race_result_v1(&final_state)?;
-            let outcome=iroha_data_model::game::GameOutcomeV1{terminal_tick:final_state.tick,winner_slots:result.winners.clone(),result:result.encode()};
+            let outcome=iroha_data_model::game::GameOutcomeV1{terminal_tick:final_state.tick,winner_slots:result.winners.clone(),allocations:vec![],result:result.encode()};
             // Public deterministic sample identities only; this command never funds a session.
             let admission=GameAdmissionBodyV1{version:1,participants:(0..players).map(|slot| {
                 let wallet=KeyPair::try_from_seed(vec![slot+1;32],Algorithm::Ed25519).expect("fixture wallet");
                 let input=KeyPair::try_from_seed(vec![slot+65;32],Algorithm::Ed25519).expect("fixture input key");
-                GameAdmissionParticipantV1{account:AccountId::new(wallet.public_key().clone()),input_key:input.public_key().clone(),application_data:vec![slot%RACE_SKIN_COUNT_V1]}
+                GameAdmissionParticipantV1{account:AccountId::new(wallet.public_key().clone()),input_key:input.public_key().clone(),deposit:iroha_primitives::numeric::Quantity::zero(),application_data:vec![slot%RACE_SKIN_COUNT_V1]}
             }).collect(),wagers:vec![],resources:vec![]};
             let session_id=Hash::new(b"race-prover-local-fixture");
             let request=RaceProverRequestV1{statement:ExecutionPublicInputsV1{network_id,session_id,manifest_hash:iroha_data_model::game::game_message_hash_v1(&network_id,"session-manifest",&manifest),roster_hash:game_roster_hash_v1(&network_id,&session_id,&admission),transcript_root:race_transcript_root_v1(&network_id,&replay),dispute_root:Hash::new(b"local-fixture-history"),outcome_hash:iroha_data_model::game::game_message_hash_v1(&network_id,"session-outcome",&outcome)},manifest,admission,replay,checkpoint_state:None};

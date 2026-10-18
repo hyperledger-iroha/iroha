@@ -5397,7 +5397,8 @@ const instruction = buildJoinGameSessionV1({
   session_id: reviewedSession.session_id,
   input_key: inputPublicKey,
   application_data: applicationData,
-  invitation_signature: null,
+  resources: [],
+  invitation: null,
   expected_manifest_hash: reviewedSession.manifest_hash,
   expected_asset_definition: reviewedSession.asset_definition,
   expected_stake: reviewedSession.stake,
@@ -5407,11 +5408,22 @@ const instruction = buildJoinGameSessionV1({
 Keep `reviewedSession` as a detached snapshot of the displayed terms. Polling
 must not silently replace its manifest, asset or amount before signing. The
 native instruction compares all three expected terms with consensus state before
-funding; zero-stake sessions explicitly sign `expected_stake: "0"`. Missing
+funding. Equal-stake sessions require the exact session stake; the
+`verified_allocations` policy treats it as a minimum and retains the exact
+wallet-approved `expected_stake` as that participant's immutable `deposit`.
+Zero-stake sessions explicitly sign `expected_stake: "0"`. Missing
 preconditions and the original undeployed four-field encoding are rejected.
 When a transaction also deposits an NFT, its `StakeGameItemV1` must identify the
 same session and expected manifest. The transaction's explicit wallet fee limit
 is separate from the stake and item deposit.
+
+`GameOutcomeV1.allocations` is always present, including `[]` for Race. Exact
+awards use decimal-string `GamePayoutAllocationV1` values and are part of the
+outcome commitment; deposits are part of the admission commitment. These are the
+canonical initial-release V1 signed bytes. Missing fields and earlier undeployed
+binary layouts are rejected without compatibility decoding. The execution relation must
+prove the awards, and Core independently enforces conservation and custody.
+These wire contracts do not qualify a funded Arena execution profile.
 
 The separate `@iroha/iroha-js/race` entry point encodes the first compiled SORA CARS
 adapter's tracks, integer state, results, public replay and native prover payload.

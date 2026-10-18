@@ -769,6 +769,7 @@ async fn run_pending_inputs_forfeit_and_restart_four_validators() -> Result<()> 
         let ranking = race_result_v1(&terminal_state)?;
         ensure!(ranking.winners == vec![0], "wrong native technical winner");
         let outcome = GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: terminal_state.tick,
             winner_slots: ranking.winners.clone(),
             result: ranking.encode(),

@@ -61,6 +61,8 @@ pub enum GamePayoutPolicyV1 {
     NoPayout,
     /// Divide the retained pool among verified winners; no winners returns original stakes.
     EqualWinnersOrRefund,
+    /// Pay exact per-slot allocations authenticated by the compiled execution relation.
+    VerifiedAllocations,
 }
 game_record! {
  /// Canonical `GameManifestV1` with application-independent bounded fields.
@@ -102,8 +104,21 @@ game_record! {
   pub terminal_tick:u32,
   /// Unique eligible payout slots in increasing order, authenticated by the relation.
   pub winner_slots:Vec<u8>,
+  /// Exact per-slot awards; nonempty only under the verified-allocation policy.
+  pub allocations:Vec<GamePayoutAllocationV1>,
   /// Opaque canonical application result, authenticated by the execution proof.
   pub result:Vec<u8>,
+ }
+}
+game_record! {
+ /// Exact proof-authenticated fungible award, including any unused original deposit.
+ #[derive(norito::NoritoSchema)]
+ #[norito_schema(name = "iroha_data_model::game::GamePayoutAllocationV1")]
+ pub struct GamePayoutAllocationV1 {
+  /// Permanent original roster slot; positive allocations are unique and sorted.
+  pub slot:u8,
+  /// Exact amount assigned by the compiled execution relation.
+  pub amount:Quantity,
  }
 }
 game_record! {
@@ -128,6 +143,8 @@ game_record! {
   pub input_key:PublicKey,
   /// Immutable participant data interpreted only by the selected application adapter.
   pub application_data:Vec<u8>,
+  /// Exact wallet-authorized fungible deposit retained by native custody.
+  pub deposit:Quantity,
   /// First consensus removal tick; removes forced-input authority but preserves checkpoint consent.
   pub dnf_at_tick:Option<u32>,
  }
@@ -314,7 +331,7 @@ game_record! {
   pub manifest_hash:Hash,
   /// Numeric asset funding the optional entry stakes.
   pub asset_definition:AssetDefinitionId,
-  /// Exact equal stake per wallet; zero enables a session without custody transfers.
+  /// Equal stake, or minimum per-wallet deposit under the verified-allocation policy.
   pub stake:Quantity,
   /// Immutable payout quantum: asset scale, or the protocol maximum for unrestricted assets.
   pub payout_scale:u32,
@@ -489,6 +506,8 @@ game_record! {
         pub account: AccountId,
         /// Race-specific Ed25519 gameplay authority.
         pub input_key: PublicKey,
+        /// Exact wallet-authorized deposit, committed before execution.
+        pub deposit: Quantity,
         /// Compiled adapter data approved by the wallet.
         pub application_data: Vec<u8>,
     }
@@ -545,6 +564,7 @@ impl GameAdmissionBodyV1 {
                 .map(|p| GameAdmissionParticipantV1 {
                     account: p.account.clone(),
                     input_key: p.input_key.clone(),
+                    deposit: p.deposit.clone(),
                     application_data: p.application_data.clone(),
                 })
                 .collect(),

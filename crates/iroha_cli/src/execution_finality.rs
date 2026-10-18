@@ -1212,6 +1212,7 @@ mod tests {
         let network_id = fixture_network();
         let session_id = Hash::new(b"expected session");
         let outcome = GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: 6,
             winner_slots: vec![0],
             result: vec![0],
@@ -1356,6 +1357,7 @@ mod tests {
         let result =
             race_result_v1(&replay_race_v1(&replay).expect("reference replay")).expect("outcome");
         let outcome = GameOutcomeV1 {
+            allocations: Vec::new(),
             terminal_tick: result.ticks,
             winner_slots: result.winners.clone(),
             result: result.encode(),
@@ -1368,6 +1370,7 @@ mod tests {
                     let wallet = checked_keypair(Algorithm::Ed25519);
                     let input = checked_keypair(Algorithm::Ed25519);
                     GameAdmissionParticipantV1 {
+                        deposit: iroha_primitives::numeric::Quantity::zero(),
                         account: AccountId::new(wallet.public_key().clone()),
                         input_key: input.public_key().clone(),
                         application_data: vec![slot],

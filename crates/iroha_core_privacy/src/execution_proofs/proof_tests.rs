@@ -66,6 +66,7 @@ fn admission(players: u8) -> GameAdmissionBodyV1 {
                 let input = KeyPair::try_from_seed(vec![slot + 65; 32], Algorithm::Ed25519)
                     .expect("deterministic fixture input key");
                 GameAdmissionParticipantV1 {
+                    deposit: iroha_crypto::numeric::Quantity::zero(),
                     account: AccountId::new(wallet.public_key().clone()),
                     input_key: input.public_key().clone(),
                     application_data: vec![slot % RACE_SKIN_COUNT_V1],
@@ -618,6 +619,7 @@ fn maximum_duration_replay_and_typed_settlement_fit_the_execution_cap() {
         winners: (0..8).collect(),
     };
     payload.outcome = GameOutcomeV1 {
+        allocations: Vec::new(),
         terminal_tick: RACE_MAX_TICKS_V1,
         winner_slots: (0..8).collect(),
         result: payload.relation_inputs.result.encode(),

@@ -166,6 +166,11 @@ fn settle(value: &SettleGameSessionV1) -> CodecResult<()> {
             "GameOutcomeV1.winner_slots must be unique and ordered",
         ));
     }
+    if value.outcome.allocations.len() > iroha_data_model::game::GAME_MAX_PARTICIPANTS_V1 {
+        return Err(invalid(
+            "GameOutcomeV1.allocations exceeds the 32-item bound",
+        ));
+    }
     bounded_bytes(
         &value.outcome.result,
         MAX_OPAQUE_BYTES,

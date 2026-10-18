@@ -260,7 +260,8 @@ pub fn race_state_root_v1(network: &NetworkId, state: &RaceStateV1) -> Hash {
 
 /// Validate application-neutral manifest bounds against its exact compiled relation.
 pub fn validate_race_manifest_v1(manifest: &GameManifestV1) -> Result<(), ExecutionProofErrorV1> {
-    if manifest.version != 1
+    if manifest.payout_policy == iroha_data_model::game::GamePayoutPolicyV1::VerifiedAllocations
+        || manifest.version != 1
         || manifest.profile_id != race_profile_id_v1()
         || manifest.min_participants != 2
         || !(2..=8).contains(&manifest.max_participants)
@@ -348,6 +349,7 @@ pub fn initial_race_manifest_state_root_v1(
 fn race_game_outcome_v1(state: &RaceStateV1) -> Result<GameOutcomeV1, ExecutionProofErrorV1> {
     let result = race_result_v1(state).map_err(|_| ExecutionProofErrorV1::Replay)?;
     Ok(GameOutcomeV1 {
+        allocations: Vec::new(),
         terminal_tick: state.tick,
         winner_slots: result.winners.clone(),
         result: result.encode(),

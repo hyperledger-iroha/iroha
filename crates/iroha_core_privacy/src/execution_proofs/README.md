@@ -23,7 +23,7 @@ and the reused transparent proof-driver sources. Only compiled profiles can be r
 `registry.rs` contains the closed compiled catalog and generic dispatch. The first release has one canonical stock relation using the six-lane Goldilocks Poseidon-x7 execution substrate in `stark/`; obsolete draft profile and proof formats have no dispatch path. `race_result_v1` ranks every eligible racer before all forfeits, including forfeited earlier finishers. Exact eligible finish or distance ties split awards, and all-forfeit outcomes have no winners. Registry and export tooling are outside the profile source commitment; the actual rules, arithmetic, reference outcome and cryptographic engine are committed. Changes to those sources produce a new exact identity and require fresh qualification.
 
 The RaceV1 proof request and payload require the immutable `GameAdmissionBodyV1` immediately
-after the manifest. The verifier checks the canonical original wallet/input-key/data roster,
+after the manifest. The verifier checks the canonical original wallet/input-key/data/deposit roster,
 explicit wager and resource projections, recomputes the sole network/session-bound `roster`
 commitment, and enforces the compiled adapter's admission geometry. The generic genesis API receives this exact admission projection, so an adapter can derive its initial state from authenticated entrant data rather than only a caller-supplied player count. Stock Race validates the complete admission before deriving its unchanged count-based geometry. Stock racing admits 2–8
 participants with one cosmetic byte each and no equipment. Mutable forfeits, payout recipients
@@ -55,9 +55,13 @@ input batches and consensus removal events. Transcript roots hash this generic t
 `Vec<u8>` encoding of the application's state bytes under `simulation-state`. The RaceV1 adapter
 converts its own replay/state types into those generic formats.
 
-The generic `GameOutcomeV1` carries terminal tick, winner slots and opaque result bytes. RaceV1 derives
-all three from the proof-bound final state; it never accepts caller-selected payout allocations. Native
-escrow interprets the retained immutable payout policy only after that adapter validation succeeds.
+The generic `GameOutcomeV1` carries terminal tick, winner slots, a mandatory complete allocation
+vector and opaque result bytes. RaceV1 derives the outcome from the proof-bound final state, always
+emits `allocations: []`, and rejects the `VerifiedAllocations` policy. A compiled application with
+that policy must authenticate every exact per-slot allocation in its relation. Native escrow checks
+ordered positive awards, asset precision and conservation against the immutable original deposits;
+its existing movement capability and deferred-claim custody remain authoritative. The policy and
+codec alone do not install or qualify an Arena execution relation.
 Manifest validation and participant/input validation dispatch through the compiled profile catalog.
 For RaceV1, parameters encode exactly `RaceTrackV1`, participant data is one skin byte, and each active
 input batch is six little-endian `u16` masks. DNFs use empty generic input payloads.

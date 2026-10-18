@@ -508,6 +508,7 @@ mod tests {
             session.phase = GamePhaseV1::Settled;
             session.terminal_at_height = Some(1);
             session.result = Some(GameOutcomeV1 {
+                allocations: Vec::new(),
                 terminal_tick: 5400,
                 winner_slots: winners.clone(),
                 result: vec![],

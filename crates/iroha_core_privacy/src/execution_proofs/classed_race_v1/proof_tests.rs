@@ -43,6 +43,7 @@ fn request(track: ClassedRaceTrackV1, players: u8, refund: bool) -> ClassedRaceP
         version: 1,
         participants: (0..players)
             .map(|slot| GameAdmissionParticipantV1 {
+                deposit: iroha_crypto::numeric::Quantity::zero(),
                 account: AccountId::new(
                     KeyPair::try_from_seed(vec![slot + 1; 32], Algorithm::Ed25519)
                         .unwrap()
@@ -196,6 +197,7 @@ fn retained_session(
         .iter()
         .enumerate()
         .map(|(slot, p)| GameParticipantV1 {
+            deposit: p.deposit.clone(),
             account: p.account.clone(),
             input_key: p.input_key.clone(),
             application_data: p.application_data.clone(),

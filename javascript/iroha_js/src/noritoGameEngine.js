@@ -124,7 +124,7 @@ export function createNoritoGameEngine(h, {
       case "payout": {
         exactObject(value, ["kind", "value"], context);
         if (value.value !== null) throw new TypeError(`${context}.value must be null for unit payout policies`);
-        const index = ["no_payout", "equal_winners_or_refund"].indexOf(value.kind);
+        const index = ["no_payout", "equal_winners_or_refund", "verified_allocations"].indexOf(value.kind);
         if (index < 0) throw new TypeError(`${context} has an unknown payout policy`);
         return h.encodeEnumTagValue(index);
       }
@@ -205,7 +205,7 @@ export function createNoritoGameEngine(h, {
       }
       case "payout": {
         if (payload.length !== 4) throw new TypeError(`${context} has a malformed payout tag`);
-        const kind = ["no_payout", "equal_winners_or_refund"][payload.readUInt32LE()];
+        const kind = ["no_payout", "equal_winners_or_refund", "verified_allocations"][payload.readUInt32LE()];
         if (!kind) throw new TypeError(`${context} has an unknown payout tag`);
         return { kind, value: null };
       }

@@ -20021,8 +20021,14 @@ impl World {
                 {
                     return Err("duplicate or invalid native game participant authority".into());
                 }
+                if !crate::smartcontracts::isi::game::admitted_deposit(
+                    session,
+                    &participant.deposit,
+                ) {
+                    return Err("native game deposit differs from immutable funding terms".into());
+                }
                 expected_liability = expected_liability
-                    .checked_add(&session.stake)
+                    .checked_add(&participant.deposit)
                     .map_err(|_| "native game liability overflow".to_owned())?;
             }
             if matches!(session.phase, GamePhaseV1::Settled | GamePhaseV1::Cancelled) {
@@ -20053,7 +20059,7 @@ impl World {
                 return Err("active native game cannot carry closed payout claims".into());
             }
             if session.liability != expected_liability {
-                return Err("native game liability differs from retained original stakes".into());
+                return Err("native game liability differs from retained original deposits".into());
             }
             if !session.liability.is_zero() {
                 if self

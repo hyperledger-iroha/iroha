@@ -217,6 +217,7 @@ pub(super) fn validate_manifest(
     .len();
     if manifest.version != 1
         || manifest.profile_id != classed_race_profile_id_v1()
+        || manifest.payout_policy == iroha_data_model::game::GamePayoutPolicyV1::VerifiedAllocations
         || manifest.min_participants != 2
         || !(2..=8).contains(&manifest.max_participants)
         || u32::from(manifest.batch_ticks) != BATCH_TICKS
@@ -273,6 +274,7 @@ pub(super) fn validate_admission(
 
 pub(super) fn outcome(result: &ClassedRaceResultV1) -> GameOutcomeV1 {
     GameOutcomeV1 {
+        allocations: Vec::new(),
         terminal_tick: result.ticks,
         winner_slots: result.winners.clone(),
         result: result.encode(),
@@ -424,6 +426,24 @@ mod tests {
             access: iroha_data_model::game::GameAccessV1::Public,
             payout_policy: iroha_data_model::game::GamePayoutPolicyV1::EqualWinnersOrRefund,
         }
+    }
+
+    #[test]
+    fn manifest_rejects_allocations_that_classed_race_cannot_produce() {
+        use iroha_data_model::game::GamePayoutPolicyV1;
+        let mut manifest = manifest_fixture();
+        for policy in [
+            GamePayoutPolicyV1::NoPayout,
+            GamePayoutPolicyV1::EqualWinnersOrRefund,
+        ] {
+            manifest.payout_policy = policy;
+            assert!(validate_manifest(&manifest).is_ok());
+        }
+        manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        assert!(matches!(
+            validate_manifest(&manifest),
+            Err(ExecutionProofErrorV1::Statement)
+        ));
     }
 
     #[test]

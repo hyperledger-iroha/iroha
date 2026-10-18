@@ -5,6 +5,7 @@ fn body() -> GameAdmissionBodyV1 {
         version: 1,
         participants: (0..2)
             .map(|seed| GameAdmissionParticipantV1 {
+                deposit: iroha_primitives::numeric::Quantity::zero(),
                 account: AccountId::new(
                     KeyPair::try_from_seed(vec![seed + 10; 32], Algorithm::Ed25519)
                         .unwrap()

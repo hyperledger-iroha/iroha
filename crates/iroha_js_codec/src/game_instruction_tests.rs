@@ -504,3 +504,35 @@ fn empty_execution_proof_is_rejected_before_encode_and_after_native_decode() {
     .unwrap();
     rejects("VerifyExecutionProofV1", empty);
 }
+
+#[test]
+fn settlement_requires_complete_bounded_allocation_vector() {
+    let (_, payload) = examples()
+        .into_iter()
+        .find(|(name, _)| *name == "SettleGameSessionV1")
+        .unwrap();
+    let mut native: SettleGameSessionV1 = json::from_value(payload.clone()).unwrap();
+    native.outcome.allocations = vec![iroha_data_model::game::GamePayoutAllocationV1 {
+        slot: 0,
+        amount: iroha_primitives::numeric::Quantity::one(),
+    }];
+    let complete = json::to_value(&native).unwrap();
+    assert_roundtrip(&object([("SettleGameSessionV1", complete.clone())]));
+    let mut omitted = complete;
+    omitted
+        .as_object_mut()
+        .unwrap()
+        .get_mut("outcome")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("allocations");
+    rejects("SettleGameSessionV1", omitted);
+    native
+        .outcome
+        .allocations
+        .resize(33, native.outcome.allocations[0].clone());
+    rejects("SettleGameSessionV1", json::to_value(&native).unwrap());
+    let archive: InstructionBox = native.into();
+    assert!(decode_instruction_archive(&archive.encode(), FIXTURE_NETWORK_PREFIX).is_err());
+}
