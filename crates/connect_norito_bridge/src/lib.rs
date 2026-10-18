@@ -5446,7 +5446,7 @@ mod detached_transaction_scaffold_tests {
             connect_norito_free(out_review);
             // Neither a missing result slot nor aliased allocations may leak a partial pair.
             for aliased in [false, true] {
-                let mut output = ptr::dangling_mut();
+                let mut output: *mut c_uchar = ptr::dangling_mut();
                 let mut output_len = 47;
                 let mut other_len = 47;
                 let slot = &mut output as *mut *mut c_uchar;
