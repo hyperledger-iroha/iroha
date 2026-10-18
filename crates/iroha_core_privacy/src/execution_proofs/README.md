@@ -25,7 +25,7 @@ and the reused transparent proof-driver sources. Only compiled profiles can be r
 The RaceV1 proof request and payload require the immutable `GameAdmissionBodyV1` immediately
 after the manifest. The verifier checks the canonical original wallet/input-key/data roster,
 explicit wager and resource projections, recomputes the sole network/session-bound `roster`
-commitment, and enforces the compiled adapter's admission geometry. Stock racing admits 2–8
+commitment, and enforces the compiled adapter's admission geometry. The generic genesis API receives this exact admission projection, so an adapter can derive its initial state from authenticated entrant data rather than only a caller-supplied player count. Stock Race validates the complete admission before deriving its unchanged count-based geometry. Stock racing admits 2–8
 participants with one cosmetic byte each and no equipment. Mutable forfeits, payout recipients
 and custody heights are not part of this immutable projection. NFT ownership is established by
 authenticated ledger admission and finalized settlement inclusion, rather than by a public worker.

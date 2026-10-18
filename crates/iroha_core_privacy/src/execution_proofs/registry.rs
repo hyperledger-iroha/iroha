@@ -9,8 +9,8 @@ use iroha_data_model::{
     NetworkId,
     execution_proofs::{ExecutionProofEnvelopeV1, ExecutionProofProfileV1},
     game::{
-        GameCheckpointV1, GameForcedBatchV1, GameManifestV1, GameOutcomeV1, GameParticipantV1,
-        GameTranscriptAnchorV1,
+        GameAdmissionBodyV1, GameCheckpointV1, GameForcedBatchV1, GameManifestV1, GameOutcomeV1,
+        GameParticipantV1, GameTranscriptAnchorV1,
     },
 };
 
@@ -96,15 +96,15 @@ pub fn validate_game_input_v1(
     }
 }
 
-/// Compute the initial state commitment prescribed by the exact compiled application.
+/// Compute the initial state commitment from the exact immutable admission projection.
 pub fn initial_game_state_root_v1(
     network: &NetworkId,
     manifest: &GameManifestV1,
-    player_count: u8,
+    admission: &GameAdmissionBodyV1,
 ) -> Result<Hash, ExecutionProofErrorV1> {
     match CompiledAdapterV1::for_manifest(manifest)? {
         CompiledAdapterV1::RaceV1 => {
-            proof::initial_race_manifest_state_root_v1(network, manifest, player_count)
+            proof::initial_race_manifest_state_root_v1(network, manifest, admission)
         }
     }
 }
@@ -146,13 +146,35 @@ pub fn verify_game_proof_for_history_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::HashOf;
+    use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
+        account::AccountId,
         block::BlockHeader,
         execution_proofs::{RaceReplayV1, RaceResultV1, RaceStateV1, RaceTrackV1},
-        game::{GameAccessV1, GamePayoutPolicyV1},
+        game::{GameAccessV1, GameAdmissionParticipantV1, GamePayoutPolicyV1},
     };
     use norito::codec::Encode;
+
+    fn race_admission(players: u8) -> GameAdmissionBodyV1 {
+        GameAdmissionBodyV1 {
+            version: 1,
+            participants: (0..players)
+                .map(|slot| {
+                    let wallet = KeyPair::try_from_seed(vec![slot + 1; 32], Algorithm::Ed25519)
+                        .expect("fixture wallet");
+                    let input = KeyPair::try_from_seed(vec![slot + 65; 32], Algorithm::Ed25519)
+                        .expect("fixture input key");
+                    GameAdmissionParticipantV1 {
+                        account: AccountId::new(wallet.public_key().clone()),
+                        input_key: input.public_key().clone(),
+                        application_data: vec![slot % 6],
+                    }
+                })
+                .collect(),
+            wagers: Vec::new(),
+            resources: Vec::new(),
+        }
+    }
 
     #[test]
     fn catalog_retains_exact_unique_descriptors_and_rejects_uncompiled_ids() {
@@ -200,6 +222,7 @@ mod tests {
             access: GameAccessV1::Public,
             payout_policy: GamePayoutPolicyV1::NoPayout,
         };
+        let admission = race_admission(8);
         let mut genesis = None;
         for profile in compiled_execution_profiles_v1() {
             manifest.profile_id = profile.profile_id;
@@ -212,13 +235,66 @@ mod tests {
             assert!(validate_game_participant_v1(&manifest, &[6]).is_err());
             validate_game_input_v1(&manifest, &[0; 12]).unwrap();
             assert!(validate_game_input_v1(&manifest, &[255; 12]).is_err());
-            let root = initial_game_state_root_v1(&network, &manifest, 8).unwrap();
+            let root = initial_game_state_root_v1(&network, &manifest, &admission).unwrap();
             assert_eq!(*genesis.get_or_insert(root), root);
         }
         manifest.profile_id = Hash::new(b"caller-supplied-unknown-profile");
         assert!(validate_game_manifest_v1(&manifest).is_err());
         assert!(validate_game_input_v1(&manifest, &[0; 12]).is_err());
-        assert!(initial_game_state_root_v1(&network, &manifest, 8).is_err());
+        assert!(initial_game_state_root_v1(&network, &manifest, &admission).is_err());
+    }
+
+    #[test]
+    fn genesis_requires_valid_complete_admission_and_preserves_stock_race_state() {
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::new(b"admission-bound-race-genesis-network"),
+        ));
+        let manifest = GameManifestV1 {
+            version: 1,
+            application_id: Hash::new(b"admission-bound-race-genesis"),
+            profile_id: proof::race_profile_id_v1(),
+            application_parameters: RaceTrackV1::NeonTokyo.encode(),
+            min_participants: 2,
+            max_participants: 8,
+            batch_ticks: 6,
+            max_ticks: 5400,
+            max_input_bytes: 12,
+            max_participant_data_bytes: 1,
+            access: GameAccessV1::Public,
+            payout_policy: GamePayoutPolicyV1::NoPayout,
+        };
+        let admitted = race_admission(2);
+        let expected = proof::race_state_root_v1(
+            &network,
+            &super::super::initial_race_state_v1(RaceTrackV1::NeonTokyo, 2).unwrap(),
+        );
+        assert_eq!(
+            initial_game_state_root_v1(&network, &manifest, &admitted).unwrap(),
+            expected
+        );
+        let mut wrong_version = admitted.clone();
+        wrong_version.version = 2;
+        let mut wrong_skin = admitted.clone();
+        wrong_skin.participants[1].application_data = vec![6];
+        let mut repeated_input = admitted.clone();
+        repeated_input.participants[1].input_key = repeated_input.participants[0].input_key.clone();
+        let mut repeated_wallet = admitted.clone();
+        repeated_wallet.participants[1].account = repeated_wallet.participants[0].account.clone();
+        let mut missing_slot = admitted;
+        missing_slot.participants.pop();
+        for invalid in [
+            wrong_version,
+            wrong_skin,
+            repeated_input,
+            repeated_wallet,
+            missing_slot,
+            race_admission(9),
+        ] {
+            assert!(
+                initial_game_state_root_v1(&network, &manifest, &invalid).is_err(),
+                "invalid admission must not yield a genesis root"
+            );
+        }
     }
 
     #[test]

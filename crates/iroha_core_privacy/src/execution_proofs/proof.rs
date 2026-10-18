@@ -335,12 +335,12 @@ pub fn validate_race_input_v1(
 pub fn initial_race_manifest_state_root_v1(
     network: &NetworkId,
     manifest: &GameManifestV1,
-    player_count: u8,
+    admission: &GameAdmissionBodyV1,
 ) -> Result<Hash, ExecutionProofErrorV1> {
     validate_race_manifest_v1(manifest)?;
-    if player_count < 2 || player_count > manifest.max_participants {
-        return Err(ExecutionProofErrorV1::Replay);
-    }
+    let player_count =
+        u8::try_from(admission.participants.len()).map_err(|_| ExecutionProofErrorV1::Statement)?;
+    validate_race_admission_v1(manifest, admission, player_count)?;
     let state = initial_race_state_v1(decode_track(manifest)?, player_count)
         .map_err(|_| ExecutionProofErrorV1::Replay)?;
     Ok(race_state_root_v1(network, &state))

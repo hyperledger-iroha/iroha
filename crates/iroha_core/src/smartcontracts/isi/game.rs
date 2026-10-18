@@ -624,8 +624,7 @@ impl Execute for StartGameSessionV1 {
         let state_root = crate::execution_proofs::initial_game_state_root_v1(
             &session.network_id,
             &session.manifest,
-            u8::try_from(session.participants.len())
-                .map_err(|_| invalid("game participant count exceeds its wire bound"))?,
+            &admission,
         )
         .map_err(|e| invalid(format!("initial game state rejected: {e}")))?;
         let transcript_root = game_message_hash_v1(
@@ -2804,13 +2803,18 @@ mod tests {
             session.manifest_hash,
             game_message_hash_v1(st.network_id(), "session-manifest", &manifest)
         );
+        let admission = GameAdmissionBodyV1::from_session(&session);
         let checkpoint = session.checkpoint.unwrap();
         assert_eq!(checkpoint.checkpoint.tick, 0);
         assert!(checkpoint.signatures.is_empty());
         assert_eq!(
             checkpoint.checkpoint.state_root,
-            crate::execution_proofs::initial_game_state_root_v1(st.network_id(), &manifest, 2)
-                .unwrap()
+            crate::execution_proofs::initial_game_state_root_v1(
+                st.network_id(),
+                &manifest,
+                &admission
+            )
+            .unwrap()
         );
         assert_eq!(
             checkpoint.checkpoint.transcript_root,
