@@ -4696,11 +4696,13 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<QS> {
         if !Self::production_backend_label_matches_record(&backend_label, rec.backend) {
             return Err(ivm::VMError::NoritoInvalid);
         }
-        let material = crate::zk::validate_and_prepare_verifying_key_record_v1(id, rec)
-            .map_err(|error| match error {
-                crate::zk::VerificationAttemptError::Rejected(_) => ivm::VMError::NoritoInvalid,
-                crate::zk::VerificationAttemptError::Deferred(original) => {
-                    ivm::VMError::VerificationDeferred(original)
+        let material =
+            crate::zk::validate_and_prepare_verifying_key_record_v1(id, rec).map_err(|error| {
+                match error {
+                    crate::zk::VerificationAttemptError::Rejected(_) => ivm::VMError::NoritoInvalid,
+                    crate::zk::VerificationAttemptError::Deferred(original) => {
+                        ivm::VMError::VerificationDeferred(original)
+                    }
                 }
             })?;
         let prepared = PreparedVerifyingKey {
@@ -23093,7 +23095,6 @@ seiyaku DurableOwner {
             .is_err(),
             "state hydration must run the strict native registration validator"
         );
-        assert!(host.verifying_keys.is_empty());
         assert!(host.prepared_verifying_keys.is_empty());
     }
     #[cfg(feature = "zk-stark")]
@@ -23131,7 +23132,6 @@ seiyaku DurableOwner {
             .is_err(),
             "state hydration must enforce the STARK consensus parameter floor"
         );
-        assert!(host.verifying_keys.is_empty());
         assert!(host.prepared_verifying_keys.is_empty());
     }
     #[test]
@@ -23151,14 +23151,14 @@ seiyaku DurableOwner {
             "core",
             vk_bytes,
         );
-        host.set_verifying_keys(BTreeMap::from([(id.clone(), rec)]))
+        host.set_verifying_keys(BTreeMap::from([(id.clone(), rec.clone())]))
             .expect("install prepared verifier key");
-        let registry_record = host.verifying_keys.get(&id).expect("registry record");
+        let memoized = CoreHost::prepare_verifying_key(&id, &rec).expect("memoized record");
         let prepared = host
             .prepared_verifying_keys
             .get(&commitment)
             .expect("commitment index");
-        assert!(Arc::ptr_eq(registry_record, &prepared.record));
+        assert!(Arc::ptr_eq(&memoized.record, &prepared.record));
         assert_eq!(prepared.backend_label.as_ref(), backend);
         assert_eq!(
             prepared
@@ -23188,7 +23188,13 @@ seiyaku DurableOwner {
         );
         host.set_verifying_keys(BTreeMap::from([(id.clone(), original)]))
             .expect("install original verifier key");
-        let original_record = Arc::clone(host.verifying_keys.get(&id).expect("original record"));
+        let original_record = Arc::clone(
+            &host
+                .prepared_verifying_keys
+                .get(&commitment)
+                .expect("original record")
+                .record,
+        );
         let mut missing_schedule = active_vk_record(
             commitment,
             schema_hash(
@@ -23208,7 +23214,11 @@ seiyaku DurableOwner {
             .is_err()
         );
         assert!(Arc::ptr_eq(
-            host.verifying_keys.get(&id).expect("unchanged record"),
+            &host
+                .prepared_verifying_keys
+                .get(&commitment)
+                .expect("unchanged record")
+                .record,
             &original_record
         ));
         assert_eq!(host.prepared_verifying_keys.len(), 1);
@@ -23240,7 +23250,11 @@ seiyaku DurableOwner {
             .is_err()
         );
         assert!(Arc::ptr_eq(
-            host.verifying_keys.get(&id).expect("still unchanged"),
+            &host
+                .prepared_verifying_keys
+                .get(&commitment)
+                .expect("still unchanged")
+                .record,
             &original_record
         ));
         assert_eq!(host.prepared_verifying_keys.len(), 1);
@@ -23312,7 +23326,6 @@ seiyaku DurableOwner {
                 host.set_verifying_keys(map).is_err(),
                 "Exact12 privacy circuit id {circuit_id:?} must not rehydrate"
             );
-            assert!(host.verifying_keys.is_empty());
             assert!(host.prepared_verifying_keys.is_empty());
         }
         let exact12 = PrivacyProtocolIdV1::ZkAcePqAuthorizationV1.canonical_label();
@@ -23338,7 +23351,6 @@ seiyaku DurableOwner {
                 host.set_verifying_keys(map).is_err(),
                 "{case} non-portable privacy alias {circuit_id:?} must not rehydrate"
             );
-            assert!(host.verifying_keys.is_empty());
             assert!(host.prepared_verifying_keys.is_empty());
         }
         let mut host = CoreHost::new(fixture_account("alice"));
@@ -23357,7 +23369,6 @@ seiyaku DurableOwner {
             .is_err(),
             "a portable but unregistered circuit must not bypass the production circuit registry"
         );
-        assert!(host.verifying_keys.is_empty());
         assert!(host.prepared_verifying_keys.is_empty());
     }
     #[test]
@@ -25339,7 +25350,7 @@ seiyaku DurableOwner {
         host.set_chain_id(&view.chain_id);
         host.set_zk_snapshots_from_world(view.world(), &view.zk)
             .expect("hydrate zk snapshots");
-        assert!(host.verifying_keys.contains_key(&vk_id));
+        assert!(host.prepared_verifying_keys.contains_key(&commitment));
         let mut vm = IVM::new(10_000);
         let req = ivm::zk_verify::VoteGetTallyRequest {
             election_id: "election-1".to_string(),
@@ -25517,7 +25528,6 @@ seiyaku DurableOwner {
 
         let roots_before = host.zk_roots.clone();
         let elections_before = host.zk_elections.clone();
-        let verifying_keys_before = host.verifying_keys.clone();
         let prepared_verifying_keys_before = host.prepared_verifying_keys.clone();
         let roots_history_len_before = host.zk_tree_roots_history_len;
 
@@ -25539,7 +25549,6 @@ seiyaku DurableOwner {
         ));
         assert_eq!(host.zk_roots, roots_before);
         assert_eq!(host.zk_elections, elections_before);
-        assert_eq!(host.verifying_keys, verifying_keys_before);
         assert_eq!(host.prepared_verifying_keys, prepared_verifying_keys_before);
         assert_eq!(host.zk_tree_roots_history_len, roots_history_len_before);
 
@@ -25758,7 +25767,7 @@ seiyaku DurableOwner {
         assert_eq!(options, 2);
         assert!(finalized);
         assert_eq!(tally, vec![1, 2]);
-        assert!(host.verifying_keys.contains_key(&vk_id));
+        assert!(host.prepared_verifying_keys.contains_key(&commitment));
         let mut vm = IVM::new(10_000);
         let req = ivm::zk_verify::RootsGetRequest {
             asset_id: asset_def_id.to_string(),
