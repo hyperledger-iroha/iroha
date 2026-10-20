@@ -2,6 +2,8 @@
 
 mod arena_aim_air;
 #[cfg(test)]
+mod arena_attack_air;
+#[cfg(test)]
 mod arena_damage_air;
 mod arena_geometry_air;
 mod arena_staged_hit_air;

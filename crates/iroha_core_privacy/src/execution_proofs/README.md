@@ -174,3 +174,25 @@ registry entry. Complete admitted state, consensus-selected controls, all ordere
 combat transitions, conserved allocations, segment composition and settlement
 are still required. The recovered fixed-scene kill proofs inform that work; they
 are not installed as a general Arena execution profile.
+
+`arena_attack_air.rs` constrains the complete per-player attack-initiation
+boundary after movement/timer updates and abilities. Its compiled weapon lookup
+and control-bit equations cover manual reload precedence, dead/stance/guard
+branches, cooldown preservation, weapon-bound charging, empty magazines,
+stamina, and every outgoing attack field. It is currently test-only arithmetic:
+no STARK adapter, World-state binding, hit/effect ordering or registry entry is
+implied. In particular, a proof of a legal attack needs the preceding full-state
+transition and authenticated controls; this module cannot supply either premise.
+
+The 5,328-row `tests/fixtures/arena_attack_reference.txt` observes the original
+`arena-core` attack prefix and catalog at the exact source hashes recorded in
+the adjacent JSON. Each line has 13 incoming state/control integers followed by
+nine outgoing integers in the order declared in the AIR module. The observation
+ends immediately before ray construction, after all attack-state mutation.
+Regenerate into a new directory with
+`python3 scripts/generate_arena_attack_reference.py --arena-root <game-checkout>
+--rustc <exact-rustc> --output <new-directory>`, then review the source hashes and
+copy both fixture files. The generator copies source without changing the game
+checkout, records its compiler and executable, and rejects source drift.
+Tests compare both a separate branch reference and polynomial residues with
+these captured outputs, and reject forged shots/state and noncanonical controls.

@@ -1,0 +1,20 @@
+{
+  "schema": "iroha.arena.attack-prefix-reference.v1",
+  "scope": "Original gather_attacks prefix only; no World authentication or cryptographic proof",
+  "arena_revision": "7c48d0bc808154c23b9555509520b4e85c4e19bf",
+  "canonical_sources": {
+    "catalog.rs": "1aededa25e88c3870920ddbcd8ec6a5309fcfaf6fed3b7b52d1bfe24d94f2bc2",
+    "simulation/tick.rs": "12e4980b965af5baca494fe79e49e9cfbbb52b6d2a7baa3ab1e667bf178c0602",
+    "simulation.rs": "e426966bd49dbaa6910139125b2bff3fa50b57f02b5734c04cbb3bb7edf4f098",
+    "lib.rs": "e36a7469219171469ca542dd603a4496cd4bdf5e08f5fe75fe61c01ce8c5b1f1"
+  },
+  "observation_boundary": "let from = self.players[slot]",
+  "original_prefix_sha256": "069f1367f8a746498112ecb0376d1cbbf770d1c29e42f7e117040ddd9bf718a9",
+  "generator_sha256": "5278c861920350255937972af76bd242ca94c072b4c533a6e9cb7657bc3bf7b5",
+  "driver_sha256": "8560d29b27fe1aca43569338511a522787408f75d4565213d4f0af38770176a3",
+  "compiler": "rustc 1.93.1 (01f6ddf75 2026-02-11)\nbinary: rustc\ncommit-hash: 01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf\ncommit-date: 2026-02-11\nhost: aarch64-apple-darwin\nrelease: 1.93.1\nLLVM version: 21.1.8\n",
+  "compiler_sha256": "34a8f7034eeb844189a3c36ebb3fe36c2193fdb47b60028eb7f9392cb1f62484",
+  "binary_sha256": "8a1f36500b5d6009cac9a9505c087f91f8d83e8ba7630ed33be87fbde4878cb0",
+  "fixture_sha256": "7f1c9e93701e2e05b72a174ba49e7e0aa3be03612f9f76d61fda938cf890bb1a",
+  "cases": 5328
+}
