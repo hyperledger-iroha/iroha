@@ -4079,4 +4079,250 @@ mod tests {
         session.participants[0].deposit = Quantity::from(2_u32);
         assert!(expected_game_awards_v1(&session).is_err());
     }
+    #[test]
+    fn variable_deposit_funding_rejects_mismatched_capability_legs_without_movement() {
+        use iroha_data_model::isi::Transfer;
+        let (state, mut session, entrant) = payout_state(Quantity::from(10_u32));
+        session.participants.truncate(1);
+        session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        session.payout_scale = 2;
+        session.liability = Quantity::one();
+        session.phase = GamePhaseV1::Lobby;
+        let owner = session.participants[0].account.clone();
+        let mut block = state.block(header());
+        let mut st = payout_transaction(&mut block);
+        fund_payout_fixture(&mut st, &mut session);
+        let owner_asset = AssetId::of(session.asset_definition.clone(), owner.clone());
+        let entrant_asset = AssetId::of(session.asset_definition.clone(), entrant.clone());
+        let custody_asset = AssetId::of(session.asset_definition.clone(), session.custody.clone());
+        Transfer::asset_quantity(owner_asset.clone(), Quantity::from(4_u32), entrant.clone())
+            .execute(&owner, &mut st)
+            .unwrap();
+        let before = get(&st, &session.session_id).unwrap();
+        for mutation in 0..8 {
+            let mut authority = entrant.clone();
+            let mut amount = Quantity::from(3_u32);
+            let mut legs = vec![(entrant_asset.clone(), custody_asset.clone(), amount.clone())];
+            match mutation {
+                0 => legs[0].2 = Quantity::from(2_u32),
+                1 => {
+                    amount = "0.5".parse().unwrap();
+                    legs[0].2 = amount.clone();
+                }
+                2 => legs[0].0 = owner_asset.clone(),
+                3 => legs[0].1 = owner_asset.clone(),
+                4 => legs.push(legs[0].clone()),
+                5 => legs.clear(),
+                6 => {
+                    amount = "1.001".parse().unwrap();
+                    legs[0].2 = amount.clone();
+                }
+                _ => {
+                    authority = owner.clone();
+                    legs[0].0 = owner_asset.clone();
+                }
+            }
+            let error = super::super::asset::isi::execute_verified_game_movement(
+                &mut st,
+                VerifiedGameMovement {
+                    session_id: session.session_id,
+                    authority,
+                    purpose: VerifiedGameMovementPurpose::Funding { amount },
+                    legs,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("exact wallet-authorized seat"),
+                "mutation {mutation}: {error}"
+            );
+            assert_eq!(
+                get(&st, &session.session_id).unwrap(),
+                before,
+                "mutation {mutation}"
+            );
+            for (asset, expected) in [
+                (&owner_asset, 6_u32),
+                (&entrant_asset, 4),
+                (&custody_asset, 1),
+            ] {
+                assert_eq!(
+                    st.world.assets.get(asset).unwrap().as_ref(),
+                    &Quantity::from(expected),
+                    "mutation {mutation}"
+                );
+            }
+        }
+        // The same private funding capability succeeds only with the exact
+        // approved amount and one entrant-to-custody leg. Public Join stays
+        // behind its compiled-profile qualification gate.
+        assert!(
+            super::super::asset::isi::execute_verified_game_movement(
+                &mut st,
+                VerifiedGameMovement {
+                    session_id: session.session_id,
+                    authority: entrant.clone(),
+                    purpose: VerifiedGameMovementPurpose::Funding {
+                        amount: Quantity::from(3_u32)
+                    },
+                    legs: vec![(
+                        entrant_asset.clone(),
+                        custody_asset.clone(),
+                        Quantity::from(3_u32)
+                    )],
+                },
+            )
+            .unwrap()
+        );
+        session.participants.push(GameParticipantV1 {
+            deposit: Quantity::from(3_u32),
+            account: entrant,
+            input_key: key(30).public_key().clone(),
+            application_data: vec![0],
+            dnf_at_tick: None,
+        });
+        session.liability = Quantity::from(4_u32);
+        save(&mut st, session.clone()).unwrap();
+        assert_eq!(
+            get(&st, &session.session_id).unwrap().participants[1].deposit,
+            Quantity::from(3_u32)
+        );
+        assert_eq!(
+            st.world.assets.get(&custody_asset).unwrap().as_ref(),
+            &Quantity::from(4_u32)
+        );
+        assert_eq!(
+            st.world.assets.get(&entrant_asset).unwrap().as_ref(),
+            &Quantity::one()
+        );
+    }
+
+    #[test]
+    fn deferred_allocation_awards_preserve_deposits_and_owner_only_redirected_claims() {
+        let huge: Quantity = format!("1{}", "0".repeat(153)).parse().unwrap();
+        assert!(huge.checked_add(&"1.5".parse().unwrap()).is_err());
+        let (state, mut session, redirect) = payout_state(huge.clone());
+        session.manifest.payout_policy = GamePayoutPolicyV1::VerifiedAllocations;
+        for (participant, amount) in session.participants.iter_mut().zip([2_u32, 3, 4]) {
+            participant.deposit = Quantity::from(amount);
+        }
+        session.liability = Quantity::from(9_u32);
+        let mut block = state.block(header());
+        let mut st = payout_transaction(&mut block);
+        fund_payout_fixture(&mut st, &mut session);
+        session.result = Some(GameOutcomeV1 {
+            terminal_tick: 5400,
+            winner_slots: vec![2],
+            allocations: vec![
+                GamePayoutAllocationV1 {
+                    slot: 0,
+                    amount: "1.5".parse().unwrap(),
+                },
+                GamePayoutAllocationV1 {
+                    slot: 1,
+                    amount: "7.5".parse().unwrap(),
+                },
+            ],
+            result: Vec::new(),
+        });
+        // Only the private post-proof custody stage is exercised here. The
+        // production settlement instruction still requires an authenticated
+        // complete execution proof from a qualified compiled adapter.
+        payout(&mut st, &mut session, &[0, 1], false).unwrap();
+        session.phase = GamePhaseV1::Settled;
+        session.terminal_at_height = Some(st.block_height());
+        save(&mut st, session.clone()).unwrap();
+        let owed = get(&st, &session.session_id).unwrap();
+        assert_eq!(owed.liability, Quantity::from(9_u32));
+        assert_eq!(
+            owed.payout_claims
+                .iter()
+                .map(|claim| claim.remaining.clone())
+                .collect::<Vec<_>>(),
+            vec!["1.5".parse::<Quantity>().unwrap(), "7.5".parse().unwrap()]
+        );
+        let first = session.participants[0].account.clone();
+        let second = session.participants[1].account.clone();
+        assert!(
+            ClaimGamePayoutV1::new(
+                session.session_id,
+                0,
+                redirect.clone(),
+                "0.5".parse().unwrap()
+            )
+            .execute(&second, &mut st)
+            .is_err()
+        );
+        assert_eq!(get(&st, &session.session_id).unwrap(), owed);
+        ClaimGamePayoutV1::new(
+            session.session_id,
+            1,
+            second.clone(),
+            "7.5".parse().unwrap(),
+        )
+        .execute(&redirect, &mut st)
+        .unwrap();
+        assert_eq!(
+            get(&st, &session.session_id).unwrap().liability,
+            "1.5".parse().unwrap()
+        );
+        for amount in ["0.5", "1"] {
+            ClaimGamePayoutV1::new(
+                session.session_id,
+                0,
+                redirect.clone(),
+                amount.parse().unwrap(),
+            )
+            .execute(&first, &mut st)
+            .unwrap();
+        }
+        let paid = get(&st, &session.session_id).unwrap();
+        assert!(paid.liability.is_zero());
+        assert!(
+            paid.payout_claims
+                .iter()
+                .all(|claim| claim.remaining.is_zero())
+        );
+        assert_eq!(
+            paid.payout_claims
+                .iter()
+                .map(|claim| claim.amount.clone())
+                .collect::<Vec<_>>(),
+            vec!["1.5".parse::<Quantity>().unwrap(), "7.5".parse().unwrap()]
+        );
+        assert_eq!(
+            paid.participants
+                .iter()
+                .map(|participant| participant.deposit.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Quantity::from(2_u32),
+                Quantity::from(3_u32),
+                Quantity::from(4_u32)
+            ]
+        );
+        for (account, expected) in [
+            (&first, huge),
+            (&second, "7.5".parse().unwrap()),
+            (&redirect, "1.5".parse().unwrap()),
+        ] {
+            assert_eq!(
+                st.world
+                    .assets
+                    .get(&AssetId::of(
+                        session.asset_definition.clone(),
+                        account.clone()
+                    ))
+                    .unwrap()
+                    .as_ref(),
+                &expected
+            );
+        }
+        assert!(
+            ClaimGamePayoutV1::new(session.session_id, 0, redirect, Quantity::one())
+                .execute(&first, &mut st)
+                .is_err()
+        );
+        assert_eq!(get(&st, &session.session_id).unwrap(), paid);
+    }
 }
