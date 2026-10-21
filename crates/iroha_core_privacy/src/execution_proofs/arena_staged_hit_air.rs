@@ -41,7 +41,7 @@ const NEAREST: usize = 25;
 const STOP_KIND: usize = 26;
 const STOP_ID: usize = 27;
 const FRACTION: usize = 28;
-const CARRY: usize = 29;
+pub(super) const CARRY: usize = 29;
 
 const RAY: usize = 4;
 const WALL: usize = 5;
@@ -51,17 +51,17 @@ const AXES: usize = 8; // Per axis: lower plane, upper plane, interval fold.
 const SELECT: usize = 17;
 const FINISH: usize = 18;
 const PAD: usize = 19;
-const STAGES: usize = 20;
+pub(super) const STAGES: usize = 20;
 
-const FIRST: usize = 0;
-const TRANSITION: usize = 1;
-const FINAL: usize = 2;
-const SELECTORS: usize = 3;
+pub(super) const FIRST: usize = 0;
+pub(super) const TRANSITION: usize = 1;
+pub(super) const FINAL: usize = 2;
+pub(super) const SELECTORS: usize = 3;
 const CONTROL: usize = SELECTORS + STAGES;
 const ACTOR: usize = CONTROL + 6; // position xyz, team, alive
 const CANDIDATE: usize = ACTOR + 5; // wall/player/entity, up to nine fields
 const EXPECTED: usize = CANDIDATE + 9; // kind, id/slot, fraction
-const FIXED: usize = EXPECTED + 3;
+pub(super) const FIXED: usize = EXPECTED + 3;
 
 /// The exact ray-relevant projection of one permanent player slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +195,10 @@ fn different(air: &mut IntegerAirV1, left: Value, right: Value) -> Value {
     air.less(Value::constant(0), absolute)
 }
 
-fn stage_program(stage: usize, attacker: usize) -> (IntegerAirV1, [Value; CARRY], [Value; CARRY]) {
+pub(super) fn stage_program(
+    stage: usize,
+    attacker: usize,
+) -> (IntegerAirV1, [Value; CARRY], [Value; CARRY]) {
     let mut air = IntegerAirV1::default();
     // Every input is bound to the carried state by the parent residues. Their
     // integer domains follow from the fixed first row and proved transitions.
@@ -429,6 +432,9 @@ impl StagedArenaHitAirV1 {
     pub(super) fn fixed_width(&self) -> usize {
         FIXED
     }
+    pub(super) fn schedule(&self) -> &[(usize, usize)] {
+        &self.schedule
+    }
     pub(super) fn minimum_rows(&self) -> usize {
         self.schedule.len() + 1
     }
@@ -480,7 +486,7 @@ impl StagedArenaHitAirV1 {
         Ok(())
     }
 
-    fn fixed_values(
+    pub(super) fn fixed_values(
         &self,
         snapshot: &ArenaHitSnapshotV1,
         expected: ArenaHitOutputV1,

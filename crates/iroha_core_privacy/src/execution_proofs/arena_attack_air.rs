@@ -86,101 +86,7 @@ impl ArenaAttackAirV1 {
         for (at, (low, high)) in bounds.into_iter().enumerate() {
             state[at] = bounded_input_v1(&mut air, low, high)?;
         }
-        let valid_charge_weapon = air.less(state[CHARGE_WEAPON], Value::constant(18));
-        let no_charge_weapon = air.less(Value::constant(254), state[CHARGE_WEAPON]);
-        let canonical_charge_weapon = air.or(valid_charge_weapon, no_charge_weapon);
-        air.equate(canonical_charge_weapon, Value::constant(1));
-
-        // Decompose the canonical seven-bit control word. Every remainder is
-        // range constrained by divmod; unsupported high control bits fail above.
-        let mut bits = [Value::constant(0); 7];
-        let mut rest = state[BUTTONS];
-        for bit in &mut bits {
-            (rest, *bit) = air.divmod_unsigned(rest, 2);
-        }
-        let [fire, melee, block, _, _, reload_button, _] = bits;
-        let requested = air.or(fire, melee);
-        let no_request = air.not(requested);
-        let stance = air.less(Value::constant(0), state[STANCE]);
-        let no_stance = air.not(stance);
-        let active = air.and(state[ALIVE], no_stance);
-        let equipped = air.lookup_columns(state[WEAPON], &[&MAGAZINE, &RELOAD_TIME]);
-        let has_magazine = air.less(Value::constant(0), equipped[0]);
-        let not_full = air.less(state[AMMO], equipped[0]);
-        let not_reloading = air.less(state[RELOAD], Value::constant(1));
-        let no_block = air.not(block);
-        let no_melee = air.not(melee);
-        let manual_reload = all(
-            &mut air,
-            &[
-                active,
-                reload_button,
-                no_block,
-                no_melee,
-                has_magazine,
-                not_full,
-                not_reloading,
-            ],
-        );
-        let mut reload = air.select(manual_reload, equipped[1], state[RELOAD]);
-        let reloading = air.less(Value::constant(0), reload);
-        let blocked = air.or(reloading, state[GUARDING]);
-        let blocked = air.or(blocked, no_request);
-        let clear = air.or(stance, blocked);
-        let clear = air.and(state[ALIVE], clear);
-        let unblocked = air.not(blocked);
-        let cooled = air.less(state[ATTACK_COOLDOWN], Value::constant(1));
-        let eligible = all(&mut air, &[active, unblocked, cooled]);
-
-        let class_melee = air.mul_constant(state[CLASS], 2);
-        let selected_weapon = air.select(melee, class_melee, state[WEAPON]);
-        let spec = air.lookup_columns(
-            selected_weapon,
-            &[&MELEE, &RELOAD_TIME, &CHARGE_TIME, &STAMINA_COST, &COOLDOWN],
-        );
-        let different_before = air.less(state[CHARGE_WEAPON], selected_weapon);
-        let different_after = air.less(selected_weapon, state[CHARGE_WEAPON]);
-        let different = air.or(different_before, different_after);
-        let replace_charge = air.and(eligible, different);
-        let mut charge = air.select(replace_charge, Value::constant(0), state[CHARGE]);
-        let charge_weapon = air.select(eligible, selected_weapon, state[CHARGE_WEAPON]);
-        let nonmelee = air.not(spec[0]);
-        let empty = air.less(state[AMMO], Value::constant(1));
-        let starved = all(&mut air, &[eligible, nonmelee, empty]);
-        reload = air.select(starved, spec[1], reload);
-        let has_ammo = air.not(starved);
-        let insufficient_stamina = air.less(state[STAMINA], spec[3]);
-        let enough_stamina = air.not(insufficient_stamina);
-        let attempt = all(&mut air, &[eligible, has_ammo, enough_stamina]);
-        let needs_charge = air.less(charge, spec[2]);
-        let charging = air.and(attempt, needs_charge);
-        let charged = air.not(needs_charge);
-        let fired = air.and(attempt, charged);
-        let increment = air.add_constant(charge, 1);
-        charge = air.select(charging, increment, charge);
-        let reset_charge = air.or(clear, starved);
-        let reset_charge = air.or(reset_charge, fired);
-        charge = air.select(reset_charge, Value::constant(0), charge);
-        let charge_weapon = air.select(reset_charge, NONE, charge_weapon);
-        let spent_ammo = air.and(fired, nonmelee);
-        let decremented = air.sub_constant(state[AMMO], 1);
-        let ammo = air.select(spent_ammo, decremented, state[AMMO]);
-        let spent_stamina = air.sub(state[STAMINA], spec[3]);
-        let stamina = air.select(fired, spent_stamina, state[STAMINA]);
-        let cooldown = air.select(fired, spec[4], state[ATTACK_COOLDOWN]);
-        let protection = air.select(fired, Value::constant(0), state[PROTECTION]);
-        let weapon = air.select(fired, selected_weapon, NONE);
-        let outputs = [
-            ammo,
-            reload,
-            cooldown,
-            charge,
-            charge_weapon,
-            stamina,
-            protection,
-            fired,
-            weapon,
-        ];
+        let outputs = attack_transition_v1(&mut air, &state);
         for (at, output) in outputs.iter().copied().enumerate() {
             let high = match at {
                 NEXT_CHARGE_WEAPON | SHOT_WEAPON => 255,
@@ -193,6 +99,109 @@ impl ArenaAttackAirV1 {
         }
         Ok(Self { air, outputs })
     }
+}
+
+/// Same closed transition with caller-bound operands for fixed-schedule composition.
+/// The parent must establish each operand range before invoking this builder.
+pub(super) fn attack_transition_v1(
+    air: &mut IntegerAirV1,
+    state: &[Value; STATE_COUNT],
+) -> [Value; OUTPUT_COUNT] {
+    let valid_charge_weapon = air.less(state[CHARGE_WEAPON], Value::constant(18));
+    let no_charge_weapon = air.less(Value::constant(254), state[CHARGE_WEAPON]);
+    let canonical_charge_weapon = air.or(valid_charge_weapon, no_charge_weapon);
+    air.equate(canonical_charge_weapon, Value::constant(1));
+
+    // Decompose the canonical seven-bit control word. Every remainder is
+    // range constrained by divmod; unsupported high control bits fail above.
+    let mut bits = [Value::constant(0); 7];
+    let mut rest = state[BUTTONS];
+    for bit in &mut bits {
+        (rest, *bit) = air.divmod_unsigned(rest, 2);
+    }
+    let [fire, melee, block, _, _, reload_button, _] = bits;
+    let requested = air.or(fire, melee);
+    let no_request = air.not(requested);
+    let stance = air.less(Value::constant(0), state[STANCE]);
+    let no_stance = air.not(stance);
+    let active = air.and(state[ALIVE], no_stance);
+    let equipped = air.lookup_columns(state[WEAPON], &[&MAGAZINE, &RELOAD_TIME]);
+    let has_magazine = air.less(Value::constant(0), equipped[0]);
+    let not_full = air.less(state[AMMO], equipped[0]);
+    let not_reloading = air.less(state[RELOAD], Value::constant(1));
+    let no_block = air.not(block);
+    let no_melee = air.not(melee);
+    let manual_reload = all(
+        air,
+        &[
+            active,
+            reload_button,
+            no_block,
+            no_melee,
+            has_magazine,
+            not_full,
+            not_reloading,
+        ],
+    );
+    let mut reload = air.select(manual_reload, equipped[1], state[RELOAD]);
+    let reloading = air.less(Value::constant(0), reload);
+    let blocked = air.or(reloading, state[GUARDING]);
+    let blocked = air.or(blocked, no_request);
+    let clear = air.or(stance, blocked);
+    let clear = air.and(state[ALIVE], clear);
+    let unblocked = air.not(blocked);
+    let cooled = air.less(state[ATTACK_COOLDOWN], Value::constant(1));
+    let eligible = all(air, &[active, unblocked, cooled]);
+
+    let class_melee = air.mul_constant(state[CLASS], 2);
+    let selected_weapon = air.select(melee, class_melee, state[WEAPON]);
+    let spec = air.lookup_columns(
+        selected_weapon,
+        &[&MELEE, &RELOAD_TIME, &CHARGE_TIME, &STAMINA_COST, &COOLDOWN],
+    );
+    let different_before = air.less(state[CHARGE_WEAPON], selected_weapon);
+    let different_after = air.less(selected_weapon, state[CHARGE_WEAPON]);
+    let different = air.or(different_before, different_after);
+    let replace_charge = air.and(eligible, different);
+    let mut charge = air.select(replace_charge, Value::constant(0), state[CHARGE]);
+    let charge_weapon = air.select(eligible, selected_weapon, state[CHARGE_WEAPON]);
+    let nonmelee = air.not(spec[0]);
+    let empty = air.less(state[AMMO], Value::constant(1));
+    let starved = all(air, &[eligible, nonmelee, empty]);
+    reload = air.select(starved, spec[1], reload);
+    let has_ammo = air.not(starved);
+    let insufficient_stamina = air.less(state[STAMINA], spec[3]);
+    let enough_stamina = air.not(insufficient_stamina);
+    let attempt = all(air, &[eligible, has_ammo, enough_stamina]);
+    let needs_charge = air.less(charge, spec[2]);
+    let charging = air.and(attempt, needs_charge);
+    let charged = air.not(needs_charge);
+    let fired = air.and(attempt, charged);
+    let increment = air.add_constant(charge, 1);
+    charge = air.select(charging, increment, charge);
+    let reset_charge = air.or(clear, starved);
+    let reset_charge = air.or(reset_charge, fired);
+    charge = air.select(reset_charge, Value::constant(0), charge);
+    let charge_weapon = air.select(reset_charge, NONE, charge_weapon);
+    let spent_ammo = air.and(fired, nonmelee);
+    let decremented = air.sub_constant(state[AMMO], 1);
+    let ammo = air.select(spent_ammo, decremented, state[AMMO]);
+    let spent_stamina = air.sub(state[STAMINA], spec[3]);
+    let stamina = air.select(fired, spent_stamina, state[STAMINA]);
+    let cooldown = air.select(fired, spec[4], state[ATTACK_COOLDOWN]);
+    let protection = air.select(fired, Value::constant(0), state[PROTECTION]);
+    let weapon = air.select(fired, selected_weapon, NONE);
+    [
+        ammo,
+        reload,
+        cooldown,
+        charge,
+        charge_weapon,
+        stamina,
+        protection,
+        fired,
+        weapon,
+    ]
 }
 
 #[cfg(test)]
