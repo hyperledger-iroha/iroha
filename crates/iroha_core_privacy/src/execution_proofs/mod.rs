@@ -8,6 +8,8 @@ mod arena_combat_stark_research;
 #[cfg(test)]
 mod arena_damage_air;
 mod arena_geometry_air;
+#[cfg(test)]
+mod arena_prepare_air;
 mod arena_staged_hit_air;
 /// Recovered conditional ray-selection component for complete Arena relation composition.
 pub mod arena_staged_hit_stark_research;

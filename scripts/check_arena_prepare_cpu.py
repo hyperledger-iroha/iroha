@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Run the unregistered preparation relation's standalone actual-source CPU tests.
+
+Prerequisites: Rust 1.93.1 and compatible cached zeroize/thiserror/sha2 rlibs from
+this workspace. Pass each with --extern name=/absolute/path. No Cargo dependency
+build, prover, registry change or network operation is performed. The fresh output
+directory retains commands, source/dependency hashes, raw logs and the result.
+This harness extracts the actual native base-field implementation, but does not
+compile the whole privacy crate or qualify a native proof/layout.
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import time
+import platform
+
+MODULES = ("integer_air", "checked_integer_air", "arena_aim_air", "arena_attack_air", "arena_prepare_air")
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "crates/iroha_core_privacy/src"
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def field_body(source: str) -> str:
+    start = "/// Canonical Goldilocks field element."
+    end = "/// Quartic extension of Goldilocks defined"
+    if source.count(start) != 1 or source.count(end) != 1:
+        raise ValueError("native field extraction markers changed")
+    return source[source.index(start):source.index(end)]
+
+
+def verify_reference(fixtures: Path, observer: Path, capture: Path) -> dict:
+    """Reject stale/tampered observations before compiling the CPU candidate."""
+    meta = json.loads((fixtures / "arena_prepare_reference.json").read_text())
+    if not isinstance(meta, dict) or meta.get("schema") != "iroha.arena.prepare-reference.v1":
+        raise ValueError("unsupported canonical observation metadata")
+    bindings = {
+        "fixture_sha256": fixtures / "arena_prepare_reference.txt",
+        "maps_fixture_sha256": fixtures / "arena_prepare_maps.txt",
+        "motion_fixture_sha256": fixtures / "arena_prepare_motion_reference.txt",
+        "observer_source_sha256": observer,
+        "capture_script_sha256": capture,
+    }
+    for key, path in bindings.items():
+        if meta.get(key) != digest(path):
+            raise ValueError(f"observation hash mismatch: {key}")
+    lines = (fixtures / "arena_prepare_reference.txt").read_text().splitlines()
+    names = [line.split()[0] for line in lines]
+    rejected = [name for name in names if name.startswith("reject-")]
+    if (len(names) != len(set(names)) or meta.get("cases") != len(names)
+            or meta.get("rejected_cases") != rejected
+            or meta.get("supported_cases") != len(names)-len(rejected)
+            or meta.get("motion_cases") != len((fixtures / "arena_prepare_motion_reference.txt").read_text().splitlines())):
+        raise ValueError("observation case inventory mismatch")
+    return meta
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="New artifact directory; never overwritten")
+    parser.add_argument("--dependency-dir", type=Path, default=ROOT / "target/debug/deps")
+    parser.add_argument("--extern", action="append", required=True, help="Cached dependency name=/absolute/path, for zeroize, thiserror and sha2")
+    parser.add_argument("--toolchain", default="1.93.1")
+    args = parser.parse_args()
+    external = {}
+    for entry in args.extern:
+        if "=" not in entry:
+            parser.error("extern requires name=/absolute/path")
+        name, path = entry.split("=", 1)
+        if name in external or not Path(path).is_absolute() or not Path(path).is_file():
+            parser.error("externs must be distinct names and existing absolute paths")
+        external[name] = Path(path)
+    if set(external) != {"zeroize", "thiserror", "sha2"}:
+        parser.error("exactly zeroize, thiserror and sha2 are required")
+    fixtures = SRC.parent / "tests/fixtures"
+    observer = ROOT / "scripts/arena_prepare_observer.rs"
+    capture = ROOT / "scripts/capture_arena_prepare_reference.py"
+    reference = verify_reference(fixtures, observer, capture)
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    files = [Path(__file__).resolve(), SRC / "privacy_engines/transparent_stark.rs"]
+    files += [observer, capture, SRC / "execution_proofs/mod.rs"]
+    files += [SRC / f"execution_proofs/{name}.rs" for name in MODULES]
+    files += [SRC / "execution_proofs/arena_prepare_air_tests.rs"]
+    fixtures = SRC.parent / "tests/fixtures"
+    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json")]
+    hashes = {str(p.relative_to(ROOT)): digest(p) for p in files}
+    field = out / "field.rs"
+    field.write_text("use zeroize::Zeroize;\npub const GOLDILOCKS_MODULUS_V1:u64=0xffff_ffff_0000_0001;\nconst GOLDILOCKS_EPSILON_V1:u64=0xffff_ffff;\n" + field_body(files[1].read_text()))
+    harness = out / "harness.rs"
+    harness.write_text(f'mod privacy_engines {{ #[path="{field}"] pub mod transparent_stark; }}\nmod execution_proofs {{\n' + ''.join(f'#[path="{SRC}/execution_proofs/{name}.rs"] mod {name};\n' for name in MODULES) + '}\n')
+    command = ["rustc", f"+{args.toolchain}", "--edition=2024", "--test", "-C", "opt-level=1", "-C", "debug-assertions=yes", "-C", "overflow-checks=yes", str(harness), "-L", f"dependency={args.dependency_dir.resolve()}"]
+    for name, path in external.items():
+        command += ["--extern", f"{name}={path}"]
+    command += ["-o", str(out / "test")]
+    result = {"schema": "iroha.arena.prepare-cpu.v1", "scope": "standalone actual-source CPU constraints, not whole-crate compilation, native proof or Core authority", "source_sha256": hashes, "dependencies_sha256": {str(p): digest(p) for p in external.values()}, "compile_command": command, "native_proof_run": False}
+    result["reference_fixture_sha256"] = reference["fixture_sha256"]
+    result["python_version"] = platform.python_version()
+    started = time.monotonic()
+    with (out / "compile.log").open("wb") as log:
+        compiled = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+    result["compile_exit"] = compiled.returncode
+    if compiled.returncode == 0:
+        result["binary_sha256"] = digest(out / "test")
+        test = [str(out / "test"), "--nocapture", "--test-threads=2"]
+        result["test_command"] = test
+        with (out / "tests.log").open("wb") as log:
+            completed = subprocess.run(test, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+        result["test_exit"] = completed.returncode
+    result["elapsed_seconds"] = time.monotonic() - started
+    result["sources_unchanged"] = hashes == {str(p.relative_to(ROOT)): digest(p) for p in files}
+    result["passed"] = compiled.returncode == 0 and result.get("test_exit") == 0 and result["sources_unchanged"]
+    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps({"passed": result["passed"], "output": str(out), "elapsed_seconds": result["elapsed_seconds"]}))
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
