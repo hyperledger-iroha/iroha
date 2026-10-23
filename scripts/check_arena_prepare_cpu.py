@@ -111,7 +111,7 @@ def main() -> int:
     files = [Path(__file__).resolve(), SRC / "privacy_engines/transparent_stark.rs"]
     files += [observer, capture, carbine_capture, SRC / "execution_proofs/mod.rs"]
     files += [SRC / f"execution_proofs/{name}.rs" for name in MODULES]
-    files += [SRC / "execution_proofs" / name for name in ("arena_prepare_air_tests.rs", "arena_carbine_air.rs", "arena_carbine_air_tests.rs")]
+    files += [SRC / "execution_proofs" / name for name in ("arena_prepare_air_tests.rs", "arena_carbine_air.rs", "arena_carbine_air_tests.rs", "arena_carbine_stark_schedule.rs", "arena_carbine_stark_schedule_tests.rs")]
     fixtures = SRC.parent / "tests/fixtures"
     files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json", "arena_carbine_reference.txt", "arena_carbine_reference.json", "arena_staged_hit_reference.json")]
     hashes = {str(p.relative_to(ROOT)): digest(p) for p in files}

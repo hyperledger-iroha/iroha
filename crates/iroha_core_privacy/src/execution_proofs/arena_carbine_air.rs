@@ -1,7 +1,7 @@
 //! Test-only complete-boundary two-tick Arc-carbine composition on canonical maps.
 //!
 //! TODO: compose remaining weapons/World branches and retained Core authority,
-//! then review a native adapter. This CPU relation is not a proof verifier,
+//! then qualify the separate native research adapter. This relation is not a proof verifier,
 //! registered profile, complete match or settlement path.
 use super::super::arena_staged_hit_air::{
     ArenaHitOutputV1, ArenaHitPlayerV1, ArenaHitSnapshotV1, StagedArenaHitAirV1,
@@ -296,3 +296,10 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
 #[cfg(test)]
 #[path = "arena_carbine_air_tests.rs"]
 mod tests;
+
+#[path = "arena_carbine_stark_schedule.rs"]
+mod schedule;
+// Actual-native experiments remain unavailable to the standalone CPU runner.
+#[cfg(feature = "test-utils")]
+#[path = "arena_carbine_stark_research.rs"]
+mod native;

@@ -1,6 +1,6 @@
 # Arena carbine composition candidate
 
-`arena_prepare_air::carbine` is an unregistered, test-only CPU relation for two
+`arena_prepare_air::carbine` is an unregistered, test-only relation for two
 living class-zero Arc-carbine players and two consecutive nonterminal FFA ticks.
 It connects exact caller controls and complete incoming state to preparation,
 ordered attack gathering, canonical-map ray stops, nonlethal damage and complete
@@ -55,6 +55,10 @@ The extended preparation CPU runner compiles actual relation modules with the
 actual extracted Goldilocks field and cached dependencies; it runs preparation,
 carbine, attack, aim, geometry and staged-ray tests. It does not build Cargo or
 invoke a native prover. Norito is required by the existing ray fixture parser.
+The same runner now imports the actual carbine native adapter's fixed schedule,
+packed arithmetic, carry equations and public transcript. It checks all 48
+canonical cases, four refusals, carry/schedule/padding mutations and transcript
+mutations. This compiles the shared schedule, not the native backend wrapper.
 
 ```sh
 python3 scripts/check_arena_prepare_cpu.py \
@@ -69,8 +73,54 @@ python3 -m unittest pytests.scripts.test_arena_prepare_tools \
 
 Historical preparation proof evidence remains bound to signed `c99ee46e`, and
 historical supplied-boundary combat proofs to `47db411`. Neither qualifies this
-new composition. A new native adapter, complete transcript binding, reviewed
-fixed schedule, actual crate compilation and separately authorized adversarial
-proof experiment are required before a proof claim. No security/resource cap or
-staged ABI bridge changes here. Full World branches and retained Core authority
-remain explicit subsequent work.
+new composition. The separate `test-utils` native adapter is
+`arena_carbine_stark_research.rs`, with magic `ACR1` and carbine-specific digest,
+transcript and proof domains. The existing no-emission preparation adapter is
+unchanged. The new source digest includes the carbine relation and fixtures,
+shared schedule, staged-ray and geometry implementations and native backend.
+
+## Native candidate schedule and limits
+
+`arena_carbine_stark_schedule.rs` compiles the local equations followed by four
+complete ray microcycles, in tick and attacker-slot order. The ray programs are
+interned only when their complete arithmetic and all 29 input/output carry
+bindings match. Local programs are interned separately. Ray FIRST, TRANSITION
+and FINAL flags occupy dedicated fixed columns, independent of local fixed
+operands. Every ray starts from the canonical carry, every transition links the
+next carry, and each final carry equals that ray's public hit claim. Local and
+padding rows have zero carry; padding also has zero packed scratch.
+
+The verifier reconstructs all fixed operands and one-hot program selectors from
+the public request and claims. It never generates a witness or calls the host
+game kernel. For mutually exclusive programs, non-range equations share ordinal
+constraint lanes: on each trace row, exactly one selected equation occupies
+each lane. Inactive programs have zero fixed gates and cannot cancel it.
+Boolean and radix-four range equations remain global and ungated. Thus the
+quartic digit polynomial is not multiplied by another selector. Existing packed
+residue methods retain their original semantics. Tests compare folded with
+unfurled constraints on valid, single-field and correlated field mutations.
+
+The exact length-framed public transcript binds the full request, both sets of
+identity/controls, all five complete boundaries, preparation claims, both ticks'
+gathering, four ray claims, ordered contact states and actual damage. Account
+and identity limbs are retained as bytes without base-field reduction. This is
+internal transcript framing, not a new external wire codec.
+
+The fixed trace remains 8,192 rows, with maximum degree four, 136 queries,
+eightfold LDE and unchanged limits of 4,096 columns, 4,096 constraints and 4 MiB
+encoded proof. CPU measurements across all 48 cases are at most 3,337 active
+rows, 900 profile columns, 2,519 profile constraints and 100 profile fixed
+columns. The managed-note shell adds eight base columns, 151 constraints and 43
+fixed columns. These source-level dimensions do not qualify the actual encoded
+wire bound, compilation of the native wrapper or native proofs.
+
+After independent source review, the default native unit test
+`actual_adapter_caps_transcript_and_fixed_columns` checks the actual backend wire
+bound for every canonical layout. The separately invoked ignored experiment
+`actual_native_carbine_proof_and_adversarial_cohort` requires a real positive
+native proof and independent verification, 45 in-domain public-statement
+rejections, corruption/truncation rejections and eight actual prover
+`Constraint` results. Unsupported-domain builder refusals count separately.
+These native checks have not been run for this source candidate. No
+security/resource cap, game bridge, registry or settlement changes here. Full
+World branches and retained Core authority remain subsequent work.

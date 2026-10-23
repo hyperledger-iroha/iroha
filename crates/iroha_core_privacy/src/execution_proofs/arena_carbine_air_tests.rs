@@ -48,7 +48,7 @@ fn combat_claim(s: &Statement, tick: usize) -> CombatClaim {
         dealt,
     }
 }
-fn cases() -> Vec<(String, Request, CarbineStatement)> {
+pub(super) fn cases() -> Vec<(String, Request, CarbineStatement)> {
     include_str!("../../tests/fixtures/arena_carbine_reference.txt")
         .lines()
         .flat_map(|line| {
@@ -75,7 +75,7 @@ fn cases() -> Vec<(String, Request, CarbineStatement)> {
         })
         .collect()
 }
-fn named(name: &str) -> (Request, CarbineStatement) {
+pub(super) fn named(name: &str) -> (Request, CarbineStatement) {
     let (_, r, s) = cases().into_iter().find(|c| c.0 == name).unwrap();
     (r, s)
 }

@@ -652,6 +652,71 @@ impl PackedIntegerAirV1 {
                 })
                 .sum::<usize>()
     }
+    /// Shared ordinal lanes for mutually exclusive programs. The caller must
+    /// supply a verifier-owned one-hot fixed schedule on trace rows. Under that
+    /// premise each lane is exactly one selected equation, never a probabilistic
+    /// compression or a sum of simultaneously active constraints.
+    pub(super) fn fixed_selector_constraint_count(&self) -> usize {
+        self.boolean_width
+            + self.digit_width
+            + self
+                .programs
+                .iter()
+                .map(|program| {
+                    program
+                        .constraints
+                        .iter()
+                        .filter(|constraint| {
+                            !matches!(
+                                constraint,
+                                Constraint::Boolean(_) | Constraint::RadixFour(_)
+                            )
+                        })
+                        .count()
+                })
+                .max()
+                .unwrap_or(0)
+    }
+    /// Same equations as `residues` for a one-hot verifier-fixed selector.
+    /// Boolean and quartic radix constraints remain ungated, so selector
+    /// folding does not raise the existing maximum polynomial degree.
+    pub(super) fn fixed_selector_residues(&self, row: &[F], fixed: &[F], gates: &[F]) -> Vec<F> {
+        let domain = self.boolean_width + self.digit_width;
+        let mut out = vec![F::ZERO; self.fixed_selector_constraint_count()];
+        for (index, value) in row[self.normal_width..self.normal_width + self.boolean_width]
+            .iter()
+            .enumerate()
+        {
+            out[index] = value.mul(value.sub(F::ONE));
+        }
+        for (index, value) in row[self.normal_width + self.boolean_width..]
+            .iter()
+            .enumerate()
+        {
+            out[self.boolean_width + index] = value
+                .mul(value.sub(F::ONE))
+                .mul(value.sub(field(2)))
+                .mul(value.sub(field(3)));
+        }
+        for ((program, mapping), gate) in self.programs.iter().zip(&self.mappings).zip(gates) {
+            let logical = mapping.iter().map(|i| row[*i]).collect::<Vec<_>>();
+            let mut ordinal = 0;
+            for (residue, constraint) in program
+                .residues(&logical, &logical, fixed)
+                .into_iter()
+                .zip(&program.constraints)
+            {
+                if !matches!(
+                    constraint,
+                    Constraint::Boolean(_) | Constraint::RadixFour(_)
+                ) {
+                    out[domain + ordinal] = out[domain + ordinal].add(gate.mul(residue));
+                    ordinal += 1;
+                }
+            }
+        }
+        out
+    }
     pub(super) fn witness(&self, stage: usize, inputs: &[i64], fixed: &[i64]) -> Vec<i64> {
         let logical = self.programs[stage].witness(inputs, fixed);
         let mut row = vec![0; self.width()];
@@ -711,5 +776,89 @@ impl PackedIntegerAirV1 {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod packed_fixed_selector_tests {
+    use super::*;
+    #[test]
+    fn folded_ordinal_equations_equal_unfolded_constraints_for_each_fixed_selector() {
+        let mut programs = Vec::new();
+        for divisor in [2, 3, 8] {
+            let mut air = IntegerAirV1::default();
+            let input = air.input(-500, 500);
+            let quotient = air.divide(input, divisor);
+            let less = air.less(input, Value::fixed(0, -500, 500));
+            air.add(quotient, less);
+            programs.push(air);
+        }
+        programs.push(IntegerAirV1::default());
+        let packed = PackedIntegerAirV1::new(programs);
+        assert!(packed.fixed_selector_constraint_count() < packed.constraint_count());
+        let fixed = [field(9)];
+        for stage in 0..4 {
+            let mut gates = vec![F::ZERO; 4];
+            gates[stage] = F::ONE;
+            for value in [-499, -9, 0, 19, 499] {
+                let input = [value];
+                let row = packed
+                    .witness(stage, if stage < 3 { &input } else { &[] }, &[9])
+                    .into_iter()
+                    .map(field)
+                    .collect::<Vec<_>>();
+                let compare = |values: &[F]| {
+                    let normal = packed.residues(values, &fixed, &gates);
+                    let folded = packed.fixed_selector_residues(values, &fixed, &gates);
+                    assert_eq!(folded.len(), packed.fixed_selector_constraint_count());
+                    assert_eq!(
+                        normal.iter().all(|r| *r == F::ZERO),
+                        folded.iter().all(|r| *r == F::ZERO)
+                    );
+                    let domain = packed.boolean_width + packed.digit_width;
+                    assert_eq!(&normal[..domain], &folded[..domain]);
+                    let counts = packed
+                        .programs
+                        .iter()
+                        .map(|p| {
+                            p.constraints
+                                .iter()
+                                .filter(|c| {
+                                    !matches!(c, Constraint::Boolean(_) | Constraint::RadixFour(_))
+                                })
+                                .count()
+                        })
+                        .collect::<Vec<_>>();
+                    let offset = domain + counts[..stage].iter().sum::<usize>();
+                    assert!(normal[domain..offset].iter().all(|r| *r == F::ZERO));
+                    assert!(
+                        normal[offset + counts[stage]..]
+                            .iter()
+                            .all(|r| *r == F::ZERO)
+                    );
+                    assert_eq!(
+                        &normal[offset..offset + counts[stage]],
+                        &folded[domain..domain + counts[stage]]
+                    );
+                    assert!(
+                        folded[domain + counts[stage]..]
+                            .iter()
+                            .all(|r| *r == F::ZERO)
+                    );
+                };
+                compare(&row);
+                for column in 0..packed.width() {
+                    let mut bad = row.clone();
+                    bad[column] = bad[column].add(F::ONE);
+                    compare(&bad);
+                    // Correlated mutations cannot cancel another program's
+                    // equation: every other program's fixed gate is zero.
+                    bad[(column + 1) % packed.width()] =
+                        bad[(column + 1) % packed.width()].sub(field(7));
+                    compare(&bad);
+                }
+                compare(&vec![field(17); packed.width()]);
+            }
+        }
     }
 }
