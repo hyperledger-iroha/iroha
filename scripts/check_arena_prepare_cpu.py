@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the unregistered preparation relation's standalone actual-source CPU tests.
 
-Prerequisites: Rust 1.93.1 and compatible cached zeroize/thiserror/sha2 rlibs from
+Prerequisites: Rust 1.93.1 and compatible cached zeroize/thiserror/sha2/norito rlibs from
 this workspace. Pass each with --extern name=/absolute/path. No Cargo dependency
 build, prover, registry change or network operation is performed. The fresh output
 directory retains commands, source/dependency hashes, raw logs and the result.
@@ -17,7 +17,7 @@ import subprocess
 import time
 import platform
 
-MODULES = ("integer_air", "checked_integer_air", "arena_aim_air", "arena_attack_air", "arena_prepare_air")
+MODULES = ("integer_air", "checked_integer_air", "arena_aim_air", "arena_attack_air", "arena_geometry_air", "arena_staged_hit_air", "arena_prepare_air")
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "crates/iroha_core_privacy/src"
 
@@ -60,11 +60,34 @@ def verify_reference(fixtures: Path, observer: Path, capture: Path) -> dict:
     return meta
 
 
+def verify_carbine_reference(fixtures: Path, observer: Path, capture: Path, base_capture: Path) -> dict:
+    """Bind the separately captured full World outputs and unchanged canonical maps."""
+    meta = json.loads((fixtures / "arena_carbine_reference.json").read_text())
+    if not isinstance(meta, dict) or meta.get("schema") != "iroha.arena.carbine-reference.v1":
+        raise ValueError("unsupported carbine observation metadata")
+    for key, path in {
+        "fixture_sha256": fixtures / "arena_carbine_reference.txt",
+        "maps_fixture_sha256": fixtures / "arena_prepare_maps.txt",
+        "observer_source_sha256": observer,
+        "capture_script_sha256": capture,
+        "capture_base_sha256": base_capture,
+    }.items():
+        if meta.get(key) != digest(path):
+            raise ValueError(f"carbine observation hash mismatch: {key}")
+    names = [line.split()[0] for line in (fixtures / "arena_carbine_reference.txt").read_text().splitlines()]
+    rejected = [n for n in names if n.startswith("reject-")]
+    if (len(names) != len(set(names)) or meta.get("cases") != len(names)
+            or meta.get("rejected_cases") != rejected
+            or meta.get("supported_cases") != len(names)-len(rejected)):
+        raise ValueError("carbine observation inventory mismatch")
+    return meta
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New artifact directory; never overwritten")
     parser.add_argument("--dependency-dir", type=Path, default=ROOT / "target/debug/deps")
-    parser.add_argument("--extern", action="append", required=True, help="Cached dependency name=/absolute/path, for zeroize, thiserror and sha2")
+    parser.add_argument("--extern", action="append", required=True, help="Cached dependency name=/absolute/path, for zeroize, thiserror, sha2 and norito")
     parser.add_argument("--toolchain", default="1.93.1")
     args = parser.parse_args()
     external = {}
@@ -75,20 +98,22 @@ def main() -> int:
         if name in external or not Path(path).is_absolute() or not Path(path).is_file():
             parser.error("externs must be distinct names and existing absolute paths")
         external[name] = Path(path)
-    if set(external) != {"zeroize", "thiserror", "sha2"}:
-        parser.error("exactly zeroize, thiserror and sha2 are required")
+    if set(external) != {"zeroize", "thiserror", "sha2", "norito"}:
+        parser.error("exactly zeroize, thiserror, sha2 and norito are required")
     fixtures = SRC.parent / "tests/fixtures"
     observer = ROOT / "scripts/arena_prepare_observer.rs"
     capture = ROOT / "scripts/capture_arena_prepare_reference.py"
     reference = verify_reference(fixtures, observer, capture)
+    carbine_capture = ROOT / "scripts/capture_arena_carbine_reference.py"
+    carbine = verify_carbine_reference(fixtures, observer, carbine_capture, capture)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     files = [Path(__file__).resolve(), SRC / "privacy_engines/transparent_stark.rs"]
-    files += [observer, capture, SRC / "execution_proofs/mod.rs"]
+    files += [observer, capture, carbine_capture, SRC / "execution_proofs/mod.rs"]
     files += [SRC / f"execution_proofs/{name}.rs" for name in MODULES]
-    files += [SRC / "execution_proofs/arena_prepare_air_tests.rs"]
+    files += [SRC / "execution_proofs" / name for name in ("arena_prepare_air_tests.rs", "arena_carbine_air.rs", "arena_carbine_air_tests.rs")]
     fixtures = SRC.parent / "tests/fixtures"
-    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json")]
+    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json", "arena_carbine_reference.txt", "arena_carbine_reference.json", "arena_staged_hit_reference.json")]
     hashes = {str(p.relative_to(ROOT)): digest(p) for p in files}
     field = out / "field.rs"
     field.write_text("use zeroize::Zeroize;\npub const GOLDILOCKS_MODULUS_V1:u64=0xffff_ffff_0000_0001;\nconst GOLDILOCKS_EPSILON_V1:u64=0xffff_ffff;\n" + field_body(files[1].read_text()))
@@ -100,6 +125,7 @@ def main() -> int:
     command += ["-o", str(out / "test")]
     result = {"schema": "iroha.arena.prepare-cpu.v1", "scope": "standalone actual-source CPU constraints, not whole-crate compilation, native proof or Core authority", "source_sha256": hashes, "dependencies_sha256": {str(p): digest(p) for p in external.values()}, "compile_command": command, "native_proof_run": False}
     result["reference_fixture_sha256"] = reference["fixture_sha256"]
+    result["carbine_fixture_sha256"] = carbine["fixture_sha256"]
     result["python_version"] = platform.python_version()
     started = time.monotonic()
     with (out / "compile.log").open("wb") as log:

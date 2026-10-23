@@ -644,7 +644,7 @@ fn no_hazard(boundary: &Boundary, map: &Map, rows: &mut Vec<Row>) -> Result<()> 
     Ok(())
 }
 /// Fixed CPU constraint rows. This is not a cryptographic verification API.
-fn relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
+fn preparation_relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
     let expected = &request.identity;
     let maps = compiled_maps();
     let mut rows = vec![];
@@ -782,6 +782,23 @@ fn relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
                     eq(&mut rows, c.scalar[i], q[i])?;
                 }
             }
+        }
+        history(before, prepared, &mut rows)?;
+        no_hazard(prepared, map, &mut rows)?;
+    }
+    Ok(rows)
+}
+
+/// Original no-emission completion; the shared prefix also feeds the separate
+/// carbine candidate. Its previous evidence remains bound to the old source.
+fn relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
+    let mut rows = preparation_relation(request, statement)?;
+    for tick in 0..2 {
+        let prepared = &statement.boundaries[2 * tick + 1];
+        let after = &statement.boundaries[2 * tick + 2];
+        for slot in 0..2 {
+            let q = prepared.players[slot];
+            let c = &statement.claims[tick][slot];
             let (mut row, out) = gather(q, c.decoded)?;
             row.air.equate(out[7], Value::constant(0));
             row.air.equate(out[8], Value::constant(255));
@@ -809,17 +826,19 @@ fn relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
                 }
             }
         }
-        history(before, prepared, &mut rows)?;
         if prepared.history.len() != after.history.len() {
             return Err("new or omitted damage history is unsupported");
         }
         for (a, b) in prepared.history.iter().zip(&after.history) {
             eq_slice(&mut rows, &a.map(i64::from), &b.map(i64::from))?;
         }
-        no_hazard(prepared, map, &mut rows)?;
     }
     Ok(rows)
 }
+
+// Source-only complete-boundary composition, with no exported or registered API.
+#[path = "arena_carbine_air.rs"]
+mod carbine;
 
 #[cfg(test)]
 #[path = "arena_prepare_air_tests.rs"]

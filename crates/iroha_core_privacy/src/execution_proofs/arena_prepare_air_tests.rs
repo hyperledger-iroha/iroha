@@ -49,9 +49,18 @@ fn claim(before: [i64; P], bytes: [u8; 8], map: &Map) -> PlayerClaim {
 }
 
 pub(super) fn cases() -> Vec<(String, Request, Statement)> {
+    cases_from_text(
+        include_str!("../../tests/fixtures/arena_prepare_reference.txt"),
+        true,
+    )
+}
+
+pub(super) fn cases_from_text(
+    text: &str,
+    derive_claims: bool,
+) -> Vec<(String, Request, Statement)> {
     let maps = compiled_maps();
-    include_str!("../../tests/fixtures/arena_prepare_reference.txt")
-        .lines()
+    text.lines()
         .map(|line| {
             let mut words = line.split_whitespace();
             let name = words.next().unwrap().to_owned();
@@ -92,11 +101,22 @@ pub(super) fn cases() -> Vec<(String, Request, Statement)> {
             };
             let claims = std::array::from_fn(|tick| {
                 std::array::from_fn(|slot| {
-                    claim(
-                        boundaries[2 * tick].players[slot],
-                        controls[tick][slot],
-                        &maps[map],
-                    )
+                    if derive_claims {
+                        claim(
+                            boundaries[2 * tick].players[slot],
+                            controls[tick][slot],
+                            &maps[map],
+                        )
+                    } else {
+                        PlayerClaim {
+                            decoded: [0; 5],
+                            trig: [0; 4],
+                            scalar: [0; P],
+                            delta: [0; 2],
+                            blocked: [vec![], vec![]],
+                            after_x: 0,
+                        }
+                    }
                 })
             });
             let request = Request {

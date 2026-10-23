@@ -75,9 +75,14 @@ python3.12 scripts/check_arena_prepare_cpu.py \
   --output target/qualification/preparation/new-cpu-run \
   --extern zeroize=/absolute/path/to/compatible/libzeroize-HASH.rlib \
   --extern thiserror=/absolute/path/to/compatible/libthiserror-HASH.rlib \
-  --extern sha2=/absolute/path/to/compatible/libsha2-HASH.rlib
+  --extern sha2=/absolute/path/to/compatible/libsha2-HASH.rlib \
+  --extern norito=/absolute/path/to/compatible/libnorito-HASH.rlib
 python3.12 -m unittest pytests.scripts.test_arena_prepare_tools -v
 ```
+
+The current runner also includes the separate [carbine composition](arena_carbine_component_v1.md)
+and its geometry/ray dependencies. Norito is needed by the existing ray fixture
+parser. The counts below describe the historical preparation-only run.
 
 The harness compiles the actual relation modules against the actual extracted
 native Goldilocks base-field implementation. It runs 28 CPU tests: ten preparation
