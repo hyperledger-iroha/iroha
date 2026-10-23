@@ -8,6 +8,10 @@ use super::super::arena_staged_hit_air::{
 };
 use super::*;
 
+#[path = "arena_final_death_air.rs"]
+mod final_death;
+use final_death::DeathClaim;
+
 const GATHER_FIELDS: [usize; 7] = [
     AMMO,
     RELOAD,
@@ -41,6 +45,7 @@ struct CombatClaim {
 struct CarbineStatement {
     transition: Statement,
     combat: [CombatClaim; 2],
+    final_death: DeathClaim,
 }
 struct RayRelation {
     graph: StagedArenaHitAirV1,
@@ -130,10 +135,11 @@ fn ray_snapshot(
     })
 }
 
-/// Nonlethal carbine or Katana contact: mark -> directional parry/guard -> health.
+/// Carbine or Katana contact: mark -> directional parry/guard -> bounded health.
 /// A parried Katana also saturates the attacker's cooldown by 30 ticks. Both
 /// attacks were already gathered, so this cannot cancel the other pending hit.
-/// No ward, stance/riposte, healing, death or allocation is admitted.
+/// Ward, stance/riposte and healing remain outside this contact domain.
+/// Final-tick death/allocation processing is owned by the subsequent stage.
 fn contact(
     before: [[i64; P]; 2],
     attacker: usize,
@@ -218,7 +224,7 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
             return Err("carbine requires class-zero Arc carbine and no stance");
         }
     }
-    let mut rows = preparation_relation(request, s)?;
+    let mut rows = preparation_relation_domain(request, s, true)?;
     let maps = compiled_maps();
     let map = &maps[request.identity.map as usize];
     let mut rays = Vec::new();
@@ -276,7 +282,11 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
                 row.output(
                     output[i],
                     c.contacts[attacker][victim][field],
-                    PLAYER_BOUNDS[field].0,
+                    if tick == 1 && field == HP {
+                        0
+                    } else {
+                        PLAYER_BOUNDS[field].0
+                    },
                     PLAYER_BOUNDS[field].1,
                 )?;
             }
@@ -310,6 +320,17 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
                     c.dealt[attacker] as u32,
                 ]);
             }
+        }
+        if tick == 1 {
+            final_death::complete(
+                prepared,
+                current,
+                &expected_history,
+                &statement.final_death,
+                after,
+                &mut rows,
+            )?;
+            continue;
         }
         if expected_history.len() > HISTORY_CAP || expected_history.len() != after.history.len() {
             return Err("carbine history capacity or append count mismatch");

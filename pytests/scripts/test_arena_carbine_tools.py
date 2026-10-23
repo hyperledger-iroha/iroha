@@ -129,5 +129,95 @@ class MeleeProvenanceTests(unittest.TestCase):
             self.verify()
 
 
+class FinalDeathProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        CarbineProvenanceTests.setUp(self)
+        originals = ROOT / "crates/iroha_core_privacy/tests/fixtures"
+        for suffix in ("reference.json", "reference.txt", "intermediates.txt", "account_stages.txt", "errors.json"):
+            name = "arena_final_death_" + suffix
+            shutil.copyfile(originals / name, self.fixtures / name)
+        self.death_capture = self.root / "death_capture.py"
+        self.supplement = self.root / "death_supplement.rs"
+        shutil.copyfile(ROOT / "scripts/capture_arena_final_death_reference.py", self.death_capture)
+        shutil.copyfile(ROOT / "scripts/arena_final_death_observer.rs", self.supplement)
+
+    def verify(self):
+        return CPU.verify_final_death_reference(self.fixtures, self.observer, self.supplement, self.death_capture, self.base_capture)
+
+    def test_whole_batch_account_stages_and_original_errors_are_bound(self):
+        meta = self.verify()
+        self.assertEqual((meta["cases"], meta["supported_cases"], meta["error_cases"]), (140, 133, 6))
+        self.assertEqual((meta["intermediate_tokens"], meta["account_stage_tokens"]), (158, 38))
+
+    def test_each_source_phase_error_or_fixture_tamper_refuses(self):
+        paths = [self.observer, self.supplement, self.death_capture, self.base_capture,
+                 self.fixtures / "arena_prepare_maps.txt"]
+        paths += [self.fixtures / ("arena_final_death_" + suffix)
+                  for suffix in ("reference.txt", "intermediates.txt", "account_stages.txt", "errors.json")]
+        for path in paths:
+            original = path.read_bytes()
+            with self.subTest(path=path.name):
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                    self.verify()
+                path.write_bytes(original)
+
+    def test_each_phase_omission_duplication_reorder_or_field_loss_refuses(self):
+        meta_path = self.fixtures / "arena_final_death_reference.json"
+        initial_meta = meta_path.read_bytes()
+        for suffix, key in [("intermediates.txt", "intermediates_sha256"), ("account_stages.txt", "account_stages_sha256")]:
+            path = self.fixtures / ("arena_final_death_" + suffix)
+            original = path.read_text().splitlines()
+            for lines in (original[1:], original + original[:1], original[1:2]+original[:1]+original[2:],
+                          [' '.join(original[0].split()[:-1])] + original[1:]):
+                path.write_text('\n'.join(lines)+'\n')
+                meta = json.loads(initial_meta)
+                meta[key] = CPU.digest(path)
+                meta_path.write_text(json.dumps(meta))
+                with self.assertRaisesRegex(ValueError, "phase inventory"):
+                    self.verify()
+            path.write_text('\n'.join(original)+'\n')
+            meta_path.write_bytes(initial_meta)
+
+    def test_error_omission_duplication_or_unbound_input_refuses(self):
+        path = self.fixtures / "arena_final_death_errors.json"
+        meta_path = self.fixtures / "arena_final_death_reference.json"
+        original = json.loads(path.read_text())
+        meta = json.loads(meta_path.read_text())
+        for change in range(5):
+            errors = json.loads(json.dumps(original))
+            if change == 0:
+                errors["cases"].pop()
+            elif change == 1:
+                errors["cases"][1] = errors["cases"][0]
+            elif change == 2:
+                errors["cases"][0]["input"] = "unbound-input"
+            elif change == 3:
+                errors["cases"][0]["error_debug"] = ""
+            else:
+                errors["cases"][0]["input"] = ""
+            path.write_text(json.dumps(errors))
+            meta["errors_sha256"] = CPU.digest(path)
+            meta_path.write_text(json.dumps(meta))
+            with self.assertRaisesRegex(ValueError, "errors inventory"):
+                self.verify()
+
+    def test_inventory_canonical_source_and_metadata_refuse_staleness(self):
+        path = self.fixtures / "arena_final_death_reference.json"
+        original = json.loads(path.read_text())
+        for key in ("cases", "supported_cases", "supported_case_names", "rejected_cases"):
+            data = dict(original); data.pop(key)
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+                self.verify()
+        data = json.loads(json.dumps(original)); data["canonical_sources"]["catalog.rs"] = "0"*64
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "canonical source inventory"):
+            self.verify()
+        path.write_text("[]")
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            self.verify()
+
+
 if __name__ == "__main__":
     unittest.main()

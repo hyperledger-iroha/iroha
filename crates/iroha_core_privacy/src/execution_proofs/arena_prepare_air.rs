@@ -534,12 +534,31 @@ fn history(before: &Boundary, after: &Boundary, rows: &mut Vec<Row>) -> Result<(
 }
 impl Boundary {
     fn validate(&self, map: &Map) -> Result<()> {
-        for (x, (lo, hi)) in self.globals.iter().zip(GLOBAL_BOUNDS) {
+        self.validate_phase(map, false)
+    }
+    fn validate_phase(&self, map: &Map, final_death: bool) -> Result<()> {
+        for (index, (x, (lo, hi))) in self.globals.iter().zip(GLOBAL_BOUNDS).enumerate() {
+            let hi = if final_death {
+                match index {
+                    TICK => 36000,
+                    10 => 1,
+                    19 => 3,
+                    20 => 1,
+                    _ => hi,
+                }
+            } else {
+                hi
+            };
             if !(lo..=hi).contains(x) {
                 return Err("unsupported World branch or global bounds");
             }
         }
-        if self.globals[2] <= self.globals[TICK] || !matches!(self.globals[13], 0 | 1 | 255) {
+        if (if final_death {
+            self.globals[2] < self.globals[TICK]
+        } else {
+            self.globals[2] <= self.globals[TICK]
+        }) || !matches!(self.globals[13], 0 | 1 | 255)
+        {
             return Err("terminal/objective boundary");
         }
         if self.history.len() > HISTORY_CAP {
@@ -560,7 +579,12 @@ impl Boundary {
             previous = record[0];
         }
         for p in &self.players {
-            for (x, (lo, hi)) in p.iter().zip(PLAYER_BOUNDS) {
+            for (field, (x, (lo, hi))) in p.iter().zip(PLAYER_BOUNDS).enumerate() {
+                let lo = if final_death && (field == HP || field == ALIVE) {
+                    0
+                } else {
+                    lo
+                };
                 if !(lo..=hi).contains(x) {
                     return Err("unsupported player branch or domain");
                 }
@@ -568,7 +592,8 @@ impl Boundary {
             let class = p[CLASS];
             let weapon = p[WEAPON];
             if p[HP] > HEALTH[class as usize]
-                || p[RESPAWN] != 0
+                || p[RESPAWN] != if final_death && p[ALIVE] == 0 { 480 } else { 0 }
+                || (final_death && (p[HP] == 0) != (p[ALIVE] == 0))
                 || p[PENDING_CLASS] != 255
                 || p[PENDING_WEAPON] != 255
                 || !(p[SPECIAL] == 255 || p[SPECIAL] == 12 + class)
@@ -585,7 +610,8 @@ impl Boundary {
             }
         }
         // Online nonterminal FFA requires two remaining original reserves.
-        if self.globals[5] == 0
+        if !final_death
+            && self.globals[5] == 0
             && self
                 .accounts
                 .iter()
@@ -645,6 +671,15 @@ fn no_hazard(boundary: &Boundary, map: &Map, rows: &mut Vec<Row>) -> Result<()> 
 }
 /// Fixed CPU constraint rows. This is not a cryptographic verification API.
 fn preparation_relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
+    preparation_relation_domain(request, statement, false)
+}
+// Only the carbine composition owns the new final death/completion stages.
+// The original no-emission relation keeps its unchanged strict boundaries.
+fn preparation_relation_domain(
+    request: &Request,
+    statement: &Statement,
+    final_death: bool,
+) -> Result<Vec<Row>> {
     let expected = &request.identity;
     let maps = compiled_maps();
     let mut rows = vec![];
@@ -672,8 +707,8 @@ fn preparation_relation(request: &Request, statement: &Statement) -> Result<Vec<
     )?;
     request.incoming.validate(map)?;
     eq_boundary(&mut rows, &request.incoming, &statement.boundaries[0])?;
-    for boundary in &statement.boundaries {
-        boundary.validate(map)?;
+    for (index, boundary) in statement.boundaries.iter().enumerate() {
+        boundary.validate_phase(map, final_death && index == 4)?;
         eq(&mut rows, boundary.globals[1], i64::from(expected.map))?;
     }
     eq(
@@ -681,7 +716,10 @@ fn preparation_relation(request: &Request, statement: &Statement) -> Result<Vec<
         statement.boundaries[0].globals[TICK],
         i64::from(expected.start_tick),
     )?;
-    if statement.boundaries[0].globals[2] <= i64::from(expected.start_tick) + 2 {
+    if statement.boundaries[0].globals[2] < i64::from(expected.start_tick) + 2
+        || (!final_death
+            && statement.boundaries[0].globals[2] == i64::from(expected.start_tick) + 2)
+    {
         return Err("terminal tick excluded");
     }
     for tick in 0..2 {
@@ -690,6 +728,9 @@ fn preparation_relation(request: &Request, statement: &Statement) -> Result<Vec<
         let after = &statement.boundaries[2 * tick + 2];
         eq_slice(&mut rows, &before.globals, &prepared.globals)?;
         for i in 0..G {
+            if final_death && tick == 1 && [10, 19, 20].contains(&i) {
+                continue;
+            }
             eq(
                 &mut rows,
                 prepared.globals[i] + i64::from(i == TICK),
@@ -702,11 +743,13 @@ fn preparation_relation(request: &Request, statement: &Statement) -> Result<Vec<
                 &before.accounts[slot].map(i64::from),
                 &prepared.accounts[slot].map(i64::from),
             )?;
-            eq_slice(
-                &mut rows,
-                &prepared.accounts[slot].map(i64::from),
-                &after.accounts[slot].map(i64::from),
-            )?;
+            if !final_death || tick == 0 {
+                eq_slice(
+                    &mut rows,
+                    &prepared.accounts[slot].map(i64::from),
+                    &after.accounts[slot].map(i64::from),
+                )?;
+            }
             let c = &statement.claims[tick][slot];
             let p = before.players[slot];
             let q = prepared.players[slot];

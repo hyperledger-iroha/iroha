@@ -1,11 +1,12 @@
 # Arena carbine and Katana fallback composition candidate
 
 `arena_prepare_air::carbine` is an unregistered, test-only relation for two
-living class-zero Arc-carbine players and two consecutive nonterminal FFA ticks,
+initially living class-zero Arc-carbine players and two consecutive FFA ticks,
 including their canonical `MELEE` Katana fallback while weapon 1 remains equipped.
 It connects exact caller controls and complete incoming state to preparation,
-ordered attack gathering, canonical-map ray stops, nonlethal damage and complete
-outgoing state. This is source work, not a native proof, registry entry, retained
+ordered attack gathering, canonical-map ray stops, damage and complete outgoing
+state. The first tick must remain nonlethal and nonterminal; only the final tick
+may perform deaths, account transfers and terminal completion. This is source work, not a native proof, registry entry, retained
 Core input authority, full match, settlement or release qualification.
 
 The shared preparation prefix retains every supported World field and all nine
@@ -29,7 +30,7 @@ exact current tick,
 attacker, victim and amount in contact order. Zero damage appends nothing.
 Preparation expires history only after age 300, and the component rejects a
 history exceeding 32 records. The second tick consumes all changed health,
-stamina, ammunition, protection, timers and history. Account/global carries and
+stamina, ammunition, protection, timers and history. Account/global boundaries and
 remaining player fields cannot disappear through the combat projection.
 
 An absent or refused attack has emission 0 and weapon 255. It retains the
@@ -42,11 +43,69 @@ geometry so negative tests reach the arithmetic/native-verifier path instead
 of being counted as builder refusals. Capture metadata, relation and verifier schedule share this
 convention.
 
-Deaths, respawn, terminal states, non-carbine equipped loadouts, stances
-and ripostes, abilities, entities/wards, projectiles, active exposed hazards and
-other game modes are outside this relation. Unsupported branches reject;
+Dead-player preparation, respawn, terminal continuation, first-tick deaths,
+non-carbine equipped loadouts, stances and ripostes, abilities, entities/wards,
+projectiles, active exposed hazards and other game modes are outside this relation. Unsupported branches reject;
 rejection is not evidence that their gameplay has been proved. The online
 incoming balances are caller supplied and are not authenticated funding.
+
+## Final-tick death and completion
+
+The final ordered contacts can reach zero health. A killed attacker's already
+gathered strike still resolves. The death phase runs in victim-slot order and
+resets alive, respawn (480 ticks), charge/charge weapon, reload, stance and mark
+exactly as canonical `resolve_deaths`; all other fields remain bound. History
+is stably retained by surviving victim, not by surviving attacker. The empty
+entity domain makes owner-entity/decoy removal vacuous rather than unproved
+hidden state.
+
+Two-slot FFA has one enemy recipient and no third-party assist or teammate.
+Each death increments checked death/kill counters, computes the exact initial
+balance divided by ten, debits reserve, advances paid deaths for a nonzero
+tranche, and credits the other slot. Zero tranches only change counters.
+Insufficient reserve, more than ten paid deaths, counter overflow and earnings
+overflow reject. Two public u32 limbs represent every balance; checked carries,
+borrows and long division never reduce a complete u64 into the base field.
+Conservation compares complete up-to-66-bit sums, retaining the high carry.
+Both canonical victim-order account stages and award limbs are bound.
+
+Canonical FFA completion depends on clock or online reserve exhaustion, not on
+survival. Most kills wins, then fewest deaths; a remaining tie draws. An
+exhausted or dead player may therefore win. Offline play does not end merely
+from reserve exhaustion. The final tick, terminal flag and winner tag/value
+are bound to this result. The other FFA objective fields carry unchanged.
+
+The final-death observer leaves twelve canonical file bodies byte identical,
+executes untouched `World::step`, and separately observes the original whole
+gather/damage/deaths/completion batch with its `PendingDeaths`. It compares full
+completion bytes and events. Ordered contact observations use original damage
+prefixes on clones; per-victim account stages use original `apply_death` with
+frozen participation and are checked against the whole-batch result. It never
+uses the candidate AIR as its oracle.
+
+The new corpus has 133 supported two-tick observations, seven explicit domain
+refusals, 266 whole-batch intermediate records, 266 account-stage records and
+six separate original-error observations. Of the supported cases, 86 have one
+death, 19 have mutual deaths and 28 have no death; eleven terminate. Cases cover
+all maps, both attackers and weapons, exact thresholds, marked/guarded/parried
+contacts, death resets/history, ordinary/tenth/zero tranches, u32/u64 carries,
+mutual exhaustion, clock ties and an exhausted victim winning on kills.
+Successful boundaries start from supplied conserved accounts; they are not
+claimed to be admission-derived or authenticated prior history. Original
+checked errors do not assert whole-World rollback or count as successful cases.
+
+```sh
+python3 scripts/capture_arena_final_death_reference.py \
+  --arena-root /absolute/path/to/sora-arena \
+  --output target/qualification/final-death/fresh-capture \
+  --sha2-rlib /absolute/path/to/compatible/libsha2-HASH.rlib
+```
+
+Only `--update-fixtures` installs its five observation files. The historical
+carbine/melee files remain unchanged. The combined candidate has 254 supported
+canonical layouts and twelve domain refusals. Canonical source, observer,
+capture, phase, account-stage and error-record hashes are checked before CPU
+compilation; omissions, duplicates, reordering and field loss fail closed.
 
 ## Reproduction
 
@@ -87,8 +146,8 @@ actual extracted Goldilocks field and cached dependencies; it runs preparation,
 carbine, attack, aim, geometry and staged-ray tests. It does not build Cargo or
 invoke a native prover. Norito is required by the existing ray fixture parser.
 The same runner now imports the actual carbine native adapter's fixed schedule,
-packed arithmetic, carry equations and public transcript. It checks all 121
-canonical cases, five refusals, carry/schedule/padding mutations and transcript
+packed arithmetic, carry equations and public transcript. It checks all 254
+canonical cases, twelve refusals, carry/schedule/padding mutations and transcript
 mutations. This compiles the shared schedule, not the native backend wrapper.
 
 ```sh
@@ -137,7 +196,8 @@ unfurled constraints on valid, single-field and correlated field mutations.
 
 The exact length-framed public transcript binds the full request, both sets of
 identity/controls, all five complete boundaries, preparation claims, both ticks'
-gathering, four ray claims, ordered contact states and actual damage. Account
+gathering, four ray claims, ordered contact states, actual damage, death flags,
+killers, both account stages and awards. Account
 and identity limbs are retained as bytes without base-field reduction. This is
 internal transcript framing, not a new external wire codec.
 
@@ -147,15 +207,21 @@ encoded proof. The previous source's dimensions do not qualify this changed
 source. The
 standalone CPU gate measures every current layout and enforces the same trace,
 column, constraint and degree limits. The actual encoded wire bound remains a
-separate native-crate gate. The current standalone run passes 61 tests, including
-121 supported canonical layouts, five refusals, 144 independent intermediate
-records and 4,588 folded/unfurled mutation comparisons across carbine and Katana
-programs. Maxima are 3,333 active rows, 899 profile columns, 2,516 profile
-constraints and 100 profile fixed columns. The managed-note shell adds eight
-base columns, 151 constraints and 43 fixed columns. Thirteen Python provenance
-and tamper checks pass. The initial in-range emission-pair builder-refusal
-regression is retained as a failed CPU receipt; it was corrected so forged
-in-range pairs fail arithmetic without weakening the native-negative gate.
+separate native-crate gate. The final standalone gate passes 70 CPU tests and 18 provenance/tamper tests.
+All 254 supported layouts fit the unchanged ceilings: at most 3,281 active
+rows, 1,192 profile columns, 3,102 profile constraints and 106 profile fixed
+columns. The managed-note shell adds eight base columns, 151 constraints and
+43 fixed columns. The suite includes 1,621 private death/account/terminal
+column mutations and 45 added in-domain public negative candidates alongside
+the existing 45. These are CPU negatives, not actual native prover/verifier
+results. The failed attempt that indexed empty outgoing history after mutual
+death is retained; the narrow correction mutates the latest nonempty complete
+boundary and preserves the original old-case mutation path and count.
+
+Earlier 6fd measurements and proofs cannot qualify this changed source. The
+previous 6fd checkout and prepared actual-crate runner remain frozen separately.
+No actual-crate or native-proof run has been made for this final-death candidate;
+the actual native encoded wire bound and resource qualification remain open.
 
 After independent source review, the default native unit test
 `actual_adapter_caps_transcript_and_fixed_columns` checks the actual backend wire
@@ -167,6 +233,13 @@ rejections, corruption/truncation rejections and eight actual prover
 The new separately ignored
 `actual_native_katana_fallback_proof_and_adversarial_cohort` applies the same
 positive, separate-verification and negative cohort to `melee-map0-both`, in a
-separate artifact directory. Neither ignored experiment has run for this
-source candidate. No security/resource cap, game bridge, registry or settlement changes here. Full
+separate artifact directory. A third separately ignored selector,
+`actual_native_final_tick_death_proof_and_adversarial_cohort`, targets the
+independently observed mixed mutual-death case `death-map0-mutual-1-2`. It keeps
+the original 45 public mutations and adds 45 in-domain killer, account-stage,
+award and terminal mutations; it requires eleven actual prover `Constraint`
+results, including both false account stages and false terminal completion.
+It retains two corruption/truncation checks and separate positive verification.
+These are future qualification requirements, not observed native successes.
+None of these ignored experiments has run for this source candidate. No security/resource cap, game bridge, registry or settlement changes here. Full
 World branches and retained Core authority remain subsequent work.

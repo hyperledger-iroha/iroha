@@ -120,6 +120,62 @@ def verify_melee_reference(fixtures: Path, observer: Path, supplement: Path, cap
     return meta
 
 
+
+def verify_final_death_reference(fixtures: Path, observer: Path, supplement: Path, capture: Path, base_capture: Path) -> dict:
+    """Bind original full batches, per-victim accounts and checked-error records."""
+    meta = json.loads((fixtures / "arena_final_death_reference.json").read_text())
+    if not isinstance(meta, dict) or meta.get("schema") != "iroha.arena.final-death-reference.v1":
+        raise ValueError("unsupported final-death observation metadata")
+    for key, path in {
+        "fixture_sha256": fixtures / "arena_final_death_reference.txt",
+        "intermediates_sha256": fixtures / "arena_final_death_intermediates.txt",
+        "account_stages_sha256": fixtures / "arena_final_death_account_stages.txt",
+        "errors_sha256": fixtures / "arena_final_death_errors.json",
+        "maps_fixture_sha256": fixtures / "arena_prepare_maps.txt",
+        "observer_source_sha256": observer, "supplement_source_sha256": supplement,
+        "capture_script_sha256": capture, "capture_base_sha256": base_capture,
+    }.items():
+        if meta.get(key) != digest(path):
+            raise ValueError(f"final-death observation hash mismatch: {key}")
+    names = [line.split()[0] for line in (fixtures / "arena_final_death_reference.txt").read_text().splitlines()]
+    supported = [n for n in names if not n.startswith("reject-")]
+    rejected = [n for n in names if n.startswith("reject-")]
+    if (len(names) != len(set(names)) or meta.get("cases") != len(names)
+            or meta.get("supported_cases") != len(supported) or meta.get("supported_case_names") != supported
+            or meta.get("rejected_cases") != rejected):
+        raise ValueError("final-death observation inventory mismatch")
+    for filename, width, key in [("arena_final_death_intermediates.txt", 158, "intermediate_tokens"),
+                                 ("arena_final_death_account_stages.txt", 38, "account_stage_tokens")]:
+        phases = [line.split() for line in (fixtures / filename).read_text().splitlines()]
+        if (meta.get(key) != width or any(len(words) != width for words in phases)
+                or [(w[0], int(w[1])) for w in phases] != [(n, t) for n in supported for t in range(2)]):
+            raise ValueError("final-death phase inventory mismatch")
+        for words in phases:
+            for value in words[2:]:
+                int(value)
+    errors = json.loads((fixtures / "arena_final_death_errors.json").read_text())
+    if not isinstance(errors, dict) or errors.get("schema") != "iroha.arena.final-death-errors.v1":
+        raise ValueError("unsupported final-death errors metadata")
+    records = errors.get("cases", [])
+    if not records or meta.get("error_cases") != len(records):
+        raise ValueError("final-death errors inventory mismatch")
+    error_names = []
+    for row in records:
+        if (not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                or not row["name"].startswith("error-") or row.get("tick_index") not in [0,1]
+                or not isinstance(row.get("error_debug"), str) or not row["error_debug"]
+                or not isinstance(row.get("input"), str) or not row["input"].split()
+                or row["input"].split()[0] != row["name"]):
+            raise ValueError("final-death errors inventory mismatch")
+        error_names.append(row["name"])
+    if len(set(error_names)) != len(error_names) or set(error_names) & set(names):
+        raise ValueError("final-death errors inventory mismatch")
+    original = json.loads((fixtures / "arena_carbine_reference.json").read_text())
+    if meta.get("canonical_sources") != original.get("canonical_sources") or len(meta.get("canonical_sources", {})) != 12:
+        raise ValueError("final-death canonical source inventory mismatch")
+    return meta
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New artifact directory; never overwritten")
@@ -146,14 +202,17 @@ def main() -> int:
     melee_capture = ROOT / "scripts/capture_arena_melee_reference.py"
     melee_observer = ROOT / "scripts/arena_melee_observer.rs"
     melee = verify_melee_reference(fixtures, observer, melee_observer, melee_capture, capture)
+    death_capture = ROOT / "scripts/capture_arena_final_death_reference.py"
+    death_observer = ROOT / "scripts/arena_final_death_observer.rs"
+    death = verify_final_death_reference(fixtures, observer, death_observer, death_capture, capture)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     files = [Path(__file__).resolve(), SRC / "privacy_engines/transparent_stark.rs"]
-    files += [observer, capture, carbine_capture, melee_capture, melee_observer, SRC / "execution_proofs/mod.rs"]
+    files += [observer, capture, carbine_capture, melee_capture, melee_observer, death_capture, death_observer, SRC / "execution_proofs/mod.rs"]
     files += [SRC / f"execution_proofs/{name}.rs" for name in MODULES]
-    files += [SRC / "execution_proofs" / name for name in ("arena_prepare_air_tests.rs", "arena_carbine_air.rs", "arena_carbine_air_tests.rs", "arena_carbine_stark_schedule.rs", "arena_carbine_stark_schedule_tests.rs")]
+    files += [SRC / "execution_proofs" / name for name in ("arena_prepare_air_tests.rs", "arena_carbine_air.rs", "arena_carbine_air_tests.rs", "arena_carbine_stark_schedule.rs", "arena_carbine_stark_schedule_tests.rs", "arena_final_death_air.rs", "arena_final_death_air_tests.rs")]
     fixtures = SRC.parent / "tests/fixtures"
-    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json", "arena_carbine_reference.txt", "arena_carbine_reference.json", "arena_melee_reference.txt", "arena_melee_intermediates.txt", "arena_melee_reference.json", "arena_staged_hit_reference.json")]
+    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json", "arena_carbine_reference.txt", "arena_carbine_reference.json", "arena_melee_reference.txt", "arena_melee_intermediates.txt", "arena_melee_reference.json", "arena_staged_hit_reference.json", "arena_final_death_reference.txt", "arena_final_death_reference.json", "arena_final_death_intermediates.txt", "arena_final_death_account_stages.txt", "arena_final_death_errors.json")]
     hashes = {str(p.relative_to(ROOT)): digest(p) for p in files}
     field = out / "field.rs"
     field.write_text("use zeroize::Zeroize;\npub const GOLDILOCKS_MODULUS_V1:u64=0xffff_ffff_0000_0001;\nconst GOLDILOCKS_EPSILON_V1:u64=0xffff_ffff;\n" + field_body(files[1].read_text()))
@@ -168,6 +227,10 @@ def main() -> int:
     result["carbine_fixture_sha256"] = carbine["fixture_sha256"]
     result["melee_fixture_sha256"] = melee["fixture_sha256"]
     result["melee_intermediates_sha256"] = melee["intermediates_sha256"]
+    result["final_death_fixture_sha256"] = death["fixture_sha256"]
+    result["final_death_intermediates_sha256"] = death["intermediates_sha256"]
+    result["final_death_account_stages_sha256"] = death["account_stages_sha256"]
+    result["final_death_errors_sha256"] = death["errors_sha256"]
     result["python_version"] = platform.python_version()
     started = time.monotonic()
     with (out / "compile.log").open("wb") as log:

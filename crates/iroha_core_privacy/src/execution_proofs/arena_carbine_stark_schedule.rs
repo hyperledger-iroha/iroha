@@ -279,6 +279,20 @@ pub(super) fn public_values(request: &Request, statement: &CarbineStatement) -> 
         }
         groups.push(combat.dealt.to_vec());
     }
+    groups.push(statement.final_death.lethal.to_vec());
+    groups.push(statement.final_death.killer.to_vec());
+    for stage in statement.final_death.accounts {
+        groups.push(stage.into_iter().flatten().map(i64::from).collect());
+    }
+    groups.push(
+        statement
+            .final_death
+            .awards
+            .into_iter()
+            .flatten()
+            .map(i64::from)
+            .collect(),
+    );
     let mut bytes = Vec::new();
     bytes.extend((groups.len() as u64).to_le_bytes());
     for group in groups {

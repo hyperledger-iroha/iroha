@@ -1,7 +1,7 @@
 //! Source-frozen actual-native carbine experiment; never runs by default.
 use super::super::schedule::{
     self,
-    tests::{accepts, fixture, public_mutations},
+    tests::{accepts, final_death_public_mutations, fixture, public_mutations},
 };
 use super::*;
 use std::{fs, path::Path, time::Instant};
@@ -41,7 +41,10 @@ fn private_targets(adapter: &Adapter) -> Vec<(&'static str, usize, usize)> {
 fn actual_adapter_caps_transcript_and_fixed_columns() {
     let mut cases = 0;
     let mut max_wire = 0;
-    for (name, r, s) in super::super::tests::cases() {
+    for (name, r, s) in super::super::tests::cases()
+        .into_iter()
+        .chain(super::super::final_death::tests::cases())
+    {
         if name.starts_with("reject-") {
             continue;
         }
@@ -51,7 +54,7 @@ fn actual_adapter_caps_transcript_and_fixed_columns() {
         max_wire = max_wire.max(wire);
         cases += 1;
     }
-    assert_eq!(cases, 121);
+    assert_eq!(cases, 254);
     let (r, s) = fixture();
     let adapter = Adapter::new(&r, &s).unwrap();
     let bound = adapter.maximum_wire_bytes().unwrap();
@@ -179,6 +182,12 @@ fn actual_native_katana_fallback_proof_and_adversarial_cohort() {
     run_native_cohort("melee-map0-both", "katana");
 }
 
+#[test]
+#[ignore = "explicit source-reviewed native final-tick death proof experiment; expensive"]
+fn actual_native_final_tick_death_proof_and_adversarial_cohort() {
+    run_native_cohort("death-map0-mutual-1-2", "final-death");
+}
+
 fn run_native_cohort(case: &str, suite: &str) {
     let directory = std::path::PathBuf::from(format!(
         "target/qualification/{suite}/native-proofs-{}",
@@ -196,7 +205,15 @@ fn run_native_cohort(case: &str, suite: &str) {
         .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
         .collect::<String>();
     fs::write(directory.join("source-files.sha256"), source_manifest).unwrap();
-    let (request, statement) = super::super::tests::named(case);
+    let (request, statement) = if suite == "final-death" {
+        let (_, r, s) = super::super::final_death::tests::cases()
+            .into_iter()
+            .find(|c| c.0 == case)
+            .unwrap();
+        (r, s)
+    } else {
+        super::super::tests::named(case)
+    };
     let public = public_values(&request, &statement).unwrap();
     fs::write(directory.join("public-input.bin"), &public).unwrap();
     let adapter = Adapter::new(&request, &statement).unwrap();
@@ -236,7 +253,12 @@ fn run_native_cohort(case: &str, suite: &str) {
     );
     fs::write(directory.join(format!("{suite}.txt")), &positive).unwrap();
     println!("{positive}");
-    for (name, changed_request, changed_statement) in public_mutations(&request, &statement) {
+    let mut mutations = public_mutations(&request, &statement);
+    if suite == "final-death" {
+        mutations.extend(final_death_public_mutations(&request, &statement));
+    }
+    let public_rejection_count = mutations.len();
+    for (name, changed_request, changed_statement) in mutations {
         write_native_error(
             &directory.join(format!("verify-{name}.txt")),
             verify(&changed_request, &changed_statement, &proof),
@@ -291,5 +313,29 @@ fn run_native_cohort(case: &str, suite: &str) {
             &changed.columns(),
         );
     }
-    fs::write(directory.join("result.txt"), "status=passed\npositive_proofs=1\nseparate_verifications=1\npublic_mutation_native_rejections=45\ncorrupt_truncated_native_rejections=2\nactual_prover_constraint_rejections=8\ncore_authority=false\nfull_world=false\nregistry_enabled=false\n").unwrap();
+    let mut prover_rejection_count = 8;
+    if suite == "final-death" {
+        for stage in 0..2 {
+            let mut changed = statement.clone();
+            changed.final_death.accounts[stage][0][4] ^= 1;
+            let changed =
+                Adapter::new(&request, &changed).expect("false death account stays in domain");
+            require_prover_constraint(
+                &directory.join(format!("prover-false-death-account-{stage}.txt")),
+                &changed,
+                &changed.columns(),
+            );
+            prover_rejection_count += 1;
+        }
+        let mut changed = statement.clone();
+        changed.transition.boundaries[4].globals[10] ^= 1;
+        let changed = Adapter::new(&request, &changed).expect("false terminal stays in domain");
+        require_prover_constraint(
+            &directory.join("prover-false-death-terminal.txt"),
+            &changed,
+            &changed.columns(),
+        );
+        prover_rejection_count += 1;
+    }
+    fs::write(directory.join("result.txt"), format!("status=passed\npositive_proofs=1\nseparate_verifications=1\npublic_mutation_native_rejections={public_rejection_count}\ncorrupt_truncated_native_rejections=2\nactual_prover_constraint_rejections={prover_rejection_count}\ncore_authority=false\nfull_world=false\nregistry_enabled=false\n")).unwrap();
 }

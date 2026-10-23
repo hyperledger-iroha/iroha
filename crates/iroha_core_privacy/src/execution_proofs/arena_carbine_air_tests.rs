@@ -2,7 +2,7 @@
 //! intermediate witness claims below are constructed by the candidate equations.
 use super::*;
 
-fn combat_claim(s: &Statement, tick: usize) -> CombatClaim {
+pub(super) fn combat_claim(s: &Statement, tick: usize) -> CombatClaim {
     let prepared = &s.boundaries[2 * tick + 1];
     let map = &compiled_maps()[s.identity.map as usize];
     let gather = std::array::from_fn(|slot| {
@@ -50,6 +50,29 @@ fn combat_claim(s: &Statement, tick: usize) -> CombatClaim {
         dealt,
     }
 }
+pub(super) fn death_claim(prepared: &Boundary, contacts: [[i64; P]; 2]) -> DeathClaim {
+    let lethal = contacts.map(|p| i64::from(p[HP] == 0));
+    let killer = std::array::from_fn(|v| if lethal[v] != 0 { (1 - v) as i64 } else { 255 });
+    let mut current = prepared.accounts;
+    let mut accounts = [current; 2];
+    let mut awards = [[0; 2]; 2];
+    for victim in 0..2 {
+        let (row, next, amount) =
+            final_death::account_step(current, victim, lethal[victim]).unwrap();
+        let values = row.evaluate(&next.into_iter().flatten().chain(amount).collect::<Vec<_>>());
+        current = std::array::from_fn(|slot| {
+            std::array::from_fn(|field| values[slot * 9 + field].try_into().unwrap())
+        });
+        accounts[victim] = current;
+        awards[victim] = std::array::from_fn(|part| values[18 + part].try_into().unwrap());
+    }
+    DeathClaim {
+        lethal,
+        killer,
+        accounts,
+        awards,
+    }
+}
 pub(super) fn cases() -> Vec<(String, Request, CarbineStatement)> {
     include_str!("../../tests/fixtures/arena_carbine_reference.txt")
         .lines()
@@ -84,7 +107,25 @@ pub(super) fn cases() -> Vec<(String, Request, CarbineStatement)> {
             } else {
                 std::array::from_fn(|t| combat_claim(&transition, t))
             };
-            (name, request, CarbineStatement { transition, combat })
+            let final_death = if name.starts_with("reject-") {
+                DeathClaim {
+                    lethal: [0; 2],
+                    killer: [255; 2],
+                    accounts: [[[0; 9]; 2]; 2],
+                    awards: [[0; 2]; 2],
+                }
+            } else {
+                death_claim(&transition.boundaries[3], combat[1].contacts[1])
+            };
+            (
+                name,
+                request,
+                CarbineStatement {
+                    transition,
+                    combat,
+                    final_death,
+                },
+            )
         })
         .collect()
 }
@@ -92,10 +133,10 @@ pub(super) fn named(name: &str) -> (Request, CarbineStatement) {
     let (_, r, s) = cases().into_iter().find(|c| c.0 == name).unwrap();
     (r, s)
 }
-fn accepted(r: &Request, s: &CarbineStatement) -> bool {
+pub(super) fn accepted(r: &Request, s: &CarbineStatement) -> bool {
     relation(r, s).is_ok_and(|r| r.satisfied())
 }
-fn rows_reject(r: &Request, s: &CarbineStatement) -> bool {
+pub(super) fn rows_reject(r: &Request, s: &CarbineStatement) -> bool {
     match relation(r, s) {
         Err(_) => true,
         Ok(r) => !r.rows.iter().all(Row::satisfied),

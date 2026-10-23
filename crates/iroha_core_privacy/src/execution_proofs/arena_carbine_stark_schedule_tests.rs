@@ -119,7 +119,15 @@ pub(in super::super) fn public_mutations(
                 "output-account-high-limb"
             }
             1 => {
-                changed.transition.boundaries[4].history[0][3] += 1;
+                // Final mutual death removes every outgoing victim record.
+                // Mutate the latest still-populated complete boundary instead.
+                let boundary = changed
+                    .transition
+                    .boundaries
+                    .iter()
+                    .rposition(|b| !b.history.is_empty())
+                    .expect("cohort has retained input history");
+                changed.transition.boundaries[boundary].history[0][3] += 1;
                 "output-existing-history"
             }
             2 => {
@@ -145,9 +153,12 @@ pub(in super::super) fn public_mutations(
     ));
     let mut changed_request = request.clone();
     let mut changed_statement = statement.clone();
-    changed_request.incoming.accounts[0][4] ^= 1;
+    changed_request.incoming.accounts[0][6] += 4;
     for boundary in &mut changed_statement.transition.boundaries {
-        boundary.accounts[0][4] ^= 1;
+        boundary.accounts[0][6] += 4;
+    }
+    for stage in &mut changed_statement.final_death.accounts {
+        stage[0][6] += 4;
     }
     out.push((
         "valid-alternate-incoming-and-all-boundaries".into(),
@@ -196,7 +207,10 @@ fn all_canonical_carbine_cases_use_actual_adapter_equations_and_four_rays() {
     let mut max_width = 0;
     let mut max_constraints = 0;
     let mut max_fixed = 0;
-    for (name, r, s) in super::super::tests::cases() {
+    for (name, r, s) in super::super::tests::cases()
+        .into_iter()
+        .chain(super::super::final_death::tests::cases())
+    {
         let compiled = Compiled::new(&r, &s);
         if name.starts_with("reject-") {
             assert!(compiled.is_err(), "{name}");
@@ -231,7 +245,7 @@ fn all_canonical_carbine_cases_use_actual_adapter_equations_and_four_rays() {
         max_constraints = max_constraints.max(c.constraint_count());
         max_fixed = max_fixed.max(c.fixed_width);
     }
-    assert_eq!((supported, refused), (121, 5));
+    assert_eq!((supported, refused), (254, 12));
     assert!(max_rows < TRACE_SIZE);
     // Include the unchanged managed-note shell, whose actual constants are
     // checked again by the native adapter when the full crate is compiled.
@@ -551,4 +565,78 @@ fn fixed_selector_residues_keep_degree_four_off_trace_case(case: &str) {
         values[0].iter().all(|v| *v == F::ZERO),
         "fifth differences must vanish for every actual adapter constraint"
     );
+}
+
+pub(in super::super) fn final_death_public_mutations(
+    request: &Request,
+    statement: &CarbineStatement,
+) -> Vec<(String, Request, CarbineStatement)> {
+    let mut out = Vec::new();
+    for victim in 0..2 {
+        let mut changed = statement.clone();
+        changed.final_death.killer[victim] ^= 1;
+        out.push((format!("death-killer-{victim}"), request.clone(), changed));
+        for slot in 0..2 {
+            for field in 0..9 {
+                let mut changed = statement.clone();
+                changed.final_death.accounts[victim][slot][field] ^= 1;
+                out.push((
+                    format!("death-account-{victim}-{slot}-{field}"),
+                    request.clone(),
+                    changed,
+                ));
+            }
+        }
+        for limb in 0..2 {
+            let mut changed = statement.clone();
+            changed.final_death.awards[victim][limb] ^= 1;
+            out.push((
+                format!("death-award-{victim}-{limb}"),
+                request.clone(),
+                changed,
+            ));
+        }
+    }
+    for field in [10, 19, 20] {
+        let mut changed = statement.clone();
+        changed.transition.boundaries[4].globals[field] ^= 1;
+        out.push((
+            format!("death-terminal-global-{field}"),
+            request.clone(),
+            changed,
+        ));
+    }
+    assert_eq!(out.len(), 45);
+    out
+}
+
+#[test]
+fn final_death_transcript_and_in_domain_native_negative_candidates_are_bound() {
+    let (_, request, statement) = super::super::final_death::tests::cases()
+        .into_iter()
+        .find(|c| c.0 == "death-map0-mutual-1-2")
+        .unwrap();
+    let original = public_values(&request, &statement).unwrap();
+    assert!(accepts(&Compiled::new(&request, &statement).unwrap()));
+    for (name, r, s) in final_death_public_mutations(&request, &statement) {
+        assert_ne!(public_values(&r, &s).unwrap(), original, "{name}");
+        let compiled = Compiled::new(&r, &s).unwrap_or_else(|e| panic!("in-domain {name}: {e}"));
+        assert!(
+            !accepts(&compiled),
+            "actual fixed schedule must reject {name}"
+        );
+    }
+    for victim in 0..2 {
+        let mut changed = statement.clone();
+        changed.final_death.lethal[victim] ^= 1;
+        assert_ne!(public_values(&request, &changed).unwrap(), original);
+        assert!(super::super::tests::rows_reject(&request, &changed));
+    }
+    for (name, r, s) in public_mutations(&request, &statement) {
+        assert_ne!(public_values(&r, &s).unwrap(), original);
+        let c = Compiled::new(&r, &s).unwrap_or_else(|e| panic!("existing cohort {name}: {e}"));
+        if name.starts_with("valid-alternate-") {
+            assert!(accepts(&c), "{name}");
+        }
+    }
 }
