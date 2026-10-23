@@ -1,0 +1,59 @@
+{
+  "schema": "iroha.arena.melee-reference.v1",
+  "arena_revision": "ec91382962d342bdd23d37b2e06689f072275819",
+  "canonical_sources": {
+    "catalog.rs": "1aededa25e88c3870920ddbcd8ec6a5309fcfaf6fed3b7b52d1bfe24d94f2bc2",
+    "economy.rs": "c954a6ed4764a8c4e04cac45dc1d44db00f91917a5d12b70f095152cae4f5b11",
+    "math.rs": "da705bbd0dd73162027e127bb1503c9425e611bb68af6424d6d27325a562a21a",
+    "maps.rs": "d236c3e381f07ee2f19f82d5b70977fee0cf3d680a412e819a2cb5b5a3566566",
+    "simulation.rs": "e426966bd49dbaa6910139125b2bff3fa50b57f02b5734c04cbb3bb7edf4f098",
+    "simulation/abilities.rs": "cc8fa50d2e453c5c43e41bcf071de1a32f2a4942636f05adcf33b16c2d9fdadc",
+    "simulation/respawn.rs": "2456988d8b376e2bead5f598980632bdc249a9fdc7a9f599da1cc228944885bd",
+    "simulation/hazards.rs": "999d294965b67029f5ddeafe8b42b0f07b172737630831ede73319732b4789bd",
+    "simulation/state.rs": "fc349075d58b4359eeb04d0e5056f17311cde1dbccc6e81867ce6ad7f95f2315",
+    "simulation/tick.rs": "12e4980b965af5baca494fe79e49e9cfbbb52b6d2a7baa3ab1e667bf178c0602",
+    "simulation/objectives.rs": "8a50c20b01d92c115bee40a03b711b6f03159c8d53eec23439c6b644e1acaa14",
+    "lib.rs": "e36a7469219171469ca542dd603a4496cd4bdf5e08f5fe75fe61c01ce8c5b1f1"
+  },
+  "cases": 74,
+  "supported_cases": 72,
+  "rejected_cases": [
+    "reject-melee-lethal",
+    "reject-melee-stance"
+  ],
+  "fixture_sha256": "ea3842a93f2d8833f8cbcbffe1082e68eb355d4d57cc09ee0889585c6696d457",
+  "intermediates_sha256": "cc02dd94af914fb26e9c952e8f9cee4a640a910ceb4e3a56d952eed887d602a7",
+  "maps_fixture_sha256": "f26044bbf03cffa6a82addeef1098e3ca30e2be7693392fddb073a14d5146dab",
+  "observer_source_sha256": "bb4e13f40192bbcbde5115d0853d1e1c0429ba5d946ff209d2c22c940c5de996",
+  "supplement_source_sha256": "89f3678c9325b6158c2db2e2fcbd9ce4631dc27301789e7bd31f5510411088b2",
+  "capture_script_sha256": "91aab76e00be92985cd93a6c7301c8ba4d4976f03d3e2f98dfee9f1769c00708",
+  "capture_base_sha256": "6335895b4c8f82990a63693a66204d83b5c407fb13e07805fa7a29d8a5de837b",
+  "observer_main_sha256": "7a83e821e31090f5d4caa481f14ac3a4525b3d6bb710cda687ecdc3dac286b37",
+  "observer_binary_sha256": "382d44d978c28e8b08143ae9d4c3f9c7efcab3eee4d898093de1c5fffc16526e",
+  "sha2_rlib_sha256": "ceac85e23db23c93ed00e1c4fc45bba8cc75874b38fce5148c57ea3d9e653023",
+  "command": [
+    "rustc",
+    "+1.93.1",
+    "--edition=2024",
+    "-C",
+    "opt-level=1",
+    "-C",
+    "debug-assertions=yes",
+    "-C",
+    "overflow-checks=yes",
+    "/Users/mtakemiya/.codex/worktrees/sora-arena-execution/iroha/target/qualification/melee/capture-2/canonical/main.rs",
+    "-L",
+    "dependency=/Users/mtakemiya/.codex/worktrees/sora-arena-execution/iroha/target/debug/deps",
+    "--extern",
+    "sha2=/Users/mtakemiya/.codex/worktrees/sora-arena-execution/iroha/target/debug/deps/libsha2-31c7d4d833412a73.rlib",
+    "-o",
+    "/Users/mtakemiya/.codex/worktrees/sora-arena-execution/iroha/target/qualification/melee/capture-2/canonical/observe"
+  ],
+  "virtual_ray_convention": "No emission: canonical Shot absent and weapon=255; relation uses a constrained virtual non-melee 45000mm ray, with contact effect disabled. Only emitted weapon=0 selects melee 2300mm/180mm body expansion.",
+  "transforms": [
+    "append access wrappers to original prepare/gather/resolve methods; original computational bodies byte unchanged",
+    "insert independent phase observation in the observer driver only"
+  ],
+  "intermediate_layout": "name tick; gather[2][9]; ordered contact players[2][2][27]; dealt[2]",
+  "scope": "independent original World and phase observations; no native proof, Core authority, admission or full match qualification"
+}

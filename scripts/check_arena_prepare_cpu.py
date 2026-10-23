@@ -83,6 +83,43 @@ def verify_carbine_reference(fixtures: Path, observer: Path, capture: Path, base
     return meta
 
 
+def verify_melee_reference(fixtures: Path, observer: Path, supplement: Path, capture: Path, base_capture: Path) -> dict:
+    """Bind independent complete World and original gather/contact observations."""
+    meta = json.loads((fixtures / "arena_melee_reference.json").read_text())
+    if not isinstance(meta, dict) or meta.get("schema") != "iroha.arena.melee-reference.v1":
+        raise ValueError("unsupported melee observation metadata")
+    for key, path in {
+        "fixture_sha256": fixtures / "arena_melee_reference.txt",
+        "intermediates_sha256": fixtures / "arena_melee_intermediates.txt",
+        "maps_fixture_sha256": fixtures / "arena_prepare_maps.txt",
+        "observer_source_sha256": observer,
+        "supplement_source_sha256": supplement,
+        "capture_script_sha256": capture,
+        "capture_base_sha256": base_capture,
+    }.items():
+        if meta.get(key) != digest(path):
+            raise ValueError(f"melee observation hash mismatch: {key}")
+    names = [line.split()[0] for line in (fixtures / "arena_melee_reference.txt").read_text().splitlines()]
+    supported = [n for n in names if not n.startswith("reject-")]
+    rejected = [n for n in names if n.startswith("reject-")]
+    if (len(names) != len(set(names)) or meta.get("cases") != len(names)
+            or meta.get("rejected_cases") != rejected or meta.get("supported_cases") != len(supported)):
+        raise ValueError("melee observation inventory mismatch")
+    phases = [line.split() for line in (fixtures / "arena_melee_intermediates.txt").read_text().splitlines()]
+    if (any(len(words) != 130 for words in phases)
+            or [(words[0], int(words[1])) for words in phases] != [(n, t) for n in supported for t in range(2)]):
+        raise ValueError("melee phase inventory mismatch")
+    for words in phases:
+        # Parse every independent field, including inert weapon 255 and both
+        # ordered full-player contact boundaries. Rust compares their values.
+        for value in words[2:]:
+            int(value)
+    original = json.loads((fixtures / "arena_carbine_reference.json").read_text())
+    if meta.get("canonical_sources") != original.get("canonical_sources") or len(meta.get("canonical_sources", {})) != 12:
+        raise ValueError("melee canonical source inventory mismatch")
+    return meta
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New artifact directory; never overwritten")
@@ -106,14 +143,17 @@ def main() -> int:
     reference = verify_reference(fixtures, observer, capture)
     carbine_capture = ROOT / "scripts/capture_arena_carbine_reference.py"
     carbine = verify_carbine_reference(fixtures, observer, carbine_capture, capture)
+    melee_capture = ROOT / "scripts/capture_arena_melee_reference.py"
+    melee_observer = ROOT / "scripts/arena_melee_observer.rs"
+    melee = verify_melee_reference(fixtures, observer, melee_observer, melee_capture, capture)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     files = [Path(__file__).resolve(), SRC / "privacy_engines/transparent_stark.rs"]
-    files += [observer, capture, carbine_capture, SRC / "execution_proofs/mod.rs"]
+    files += [observer, capture, carbine_capture, melee_capture, melee_observer, SRC / "execution_proofs/mod.rs"]
     files += [SRC / f"execution_proofs/{name}.rs" for name in MODULES]
     files += [SRC / "execution_proofs" / name for name in ("arena_prepare_air_tests.rs", "arena_carbine_air.rs", "arena_carbine_air_tests.rs", "arena_carbine_stark_schedule.rs", "arena_carbine_stark_schedule_tests.rs")]
     fixtures = SRC.parent / "tests/fixtures"
-    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json", "arena_carbine_reference.txt", "arena_carbine_reference.json", "arena_staged_hit_reference.json")]
+    files += [fixtures / name for name in ("arena_prepare_maps.txt", "arena_prepare_motion_reference.txt", "arena_prepare_reference.txt", "arena_prepare_reference.json", "arena_carbine_reference.txt", "arena_carbine_reference.json", "arena_melee_reference.txt", "arena_melee_intermediates.txt", "arena_melee_reference.json", "arena_staged_hit_reference.json")]
     hashes = {str(p.relative_to(ROOT)): digest(p) for p in files}
     field = out / "field.rs"
     field.write_text("use zeroize::Zeroize;\npub const GOLDILOCKS_MODULUS_V1:u64=0xffff_ffff_0000_0001;\nconst GOLDILOCKS_EPSILON_V1:u64=0xffff_ffff;\n" + field_body(files[1].read_text()))
@@ -126,17 +166,21 @@ def main() -> int:
     result = {"schema": "iroha.arena.prepare-cpu.v1", "scope": "standalone actual-source CPU constraints, not whole-crate compilation, native proof or Core authority", "source_sha256": hashes, "dependencies_sha256": {str(p): digest(p) for p in external.values()}, "compile_command": command, "native_proof_run": False}
     result["reference_fixture_sha256"] = reference["fixture_sha256"]
     result["carbine_fixture_sha256"] = carbine["fixture_sha256"]
+    result["melee_fixture_sha256"] = melee["fixture_sha256"]
+    result["melee_intermediates_sha256"] = melee["intermediates_sha256"]
     result["python_version"] = platform.python_version()
     started = time.monotonic()
     with (out / "compile.log").open("wb") as log:
-        compiled = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+        # Never signal rustc on an observation timeout. The caller owns resource
+        # monitoring and collects this process to natural exit.
+        compiled = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
     result["compile_exit"] = compiled.returncode
     if compiled.returncode == 0:
         result["binary_sha256"] = digest(out / "test")
         test = [str(out / "test"), "--nocapture", "--test-threads=2"]
         result["test_command"] = test
         with (out / "tests.log").open("wb") as log:
-            completed = subprocess.run(test, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+            completed = subprocess.run(test, stdout=log, stderr=subprocess.STDOUT)
         result["test_exit"] = completed.returncode
     result["elapsed_seconds"] = time.monotonic() - started
     result["sources_unchanged"] = hashes == {str(p.relative_to(ROOT)): digest(p) for p in files}

@@ -5,7 +5,6 @@ use super::super::schedule::{
 };
 use super::*;
 use std::{fs, path::Path, time::Instant};
-const CASE: &str = "map0-both";
 fn private_targets(adapter: &Adapter) -> Vec<(&'static str, usize, usize)> {
     let c = &adapter.compiled;
     let trace = c.witness();
@@ -52,7 +51,7 @@ fn actual_adapter_caps_transcript_and_fixed_columns() {
         max_wire = max_wire.max(wire);
         cases += 1;
     }
-    assert_eq!(cases, 48);
+    assert_eq!(cases, 121);
     let (r, s) = fixture();
     let adapter = Adapter::new(&r, &s).unwrap();
     let bound = adapter.maximum_wire_bytes().unwrap();
@@ -113,9 +112,10 @@ fn unsupported_shapes_refuse_before_native_verification() {
         .filter(|c| c.0.starts_with("reject-"))
     {
         let expected = match name.as_str() {
-            "reject-lethal" => "unsupported player branch or domain",
-            "reject-stance" => "carbine requires class-zero Arc carbine and no stance",
-            "reject-melee" => "melee requests are outside carbine composition",
+            "reject-lethal" | "reject-melee-lethal" => "unsupported player branch or domain",
+            "reject-stance" | "reject-melee-stance" => {
+                "carbine requires class-zero Arc carbine and no stance"
+            }
             "reject-history-cap" => "history capacity exceeded",
             _ => panic!("unclassified refusal {name}"),
         };
@@ -170,8 +170,18 @@ fn require_prover_constraint(path: &Path, adapter: &Adapter, columns: &[Vec<F>])
 #[test]
 #[ignore = "explicit source-reviewed native carbine proof experiment; expensive"]
 fn actual_native_carbine_proof_and_adversarial_cohort() {
+    run_native_cohort("map0-both", "carbine");
+}
+
+#[test]
+#[ignore = "explicit source-reviewed native Katana fallback proof experiment; expensive"]
+fn actual_native_katana_fallback_proof_and_adversarial_cohort() {
+    run_native_cohort("melee-map0-both", "katana");
+}
+
+fn run_native_cohort(case: &str, suite: &str) {
     let directory = std::path::PathBuf::from(format!(
-        "target/qualification/carbine/native-proofs-{}",
+        "target/qualification/{suite}/native-proofs-{}",
         std::process::id()
     ));
     fs::create_dir_all(directory.parent().unwrap()).unwrap();
@@ -186,14 +196,14 @@ fn actual_native_carbine_proof_and_adversarial_cohort() {
         .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
         .collect::<String>();
     fs::write(directory.join("source-files.sha256"), source_manifest).unwrap();
-    let (request, statement) = fixture();
+    let (request, statement) = super::super::tests::named(case);
     let public = public_values(&request, &statement).unwrap();
     fs::write(directory.join("public-input.bin"), &public).unwrap();
     let adapter = Adapter::new(&request, &statement).unwrap();
     let bound = adapter.maximum_wire_bytes().unwrap();
     assert!(bound <= MAX_PROOF_BYTES);
     fs::write(directory.join("layout.txt"), format!(
-        "case={CASE}\nactive_rows={}\ntrace_rows={TRACE_SIZE}\nprograms={}\nbase_columns={}\nprofile_constraints={}\nprofile_fixed={}\nmaximum_wire_bytes={bound}\npublic_input_sha256={:x}\nscope=unregistered_caller_bound_two_tick_carbine_only\n",
+        "case={case}\nactive_rows={}\ntrace_rows={TRACE_SIZE}\nprograms={}\nbase_columns={}\nprofile_constraints={}\nprofile_fixed={}\nmaximum_wire_bytes={bound}\npublic_input_sha256={:x}\nscope=unregistered_caller_bound_two_tick_carbine_and_katana_fallback_only\n",
         adapter.compiled.active_rows, adapter.compiled.pad + 1, adapter.base_width_v1(), adapter.profile_constraint_count_v1(),
         adapter.profile_fixed_width_v1(), Sha256::digest(&public))).unwrap();
     let columns = adapter.columns();
@@ -208,7 +218,7 @@ fn actual_native_carbine_proof_and_adversarial_cohort() {
     }
     let proof = result.unwrap();
     let proving_seconds = start.elapsed().as_secs_f64();
-    fs::write(directory.join("carbine.proof"), &proof).unwrap();
+    fs::write(directory.join(format!("{suite}.proof")), &proof).unwrap();
     let start = Instant::now();
     // Rebuild a distinct verifier adapter from the complete request/statement.
     let verified = verify(&request, &statement, &proof);
@@ -220,11 +230,11 @@ fn actual_native_carbine_proof_and_adversarial_cohort() {
     verified.unwrap();
     let verification_seconds = start.elapsed().as_secs_f64();
     let positive = format!(
-        "case={CASE}\nproof_bytes={}\nproof_sha256={:x}\nproving_seconds={proving_seconds:.6}\nverification_seconds={verification_seconds:.6}\nseparate_native_verification=passed\n",
+        "case={case}\nproof_bytes={}\nproof_sha256={:x}\nproving_seconds={proving_seconds:.6}\nverification_seconds={verification_seconds:.6}\nseparate_native_verification=passed\n",
         proof.len(),
         Sha256::digest(&proof)
     );
-    fs::write(directory.join("carbine.txt"), &positive).unwrap();
+    fs::write(directory.join(format!("{suite}.txt")), &positive).unwrap();
     println!("{positive}");
     for (name, changed_request, changed_statement) in public_mutations(&request, &statement) {
         write_native_error(

@@ -231,7 +231,7 @@ fn all_canonical_carbine_cases_use_actual_adapter_equations_and_four_rays() {
         max_constraints = max_constraints.max(c.constraint_count());
         max_fixed = max_fixed.max(c.fixed_width);
     }
-    assert_eq!((supported, refused), (48, 4));
+    assert_eq!((supported, refused), (121, 5));
     assert!(max_rows < TRACE_SIZE);
     // Include the unchanged managed-note shell, whose actual constants are
     // checked again by the native adapter when the full crate is compiled.
@@ -244,7 +244,16 @@ fn all_canonical_carbine_cases_use_actual_adapter_equations_and_four_rays() {
 }
 #[test]
 fn carry_lifecycle_schedule_ray_claim_and_padding_mutations_reject() {
-    let (r, s) = fixture();
+    for case in ["map0-both", "melee-map0-both"] {
+        carry_lifecycle_schedule_ray_claim_and_padding_mutations_reject_case(case);
+    }
+}
+fn carry_lifecycle_schedule_ray_claim_and_padding_mutations_reject_case(case: &str) {
+    let (r, s) = if case == "map0-both" {
+        fixture()
+    } else {
+        super::super::tests::named(case)
+    };
     let c = Compiled::new(&r, &s).unwrap();
     let trace = c.witness();
     for range in &c.ray_ranges {
@@ -295,7 +304,16 @@ fn carry_lifecycle_schedule_ray_claim_and_padding_mutations_reject() {
 }
 #[test]
 fn transcript_binds_every_request_boundary_claim_and_combat_field() {
-    let (r, s) = fixture();
+    for case in ["map0-both", "melee-map0-both"] {
+        transcript_binds_every_request_boundary_claim_and_combat_field_case(case);
+    }
+}
+fn transcript_binds_every_request_boundary_claim_and_combat_field_case(case: &str) {
+    let (r, s) = if case == "map0-both" {
+        fixture()
+    } else {
+        super::super::tests::named(case)
+    };
     let original = public_values(&r, &s).unwrap();
     for (name, r, s) in public_mutations(&r, &s) {
         let c = Compiled::new(&r, &s).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -426,7 +444,16 @@ fn transcript_binds_every_request_boundary_claim_and_combat_field() {
 
 #[test]
 fn fixed_selector_folding_matches_unfurled_actual_programs_under_mutations() {
-    let (r, s) = fixture();
+    for case in ["map0-both", "melee-map0-both"] {
+        fixed_selector_folding_matches_unfurled_actual_programs_under_mutations_case(case);
+    }
+}
+fn fixed_selector_folding_matches_unfurled_actual_programs_under_mutations_case(case: &str) {
+    let (r, s) = if case == "map0-both" {
+        fixture()
+    } else {
+        super::super::tests::named(case)
+    };
     let c = Compiled::new(&r, &s).unwrap();
     let trace = c.witness();
     let mut seen = vec![false; c.pad + 1];
@@ -469,12 +496,23 @@ fn fixed_selector_folding_matches_unfurled_actual_programs_under_mutations() {
         comparisons += 2;
     }
     assert!(seen[c.pad]);
-    println!("carbine folded/unfurled actual-program mutation comparisons={comparisons}");
+    println!(
+        "carbine/Katana {case} folded/unfurled actual-program mutation comparisons={comparisons}"
+    );
 }
 
 #[test]
 fn fixed_selector_residues_keep_degree_four_off_trace() {
-    let (r, s) = fixture();
+    for case in ["map0-both", "melee-map0-both"] {
+        fixed_selector_residues_keep_degree_four_off_trace_case(case);
+    }
+}
+fn fixed_selector_residues_keep_degree_four_off_trace_case(case: &str) {
+    let (r, s) = if case == "map0-both" {
+        fixture()
+    } else {
+        super::super::tests::named(case)
+    };
     let c = Compiled::new(&r, &s).unwrap();
     let trace = c.witness();
     assert!(c.logical_widths.iter().any(|w| *w > 0));

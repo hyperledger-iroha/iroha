@@ -1,4 +1,4 @@
-//! Test-only complete-boundary two-tick Arc-carbine composition on canonical maps.
+//! Test-only complete-boundary Arc-carbine/Katana-fallback composition on canonical maps.
 //!
 //! TODO: compose remaining weapons/World branches and retained Core authority,
 //! then qualify the separate native research adapter. This relation is not a proof verifier,
@@ -51,6 +51,21 @@ struct CarbineRelation {
     rows: Vec<Row>,
     rays: Vec<RayRelation>,
 }
+
+/// Emitted weapon, not the requested button, owns ray geometry. A refused or
+/// absent attack has weapon 255 and retains the fixed virtual carbine ray used
+/// by the original composition. That ray remains constrained but cannot deal
+/// damage. In particular a stamina/cooldown refusal is never a Katana emission.
+/// In-range forged pairs also receive deterministic virtual geometry, then fail
+/// the gather equations. Keeping them in the arithmetic domain preserves actual
+/// native verification negatives instead of turning them into builder refusals.
+fn ray_profile(gather: [i64; 9]) -> Result<(bool, i64)> {
+    match (gather[7], gather[8]) {
+        (1, 0) => Ok((true, 2300)),
+        (0..=1, 0..=255) => Ok((false, 45000)),
+        _ => Err("emission/weapon field outside bounded domain"),
+    }
+}
 impl RayRelation {
     fn satisfied(&self, trace: &[Vec<F>]) -> bool {
         trace.len() == self.graph.minimum_rows()
@@ -82,12 +97,13 @@ fn ray_snapshot(
     gather: &[[i64; 9]; 2],
     map: &Map,
     attacker: usize,
-) -> ArenaHitSnapshotV1 {
-    ArenaHitSnapshotV1 {
+) -> Result<ArenaHitSnapshotV1> {
+    let (melee, range_mm) = ray_profile(gather[attacker])?;
+    Ok(ArenaHitSnapshotV1 {
         team_mode: false,
-        melee: false,
+        melee,
         allies: false,
-        range_mm: 45000,
+        range_mm,
         yaw: prepared.players[attacker][YAW] as u16,
         pitch: prepared.players[attacker][PITCH] as i16,
         players: (0..2)
@@ -111,31 +127,40 @@ fn ray_snapshot(
             .map(|w| ([w[0], w[1], w[2]], [w[3], w[4], w[5]]))
             .collect(),
         entities: vec![],
-    }
+    })
 }
 
-/// Nonlethal Arc-carbine contact: mark -> directional parry/guard -> health.
-/// No ward, stance, melee stagger, healing, death or allocation is admitted.
+/// Nonlethal carbine or Katana contact: mark -> directional parry/guard -> health.
+/// A parried Katana also saturates the attacker's cooldown by 30 ticks. Both
+/// attacks were already gathered, so this cannot cancel the other pending hit.
+/// No ward, stance/riposte, healing, death or allocation is admitted.
 fn contact(
     before: [[i64; P]; 2],
     attacker: usize,
     emission: i64,
+    weapon: i64,
     hit: ArenaHitOutputV1,
     facing: [i64; 2],
-) -> Result<(Row, [Value; 4])> {
+) -> Result<(Row, [Value; 5])> {
     let mut row = Row::new();
     let victim = 1 - attacker;
     let p = before[victim];
     let fire = row.input(emission, 0, 1)?;
+    let weapon = row.input(weapon, 0, 255)?;
+    let melee = zero(&mut row.air, weapon);
     let kind = row.input(i64::from(hit.kind), 0, 3)?;
     let player_delta = row.air.sub_constant(kind, 3);
     let player = zero(&mut row.air, player_delta);
     let active = row.air.and(fire, player);
     let marked = row.input(p[MARK], 0, 65535)?;
     let unmarked = zero(&mut row.air, marked);
-    let amount = row
+    let base = row
         .air
-        .select(unmarked, Value::constant(22), Value::constant(27));
+        .select(melee, Value::constant(60), Value::constant(22));
+    let marked_amount = row
+        .air
+        .select(melee, Value::constant(75), Value::constant(27));
+    let amount = row.air.select(unmarked, base, marked_amount);
     let fx = row.input(facing[0], -32767, 32767)?;
     let fy = row.input(facing[1], -32767, 32767)?;
     let dx = row.input(before[attacker][X] - p[X], -48000, 48000)?;
@@ -174,7 +199,12 @@ fn contact(
     let refund = row.air.sub_constant(cooldown, 120);
     let refund = row.air.maximum(refund, Value::constant(0));
     let cooldown = row.air.select(parry, refund, cooldown);
-    Ok((row, [health, stamina, cooldown, dealt]))
+    let striker = row.input(before[attacker][ATTACK_CD], 0, 65535)?;
+    let delayed = row.air.add_constant(striker, 30);
+    let delayed = row.air.minimum(delayed, Value::constant(65535));
+    let stagger = row.air.and(parry, melee);
+    let striker = row.air.select(stagger, delayed, striker);
+    Ok((row, [health, stamina, cooldown, dealt, striker]))
 }
 
 fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRelation> {
@@ -187,9 +217,6 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
         {
             return Err("carbine requires class-zero Arc carbine and no stance");
         }
-    }
-    if s.controls.iter().flatten().any(|bytes| bytes[0] & 2 != 0) {
-        return Err("melee requests are outside carbine composition");
     }
     let mut rows = preparation_relation(request, s)?;
     let maps = compiled_maps();
@@ -211,11 +238,6 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
                     GATHER_BOUNDS[i].1,
                 )?;
             }
-            let emitted = row.input(c.gather[slot][7], 0, 1)?;
-            let weapon = row
-                .air
-                .select(emitted, Value::constant(1), Value::constant(255));
-            row.output(weapon, c.gather[slot][8], 0, 255)?;
             rows.push(row);
             for (i, field) in GATHER_FIELDS.into_iter().enumerate() {
                 gathered.players[slot][field] = c.gather[slot][i];
@@ -231,7 +253,7 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
             }
             rays.push(RayRelation {
                 graph: StagedArenaHitAirV1::compile(2, map.walls.len(), 0, slot)?,
-                snapshot: ray_snapshot(prepared, &c.gather, map, slot),
+                snapshot: ray_snapshot(prepared, &c.gather, map, slot)?,
                 expected: h,
             });
         }
@@ -246,6 +268,7 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
                 current,
                 attacker,
                 c.gather[attacker][7],
+                c.gather[attacker][8],
                 c.hits[attacker],
                 [trig[0], trig[1]],
             )?;
@@ -257,11 +280,19 @@ fn relation(request: &Request, statement: &CarbineStatement) -> Result<CarbineRe
                     PLAYER_BOUNDS[field].1,
                 )?;
             }
-            row.output(output[3], c.dealt[attacker], 0, 27)?;
+            row.output(output[3], c.dealt[attacker], 0, 75)?;
+            row.output(
+                output[4],
+                c.contacts[attacker][attacker][ATTACK_CD],
+                0,
+                65535,
+            )?;
             rows.push(row);
             for slot in 0..2 {
                 for field in 0..P {
-                    if slot != victim || ![HP, STA, ABILITY_CD].contains(&field) {
+                    if !(slot == victim && [HP, STA, ABILITY_CD].contains(&field)
+                        || slot == attacker && field == ATTACK_CD)
+                    {
                         eq(
                             &mut rows,
                             current[slot][field],

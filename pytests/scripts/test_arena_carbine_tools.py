@@ -74,5 +74,60 @@ class CarbineProvenanceTests(unittest.TestCase):
             self.verify()
 
 
+class MeleeProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        CarbineProvenanceTests.setUp(self)
+        originals = ROOT / "crates/iroha_core_privacy/tests/fixtures"
+        for name in ("arena_melee_reference.json", "arena_melee_reference.txt", "arena_melee_intermediates.txt"):
+            shutil.copyfile(originals / name, self.fixtures / name)
+        self.melee_capture = self.root / "melee_capture.py"
+        self.supplement = self.root / "supplement.rs"
+        shutil.copyfile(ROOT / "scripts/capture_arena_melee_reference.py", self.melee_capture)
+        shutil.copyfile(ROOT / "scripts/arena_melee_observer.rs", self.supplement)
+
+    def verify(self):
+        return CPU.verify_melee_reference(self.fixtures, self.observer, self.supplement, self.melee_capture, self.base_capture)
+
+    def test_original_world_and_phase_corpus_is_bound(self):
+        meta = self.verify()
+        self.assertEqual((meta["cases"], meta["supported_cases"]), (74, 72))
+        self.assertEqual(len(meta["canonical_sources"]), 12)
+
+    def test_each_source_or_observation_tamper_rejects(self):
+        for path in (self.observer, self.supplement, self.melee_capture, self.base_capture,
+                     self.fixtures / "arena_melee_reference.txt", self.fixtures / "arena_melee_intermediates.txt",
+                     self.fixtures / "arena_prepare_maps.txt"):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                    self.verify()
+                path.write_bytes(original)
+
+    def test_phase_omission_duplication_reordering_or_field_loss_refuses(self):
+        path = self.fixtures / "arena_melee_intermediates.txt"
+        meta_path = self.fixtures / "arena_melee_reference.json"
+        original = path.read_text().splitlines()
+        meta = json.loads(meta_path.read_text())
+        for lines in (original[1:], original + original[:1], original[1:2]+original[:1]+original[2:],
+                      [' '.join(original[0].split()[:-1])] + original[1:]):
+            path.write_text('\n'.join(lines)+'\n')
+            meta["intermediates_sha256"] = CPU.digest(path)
+            meta_path.write_text(json.dumps(meta))
+            with self.assertRaisesRegex(ValueError, "phase inventory"):
+                self.verify()
+
+    def test_unbound_canonical_source_or_invalid_metadata_refuses(self):
+        path = self.fixtures / "arena_melee_reference.json"
+        meta = json.loads(path.read_text())
+        meta["canonical_sources"]["catalog.rs"] = "0" * 64
+        path.write_text(json.dumps(meta))
+        with self.assertRaisesRegex(ValueError, "canonical source inventory"):
+            self.verify()
+        path.write_text('[]')
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            self.verify()
+
+
 if __name__ == "__main__":
     unittest.main()

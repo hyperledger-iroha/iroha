@@ -1,4 +1,4 @@
-//! Unregistered actual-native harness for the bounded two-tick carbine relation.
+//! Unregistered actual-native harness for the bounded two-tick carbine/Katana-fallback relation.
 //!
 //! Request identity, exact controls, incoming state, every supported boundary and
 //! every intermediate claim are public. The verifier rebuilds all fixed operands
@@ -34,7 +34,7 @@ const MAX_COLUMNS: usize = 4096;
 const MAX_CONSTRAINTS: usize = 4096;
 const CONTEXT: TransparentStarkDigestContextV1 =
     TransparentStarkDigestContextV1::execution_v1(b"arena-carbine-research-v1");
-const DESCRIPTOR: &[u8] = b"unregistered-arena-carbine-v1:two-slots:two-nonterminal-ffa-ticks:exact-control-bytes:caller-request-incoming:complete-five-supported-boundaries:ordered-existing-and-appended-history:immutable-canonical-map:public-intermediates:four-complete-ray-microcycles:verifier-fixed-interned-schedule:trace=8192:degree=4:queries=136:lde=8:proof-cap=4194304:class-zero-carbine-nonlethal-contacts:no-core-authority:no-full-world:no-registration";
+const DESCRIPTOR: &[u8] = b"unregistered-arena-carbine-v1:two-slots:two-nonterminal-ffa-ticks:exact-control-bytes:caller-request-incoming:complete-five-supported-boundaries:ordered-existing-and-appended-history:immutable-canonical-map:public-intermediates:four-complete-ray-microcycles:verifier-fixed-interned-schedule:trace=8192:degree=4:queries=136:lde=8:proof-cap=4194304:class-zero-carbine-or-katana-fallback-nonlethal-contacts:nonemission-fixed-virtual-carbine-ray:no-core-authority:no-full-world:no-registration";
 const DOMAINS: AggregateStarkDomainsV1 = AggregateStarkDomainsV1 {
     digest_context: CONTEXT,
     base_leaf: b"arena-carbine-base-leaf-v1",
@@ -103,6 +103,18 @@ fn source_files() -> &'static [(&'static str, &'static [u8])] {
         (
             "arena_carbine_reference.json",
             include_bytes!("../../tests/fixtures/arena_carbine_reference.json"),
+        ),
+        (
+            "arena_melee_reference.txt",
+            include_bytes!("../../tests/fixtures/arena_melee_reference.txt"),
+        ),
+        (
+            "arena_melee_reference.json",
+            include_bytes!("../../tests/fixtures/arena_melee_reference.json"),
+        ),
+        (
+            "arena_melee_intermediates.txt",
+            include_bytes!("../../tests/fixtures/arena_melee_intermediates.txt"),
         ),
         ("arena_attack_air.rs", include_bytes!("arena_attack_air.rs")),
         ("arena_aim_air.rs", include_bytes!("arena_aim_air.rs")),
