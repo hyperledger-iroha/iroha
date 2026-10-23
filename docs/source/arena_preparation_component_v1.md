@@ -1,10 +1,12 @@
 # Arena preparation component V1
 
-`arena_prepare_air` is an **unregistered, test-only CPU relation candidate** for
+`arena_prepare_air` is an **unregistered, test-only relation candidate** for
 exactly two living permanent slots and two consecutive nonterminal FreeForAll
-ticks. It does not generate or verify a native proof, authenticate a Core-selected
-input history, or qualify Arena execution. The registry, funded-session gate and
-frozen N1 bridge are unchanged.
+ticks. Its nested `test-utils` native harness is a source candidate awaiting
+compilation and review before heavy execution. No preparation native proof is
+qualified. It does not authenticate a Core-selected input history or qualify
+Arena execution. The registry, funded-session gate and frozen N1 bridge are
+unchanged.
 
 The relation binds exact eight-byte controls and the complete incoming boundary
 to a separate caller request. It also binds network bytes, session, full epoch,
@@ -87,18 +89,90 @@ capture/provenance guards. This is **standalone source compilation and field
 constraint evaluation**, not a whole-crate Cargo test or proof experiment.
 
 Maximum observed sizes are 1,128 rows per statement and 571 columns / 619
-constraints for one row. These are CPU row statistics, not a composed native
+constraints for one row at signed source `357c722`. These are CPU row statistics, not a composed native
 layout, proof size, proof duration or release performance result. No verification
 cap was raised. Retained earlier failed local attempts include an observer setup
 with invalid initial bond parameters and a test expectation of 22 damage where
 the retained mark correctly made canonical damage 27; final captures preserve
 the canonical behavior.
 
+The same signed `357c722` also compiled in the actual privacy crate with Rust
+1.93.1, `test-utils`, the established privacy test optimization override and one
+build job. Exactly ten preparation tests ran and passed, with 3,042 unrelated
+tests filtered out. The raw collector reported failure because its single-line
+test regex missed two diagnostic-emitting test blocks. That error is retained;
+an independent terminal checker authenticated the ten complete blocks, all three
+zero process exits, source, binary and log hashes. This evidence applies to that
+source, before the native harness and uniform wall-program changes below.
+
+## Native preparation source candidate
+
+`arena_prepare_stark_research` is nested below the test-only relation and also
+requires `test-utils`. It has no exported API or registry entry. The initial
+experiment selects only the captured `map0-class0-motion` case: two players,
+two ticks, actual current map geometry, nontrivial timer/account/global carries,
+movement and landing, no-emission gathering, and ordered history expiry.
+
+The native verifier reconstructs `relation(request, statement)` without witness
+evaluation. Exactly equal arithmetic programs, including every operation,
+constant, bound and equation, share a packed scratch bank. Immutable wall
+extrema become verifier-reconstructed fixed operands so walls share a single
+program; they still come only from the compiled canonical map. Public claims
+cannot choose the wall set or selectors. All row operands and the one-hot
+schedule are verifier-fixed, with zero scratch padding to 8,192 rows.
+
+The transcript length-frames the complete separate request and statement:
+identity, all 32 control bytes, requested incoming state, all five boundaries,
+ordered history and every intermediate claim. Full epoch and monetary values
+retain their original limbs/bytes; they are never reduced modulo Goldilocks.
+The computational source manifest is also bound. This establishes caller-bound
+context only; an alternative valid caller context can have its own proof.
+Neither context is promoted to retained Core authority.
+
+The candidate keeps the existing native profile: degree four, 136 queries,
+eightfold LDE, terminal size 1,024, terminal degree 143, four composition chunks,
+and the four-MiB proof cap. Local 4,096 column and constraint ceilings reject an
+oversized component instead of changing verifier gates. The new layout and
+wire bound are **unmeasured until the actual compiled adapter checks run**.
+
+Five non-ignored Rust tests cover canonical boundary/schedule correspondence,
+layout caps, complete transcript mutations, private trace/order/padding
+equations, and explicit builder refusals. One ignored expensive experiment is
+written to retain:
+
+- One actual proof and a separate verifier invocation rebuilding its adapter.
+- 27 independent public-context mutations reaching the native verifier,
+  including two alternative locally valid contexts, plus corrupt and truncated
+  proof rejection.
+- Eight actual prover `Constraint` results: changed decode, scalar, movement
+  and wall scratch cells; reordered decode/scalar rows; nonzero padding; and
+  freshly generated traces for false preparation/final position boundaries.
+
+Unsupported-domain refusal, native verifier rejection and native prover
+`Constraint` are different evidence classes. The experiment requires the
+specified class, records each result individually, retains an unexpected proof
+if a malicious witness succeeds, and only writes its final passed receipt after
+the complete cohort. Fresh process-specific output goes under
+`target/qualification/preparation/native-proofs-PID`; source manifests, raw
+public inputs, proof bytes, layout and durations are retained. An outer durable
+runner must additionally bind signed source, toolchain, binary, process status
+and logs, as with the previous component experiments.
+
+No new Rust compilation or native experiment has run for this source candidate.
+After review, the existing Cargo build recipe can compile it, and selecting
+`execution_proofs::arena_prepare_air::` runs the ten relation tests plus five
+native adapter CPU checks while leaving the experiment ignored. Explicitly
+selecting `actual_native_movement_proof_and_adversarial_cohort` with `--ignored
+--exact --test-threads=1` is a separate expensive step requiring the fully
+qualified test name. The previously qualified 132,021,808-byte test binary has
+been copied by SHA256 before any future build can overwrite its warm-target
+path. Existing qualification receipts remain immutable.
+
 ## Remaining qualification
 
-Before a proof claim, compile the whole crate and review a verifier-fixed native
-schedule with complete public transcript binding; prove/verify the actual
-transition and run adversarial prover negatives. Then compose emitted attacks,
+Before a preparation proof claim, compile and check the new native candidate,
+review its verifier-fixed schedule and complete public transcript binding, then
+prove/verify the actual transition and run adversarial prover negatives. Then compose emitted attacks,
 ordered hits/damage and all history appends with the complete boundary instead
 of a projection. Ability/entity/projectile, death/respawn, objectives, outcomes
 and economy branches remain outside this component.

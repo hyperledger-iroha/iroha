@@ -7,7 +7,7 @@
 
 use crate::privacy_engines::transparent_stark::GoldilocksFieldV1 as F;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
     Constant(i64),
     Column(usize),
@@ -15,7 +15,7 @@ pub(super) enum Source {
     Next(usize),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Value {
     pub(super) source: Source,
     pub(super) low: i64,
@@ -38,7 +38,7 @@ impl Value {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Operation {
     Input,
     Add(Value, Value),
@@ -52,7 +52,7 @@ enum Operation {
     Remainder(Value, Value),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Constraint {
     Equation(Value, Value),
     Add(Value, Value, Value),
@@ -66,7 +66,7 @@ enum Constraint {
 }
 
 /// A closed arithmetic graph and its exact polynomial constraints.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct IntegerAirV1 {
     operations: Vec<Operation>,
     constraints: Vec<Constraint>,

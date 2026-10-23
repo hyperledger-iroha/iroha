@@ -3,8 +3,9 @@
 //! Controls are exact eight-byte canonical reference inputs. Every supported World
 //! field is public and constrained through preparation, no-emission attack gathering,
 //! and tick completion. Existing ordered damage history is retained/expired exactly.
-//! TODO: compile these checked rows into the native fixed schedule and authenticate
-//! Core-selected controls before claiming a proof or admission. New damage/history,
+//! A test-utils native schedule candidate is kept in the nested research module.
+//! TODO: qualify it and authenticate Core-selected controls before claiming
+//! admitted execution. New damage/history,
 //! abilities, entities, projectiles, respawns, hazards and terminal ticks are rejected.
 
 use super::{
@@ -483,8 +484,10 @@ fn wall_hit(from: [i64; 3], to: [i64; 3], wall: [i64; 6]) -> Result<(Row, Value)
         let low = row.air.minimum(a, b);
         let high = row.air.maximum(a, b);
         let expand = if axis == 2 { 850 } else { 350 };
-        let min = Value::constant(wall[axis] - expand);
-        let max = Value::constant(wall[axis + 3] + expand);
+        // Verifier-selected immutable map geometry is a fixed operand, so all
+        // walls share one arithmetic program without a caller-selected subset.
+        let min = row.input(wall[axis] - expand, -25700, 25700)?;
+        let max = row.input(wall[axis + 3] + expand, -25700, 25700)?;
         let before = row.air.less(high, min);
         let after = row.air.less(max, low);
         let outside = row.air.or(before, after);
@@ -821,3 +824,9 @@ fn relation(request: &Request, statement: &Statement) -> Result<Vec<Row>> {
 #[cfg(test)]
 #[path = "arena_prepare_air_tests.rs"]
 mod tests;
+
+// Native experiments require the actual privacy crate. The standalone CPU
+// checker deliberately compiles without test-utils and cannot invoke a prover.
+#[cfg(feature = "test-utils")]
+#[path = "arena_prepare_stark_research.rs"]
+mod native;

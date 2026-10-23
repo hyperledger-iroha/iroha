@@ -48,7 +48,7 @@ fn claim(before: [i64; P], bytes: [u8; 8], map: &Map) -> PlayerClaim {
     }
 }
 
-fn cases() -> Vec<(String, Request, Statement)> {
+pub(super) fn cases() -> Vec<(String, Request, Statement)> {
     let maps = compiled_maps();
     include_str!("../../tests/fixtures/arena_prepare_reference.txt")
         .lines()
