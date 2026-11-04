@@ -10,7 +10,8 @@ use norito::json::{BoundedJsonError, FastJsonWrite, JsonSerialize, JsonWriteSink
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ACCOUNT_BYTES: usize = 2048;
-const MAX_RESPONSE_BYTES: usize = 8192;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_ACCOUNT_FRAME_BYTES: usize = 4 * 1024;
 const ENDPOINT: &str = "v1/accounts/inspect";
 
 #[derive(crate::json_macros::JsonDeserialize)]
@@ -31,6 +32,8 @@ struct AccountInspectionResponse {
     nonce: String,
     account_id: String,
     canonical_hex: String,
+    // A complete current native frame, distinct from the SCCP HTTP header bytes.
+    account_id_norito_base64: String,
     controller: ControllerProjection,
 }
 
@@ -96,6 +99,15 @@ fn exact_nonce(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Encode the exact account with the same canonical layout as signed payload fields.
+/// The native bounded producer measures before allocating its output frame.
+fn account_archive(account: &AccountId) -> Result<Vec<u8>, Error> {
+    let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    norito::core::to_bytes_bounded(account, MAX_ACCOUNT_FRAME_BYTES).map_err(|_| {
+        invalid("account_id canonical native frame exceeds its bound or cannot be encoded")
+    })
+}
+
 fn inspect(
     expected_network: &iroha_data_model::NetworkId,
     body: &[u8],
@@ -138,6 +150,7 @@ fn inspect(
             let account = address
                 .to_account_id()
                 .map_err(|_| invalid("account_id has an invalid native controller"))?;
+            let account_id_norito_base64 = BASE64_STANDARD.encode(account_archive(&account)?);
             let canonical_hex = address
                 .canonical_hex()
                 .map_err(|_| invalid("account_id cannot be rendered by the native codec"))?;
@@ -160,6 +173,7 @@ fn inspect(
                 nonce: request.nonce,
                 account_id: request.account_id,
                 canonical_hex,
+                account_id_norito_base64,
                 controller,
             })
         },
@@ -301,7 +315,7 @@ mod tests {
             json["controller"]["public_key_hex"].as_str(),
             Some(hex::encode(bytes).as_str())
         );
-        assert_eq!(json.as_object().unwrap().len(), 7);
+        assert_eq!(json.as_object().unwrap().len(), 8);
     }
 
     #[test]
@@ -386,6 +400,8 @@ mod tests {
             assert!(inspect(&network, &norito::json::to_vec(&invalid).unwrap()).is_err());
         }
     }
+
+    include!("account_inspection/archive_tests.rs");
 
     #[tokio::test]
     async fn account_inspection_http_bounds_media_and_keeps_responses_private() {

@@ -650,3 +650,84 @@ fn bounded_preparation_preserves_shortened_session_deadline_and_rejects_extensio
         }
     }
 }
+
+#[test]
+fn exact_one_member_e5_and_preparation_keep_policy_original_and_sole_owner() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let key = KeyPair::from_seed(vec![43; 32], Algorithm::Ed25519);
+    let other = KeyPair::from_seed(vec![44; 32], Algorithm::Ed25519);
+    for apple in [false, true] {
+        let mut request = fixture(apple).request;
+        let direct = request.body.account.clone();
+        request.body.account = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        request.body.challenge.account_digest =
+            kagemusha_wallet_account_digest_v1(&request.body.account).unwrap();
+        request.body.marker = KagemushaWalletMarkerV1::enrollment(
+            &request.body.challenge,
+            request.body.marker.payment_key,
+        )
+        .unwrap();
+        let message = request.body.account_challenge().unwrap();
+        request.account_signature = Signature::try_new(key.private_key(), &message)
+            .unwrap()
+            .payload()
+            .try_into()
+            .unwrap();
+        let original_account = norito::encode_canonical(&request.body.account).unwrap();
+        let original_request = request.encode().unwrap();
+        assert_eq!(RequestV1::decode(&original_request).unwrap(), request);
+        let selected = dispatch(&request);
+        selected.validate().unwrap();
+        let preparation = prepare(&request, 1_000, [7; 32]).unwrap();
+        let value = decode(preparation.original(), 16 * 1024).unwrap();
+        assert_eq!(
+            binary(text(&value, "account_original_base64").unwrap(), 4096).unwrap(),
+            original_account
+        );
+        assert_eq!(
+            digest(&value, "account_owner_public_hex")
+                .unwrap()
+                .as_slice(),
+            key.public_key().to_bytes().1
+        );
+        VerifierRequestV1::from_prepared(request.clone(), &preparation, 601_000).unwrap();
+        assert_eq!(
+            norito::encode_canonical(&selected.account).unwrap(),
+            original_account
+        );
+        // Possessing the same key never permits changing the signed controller identity.
+        let mut changed = request.clone();
+        changed.body.account = direct;
+        assert!(changed.validate().is_err());
+        let mut changed = request.clone();
+        changed.account_signature = Signature::try_new(other.private_key(), &message)
+            .unwrap()
+            .payload()
+            .try_into()
+            .unwrap();
+        assert!(changed.validate().is_err());
+        let mut changed = request;
+        changed.account_signature =
+            Signature::try_new(key.private_key(), b"wrong signature domain")
+                .unwrap()
+                .payload()
+                .try_into()
+                .unwrap();
+        assert!(changed.validate().is_err());
+        let mut changed = selected;
+        changed.account = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key.public_key().clone(), 2).unwrap()],
+            )
+            .unwrap(),
+        );
+        assert!(changed.validate().is_err());
+    }
+}

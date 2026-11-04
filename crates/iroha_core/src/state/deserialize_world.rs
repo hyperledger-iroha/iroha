@@ -8998,6 +8998,12 @@ fn decode_world_fields(
     let game_sessions = take_optional(&mut map, "game_sessions")?.unwrap_or_default();
     let game_partitions: Storage<Hash, iroha_data_model::game_partition::GamePartitionStateV1> =
         take_required(&mut map, "game_partitions")?;
+    let institutional_fee_proposals_v1: Storage<crate::institutional_fee::InstitutionalProposalKeyV1, iroha_data_model::institutional_fee::InstitutionalFeeProposalV1> =
+        take_required(&mut map, "institutional_fee_proposals_v1")?;
+    let institutional_fee_receipts_v1: Storage<crate::institutional_fee::InstitutionalReceiptKeyV1, iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1> =
+        take_required(&mut map, "institutional_fee_receipts_v1")?;
+    let institutional_fee_heads_v1: Storage<AccountId, iroha_data_model::institutional_fee::InstitutionalFeeHeadV1> =
+        take_required(&mut map, "institutional_fee_heads_v1")?;
     let nft_sale_offers = take_optional(&mut map, "nft_sale_offers")?.unwrap_or_default();
     let nft_custody_records = take_optional(&mut map, "nft_custody_records")?.unwrap_or_default();
 
@@ -9091,6 +9097,9 @@ fn decode_world_fields(
         execution_proof_verifications,
         game_sessions,
         game_partitions,
+        institutional_fee_proposals_v1,
+        institutional_fee_receipts_v1,
+        institutional_fee_heads_v1,
         nft_sale_offers,
         nft_custody_records,
         nft_custody_by_nft: Storage::default(),
@@ -9359,6 +9368,12 @@ fn parse_world(
     ivm_seed: &IvmSeed<'_, World>,
 ) -> Result<World, StateRestoreError> {
     let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
+    super::institutional_fee_restore::validate_world(&world).map_err(|message| {
+        StateRestoreError::Serialization(json::Error::InvalidField {
+            field: "world.institutional_fee_proposals_v1/receipts_v1/heads_v1".into(),
+            message,
+        })
+    })?;
     crate::smartcontracts::isi::multisig::validate_persisted_proposals(&world.view(), None)
         .map_err(|error| match error {
             crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {

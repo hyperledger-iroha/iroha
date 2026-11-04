@@ -643,6 +643,20 @@ impl FeeEvidenceWindowProofV1 {
     /// mismatched roots or policy provenance, altered immutable records, invalid
     /// reward evidence, or accounting that does not conserve funds.
     pub fn verify(&self, anchor: &FeeEvidenceTrustAnchorV1) -> Result<(), String> {
+        self.verify_records(anchor)?;
+        verify_conservation_records(
+            self.blocks
+                .iter()
+                .map(|block| block.evidence.records.as_slice()),
+        )
+    }
+
+    // Shared authenticated original checks only. V1 always invokes its unchanged zero-extra-credit
+    // conservation path; V2 supplies additional credits solely after its separate corpus proof.
+    pub(crate) fn verify_records(
+        &self,
+        anchor: &FeeEvidenceTrustAnchorV1,
+    ) -> Result<Vec<Hash>, String> {
         use crate::validation_fee::ValidationFeePolicySnapshotCommitmentV1;
         if self.version != 1 {
             return Err("unsupported native fee accounting window version".into());
@@ -837,11 +851,7 @@ impl FeeEvidenceWindowProofV1 {
                 }
             }
         }
-        verify_conservation_records(
-            self.blocks
-                .iter()
-                .map(|block| block.evidence.records.as_slice()),
-        )
+        Ok(roots)
     }
 }
 fn retain_immutable_payload(
@@ -1079,6 +1089,15 @@ fn verify_conservation_records<'records, Records>(blocks: Records) -> Result<(),
 where
     Records: IntoIterator<Item = &'records [FeeEvidenceRecordV1]>,
 {
+    verify_conservation_with_institutional_credits(blocks.into_iter().map(|records| (records, 0)))
+}
+
+pub(crate) fn verify_conservation_with_institutional_credits<'records, Records>(
+    blocks: Records,
+) -> Result<(), String>
+where
+    Records: IntoIterator<Item = (&'records [FeeEvidenceRecordV1], u128)>,
+{
     use std::collections::BTreeMap;
     let state_of = |records: &[FeeEvidenceRecordV1]| {
         records
@@ -1090,7 +1109,7 @@ where
             .unwrap_or_default()
     };
     let mut blocks = blocks.into_iter();
-    let mut expected = state_of(blocks.next().ok_or("missing opening custody")?);
+    let mut expected = state_of(blocks.next().ok_or("missing opening custody")?.0);
     let opening_allocation_sequence = expected.next_allocation;
     // An arbitrary trusted opening checkpoint authenticates aggregate prior
     // claims and unfinished allocation work. Newly created entitlements below
@@ -1098,7 +1117,11 @@ where
     let mut opening_unattributed = expected.reserved_xor;
     let mut claimable = BTreeMap::<crate::account::AccountId, u128>::new();
     let mut exposure_cursors = BTreeMap::<(u64, crate::account::AccountId), (u64, u64)>::new();
-    for records in blocks {
+    for (records, institutional_credit) in blocks {
+        expected.pending_sbd_total = expected
+            .pending_sbd_total
+            .checked_add(institutional_credit)
+            .ok_or("institutional SBD receipt credit overflow")?;
         // Records are grouped by type below, while native claims precede the
         // scheduled conversion. A valid claim-and-refill block can therefore
         // have a temporary audit sum above u128 even though every live reserve
@@ -1853,5 +1876,53 @@ mod tests {
         let mut money = BTreeMap::new();
         retain_immutable_payload(&records[6], &mut money).unwrap();
         assert!(retain_immutable_payload(&records[6], &mut money).is_err());
+    }
+    #[test]
+    fn v1_conservation_is_exactly_zero_extra_credit_and_v2_requires_exact_new_credit() {
+        let original = conservation_vectors();
+        assert_eq!(
+            verify_conservation_records(original.iter().map(Vec::as_slice)),
+            verify_conservation_with_institutional_credits(
+                original.iter().map(|r| (r.as_slice(), 0))
+            )
+        );
+        let mut corrupt = original.clone();
+        let FeeEvidencePayloadV1::RewardCustody(c) = &mut corrupt[1][2].payload else {
+            unreachable!()
+        };
+        c.state.pending_sbd_total += 1;
+        assert_eq!(
+            verify_conservation_records(corrupt.iter().map(Vec::as_slice)),
+            verify_conservation_with_institutional_credits(
+                corrupt.iter().map(|r| (r.as_slice(), 0))
+            )
+        );
+        let before = ValidationFeeRewardsState {
+            pending_sbd_total: 100,
+            ..Default::default()
+        };
+        let after = ValidationFeeRewardsState {
+            pending_sbd_total: 110,
+            ..before
+        };
+        let blocks = [
+            vec![custody_record(1, before)],
+            vec![custody_record(2, after)],
+        ];
+        assert!(verify_conservation_records(blocks.iter().map(Vec::as_slice)).is_err());
+        verify_conservation_with_institutional_credits([
+            (blocks[0].as_slice(), 999),
+            (blocks[1].as_slice(), 10),
+        ])
+        .unwrap();
+        for wrong in [0, 9, 11] {
+            assert!(
+                verify_conservation_with_institutional_credits([
+                    (blocks[0].as_slice(), 0),
+                    (blocks[1].as_slice(), wrong)
+                ])
+                .is_err()
+            );
+        }
     }
 }

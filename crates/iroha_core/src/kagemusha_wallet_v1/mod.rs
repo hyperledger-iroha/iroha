@@ -10,6 +10,8 @@ use iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLoadReceiptV1;
 use iroha_data_model::{account::AccountId, asset::AssetBalanceScope, kagemusha::*};
 use norito::{Decode, Encode};
 
+mod account_binding;
+pub(crate) use account_binding::account_has_unresolved_wallet;
 pub(crate) mod artifacts;
 mod committed;
 pub(crate) mod custody;
@@ -197,6 +199,8 @@ pub struct Batch {
     asset: Digest,
     /// Wallet index replacement, if any.
     wallet: Option<(Digest, WalletRecord)>,
+    /// Verified activation credential retained with its account/incarnation indexes.
+    credential: Option<CredentialRecord>,
     /// Unique immutable issuance insertion, if any.
     issuance: Option<Issuance>,
     /// Exact-once payout insertion, if any.
@@ -210,6 +214,7 @@ impl Batch {
             scheme,
             asset,
             wallet: None,
+            credential: None,
             issuance: None,
             payout: None,
             transfers: Vec::new(),

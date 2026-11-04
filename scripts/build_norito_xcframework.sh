@@ -1812,8 +1812,8 @@ protocol_abis = re.findall(
     protocol.read_text(encoding="utf-8"),
     re.MULTILINE,
 )
-if header_abis != ["33"]:
-    raise SystemExit("authoritative NoritoBridge public header ABI is not exact 33")
+if header_abis != ["34"]:
+    raise SystemExit("authoritative NoritoBridge public header ABI is not exact 34")
 if bridge_aliases != ["PRIVACY_BRIDGE_ABI_VERSION_V1"]:
     raise SystemExit("NoritoBridge Rust ABI alias is not exact")
 if protocol_abis != header_abis:
@@ -1984,8 +1984,8 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_sorafs_reference_validate_governance_json",
     "connect_norito_sorafs_reference_validate_governance_dag_block_json",
     "connect_norito_sorafs_reference_validate_governance_dag_head_chain_json",
-    "connect_norito_validation_fee_current_policy_proof_request_v1",
-    "connect_norito_validation_fee_current_policy_proof_verify_v1",
+    "connect_norito_validation_fee_current_policy_proof_request_v2",
+    "connect_norito_validation_fee_current_policy_proof_verify_v2",
     "connect_norito_retail_fee_intent_hash_v1",
     "connect_norito_retail_fee_assessment_marker_v1",
     "connect_norito_retail_fee_assessment_decode_v1",
@@ -2021,9 +2021,32 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_kagemusha_wallet_account_original_v1",
     "connect_norito_kagemusha_wallet_account_display_v1",
     "connect_norito_kagemusha_wallet_enrollment_v1",
-    "connect_norito_kagemusha_wallet_enrollment_refusal_v1"
+    "connect_norito_kagemusha_wallet_enrollment_refusal_v1",
+    "connect_norito_acceleration_config_get_v1",
+    "connect_norito_acceleration_config_set_v1",
+    "connect_norito_acceleration_state_get_v1",
+    "connect_norito_account_address_parse",
+    "connect_norito_account_address_render",
+    "connect_norito_admit_fi_assertion_original_v1",
+    "connect_norito_advance_fi_checkpoint_v1",
+    "connect_norito_committed_transaction_candidate_block_hash_v1",
+    "connect_norito_committed_transaction_query_finalize_v1",
+    "connect_norito_committed_transaction_query_payload_hash_v1",
+    "connect_norito_decode_signed_transaction_json",
+    "connect_norito_encode_governance_cast_zk_ballot_signed_transaction",
+    "connect_norito_encode_governance_cast_zk_ballot_signed_transaction_alg",
+    "connect_norito_encode_transfer_instruction_frame_v1",
+    "connect_norito_verify_committed_transaction_inclusion_v1",
+    "connect_norito_verify_exact_successful_committed_transaction_v1",
+    "connect_norito_verify_fi_checkpoint_selection_v1",
+    "connect_norito_verify_fi_context_assertion_v1",
+    "connect_norito_verify_fi_context_continuation_v1",
+    "connect_norito_canonical_request_witness_prepare_v1",
+    "connect_norito_canonical_request_witness_finalize_v1"
   ],
   "forbidden_symbols": [
+    "connect_norito_validation_fee_current_policy_proof_request_v1",
+    "connect_norito_validation_fee_current_policy_proof_verify_v1",
     "connect_norito_kagemusha_v1_payment_request_validate",
     "connect_norito_kagemusha_v1_payment_validate",
     "connect_norito_kagemusha_v1_acknowledgement_validate",
@@ -2189,8 +2212,8 @@ for root, directories, files in os.walk(xcframework, followlinks=False):
 
 with manifest_path.open("r", encoding="utf-8") as handle:
     manifest = json.load(handle, object_pairs_hook=object_without_duplicates)
-if manifest.get("native_bridge_abi_version") != 33:
-    raise SystemExit("staged NoritoBridge manifest does not bind exact ABI 33")
+if manifest.get("native_bridge_abi_version") != 34:
+    raise SystemExit("staged NoritoBridge manifest does not bind exact ABI 34")
 hashes = manifest.get("hashes")
 if not isinstance(hashes, dict) or set(hashes) != set(expected_slices):
     raise SystemExit("staged NoritoBridge manifest has a non-canonical slice inventory")

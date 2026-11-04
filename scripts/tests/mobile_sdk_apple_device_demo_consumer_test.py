@@ -34,7 +34,7 @@ def artifact(tmp_path, monkeypatch):
         "schema": "iroha.norito-bridge-device-demo-artifact.v1",
         "artifact_scope": "physical-device-demo", "purpose": "physical-ios-debug",
         "source_root": str(ROOT), "source_commit": "a" * 40,
-        "target_triple": "aarch64-apple-ios", "native_bridge_abi_version": 33,
+        "target_triple": "aarch64-apple-ios", "native_bridge_abi_version": 34,
         "hashes": {"ios-arm64": hashlib.sha256(archive.read_bytes()).hexdigest()},
         "evidence": {name: hashlib.sha256((evidence / name).read_bytes()).hexdigest() for name in names},
     }
@@ -51,11 +51,11 @@ def test_prepare_retains_original_and_observes_current_separately(artifact):
     assert record["artifact_source_commit"] == "a" * 40
     assert record["current_source_commit"] == "b" * 40
     assert record["source_head_drifted"] is True
-    assert record["native_bridge_abi_version"] == 33
+    assert record["native_bridge_abi_version"] == 34
     assert (artifact / "NoritoBridge.xcframework/NoritoBridge.artifacts.json").read_bytes() == original
 
 
-@pytest.mark.parametrize("version", (31, 32, 34, "33", 33.0, True))
+@pytest.mark.parametrize("version", (31, 32, 33, 35, "34", 34.0, True))
 @pytest.mark.parametrize("allow_drift", (False, True))
 def test_prepare_requires_exact_current_abi_even_with_source_head_drift(
         artifact, monkeypatch, version, allow_drift):

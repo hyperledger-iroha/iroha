@@ -1451,6 +1451,8 @@ fn tool_registry_keeps_signed_ledger_original_carriers_outside_mcp() {
     for route in [
         route_catalog::core::RESOURCE_NAMES_STATE,
         route_catalog::core::AUTHORITY_ORIGINALS,
+        route_catalog::runtime_governance::VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_QUERY,
+        route_catalog::runtime_governance::VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_RESOLVE,
     ] {
         assert!(
             !route.projections().mcp(),

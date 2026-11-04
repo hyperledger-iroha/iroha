@@ -240,7 +240,7 @@ async function fetchTestManifest() {
 
 function fakeNative(payload = manifestPayload(), overrides = {}) {
   return {
-    connectNoritoBridgeAbiVersion: () => 33,
+    connectNoritoBridgeAbiVersion: () => 34,
     privacyCompiledProfileCatalogV1: () => Uint8Array.from(CATALOG),
     privacyValidateCompiledProfileCatalogV1: (bytes) =>
       sameBytes(bytes, CATALOG) ? 0 : 8,
@@ -1047,14 +1047,14 @@ test("selected native admission never requires an unrelated local catalog lookup
   });
 });
 
-test("privacy admission rejects retired32 and future34 before any catalog call", async () => {
-  for (const version of [32, 34]) {
+test("privacy admission rejects retired 33 and future 35 before any catalog call", async () => {
+  for (const version of [33, 35]) {
     let catalogCalls = 0;
     await withNative(fakeNative(manifestPayload(), {
       connectNoritoBridgeAbiVersion: () => version,
       privacyCompiledProfileCatalogV1() { catalogCalls += 1; return CATALOG; },
     }), () => {
-      assert.throws(() => decodePrivacyExact12CapabilityManifestV1(ARCHIVE), /requires exact ABI33/u);
+      assert.throws(() => decodePrivacyExact12CapabilityManifestV1(ARCHIVE), /requires exact ABI34/u);
       assert.equal(catalogCalls, 0);
     });
   }

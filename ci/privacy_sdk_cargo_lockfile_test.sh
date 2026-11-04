@@ -710,13 +710,13 @@ DIRECT_PYTHON_POLICY="$(
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME}" \
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE}" \
     "${DIRECT_PYTHON_POLICY_PATH}" \
-    "1.14.1"
+    "1.15.0"
 )"
 expect_wrapper_rejection \
   "Python-build policy marker is not exactly authenticated" \
   env \
   IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON="${DIRECT_PYTHON_POLICY_PATH}" \
-  IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION=1.14.1 \
+  IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION=1.15.0 \
   IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="${DIRECT_PYTHON_POLICY}-near-miss" \
   PYO3_PYTHON="${DIRECT_PYTHON_POLICY_PATH}" \
   IROHA_PYTHON_SKIP_RUNTIME_LINK=1 \
@@ -1921,7 +1921,7 @@ prepare_python_guard_root() {
   install -m 600 "${SOURCE_ROOT}/.cargo/config.toml" "${root}/.cargo/config.toml"
   write_test_rust_toolchain "${root}"
   printf '%s\n' "sealed checkout native extension fixture" >"${root}/python/iroha_python/src/iroha_python/_crypto.abi3.so"
-  for relative in scripts/check_privacy_python_witness_boundary.py python/iroha_python/iroha_python_rs/src/lib.rs python/iroha_python/iroha_python_rs/src/privacy_wallet_worker.rs python/iroha_python/src/iroha_python/tx.py python/iroha_python/src/iroha_python/privacy_wallet_worker.py python/iroha_python/src/iroha_python/crypto.py python/iroha_python/src/iroha_python/__init__.py; do
+  for relative in scripts/check_privacy_python_witness_boundary.py scripts/zk_rust_lexical_index.py python/iroha_python/iroha_python_rs/src/privacy_x509_transaction.rs python/iroha_python/iroha_python_rs/src/privacy_native_actions.rs python/iroha_python/iroha_python_rs/src/lib.rs python/iroha_python/iroha_python_rs/src/privacy_wallet_worker.rs python/iroha_python/src/iroha_python/tx.py python/iroha_python/src/iroha_python/privacy_wallet_worker.py python/iroha_python/src/iroha_python/crypto.py python/iroha_python/src/iroha_python/__init__.py; do
     mkdir -p "${root}/$(dirname "${relative}")"
     cp "${SOURCE_ROOT}/${relative}" "${root}/${relative}"
   done
@@ -2114,7 +2114,7 @@ printf '%s\n' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
   '  case "${3:-}" in *"version(\"maturin\")"*) python_invocation_kind=probe:maturin-version ;; *) python_invocation_kind=probe:python-version ;; esac' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then python_invocation_kind=probe:python-version-output' \
-  'elif [[ "${1:-}" == "-I" && "${2:-}" == "-S" && "${3:-}" == */check_native_sdk_artifact.py ]]; then python_invocation_kind=abi33-checker' \
+  'elif [[ "${1:-}" == "-I" && "${2:-}" == "-S" && "${3:-}" == */check_native_sdk_artifact.py ]]; then python_invocation_kind=abi34-checker' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == */verify_privacy_python_wheel.py ]]; then python_invocation_kind=verifier' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == */python_native_source_delivery.py ]]; then python_invocation_kind=source-pin' \
   'elif [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-m" ]]; then python_invocation_kind="module:${4:-}"' \
@@ -2126,7 +2126,7 @@ printf '%s\n' \
   'if [[ "${1:-}" == "-c" ]]; then echo "3.12"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then echo "Python 3.12.0"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
-  '  case "${3:-}" in *"version(\"maturin\")"*) echo "1.14.1" ;; *) echo "3.12" ;; esac' \
+  '  case "${3:-}" in *"version(\"maturin\")"*) echo "1.15.0" ;; *) echo "3.12" ;; esac' \
   '  exit 0' \
   'fi' \
   '# BEGIN explicitly inert source-pin dispatch control.' \
@@ -2176,11 +2176,11 @@ printf '%s\n' \
   '  manifest=""' \
   '  previous=""' \
   '  for argument in "$@"; do if [[ "${previous}" == "--manifest" ]]; then manifest="${argument}"; fi; previous="${argument}"; done' \
-  '  [[ -n "${manifest}" ]] || { echo "ABI33 checker did not receive a manifest" >&2; exit 121; }' \
+  '  [[ -n "${manifest}" ]] || { echo "ABI34 checker did not receive a manifest" >&2; exit 121; }' \
   '  case "${action}" in' \
   '    record) printf "%s\n" "{\"fake\":true}" >"${manifest}" ;;' \
-  '    verify) [[ -f "${manifest}" ]] || { echo "ABI33 manifest is unavailable" >&2; exit 122; } ;;' \
-  '    *) echo "unexpected ABI33 checker action" >&2; exit 123 ;;' \
+  '    verify) [[ -f "${manifest}" ]] || { echo "ABI34 manifest is unavailable" >&2; exit 122; } ;;' \
+  '    *) echo "unexpected ABI34 checker action" >&2; exit 123 ;;' \
   '  esac' \
   '  exit 0' \
   'fi' \
@@ -2262,12 +2262,16 @@ printf '%s\n' \
   '    rustc_manifest="${native_manifest}"' \
   '    rustc_profile="release"' \
   '    rustc_message_format="json-render-diagnostics"' \
+  '    rustc_arguments=(-C strip=none)' \
   '    case "${FAKE_MATURIN_ARG_NEAR_MISS:-}" in' \
   '      "") ;;' \
   '      metadata-manifest) metadata_manifest="${metadata_manifest}x" ;;' \
   '      rustc-manifest) rustc_manifest="${rustc_manifest}x" ;;' \
   '      rustc-profile) rustc_profile="debug" ;;' \
   '      rustc-message) rustc_message_format="short" ;;' \
+  '      rustc-strip-missing) rustc_arguments=() ;;' \
+  '      rustc-strip-changed) rustc_arguments=(-C strip=symbols) ;;' \
+  '      rustc-strip-extra) rustc_arguments+=(-C opt-level=0) ;;' \
   '      *) exit 120 ;;' \
   '    esac' \
   '    metadata_environment_command=(env)' \
@@ -2321,10 +2325,10 @@ printf '%s\n' \
   '      [[ "${omit_policy}" == "CARGO_ENCODED_RUSTFLAGS" ]] || rustc_environment+=("CARGO_ENCODED_RUSTFLAGS=${encoded_rustflags}")' \
   '      [[ "${omit_policy}" == "MACOSX_DEPLOYMENT_TARGET" ]] || rustc_environment+=("MACOSX_DEPLOYMENT_TARGET=${macosx_deployment_target}")' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib -- -C "${rustc_link_arg}"' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib -- ${rustc_arguments[@]+"${rustc_arguments[@]}"} -C "${rustc_link_arg}"' \
   '    elif [[ "${FAKE_MATURIN_SKIP_RUSTC:-0}" != "1" ]]; then' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib -- ${rustc_arguments[@]+"${rustc_arguments[@]}"}' \
   '    fi' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" == "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
@@ -3843,6 +3847,8 @@ expected_arguments = (
         "--lib",
         "--",
         "-C",
+        "strip=none",
+        "-C",
         "link-args=-Wl,-install_name,@rpath/iroha_native._crypto.abi3.so",
     ],
 )
@@ -3933,10 +3939,10 @@ expected_kinds = [
     "verifier",
     "module:pip",
     "verifier",
-    "abi33-checker",
-    "abi33-checker",
+    "abi34-checker",
+    "abi34-checker",
     "module:pytest",
-    "abi33-checker",
+    "abi34-checker",
 ]
 if [group["kind"] for group in groups] != expected_kinds:
     raise SystemExit(
@@ -4122,9 +4128,9 @@ record = arguments(10)
 first_verify = arguments(11)
 final_verify = arguments(13)
 if record[:4] != ["-I", "-S", str(checker), "record"]:
-    raise SystemExit(f"ABI33 record transcript drifted: {record!r}")
+    raise SystemExit(f"ABI34 record transcript drifted: {record!r}")
 if "--manifest" not in record or "--artifact" not in record:
-    raise SystemExit("ABI33 record omitted its manifest or artifact binding")
+    raise SystemExit("ABI34 record omitted its manifest or artifact binding")
 manifest = record[record.index("--manifest") + 1]
 artifact = record[record.index("--artifact") + 1]
 expected_verify = [
@@ -4142,7 +4148,7 @@ expected_verify = [
     str(venv / "bin/python"),
 ]
 if first_verify != expected_verify or final_verify != expected_verify:
-    raise SystemExit("ABI33 verification transcript drifted")
+    raise SystemExit("ABI34 verification transcript drifted")
 
 if arguments(12) != [
     "-I",
@@ -4256,7 +4262,7 @@ run_maturin_policy_negative_control() {
     rustc-link-arg)
       variable_name="FAKE_MATURIN_RUSTC_LINK_ARG_NEAR_MISS"
       variable_value="1"
-      expected_failure="Maturin Cargo arguments do not match pinned 1.14.1"
+      expected_failure="Maturin Cargo arguments do not match pinned 1.15.0"
       ;;
     python-sys)
       variable_name="FAKE_MATURIN_PYTHON_SYS_NEAR_MISS"
@@ -4344,13 +4350,14 @@ for maturin_policy_negative in \
   run_maturin_policy_negative_control "${maturin_policy_negative}"
 done
 for maturin_argument_near_miss in \
-  metadata-manifest rustc-manifest rustc-profile rustc-message; do
+  metadata-manifest rustc-manifest rustc-profile rustc-message \
+  rustc-strip-missing rustc-strip-changed rustc-strip-extra; do
   case "${maturin_argument_near_miss}" in
     metadata-manifest) expected_maturin_argument_delta=0 ;;
     *) expected_maturin_argument_delta=1 ;;
   esac
   expect_integration_failure_delta \
-    "Maturin Cargo arguments do not match pinned 1.14.1" \
+    "Maturin Cargo arguments do not match pinned 1.15.0" \
     "${expected_maturin_argument_delta}" 0 \
     run_python_guard_for_root "${INTEGRATION_ROOT}" \
     env \
@@ -4725,7 +4732,7 @@ grep -Fq 'Maturin metadata must select the authenticated Cargo wrapper' \
 grep -Fq 'Maturin rustc must not inherit the Cargo selector environment' \
   "${WRAPPER_PATH}"
 grep -Fq 'assert_authenticated_maturin_arguments' "${WRAPPER_PATH}"
-grep -Fq 'Maturin Cargo arguments do not match pinned 1.14.1' "${WRAPPER_PATH}"
+grep -Fq 'Maturin Cargo arguments do not match pinned 1.15.0' "${WRAPPER_PATH}"
 grep -Fq 'IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY' "${WRAPPER_PATH}"
 grep -Fq 'native Cargo invocation rejected an unauthenticated Python-build surface' \
   "${WRAPPER_PATH}"

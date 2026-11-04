@@ -8,8 +8,15 @@ use super::*;
 pub struct ParsedProgramHeader<'a> {
     bytes: &'a [u8],
     metadata: ProgramMetadata,
+    host_profile: crate::HostProfileV1,
 }
 impl<'a> ParsedProgramHeader<'a> {
+    /// Immutable profile admitted from the original fixed header's exact ABI hash.
+    #[must_use]
+    pub fn host_profile(&self) -> crate::HostProfileV1 {
+        self.host_profile
+    }
+
     /// Whether the next section starts with the sole canonical CNTR marker.
     /// A true value does not establish canonical payload or contract validity.
     #[must_use]
@@ -22,7 +29,7 @@ impl<'a> ParsedProgramHeader<'a> {
     /// All section, codec-limit and malformed-input checks retain their canonical ordering.
     /// This consumes the borrowed header; it accepts no replacement bytes or offsets.
     pub fn parse_sections(self) -> Result<ParsedProgramMetadata, VMError> {
-        super::parse_program_sections(self.bytes, self.metadata)
+        super::parse_program_sections(self.bytes, self.metadata, self.host_profile)
     }
 }
 
@@ -81,12 +88,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<ParsedProgramHeader<'_>, VMError> {
         });
     }
     let expected = crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1);
-    if abi_hash != expected {
-        return Err(VMError::ArtifactAbiHashMismatch {
+    let host_profile =
+        crate::HostProfileV1::from_abi_hash(&abi_hash).ok_or(VMError::ArtifactAbiHashMismatch {
             expected,
             actual: abi_hash,
-        });
-    }
+        })?;
     let image_len = bytes
         .len()
         .checked_sub(HEADER_SIZE)
@@ -96,6 +102,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<ParsedProgramHeader<'_>, VMError> {
     }
     Ok(ParsedProgramHeader {
         bytes,
+        host_profile,
         metadata: ProgramMetadata {
             version_major,
             version_minor,

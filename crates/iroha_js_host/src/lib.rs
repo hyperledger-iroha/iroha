@@ -302,13 +302,13 @@ fn validation_fee_checkpoint(
 }
 
 /// Encode the canonical Norito request derived from one independently selected full checkpoint.
-#[napi(js_name = "validationFeeCurrentPolicyProofRequestV1")]
-pub fn validation_fee_current_policy_proof_request_v1(
+#[napi(js_name = "validationFeeCurrentPolicyProofRequestV2")]
+pub fn validation_fee_current_policy_proof_request_v2(
     trusted_checkpoint_norito: Uint8Array,
 ) -> napi::Result<Buffer> {
     let checkpoint = validation_fee_checkpoint(trusted_checkpoint_norito.as_ref())?;
-    let request = iroha::client::ValidationFeeCurrentPolicyProofRequestV1 {
-        version: iroha::client::VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    let request = iroha::client::ValidationFeeCurrentPolicyProofRequestV2 {
+        version: iroha::client::VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
         trusted_checkpoint_height: checkpoint.height(),
     };
     norito::encode_canonical(&request)
@@ -323,9 +323,9 @@ pub fn validation_fee_current_policy_proof_request_v1(
 
 /// Locally verified policy and exact native checkpoint promoted by that same verification.
 #[napi(object)]
-pub struct ValidationFeeVerifiedPageV1 {
-    /// Policy projection rendered with the caller's required account network prefix.
-    pub projection_json: String,
+pub struct ValidationFeeVerifiedPageV2 {
+    /// Verified page JSON with object/null projection and independent checkpoint coordinates.
+    pub page_json: String,
     /// Complete canonical checkpoint for durable retention and the next proof-page request.
     pub promoted_checkpoint_norito: Buffer,
 }
@@ -333,14 +333,14 @@ pub struct ValidationFeeVerifiedPageV1 {
 /// Locally verify one validation-fee proof page under immutable deployment bindings.
 /// The full checkpoint must be independently selected; the response cannot choose its own root.
 /// Account projections use the caller's required network prefix for this operation.
-#[napi(js_name = "validationFeeVerifyCurrentPolicyProofV1")]
-pub fn validation_fee_verify_current_policy_proof_v1(
+#[napi(js_name = "validationFeeVerifyCurrentPolicyProofV2")]
+pub fn validation_fee_verify_current_policy_proof_v2(
     proof_norito: Uint8Array,
     network_id: Uint8Array,
     policy_chain_genesis_hash: Uint8Array,
     trusted_checkpoint_norito: Uint8Array,
     network_prefix: f64,
-) -> napi::Result<ValidationFeeVerifiedPageV1> {
+) -> napi::Result<ValidationFeeVerifiedPageV2> {
     const MAX_PROOF_BYTES: usize = iroha::client::VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES;
     let prefix = iroha_js_codec::checked_network_prefix(network_prefix).map_err(codec_to_napi)?;
     let _chain_guard = ChainDiscriminantGuard::enter(prefix);
@@ -356,7 +356,7 @@ pub fn validation_fee_verify_current_policy_proof_v1(
     let policy_chain_genesis_hash =
         validation_fee_iroha_hash(&policy_chain_genesis_hash, "policyChainGenesisHash")?;
     let checkpoint = validation_fee_checkpoint(trusted_checkpoint_norito.as_ref())?;
-    let proof: iroha::client::ValidationFeeCurrentPolicyProofV1 =
+    let proof: iroha::client::ValidationFeeCurrentPolicyProofV2 =
         norito::decode_canonical_with_limits(
             proof_norito.as_ref(),
             norito::canonical_decode_limits(proof_norito.len()),
@@ -370,8 +370,11 @@ pub fn validation_fee_verify_current_policy_proof_v1(
     let (projection, promoted) = proof
         .verify_with_immutable_binding(network_id, policy_chain_genesis_hash, &checkpoint)
         .map_err(napi::Error::from_reason)?;
-    Ok(ValidationFeeVerifiedPageV1 {
-        projection_json: json::to_json(&projection).map_err(norito_to_napi)?,
+    Ok(ValidationFeeVerifiedPageV2 {
+        page_json: iroha_torii_shared::validation_fee_api::verified_policy_page_json_v2(
+            &projection,
+        )
+        .map_err(napi::Error::from_reason)?,
         promoted_checkpoint_norito: promoted
             .encode_canonical()
             .map(Buffer::from)

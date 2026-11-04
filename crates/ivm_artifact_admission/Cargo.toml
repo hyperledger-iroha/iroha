@@ -30,6 +30,7 @@ kotodama_surface = { path = "../kotodama_surface" }
 norito = { path = "../norito", default-features = false, features = ["node-codec"] }
 
 [dev-dependencies]
+hex = { workspace = true }
 kotodama_lang = { path = "../kotodama_lang" }
 base64 = { workspace = true, features = ["alloc"] }
 tempfile = { workspace = true }

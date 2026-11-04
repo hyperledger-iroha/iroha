@@ -2,6 +2,7 @@ import { requireMultisigId } from "./multisigIdentifiers.js";
 import { Buffer } from "buffer";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { networkIdBytes } from "./networkId.js";
+import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 
 const requests = new WeakMap();
 const preparations = new WeakMap();
@@ -12,7 +13,7 @@ const prepareKeys = ["stage", "admissionId", "path", "requestBytesSha256", "prep
 const signedKeys = ["stage", "admissionId", "path", "submitBytesBase64", "submitBytesSha256", "signedTransactionBytesBase64", "transactionHashHex", "expiresAtMs"];
 const finalityKeys = ["stage", "admissionId", "participationCommitted", "businessExecuted", "cancellationCommitted", "subjectCanceled", "transactionHashHex", "executedTransactionHashHex", "blockHeight", "blockHash"];
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const maximumBytes = 16 * 1024 * 1024;
 
 function record(value, keys, label) {
@@ -21,7 +22,7 @@ function record(value, keys, label) {
     throw new TypeError(`${label} must be a plain record`);
   }
   const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (Reflect.ownKeys(value).some(key => typeof key !== "string" || !("value" in descriptors[key])) ||
+  if (Reflect.ownKeys(value).some(key => typeof key !== "string" || (!descriptors[key].enumerable || !("value" in descriptors[key]))) ||
       (keys && (Reflect.ownKeys(value).length !== keys.length || keys.some(key => !descriptors[key])))) {
     throw new TypeError(`${label} has unexpected fields or accessors`);
   }
@@ -55,25 +56,63 @@ function decimal(value, label) {
   return value;
 }
 
-function safeJson(value, depth = 0) {
-  if (depth > 32) throw new TypeError("native transport JSON exceeds nesting bound");
-  if (value === null || typeof value === "boolean") return value;
+// Native JSON integers remain numeric tokens, including u64 beyond JS precision.
+// Snapshot descriptors before awaiting transport; never invoke getters or toJSON.
+function safeJson(value, depth = 0, state = { nodes: 0, bytes: maximumBytes, ancestors: new Set() }) {
+  if (depth > 32 || ++state.nodes > 16384) throw new TypeError("native transport JSON exceeds structural bound");
+  const spend = count => { state.bytes -= count; if (state.bytes < 0) throw new TypeError("native transport JSON exceeds byte bound"); };
+  if (value === null || typeof value === "boolean") { spend(value === null ? 4 : value ? 4 : 5); return value; }
   if (typeof value === "string") {
-    if (encoder.encode(value).length > maximumBytes || /[\p{Cs}]/u.test(value)) throw new TypeError("invalid transport string");
+    if (/[\p{Cs}]/u.test(value)) throw new TypeError("invalid transport string");
+    spend(encoder.encode(JSON.stringify(value)).length);
     return value;
   }
   if (typeof value === "number") {
     if (!Number.isSafeInteger(value) || Object.is(value, -0)) throw new TypeError("native transport JSON numbers must be safe integers");
-    return value;
+    spend(String(value).length); return value;
   }
-  if (Array.isArray(value)) return Object.freeze(value.map(entry => safeJson(entry, depth + 1)));
-  record(value, null, "native transport JSON");
-  const result = Object.create(null);
-  for (const key of Object.keys(value).sort()) result[key] = safeJson(value[key], depth + 1);
-  return Object.freeze(result);
+  if (typeof value === "bigint") {
+    if (value < -(1n << 63n) || value > (1n << 64n) - 1n) throw new TypeError("native transport JSON integer exceeds i64/u64 bounds");
+    spend(String(value).length); return value;
+  }
+  if (!value || typeof value !== "object" || state.ancestors.has(value)) throw new TypeError("native transport JSON must be acyclic plain data");
+  const array = Array.isArray(value);
+  if (array && (Object.getPrototypeOf(value) !== Array.prototype || value.length > 16384 - state.nodes)) throw new TypeError("native transport array exceeds plain-data bound");
+  if (!array) record(value, null, "native transport JSON");
+  const keys = Reflect.ownKeys(value);
+  if (array && keys.length !== value.length + 1) throw new TypeError("native transport arrays must be dense without extra properties");
+  state.ancestors.add(value);
+  try {
+    spend(2 + Math.max(0, (array ? value.length : keys.length) - 1));
+    if (array) {
+      const result = [];
+      for (let index = 0; index < value.length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!descriptor?.enumerable || !("value" in descriptor)) throw new TypeError("native transport arrays require enumerable data elements");
+        result.push(safeJson(descriptor.value, depth + 1, state));
+      }
+      return Object.freeze(result);
+    }
+    const result = Object.create(null);
+    for (const key of keys.sort(unicodeOrder)) {
+      if (/[\p{Cs}]/u.test(key)) throw new TypeError("invalid transport key");
+      spend(encoder.encode(JSON.stringify(key)).length + 1);
+      result[key] = safeJson(Object.getOwnPropertyDescriptor(value, key).value, depth + 1, state);
+    }
+    return Object.freeze(result);
+  } finally { state.ancestors.delete(value); }
 }
 
-function canonical(value) { return JSON.stringify(safeJson(value)); }
+function unicodeOrder(a, b) { return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")); }
+function canonical(value) {
+  const encode = item => {
+    if (typeof item === "bigint") return item.toString();
+    if (Array.isArray(item)) return `[${item.map(encode).join(",")}]`;
+    if (item !== null && typeof item === "object") return `{${Object.keys(item).sort(unicodeOrder).map(key => `${JSON.stringify(key)}:${encode(item[key])}`).join(",")}}`;
+    return JSON.stringify(item);
+  };
+  return encode(safeJson(value));
+}
 function digest(bytes) { return Buffer.from(sha256(bytes)).toString("hex"); }
 function b64(bytes) { return Buffer.from(bytes).toString("base64"); }
 function bytes(value, label, maximum = maximumBytes) {
@@ -150,7 +189,7 @@ export async function requestNativeMultisigViaTransport(input, transport, contra
     actionId: state.actionId, context: state.context, intent: state.intent }), requestKeys, "native multisig request result");
   if (result.stage !== "request" || result.path !== state.path) throw new TypeError("native request stage/path mismatch");
   const requestBytes = boundBytes(result.requestBytesBase64, result.requestBytesSha256, "request bytes");
-  const requestBody = safeJson(JSON.parse(decoder.decode(requestBytes)));
+  const requestBody = safeJson(record(parseStrictLosslessIntegerJson(decoder.decode(requestBytes), "native request original"), null, "native request original"));
   if (canonical(requestBody) !== decoder.decode(requestBytes)) throw new TypeError("native request original is not canonical JSON");
   requireMultisigId(result.proposalId, "proposalId");
   hex(result.instructionsHash, "instructionsHash");
@@ -195,8 +234,7 @@ export async function inspectNativeMultisigSignedViaTransport(prepared, input) {
   record(input, ["requestId", "nonce", "signature"], "native signed input");
   if (!(input.signature instanceof Uint8Array) || input.signature.length !== 64) throw new TypeError("signature must contain 64 bytes");
   unexpired(prepared.expiresAtMs);
-  const creationTime = Number(prepared.creationTimeMs);
-  if (!Number.isSafeInteger(creationTime)) throw new TypeError("native creation time cannot be represented exactly in JSON");
+  const creationTime = BigInt(prepared.creationTimeMs);
   const signedBody = canonical({ ...state.requestBody, creation_time_ms: creationTime, fee_payment: prepared.feePayment,
     public_key_hex: state.context.actorPublicKeyHex, signature_b64: b64(input.signature) });
   const signedBytes = encoder.encode(signedBody);

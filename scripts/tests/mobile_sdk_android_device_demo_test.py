@@ -86,7 +86,7 @@ class DeviceDemoHeadDriftTests(unittest.TestCase):
         self.receipt = {
             'schema': MODULE.SCHEMA, 'artifact_scope': 'physical-device-demo',
             'status': 'qualified-arm64-device-demo', 'abi': MODULE.ABI,
-            'target': MODULE.TARGET, 'native_bridge_abi_version': 33,
+            'target': MODULE.TARGET, 'native_bridge_abi_version': 34,
             'native_signer_contract_revision': 7, 'source_root': str(self.root),
             'source_commit': ORIGINAL_COMMIT, 'source_fingerprint_sha256': 'c' * 64,
             'producer_artifact_root': str(self.producer),
@@ -137,7 +137,7 @@ class DeviceDemoHeadDriftTests(unittest.TestCase):
 
     def test_matching_head_remains_strict_by_default(self):
         result = self.validate()
-        self.assertEqual(result['native_bridge_abi_version'], 33)
+        self.assertEqual(result['native_bridge_abi_version'], 34)
         report = result['consumer_validation']
         self.assertFalse(report['allow_source_head_drift'])
         self.assertFalse(report['source_head_drifted'])
@@ -230,7 +230,7 @@ class DeviceDemoHeadDriftTests(unittest.TestCase):
     def test_drift_preserves_abi_version(self):
         for allow_drift in (False, True):
             self.head = NEW_HEAD if allow_drift else ORIGINAL_COMMIT
-            for version in (31, 32, 34, '33', 33.0, True):
+            for version in (31, 32, 33, 35, '34', 34.0, True):
                 with self.subTest(allow_drift=allow_drift, version=version):
                     self.receipt['native_bridge_abi_version'] = version
                     self.save_receipt()

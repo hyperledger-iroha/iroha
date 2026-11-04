@@ -20,18 +20,25 @@ const SUITES = Object.freeze([
   ["sorafsOrchestrator.parity", "registerSorafsOrchestratorParityTests"],
   ["sorafsPdpValidation", "registerSorafsPdpValidationTests"],
 ]);
-// The first nine entries are the existing ABI33 checker's exact Node inventory.
+// This is the ABI34 checker's exact Node capability inventory.
 // A source contract control must keep this projection bound to that sole owner.
 const ABI_SYMBOLS = Object.freeze([
-  "connectNoritoBridgeAbiVersion", "inspectSorafsOrderbookSubmissionForDiscriminantV1",
-  "privateSettlementVerifyAuditApprovalResponseV1", "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
-  "privateSettlementVerifyCommitteeProofResponseV1", "sorafsValidateAppealFinanceCancelAssetLockJson",
-  "validationFeeCurrentPolicyProofRequestV1", "validationFeeVerifyCurrentPolicyProofV1",
+  "connectNoritoBridgeAbiVersion",
+  "inspectSorafsOrderbookSubmissionForDiscriminantV1",
+  "privateSettlementVerifyAuditApprovalResponseV1",
+  "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
+  "privateSettlementVerifyCommitteeProofResponseV1",
+  "sorafsValidateAppealFinanceCancelAssetLockJson",
+  "validationFeeCurrentPolicyProofRequestV2",
+  "validationFeeVerifyCurrentPolicyProofV2",
   "verifySorafsOrderbookSubmissionReceiptV1",
 ]);
 const RETIRED_ABI_SYMBOLS = Object.freeze([
+  "validationFeeCurrentPolicyProofRequestV1",
+  "validationFeeVerifyCurrentPolicyProofV1",
   "privateSettlementVerifyAuditorCapsuleResponseV1",
-  "validationFeeHijiriQuoteRequestV1", "validationFeeVerifyHijiriQuoteResponseV1",
+  "validationFeeHijiriQuoteRequestV1",
+  "validationFeeVerifyHijiriQuoteResponseV1",
 ]);
 const SORAFS_SYMBOLS = Object.freeze(["sorafsValidateFixtureBundleJson", "sorafsMultiFetchLocal",
   "sorafsValidatePdpPayloadJson", "sorafsValidatePdpCommitmentChallengeJson",
@@ -107,7 +114,7 @@ function symbols(binding) {
   for (const name of [...ABI_SYMBOLS, ...SORAFS_SYMBOLS])
     demand(typeof Object.getOwnPropertyDescriptor(binding, name)?.value === "function", `missing native capability ${name}`);
   const version = binding.connectNoritoBridgeAbiVersion();
-  demand(version === 33 && Number.isSafeInteger(version), "same-binding ABI is not 33");
+  demand(version === 34 && Number.isSafeInteger(version), "same-binding ABI is not 34");
   return Object.freeze({ bridgeAbiVersion: version, requiredSymbols: ABI_SYMBOLS, sorafsSymbols: SORAFS_SYMBOLS });
 }
 

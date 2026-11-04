@@ -14,7 +14,7 @@ use iroha_data_model::{
 };
 
 use crate::validation_fee_api::{
-    VALIDATION_FEE_POLICY_PROOF_VERSION_V1, ValidationFeeCurrentPolicyProofV1,
+    VALIDATION_FEE_POLICY_PROOF_VERSION_V2, ValidationFeeCurrentPolicyProofV2,
 };
 
 fn native_page_inputs() -> (
@@ -54,10 +54,11 @@ fn validation_fee_native_page_rejects_unbound_witness_without_promotion() {
     };
     assert_eq!(policy_witness.commitment().unwrap(), commitment);
     assert!(!policy_witness.verify(evaluated.execution().ordinary_writes_root));
-    let response = ValidationFeeCurrentPolicyProofV1 {
-        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    let response = ValidationFeeCurrentPolicyProofV2 {
+        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
         registry: None,
         policy_witness,
+        runtime_witness: None,
         finality_chain: vec![fixture.genesis_proof().clone(), fixture.latest().clone()],
         evaluated_context_id: evaluated.context_id(),
         evaluated_block_height: evaluated.height(),

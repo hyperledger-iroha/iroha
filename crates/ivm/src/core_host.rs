@@ -115,6 +115,7 @@ pub struct CoreHost {
     fastpq_batch_active: bool,
     fastpq_batch_has_entries: bool,
     current_time_ms: u64,
+    execution_header_time_ms: Option<u64>,
     access_log: AccessLog,
     #[cfg(test)]
     state_scan_examined: Arc<AtomicU64>,
@@ -133,6 +134,7 @@ struct CoreHostSnapshot {
     fastpq_batch_active: bool,
     fastpq_batch_has_entries: bool,
     current_time_ms: u64,
+    execution_header_time_ms: Option<u64>,
     access_log: AccessLog,
 }
 impl CoreHost {
@@ -163,6 +165,7 @@ impl CoreHost {
             fastpq_batch_active: false,
             fastpq_batch_has_entries: false,
             current_time_ms: 0,
+            execution_header_time_ms: None,
             access_log: AccessLog::default(),
             #[cfg(test)]
             state_scan_examined: Arc::new(AtomicU64::new(0)),
@@ -185,6 +188,7 @@ impl CoreHost {
             fastpq_batch_active: false,
             fastpq_batch_has_entries: false,
             current_time_ms: 0,
+            execution_header_time_ms: None,
             access_log: AccessLog::default(),
             #[cfg(test)]
             state_scan_examined: Arc::new(AtomicU64::new(0)),
@@ -614,6 +618,12 @@ impl CoreHost {
         self.current_time_ms = current_time_ms;
         self
     }
+    /// Bind an isolated execution-header clock without changing transaction logical time.
+    pub fn with_execution_header_time_ms(mut self, time_ms: u64) -> Self {
+        self.execution_header_time_ms = Some(time_ms);
+        self
+    }
+
     fn begin_fastpq_batch(&mut self) -> Result<u64, VMError> {
         if self.fastpq_batch_active {
             return Err(VMError::metered(
@@ -2013,8 +2023,18 @@ impl IVMHost for CoreHost {
                 vm.set_register(10, ptr);
                 Ok(Self::sysvar_gas(payload.len()))
             }
-            syscalls::SYSCALL_CURRENT_TIME_MS | syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+            syscalls::SYSCALL_CURRENT_TIME_MS => {
                 vm.set_register(10, self.current_time_ms);
+                Ok(Self::sysvar_gas(0))
+            }
+            syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+                let time_ms = match vm.host_profile() {
+                    crate::HostProfileV1::Baseline => self.current_time_ms,
+                    crate::HostProfileV1::ExecutionHeaderClock => self
+                        .execution_header_time_ms
+                        .ok_or(VMError::PermissionDenied)?,
+                };
+                vm.set_register(10, time_ms);
                 Ok(Self::sysvar_gas(0))
             }
             syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT => {
@@ -2062,6 +2082,7 @@ impl IVMHost for CoreHost {
             fastpq_batch_active: self.fastpq_batch_active,
             fastpq_batch_has_entries: self.fastpq_batch_has_entries,
             current_time_ms: self.current_time_ms,
+            execution_header_time_ms: self.execution_header_time_ms,
             access_log: self.access_log.clone(),
         }))
     }
@@ -2081,6 +2102,7 @@ impl IVMHost for CoreHost {
         self.fastpq_batch_active = saved.fastpq_batch_active;
         self.fastpq_batch_has_entries = saved.fastpq_batch_has_entries;
         self.current_time_ms = saved.current_time_ms;
+        self.execution_header_time_ms = saved.execution_header_time_ms;
         self.access_log = saved.access_log.clone();
         Ok(())
     }
@@ -4475,19 +4497,56 @@ mod tests {
     #[test]
     fn core_host_sysvars_charge_gas() {
         let mut vm = IVM::new(u64::MAX);
-        let mut host = CoreHost::new().with_current_time_ms(42);
+        let mut host = CoreHost::new()
+            .with_current_time_ms(7)
+            .with_execution_header_time_ms(42);
         assert_eq!(
             (host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm))
                 .expect("expected successful fixture result"),
             CoreHost::sysvar_gas(0)
         );
-        assert_eq!(vm.register(10), 42);
+        assert_eq!(
+            vm.register(10),
+            7,
+            "baseline ignores the added header grant"
+        );
+        host.syscall(syscalls::SYSCALL_CURRENT_TIME_MS, &mut vm)
+            .unwrap();
+        assert_eq!(vm.register(10), 7);
         assert_eq!(
             (host.syscall(syscalls::SYSCALL_SYSVAR_CHAIN_ID, &mut vm))
                 .expect("expected successful fixture result"),
             CoreHost::sysvar_gas(0)
         );
         assert_eq!(vm.register(10), 0);
+    }
+    #[test]
+    fn core_host_block_clock_requires_context_and_checkpoint_retains_both_clocks() {
+        let mut vm = IVM::new(u64::MAX);
+        vm.load_program(
+            &crate::ProgramMetadata::default()
+                .encode_for_profile(crate::HostProfileV1::ExecutionHeaderClock),
+        )
+        .unwrap();
+        let mut host = CoreHost::new().with_current_time_ms(7);
+        vm.set_register(10, 99);
+        assert!(matches!(
+            host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm),
+            Err(VMError::PermissionDenied)
+        ));
+        assert_eq!(vm.register(10), 99);
+        host = host.with_execution_header_time_ms(42);
+        let checkpoint = host.checkpoint().unwrap();
+        host = host
+            .with_current_time_ms(88)
+            .with_execution_header_time_ms(89);
+        host.restore(checkpoint.as_ref()).unwrap();
+        host.syscall(syscalls::SYSCALL_CURRENT_TIME_MS, &mut vm)
+            .unwrap();
+        assert_eq!(vm.register(10), 7);
+        host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm)
+            .unwrap();
+        assert_eq!(vm.register(10), 42);
     }
     #[test]
     fn pointer_to_norito_roundtrips_via_pointer_from_norito() {

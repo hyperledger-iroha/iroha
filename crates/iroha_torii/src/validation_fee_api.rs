@@ -25,9 +25,9 @@ use iroha_data_model::{
 };
 use iroha_torii_shared::validation_fee_api::{
     VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES,
-    VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES, VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES, VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
     VALIDATION_FEE_PROPOSAL_API_VERSION_V1, VALIDATION_FEE_PROPOSAL_PAGE_MAX_LIMIT_V1,
-    ValidationFeeCurrentPolicyProofRequestV1, ValidationFeeCurrentPolicyProofV1,
+    ValidationFeeCurrentPolicyProofRequestV2, ValidationFeeCurrentPolicyProofV2,
     ValidationFeeProposalDetailQueryV1, ValidationFeeProposalDetailV1,
     ValidationFeeProposalDraftPayloadV1, ValidationFeeProposalDraftRequestV1,
     ValidationFeeProposalDraftResponseV1, ValidationFeeProposalInstructionDraftV1,
@@ -569,8 +569,8 @@ pub async fn handler_current_policy_proof(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
-    NoritoOnly(request): NoritoOnly<ValidationFeeCurrentPolicyProofRequestV1>,
-) -> Result<NoritoBody<ValidationFeeCurrentPolicyProofV1>, Error> {
+    NoritoOnly(request): NoritoOnly<ValidationFeeCurrentPolicyProofRequestV2>,
+) -> Result<NoritoBody<ValidationFeeCurrentPolicyProofV2>, Error> {
     check_access(
         &app,
         &headers,
@@ -578,7 +578,7 @@ pub async fn handler_current_policy_proof(
         "v1/validation-fee/policy/current/proof",
     )
     .await?;
-    if request.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V1
+    if request.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V2
         || request.trusted_checkpoint_height == 0
     {
         return Err(bad_request(
@@ -586,22 +586,28 @@ pub async fn handler_current_policy_proof(
         ));
     }
     let state_view = app.state.view();
+    build_current_policy_proof(&state_view, request.trusted_checkpoint_height).map(NoritoBody)
+}
+
+// Both routes use the same immutable view for current World and retained certified proof cuts.
+fn build_current_policy_proof(
+    state_view: &impl StateReadOnly,
+    trusted_checkpoint_height: u64,
+) -> Result<ValidationFeeCurrentPolicyProofV2, Error> {
     let observed_ledger_tip_height = u64::try_from(state_view.height())
         .map_err(|_| inconsistent("ledger height does not fit the public validation-fee proof"))?;
-    if request.trusted_checkpoint_height > observed_ledger_tip_height {
+    if trusted_checkpoint_height > observed_ledger_tip_height {
         return Err(bad_request(
             "trusted checkpoint is newer than the observed ledger tip",
         ));
     }
-    let evaluated_height = validation_fee_policy_proof_page_tip(
-        request.trusted_checkpoint_height,
-        observed_ledger_tip_height,
-    )
-    .ok_or_else(|| bad_request("trusted checkpoint cannot begin a finality page"))?;
+    let evaluated_height =
+        validation_fee_policy_proof_page_tip(trusted_checkpoint_height, observed_ledger_tip_height)
+            .ok_or_else(|| bad_request("trusted checkpoint cannot begin a finality page"))?;
     // A hot registry may have compacted since this page tip. Only the exact original
     // certified corpus can open the historical registry commitment.
     let registry =
-        iroha_core::query::native_receipts::fee_evidence_block_proof(&state_view, evaluated_height)
+        iroha_core::query::native_receipts::fee_evidence_block_proof(state_view, evaluated_height)
             .map_err(|error| {
                 inconsistent(format!("original policy registry is unavailable: {error}"))
             })?
@@ -609,7 +615,7 @@ pub async fn handler_current_policy_proof(
             .cloned();
     let proof_view = state_view;
     let evaluated_timestamp_ms =
-        iroha_core::sumeragi::certified_chain::committed_block(&proof_view, evaluated_height)
+        iroha_core::sumeragi::certified_chain::committed_block(proof_view, evaluated_height)
             .map_err(|error| {
                 inconsistent(format!("evaluated policy block is unavailable: {error}"))
             })?
@@ -620,7 +626,7 @@ pub async fn handler_current_policy_proof(
         registry.as_ref(),
     );
     let policy_witness = iroha_core::query::native_receipts::validation_fee_policy_witness(
-        &proof_view,
+        proof_view,
         evaluated_height,
     )
     .map_err(|error| {
@@ -634,16 +640,16 @@ pub async fn handler_current_policy_proof(
         ));
     }
     let proof_count = evaluated_height
-        .checked_sub(request.trusted_checkpoint_height)
+        .checked_sub(trusted_checkpoint_height)
         .and_then(|gap| gap.checked_add(1))
         .and_then(|count| usize::try_from(count).ok())
         .ok_or_else(|| bad_request("trusted checkpoint is newer than the evaluated block"))?;
-    let chain = iroha_core::sumeragi::certified_chain::CertifiedChain::new(&proof_view)
+    let chain = iroha_core::sumeragi::certified_chain::CertifiedChain::new(proof_view)
         .map_err(|error| inconsistent(format!("native finality source is unavailable: {error}")))?;
     let mut finality_chain = Vec::with_capacity(proof_count);
-    for height in request.trusted_checkpoint_height..=evaluated_height {
+    for height in trusted_checkpoint_height..=evaluated_height {
         finality_chain.push(
-            iroha_core::sumeragi::finality::build_proof(&proof_view, height).map_err(|error| {
+            iroha_core::sumeragi::finality::build_proof(proof_view, height).map_err(|error| {
                 inconsistent(format!(
                     "finality proof at height {height} is unavailable: {error}"
                 ))
@@ -668,10 +674,29 @@ pub async fn handler_current_policy_proof(
     })?;
     let evaluated_context_id = iroha_crypto::Hash::from(evaluated_native.id().0);
     let evaluated_block_hash = evaluated.block_header.hash();
-    let response = ValidationFeeCurrentPolicyProofV1 {
-        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    let runtime_witness =
+        iroha_core::query::native_receipts::institutional_runtime_selection_witness(
+            proof_view,
+            evaluated_height,
+        )
+        .map_err(|error| {
+            inconsistent(format!(
+                "original institutional runtime proof is invalid: {error}"
+            ))
+        })?;
+    if runtime_witness.is_none() && evaluated_height == observed_ledger_tip_height {
+        return Err(Error::AppConflict {
+            code: "validation_fee_runtime_proof_unavailable",
+            message:
+                "The finalized policy tip has no authenticated institutional runtime evidence."
+                    .into(),
+        });
+    }
+    let response = ValidationFeeCurrentPolicyProofV2 {
+        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
         registry,
         policy_witness,
+        runtime_witness,
         finality_chain,
         evaluated_context_id,
         evaluated_block_height: evaluated_height,
@@ -685,6 +710,93 @@ pub async fn handler_current_policy_proof(
         return Err(Error::AppConflict {
             code: "validation_fee_policy_proof_too_large",
             message: "The validation-fee proof exceeds the response byte budget.".to_owned(),
+        });
+    }
+    Ok(response)
+}
+
+/// Return exact institutional terms with the complete same-cut native proof.
+/// An incomplete finality walk returns no quote; callers first advance their trusted checkpoint.
+pub async fn handler_institutional_quote(
+    State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
+    headers: HeaderMap,
+    ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
+    NoritoJson(request): NoritoJson<
+        iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1,
+    >,
+) -> Result<
+    NoritoBody<
+        iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteResponseV1,
+    >,
+    Error,
+> {
+    use iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteResponseV1;
+    check_access(
+        &app,
+        &headers,
+        Some(remote.ip()),
+        "v1/validation-fee/institutional-payment/quote",
+    )
+    .await?;
+    let (checkpoint_height, principal) = request.validate().map_err(bad_request)?;
+    let state = app.state.view();
+    let payer = request.source_asset_id.account();
+    let direct_signatory = iroha_core::institutional_fee::is_registered_signatory(
+        state.world(),
+        payer,
+        &verified.account,
+    )
+    .map_err(|error| fee_read_transport_error(error, inconsistent))?;
+    if payer != &verified.account && !direct_signatory {
+        return Err(Error::AppForbidden {code: "institutional_fee_account_mismatch",message: "The authenticated account must be the payer or its direct registered multisig signatory".into()});
+    }
+    let proof = build_current_policy_proof(&state, checkpoint_height)?;
+    if proof.more_available {
+        return Err(Error::AppConflict {code: "institutional_fee_checkpoint_catch_up_required",message: "Advance the trusted checkpoint through complete policy proof pages before requesting an institutional quote".into()});
+    }
+    let timestamp = proof
+        .finality_chain
+        .last()
+        .ok_or_else(|| inconsistent("empty quote finality page"))?
+        .block_header
+        .creation_time();
+    let timestamp = u64::try_from(timestamp.as_millis())
+        .map_err(|_| inconsistent("quote timestamp overflow"))?;
+    let terms = iroha_core::institutional_fee::quote_payment(
+        state.world(),
+        *state.network_id(),
+        proof.evaluated_block_height,
+        timestamp,
+        request.source_asset_id,
+        request.destination_account_id,
+        principal,
+    )
+    .map_err(|error| {
+        fee_read_transport_error(error, |message| Error::AppConflict {
+            code: "institutional_fee_quote_unavailable",
+            message,
+        })
+    })?;
+    let response = InstitutionalPaymentQuoteResponseV1 {
+        schema_version: 1,
+        operation: "institutional_payment".into(),
+        terms_hash: hex::encode(
+            terms
+                .terms_hash()
+                .map_err(|error| inconsistent(error.to_string()))?
+                .as_ref(),
+        ),
+        terms,
+        policy_proof: proof,
+    };
+    if norito::core::encoded_frame_len(&response)
+        .map_err(|error| inconsistent(error.to_string()))?
+        > VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES
+    {
+        return Err(Error::AppConflict {
+            code: "institutional_fee_quote_too_large",
+            message: "The exact quote and native proof exceed the response byte budget".into(),
         });
     }
     Ok(NoritoBody(response))

@@ -137,7 +137,7 @@ where
 
 #[test]
 fn captured_fixture_has_complete_unique_owner_directions() {
-    assert_eq!(fixture()["records"].as_array().unwrap().len(), 292);
+    assert_eq!(fixture()["records"].as_array().unwrap().len(), 300);
     assert_eq!(fixture()["manual_records"].as_array().unwrap().len(), 12);
     let mut identities = std::collections::BTreeSet::new();
     for row in fixture()["records"].as_array().unwrap() {
@@ -146,10 +146,37 @@ fn captured_fixture_has_complete_unique_owner_directions() {
             row["direction"].as_str().unwrap()
         )));
     }
-    assert_eq!(identities.len(), 292);
+    assert_eq!(identities.len(), 300);
     let mut manual = std::collections::BTreeSet::new();
     for row in fixture()["manual_records"].as_array().unwrap() {
         assert!(manual.insert(row["nominal"].as_str().unwrap()));
     }
     assert_eq!(manual.len(), 12);
+}
+
+// Six new accounting owners share one exact SDK capture inventory.
+#[path = "../../../fixtures/sdk/frame_identity_assertions.rs"]
+mod accounting_captured;
+
+#[test]
+fn captured_accounting_public_frame_identities() {
+    accounting_captured::assert_package_complete("iroha_data_model", 6, 12);
+    accounting_captured::assert_bidirectional::<
+        iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceRecordV1,
+    >("iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceRecordV1");
+    accounting_captured::assert_bidirectional::<
+        iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceSnapshotV1,
+    >("iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceSnapshotV1");
+    accounting_captured::assert_bidirectional::<
+        iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceWitnessProofV1,
+    >("iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceWitnessProofV1");
+    accounting_captured::assert_bidirectional::<
+        iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceBlockProofV1,
+    >("iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceBlockProofV1");
+    accounting_captured::assert_bidirectional::<
+        iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceAtCutV1,
+    >("iroha_data_model::institutional_fee_evidence::InstitutionalFeeEvidenceAtCutV1");
+    accounting_captured::assert_bidirectional::<
+        iroha_data_model::institutional_fee_evidence::FeeEvidenceWindowProofV2,
+    >("iroha_data_model::institutional_fee_evidence::FeeEvidenceWindowProofV2");
 }

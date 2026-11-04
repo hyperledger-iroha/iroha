@@ -1,4 +1,7 @@
 //! Witness-side proof construction for consensus-authenticated synthetic writes.
+mod institutional_accounting;
+pub use institutional_accounting::institutional_fee_evidence_block_proof_v1;
+
 use crate::exec_witness::smt::KvPair;
 use iroha_crypto::Hash;
 use iroha_data_model::block::consensus::ExecWitness;
@@ -341,6 +344,63 @@ pub fn fastpq_ordinary_source_statement_opening_v1(
         );
     }
     Ok((opening, archive.ordinary_root))
+}
+
+/// Construct the separately selected runtime proof from the original ordinary-write corpus.
+/// # Errors
+/// Baseline/unavailable history, duplicate reserved writes, malformed commitment or root mismatch.
+pub fn institutional_runtime_selection_witness_proof_v1(
+    witness: &ExecWitness,
+) -> Result<
+    (
+        iroha_data_model::institutional_fee_projection::InstitutionalRuntimeSelectionWitnessProofV1,
+        Hash,
+    ),
+    String,
+> {
+    use iroha_data_model::institutional_fee_projection::{
+        INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1 as KEY,
+        InstitutionalRuntimeSelectionWitnessProofV1,
+    };
+    let targets = witness
+        .writes
+        .iter()
+        .filter(|entry| entry.key.as_slice() == KEY)
+        .count();
+    if targets != 1 {
+        return Err(format!(
+            "institutional runtime evidence unavailable: expected one native write, found {targets}"
+        ));
+    }
+    if witness.writes.iter().filter(|entry| entry.key.first() == KEY.first()).count() != 1
+        || witness.writes.iter().any(|entry| entry.key.as_slice() == KEY
+            && entry.value.len() > iroha_data_model::institutional_fee_projection::MAX_INSTITUTIONAL_RUNTIME_COMMITMENT_BYTES_V1)
+    {
+        return Err("institutional runtime reserved family or value bound differs".into());
+    }
+    let canonical: BTreeMap<Vec<u8>, Vec<u8>> = witness
+        .writes
+        .iter()
+        .map(|entry| (entry.key.clone(), entry.value.clone()))
+        .collect();
+    let ordinary = canonical
+        .into_iter()
+        .map(|(key, value)| KvPair::new(key, value))
+        .collect::<Vec<_>>();
+    let root = crate::exec_witness::smt::compute_post_state_root(&[], &ordinary);
+    let target = ordinary
+        .iter()
+        .find(|pair| pair.key.as_slice() == KEY)
+        .ok_or("institutional runtime original write disappeared")?;
+    let proof = InstitutionalRuntimeSelectionWitnessProofV1 {
+        key: target.key.clone(),
+        value: target.value.clone(),
+        siblings: sparse_smt_siblings(&ordinary, target)?,
+    };
+    if !proof.verify(root) {
+        return Err("institutional runtime proof differs from original ordinary-write root".into());
+    }
+    Ok((proof, root))
 }
 
 /// Construct the exact fixed-key validation-fee policy proof against the ordinary-write SMT.

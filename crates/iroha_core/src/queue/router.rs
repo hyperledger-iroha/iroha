@@ -6,6 +6,7 @@
 //! instead of collapsing metrics to the primary lane.
 use iroha_data_model::NetworkId;
 use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
+mod institutional_fee;
 mod settlement_atomic;
 mod settlement_pair;
 
@@ -3453,6 +3454,17 @@ fn collect_instruction_native_amx_participants<W: WorldReadOnly>(
     fx_overlay: &FxCorridorRoutingOverlay,
     stack: &mut MultisigProposalRoutingStack,
 ) -> Result<(), RoutingResolveError> {
+    if let Some(targets) = institutional_fee::targets_with_world(
+        instruction,
+        Some(dataspace_catalog),
+        world,
+        ledger_time_ms,
+    )? {
+        for target in targets {
+            insert_native_amx_participant(dataspaces, Some(target));
+        }
+        return Ok(());
+    }
     insert_native_amx_participant(
         dataspaces,
         instruction_dataspace_scoped_permission_target_with_world(
@@ -4027,6 +4039,14 @@ fn instruction_transaction_dataspace_target(
     dataspace_catalog: Option<&DataSpaceCatalog>,
     state_view: Option<&StateView<'_>>,
 ) -> Result<Option<DataSpaceId>, RoutingResolveError> {
+    if let Some(targets) =
+        institutional_fee::targets_with_view(instruction, dataspace_catalog, state_view)?
+    {
+        // The selected institutional fee service and its accounting are Universal-only.
+        // Concrete asset participants are retained by the separate participant collectors.
+        let _ = targets;
+        return Ok(Some(DataSpaceId::UNIVERSAL));
+    }
     if let Some(target) = fee_sponsor_enrollment_dataspace_target(
         instruction,
         state_view.map(StateView::world),
@@ -4462,6 +4482,17 @@ fn instruction_transaction_dataspace_target_with_world_and_fx_overlay<W: WorldRe
     ledger_time_ms: Option<u64>,
     fx_overlay: &FxCorridorRoutingOverlay,
 ) -> Result<Option<DataSpaceId>, RoutingResolveError> {
+    if let Some(targets) = institutional_fee::targets_with_world(
+        instruction,
+        dataspace_catalog,
+        world,
+        ledger_time_ms,
+    )? {
+        // The selected institutional fee service and its accounting are Universal-only.
+        // Concrete asset participants are retained by the separate participant collectors.
+        let _ = targets;
+        return Ok(Some(DataSpaceId::UNIVERSAL));
+    }
     if let Some(target) =
         fee_sponsor_enrollment_dataspace_target(instruction, Some(world), ledger_time_ms)?
     {
@@ -5181,6 +5212,11 @@ fn deferred_instruction_concrete_dataspace_targets_with_stack(
     state_view: Option<&StateView<'_>>,
     stack: &mut MultisigProposalRoutingStack,
 ) -> Result<Option<BTreeSet<DataSpaceId>>, RoutingResolveError> {
+    if let Some(targets) =
+        institutional_fee::targets_with_view(instruction, dataspace_catalog, state_view)?
+    {
+        return Ok(Some(targets));
+    }
     let any = instruction.as_any();
     if let Some(batch) = any.downcast_ref::<TransferAssetBatch>() {
         return Ok(Some(transfer_batch_targets_with_view(
@@ -5465,6 +5501,14 @@ fn deferred_instruction_concrete_dataspace_targets_with_world_and_stack<W: World
     ledger_time_ms: Option<u64>,
     stack: &mut MultisigProposalRoutingStack,
 ) -> Result<Option<BTreeSet<DataSpaceId>>, RoutingResolveError> {
+    if let Some(targets) = institutional_fee::targets_with_world(
+        instruction,
+        dataspace_catalog,
+        world,
+        ledger_time_ms,
+    )? {
+        return Ok(Some(targets));
+    }
     let any = instruction.as_any();
     if let Some(batch) = any.downcast_ref::<TransferAssetBatch>() {
         return Ok(Some(transfer_batch_targets_with_world(
@@ -6422,6 +6466,12 @@ fn instruction_transaction_target_requires_universal_coordinator(
     dataspace_catalog: Option<&DataSpaceCatalog>,
     state_view: Option<&StateView<'_>>,
 ) -> Result<bool, RoutingResolveError> {
+    if let Some(targets) =
+        institutional_fee::targets_with_view(instruction, dataspace_catalog, state_view)?
+    {
+        let _ = targets;
+        return Ok(true);
+    }
     if let Some(target) = fee_sponsor_enrollment_dataspace_target(
         instruction,
         state_view.map(StateView::world),
@@ -6601,6 +6651,15 @@ fn instruction_transaction_target_requires_universal_coordinator_with_world<W: W
     world: &W,
     ledger_time_ms: Option<u64>,
 ) -> Result<bool, RoutingResolveError> {
+    if let Some(targets) = institutional_fee::targets_with_world(
+        instruction,
+        dataspace_catalog,
+        world,
+        ledger_time_ms,
+    )? {
+        let _ = targets;
+        return Ok(true);
+    }
     if let Some(target) =
         fee_sponsor_enrollment_dataspace_target(instruction, Some(world), ledger_time_ms)?
     {
@@ -7324,6 +7383,9 @@ fn trigger_executable_transaction_target_needs_state(executable: &Executable) ->
     }
 }
 fn instruction_transaction_dataspace_target_needs_state(instruction: &dyn Instruction) -> bool {
+    if institutional_fee::is_instruction(instruction) {
+        return true;
+    }
     if fee_sponsor_enrollment_program(instruction).is_some() {
         return true;
     }
@@ -10198,6 +10260,9 @@ mod sccp_routing_tests {
 
 #[cfg(test)]
 mod tests {
+    mod institutional_fee_routing {
+        include!("router/institutional_fee_routing_tests.rs");
+    }
     mod contract_permission_routing {
         include!("router/contract_permission_routing_tests.rs");
     }

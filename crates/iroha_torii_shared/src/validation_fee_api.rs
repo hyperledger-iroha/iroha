@@ -1,5 +1,10 @@
 //! Public Torii DTOs for Parliament-governed validation-fee policy state.
+use crate::institutional_projection::{
+    ValidationFeeVerifiedInstitutionalProtocolV1, ValidationFeeVerifiedRuntimeV1,
+    project_institutional_runtime,
+};
 use iroha_crypto::Hash;
+use iroha_data_model::institutional_fee_projection::InstitutionalRuntimeSelectionWitnessProofV1;
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
@@ -19,10 +24,10 @@ use iroha_data_model::{
 };
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
 /// Current validation-fee proof request/response layout.
-pub const VALIDATION_FEE_POLICY_PROOF_VERSION_V1: u16 = 1;
+pub const VALIDATION_FEE_POLICY_PROOF_VERSION_V2: u16 = 2;
 /// Stable public JSON schema name for a locally verified policy projection.
 pub const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA_NAME: &str =
-    "iroha.validation_fee.verified_policy_projection.v1";
+    "iroha.validation_fee.verified_policy_projection.v2";
 /// Current validation-fee proposal read/draft layout.
 pub const VALIDATION_FEE_PROPOSAL_API_VERSION_V1: u16 = 1;
 /// Default number of validation-fee proposals returned by one list request.
@@ -65,9 +70,9 @@ pub fn validation_fee_policy_proof_page_tip(
 #[norito(deny_unknown_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(
-    name = "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofRequestV1"
+    name = "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofRequestV2"
 )]
-pub struct ValidationFeeCurrentPolicyProofRequestV1 {
+pub struct ValidationFeeCurrentPolicyProofRequestV2 {
     /// Request layout version.
     pub version: u16,
     /// Height of the externally trusted checkpoint which must begin the returned chain.
@@ -79,8 +84,8 @@ pub struct ValidationFeeCurrentPolicyProofRequestV1 {
 )]
 #[norito(deny_unknown_fields)]
 #[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofV1")]
-pub struct ValidationFeeCurrentPolicyProofV1 {
+#[norito_schema(name = "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofV2")]
+pub struct ValidationFeeCurrentPolicyProofV2 {
     /// Response layout version.
     pub version: u16,
     /// Canonical complete protected registry, or `None` before first enactment.
@@ -88,6 +93,9 @@ pub struct ValidationFeeCurrentPolicyProofV1 {
     pub registry: Option<ValidationFeePolicyRegistryV1>,
     /// Fixed synthetic ordinary-write witness for the registry snapshot.
     pub policy_witness: ValidationFeePolicyWitnessProofV1,
+    /// Exact same-cut selected runtime evidence. Absence is permitted only on a progress page.
+    #[norito(required)]
+    pub runtime_witness: Option<InstitutionalRuntimeSelectionWitnessProofV1>,
     /// Consecutive finality proofs beginning at the caller's checkpoint.
     pub finality_chain: Vec<SumeragiFinalityProof>,
     /// Context id at the evaluated tip, suitable for durable checkpoint promotion.
@@ -109,9 +117,9 @@ pub struct ValidationFeeCurrentPolicyProofV1 {
 #[norito(deny_unknown_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(
-    name = "iroha_torii_shared::validation_fee_api::ValidationFeeVerifiedPolicyProjectionV1"
+    name = "iroha_torii_shared::validation_fee_api::ValidationFeeVerifiedPolicyProjectionV2"
 )]
-pub struct ValidationFeeVerifiedPolicyProjectionV1 {
+pub struct ValidationFeeVerifiedPolicyProjectionV2 {
     /// Stable projection schema name.
     pub schema: String,
     /// Projection layout version.
@@ -126,6 +134,10 @@ pub struct ValidationFeeVerifiedPolicyProjectionV1 {
     pub head_policy_version: u64,
     /// Lowercase hash of the latest enacted policy.
     pub head_policy_hash: String,
+    /// Exact root and selected runtime at the certified evaluation cut.
+    pub runtime: ValidationFeeVerifiedRuntimeV1,
+    /// Authenticated new-admission status of the separately selected institutional protocol.
+    pub institutional_protocol: ValidationFeeVerifiedInstitutionalProtocolV1,
     /// JSON-safe complete policy/evidence projection effective at the evaluated height.
     pub current_policy: Option<ValidationFeeVerifiedCurrentPolicyV1>,
     /// Independently enacted conversion operations at the evaluated height.
@@ -145,6 +157,61 @@ pub struct ValidationFeeVerifiedPolicyProjectionV1 {
     /// Whether another bounded proof page is required.
     pub more_available: bool,
 }
+/// Independent UTF-8 byte limit for a verified V2 page crossing a JSON bridge.
+/// A valid binary proof may expand beyond this output bound and is then refused.
+pub const VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES_V2: usize = 4 * 1024 * 1024;
+
+/// Serialize a verified page through an allocation-bounded native writer.
+/// # Errors
+/// Refuses oversized JSON, unsupported checked serializers, or local allocation failure.
+pub fn verified_policy_page_json_v2(page: &ValidationFeeVerifiedPageV2) -> Result<String, String> {
+    norito::json::to_json_bounded(page, VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES_V2)
+        .map_err(|error| format!("verified policy page JSON output is unavailable: {error}"))
+}
+
+/// Native-verified checkpoint progress, independent of fee admission availability.
+/// A new review requires both `more_available == false` and a non-null projection.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    JsonDeserialize,
+    JsonSerialize,
+    NoritoDeserialize,
+    NoritoSerialize,
+    norito::NoritoSchema,
+)]
+#[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_torii_shared::validation_fee_api::ValidationFeeVerifiedPageV2")]
+pub struct ValidationFeeVerifiedPageV2 {
+    /// Fixed verified page schema name.
+    pub schema: String,
+    /// Current page layout, exactly two.
+    pub version: u16,
+    /// Independently pinned genesis-derived network identity.
+    pub network_id: String,
+    /// Decimal height of the checkpoint at which verification began.
+    pub trusted_checkpoint_height: String,
+    /// Exact lowercase context id of that checkpoint.
+    pub trusted_checkpoint_context_id: String,
+    /// Decimal finalized height at this page tip.
+    pub evaluated_block_height: String,
+    /// Decimal certified header timestamp, never a local receipt time.
+    pub evaluated_timestamp_ms: String,
+    /// Exact lowercase page-tip context id.
+    pub evaluated_context_id: String,
+    /// Exact lowercase page-tip block hash.
+    pub evaluated_block_hash: String,
+    /// Decimal endpoint-observed tip height; it is a pagination claim, not new finality.
+    pub observed_ledger_tip_height: String,
+    /// A further proof page is required before any new fee review.
+    pub more_available: bool,
+    /// Same-cut policy/runtime evidence, or explicit null on an incomplete progress page.
+    #[norito(required)]
+    pub projection: Option<ValidationFeeVerifiedPolicyProjectionV2>,
+}
+
 /// Exact JSON-safe mobile policy shape derived only from a verified registry entry.
 #[derive(
     Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize,
@@ -155,6 +222,15 @@ pub struct ValidationFeeVerifiedPolicyProjectionV1 {
     name = "iroha_torii_shared::validation_fee_api::ValidationFeeVerifiedCurrentPolicyV1"
 )]
 pub struct ValidationFeeVerifiedCurrentPolicyV1 {
+    /// Exact unchanged native pricing-policy schema.
+    pub schema_version: u16,
+    /// Previous native policy hash, explicitly null only for the first revision.
+    #[norito(required)]
+    pub previous_policy_hash: Option<String>,
+    /// Exact governed fee treasury account.
+    pub treasury_account_id: AccountId,
+    /// Complete ordered native pricing exemptions.
+    pub exemption_classes: Vec<String>,
     /// Canonical decimal policy version.
     #[norito(rename = "activePolicyVersion")]
     pub active_policy_version: String,
@@ -261,6 +337,10 @@ fn verified_current_policy(
     entry: &ValidationFeePolicyRegistryEntryV1,
 ) -> Result<Option<ValidationFeeVerifiedCurrentPolicyV1>, String> {
     Ok(Some(ValidationFeeVerifiedCurrentPolicyV1 {
+        schema_version: entry.policy.schema_version,
+        previous_policy_hash: entry.policy.previous_policy_hash.map(hex::encode),
+        treasury_account_id: entry.policy.treasury_account_id.clone(),
+        exemption_classes: entry.policy.exemption_classes.clone(),
         active_policy_version: entry.policy.policy_version.to_string(),
         active_policy_hash: hex::encode(entry.policy_hash),
         fee_asset_definition_id: entry.policy.ds_asset_id.to_string(),
@@ -288,7 +368,7 @@ fn verified_current_policy(
         reward_custody: entry.policy.reward_custody.clone(),
     }))
 }
-impl ValidationFeeCurrentPolicyProofV1 {
+impl ValidationFeeCurrentPolicyProofV2 {
     /// Verify the canonical registry, ordinary-write witness, and checkpoint-to-tip finality chain.
     ///
     /// # Errors
@@ -299,9 +379,11 @@ impl ValidationFeeCurrentPolicyProofV1 {
         network_id: NetworkId,
         trusted_checkpoint: &SumeragiFinalityCheckpoint,
     ) -> Result<SumeragiFinalityCheckpoint, String> {
-        if self.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V1
+        if self.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V2
             || trusted_checkpoint.height() == 0
             || self.evaluated_block_height == 0
+            || self.evaluated_block_height < trusted_checkpoint.height()
+            || (self.more_available && self.evaluated_block_height == trusted_checkpoint.height())
             || self.observed_ledger_tip_height < self.evaluated_block_height
             || self.more_available
                 != (self.evaluated_block_height < self.observed_ledger_tip_height)
@@ -392,6 +474,38 @@ impl ValidationFeeCurrentPolicyProofV1 {
                 );
             }
         }
+        match &self.runtime_witness {
+            Some(witness) => {
+                if !witness.verify(evaluated.execution().ordinary_writes_root) {
+                    return Err("institutional runtime synthetic write proof is invalid".into());
+                }
+                let runtime = witness.commitment()?;
+                let root_scope = match evaluated.root_scope() {
+                    iroha_data_model::block::consensus::SumeragiRootScope::Global => {
+                        iroha_data_model::runtime::lifecycle::RootScopeV1::Universal
+                    }
+                    iroha_data_model::block::consensus::SumeragiRootScope::Dataspace {
+                        dataspace_id,
+                        ..
+                    } => iroha_data_model::runtime::lifecycle::RootScopeV1::DataSpace(dataspace_id),
+                };
+                if runtime.network_id != network_id
+                    || runtime.root_scope != root_scope
+                    || runtime.evaluated_height != evaluated.height()
+                    || runtime.evaluated_timestamp_ms != evaluated_timestamp_ms
+                {
+                    return Err(
+                        "institutional runtime differs from the exact certified policy cut".into(),
+                    );
+                }
+            }
+            None if self.more_available => {}
+            None => {
+                return Err(
+                    "final policy page has no authenticated institutional runtime evidence".into(),
+                );
+            }
+        }
         Ok(page.into_checkpoint())
     }
     /// Return the policy effective at the finalized evaluation height.
@@ -426,13 +540,7 @@ impl ValidationFeeCurrentPolicyProofV1 {
         network_id: NetworkId,
         policy_chain_genesis_hash: [u8; 32],
         trusted_checkpoint: &SumeragiFinalityCheckpoint,
-    ) -> Result<
-        (
-            ValidationFeeVerifiedPolicyProjectionV1,
-            SumeragiFinalityCheckpoint,
-        ),
-        String,
-    > {
+    ) -> Result<(ValidationFeeVerifiedPageV2, SumeragiFinalityCheckpoint), String> {
         let promoted = self.verify_against(network_id, trusted_checkpoint)?;
         let verifier = SumeragiFinalityVerifier::from_trusted_checkpoint(
             trusted_checkpoint,
@@ -477,38 +585,62 @@ impl ValidationFeeCurrentPolicyProofV1 {
             .map(verified_current_policy)
             .transpose()?
             .flatten();
-        Ok((
-            ValidationFeeVerifiedPolicyProjectionV1 {
-                schema: VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA_NAME.to_owned(),
-                version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
-                network_id: network_id.to_string(),
-                policy_chain_genesis_hash: hex::encode(policy_chain_genesis_hash),
-                registry_hash: hex::encode(registry_hash),
-                head_policy_version: head.policy.policy_version,
-                head_policy_hash: hex::encode(head.policy_hash),
-                current_policy,
-                conversion_policy: registry
-                    .payout_policies
-                    .effective_entry_at_height(self.evaluated_block_height)
-                    .map(|entry| {
-                        Ok::<_, String>(ValidationFeeVerifiedConversionPolicyV1 {
-                            revision: entry.revision,
-                            binding: entry.payout_binding.clone(),
-                            authority: verified_parliament_proposal(
-                                "ValidationFeePayoutLifecycleV1",
-                                &entry.parliament_authorization,
-                            )?,
-                            lifecycle_seal_hash: hex::encode(entry.lifecycle_seal),
+        let projection = self
+            .runtime_witness
+            .as_ref()
+            .map(|witness| {
+                let commitment = witness.commitment()?;
+                let (runtime, institutional_protocol) = project_institutional_runtime(&commitment)?;
+                Ok::<_, String>(ValidationFeeVerifiedPolicyProjectionV2 {
+                    schema: VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA_NAME.to_owned(),
+                    version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
+                    network_id: network_id.to_string(),
+                    policy_chain_genesis_hash: hex::encode(policy_chain_genesis_hash),
+                    registry_hash: hex::encode(registry_hash),
+                    head_policy_version: head.policy.policy_version,
+                    head_policy_hash: hex::encode(head.policy_hash),
+                    current_policy,
+                    runtime,
+                    institutional_protocol,
+                    conversion_policy: registry
+                        .payout_policies
+                        .effective_entry_at_height(self.evaluated_block_height)
+                        .map(|entry| {
+                            Ok::<_, String>(ValidationFeeVerifiedConversionPolicyV1 {
+                                revision: entry.revision,
+                                binding: entry.payout_binding.clone(),
+                                authority: verified_parliament_proposal(
+                                    "ValidationFeePayoutLifecycleV1",
+                                    &entry.parliament_authorization,
+                                )?,
+                                lifecycle_seal_hash: hex::encode(entry.lifecycle_seal),
+                            })
                         })
-                    })
-                    .transpose()?,
-                trusted_checkpoint_height: trusted_checkpoint.height(),
+                        .transpose()?,
+                    trusted_checkpoint_height: trusted_checkpoint.height(),
+                    trusted_checkpoint_context_id: hex::encode(trusted.context_id().as_ref()),
+                    evaluated_block_height: self.evaluated_block_height,
+                    evaluated_context_id: hex::encode(self.evaluated_context_id.as_ref()),
+                    evaluated_block_hash: self.evaluated_block_hash.clone(),
+                    observed_ledger_tip_height: self.observed_ledger_tip_height,
+                    more_available: self.more_available,
+                })
+            })
+            .transpose()?;
+        Ok((
+            ValidationFeeVerifiedPageV2 {
+                schema: "iroha.validation_fee.verified_policy_page.v2".into(),
+                version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
+                network_id: network_id.to_string(),
+                trusted_checkpoint_height: trusted_checkpoint.height().to_string(),
                 trusted_checkpoint_context_id: hex::encode(trusted.context_id().as_ref()),
-                evaluated_block_height: self.evaluated_block_height,
+                evaluated_block_height: self.evaluated_block_height.to_string(),
+                evaluated_timestamp_ms: evaluated_time_ms.to_string(),
                 evaluated_context_id: hex::encode(self.evaluated_context_id.as_ref()),
                 evaluated_block_hash: self.evaluated_block_hash.clone(),
-                observed_ledger_tip_height: self.observed_ledger_tip_height,
+                observed_ledger_tip_height: self.observed_ledger_tip_height.to_string(),
                 more_available: self.more_available,
+                projection,
             },
             promoted,
         ))
@@ -892,7 +1024,7 @@ fn require_canonical_iroha_hash(label: &str, value: &[u8; 32]) -> Result<(), Str
 }
 #[cfg(test)]
 #[path = "validation_fee_compaction_tests.rs"]
-mod compaction_tests;
+pub(crate) mod compaction_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,8 +1434,8 @@ mod captured_frame_identity_tests {
                 ));
             };
         }
-        check!(ValidationFeeCurrentPolicyProofRequestV1);
-        check!(ValidationFeeCurrentPolicyProofV1);
+        check!(ValidationFeeCurrentPolicyProofRequestV2);
+        check!(ValidationFeeCurrentPolicyProofV2);
         check!(ValidationFeeProposalDetailQueryV1);
         check!(ValidationFeeProposalDetailV1);
         check!(ValidationFeeProposalDraftPayloadV1);
@@ -1316,6 +1448,7 @@ mod captured_frame_identity_tests {
         check!(ValidationFeeProposalStatusV1);
         check!(ValidationFeeVerifiedCurrentPolicyV1);
         check!(ValidationFeeVerifiedParliamentProposalV1);
-        check!(ValidationFeeVerifiedPolicyProjectionV1);
+        check!(ValidationFeeVerifiedPolicyProjectionV2);
+        check!(ValidationFeeVerifiedPageV2);
     }
 }

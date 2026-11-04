@@ -47,6 +47,9 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
     assert ordinary.source == "src/crc64Xz.js"
     assert ordinary.content is sources[ordinary.source]
     assert "src/retailFeeAssessment.js" in sources and "dist/retailFeeAssessment.js" in rows
+    for selected in ("institutionalPayment.js", "institutionalOperations.js"):
+        assert selected in package.REQUIRED_OUTPUTS and selected in REQUIRED_OUTPUTS
+        assert "src/" + selected in sources and "dist/" + selected in rows
     assert "src/validationFeeHijiriQuote.js" not in sources and "dist/validationFeeHijiriQuote.js" not in rows
     assert {row.name: row.content for row in projected.members} == expected
     assert sum(row.name.startswith("dist/") for row in projected.members) == PROJECTED_DIST_MEMBERS
@@ -132,8 +135,12 @@ def test_missing_fixed_source_input_rejects(captured, name):
 @pytest.mark.parametrize("relative", REQUIRED_OUTPUTS)
 def test_every_pinned_build_required_output_is_required_in_source(captured, relative):
     sources, lock, _ = captured
+    # The intact exact source/recipe must first pass: a stale recipe pin cannot
+    # masquerade as successful missing-output enforcement.
+    project(sources, lock)
     changed = dict(sources); changed.pop("src/" + relative)
-    with pytest.raises(package.ArchiveError): project(changed, lock)
+    with pytest.raises(package.ArchiveError, match="required build output or consumer entrypoint"):
+        project(changed, lock)
 
 
 @pytest.mark.parametrize("name", ("dist/foreign.js", package.CHECKSUM_MEMBER, "scripts/foreign.mjs", "recipes/foreign.mjs"))

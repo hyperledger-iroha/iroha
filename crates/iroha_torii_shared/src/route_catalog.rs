@@ -3007,6 +3007,21 @@ pub mod runtime_governance {
     /// Authenticated native retail payment quote.
     pub const VALIDATION_FEE_RETAIL_QUOTE: RouteDescriptor =
         app_signed_post("validation_fee.retail.quote", "/v1/validation-fee/quote");
+    /// Authenticated exact institutional terms and same-cut native proof.
+    pub const VALIDATION_FEE_INSTITUTIONAL_QUOTE: RouteDescriptor = app_compute_post(
+        "validation_fee.institutional.quote",
+        "/v1/validation-fee/institutional-payment/quote",
+    );
+    /// Ordinary signed bounded institutional proposal page; not finality evidence.
+    pub const VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_QUERY: RouteDescriptor = app_signed_post(
+        "validation_fee.institutional.proposals.query",
+        "/v1/validation-fee/institutional-payment/proposals/query",
+    );
+    /// Ordinary signed exact institutional original; not finality evidence.
+    pub const VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_RESOLVE: RouteDescriptor = app_signed_post(
+        "validation_fee.institutional.proposals.resolve",
+        "/v1/validation-fee/institutional-payment/proposals/resolve",
+    );
     /// Authenticated canonical wallet monthly fee status.
     pub const VALIDATION_FEE_RETAIL_STATUS: RouteDescriptor = app_signed_get(
         "validation_fee.retail.status",
@@ -3167,6 +3182,9 @@ pub mod runtime_governance {
         GOV_PARLIAMENT_TRANSITION_DRAFT,
         VALIDATION_FEE_CURRENT_POLICY_PROOF,
         VALIDATION_FEE_RETAIL_QUOTE,
+        VALIDATION_FEE_INSTITUTIONAL_QUOTE,
+        VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_QUERY,
+        VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_RESOLVE,
         VALIDATION_FEE_RETAIL_STATUS,
         VALIDATION_FEE_RETAIL_RECEIPTS,
         VALIDATION_FEE_RETAIL_STATEMENT,

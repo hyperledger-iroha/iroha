@@ -2577,6 +2577,7 @@ pub mod isi {
     }
     fn verify_registered_contract_artifact_for_manifest(
         world: &WorldTransaction<'_, '_>,
+        height: u64,
         execution_budget: &iroha_allocation::AllocationBudget,
         artifact_id: &ContractArtifactId,
         manifest: &ContractManifest,
@@ -2593,6 +2594,12 @@ pub mod isi {
         let verified =
             ivm::verify_contract_artifact_with_memory_budget(&code_bytes, execution_budget)
                 .map_err(|error| artifact_admission_instruction_error(world, error))?;
+        crate::runtime::host_profile::require_host_profile(
+            world,
+            verified.host_profile().hash(),
+            height,
+            crate::runtime::host_profile::HostProfileUse::Publish,
+        )?;
         if verified.code_hash != artifact_id.code_hash {
             return Err(InstructionExecutionError::InvariantViolation(
                 "stored contract bytecode hash does not match manifest.code_hash".into(),
@@ -2856,15 +2863,12 @@ pub mod isi {
             }
             let contract_address = self.contract_address.clone();
             validate_governance_deploy_contract_input(&self)?;
-            let expected_abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-            if self.abi_hash.into_bytes() != expected_abi_hash {
-                return Err(InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(format!(
-                        "abi_hash does not match canonical hash for abi_version {}",
-                        self.abi_version
-                    )),
-                ));
-            }
+            crate::runtime::host_profile::require_host_profile(
+                &state_transaction.world,
+                self.abi_hash.into_bytes(),
+                state_transaction.block_height(),
+                crate::runtime::host_profile::HostProfileUse::Publish,
+            )?;
             let h_now = state_transaction._curr_block.height().get();
             let payload = DeployContractProposal {
                 proposal_operator: authority.clone(),
@@ -3007,13 +3011,12 @@ pub mod isi {
                             "abi_version must be exactly 1",
                         ));
                     }
-                    if action.abi_hash.into_bytes()
-                        != ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)
-                    {
-                        return Err(invalid_governance_parameter(
-                            "abi_hash does not match canonical ABI V1 hash",
-                        ));
-                    }
+                    crate::runtime::host_profile::require_host_profile(
+                        &state_transaction.world,
+                        action.abi_hash.into_bytes(),
+                        state_transaction.block_height(),
+                        crate::runtime::host_profile::HostProfileUse::Publish,
+                    )?;
                     if !(owner_is_authority || parliament_authorized && bonded) {
                         return Err(InstructionExecutionError::InvariantViolation(
                             "contract lifecycle proposal requires the account owner or a bonded citizen with Parliament authority"
@@ -5504,6 +5507,12 @@ pub mod isi {
             &state_transaction.execution_budget(),
         )
         .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
+        crate::runtime::host_profile::require_host_profile(
+            &state_transaction.world,
+            verified.host_profile().hash(),
+            state_transaction.block_height(),
+            crate::runtime::host_profile::HostProfileUse::Publish,
+        )?;
         crate::smartcontracts::ivm::validate_cycle_ceiling(
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
@@ -5782,6 +5791,7 @@ pub mod isi {
             })?;
         let code_bytes = verify_registered_contract_artifact_for_manifest(
             &state_transaction.world,
+            state_transaction.block_height(),
             &state_transaction.execution_budget(),
             &ContractArtifactId::for_address(&contract_address, key)
                 .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
@@ -5967,14 +5977,17 @@ pub mod isi {
                             .into(),
                     ));
                 }
-                if action.abi_version != AbiVersion::new(1)
-                    || action.abi_hash.into_bytes()
-                        != ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)
-                {
+                if action.abi_version != AbiVersion::new(1) {
                     return Err(invalid_governance_parameter(
-                        "certified activation must retain the canonical ABI V1 hash",
+                        "certified activation must retain ABI V1",
                     ));
                 }
+                crate::runtime::host_profile::require_host_profile(
+                    &state_transaction.world,
+                    action.abi_hash.into_bytes(),
+                    state_transaction.block_height(),
+                    crate::runtime::host_profile::HostProfileUse::Publish,
+                )?;
                 let key = iroha_crypto::Hash::prehashed(action.code_hash.into_bytes());
                 upsert_manifest(
                     state_transaction,
@@ -6803,6 +6816,7 @@ pub mod isi {
         };
         let code_bytes = verify_registered_contract_artifact_for_manifest(
             &state_transaction.world,
+            state_transaction.block_height(),
             &state_transaction.execution_budget(),
             &ContractArtifactId::for_address(&contract_address, key)
                 .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
@@ -7505,6 +7519,7 @@ pub mod isi {
                 })?;
             verify_registered_contract_artifact_for_manifest(
                 &state_transaction.world,
+                state_transaction.block_height(),
                 &state_transaction.execution_budget(),
                 &ContractArtifactId::for_address(&contract_address, code_hash)
                     .map_err(|error| invalid_smart_contract_parameter(error.to_string()))?,
@@ -7907,6 +7922,12 @@ pub mod isi {
             &state_transaction.execution_budget(),
         )
         .map_err(|error| artifact_admission_instruction_error(&state_transaction.world, error))?;
+        crate::runtime::host_profile::require_host_profile(
+            &state_transaction.world,
+            verified.host_profile().hash(),
+            state_transaction.block_height(),
+            crate::runtime::host_profile::HostProfileUse::Publish,
+        )?;
         crate::smartcontracts::ivm::validate_cycle_ceiling(
             &verified.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
@@ -14222,6 +14243,7 @@ pub mod isi {
             }
             let _code_bytes = verify_registered_contract_artifact_for_manifest(
                 &state_transaction.world,
+                state_transaction.block_height(),
                 &state_transaction.execution_budget(),
                 &key,
                 &manifest,
@@ -15886,6 +15908,12 @@ pub mod isi {
         ) -> Result<(), Error> {
             use iroha_data_model::nexus::FeeSponsorProgramLifecycle;
             let program = self.program().clone();
+            // Raw and object/binary construction must preserve the same grammar
+            // as the program's canonical storage key, including during genesis.
+            program
+                .id
+                .validate()
+                .map_err(|error| invalid_fee_sponsor_program(error.to_string()))?;
             ensure_fee_sponsor_program_owner(authority, &program.id, state_transaction)?;
             if state_transaction
                 .world
@@ -26337,6 +26365,7 @@ AccountEvent::PermissionRemoved(change))
                 .unwrap();
             let error = super::verify_registered_contract_artifact_for_manifest(
                 &transaction.world,
+                transaction.block_height(),
                 &budget,
                 &key,
                 &manifest,
@@ -26385,6 +26414,7 @@ AccountEvent::PermissionRemoved(change))
             assert_eq!(
                 super::verify_registered_contract_artifact_for_manifest(
                     &retry.world,
+                    retry.block_height(),
                     &budget,
                     &key,
                     &manifest,

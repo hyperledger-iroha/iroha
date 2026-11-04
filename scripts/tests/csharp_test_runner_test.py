@@ -62,7 +62,7 @@ class CsharpTestRunnerTests(unittest.TestCase):
                 "PRIVACY_CSHARP_DOTNET_BIN": str(dotnet),
                 "PRIVACY_CSHARP_PYTHON_BIN": sys.executable,
                 "PRIVACY_CSHARP_NATIVE_ARTIFACT": str(native / "libconnect_norito_bridge.so"),
-                "PRIVACY_CSHARP_NATIVE_MANIFEST": str(native / "native-sdk-abi33-csharp.json"),
+                "PRIVACY_CSHARP_NATIVE_MANIFEST": str(native / "native-sdk-abi34-csharp.json"),
                 "IROHA_REQUIRE_PRIVACY_EXACT12_NATIVE": "1",
                 "LD_LIBRARY_PATH": str(native),
                 "SORAFS_PIN_REGISTER_CSHARP_SDK_ROOT": str(root),

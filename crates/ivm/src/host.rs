@@ -1891,6 +1891,7 @@ pub struct DefaultHost {
     fastpq_batch_active: bool,
     fastpq_batch_has_entries: bool,
     current_time_ms: u64,
+    execution_header_time_ms: Option<u64>,
     current_block_height: u64,
     access_log: AccessLog,
     nested_call_journals: Vec<DefaultHostNestedCallJournal>,
@@ -1925,6 +1926,7 @@ impl DefaultHost {
             fastpq_batch_active: false,
             fastpq_batch_has_entries: false,
             current_time_ms: 0,
+            execution_header_time_ms: None,
             current_block_height: 0,
             access_log: AccessLog::default(),
             nested_call_journals: Vec::new(),
@@ -2110,6 +2112,12 @@ impl DefaultHost {
     pub fn set_current_time_ms(&mut self, time_ms: u64) {
         self.current_time_ms = time_ms;
     }
+    /// Configure the isolated host's execution-header clock independently of transaction time.
+    /// Production execution binds this value from its authenticated native state header.
+    pub fn set_execution_header_time_ms(&mut self, time_ms: u64) {
+        self.execution_header_time_ms = Some(time_ms);
+    }
+
     /// Set the deterministic block height returned by sysvar syscalls.
     pub fn set_current_block_height(&mut self, block_height: u64) {
         self.current_block_height = block_height;
@@ -2880,9 +2888,18 @@ impl IVMHost for DefaultHost {
             crate::syscalls::SYSCALL_CONTRACT_ABORT => {
                 request_nominal_contract_abort(vm, Self::resolve_code_tlv_addr)
             }
-            crate::syscalls::SYSCALL_CURRENT_TIME_MS
-            | crate::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+            crate::syscalls::SYSCALL_CURRENT_TIME_MS => {
                 vm.set_register(10, self.current_time_ms);
+                Ok(Self::sysvar_gas(0))
+            }
+            crate::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+                let time_ms = match vm.host_profile() {
+                    crate::HostProfileV1::Baseline => self.current_time_ms,
+                    crate::HostProfileV1::ExecutionHeaderClock => self
+                        .execution_header_time_ms
+                        .ok_or(VMError::PermissionDenied)?,
+                };
+                vm.set_register(10, time_ms);
                 Ok(Self::sysvar_gas(0))
             }
             crate::syscalls::SYSCALL_SYSVAR_CHAIN_ID => {
@@ -5278,13 +5295,38 @@ mod tests {
             DefaultHost::sysvar_gas(0)
         );
         assert_eq!(vm.register(10), 0);
-        host.set_current_time_ms(42);
+        host.set_current_time_ms(7);
+        host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm)
+            .unwrap();
+        assert_eq!(vm.register(10), 7, "frozen baseline uses logical time");
+        vm.load_program(
+            &crate::ProgramMetadata::default()
+                .encode_for_profile(crate::HostProfileV1::ExecutionHeaderClock),
+        )
+        .unwrap();
+        assert!(matches!(
+            host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm),
+            Err(VMError::PermissionDenied)
+        ));
+        host.set_execution_header_time_ms(42);
         assert_eq!(
             (host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm))
                 .expect("expected successful fixture result"),
             DefaultHost::sysvar_gas(0)
         );
         assert_eq!(vm.register(10), 42);
+        host.syscall(syscalls::SYSCALL_CURRENT_TIME_MS, &mut vm)
+            .unwrap();
+        assert_eq!(vm.register(10), 7);
+        vm.load_program(&crate::ProgramMetadata::default().encode())
+            .unwrap();
+        host.syscall(syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS, &mut vm)
+            .unwrap();
+        assert_eq!(
+            vm.register(10),
+            7,
+            "new context cannot change baseline semantics"
+        );
     }
     #[test]
     fn block_height_syscall_uses_configured_deterministic_value() {

@@ -405,7 +405,7 @@ pub fn activate_due(
     let holding = super::containment::holding(wtx);
     // Live obligations decide only whether a due change set strands them; an idle height never
     // scans escrow or AMX State.
-    let live = if due.is_empty() {
+    let mut live = if due.is_empty() {
         super::obligations::LiveObligations::default()
     } else {
         super::obligations::LiveObligations::of(wtx)
@@ -429,11 +429,23 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
+                    if super::obligations::institutional_fee_transition(
+                        &current,
+                        &applied.selection,
+                        catalog,
+                    ) {
+                        live.capture_fee_originals(wtx);
+                    }
                     // A successor that strands a live obligation never activates (§7.2).
+                    let originals = PublishedDefinitions(&wtx.runtime_definitions);
+                    let transition_definitions = Staged {
+                        published: &originals,
+                        added: &applied.published,
+                    };
                     let stranded = super::obligations::stranded(
                         &current,
                         &applied.selection,
-                        &PublishedDefinitions(&wtx.runtime_definitions),
+                        &transition_definitions,
                         &live,
                     );
                     if let Some(reason) = &stranded {
@@ -445,11 +457,22 @@ pub fn activate_due(
             None
         };
         let event = if let Some(applied) = applied {
+            let preserve_fee_originals = super::obligations::institutional_fee_transition(
+                wtx.runtime_selection.get(),
+                &applied.selection,
+                catalog,
+            );
             for (definition, descriptor) in applied.published {
                 wtx.runtime_definitions.insert(definition, descriptor);
             }
             *wtx.runtime_selection.get_mut() = applied.selection;
             install_cells(wtx, &record.change_set, catalog, height)?;
+            if preserve_fee_originals && !live.fee_originals_unchanged(wtx) {
+                return Err(crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                    height,
+                    reason: "runtime activation rewrote original pricing/monthly/reward/receipt custody".into(),
+                });
+            }
             record.status = ChangeSetStatusV1::Activated(height);
             RuntimeUpgradeEvent::Activated(RuntimeUpgradeActivated {
                 id,

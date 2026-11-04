@@ -983,6 +983,7 @@ pub(crate) fn prepare_instruction_stream(
 struct ProgramLoadImage<'a> {
     code_region: &'a [u8],
     metadata: ProgramMetadata,
+    host_profile: crate::HostProfileV1,
     contract_interface:
         Option<crate::cache_memory::SharedValue<crate::metadata::EmbeddedContractInterfaceV1>>,
     contract_debug: Option<EmbeddedContractDebugInfoV1>,
@@ -1329,6 +1330,7 @@ pub struct IVM {
     vector_length: usize,
     max_cycles: u64,
     metadata: ProgramMetadata,
+    host_profile: crate::HostProfileV1,
     code_hash: [u8; 32],
     contract_interface:
         Option<crate::cache_memory::SharedValue<crate::metadata::EmbeddedContractInterfaceV1>>,
@@ -1603,6 +1605,7 @@ impl IVM {
             vector_length: default_vector_length(),
             max_cycles: 0,
             metadata: ProgramMetadata::default(),
+            host_profile: crate::HostProfileV1::Baseline,
             code_hash: [0u8; 32],
             contract_interface: None,
             call_layouts: None,
@@ -1716,6 +1719,7 @@ impl IVM {
         }
         self.scrub_private_state()?;
         self.metadata = ProgramMetadata::default();
+        self.host_profile = crate::HostProfileV1::Baseline;
         self.vector_enabled = false;
         self.vector_length = default_vector_length();
         self.max_cycles = 0;
@@ -1840,6 +1844,7 @@ impl IVM {
         self.install_program(ProgramLoadImage {
             code_region: contract.code_region(),
             metadata: contract.metadata().clone(),
+            host_profile: contract.host_profile(),
             contract_interface: Some(contract.shared_contract_interface()),
             contract_debug: None,
             literal_table,
@@ -1873,6 +1878,7 @@ impl IVM {
         self.captured_root_tables = None;
         self.call_layouts = call_layouts;
         self.metadata = image.metadata.clone();
+        self.host_profile = image.host_profile;
         self.contract_interface = image.contract_interface;
         self.contract_debug = image.contract_debug;
         self.literal_table = image.literal_table;
@@ -2013,7 +2019,12 @@ impl IVM {
             base_gas: gas::cost_of(inst),
         })
     }
-    /// Access the parsed program metadata for the currently loaded program.
+    /// Immutable host semantics admitted from the actual loaded program header.
+    #[must_use]
+    pub fn host_profile(&self) -> crate::HostProfileV1 {
+        self.host_profile
+    }
+    /// Access execution metadata; `host_profile` retains its separately admitted identity.
     pub fn metadata(&self) -> &ProgramMetadata {
         &self.metadata
     }

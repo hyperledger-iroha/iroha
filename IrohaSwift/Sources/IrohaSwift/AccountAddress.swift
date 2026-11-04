@@ -29,7 +29,7 @@ public enum AccountAddressError: Error, Equatable {
     case unsupportedAddressFormat
     case multisigMemberOverflow(Int)
     case invalidMultisigPolicy(String)
-    /// Complete account admission requires the ABI-33 Rust address codec.
+    /// Complete account admission requires the ABI-34 Rust address codec.
     case nativeBridgeUnavailable
 
     /// Stable Norito error code (`ERR_*`) that mirrors the Rust data model.
@@ -139,7 +139,7 @@ public struct AccountAddress {
         return try fromCanonicalBytes(canonical)
     }
 
-    /// Validate the complete controller with the mandatory ABI-33 Rust owner.
+    /// Validate the complete controller with the mandatory ABI-34 Rust owner.
     public static func fromCanonicalBytes(_ bytes: Data) throws -> AccountAddress {
         guard !bytes.isEmpty else { throw AccountAddressError.invalidLength }
         guard let _ = try NoritoNativeBridge.shared.renderAccountAddress(
@@ -1674,7 +1674,14 @@ public final class MultisigPolicyBuilder {
                                            publicKey: publicKey))
     }
 
-    public func build() throws -> MultisigPolicy {
+    public func build() throws -> MultisigPolicy { try buildValidated().policy }
+
+    /// Derive the wallet account through this same maintained controller encoder
+    /// and the mandatory current Native account admission. No application needs
+    /// to construct canonical controller bytes itself.
+    public func buildAccountAddress() throws -> AccountAddress { try buildValidated().address }
+
+    private func buildValidated() throws -> (policy: MultisigPolicy, address: AccountAddress) {
         guard let resolvedThreshold = threshold else {
             throw MultisigBuilderError.thresholdNotSet
         }
@@ -1718,16 +1725,16 @@ public final class MultisigPolicyBuilder {
         var canonical = Data([try AddressHeader.new(version: 0, classId: .multiSig, normVersion: 1).encode()])
         try ControllerPayload.multiSig(version: version, threshold: resolvedThreshold, members: payloadMembers)
             .encode(into: &canonical)
-        _ = try AccountAddress.fromCanonicalBytes(canonical)
+        let address = try AccountAddress.fromCanonicalBytes(canonical)
         let cbor = encodeMultisigPolicyCTAP2(version: version,
                                              threshold: resolvedThreshold,
                                              members: payloadMembers)
         let digest = blake2bMac256(cbor, personal: AccountAddress.multisigPersonalisation)
-        return MultisigPolicy(version: version,
+        return (policy: MultisigPolicy(version: version,
                               threshold: resolvedThreshold,
                               members: canonicalMembers,
                               ctap2Cbor: cbor,
-                              digestBlake2b256: digest)
+                              digestBlake2b256: digest), address: address)
     }
 
     private func curveId(for algorithm: SigningAlgorithm) -> CurveId {

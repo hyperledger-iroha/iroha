@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
+import tomllib
 
 import pytest
 from native_bash_fixture import bash_executable
@@ -19,6 +22,94 @@ ROOT = Path(__file__).resolve().parents[2]
 PRIVACY = ROOT / "ci/check_privacy_python_sdk.sh"
 HARNESS = ROOT / "ci/privacy_sdk_cargo_lockfile_test.sh"
 BASH = bash_executable()
+WRAPPER = ROOT / "ci/privacy_sdk_cargo_wrapper.sh"
+
+
+def shell_function(source: str, name: str) -> str:
+    start = source.index(f"{name}() {{\n")
+    end = source.index("\n}\n", start) + 3
+    return source[start:end]
+
+
+def run_inert_shell(command: str, **environment):
+    # Isolated shell predicates only: no Cargo, Python interpreter or native probe
+    # is dispatched, and their sentinel identities are not build evidence.
+    return subprocess.run([BASH, "-eu", "-c", command], capture_output=True,
+                          text=True, timeout=10, env={"PATH": os.defpath, **environment})
+
+
+@pytest.mark.parametrize("version, admitted", [("1.15.0", True), ("1.14.1", False),
+                                               ("1.15.1", False), ("", False)])
+def test_current_locked_maturin_version_is_required_by_both_production_gates(version, admitted):
+    lock = (ROOT / "python/iroha_python/requirements-ci.lock").read_text()
+    assert re.findall(r"^maturin==([^ ]+) ", lock, re.MULTILINE) == ["1.15.0"]
+    source = PRIVACY.read_text()
+    start = source.index('if [[ "${MATURIN_VERSION}" !=')
+    end = source.index("export IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION", start)
+    result = run_inert_shell(source[start:end] + "printf admitted", MATURIN_VERSION=version)
+    assert (result.returncode == 0) is admitted, result.stderr
+    assert result.stdout == ("admitted" if admitted else "")
+
+    prefix = "IROHA_PRIVACY_AUTHENTICATED_"
+    values = dict(RUST_TOOLCHAIN_SELECTOR="1.99.1-x86_64-unknown-linux-gnu",
+                  CARGO_TARGET_DIR="/inert/target", CARGO_TARGET_DIRECTORY_STATE="inert-target",
+                  CARGO_HOME="/inert/home", CARGO_HOME_DIRECTORY_STATE="inert-home",
+                  PYO3_PYTHON="/inert/python", MATURIN_VERSION=version)
+    environment = {prefix + key: value for key, value in values.items()}
+    environment[prefix + "PYTHON_BUILD_POLICY"] = "v1|" + "|".join(values.values())
+    environment.update(PYO3_PYTHON="/inert/python", IROHA_PYTHON_SKIP_RUNTIME_LINK="1")
+    command = shell_function(WRAPPER.read_text(), "assert_authenticated_python_build_policy")
+    result = run_inert_shell(command + "\nassert_authenticated_python_build_policy\nprintf admitted", **environment)
+    assert (result.returncode == 0) is admitted, result.stderr
+    assert result.stdout == ("admitted" if admitted else "")
+
+
+@pytest.mark.parametrize("host", ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"])
+@pytest.mark.parametrize("mutation", ["exact", "strip-missing", "strip-changed", "extra", "unauthenticated"])
+def test_current_maturin_rustc_arguments_and_strip_policy_are_exact(host, mutation):
+    project = tomllib.loads((ROOT / "python/iroha_native/pyproject.toml").read_text())
+    strip_args = project["tool"]["maturin"]["rustc-args"]
+    assert strip_args == ["-C", "strip=none"]
+    link = "link-args=-Wl,-install_name,@rpath/iroha_native._crypto.abi3.so"
+    rustc_args = list(strip_args)
+    if mutation == "strip-missing": rustc_args = []
+    elif mutation == "strip-changed": rustc_args[-1] = "strip=symbols"
+    elif mutation == "extra": rustc_args += ["-C", "opt-level=0"]
+    if host.endswith("darwin"): rustc_args += ["-C", link]
+    arguments = ["rustc", "--jobs", "1", "--profile", "release", "--target-dir", "/inert/target",
+                 "--message-format", "json-render-diagnostics", "--locked", "--offline",
+                 "--manifest-path", "/inert/root/python/iroha_python/iroha_python_rs/Cargo.toml", "--lib"]
+    cargo_limit = len(arguments)
+    arguments += ["--", *rustc_args]
+    setup = ("original_arguments=(" + shlex.join(arguments) + ")\n"
+             f"argument_count={len(arguments)}\ncargo_argument_limit={cargo_limit}\n"
+             "command_name=rustc\nAUTHENTICATED_COMMAND_NAME=rustc\n")
+    environment = dict(IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="inert-policy",
+                       IROHA_PRIVACY_SDK_ROOT="/inert/root",
+                       IROHA_PRIVACY_AUTHENTICATED_CARGO_TARGET_DIR="/inert/target",
+                       IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR="1.99.1-" + host,
+                       IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION="1.15.0",
+                       IROHA_PRIVACY_AUTHENTICATED_MATURIN_RUSTC_LINK_ARG=link,
+                       IROHA_PRIVACY_AUTHENTICATED_MATURIN_ENCODED_RUSTFLAGS="-C\x1flink-arg=-undefined\x1f-C\x1flink-arg=dynamic_lookup",
+                       CARGO_ENCODED_RUSTFLAGS="-C\x1flink-arg=-undefined\x1f-C\x1flink-arg=dynamic_lookup",
+                       IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON="/inert/python", PYO3_PYTHON="/inert/python")
+    if mutation == "unauthenticated": environment.pop("IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY")
+    source = WRAPPER.read_text()
+    start = source.index('# Maturin 1.')
+    end = source.index("\narguments=()", start)
+    # This control isolates argv admission; the separate real harness owns PyO3
+    # file custody. Its no-op sentinel makes no claim about an actual config.
+    helpers = "assert_authenticated_maturin_pyo3_config() { :; }\n"
+    helpers += "reject_cargo_invocation() { printf '%s\\n' \"$*\" >&2; exit 1; }\n"
+    helpers += shell_function(source, "assert_authenticated_maturin_darwin_rustc_policy")
+    predicates = [source[start:end]]
+    if mutation != "unauthenticated":
+        predicates.append(shell_function(source, "assert_authenticated_maturin_arguments") +
+                          "\nassert_authenticated_maturin_arguments\n")
+    for predicate in predicates:
+        result = run_inert_shell(setup + helpers + predicate + "\nprintf admitted", **environment)
+        assert (result.returncode == 0) is (mutation == "exact"), result.stderr
+        assert result.stdout == ("admitted" if mutation == "exact" else "")
 
 
 def dispatch_script() -> str:
@@ -120,7 +211,7 @@ def test_production_pin_is_unconditional_and_original_privacy_transcript_asserti
         "Python SDK gate call inventory/order drifted", "Maturin Python transcript drifted",
         "pure SDK offline wheel build transcript drifted", "pure SDK preflight transcript drifted",
         "private wheel installation transcript drifted", "installed wheel verification transcript drifted",
-        "ABI33 record transcript drifted", "ABI33 verification transcript drifted",
+        "ABI34 record transcript drifted", "ABI34 verification transcript drifted",
         "installed-package pytest transcript drifted",
     ):
         assert assertion in harness

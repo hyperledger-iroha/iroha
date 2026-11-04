@@ -1488,6 +1488,8 @@ pub use program_header::ParsedProgramHeader;
 /// Result of parsing metadata and locating the code segment inside a program artifact.
 #[derive(Clone, Debug)]
 pub struct ParsedProgramMetadata {
+    /// Immutable host semantics admitted from the exact header hash.
+    pub host_profile: crate::HostProfileV1,
     pub metadata: ProgramMetadata,
     /// Number of bytes occupied by the metadata header.
     pub header_len: usize,
@@ -1517,6 +1519,11 @@ pub struct ParsedLiteralSection {
     pub code_offset: usize,
 }
 impl ParsedProgramMetadata {
+    /// Re-encode this admitted fixed header without changing its immutable profile.
+    #[must_use]
+    pub fn encode_header(&self) -> Vec<u8> {
+        self.metadata.encode_for_profile(self.host_profile)
+    }
     /// Length of the ordered prefix sections placed between the header and executable code.
     pub fn prefix_len(&self) -> usize {
         self.code_offset.saturating_sub(self.header_len)
@@ -1536,6 +1543,10 @@ impl ProgramMetadata {
         Self::parse_header(bytes)?.parse_sections()
     }
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_for_profile(crate::HostProfileV1::Baseline)
+    }
+    /// Encode an explicitly selected immutable host profile without changing the ABI version.
+    pub fn encode_for_profile(&self, host_profile: crate::HostProfileV1) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(MAGIC);
         v.push(self.version_major);
@@ -1545,7 +1556,7 @@ impl ProgramMetadata {
         v.extend_from_slice(&self.max_cycles.to_le_bytes());
         v.push(self.abi_version);
         let abi_hash = match self.abi_version {
-            1 => crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
+            1 => host_profile.hash(),
             _ => [0; 32],
         };
         v.extend_from_slice(&abi_hash);
@@ -1567,6 +1578,7 @@ impl ProgramMetadata {
 fn parse_program_sections(
     bytes: &[u8],
     metadata: ProgramMetadata,
+    host_profile: crate::HostProfileV1,
 ) -> Result<ParsedProgramMetadata, VMError> {
     let header_len = HEADER_SIZE;
     // Note: vector_length may be non-zero even if VECTOR flag is off; the
@@ -1618,6 +1630,7 @@ fn parse_program_sections(
         }
     }
     Ok(ParsedProgramMetadata {
+        host_profile,
         metadata,
         header_len,
         code_offset,

@@ -35,6 +35,15 @@ pub mod content_mime;
 pub mod da;
 /// Public Torii DTOs for certificate-only governance proposal drafts.
 pub mod governance_proposal_api;
+pub mod institutional_payment_admission;
+/// Exact bounded native commitment frames attached to opaque institutional preparations.
+pub mod institutional_payment_commitments;
+/// Bounded signed operational originals and exact checker payload preparation.
+pub mod institutional_payment_operations;
+/// Portable exact institutional payment quotes and native verification.
+pub mod institutional_payment_quote;
+/// Same-cut runtime and institutional protocol projection for verified fee reads.
+pub mod institutional_projection;
 /// Canonical requests and responses for the authenticated KAGEMUSHA enrollment service.
 pub mod kagemusha_enrollment;
 /// The list-query language (filter, sort, projection, pagination) shared by Torii, SDKs and CLI.
@@ -2805,3 +2814,6 @@ mod native_page_consumer_tests;
 
 #[cfg(test)]
 mod service_checked_writer_test_support;
+
+/// Complete portable institutional accounting verification with original native quorum checks.
+pub mod institutional_fee_evidence;

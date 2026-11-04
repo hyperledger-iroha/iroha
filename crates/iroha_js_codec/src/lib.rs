@@ -9,6 +9,7 @@ mod bond_instructions;
 mod error;
 mod escrow_instructions;
 mod game_instructions;
+mod institutional_payment;
 mod json_u64;
 mod kaigi;
 mod lifecycle_instructions;
@@ -1335,6 +1336,9 @@ pub fn value_to_instruction(value: json::Value) -> CodecResult<InstructionBox> {
     if let Some(instruction) = alias_setup_instruction::from_json(&value) {
         return instruction;
     }
+    if let Some(instruction) = institutional_payment::from_json(&value) {
+        return instruction;
+    }
     if let Some(instruction) = game_instructions::from_json(&value) {
         return instruction;
     }
@@ -1369,6 +1373,7 @@ pub fn value_to_instruction(value: json::Value) -> CodecResult<InstructionBox> {
             || repo_instructions::is_repo_instruction(&instruction)
             || bond_instructions::is_bond_instruction(&instruction)
             || escrow_instructions::is_conditional_escrow_instruction(&instruction)
+            || institutional_payment::is_instruction(&instruction)
             || game_instructions::is_game_instruction(&instruction)
             || verifying_key_instructions::is_verifying_key_instruction(&instruction)
             || lifecycle_instructions::is_lifecycle_instruction(&instruction)
@@ -3635,6 +3640,9 @@ pub fn instruction_to_json_value(instruction: &InstructionBox) -> CodecResult<js
         return value;
     }
     if let Some(value) = alias_setup_instruction::to_json(instruction) {
+        return value;
+    }
+    if let Some(value) = institutional_payment::to_json(instruction) {
         return value;
     }
     if let Some(value) = game_instructions::to_json(instruction) {

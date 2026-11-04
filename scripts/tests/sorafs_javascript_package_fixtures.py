@@ -19,14 +19,16 @@ CHECKSUM = b'{"component_control":"opaque original manifest; not native qualific
 # The reviewed expansion adds 28 source modules and iso_bridge_context.mjs;
 # seven dependency fixtures contribute 14 members plus one hidden lock. The
 # private-settlement/privacy-X509 exports add five modules and two typings, and
-# Petal and query helpers add four more modules.
-SOURCE_FILES = 272
-PROJECTED_MEMBERS = 269
-PROJECTED_DIST_MEMBERS = 228
-INSTALLED_MEMBERS = 284
+# Petal and query helpers add four more modules. The institutional-payment
+# public surface adds one native-backed module and one published typing;
+# the exact checker/cancellation wrapper adds institutionalOperations.js.
+SOURCE_FILES = 275
+PROJECTED_MEMBERS = 272
+PROJECTED_DIST_MEMBERS = 230
+INSTALLED_MEMBERS = 287
 REQUIRED_OUTPUTS = (
     "address.js", "atomicPrivateSettlement.js", "privateSettlement.js", "browser.js", "curveRegistry.js",
-    "ivmArtifact.js", "native.js", "nativeArtifactHash.js", "numericV1.js",
+    "ivmArtifact.js", "institutionalPayment.js", "institutionalOperations.js", "native.js", "nativeArtifactHash.js", "numericV1.js",
     "strictLosslessJson.js", "boundedByteSnapshot.js", "validationFeeTrust.js", "sorafsOrderbookPreflight.js", "sorafsOrderbookSubmission.js", "sorafsOrderbookSubmission.d.ts",
     "smartContractDeploymentSubmit.js", "sumeragiTyped.js", "tairaTestnetProfile.js",
     "toriiBrowserClient.js", "toriiClient.js", "toriiOptional.js", "kotodamaCompiler/index.js",

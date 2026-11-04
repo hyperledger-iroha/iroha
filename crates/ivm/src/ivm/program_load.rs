@@ -85,6 +85,7 @@ fn prepare_generic_image<'a>(
     let image = ProgramLoadImage {
         code_region,
         metadata: meta,
+        host_profile: parsed.host_profile,
         contract_interface: parsed.contract_interface.map(|interface| {
             let exclusively_owned = interface
                 .entrypoints

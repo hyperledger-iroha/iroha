@@ -23525,7 +23525,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// canonical Norito bytes selected by the server.
     ///
     /// This authority-bearing route is deliberately unavailable over HTTP,
-    /// JSON, redirects, mock catalogs, or without the loaded exact ABI33
+    /// JSON, redirects, mock catalogs, or without the loaded exact ABI34
     /// artifact. The returned model retains the response bytes and binds every
     /// compiled row to that artifact's natively validated local catalog and the
     /// expected network from `localSigningContext`.
@@ -23545,7 +23545,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
         // Fail before network I/O when the bridge is absent, stale, or missing
-        // any of the exact six privacy ABI33 symbols.
+        // any of the exact six privacy ABI34 symbols.
         _ = try PrivacyNativeBridge.compiledProfileCatalogV1()
         let request = try makePrivacyExact12CapabilityRequestV1(canonicalAuth: canonicalAuth)
         let (data, response) = try await sendBoundedResponse(
@@ -23608,16 +23608,16 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     /// Fetch a bounded original proof for the complete retained checkpoint.
-    /// This is transport only; `ValidationFeeFinalityV1.verify` authenticates it.
+    /// This is transport only; `ValidationFeeFinalityV2.verify` authenticates it.
     public func getValidationFeePolicyProof(checkpoint: Data,
                                             canonicalAuth: ToriiCanonicalRequestAuth) async throws -> Data {
-        let body = try ValidationFeeFinalityV1.request(checkpoint: checkpoint)
+        let body = try ValidationFeeFinalityV2.request(checkpoint: checkpoint)
         let request = try makeCanonicalAccountRequest(path: "/v1/validation-fee/policy/current/proof",
             method: .post, body: body,
             headers: ["Content-Type": "application/x-norito", "Accept": "application/x-norito",
                       "Cache-Control": "no-cache, no-store"], canonicalAuth: canonicalAuth)
         let (data, response) = try await sendBoundedResponse(request, context: "validation fee policy proof",
-            maximumBytes: ValidationFeeFinalityV1.maximumProofBytes)
+            maximumBytes: ValidationFeeFinalityV2.maximumProofBytes)
         try ensureStatus(response, equals: 200, responseBody: data)
         try ensureResponseMediaType(response, equals: "application/x-norito")
         guard !data.isEmpty else { throw ToriiClientError.invalidPayload("Validation fee proof is empty.") }
@@ -24277,16 +24277,28 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "Canonical request network must equal ToriiLocalSigningContext.networkId."
             )
         }
+        guard request.httpBodyStream == nil, let frozenURL = URL(string: url.absoluteString) else {
+            throw ToriiClientError.invalidPayload("Canonical request signing requires immutable in-memory request bytes.")
+        }
+        let frozenTransportBody = request.httpBody.map(OneMemberCanonicalRequestWitnessV1.owned)
+        let frozenCanonicalBody = body.map(OneMemberCanonicalRequestWitnessV1.owned)
         let headers = try ToriiCanonicalRequest.buildHeaders(
             method: request.httpMethod ?? "GET",
-            url: url,
-            body: body,
+            url: frozenURL,
+            body: frozenCanonicalBody,
             accountId: auth.accountId,
             privateKey: auth.privateKey,
             networkId: localSigningContext.networkId,
             timestampMs: canonicalRequestFreshness?.timestampMs() ?? currentEpochMs(),
             nonce: canonicalRequestFreshness?.nonce() ?? ToriiCanonicalRequestFreshness.randomNonce()
         )
+        // Preserve endpoint-defined canonical-body selection separately from
+        // actual transport bytes, while retaining both exact snapshots.
+        request.url = frozenURL
+        request.httpBody = frozenTransportBody
+        for name in [ToriiCanonicalRequest.headerAccount, ToriiCanonicalRequest.headerSignature,
+                     ToriiCanonicalRequest.headerTimestampMs, ToriiCanonicalRequest.headerNonce,
+                     ToriiCanonicalRequest.headerWitness] { request.setValue(nil, forHTTPHeaderField: name) }
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }

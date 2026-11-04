@@ -28,6 +28,7 @@ public enum ToriiCanonicalRequest {
     public static let headerSignature = "X-Iroha-Signature"
     public static let headerTimestampMs = "X-Iroha-Timestamp-Ms"
     public static let headerNonce = "X-Iroha-Nonce"
+    public static let headerWitness = "X-Iroha-Witness"
 
     /// Canonicalise a bounded raw query string by decoding, sorting, and re-encoding.
     public static func canonicalQueryString(from raw: String?) throws -> String {
@@ -72,6 +73,39 @@ public enum ToriiCanonicalRequest {
         return Data(rendered.utf8)
     }
 
+    /// Current network-bound canonical HTTP bytes, WITHOUT freshness suffix.
+    /// Native separately binds timestamp/nonce into its actual witness frame.
+    public static func canonicalNetworkRequestMessage(networkId: NetworkId, method: String,
+                                                      url: URL, body: Data? = nil) throws -> Data {
+        var message = Data("iroha.app.request.network.v1\0".utf8)
+        message.append(networkId.bytes)
+        message.append(try canonicalRequestMessage(method: method, url: url, body: body))
+        return message
+    }
+
+    /// Exact one-member wallet authentication with an app-owned signature callback.
+    /// Textual prefix is preserved and Native validates the actual controller;
+    /// explicit NetworkId is independently bound into the HTTP signing domain.
+    public static func buildOneMemberWitnessHeaders(method: String, url: URL, body: Data? = nil,
+        accountId: String, signerPublicKey: Data, networkId: NetworkId, timestampMs: UInt64,
+        nonce: String, sign: (Data) throws -> Data) throws -> [String: String] {
+        try validateAccount(accountId); try validateNonce(nonce)
+        let prefix = try AccountAddress.inspectI105NetworkPrefix(accountId).chainDiscriminant
+        let address = try AccountAddress.fromI105(accountId, expectedPrefix: prefix)
+        guard try address.toI105(networkPrefix: prefix) == accountId,
+              let wallet = try OneMemberWalletTransactionSignerV1.validatedMember(address: address),
+              wallet.signerPublicKey == signerPublicKey,
+              let accountHeader = canonicalRequestAccountHeaderValue(accountId) else {
+            throw OneMemberCanonicalRequestErrorV1.signerMismatch
+        }
+        let ownedBody = body.map(OneMemberCanonicalRequestWitnessV1.owned)
+        let message = try canonicalNetworkRequestMessage(networkId: networkId, method: method, url: url, body: ownedBody)
+        let witness = try OneMemberCanonicalRequestWitnessV1.encode(subject: address.canonicalBytes(),
+            canonicalNetworkMessage: message, timestampMs: timestampMs, nonce: nonce, sign: sign)
+        // Torii forbids Signature OR Timestamp OR Nonce beside a witness.
+        return [headerAccount: accountHeader, headerWitness: witness.base64EncodedString()]
+    }
+
     /// Build canonical request bytes bound to one exact genesis-derived network.
     public static func signatureMessage(networkId: NetworkId,
                                         method: String,
@@ -99,6 +133,18 @@ public enum ToriiCanonicalRequest {
         try validateAccount(accountId)
         guard let accountHeaderValue = canonicalRequestAccountHeaderValue(accountId) else {
             throw ToriiCanonicalRequestError.invalidAccountId
+        }
+        // Preserve the existing exact canonical ASCII alias signing path.
+        // Non-alias controller admission errors must propagate, never become a
+        // legacy-signature fallback for an unknown or unsupported wallet.
+        if !isCanonicalRequestAliasShape(accountId) {
+            let parsed = try AccountAddress.parseEncoded(accountId)
+            if try parsed.multisigPolicyInfo() != nil {
+                let signer = try SigningKey.ed25519(privateKey: privateKey)
+                return try buildOneMemberWitnessHeaders(method: method, url: url, body: body,
+                    accountId: accountId, signerPublicKey: signer.publicKey(), networkId: networkId,
+                    timestampMs: timestampMs, nonce: nonce, sign: { try signer.sign($0) })
+            }
         }
         let message = try signatureMessage(
             networkId: networkId,

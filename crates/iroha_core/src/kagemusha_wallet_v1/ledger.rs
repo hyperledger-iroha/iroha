@@ -34,6 +34,10 @@ pub fn activate(
         return Ok(());
     }
     let mut batch = Batch::new(c.scheme_id, c.asset_digest);
+    batch.credential = Some(CredentialRecord {
+        credential: activation.credential.clone(),
+        certificates: activation.certificates.clone(),
+    });
     batch.wallet = Some((
         c.wallet_id,
         WalletRecord {

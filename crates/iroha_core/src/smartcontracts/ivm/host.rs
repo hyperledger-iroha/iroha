@@ -929,8 +929,10 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     entrypoint_argument_record: Option<ivm::PreparedArgumentRecord>,
     // Trigger identifier for the current execution (time/by-call triggers).
     current_trigger_id: Option<TriggerId>,
-    // Block creation timestamp (UTC ms) for the current execution.
-    current_block_time_ms: Option<u64>,
+    // Signed transaction time, or deterministic trigger time; never a ledger-clock grant.
+    logical_execution_time_ms: Option<u64>,
+    // Original execution header, bound only by attached native Block/Transaction state.
+    execution_header_time_ms: Option<u64>,
     // Current block height for the execution context.
     current_block_height: Option<u64>,
     // Snapshot of durable smart-contract state persisted in WSV.
@@ -1062,6 +1064,10 @@ pub trait QueryStateSource {
     fn block_height_hint(&self) -> Option<u64> {
         None
     }
+    /// Original header time for an active native execution; query snapshots grant none.
+    fn execution_header_time_ms(&self) -> Option<u64> {
+        None
+    }
 }
 impl<'state> QueryStateSource for StateView<'state> {
     type Ref<'a>
@@ -1098,6 +1104,9 @@ impl<'state> QueryStateSource for StateBlock<'state> {
     fn block_height_hint(&self) -> Option<u64> {
         Some(self._curr_block.height().get())
     }
+    fn execution_header_time_ms(&self) -> Option<u64> {
+        Some(u64::try_from(self._curr_block.creation_time().as_millis()).unwrap_or(u64::MAX))
+    }
 }
 impl<'block, 'state> QueryStateSource for StateTransaction<'block, 'state>
 where
@@ -1112,6 +1121,9 @@ where
     }
     fn block_height_hint(&self) -> Option<u64> {
         Some(self.block_height())
+    }
+    fn execution_header_time_ms(&self) -> Option<u64> {
+        Some(self.block_unix_timestamp_ms())
     }
 }
 /// Execute a query against a concrete state reference.
@@ -1681,6 +1693,10 @@ pub struct SubscriptionContext {
 }
 /// Helpers for accessing subscription data through a query-state reference.
 pub trait QueryStateRefOps {
+    /// Require an exact admitted host profile under this root's selection and height.
+    /// # Errors
+    /// The profile is unpublished, inactive, unsupported or restricted.
+    fn require_execution_profile(&self, profile: ivm::HostProfileV1) -> Result<(), ivm::VMError>;
     /// Return the committed current privacy bounds for original attachment materialization.
     fn privacy_consensus_limits(&self) -> iroha_data_model::privacy::PrivacyConsensusLimitsV1;
     /// Committed complete source ceiling used before original-intent scratch allocation.
@@ -2395,6 +2411,25 @@ fn visit_storage_positions(
     Ok(std::ops::ControlFlow::Continue(()))
 }
 impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
+    fn require_execution_profile(&self, profile: ivm::HostProfileV1) -> Result<(), ivm::VMError> {
+        let result = match *self {
+            Self::View(state) => {
+                crate::runtime::host_profile::require_execution_profile(state, profile.hash())
+            }
+            Self::QueryView(state) => {
+                crate::runtime::host_profile::require_execution_profile(state, profile.hash())
+            }
+            Self::Block(state) => {
+                crate::runtime::host_profile::require_execution_profile(state, profile.hash())
+            }
+            Self::Transaction(state) => {
+                crate::runtime::host_profile::require_execution_profile(state, profile.hash())
+            }
+        };
+        result
+            .map(|_| ())
+            .map_err(|_| ivm::VMError::PermissionDenied)
+    }
     fn transaction_source_byte_limit(&self) -> u64 {
         match *self {
             Self::View(state) => state
@@ -3711,7 +3746,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             args: None,
             entrypoint_argument_record: None,
             current_trigger_id: None,
-            current_block_time_ms: None,
+            logical_execution_time_ms: None,
+            execution_header_time_ms: None,
             current_block_height: None,
             durable_state_base: BTreeMap::new(),
             durable_state_overlay: BTreeMap::new(),
@@ -3842,7 +3878,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             args: None,
             entrypoint_argument_record: None,
             current_trigger_id: None,
-            current_block_time_ms: None,
+            logical_execution_time_ms: None,
+            execution_header_time_ms: None,
             current_block_height: None,
             durable_state_base: BTreeMap::new(),
             durable_state_overlay: BTreeMap::new(),
@@ -3927,7 +3964,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             args: Some(args),
             entrypoint_argument_record: None,
             current_trigger_id: None,
-            current_block_time_ms: None,
+            logical_execution_time_ms: None,
+            execution_header_time_ms: None,
             current_block_height: None,
             durable_state_base: BTreeMap::new(),
             durable_state_overlay: BTreeMap::new(),
@@ -4119,6 +4157,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         ),
         crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
     > {
+        crate::runtime::host_profile::require_execution_profile(
+            state,
+            contract.host_profile().hash(),
+        )?;
         let identity =
             crate::smartcontracts::code::fetch_bound_contract_identity(state, contract_address)?
                 .ok_or_else(|| {
@@ -7729,7 +7771,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let charge_asset_def = context.charge_asset_def.clone();
         let billing = plan.billing;
         let scheduled_at_ms = subscription_state.next_charge_ms;
-        let now_ms = self.current_block_time_ms.unwrap_or(scheduled_at_ms);
+        let now_ms = self.logical_execution_time_ms.unwrap_or(scheduled_at_ms);
         let attempted_at_ms = now_ms.max(scheduled_at_ms);
         let bill_for = match billing.bill_for {
             SubscriptionBillFor::PreviousPeriod => calendar::BillingPeriod::Previous,
@@ -9718,6 +9760,7 @@ where
         S: QueryStateSource<Ref<'block> = QRef>,
     {
         self.query_state.state = Some(state.as_query_state_ref());
+        self.execution_header_time_ms = state.execution_header_time_ms();
         if let Some(block_height) = state.block_height_hint() {
             self.current_block_height = Some(block_height);
         }
@@ -9834,9 +9877,9 @@ impl<QS> CoreHostImpl<'_, '_, QS> {
     pub(crate) fn set_trigger_id(&mut self, id: TriggerId) {
         self.current_trigger_id = Some(id);
     }
-    /// Set the current block creation timestamp (UTC ms).
-    pub(crate) fn set_block_time_ms(&mut self, time_ms: u64) {
-        self.current_block_time_ms = Some(time_ms);
+    /// Set the existing logical clock: signed transaction time or trigger header time.
+    pub(crate) fn set_logical_execution_time_ms(&mut self, time_ms: u64) {
+        self.logical_execution_time_ms = Some(time_ms);
     }
     /// Set the current block height for sysvar exposure.
     pub(crate) fn set_block_height(&mut self, block_height: u64) {
@@ -11636,9 +11679,19 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     vm.set_register(10, ptr);
                     Ok(Self::sysvar_gas(payload.len()))
                 }
-                ivm::syscalls::SYSCALL_CURRENT_TIME_MS
-                | ivm::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
-                    vm.set_register(10, self.current_block_time_ms.unwrap_or(0));
+                ivm::syscalls::SYSCALL_CURRENT_TIME_MS => {
+                    vm.set_register(10, self.logical_execution_time_ms.unwrap_or(0));
+                    Ok(Self::sysvar_gas(0))
+                }
+                ivm::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+                    let time_ms = match vm.host_profile() {
+                        ivm::HostProfileV1::Baseline => self.logical_execution_time_ms.unwrap_or(0),
+                        ivm::HostProfileV1::ExecutionHeaderClock => {
+                            self.execution_header_time_ms
+                                .ok_or(ivm::VMError::PermissionDenied)?
+                        }
+                    };
+                    vm.set_register(10, time_ms);
                     Ok(Self::sysvar_gas(0))
                 }
                 ivm::syscalls::SYSCALL_SYSVAR_CHAIN_ID => {

@@ -22,16 +22,28 @@ import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 import { normalizeValidationFeePayoutBinding, normalizeValidationFeeRewardCustody } from "./governanceProposalV1.js";
 
 export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA =
-  "iroha.validation_fee.verified_policy_projection.v1";
+  "iroha.validation_fee.verified_policy_projection.v2";
+export const VALIDATION_FEE_VERIFIED_PAGE_SCHEMA =
+  "iroha.validation_fee.verified_policy_page.v2";
 export const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH =
   "/v1/validation-fee/policy/current/proof";
 export const VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION = 33;
+// Independent native JSON output admission bound; binary proof size is separate.
+export const VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES = 4 * 1024 * 1024;
+export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION = 34;
 
-const VERIFIED_PAGE_KEYS = Object.freeze(["projectionJson", "promotedCheckpointNorito"]);
+const VERIFIED_RESULT_KEYS = Object.freeze(["pageJson", "promotedCheckpointNorito"]);
+const PAGE_KEYS = Object.freeze([
+  "schema", "version", "network_id", "trusted_checkpoint_height",
+  "trusted_checkpoint_context_id", "evaluated_block_height", "evaluated_timestamp_ms",
+  "evaluated_context_id", "evaluated_block_hash", "observed_ledger_tip_height",
+  "more_available", "projection",
+]);
 const PROJECTION_KEYS = Object.freeze([
   "current_policy",
   "conversion_policy",
+  "runtime",
+  "institutional_protocol",
   "evaluated_block_hash",
   "evaluated_block_height",
   "evaluated_context_id",
@@ -48,6 +60,10 @@ const PROJECTION_KEYS = Object.freeze([
   "version",
 ]);
 const CURRENT_POLICY_KEYS = Object.freeze([
+  "schema_version",
+  "previous_policy_hash",
+  "treasury_account_id",
+  "exemption_classes",
   "activePolicyHash",
   "activePolicyVersion",
   "chargingMode",
@@ -218,7 +234,18 @@ function validateCurrentPolicy(value, label) {
   if (value === null) return;
   const policy = record(value, label);
   exactKeys(policy, CURRENT_POLICY_KEYS, label);
-  u64String(policy.activePolicyVersion, `${label}.activePolicyVersion`, true);
+  const version = u64String(policy.activePolicyVersion, `${label}.activePolicyVersion`, true);
+  if (policy.schema_version !== 1 || (policy.previous_policy_hash === null) !== (version === 1n)) {
+    throw new TypeError(`${label} has an invalid pricing schema or previous policy hash`);
+  }
+  if (policy.previous_policy_hash !== null) {
+    irohaHash32(policy.previous_policy_hash, `${label}.previous_policy_hash`);
+  }
+  canonicalAccountId(policy.treasury_account_id, `${label}.treasury_account_id`);
+  if (!Array.isArray(policy.exemption_classes) || policy.exemption_classes.length !== 1 ||
+      policy.exemption_classes[0] !== "TREASURY_PAYOUT") {
+    throw new TypeError(`${label}.exemption_classes must contain exactly TREASURY_PAYOUT`);
+  }
   irohaHash32(policy.activePolicyHash, `${label}.activePolicyHash`);
   canonicalText(policy.feeAssetDefinitionId, `${label}.feeAssetDefinitionId`);
   const feeScale = unsignedInteger(policy.feeScale, 255, `${label}.feeScale`);
@@ -257,7 +284,9 @@ function validateCurrentPolicy(value, label) {
   }
   const parliament = validateParliamentProposal(policy.parliament, "ValidationFeePolicyV1", `${label}.parliament`);
   const custody = normalizeValidationFeeRewardCustody(policy.reward_custody, `${label}.reward_custody`);
-  if (policy.feeAssetDefinitionId !== custody.ds_asset_id || parliament.enactedAtHeight + 1n !== effectiveFromHeight) {
+  if (policy.feeAssetDefinitionId !== custody.ds_asset_id ||
+      policy.treasury_account_id !== custody.treasury_account_id ||
+      parliament.enactedAtHeight + 1n !== effectiveFromHeight) {
     throw new TypeError(`${label} differs from its Parliament authority or immutable reward custody`);
   }
 }
@@ -268,8 +297,8 @@ function nativeBinding(nativeRuntime) {
     typeof native?.connectNoritoBridgeAbiVersion !== "function" ||
     native.connectNoritoBridgeAbiVersion() !==
       VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION ||
-    typeof native?.validationFeeCurrentPolicyProofRequestV1 !== "function" ||
-    typeof native?.validationFeeVerifyCurrentPolicyProofV1 !== "function"
+    typeof native?.validationFeeCurrentPolicyProofRequestV2 !== "function" ||
+    typeof native?.validationFeeVerifyCurrentPolicyProofV2 !== "function"
   ) {
     throw new Error(
       `native binding lacks the ABI ${VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION} validation-fee consensus proof verifier`,
@@ -278,14 +307,14 @@ function nativeBinding(nativeRuntime) {
   return native;
 }
 
-/** Encode the exact Norito V1 proof request for `checkpoint`. */
-function encodeValidationFeeCurrentPolicyProofRequestV1WithRuntime(
+/** Encode the exact Norito V2 proof request for `checkpoint`. */
+function encodeValidationFeeCurrentPolicyProofRequestV2WithRuntime(
   nativeRuntime,
   checkpoint,
 ) {
   const normalized = normalizeValidationFeeCheckpointV1(checkpoint);
   const native = nativeBinding(nativeRuntime);
-  const encoded = native.validationFeeCurrentPolicyProofRequestV1(
+  const encoded = native.validationFeeCurrentPolicyProofRequestV2(
     normalized.checkpointNorito,
   );
   if (!encoded || encoded.length === 0) {
@@ -295,7 +324,61 @@ function encodeValidationFeeCurrentPolicyProofRequestV1WithRuntime(
 }
 
 function projectionHeight(value, label) {
+  if (typeof value !== "number" && typeof value !== "bigint") {
+    throw new TypeError(`${label} must be a native unsigned integer token`);
+  }
   return positiveU64(value, label);
+}
+
+function validateRuntime(value) {
+  const label = "validation-fee projection.runtime";
+  const runtime = record(value, label);
+  exactKeys(runtime, ["root_scope", "selection_id", "services_profile_id"], label);
+  const root = record(runtime.root_scope, `${label}.root_scope`);
+  exactKeys(root, ["kind", "content"], `${label}.root_scope`);
+  if (root.kind === "Universal") {
+    if (root.content !== null) throw new TypeError(`${label}.root_scope Universal requires explicit null content`);
+  } else if (root.kind === "DataSpace") {
+    if ((typeof root.content !== "number" || !Number.isSafeInteger(root.content)) && typeof root.content !== "bigint") {
+      throw new TypeError(`${label}.root_scope DataSpace requires an unsigned integer token`);
+    }
+    if (BigInt(root.content) < 0n || BigInt(root.content) > MAX_U64) {
+      throw new TypeError(`${label}.root_scope DataSpace is outside uint64`);
+    }
+  } else {
+    throw new TypeError(`${label}.root_scope has an unknown kind`);
+  }
+  lowerHex32(runtime.selection_id, `${label}.selection_id`);
+  lowerHex32(runtime.services_profile_id, `${label}.services_profile_id`);
+}
+
+function validateInstitutionalProtocol(value, networkPrefix) {
+  const label = "validation-fee projection.institutional_protocol";
+  const protocol = record(value, label);
+  if (protocol.kind === "inactive") {
+    exactKeys(protocol, ["kind"], label);
+    return;
+  }
+  exactKeys(protocol, ["kind", "protocol_definition_id", "implementation_definition_id",
+    "selector_definition_id", "selector_hash", "max_approval_window_ms", "institutional_multisig_accounts"], label);
+  if (protocol.kind !== "selected" || protocol.max_approval_window_ms !== "86400000") {
+    throw new TypeError(`${label} requires the current selected institutional approval window`);
+  }
+  for (const key of ["protocol_definition_id", "implementation_definition_id", "selector_definition_id"]) {
+    lowerHex32(protocol[key], `${label}.${key}`);
+  }
+  irohaHash32(protocol.selector_hash, `${label}.selector_hash`);
+  const accounts = protocol.institutional_multisig_accounts;
+  if (!Array.isArray(accounts) || accounts.length === 0 || accounts.length > 32 || new Set(accounts).size !== accounts.length) {
+    throw new TypeError(`${label} requires 1..32 unique institutional accounts`);
+  }
+  for (const account of accounts) {
+    canonicalAccountId(account, `${label}.institutional_multisig_accounts`);
+    const { address } = AccountAddress.parseEncoded(account, networkPrefix);
+    if (!address.multisigPolicyInfo()) throw new TypeError(`${label} requires multisig controllers`);
+  }
+  // Native verifies AccountId order. Preserve its exact sequence; display or
+  // encoded-address sorting does not reproduce Rust controller ordering.
 }
 
 function freezeProjection(value) {
@@ -316,9 +399,9 @@ function freezeProjection(value) {
 
 /**
  * Locally verify one canonical Norito proof page and return its immutable
- * policy projection plus the complete promoted checkpoint from that same native verification.
+ * page metadata and optional policy projection plus its complete promoted checkpoint.
  */
-function verifyValidationFeeCurrentPolicyProofV1WithRuntime(
+function verifyValidationFeeCurrentPolicyProofV2WithRuntime(
   nativeRuntime,
   proofNorito,
   bindingValue,
@@ -330,25 +413,46 @@ function verifyValidationFeeCurrentPolicyProofV1WithRuntime(
   const checkpoint = normalizeValidationFeeCheckpointV1(checkpointValue);
   const proof = boundedBytes(proofNorito, "proofNorito", VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES);
   const native = nativeBinding(nativeRuntime);
-  const page = record(native.validationFeeVerifyCurrentPolicyProofV1(
+  const result = record(native.validationFeeVerifyCurrentPolicyProofV2(
     proof,
     Buffer.from(networkIdBytes(binding.networkId, "validation-fee ledger binding.networkId")),
     Buffer.from(binding.policyChainGenesisHash, "hex"),
     checkpoint.checkpointNorito,
     networkPrefix,
-  ), "native validation-fee verified page");
-  exactKeys(page, VERIFIED_PAGE_KEYS, "native validation-fee verified page");
+  ), "native validation-fee verified result");
+  exactKeys(result, VERIFIED_RESULT_KEYS, "native validation-fee verified result");
   const promotedCheckpoint = normalizeValidationFeeCheckpointV1({
-    checkpointNorito: page.promotedCheckpointNorito,
+    checkpointNorito: result.promotedCheckpointNorito,
   });
-  const json = page.projectionJson;
-  if (typeof json !== "string" || json.length === 0) {
-    throw new Error("native validation-fee verifier returned no projection");
+  const json = result.pageJson;
+  if (typeof json !== "string" || json.length === 0 ||
+      Buffer.byteLength(json, "utf8") > VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES) {
+    throw new Error("native validation-fee verifier returned no bounded page JSON");
   }
-  const projection = record(
-    parseStrictLosslessIntegerJson(json, "validation-fee verified projection"),
-    "validation-fee verified projection",
-  );
+  const page = record(parseStrictLosslessIntegerJson(json, "validation-fee verified page"),
+    "validation-fee verified page");
+  exactKeys(page, PAGE_KEYS, "validation-fee verified page");
+  if (page.schema !== VALIDATION_FEE_VERIFIED_PAGE_SCHEMA || page.version !== 2 ||
+      page.network_id !== binding.networkId.toString()) {
+    throw new TypeError("validation-fee verified page differs from its immutable binding");
+  }
+  const trustedHeight = u64String(page.trusted_checkpoint_height, "validation-fee page.trusted_checkpoint_height", true);
+  const evaluatedHeight = u64String(page.evaluated_block_height, "validation-fee page.evaluated_block_height", true);
+  const observedHeight = u64String(page.observed_ledger_tip_height, "validation-fee page.observed_ledger_tip_height", true);
+  u64String(page.evaluated_timestamp_ms, "validation-fee page.evaluated_timestamp_ms");
+  for (const key of ["trusted_checkpoint_context_id", "evaluated_context_id", "evaluated_block_hash"]) {
+    irohaHash32(page[key], `validation-fee page.${key}`);
+  }
+  if (typeof page.more_available !== "boolean" || evaluatedHeight < trustedHeight ||
+      observedHeight < evaluatedHeight || page.more_available !== (evaluatedHeight < observedHeight) ||
+      (page.more_available && evaluatedHeight === trustedHeight)) {
+    throw new TypeError("validation-fee checkpoint promotion did not advance consistently");
+  }
+  if (page.projection === null) {
+    if (!page.more_available) throw new TypeError("terminal validation-fee page requires a nonnull projection");
+    return Object.freeze({ page: freezeProjection(page), promotedCheckpoint });
+  }
+  const projection = record(page.projection, "validation-fee verified projection");
   exactKeys(
     projection,
     PROJECTION_KEYS,
@@ -360,7 +464,7 @@ function verifyValidationFeeCurrentPolicyProofV1WithRuntime(
   );
   if (
     projection.schema !== VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA ||
-    projection.version !== 1 ||
+    projection.version !== 2 ||
     projection.network_id !== binding.networkId.toString() ||
     projection.policy_chain_genesis_hash !== binding.policyChainGenesisHash
   ) {
@@ -419,32 +523,32 @@ function verifyValidationFeeCurrentPolicyProofV1WithRuntime(
     normalized.evaluated_block_height,
     "validation-fee projection.conversion_policy",
   );
-  if (
-    normalized.evaluated_block_height < normalized.trusted_checkpoint_height ||
-    normalized.observed_ledger_tip_height < normalized.evaluated_block_height ||
-    normalized.more_available !== (normalized.evaluated_block_height < normalized.observed_ledger_tip_height) ||
-    (normalized.more_available && normalized.evaluated_block_height === normalized.trusted_checkpoint_height)
-  ) {
-    throw new TypeError("validation-fee checkpoint promotion did not advance consistently");
+  validateRuntime(normalized.runtime);
+  validateInstitutionalProtocol(normalized.institutional_protocol, networkPrefix);
+  for (const key of ["network_id", "trusted_checkpoint_context_id", "evaluated_context_id", "evaluated_block_hash", "more_available"]) {
+    if (normalized[key] !== page[key]) throw new TypeError(`validation-fee projection.${key} differs from its verified page`);
   }
-  return Object.freeze({ projection: freezeProjection(normalized), promotedCheckpoint });
+  for (const key of ["trusted_checkpoint_height", "evaluated_block_height", "observed_ledger_tip_height"]) {
+    if (normalized[key].toString() !== page[key]) throw new TypeError(`validation-fee projection.${key} differs from its verified page`);
+  }
+  return Object.freeze({ page: freezeProjection({ ...page, projection: normalized }), promotedCheckpoint });
 }
 
 /** @internal Create validation-fee consensus codecs for one immutable runtime. */
 export function createValidationFeeConsensusApi(nativeRuntime) {
   return Object.freeze({
-    encodeValidationFeeCurrentPolicyProofRequestV1: (checkpoint) =>
-      encodeValidationFeeCurrentPolicyProofRequestV1WithRuntime(
+    encodeValidationFeeCurrentPolicyProofRequestV2: (checkpoint) =>
+      encodeValidationFeeCurrentPolicyProofRequestV2WithRuntime(
         nativeRuntime,
         checkpoint,
       ),
-    verifyValidationFeeCurrentPolicyProofV1: (
+    verifyValidationFeeCurrentPolicyProofV2: (
       proofNorito,
       bindingValue,
       checkpointValue,
       networkPrefix,
     ) =>
-      verifyValidationFeeCurrentPolicyProofV1WithRuntime(
+      verifyValidationFeeCurrentPolicyProofV2WithRuntime(
         nativeRuntime,
         proofNorito,
         bindingValue,
@@ -457,24 +561,24 @@ export function createValidationFeeConsensusApi(nativeRuntime) {
 const DEFAULT_VALIDATION_FEE_CONSENSUS_API =
   createValidationFeeConsensusApi(defaultNativeRuntime);
 
-/** Encode the exact Norito V1 proof request for `checkpoint`. */
-export function encodeValidationFeeCurrentPolicyProofRequestV1(checkpoint) {
+/** Encode the exact Norito V2 proof request for `checkpoint`. */
+export function encodeValidationFeeCurrentPolicyProofRequestV2(checkpoint) {
   return DEFAULT_VALIDATION_FEE_CONSENSUS_API
-    .encodeValidationFeeCurrentPolicyProofRequestV1(checkpoint);
+    .encodeValidationFeeCurrentPolicyProofRequestV2(checkpoint);
 }
 
 /**
  * Locally verify one canonical Norito proof page and return its immutable
- * policy projection plus the complete promoted checkpoint from that same native verification.
+ * page metadata and optional policy projection plus its complete promoted checkpoint.
  */
-export function verifyValidationFeeCurrentPolicyProofV1(
+export function verifyValidationFeeCurrentPolicyProofV2(
   proofNorito,
   bindingValue,
   checkpointValue,
   networkPrefix,
 ) {
   return DEFAULT_VALIDATION_FEE_CONSENSUS_API
-    .verifyValidationFeeCurrentPolicyProofV1(
+    .verifyValidationFeeCurrentPolicyProofV2(
       proofNorito,
       bindingValue,
       checkpointValue,

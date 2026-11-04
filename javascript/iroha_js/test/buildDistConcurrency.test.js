@@ -34,6 +34,8 @@ const REQUIRED_OUTPUTS = [
   "address.js",
   "curveRegistry.js",
   "ivmArtifact.js",
+  "institutionalPayment.js",
+  "institutionalOperations.js",
   "smartContractDeploymentSubmit.js",
   "sumeragiTyped.js",
   "toriiClient.js",
@@ -538,3 +540,21 @@ test("a symlinked crash backup is never promoted to the dist root", async () => 
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
 });
+
+for (const selected of ["institutionalPayment.js", "institutionalOperations.js"]) {
+  test(`missing ${selected} refuses a replacement distribution without discarding published originals`, async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "iroha-js-institutional-required-"));
+    try {
+      cpSync(join(ROOT, "src"), join(fixtureRoot, "src"), { recursive: true });
+      await runBuild(fixtureRoot);
+      const original = directoryDigest(join(fixtureRoot, "dist"));
+      rmSync(join(fixtureRoot, "src", selected));
+      await assert.rejects(runBuild(fixtureRoot), /missing|required/iu);
+      assert.equal(directoryDigest(join(fixtureRoot, "dist")), original);
+      assert.equal(existsSync(join(fixtureRoot, "dist", selected)), true);
+      assertNoPublicationArtifacts(fixtureRoot);
+    } finally {
+      rmSync(fixtureRoot, { recursive: true, force: true });
+    }
+  });
+}

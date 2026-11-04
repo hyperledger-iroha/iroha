@@ -373,6 +373,7 @@ pub struct MockWorldStateView {
     contract_instances: HashMap<ContractAddress, MockContractInstance>,
     /// Logical wall-clock timestamp used for time-gated operations (ms since epoch).
     current_time_ms: u64,
+    execution_header_time_ms: Option<u64>,
     /// Deterministic block height reported to contracts; local tests advance it explicitly.
     current_block_height: u64,
     /// Slot length (ms) used to derive current slot for expiry checks.
@@ -417,6 +418,7 @@ impl MockWorldStateView {
             vrf_epoch_seeds: BTreeMap::new(),
             contract_instances: HashMap::new(),
             current_time_ms: 0,
+            execution_header_time_ms: None,
             current_block_height: 0,
             slot_length_ms: 1,
             axt_max_clock_skew_ms: 0,
@@ -1973,6 +1975,11 @@ impl WsvHost {
         self.wsv.set_current_time_ms(ts);
         self.refresh_axt_policy();
     }
+    /// Configure a test execution-header clock independently of caller logical time.
+    pub fn set_execution_header_time_ms(&mut self, time_ms: u64) {
+        self.wsv.execution_header_time_ms = Some(time_ms);
+    }
+
     fn log_read_key(&mut self, key: &str) {
         self.actual_access.read_keys.insert(key.to_string());
     }
@@ -4220,8 +4227,19 @@ impl IVMHost for WsvHost {
                 vm.set_register(10, ptr);
                 Ok(Self::sysvar_gas(payload.len()))
             }
-            syscalls::SYSCALL_CURRENT_TIME_MS | syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+            syscalls::SYSCALL_CURRENT_TIME_MS => {
                 vm.set_register(10, self.wsv.current_time_ms());
+                Ok(Self::sysvar_gas(0))
+            }
+            syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
+                let time_ms = match vm.host_profile() {
+                    crate::HostProfileV1::Baseline => self.wsv.current_time_ms(),
+                    crate::HostProfileV1::ExecutionHeaderClock => self
+                        .wsv
+                        .execution_header_time_ms
+                        .ok_or(VMError::PermissionDenied)?,
+                };
+                vm.set_register(10, time_ms);
                 Ok(Self::sysvar_gas(0))
             }
             syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT => {

@@ -124,6 +124,14 @@ enum NoritoBridgeLoader {
         "soranet_mldsa_sign",
         "soranet_mldsa_verify"
     ]
+    static let validationFeeProofRequiredSymbols = [
+        "connect_norito_validation_fee_current_policy_proof_request_v2",
+        "connect_norito_validation_fee_current_policy_proof_verify_v2"
+    ]
+    static let canonicalRequestWitnessRequiredSymbols = [
+        "connect_norito_canonical_request_witness_prepare_v1",
+        "connect_norito_canonical_request_witness_finalize_v1"
+    ]
     static let chainDiscriminantScopeRequiredSymbols = [
         "connect_norito_chain_discriminant_scope_enter",
         "connect_norito_chain_discriminant_scope_exit"
@@ -169,7 +177,7 @@ enum NoritoBridgeLoader {
         "connect_norito_private_settlement_committee_proof_response_verify_v1",
         "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
         "connect_norito_private_settlement_audit_approval_response_verify_v1"
-    ] + chainDiscriminantScopeRequiredSymbols + accelerationRequiredSymbols + mldsaRequiredSymbols
+    ] + canonicalRequestWitnessRequiredSymbols + validationFeeProofRequiredSymbols + chainDiscriminantScopeRequiredSymbols + accelerationRequiredSymbols + mldsaRequiredSymbols
 
     private typealias BridgeAbiVersionFn = @convention(c) () -> UInt32
 
@@ -180,7 +188,7 @@ enum NoritoBridgeLoader {
     }
 
     static func expectedBridgeAbiVersion(for identifier: String) -> UInt32 {
-        return 33
+        return 34
     }
 
     static func isSupportedBridgeAbiVersion(_ actual: UInt32?, for identifier: String = currentIdentifier()) -> Bool {
@@ -1987,6 +1995,14 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         self.loadedBridgeAbiVersion = abiVersion
 
         let staticHandle = dlopen(nil, RTLD_NOW | RTLD_GLOBAL)
+        guard NoritoBridgeLoader.canonicalRequestWitnessRequiredSymbols.allSatisfy({ symbol in
+            staticHandle.flatMap { dlsym($0, symbol) } != nil
+        }) else {
+            self.loadedBridgeAbiVersion = nil
+            NSLog("[NoritoNativeBridge] missing canonical one-member witness exports")
+            return
+        }
+
         guard let mldsaParameters = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_parameters") }),
               let mldsaGenerateKeypair = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_generate_keypair") }),
               let mldsaSign = staticHandle.flatMap({ dlsym($0, "soranet_mldsa_sign") }),
@@ -2016,7 +2032,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         }) else {
             self.loadedBridgeAbiVersion = nil
             NSLog(
-                "[NoritoNativeBridge] statically linked bridge is missing mandatory ABI-33 exports"
+                "[NoritoNativeBridge] statically linked bridge is missing mandatory ABI-34 exports"
             )
             return
         }

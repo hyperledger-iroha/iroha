@@ -59,8 +59,10 @@ def test_native_abi_projection_uses_original_policy() -> None:
 @pytest.mark.parametrize("old,new", [
     ('"connectNoritoBridgeAbiVersion",', ''),
     ('"verifySorafsOrderbookSubmissionReceiptV1",', '"verifyOtherReceipt",'),
+    ('"validationFeeCurrentPolicyProofRequestV2",', ''),
+    ('"validationFeeVerifyCurrentPolicyProofV2",', '"validationFeeVerifyCurrentPolicyProofV1",'),
     ('"validationFeeCurrentPolicyProofRequestV1",', ''),
-    ('"validationFeeVerifyCurrentPolicyProofV1",', '"validationFeeVerifyHijiriQuoteResponseV1",'),
+    ('"validationFeeVerifyCurrentPolicyProofV1",', ''),
     ('"validationFeeHijiriQuoteRequestV1",', ''),
     ('"validationFeeVerifyHijiriQuoteResponseV1",', ''),
     ('!RETIRED_ABI_SYMBOLS.includes(name)', 'true'),

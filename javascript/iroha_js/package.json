@@ -147,6 +147,10 @@
     "./private-settlement": {
       "types": "./private-settlement.d.ts",
       "import": "./dist/privateSettlement.js"
+    },
+    "./institutional-payment": {
+      "types": "./institutional-payment.d.ts",
+      "import": "./dist/institutionalPayment.js"
     }
   },
   "typesVersions": {
@@ -237,6 +241,9 @@
       ],
       "private-settlement": [
         "./private-settlement.d.ts"
+      ],
+      "institutional-payment": [
+        "./institutional-payment.d.ts"
       ]
     }
   },
@@ -326,7 +333,8 @@
     "game-resources.d.ts",
     "nft.d.ts",
     "petal.d.ts",
-    "privacy-x509.d.ts"
+    "privacy-x509.d.ts",
+    "institutional-payment.d.ts"
   ],
   "browser": {
     "./dist/authenticatedBlockProofs.js": "./dist/authenticatedBlockProofs.browser.js",

@@ -137,7 +137,7 @@ pub fn signed_genesis_fixture_for_state(
         chain_id,
         genesis_key,
         validators,
-        instructions,
+        (instructions, Vec::new()),
         npos_genesis_parameters(npos)
             .into_iter()
             .chain([staking])

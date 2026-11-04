@@ -1969,6 +1969,112 @@ fn post_genesis_fund_mismatch_preserves_balances_vault_and_transcripts() {
     assert_eq!(stx.pending_transfer_transcript_count_for_testing(), 0);
 }
 #[test]
+fn fee_sponsor_program_creation_rejects_slash_ids_for_ordinary_owner() {
+    assert_fee_sponsor_creation_rejects_slash_ids(false);
+}
+#[test]
+fn fee_sponsor_program_creation_rejects_slash_ids_during_genesis() {
+    assert_fee_sponsor_creation_rejects_slash_ids(true);
+}
+fn assert_fee_sponsor_creation_rejects_slash_ids(genesis: bool) {
+    use iroha_data_model::{
+        account::address::ChainDiscriminantGuard,
+        isi::nexus::CreateFeeSponsorProgram,
+        nexus::{FeeSponsorProgram, FeeSponsorProgramId},
+    };
+    let _chain = ChainDiscriminantGuard::enter(369);
+    let state = component_state_with_crypto_policy(State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    ));
+    let header = BlockHeader::new(
+        NonZeroU64::new(if genesis { 1 } else { 2 }).expect("nonzero height"),
+        None,
+        None,
+        0,
+        0,
+    );
+    let mut block = state.block(header);
+    let mut stx = block.transaction();
+    assert_eq!(crate::executor::is_initial_genesis_context(&stx), genesis);
+    for account in [ALICE_ID.clone(), BOB_ID.clone()] {
+        Register::account(Account::new(account))
+            .execute(&ALICE_ID, &mut stx)
+            .expect("register the sponsor and bootstrap authority");
+    }
+    // Exercise the genesis ownership exception as well as the ordinary owner.
+    let authority = if genesis { &*BOB_ID } else { &*ALICE_ID };
+    let valid = FeeSponsorProgram::new(
+        FeeSponsorProgramId::new(
+            ALICE_ID.clone(),
+            "valid_program".parse().expect("valid sponsor-local name"),
+        ),
+        ALICE_ID.clone(),
+    );
+    CreateFeeSponsorProgram {
+        program: valid.clone(),
+    }
+    .execute(authority, &mut stx)
+    .expect("the same authority and lifecycle admit a valid program");
+    let programs_before = stx
+        .world
+        .fee_sponsor_programs
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    let accounts_before = stx
+        .world
+        .accounts
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    for name in ["a/b", "/a", "a/", "/"] {
+        let raw = FeeSponsorProgramId {
+            sponsor: ALICE_ID.clone(),
+            name: name.parse().expect("generic Name permits slash"),
+        };
+        let binary: FeeSponsorProgramId = norito::decode_canonical(
+            &norito::encode_canonical(&raw).expect("encode unchanged ID layout"),
+        )
+        .expect("decode raw binary ID");
+        let object: FeeSponsorProgramId = norito::json::from_value(
+            norito::json::to_value(&raw).expect("encode unchanged ID object"),
+        )
+        .expect("decode raw object ID");
+        for id in [raw, binary, object] {
+            let error = CreateFeeSponsorProgram {
+                program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
+            }
+            .execute(authority, &mut stx)
+            .expect_err("an invalid storage-key literal must never reach ledger state");
+            assert!(format!("{error:?}").contains("must use `sponsor/program`"));
+            assert!(stx.world.fee_sponsor_programs.get(&id).is_none());
+            assert_eq!(
+                stx.world
+                    .fee_sponsor_programs
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>(),
+                programs_before
+            );
+            assert_eq!(
+                stx.world
+                    .accounts
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>(),
+                accounts_before
+            );
+            assert!(stx.world.fee_sponsor_program_revisions.iter().next().is_none());
+            assert!(stx.world.fee_sponsor_enrollments.iter().next().is_none());
+            assert!(stx.world.fee_sponsor_vaults.iter().next().is_none());
+            assert!(stx.world.fee_sponsor_budget_counters.iter().next().is_none());
+            assert_eq!(stx.pending_transfer_transcript_count_for_testing(), 0);
+        }
+    }
+}
+#[test]
 fn fee_sponsor_program_rejects_unregistered_payout_account() {
     use iroha_data_model::{
         isi::nexus::CreateFeeSponsorProgram,

@@ -258,7 +258,7 @@ fn the_release_digest_binds_the_build_and_every_implemented_definition() {
 }
 
 #[test]
-fn the_baseline_activates_the_host_profiles_the_release_implements() {
+fn the_baseline_activates_only_its_frozen_host_profile() {
     let catalog = release_catalog().expect("catalog");
     let implemented = release_host_profiles(catalog);
     assert!(
@@ -269,9 +269,26 @@ fn the_baseline_activates_the_host_profiles_the_release_implements() {
         catalog.definitions[id],
         DefinitionDescriptorV1::HostProfile(_)
     )));
+    let baseline = vec![
+        catalog
+            .host_profile_definition(ivm::HostProfileV1::Baseline)
+            .unwrap(),
+    ];
     assert_eq!(
         active_host_profiles(&catalog.baseline, &catalog.definitions),
-        implemented
+        baseline
+    );
+    assert_eq!(
+        implemented.len(),
+        2,
+        "the independent clock profile is supported but not founded"
+    );
+    assert!(
+        !baseline.contains(
+            &catalog
+                .host_profile_definition(ivm::HostProfileV1::ExecutionHeaderClock)
+                .unwrap()
+        )
     );
     let state = crate::state::State::new_for_testing(
         crate::state::World::default(),
@@ -280,7 +297,7 @@ fn the_baseline_activates_the_host_profiles_the_release_implements() {
     );
     assert_eq!(
         committed_host_profiles(&state.world_view()),
-        implemented,
+        baseline,
         "a World founded on the baseline requires exactly its host profiles"
     );
 }

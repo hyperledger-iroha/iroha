@@ -713,3 +713,28 @@ named_route_policy_test!(
         assert_eq!(validate_catalog(&routes.map(|(route, _, _)| route)), Ok(()));
     }
 );
+
+#[test]
+fn institutional_operational_reads_are_exact_account_signed_private_reads() {
+    for route in [
+        runtime_governance::VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_QUERY,
+        runtime_governance::VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_RESOLVE,
+    ] {
+        assert_route_policy(
+            route,
+            RoutePolicyExpectation {
+                method: Some(HttpMethod::Post),
+                surface: Some(ApiSurface::Public),
+                effect: Some(RouteEffect::ReadOnly),
+                admission: Some(AdmissionPolicy::AuthenticatedAccount),
+                authentication: Some(AuthenticationPolicy::CanonicalAccountSignature),
+                projections: Some(RouteProjections::OPENAPI_AND_SDK),
+                mcp: Some(false),
+                cors_options: Some(true),
+                app_api_enabled: Some(true),
+                cataloged: Some(true),
+                ..RoutePolicyExpectation::default()
+            },
+        );
+    }
+}

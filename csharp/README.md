@@ -17,10 +17,10 @@ the domain-separated complete-artifact hash. Singular manifest queries use
 Singular queries use the current native query discriminants and Norito newtype
 framing. Domain endorsement queries and domain transfer/metadata instructions require the fully qualified `domain.dataspace`
 identity, for example `banka.universal`.
-These operations require the ABI-33 Rust domain validator and exact canonical ASCII
+These operations require the ABI-34 Rust domain validator and exact canonical ASCII
 labels, including admitted IDNA A-labels; raw Unicode and alternate spellings are
 rejected. The native pinned UTS-46 owner also decides underscore and hyphen admission.
-Name encoding uses the ABI-33 Rust NFC validator and requires its dedicated export.
+Name encoding uses the ABI-34 Rust NFC validator and requires its dedicated export.
 Names retain exact canonical Unicode spelling within 255 UTF-8 bytes; reserved
 separators, noncanonical NFC and invalid UTF-16 input are rejected before encoding.
 NFT instructions use the same fully qualified domain inside `name$domain.dataspace`.
@@ -36,7 +36,7 @@ field and the `TriggerId`/`Json` newtype fields; transaction metadata uses that 
 - A canonical, domainless I105 account ID and its 32-byte Ed25519 seed for signing
 
 Account construction, parsing, and every operation that admits account identities
-require the packaged ABI-33 Rust bridge for the current runtime identifier. Privacy
+require the packaged ABI-34 Rust bridge for the current runtime identifier. Privacy
 and native SoraFS validation use the same bridge. Transport-only anonymous reads do
 not construct account identities.
 
@@ -386,7 +386,7 @@ variables. The executable sample lives in `samples/Hyperledger.Iroha.Sdk.Sample`
 
 `global.json` selects Microsoft.Testing.Platform for the .NET 10 test runner.
 Run from `csharp/` so both the SDK pin and runner selection apply. Native-dependent
-tests require the matching ABI-33 bridge; missing native artifacts fail the suite.
+tests require the matching ABI-34 bridge; missing native artifacts fail the suite.
 For focused validation, use the platform's method selector from that directory:
 
 ```bash
@@ -465,15 +465,15 @@ application call view does not provide this retained model. Decoding does not
 verify the response's authenticity, roster root, proof, canonical account order,
 or account-rekey authority; those remain with the trusted ledger and verifier.
 
-Call names and metadata keys use the same ABI-33 Rust NFC validator as general
+Call names and metadata keys use the same ABI-34 Rust NFC validator as general
 transaction Name encoding. Canonical Unicode is retained exactly; there is no
-managed normalization or fallback. Kaigi domains use the same ABI-33 Rust
+managed normalization or fallback. Kaigi domains use the same ABI-34 Rust
 UTS-46 validator as other domain instructions, accepting canonical ASCII labels
 including admitted IDNA A-labels and rejecting alternate spellings without
 normalization. Display text supports UTF-8. Account instruction
 encoding covers all eleven published controller curve IDs and complete canonical
 multisig policies with a u16 member count. Address decoding checks key envelopes;
-every public address constructor and parser additionally requires the ABI-33
+every public address constructor and parser additionally requires the ABI-34
 Rust address owner for complete key and policy admission. Missing native
 validation raises `NativeBridgeUnavailable`; structural checks cannot admit an
 account by themselves. Canonical I105 parsing rejects surrounding Unicode
@@ -628,7 +628,7 @@ This uses Core's default change diversifier; reusing a nondefault input diversif
 would produce another owner. `ConfidentialNotes` supplies native-backed default
 diversifier, owner, commitment, root and path helpers without managed cryptography.
 
-Run the two-proof disposable example with the current ABI-33 runtime library
+Run the two-proof disposable example with the current ABI-34 runtime library
 available to the .NET loader. `ConfidentialProverException.Code == -101` means
 the bridge is missing or lacks the required wallet contract; install the matching
 current native artifact for your runtime identifier before retrying:

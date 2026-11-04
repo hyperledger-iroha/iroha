@@ -11,6 +11,7 @@
 //! signing. Retained E5 and E6 bytes survive retries; this module grants no Bootstrap proof
 //! capability and never replaces the complete source-qualified wallet-open boundary.
 
+mod account;
 mod carrier;
 mod credential;
 pub mod issuer_worker;

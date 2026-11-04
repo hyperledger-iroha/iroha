@@ -1767,10 +1767,31 @@ transaction call it is the signed transaction's creation time, which the
 signer chooses within the node's admission tolerance; do not treat it as an
 independent clock for deadlines that the signer must not influence. Trigger
 calls receive the block-header creation time. Test hosts use an explicitly
-configured value that defaults to `0`. No host reads wall-clock time, and
-there is no separate block clock for transaction calls because the enclosing
-block is not finalized while they execute. `context::block_height()` is the
-height of the block being built.
+configured value that defaults to `0`. No host reads wall-clock time.
+
+`context::block_time_ms()` requires the explicit `execution-header-clock-v1`
+compiler target (`koto build --host-profile execution-header-clock-v1`). Baseline
+compilation rejects this accessor. Under that new immutable profile it reads
+the original native execution header supplied
+by `StateBlock` or `StateTransaction`. That header is fixed before execution
+and certified together with the resulting block; this accessor does not claim
+an independently finalized wall clock during execution. The signed transaction
+creation time cannot fill this field. Nested calls retain the original header,
+and replay must use that same header. Query snapshots without an active header
+and hosts without explicit header context reject with `PermissionDenied` before
+publishing a value. Isolated test hosts have a separate header fixture setter.
+The `koto test` driver currently targets `baseline-v1` and does not supply an
+independent execution-header fixture. It therefore rejects contracts using this
+accessor; use the native IVM/Core clock fixtures for this profile's qualification.
+Transaction time must not be substituted to make a CLI test pass.
+`context::block_height()` is the height of the block being built.
+
+The baseline profile, its descriptor and logical `SYSVAR_BLOCK_TIME_MS` behavior
+remain frozen. The distinct header-clock profile has its own exact commitment
+over the unchanged baseline descriptor plus a clock override. It requires a
+qualified new host definition and governed selection activation; merely compiling
+or recognizing its artifact hash does not activate it. Existing selected
+definitions must never be reinterpreted.
 
 ### Diagnostics
 

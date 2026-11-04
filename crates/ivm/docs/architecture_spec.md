@@ -260,3 +260,29 @@ metrics in `ivm::metrics`, independent of the node telemetry crate; Core
 registers `ivm::metrics::collector()` with the node registry when telemetry
 starts. Byte trees have no infallible `Clone` wrapper; internal copies
 explicitly choose the fallible local or original-lease path.
+
+
+### Execution clock sources
+
+`CURRENT_TIME_MS` keeps the logical execution clock: signed transaction creation
+time for transaction calls, and native header time for triggers. The frozen
+`baseline-v1` profile retains its existing `SYSVAR_BLOCK_TIME_MS` logical-clock
+behavior and exact ABI descriptor framing revision 10. Baseline source compilation
+does not expose `context::block_time_ms()`.
+
+The separate `execution-header-clock-v1` host profile binds `SYSVAR_BLOCK_TIME_MS`
+to the original active native block header. Nested calls select their own admitted
+profile while retaining that header; replay uses the original header. A signer
+cannot supply it through transaction metadata. The resulting block certificate
+authenticates header and execution result together. Missing header context,
+including a query-only snapshot, rejects before publishing a result. Isolated
+hosts require an explicit independent header fixture.
+
+The new profile commitment frames the unchanged baseline descriptor plus its
+clock-semantics override under a distinct domain. Compilation explicitly selects
+it with `CompilerOptions.host_profile` or `koto build --host-profile
+execution-header-clock-v1`. Header, CNTR and manifest hashes must agree, and the
+admitted profile survives preparation, VM snapshots and nested loading. Unknown
+hashes have no fallback. This does not authorize deployment: the execution root
+must govern the new immutable host definition into its selected closure. Existing
+selected definitions, histories and snapshots are never rewritten in place.

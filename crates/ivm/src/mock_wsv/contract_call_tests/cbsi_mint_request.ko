@@ -1,0 +1,250 @@
+seiyaku MintRequestProposal {
+    permission AssetManager;
+    permission CanInvokeContractEntrypoint;
+
+    error enum MintRequestError {
+        DuplicateProposal = 2601, UnknownProposal = 2602, ProposalNotPending = 2603, InvalidAmount = 2604, InvalidTtl = 2605, CreationAuthorityMismatch = 2606, ProposalExpired = 2607, ApprovalAuthorityMismatch = 2608, CancellationAuthorityMismatch = 2609, PrincipalsMustDiffer = 2610, BeneficiaryMismatch = 2611, AssetMismatch = 2612,
+    }
+
+    const int STATUS_PENDING = 1;
+    const int STATUS_FINALIZED = 2;
+    const int STATUS_CANCELED = 3;
+    const int MAX_PROPOSAL_TTL_MS = 86400000;
+    struct Request {
+        Name proposal_id, AccountId creation_account, AccountId approval_account, bytes creation_multisig_alias_fqn, AssetDefinitionId asset_definition, AccountId to_account, quantity amount, int status, int created_at_ms, int expires_at_ms, int finalized_at_ms, int canceled_at_ms,
+    }
+    event MintRequestCreated {
+        Name proposal_id,
+        AccountId creation_account,
+        AccountId approval_account,
+        bytes creation_multisig_alias_fqn,
+        AssetDefinitionId asset_definition,
+        AccountId to_account,
+        quantity amount,
+        int status,
+        int created_at_ms,
+        int expires_at_ms,
+        int finalized_at_ms,
+        int canceled_at_ms,
+    }
+    event MintRequestFinalized {
+        Name proposal_id,
+        AccountId creation_account,
+        AccountId approval_account,
+        bytes creation_multisig_alias_fqn,
+        AssetDefinitionId asset_definition,
+        AccountId to_account,
+        quantity amount,
+        int status,
+        int created_at_ms,
+        int expires_at_ms,
+        int finalized_at_ms,
+        int canceled_at_ms,
+    }
+
+    state StateMap<Name, Request> Requests;
+    state StateMap<Name, int> ProposalStatus;
+    fn ensure_new(Name proposal_id) {
+        require(!ProposalStatus.contains(proposal_id), MintRequestError::DuplicateProposal);
+        require(!Requests.contains(proposal_id), MintRequestError::DuplicateProposal);
+    }
+
+    fn ensure_pending_request(Name proposal_id) {
+        require(ProposalStatus.contains(proposal_id), MintRequestError::UnknownProposal);
+        require(Requests.contains(proposal_id), MintRequestError::UnknownProposal);
+        require(
+            ProposalStatus.get(proposal_id).unwrap_or(0) == STATUS_PENDING,
+            MintRequestError::ProposalNotPending,
+        );
+    }
+
+    kotoage fn create_mint_request(
+        Name proposal_id,
+        bytes creation_multisig_alias_fqn,
+        AccountId to_account,
+        AssetDefinitionId asset_definition,
+        quantity amount,
+        int ttl_ms,
+    ) authorize(CanInvokeContractEntrypoint) {
+        let quantity zero = 0;
+        require(amount > zero, MintRequestError::InvalidAmount);
+        require(ttl_ms > 0 && ttl_ms <= MAX_PROPOSAL_TTL_MS, MintRequestError::InvalidTtl);
+        require(
+            asset_definition == AssetDefinitionId::parse("7ZepsJTHCVLKsrFFNZGSRGZgvBhv"),
+            MintRequestError::AssetMismatch,
+        );
+        require(
+            creation_multisig_alias_fqn == b"cbdc@pob.cbsi"
+                || creation_multisig_alias_fqn == b"cbdc@bred.cbsi"
+                || creation_multisig_alias_fqn == b"cbdc@anz.cbsi"
+                || creation_multisig_alias_fqn == b"cbdc@bsp.cbsi",
+            MintRequestError::CreationAuthorityMismatch,
+        );
+        ensure_new(proposal_id);
+        let created_at_ms = context::block_time_ms();
+        let expires_at_ms = created_at_ms + ttl_ms;
+        let AccountId creation_account = ledger::account::resolve_alias(creation_multisig_alias_fqn);
+        let AccountId approval_account = ledger::account::resolve_alias(b"banking@cbsi");
+        require(
+            creation_account == context::authority(),
+            MintRequestError::CreationAuthorityMismatch,
+        );
+        require(approval_account != context::authority(), MintRequestError::PrincipalsMustDiffer, );
+        require(approval_account != to_account, MintRequestError::PrincipalsMustDiffer);
+        // The bank requests issuance; CBSI sends the issued value directly to
+        // the captured beneficiary. Alias changes cannot redirect finalization.
+        if to_account != creation_account {
+            if creation_multisig_alias_fqn == b"cbdc@pob.cbsi" {
+                require(
+                    to_account == ledger::account::resolve_alias(b"cbdc@m-selen.cbsi"),
+                    MintRequestError::BeneficiaryMismatch,
+                );
+            } else if creation_multisig_alias_fqn == b"cbdc@bsp.cbsi" {
+                require(
+                    to_account == ledger::account::resolve_alias(b"cbdc@ezipei.cbsi"),
+                    MintRequestError::BeneficiaryMismatch,
+                );
+            } else {
+                require(false, MintRequestError::BeneficiaryMismatch);
+            }
+        }
+        ProposalStatus[proposal_id] = STATUS_PENDING;
+        Requests[proposal_id] = Request {
+            proposal_id,
+            creation_account,
+            approval_account,
+            creation_multisig_alias_fqn,
+            asset_definition,
+            to_account,
+            amount,
+            status: STATUS_PENDING,
+            created_at_ms,
+            expires_at_ms,
+            finalized_at_ms: 0,
+            canceled_at_ms: 0,
+        };
+        emit MintRequestCreated {
+            proposal_id,
+            creation_account,
+            approval_account,
+            creation_multisig_alias_fqn,
+            asset_definition,
+            to_account,
+            amount,
+            status: STATUS_PENDING,
+            created_at_ms,
+            expires_at_ms,
+            finalized_at_ms: 0,
+            canceled_at_ms: 0,
+        };
+    }
+
+    kotoage fn finalize_mint_request(Name proposal_id) authorize(AssetManager) {
+        ensure_pending_request(proposal_id);
+        let finalized_at_ms = context::block_time_ms();
+        let AccountId fallback_account = context::authority();
+        let Request request = Requests.get(proposal_id).unwrap_or(
+            Request {
+                proposal_id,
+                creation_account: fallback_account,
+                approval_account: fallback_account,
+                creation_multisig_alias_fqn: b"",
+                asset_definition: AssetDefinitionId::parse("7ZepsJTHCVLKsrFFNZGSRGZgvBhv"),
+                to_account: fallback_account,
+                amount: 0,
+                status: 0,
+                created_at_ms: 0,
+                expires_at_ms: 0,
+                finalized_at_ms: 0,
+                canceled_at_ms: 0,
+            },
+        );
+        require(request.proposal_id == proposal_id, MintRequestError::UnknownProposal);
+        require(request.status == STATUS_PENDING, MintRequestError::ProposalNotPending);
+        require(finalized_at_ms < request.expires_at_ms, MintRequestError::ProposalExpired);
+        require(
+            context::authority() == request.approval_account && context::authority() == ledger::account::resolve_alias(
+                b"banking@cbsi",
+            ),
+            MintRequestError::ApprovalAuthorityMismatch,
+        );
+        ledger::asset::mint(
+            account: request.to_account,
+            asset_definition: request.asset_definition,
+            amount: request.amount,
+        );
+        ProposalStatus[proposal_id] = STATUS_FINALIZED;
+        Requests[proposal_id] = Request {
+            proposal_id,
+            creation_account: request.creation_account,
+            approval_account: request.approval_account,
+            creation_multisig_alias_fqn: request.creation_multisig_alias_fqn,
+            asset_definition: request.asset_definition,
+            to_account: request.to_account,
+            amount: request.amount,
+            status: STATUS_FINALIZED,
+            created_at_ms: request.created_at_ms,
+            expires_at_ms: request.expires_at_ms,
+            finalized_at_ms,
+            canceled_at_ms: request.canceled_at_ms,
+        };
+        emit MintRequestFinalized {
+            proposal_id: request.proposal_id,
+            creation_account: request.creation_account,
+            approval_account: request.approval_account,
+            creation_multisig_alias_fqn: request.creation_multisig_alias_fqn,
+            asset_definition: request.asset_definition,
+            to_account: request.to_account,
+            amount: request.amount,
+            status: STATUS_FINALIZED,
+            created_at_ms: request.created_at_ms,
+            expires_at_ms: request.expires_at_ms,
+            finalized_at_ms,
+            canceled_at_ms: request.canceled_at_ms,
+        };
+    }
+
+    kotoage fn cancel_mint_request(Name proposal_id) authorize(CanInvokeContractEntrypoint) {
+        ensure_pending_request(proposal_id);
+        let canceled_at_ms = context::block_time_ms();
+        let AccountId fallback_account = context::authority();
+        let Request request = Requests.get(proposal_id).unwrap_or(
+            Request {
+                proposal_id,
+                creation_account: fallback_account,
+                approval_account: fallback_account,
+                creation_multisig_alias_fqn: b"",
+                asset_definition: AssetDefinitionId::parse("7ZepsJTHCVLKsrFFNZGSRGZgvBhv"),
+                to_account: fallback_account,
+                amount: 0,
+                status: 0,
+                created_at_ms: 0,
+                expires_at_ms: 0,
+                finalized_at_ms: 0,
+                canceled_at_ms: 0,
+            },
+        );
+        require(request.proposal_id == proposal_id, MintRequestError::UnknownProposal);
+        require(request.status == STATUS_PENDING, MintRequestError::ProposalNotPending);
+        require(
+            context::authority() == request.creation_account,
+            MintRequestError::CancellationAuthorityMismatch,
+        );
+        ProposalStatus[proposal_id] = STATUS_CANCELED;
+        Requests[proposal_id] = Request {
+            proposal_id,
+            creation_account: request.creation_account,
+            approval_account: request.approval_account,
+            creation_multisig_alias_fqn: request.creation_multisig_alias_fqn,
+            asset_definition: request.asset_definition,
+            to_account: request.to_account,
+            amount: request.amount,
+            status: STATUS_CANCELED,
+            created_at_ms: request.created_at_ms,
+            expires_at_ms: request.expires_at_ms,
+            finalized_at_ms: request.finalized_at_ms,
+            canceled_at_ms,
+        };
+        debug::info("mint_request_canceled");
+    }
+}

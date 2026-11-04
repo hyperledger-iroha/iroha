@@ -72,8 +72,8 @@ use iroha_primitives::{json::Json, numeric::Quantity};
 use iroha_torii_shared::{
     connect as proto, connect_sdk,
     validation_fee_api::{
-        VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES, VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
-        ValidationFeeCurrentPolicyProofRequestV1, ValidationFeeCurrentPolicyProofV1,
+        VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES, VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
+        ValidationFeeCurrentPolicyProofRequestV2, ValidationFeeCurrentPolicyProofV2,
     },
 };
 use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned as _};
@@ -115,7 +115,12 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 mod account_onboarding;
+mod canonical_request_witness_ffi;
 pub use account_onboarding::connect_norito_encode_account_onboarding_plan_body_v1;
+pub use canonical_request_witness_ffi::{
+    connect_norito_canonical_request_witness_finalize_v1,
+    connect_norito_canonical_request_witness_prepare_v1,
+};
 mod committed_transaction_inclusion;
 mod fi_checkpoint_selection;
 pub use fi_checkpoint_selection::connect_norito_verify_fi_checkpoint_selection_v1;
@@ -2620,6 +2625,7 @@ fn decode_signed_transaction(bytes: &[u8]) -> Result<SignedTransaction, norito::
     }
     Ok(transaction)
 }
+mod detached_one_member_wallet;
 mod detached_transaction_inspection;
 
 fn detached_transaction_hash_hex(bytes: &[u8; 32]) -> JsonValue {
@@ -2747,14 +2753,8 @@ fn inspect_detached_transaction_scaffold(
     if tx.encode_versioned() != bytes {
         return Err(BridgeError::DetachedTransactionScaffold);
     }
-    let signatory = tx
-        .authority()
-        .try_signatory()
-        .ok_or(BridgeError::DetachedTransactionScaffold)?;
-    if signatory.try_algorithm().ok() != Some(Algorithm::Ed25519)
-        || tx.signature_count() != 1
-        || tx.multisig_signatures().is_some()
-        || tx.attachments().is_some()
+    detached_one_member_wallet::validate_scaffold(&tx)?;
+    if tx.attachments().is_some()
         || tx.nonce().is_some()
         || iroha_crypto::ed25519_parse_signature(tx.signature().0.payload()).is_err()
     {
@@ -2842,6 +2842,9 @@ unsafe fn write_detached_transaction_pair(
     Ok(())
 }
 /// Inspect and type-bind one exact canonical versioned detached transaction scaffold.
+/// Direct Ed25519 and exact V1 one-member Ed25519 wallet controllers are supported.
+/// An unbundled wallet scaffold is an unsigned plan, never a verified transaction;
+/// finalization constructs and verifies its required same-primary signature bundle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn connect_norito_detached_transaction_scaffold_inspect_v1(
     tx_ptr: *const c_uchar,
@@ -2862,7 +2865,9 @@ pub unsafe extern "C" fn connect_norito_detached_transaction_scaffold_inspect_v1
     })();
     bridge_result_to_code(result)
 }
-/// Replace a detached scaffold's sole signature with one verified Ed25519 signature.
+/// Replace a detached scaffold's sole participant signature after exact verification.
+/// For an exact V1 one-member wallet, the same primary signature is included in
+/// the required native multisig bundle. No policy, payload or deadline is changed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn connect_norito_detached_transaction_scaffold_finalize_ed25519_v1(
     tx_ptr: *const c_uchar,
@@ -2902,19 +2907,10 @@ pub unsafe extern "C" fn connect_norito_detached_transaction_scaffold_finalize_e
         let public_key_bytes = unsafe { slice::from_raw_parts(public_key_ptr, 32) };
         let public_key = PublicKey::from_bytes(Algorithm::Ed25519, public_key_bytes)
             .map_err(|_| BridgeError::DetachedTransactionSignature)?;
-        if tx.authority().try_signatory() != Some(&public_key) {
-            return Err(BridgeError::DetachedTransactionSignature);
-        }
         let signature_bytes = unsafe { slice::from_raw_parts(signature_ptr, 64) };
         let signature = iroha_crypto::ed25519_parse_signature(signature_bytes)
             .map_err(|_| BridgeError::DetachedTransactionSignature)?;
-        let payload = norito::codec::encode_adaptive(tx.payload());
-        let signed = TransactionBuilder::decode_payload(&payload)
-            .map_err(|_| BridgeError::DetachedTransactionScaffold)?
-            .build_with_signature(signature);
-        signed
-            .verify_signature()
-            .map_err(|_| BridgeError::DetachedTransactionSignature)?;
+        let signed = detached_one_member_wallet::finalize(&tx, &public_key, signature)?;
         let signed_bytes = signed.encode_versioned();
         let payload_signing_hash = iroha_crypto::HashOf::new(signed.payload());
         let transaction_hash = signed.hash();
@@ -3115,7 +3111,7 @@ pub unsafe extern "C" fn connect_norito_canonical_json_blake3_v1(
 fn validation_fee_is_canonical_iroha_hash(value: &[u8; 32]) -> bool {
     value[31] & 1 == 1
 }
-fn validation_fee_current_policy_proof_request_v1(
+fn validation_fee_current_policy_proof_request_v2(
     trusted_checkpoint: &[u8],
 ) -> BridgeResult<Vec<u8>> {
     let checkpoint =
@@ -3123,13 +3119,13 @@ fn validation_fee_current_policy_proof_request_v1(
             trusted_checkpoint,
         )
         .map_err(|_| BridgeError::ValidationFeePolicyProof)?;
-    norito::to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
-        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    norito::to_bytes(&ValidationFeeCurrentPolicyProofRequestV2 {
+        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
         trusted_checkpoint_height: checkpoint.height(),
     })
     .map_err(|_| BridgeError::ValidationFeePolicyProof)
 }
-fn validation_fee_current_policy_proof_verify_v1(
+fn validation_fee_current_policy_proof_verify_v2(
     proof_archive: &[u8],
     network_id: NetworkId,
     policy_chain_genesis_hash: [u8; 32],
@@ -3147,7 +3143,7 @@ fn validation_fee_current_policy_proof_verify_v1(
             trusted_checkpoint,
         )
         .map_err(|_| BridgeError::ValidationFeePolicyProof)?;
-    let proof: ValidationFeeCurrentPolicyProofV1 =
+    let proof: ValidationFeeCurrentPolicyProofV2 =
         decode_from_bytes(proof_archive).map_err(|_| BridgeError::ValidationFeePolicyProof)?;
     let canonical = norito::to_bytes(&proof).map_err(|_| BridgeError::ValidationFeePolicyProof)?;
     if canonical != proof_archive {
@@ -3156,11 +3152,9 @@ fn validation_fee_current_policy_proof_verify_v1(
     let (projection, promoted) = proof
         .verify_with_immutable_binding(network_id, policy_chain_genesis_hash, &checkpoint)
         .map_err(|_| BridgeError::ValidationFeePolicyProof)?;
-    let json =
-        norito::json::to_vec(&projection).map_err(|_| BridgeError::ValidationFeePolicyProof)?;
-    if json.is_empty() || json.len() > DETACHED_TRANSACTION_JSON_MAX_BYTES {
-        return Err(BridgeError::ValidationFeePolicyProof);
-    }
+    let json = iroha_torii_shared::validation_fee_api::verified_policy_page_json_v2(&projection)
+        .map_err(|_| BridgeError::ValidationFeePolicyProof)?
+        .into_bytes();
     let promoted = promoted
         .encode_canonical()
         .map_err(|_| BridgeError::ValidationFeePolicyProof)?;
@@ -3278,7 +3272,7 @@ fn retail_fee_assessment_decode_v1(input: &[u8]) -> BridgeResult<Vec<u8>> {
 /// validates its canonical structure and derives the requested height. Verification consumes
 /// the same complete checkpoint and returns its authenticated successor.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_request_v1(
+pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_request_v2(
     trusted_checkpoint_ptr: *const c_uchar,
     trusted_checkpoint_len: c_ulong,
     out_request_ptr: *mut *mut c_uchar,
@@ -3290,18 +3284,18 @@ pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_requ
         let checkpoint = unsafe {
             validation_fee_checkpoint_bytes(trusted_checkpoint_ptr, trusted_checkpoint_len)
         }?;
-        let request = validation_fee_current_policy_proof_request_v1(checkpoint)?;
+        let request = validation_fee_current_policy_proof_request_v2(checkpoint)?;
         unsafe { write_bytes_bridge(out_request_ptr, out_request_len, &request) }
     })();
     bridge_result_to_code(result)
 }
 /// Verify a canonical proof under immutable network/policy pins and a complete checkpoint.
 ///
-/// Success returns canonical projection JSON and the promoted canonical checkpoint together.
+/// Success returns canonical verified-page JSON and the promoted canonical checkpoint together.
 /// Persist both atomically before requesting another page. Both outputs are cleared on failure;
 /// each successful allocation must be released with `connect_norito_free`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_verify_v1(
+pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_verify_v2(
     proof_norito_ptr: *const c_uchar,
     proof_norito_len: c_ulong,
     network_id_ptr: *const c_uchar,
@@ -3310,18 +3304,18 @@ pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_veri
     policy_chain_genesis_hash_len: c_ulong,
     trusted_checkpoint_ptr: *const c_uchar,
     trusted_checkpoint_len: c_ulong,
-    out_projection_json_ptr: *mut *mut c_uchar,
-    out_projection_json_len: *mut c_ulong,
+    out_page_json_ptr: *mut *mut c_uchar,
+    out_page_json_len: *mut c_ulong,
     out_promoted_checkpoint_ptr: *mut *mut c_uchar,
     out_promoted_checkpoint_len: *mut c_ulong,
 ) -> c_int {
-    clear_bridge_output(out_projection_json_ptr, out_projection_json_len);
+    clear_bridge_output(out_page_json_ptr, out_page_json_len);
     clear_bridge_output(out_promoted_checkpoint_ptr, out_promoted_checkpoint_len);
     let result = (|| {
-        clear_bridge_output_or_null(out_projection_json_ptr, out_projection_json_len)?;
+        clear_bridge_output_or_null(out_page_json_ptr, out_page_json_len)?;
         clear_bridge_output_or_null(out_promoted_checkpoint_ptr, out_promoted_checkpoint_len)?;
-        if out_projection_json_ptr == out_promoted_checkpoint_ptr
-            || out_projection_json_len == out_promoted_checkpoint_len
+        if out_page_json_ptr == out_promoted_checkpoint_ptr
+            || out_page_json_len == out_promoted_checkpoint_len
         {
             return Err(BridgeError::NullPtr);
         }
@@ -3341,6 +3335,9 @@ pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_veri
                 BridgeError::ValidationFeePolicyProof,
             )
         }?;
+        if !validation_fee_is_canonical_iroha_hash(&network_id) {
+            return Err(BridgeError::ValidationFeePolicyProof);
+        }
         let network_id = NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(network_id)),
         );
@@ -3354,7 +3351,7 @@ pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_veri
         let checkpoint = unsafe {
             validation_fee_checkpoint_bytes(trusted_checkpoint_ptr, trusted_checkpoint_len)
         }?;
-        let (projection, promoted) = validation_fee_current_policy_proof_verify_v1(
+        let (projection, promoted) = validation_fee_current_policy_proof_verify_v2(
             proof,
             network_id,
             policy_chain_genesis_hash,
@@ -3362,8 +3359,8 @@ pub unsafe extern "C" fn connect_norito_validation_fee_current_policy_proof_veri
         )?;
         unsafe {
             write_detached_transaction_pair(
-                out_projection_json_ptr,
-                out_projection_json_len,
+                out_page_json_ptr,
+                out_page_json_len,
                 &projection,
                 out_promoted_checkpoint_ptr,
                 out_promoted_checkpoint_len,

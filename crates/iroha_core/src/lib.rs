@@ -103,6 +103,8 @@ mod resource_coherence;
 pub(crate) use iroha_core_privacy::{
     execution_proofs, privacy_engines, privacy_profiles, privacy_state, privacy_verifier,
 };
+/// Separately selected institutional payment service.
+pub mod institutional_fee;
 /// Reserve-backed KAGEMUSHA wallet ledger orchestration.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod kagemusha_wallet_v1;

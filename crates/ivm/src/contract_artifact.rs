@@ -137,6 +137,7 @@ impl PreparedContract {
                 ContractArtifactError::preparation("control-flow preparation", error)
             })?;
         PreparedContract::from_parts(PreparedContractParts {
+            host_profile: verified.host_profile(),
             // Take our own byte allocation; an input Arc may have unrelated owners
             // whose lifetimes cannot be governed by this preparation reservation.
             artifact: match budget {

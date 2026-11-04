@@ -106,9 +106,9 @@ test("fee verification binds every projection to the selected prefix before ente
   const calls = [];
   const stop = new Error("owner reached");
   const runtime = createNativeRuntime({
-    connectNoritoBridgeAbiVersion: () => 33,
-    validationFeeCurrentPolicyProofRequestV1() {},
-    validationFeeVerifyCurrentPolicyProofV1(...args) { calls.push(["policy", args.at(-1)]); throw stop; },
+    connectNoritoBridgeAbiVersion: () => 34,
+    validationFeeCurrentPolicyProofRequestV2() {},
+    validationFeeVerifyCurrentPolicyProofV2(...args) { calls.push(["policy", args.at(-1)]); throw stop; },
   });
   const policy = createValidationFeeConsensusApi(runtime);
   const binding = {
@@ -118,11 +118,11 @@ test("fee verification binds every projection to the selected prefix before ente
     checkpoint: { checkpointNorito: Buffer.of(1, 2, 3) },
   };
   for (const prefix of [undefined, null, "369", 369n, -1, 65536, 0.5, NaN, Infinity]) {
-    assert.throws(() => policy.verifyValidationFeeCurrentPolicyProofV1(Buffer.of(1), binding, binding.checkpoint, prefix), /networkPrefix/);
+    assert.throws(() => policy.verifyValidationFeeCurrentPolicyProofV2(Buffer.of(1), binding, binding.checkpoint, prefix), /networkPrefix/);
   }
   assert.deepEqual(calls, []);
   for (const prefix of [0, 369, 753, 65535, 369]) {
-    assert.throws(() => policy.verifyValidationFeeCurrentPolicyProofV1(Buffer.of(1), binding, binding.checkpoint, prefix), (error) => error === stop);
+    assert.throws(() => policy.verifyValidationFeeCurrentPolicyProofV2(Buffer.of(1), binding, binding.checkpoint, prefix), (error) => error === stop);
     assert.deepEqual(calls.splice(0), [["policy", prefix]]);
   }
 });

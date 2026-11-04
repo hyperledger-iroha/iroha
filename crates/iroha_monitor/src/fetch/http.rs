@@ -68,26 +68,40 @@ impl PollingClient {
 
     async fn get_inner(&self, url: &str, limit: usize) -> Result<PollResponse, PollError> {
         let start = Instant::now();
-        let mut response = self.client.get(url).send().await.map_err(PollError::Transport)?;
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(PollError::Transport)?;
         let latency = start.elapsed();
         if !response.status().is_success() {
             return Err(PollError::Status(response.status()));
         }
         let declared_length = response.content_length();
         if declared_length.is_some_and(|length| length > limit as u64) {
-            return Ok(PollResponse { body: Vec::new(), truncated: true, latency });
+            return Ok(PollResponse {
+                body: Vec::new(),
+                truncated: true,
+                latency,
+            });
         }
         let capacity = declared_length.map_or(0, |length| length as usize);
         let mut body = Vec::with_capacity(capacity);
         while let Some(chunk) = response.chunk().await.map_err(PollError::Transport)? {
             if chunk.len() > limit - body.len() {
-                return Ok(PollResponse { body, truncated: true, latency });
+                return Ok(PollResponse {
+                    body,
+                    truncated: true,
+                    latency,
+                });
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(PollResponse { body, truncated: false, latency })
+        Ok(PollResponse {
+            body,
+            truncated: false,
+            latency,
+        })
     }
 }
-
-#[cfg(test)]
-mod tests;

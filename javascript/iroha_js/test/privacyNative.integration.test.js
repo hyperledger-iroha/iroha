@@ -32,7 +32,7 @@ test("the real addon projection of Core's manifest reaches the managed parser", 
 });
 
 
-test("authenticated N-API ABI33 executes the canonical privacy catalog contract", () => {
+test("authenticated N-API ABI34 executes the canonical privacy catalog contract", () => {
   assert.equal(globalThis.__IROHA_NATIVE_BINDING__, undefined);
 
   const native = getNativeBinding();

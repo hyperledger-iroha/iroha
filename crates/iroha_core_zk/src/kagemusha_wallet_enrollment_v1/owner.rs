@@ -3,7 +3,7 @@
 use super::carrier::*;
 use super::prekey::PreKeyDispatchV1;
 use crate::kagemusha_wallet_advance_v1::*;
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::Signature;
 use iroha_data_model::{account::AccountId, kagemusha::*};
 mod apple_collection;
 mod expired_prekey;
@@ -68,10 +68,7 @@ where
         .map_err(|_| Error::Original("canonical frame"))
 }
 fn authorize(account: &AccountId, message: &[u8; 32], signature: &[u8]) -> Result<(), Error> {
-    let key = account
-        .try_signatory()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .ok_or(Error::Original("existing account"))?;
+    let key = super::account::account_signer(account).ok_or(Error::Original("existing account"))?;
     if signature.len() != 64 {
         return Err(Error::Original("account signature bound"));
     }

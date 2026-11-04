@@ -282,6 +282,11 @@ impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiTransfer
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::BindRetailIdentityV1);
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::RetailMonetaryMovementV1);
 impl_direct_instruction_box!(
+    crate::isi::institutional_fee::ProposeInstitutionalPaymentV1,
+    crate::isi::institutional_fee::ApproveInstitutionalPaymentV1,
+    crate::isi::institutional_fee::CancelInstitutionalPaymentV1,
+);
+impl_direct_instruction_box!(
     crate::isi::game_partition::InstallGamePartitionV1,
     crate::isi::game_partition::RegisterGamePartitionPeerV1,
     crate::isi::game_partition::SeedGameUnitV1,
@@ -2250,6 +2255,8 @@ pub use vpn::*;
 pub mod game;
 /// Bounded independent-root game-unit transport.
 pub mod game_partition;
+/// Separately selected institutional payment approval instructions.
+pub mod institutional_fee;
 /// Generic native NFT sales.
 pub mod nft_market;
 pub use game::*;

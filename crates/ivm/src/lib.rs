@@ -232,8 +232,6 @@ pub use crate::{
     zk::{MemEvent, RegEvent, RegisterState},
 };
 pub use iroha_crypto::{MerkleProof, MerkleTree};
-/// Syscall policy determined by `ProgramMetadata.abi_version`.
-pub use ivm_abi::SyscallPolicy;
 /// Canonical Kotodama V1 dynamic state-access hint validation.
 pub use ivm_abi::access_hints;
 /// Canonical V1 function call-table descriptors and limits.
@@ -252,6 +250,8 @@ pub use ivm_abi::error_types;
 pub use ivm_abi::state_cursor;
 /// Canonical schemas and records used for durable Kotodama V1 state values.
 pub use ivm_abi::state_value;
+/// Syscall policy determined by `ProgramMetadata.abi_version`.
+pub use ivm_abi::{HostProfileV1, SyscallPolicy};
 /// Public Norito-typed request envelopes for VRF syscalls.
 pub mod vrf;
 /// Optional acceleration policy applied at runtime by hosts.
@@ -678,3 +678,6 @@ mod tests {
         assert_eq!(metal_disabled(), crate::vector::metal_disabled());
     }
 }
+
+#[cfg(test)]
+mod host_profile_tests;

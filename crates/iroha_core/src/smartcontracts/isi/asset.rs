@@ -7180,7 +7180,7 @@ pub mod isi {
                 "prepared numeric transfer normalization must be stable",
             );
             if self.retail_payment {
-                crate::retail_fee::record_payment(
+                crate::institutional_fee::service_record_payment(
                     state_transaction,
                     &self.source_id,
                     self.destination_id.account(),
@@ -7232,7 +7232,7 @@ pub mod isi {
                 "prepared numeric transfer normalization must be stable",
             );
             if self.retail_payment {
-                crate::retail_fee::record_payment(
+                crate::institutional_fee::service_record_payment(
                     state_transaction,
                     &self.source_id,
                     self.destination_id.account(),

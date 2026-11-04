@@ -449,6 +449,8 @@ pub mod isi {
         Ok(())
     }
     fn enforce_ivm_trigger_program_policy(
+        world: &impl crate::state::WorldReadOnly,
+        height: u64,
         executable: &Executable,
         metadata: &Metadata,
         upper_bound: core::num::NonZeroU64,
@@ -489,6 +491,12 @@ pub mod isi {
                 ),
             }
         })?;
+        crate::runtime::host_profile::require_host_profile(
+            world,
+            admitted.abi_hash().into(),
+            height,
+            crate::runtime::host_profile::HostProfileUse::Publish,
+        )?;
         if matches!(
             admitted,
             crate::smartcontracts::ivm::cache::ExecutableProgramSummary::Generic(_)
@@ -654,6 +662,8 @@ pub mod isi {
             ));
         }
         enforce_ivm_trigger_program_policy(
+            &state_transaction.world,
+            state_transaction.block_height(),
             new_trigger.action().executable(),
             new_trigger.metadata(),
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
@@ -1384,6 +1394,8 @@ pub mod isi {
             let bound = core::num::NonZeroU64::new(1).expect("nonzero bound");
             let check = |invocation| {
                 enforce_ivm_trigger_program_policy(
+                    &crate::state::World::default().view(),
+                    1,
                     &Executable::ContractCall(invocation),
                     &Metadata::default(),
                     bound,
@@ -1418,6 +1430,8 @@ pub mod isi {
             let budget = AllocationBudget::new(0);
             let cache = PreparedContractCache::with_execution_budget(0, budget.clone());
             let result = enforce_ivm_trigger_program_policy(
+                &crate::state::World::default().view(),
+                1,
                 &executable,
                 &Metadata::default(),
                 bound,
@@ -1434,6 +1448,8 @@ pub mod isi {
             assert_eq!(budget.peak_reserved_bytes(), 0);
             budget.set_limit_bytes(64 * 1024 * 1024);
             enforce_ivm_trigger_program_policy(
+                &crate::state::World::default().view(),
+                1,
                 &executable,
                 &Metadata::default(),
                 bound,
@@ -1457,6 +1473,8 @@ pub mod isi {
             let bound = core::num::NonZeroU64::new(1).expect("nonzero bound");
             assert!(matches!(
                 enforce_ivm_trigger_program_policy(
+                    &crate::state::World::default().view(),
+                     1,
                     &executable,
                     &Metadata::default(),
                     bound,

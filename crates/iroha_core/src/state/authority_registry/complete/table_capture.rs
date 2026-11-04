@@ -248,6 +248,21 @@ capture_world_table_once!(
     "world.game_partitions"
 );
 capture_world_table_once!(
+    capture_institutional_fee_proposals_v1_once,
+    institutional_fee_proposals_v1,
+    "world.institutional_fee_proposals_v1"
+);
+capture_world_table_once!(
+    capture_institutional_fee_receipts_v1_once,
+    institutional_fee_receipts_v1,
+    "world.institutional_fee_receipts_v1"
+);
+capture_world_table_once!(
+    capture_institutional_fee_heads_v1_once,
+    institutional_fee_heads_v1,
+    "world.institutional_fee_heads_v1"
+);
+capture_world_table_once!(
     capture_nft_sale_offers_once,
     nft_sale_offers,
     "world.nft_sale_offers"
@@ -860,6 +875,9 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_execution_proof_verifications_once::MATERIALIZER,
     capture_game_sessions_once::MATERIALIZER,
     capture_game_partitions_once::MATERIALIZER,
+    capture_institutional_fee_proposals_v1_once::MATERIALIZER,
+    capture_institutional_fee_receipts_v1_once::MATERIALIZER,
+    capture_institutional_fee_heads_v1_once::MATERIALIZER,
     capture_nft_sale_offers_once::MATERIALIZER,
     capture_nft_custody_records_once::MATERIALIZER,
     capture_vpn_leases_once::MATERIALIZER,
@@ -1314,6 +1332,9 @@ mod tests {
             "world.execution_proof_verifications",
             "world.game_sessions",
             "world.game_partitions",
+            "world.institutional_fee_proposals_v1",
+            "world.institutional_fee_receipts_v1",
+            "world.institutional_fee_heads_v1",
             "world.nft_sale_offers",
             "world.nft_custody_records",
             "world.vpn_leases",

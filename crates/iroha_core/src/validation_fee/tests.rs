@@ -429,6 +429,16 @@ pub fn with_validation_fee_payout_protocol_at_time(
     );
 }
 
+/// Borrow a genuine signed root for multiple explicit, nonfinalized component overlays.
+/// World-only commits below this boundary are fixture setup, never certified block evidence.
+pub fn with_validation_fee_payout_component_root(
+    test: impl FnOnce(&crate::state::State, &AccountId, &[u8], Hash),
+) {
+    let (chain, deployer, code, code_hash) =
+        signed_original_fixtures::signed_fee_registry_root_fixture();
+    test(chain.state(), &deployer, &code, code_hash);
+}
+
 pub fn with_validation_fee_payout_block_at_time(
     height: u64,
     timestamp_ms: u64,

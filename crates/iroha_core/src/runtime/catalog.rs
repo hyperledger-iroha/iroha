@@ -26,6 +26,10 @@
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
 
 pub(crate) mod additions;
+mod host_profiles;
+pub use host_profiles::{HEADER_CLOCK_MODULE, HostProfileAdditionDefinitions};
+/// Explicit source-qualified institutional protocol definitions.
+pub mod institutional_fee;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,8 +99,16 @@ pub struct ReleaseCatalog {
     pub world_storage: BTreeMap<&'static str, DefinitionId>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
+    /// Explicit immutable host profiles published after the frozen baseline.
+    pub host_profile_additions: Vec<HostProfileAdditionDefinitions>,
+    /// Native profile identity to its exact supported definition.
+    host_profile_definitions: BTreeMap<ivm::HostProfileV1, DefinitionId>,
     /// How each cell an addition adds is installed, by storage definition.
     cell_installers: BTreeMap<DefinitionId, CellInstaller>,
+    /// Fixed inactive institutional interfaces and storage, independent of a selected account list.
+    pub institutional_payment: institutional_fee::InstitutionalProtocolInventory,
+    /// Explicit compiled candidate, absent until a source-qualified selector is supplied.
+    pub institutional_protocol: Option<institutional_fee::InstitutionalProtocolDefinitions>,
 }
 
 /// The definitions one addition after the baseline publishes ([`additions`]).
@@ -189,15 +201,21 @@ pub(crate) mod test_catalog {
     /// Run `body` with the catalog of a release whose additions are `additions` as this thread's
     /// release catalog. Code that runs on other threads still sees the real catalog.
     pub fn with_additions<T>(additions: &[Addition], body: impl FnOnce() -> T) -> T {
+        with_catalog(
+            ReleaseCatalog::build_from(additions).expect("test catalog"),
+            body,
+        )
+    }
+
+    /// Run only this test thread with an explicit source-qualified candidate catalog.
+    pub fn with_catalog<T>(candidate: ReleaseCatalog, body: impl FnOnce() -> T) -> T {
         struct Restore(Option<&'static ReleaseCatalog>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 CURRENT.with(|current| current.set(self.0));
             }
         }
-        let catalog: &'static ReleaseCatalog = Box::leak(Box::new(
-            ReleaseCatalog::build_from(additions).expect("test catalog"),
-        ));
+        let catalog: &'static ReleaseCatalog = Box::leak(Box::new(candidate));
         let _restore = Restore(CURRENT.with(|current| current.replace(Some(catalog))));
         body()
     }
@@ -321,8 +339,8 @@ impl Claimed {
     fn of(additions: &[Addition]) -> Result<Self, CatalogError> {
         let mut modules = BTreeSet::new();
         let mut claimed = Self {
-            instructions: BTreeSet::new(),
-            fields: BTreeSet::new(),
+            instructions: institutional_fee::WIRE_IDS.iter().copied().collect(),
+            fields: institutional_fee::TABLES.iter().copied().collect(),
         };
         for addition in additions {
             let fail = |reason: String| CatalogError::Addition {
@@ -361,7 +379,8 @@ impl ReleaseCatalog {
     }
 
     fn build() -> Result<Self, CatalogError> {
-        Self::build_from(additions::ADDITIONS)
+        Self::build_from(additions::ADDITIONS)?
+            .with_institutional_source_input(include_bytes!("catalog/institutional_selector.json"))
     }
 
     /// The catalog of a release that adds `additions` after the baseline: everything compiled
@@ -389,7 +408,11 @@ impl ReleaseCatalog {
             baseline_id: SelectionId([0; 32]),
             world_storage: BTreeMap::new(),
             additions: Vec::new(),
+            host_profile_additions: Vec::new(),
+            host_profile_definitions: BTreeMap::new(),
             cell_installers: BTreeMap::new(),
+            institutional_payment: institutional_fee::InstitutionalProtocolInventory::default(),
+            institutional_protocol: None,
         };
 
         let kernel = catalog.publish(DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {
@@ -420,6 +443,10 @@ impl ReleaseCatalog {
                 metering: ivm::gas::schedule_hash().into(),
             },
         ))?;
+
+        catalog
+            .host_profile_definitions
+            .insert(ivm::HostProfileV1::Baseline, host_profile);
 
         let mut fields = Vec::new();
         flatten(WORLD_FIELDS, &mut fields);
@@ -577,6 +604,8 @@ impl ReleaseCatalog {
             interfaces_so_far.extend(published.interfaces.iter().map(|(id, def)| (*id, *def)));
             catalog.additions.push(published);
         }
+        catalog.publish_host_profile_additions()?;
+        institutional_fee::publish_fixed(&mut catalog, &shared, &canonical_fields, &payloads)?;
         Ok(catalog)
     }
 
@@ -714,6 +743,13 @@ impl ReleaseCatalog {
     /// Native module of `implementation`, if this release implements it natively.
     #[must_use]
     pub fn native_module(&self, implementation: &DefinitionId) -> Option<&str> {
+        if let Some(module) = self
+            .institutional_protocol
+            .as_ref()
+            .and_then(|protocol| protocol.frozen_module_mapping.get(implementation))
+        {
+            return Some(module.as_str());
+        }
         match self.definitions.get(implementation) {
             Some(DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
                 code: ImplementationCodeV1::Native { module, .. },
@@ -750,6 +786,21 @@ impl ReleaseCatalog {
             module: module.to_owned(),
             reason,
         };
+        if self
+            .host_profile_additions
+            .iter()
+            .any(|addition| addition.module == module)
+        {
+            return self.host_profile_activation(
+                module,
+                current,
+                published,
+                network,
+                RootScopeV1::Universal,
+                effective_height,
+                qualification,
+            );
+        }
         let addition = self
             .additions
             .iter()

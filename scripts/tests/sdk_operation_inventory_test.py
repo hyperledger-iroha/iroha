@@ -133,21 +133,25 @@ def test_ledger_original_carriers_preserve_authentication_and_private_reads(gene
 
 
 @pytest.mark.parametrize(
-    "route_id,method,path,feature_gate,authentication,admission,mcp,private_no_store",
+    "route_id,method,path,feature_gate,authentication,admission,effect,mcp,private_no_store",
     [
-        ('validation_fee.retail.quote', 'POST', '/v1/validation-fee/quote', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'false', 'true'),
-        ('validation_fee.retail.status', 'GET', '/v1/validation-fee/accounts/{account_id}/status', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'false', 'true'),
-        ('validation_fee.retail.receipts', 'GET', '/v1/validation-fee/accounts/{account_id}/receipts', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'false', 'true'),
-        ('validation_fee.retail.statement_head', 'GET', '/v1/validation-fee/accounts/{account_id}/statement/head', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'false', 'true'),
-        ('validation_fee.retail.statement', 'POST', '/v1/validation-fee/accounts/{account_id}/statement', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'false', 'true'),
-        ('multisig.execution_evidence', 'GET', '/v1/multisig/execution-evidence/{multisig_account_id}/{entrypoint_hash}/{proposal_id}/{instructions_hash}', 'always', 'torii_default', 'public', 'true', 'false'),
+        ('validation_fee.institutional.proposals.query', 'POST', '/v1/validation-fee/institutional-payment/proposals/query', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('validation_fee.institutional.proposals.resolve', 'POST', '/v1/validation-fee/institutional-payment/proposals/resolve', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('validation_fee.institutional.quote', 'POST', '/v1/validation-fee/institutional-payment/quote', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'compute', 'false', 'true'),
+        ('validation_fee.policy.current_proof', 'POST', '/v1/validation-fee/policy/current/proof', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'compute', 'false', 'true'),
+        ('validation_fee.retail.quote', 'POST', '/v1/validation-fee/quote', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('validation_fee.retail.status', 'GET', '/v1/validation-fee/accounts/{account_id}/status', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('validation_fee.retail.receipts', 'GET', '/v1/validation-fee/accounts/{account_id}/receipts', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('validation_fee.retail.statement_head', 'GET', '/v1/validation-fee/accounts/{account_id}/statement/head', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('validation_fee.retail.statement', 'POST', '/v1/validation-fee/accounts/{account_id}/statement', 'feature(app_api)', 'canonical_account_signature', 'authenticated_account', 'read', 'false', 'true'),
+        ('multisig.execution_evidence', 'GET', '/v1/multisig/execution-evidence/{multisig_account_id}/{entrypoint_hash}/{proposal_id}/{instructions_hash}', 'always', 'torii_default', 'public', 'read', 'true', 'false'),
     ],
 )
 def test_current_original_reads_preserve_their_exact_route_policy(
     generated: bytes, route_id: str, method: str, path: str, feature_gate: str,
-    authentication: str, admission: str, mcp: str, private_no_store: str,
+    authentication: str, admission: str, effect: str, mcp: str, private_no_store: str,
 ) -> None:
-    """Keep private signed reads distinct from public certified evidence reads."""
+    """Keep authenticated proof computation distinct from ordinary and public reads."""
     operations = {row["route_id"]: row for row in csv.DictReader(
         generated.decode().splitlines()[1:], delimiter="\t")}
     row = operations[route_id]
@@ -156,12 +160,12 @@ def test_current_original_reads_preserve_their_exact_route_policy(
         "mcp", "private_no_store")) == (
             method, path, feature_gate, authentication, admission, mcp, private_no_store)
     assert row["surface"] == "public" and row["transport"] == "http"
-    assert row["effect"] == "read"
+    assert row["effect"] == effect
     assert row["sdk"] == row["openapi"] == "true"
 
 
 def test_retired_hijiri_quote_is_absent_from_every_projection(generated: bytes) -> None:
-    """The retail quote is the sole current quote owner, without a retired alias."""
+    """The retired quote alias must not return alongside explicit current operations."""
     rows = list(csv.DictReader(generated.decode().splitlines()[1:], delimiter="\t"))
     assert all(row["route_id"] != "validation_fee.hijiri.quote" for row in rows)
     assert all(row["path"] != "/v1/validation-fee/hijiri/quote" for row in rows)

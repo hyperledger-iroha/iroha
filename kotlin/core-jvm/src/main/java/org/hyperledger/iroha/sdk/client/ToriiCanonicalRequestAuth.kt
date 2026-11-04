@@ -32,7 +32,7 @@ class ToriiCanonicalRequestAuth(
     val hasExplicitFreshness: Boolean get() = nonce != null
 
     /**
-     * The four canonical headers for one request to [uri].
+     * The canonical signing headers for one request to [uri].
      *
      * @throws IllegalStateException when an explicit nonce was already used
      */

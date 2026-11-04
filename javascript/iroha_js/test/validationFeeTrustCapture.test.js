@@ -1,3 +1,4 @@
+import { verifiedPageFromProjection, inactiveRuntime } from "./helpers/validationFeePageV2.js";
 // Mocked native verification isolates the original asynchronous trust-input owner.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -12,7 +13,7 @@ function trust() {
     policyChainGenesisHash: "35".repeat(32), checkpoint: { checkpointNorito: Buffer.from([100, 57]) } };
 }
 function projection() {
-  return { schema: "iroha.validation_fee.verified_policy_projection.v1", version: 1,
+  return { schema: "iroha.validation_fee.verified_policy_projection.v2", version: 2, ...inactiveRuntime(),
     network_id: network.toString(), policy_chain_genesis_hash: "35".repeat(32),
     registry_hash: "79".repeat(32), head_policy_version: 1, head_policy_hash: "ab".repeat(32),
     current_policy: null, conversion_policy: null,
@@ -30,15 +31,15 @@ test("proof page captures original trust bytes, credentials and request before l
     localSigningContext: new LocalSigningContext(network, 753),
     fetchImpl: async () => assert.fail("the captured request owner must be used"),
     [TORII_TEST_NATIVE_BINDING]: {
-      connectNoritoBridgeAbiVersion: () => 33,
-      validationFeeCurrentPolicyProofRequestV1(bytes) {
+      connectNoritoBridgeAbiVersion: () => 34,
+      validationFeeCurrentPolicyProofRequestV2(bytes) {
         assert.deepEqual(bytes, Buffer.from([100, 57])); return Buffer.of(8);
       },
-      validationFeeVerifyCurrentPolicyProofV1(proof, id, genesis, bytes, prefix) {
+      validationFeeVerifyCurrentPolicyProofV2(proof, id, genesis, bytes, prefix) {
         assert.deepEqual(proof, Buffer.of(9)); assert.deepEqual(id, Buffer.alloc(32, 0x13));
         assert.deepEqual(genesis, Buffer.alloc(32, 0x35)); assert.deepEqual(bytes, Buffer.from([100, 57]));
         assert.equal(prefix, 753);
-        return { projectionJson: JSON.stringify(projection()), promotedCheckpointNorito: Buffer.from([127, 189]) };
+        return { pageJson: JSON.stringify(verifiedPageFromProjection(projection())), promotedCheckpointNorito: Buffer.from([127, 189]) };
       },
     },
   });
@@ -60,7 +61,7 @@ test("proof page captures original trust bytes, credentials and request before l
   client._request = () => assert.fail("request owner changed after invocation");
   const result = await pending;
   assert.equal(requests, 1);
-  assert.equal(result.projection.evaluated_block_height, 127n);
+  assert.equal(result.page.projection.evaluated_block_height, 127n);
 });
 
 test("catch-up retains initial trust, options and page owner across every await", async () => {
@@ -77,8 +78,8 @@ test("catch-up retains initial trust, options and page owner across every await"
     assert.strictEqual(selected.networkId, network);
     assert.deepEqual(auth.canonicalAuth.privateKey, Buffer.alloc(32, 0x31));
     if (page === 0) await gate;
-    return { projection: { trusted_checkpoint_height: page === 0 ? 100n : 127n,
-      evaluated_block_height: page === 0 ? 127n : 190n, more_available: page === 0 },
+    return { page: { trusted_checkpoint_height: page === 0 ? "100" : "127",
+      evaluated_block_height: page === 0 ? "127" : "190", more_available: page === 0, projection: page === 0 ? null : {} },
       promotedCheckpoint: { checkpointNorito: Buffer.from(page === 0 ? [127, 189] : [190, 1]) } };
   } };
   const pending = ToriiClient.prototype.catchUpValidationFeeCurrentPolicyProof.call(receiver, binding, options);

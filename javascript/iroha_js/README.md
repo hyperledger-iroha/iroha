@@ -306,7 +306,7 @@ verified native artifact directory.
 ## Native SoraFS Reference Validation
 
 The repository SoraFS qualification runner pins
-`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-33 host
+`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-34 host
 artifact. Plain source-checkout builds remain `debug` unless the profile is
 selected explicitly.
 
@@ -912,7 +912,7 @@ manifest through the Node/N-API client with an HTTPS origin and immutable
 `LocalSigningContext`. Explicit custom fetch implementations are trusted transport
 dependencies and must preserve HTTPS authentication, response URL, and redirect semantics.
 Public archive decoding is inspection-only; copying or re-decoding transport
-bytes loses admission authority. The authenticated ABI33 binding applies
+bytes loses admission authority. The authenticated ABI34 binding applies
 the bounded canonical decoder; transaction construction must then call
 `requirePrivacyExact12CapabilityAdmissionV1`, which requires a supported canonical
 implementation under committed resource policy and byte-exact equality with the
@@ -3944,9 +3944,15 @@ proofs while that relation remains incomplete.
 Validation-fee authority is ledger-native. Applications obtain bounded policy
 proof pages with `ToriiClient.getValidationFeeCurrentPolicyProofPage`, anchored
 to an immutable exact `NetworkId`/policy-chain binding and a durable checkpoint.
-The ABI 33 native bridge verifies the Norito proof against the complete
-independently selected native checkpoint and returns the policy projection together
-with its promoted canonical checkpoint bytes. A checkpoint is exactly
+The ABI 34 native bridge verifies each V2 Norito proof against the complete
+independently selected native checkpoint and returns `{ page, promotedCheckpoint }`.
+The page contains authenticated decimal-string coordinates and an optional V2 policy
+projection. Advancing intermediate pages may have `projection: null`; a terminal page
+requires a projection. Only a terminal observed-tip projection can support a fresh
+policy review. Runtime selection and institutional protocol status are explicit in
+that projection, separate from the unchanged pricing policy. Binary proof responses
+and native page JSON each have an independent 4 MiB admission limit. A valid binary
+proof whose JSON projection exceeds its output limit is refused. A checkpoint is exactly
 `{ checkpointNorito: bytes }`; a height/context pair cannot replace it. Persist every
 promoted checkpoint before requesting the next page. `catchUpValidationFeeCurrentPolicyProof` is available
 when in-memory promotion is sufficient.
@@ -3973,9 +3979,9 @@ do {
   );
   await storeDurableValidationFeeCheckpoint(page.promotedCheckpoint);
   checkpoint = page.promotedCheckpoint;
-} while (page.projection.more_available);
+} while (page.page.more_available);
 
-console.log("verified Parliament policy:", page.projection.current_policy);
+console.log("verified Parliament policy:", page.page.projection.current_policy);
 ```
 
 Each projected Parliament authorization is the exact certificate-backed V1

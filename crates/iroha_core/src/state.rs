@@ -1240,6 +1240,9 @@ macro_rules! with_world_overlay_fields {
             execution_proof_verifications,
             game_sessions,
             game_partitions,
+            institutional_fee_proposals_v1,
+            institutional_fee_receipts_v1,
+            institutional_fee_heads_v1,
             nft_sale_offers,
             nft_custody_records,
             nft_custody_by_nft,
@@ -4237,6 +4240,19 @@ pub struct WorldData {
     pub(crate) game_sessions: Storage<Hash, GameSessionRecordV1>,
     /// Independent native game partition records with certified export/import state.
     pub(crate) game_partitions: Storage<Hash, GamePartitionStateV1>,
+    /// Original institutional terms, approvals and terminal occurrences.
+    pub(crate) institutional_fee_proposals_v1: Storage<
+        crate::institutional_fee::InstitutionalProposalKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeProposalV1,
+    >,
+    /// Immutable institutional fee receipts by exact account and sequence.
+    pub(crate) institutional_fee_receipts_v1: Storage<
+        crate::institutional_fee::InstitutionalReceiptKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1,
+    >,
+    /// Exact institutional receipt sequence and hash heads.
+    pub(crate) institutional_fee_heads_v1:
+        Storage<AccountId, iroha_data_model::institutional_fee::InstitutionalFeeHeadV1>,
     /// Native NFT sale/custody state or derived reservation guard.
     pub(crate) nft_sale_offers: Storage<Hash, NftSaleRecordV1>,
     /// Native NFT sale/custody state or derived reservation guard.
@@ -5257,6 +5273,24 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageField<'world, Hash, GameSessionRecordV1>,
     pub(crate) game_partitions: StorageField<'world, Hash, GamePartitionStateV1>,
+    /// Original institutional terms, approvals and terminal occurrences.
+    pub(crate) institutional_fee_proposals_v1: StorageField<
+        'world,
+        crate::institutional_fee::InstitutionalProposalKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeProposalV1,
+    >,
+    /// Immutable institutional fee receipts by exact account and sequence.
+    pub(crate) institutional_fee_receipts_v1: StorageField<
+        'world,
+        crate::institutional_fee::InstitutionalReceiptKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1,
+    >,
+    /// Exact institutional receipt sequence and hash heads.
+    pub(crate) institutional_fee_heads_v1: StorageField<
+        'world,
+        AccountId,
+        iroha_data_model::institutional_fee::InstitutionalFeeHeadV1,
+    >,
     /// Native NFT sale/custody state or derived reservation guard.
     pub(crate) nft_sale_offers: StorageField<'world, Hash, NftSaleRecordV1>,
     /// Native NFT sale/custody state or derived reservation guard.
@@ -6466,6 +6500,9 @@ impl WorldBlock<'_> {
             execution_proof_verifications,
             game_sessions,
             game_partitions,
+            institutional_fee_proposals_v1,
+            institutional_fee_receipts_v1,
+            institutional_fee_heads_v1,
             nft_sale_offers,
             nft_custody_records,
             nft_custody_by_nft,
@@ -7015,6 +7052,24 @@ pub struct WorldTransaction<'block, 'world> {
         StorageTransaction<'block, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageTransaction<'block, Hash, GameSessionRecordV1>,
     pub(crate) game_partitions: StorageTransaction<'block, Hash, GamePartitionStateV1>,
+    /// Original institutional terms, approvals and terminal occurrences.
+    pub(crate) institutional_fee_proposals_v1: StorageTransaction<
+        'block,
+        crate::institutional_fee::InstitutionalProposalKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeProposalV1,
+    >,
+    /// Immutable institutional fee receipts by exact account and sequence.
+    pub(crate) institutional_fee_receipts_v1: StorageTransaction<
+        'block,
+        crate::institutional_fee::InstitutionalReceiptKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1,
+    >,
+    /// Exact institutional receipt sequence and hash heads.
+    pub(crate) institutional_fee_heads_v1: StorageTransaction<
+        'block,
+        AccountId,
+        iroha_data_model::institutional_fee::InstitutionalFeeHeadV1,
+    >,
     /// Native NFT sale/custody state or derived reservation guard.
     pub(crate) nft_sale_offers: StorageTransaction<'block, Hash, NftSaleRecordV1>,
     /// Native NFT sale/custody state or derived reservation guard.
@@ -9262,6 +9317,21 @@ pub struct WorldView<'world> {
         StorageView<'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageView<'world, Hash, GameSessionRecordV1>,
     pub(crate) game_partitions: StorageView<'world, Hash, GamePartitionStateV1>,
+    /// Original institutional terms, approvals and terminal occurrences.
+    pub(crate) institutional_fee_proposals_v1: StorageView<
+        'world,
+        crate::institutional_fee::InstitutionalProposalKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeProposalV1,
+    >,
+    /// Immutable institutional fee receipts by exact account and sequence.
+    pub(crate) institutional_fee_receipts_v1: StorageView<
+        'world,
+        crate::institutional_fee::InstitutionalReceiptKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1,
+    >,
+    /// Exact institutional receipt sequence and hash heads.
+    pub(crate) institutional_fee_heads_v1:
+        StorageView<'world, AccountId, iroha_data_model::institutional_fee::InstitutionalFeeHeadV1>,
     /// Native NFT sale/custody state or derived reservation guard.
     pub(crate) nft_sale_offers: StorageView<'world, Hash, NftSaleRecordV1>,
     /// Native NFT sale/custody state or derived reservation guard.
@@ -14318,6 +14388,9 @@ pub(crate) fn standalone_governance_ballot_instruction_v1(
 }
 /// Aggregated state changes for one transaction.
 pub struct StateTransaction<'block, 'state> {
+    /// Exact native institutional quorum execution; unavailable to caller metadata or IVM.
+    pub(crate) institutional_fee_execution:
+        Option<crate::institutional_fee::InstitutionalExecutionContext>,
     /// Borrow the original genesis authentication evidence, never infer it from height.
     genesis_crypto_policy: Option<&'block crate::block::genesis_crypto_policy::GenesisCryptoPolicy>,
     /// Borrow the original authenticated staking source through the whole child attempt.
@@ -21343,6 +21416,12 @@ macro_rules! world_ro_accessors {
             storage game_sessions: Hash => GameSessionRecordV1;
             /// Independent native game partitions and durable transfer receipts.
             storage game_partitions: Hash => GamePartitionStateV1;
+            /// Exact retained institutional proposal originals and terminal states.
+            storage institutional_fee_proposals_v1: crate::institutional_fee::InstitutionalProposalKeyV1 => iroha_data_model::institutional_fee::InstitutionalFeeProposalV1;
+            /// Immutable institutional receipt history keyed by payer and sequence.
+            storage institutional_fee_receipts_v1: crate::institutional_fee::InstitutionalReceiptKeyV1 => iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1;
+            /// Authenticated institutional receipt head for each payer.
+            storage institutional_fee_heads_v1: AccountId => iroha_data_model::institutional_fee::InstitutionalFeeHeadV1;
             /// Immutable native NFT sale terms and permanent terminal decisions.
             storage nft_sale_offers: Hash => NftSaleRecordV1;
             /// Permanent non-signing custody records shared by native NFT protocols.
@@ -25134,6 +25213,9 @@ impl WorldTransaction<'_, '_> {
             execution_proof_verifications: _,
             game_sessions: _,
             game_partitions: _,
+            institutional_fee_proposals_v1: _,
+            institutional_fee_receipts_v1: _,
+            institutional_fee_heads_v1: _,
             nft_sale_offers: _,
             nft_custody_records: _,
             nft_custody_by_nft: _,
@@ -25588,6 +25670,9 @@ impl WorldTransaction<'_, '_> {
         self.execution_proof_verifications.apply();
         self.game_sessions.apply();
         self.game_partitions.apply();
+        self.institutional_fee_proposals_v1.apply();
+        self.institutional_fee_receipts_v1.apply();
+        self.institutional_fee_heads_v1.apply();
         self.nft_sale_offers.apply();
         self.nft_custody_records.apply();
         self.nft_custody_by_nft.apply();
@@ -36372,6 +36457,8 @@ pub trait StateReadOnly: WorldStateSnapshot {
     fn height(&self) -> usize {
         self.block_hashes().len()
     }
+    /// Exact current execution height, or committed height for a read-only view.
+    fn runtime_execution_height(&self) -> u64;
     /// Deterministic ledger time for queries in this state scope.
     ///
     /// Committed views capture the latest cached block-header time. Block and
@@ -36698,6 +36785,10 @@ macro_rules! impl_state_ro {
             }
             fn query_handle(&self) -> &LiveQueryStoreHandle {
                 &self.query_handle
+            }
+            fn runtime_execution_height(&self) -> u64 {
+                crate::smartcontracts::ivm::host::QueryStateSource::block_height_hint(self)
+                    .expect("native state containers always expose their exact height")
             }
             fn query_ledger_time_ms(&self) -> u64 {
                 self.query_ledger_time_ms.unwrap_or(0)
@@ -38877,6 +38968,22 @@ impl<'state> StateBlock<'state> {
                     key: validation_fee_key.to_vec(),
                     value: validation_fee_value,
                 });
+                // A separate selected service publishes its own public runtime commitment.
+                // Baseline execution never acquires this new synthetic-write meaning.
+                crate::institutional_fee::capture_runtime_selection(
+                    &state.world,
+                    state.network_id,
+                    receiver_height,
+                    state._curr_block.creation_time_ms,
+                    &mut witness,
+                )?;
+                crate::institutional_fee::capture_accounting(
+                    state,
+                    state.network_id,
+                    receiver_height,
+                    state._curr_block.creation_time_ms,
+                    &mut witness,
+                )?;
                 // Commit the exact set of currently authorized timed-OVN casting
                 // contexts after every external transaction and trigger. The
                 // response-sized registration corpora were replay-validated at
@@ -39377,6 +39484,7 @@ impl<'state> StateBlock<'state> {
         );
         let axt_next_handle_counters_after_block = fields.axt_next_handle_counters.clone();
         Ok(StateTransaction {
+            institutional_fee_execution: None,
             genesis_crypto_policy: fields.genesis_crypto_policy.as_ref(),
             genesis_staking_policy: fields.genesis_staking_policy.as_ref(),
             native_epoch_boundary: fields.sumeragi_schedule.frozen_boundary(),
@@ -44311,6 +44419,7 @@ impl StateTransaction<'_, '_> {
         summary: &crate::smartcontracts::ivm::cache::GenericProgramSummary,
         nft_seq_base_override: Option<u64>,
     ) -> Result<ExecutionStep, ValidationFail> {
+        crate::runtime::host_profile::require_execution_profile(self, summary.abi_hash.into())?;
         let artifact = crate::executor::root_scope::captured_artifact_id(self, summary.code_hash)?;
         crate::smartcontracts::ivm::validate_generic_execution_context(
             &self.world,
@@ -44374,7 +44483,7 @@ impl StateTransaction<'_, '_> {
             let current_block_time_ms = u64::try_from(self._curr_block.creation_time().as_millis())
                 .expect("block creation timestamp must fit into u64");
             host.set_trigger_id(id.clone());
-            host.set_block_time_ms(current_block_time_ms);
+            host.set_logical_execution_time_ms(current_block_time_ms);
             let default_base = self._curr_block.height().get().saturating_mul(256);
             host.set_nft_seq_base(nft_seq_base_override.unwrap_or(default_base));
             #[cfg(feature = "telemetry")]
@@ -44781,6 +44890,10 @@ impl StateTransaction<'_, '_> {
                     ))
                     .into());
                 }
+                crate::runtime::host_profile::require_execution_profile(
+                    self,
+                    summary.abi_hash.into(),
+                )?;
                 let eff_cycles = crate::executor::validate_prepared_ivm_execution_policy(
                     self,
                     &summary.metadata,
@@ -44905,7 +45018,7 @@ impl StateTransaction<'_, '_> {
                     u64::try_from(self._curr_block.creation_time().as_millis())
                         .expect("block creation timestamp must fit into u64");
                 host.set_trigger_id(id.clone());
-                host.set_block_time_ms(current_block_time_ms);
+                host.set_logical_execution_time_ms(current_block_time_ms);
                 let default_base = self._curr_block.height().get().saturating_mul(256);
                 host.set_nft_seq_base(nft_seq_base_override.unwrap_or(default_base));
                 #[cfg(feature = "telemetry")]
@@ -45013,6 +45126,10 @@ impl StateTransaction<'_, '_> {
                         ),
                         ResolvedIvmTriggerProgram::Contract(prepared_contract) => {
                             let prepared_contract = prepared_contract.as_ref();
+                            crate::runtime::host_profile::require_execution_profile(
+                                self,
+                                prepared_contract.host_profile().hash(),
+                            )?;
                             let eff_cycles =
                                 crate::executor::validate_prepared_ivm_execution_policy(
                                     self,
@@ -45197,7 +45314,7 @@ impl StateTransaction<'_, '_> {
                                 u64::try_from(self._curr_block.creation_time().as_millis())
                                     .expect("block creation timestamp must fit into u64");
                             host.set_trigger_id(id.clone());
-                            host.set_block_time_ms(current_block_time_ms);
+                            host.set_logical_execution_time_ms(current_block_time_ms);
                             // Seed sample NFT helper sequence with a deterministic base so repeated
                             // executions (including multiple time-trigger matches in one block) generate
                             // unique ids without relying on mutable global state.
@@ -45693,6 +45810,8 @@ pub(crate) mod asset_uid;
 pub(crate) mod asset_uid_enrollment;
 #[path = "state/asset_uid_reader.rs"]
 pub(crate) mod asset_uid_reader;
+#[path = "state/institutional_fee_restore.rs"]
+mod institutional_fee_restore;
 #[cfg(test)]
 #[path = "state/retail_contract_state_snapshot.rs"]
 mod retail_contract_state_snapshot;

@@ -90,7 +90,7 @@ pub(super) fn java_validation_fee_policy_proof_result(
         }
     }
 }
-pub(super) fn java_native_validation_fee_current_policy_proof_request_v1(
+pub(super) fn java_native_validation_fee_current_policy_proof_request_v2(
     env: &mut jni::Env<'_>,
     trusted_checkpoint: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
@@ -104,11 +104,11 @@ pub(super) fn java_native_validation_fee_current_policy_proof_request_v1(
         .ok_or_else(|| {
             "trustedCheckpoint must contain one bounded canonical checkpoint".to_owned()
         })?;
-        validation_fee_current_policy_proof_request_v1(&checkpoint)
+        validation_fee_current_policy_proof_request_v2(&checkpoint)
             .map_err(|_| "trusted checkpoint was rejected".to_owned())
     })
 }
-pub(super) fn java_native_validation_fee_current_policy_proof_verify_v1(
+pub(super) fn java_native_validation_fee_current_policy_proof_verify_v2(
     env: &mut jni::Env<'_>,
     proof_norito: jni::objects::JByteArray<'_>,
     network_id: jni::objects::JByteArray<'_>,
@@ -127,6 +127,9 @@ pub(super) fn java_native_validation_fee_current_policy_proof_verify_v1(
             .ok_or_else(|| "networkId must contain exactly 32 bytes".to_owned())?
             .try_into()
             .map_err(|_| "networkId must contain exactly 32 bytes".to_owned())?;
+        if !validation_fee_is_canonical_iroha_hash(&network_id) {
+            return Err("networkId must be an exact canonical Iroha hash".to_owned());
+        }
         let network_id = NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(network_id)),
         );
@@ -148,7 +151,7 @@ pub(super) fn java_native_validation_fee_current_policy_proof_verify_v1(
         .ok_or_else(|| {
             "trustedCheckpoint must contain one bounded canonical checkpoint".to_owned()
         })?;
-        let (projection, promoted) = validation_fee_current_policy_proof_verify_v1(
+        let (projection, promoted) = validation_fee_current_policy_proof_verify_v2(
             &proof,
             network_id,
             policy_chain_genesis_hash,
@@ -181,18 +184,18 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_validationfee_Valid
 }
 /// JNI projection of the complete-checkpoint request encoder.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeEncodeCurrentPolicyProofRequestV1(
+pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeEncodeCurrentPolicyProofRequestV2(
     env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
     trusted_checkpoint: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     crate::platform_jni::with_java_env(env, |env| {
-        java_native_validation_fee_current_policy_proof_request_v1(env, trusted_checkpoint)
+        java_native_validation_fee_current_policy_proof_request_v2(env, trusted_checkpoint)
     })
 }
-/// JNI verifier returning the projection JSON and promoted canonical checkpoint as two arrays.
+/// JNI verifier returning the verified-page JSON and promoted canonical checkpoint as two arrays.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeVerifyCurrentPolicyProofV1(
+pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeVerifyCurrentPolicyProofV2(
     env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
     proof_norito: jni::objects::JByteArray<'_>,
@@ -201,7 +204,7 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_validationfee_Valid
     trusted_checkpoint: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jobjectArray {
     crate::platform_jni::with_java_env(env, |env| {
-        java_native_validation_fee_current_policy_proof_verify_v1(
+        java_native_validation_fee_current_policy_proof_verify_v2(
             env,
             proof_norito,
             network_id,

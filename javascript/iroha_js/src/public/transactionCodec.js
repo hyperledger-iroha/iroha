@@ -1,5 +1,10 @@
 export {
   BrowserTransactionCodecError,
+  inspectInstitutionalTransactionOriginalV1,
+  inspectInstitutionalSignedOriginalV1,
+  inspectInstitutionalCancellationWrapperV1,
+  inspectInstitutionalCancellationTransactionOriginalV1,
+  inspectInstitutionalCancellationSignedOriginalV1,
   browserSignedTransactionHashHex,
   browserTransactionCodec,
   browserTransactionPayloadHashHex,

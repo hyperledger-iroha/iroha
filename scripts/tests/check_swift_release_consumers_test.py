@@ -127,7 +127,8 @@ class ReleaseConsumersTests(unittest.TestCase):
             self.assertNotIn("unsafeFlags", manifest)
             source = (OWNER.FIXTURES / kind / "Sources" / product / "main.swift").read_text()
             self.assertIn("all-zero peer key", source)
-            self.assertIn("== 33", source)
+            abi_call = "abiVersion()" if kind == "sdk" else "connect_norito_bridge_abi_version()"
+            self.assertIn(f"{abi_call} == 34", source)
             self.assertIn("changed message", source)
 
 

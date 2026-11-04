@@ -156,8 +156,8 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_sorafs_reference_validate_governance_json",
     "connect_norito_sorafs_reference_validate_governance_dag_block_json",
     "connect_norito_sorafs_reference_validate_governance_dag_head_chain_json",
-    "connect_norito_validation_fee_current_policy_proof_request_v1",
-    "connect_norito_validation_fee_current_policy_proof_verify_v1",
+    "connect_norito_validation_fee_current_policy_proof_request_v2",
+    "connect_norito_validation_fee_current_policy_proof_verify_v2",
     "connect_norito_retail_fee_intent_hash_v1",
     "connect_norito_retail_fee_assessment_marker_v1",
     "connect_norito_retail_fee_assessment_decode_v1",
@@ -194,8 +194,31 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_kagemusha_wallet_account_display_v1",
     "connect_norito_kagemusha_wallet_enrollment_v1",
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1",
+    "connect_norito_acceleration_config_get_v1",
+    "connect_norito_acceleration_config_set_v1",
+    "connect_norito_acceleration_state_get_v1",
+    "connect_norito_account_address_parse",
+    "connect_norito_account_address_render",
+    "connect_norito_admit_fi_assertion_original_v1",
+    "connect_norito_advance_fi_checkpoint_v1",
+    "connect_norito_committed_transaction_candidate_block_hash_v1",
+    "connect_norito_committed_transaction_query_finalize_v1",
+    "connect_norito_committed_transaction_query_payload_hash_v1",
+    "connect_norito_decode_signed_transaction_json",
+    "connect_norito_encode_governance_cast_zk_ballot_signed_transaction",
+    "connect_norito_encode_governance_cast_zk_ballot_signed_transaction_alg",
+    "connect_norito_encode_transfer_instruction_frame_v1",
+    "connect_norito_verify_committed_transaction_inclusion_v1",
+    "connect_norito_verify_exact_successful_committed_transaction_v1",
+    "connect_norito_verify_fi_checkpoint_selection_v1",
+    "connect_norito_verify_fi_context_assertion_v1",
+    "connect_norito_verify_fi_context_continuation_v1",
+    "connect_norito_canonical_request_witness_prepare_v1",
+    "connect_norito_canonical_request_witness_finalize_v1"
 ]
 EXPECTED_FORBIDDEN_SYMBOLS = [
+    "connect_norito_validation_fee_current_policy_proof_request_v1",
+    "connect_norito_validation_fee_current_policy_proof_verify_v1",
     "connect_norito_kagemusha_v1_payment_request_validate",
     "connect_norito_kagemusha_v1_payment_validate",
     "connect_norito_kagemusha_v1_acknowledgement_validate",
@@ -439,8 +462,8 @@ def _validate_root_identity(
         header.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if header_abis != ["33"]:
-        raise ValidationError("authoritative NoritoBridge header ABI is not exact 33")
+    if header_abis != ["34"]:
+        raise ValidationError("authoritative NoritoBridge header ABI is not exact 34")
 
     bridge_source = root / "crates/connect_norito_bridge/src/lib.rs"
     _regular_file(bridge_source, "authoritative NoritoBridge source")
@@ -461,8 +484,8 @@ def _validate_root_identity(
         protocol.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if protocol_abis != ["33"]:
-        raise ValidationError("authoritative privacy bridge ABI is not exact 33")
+    if protocol_abis != ["34"]:
+        raise ValidationError("authoritative privacy bridge ABI is not exact 34")
 
 
 def _load_manifest(manifest_path: Path, root: Path, lockfile: Path, *, local_integration: bool = False) -> dict[str, object]:
@@ -489,8 +512,8 @@ def _load_manifest(manifest_path: Path, root: Path, lockfile: Path, *, local_int
         or SEMVER.fullmatch(payload["version"]) is None
     ):
         raise ValidationError("artifact version is not canonical")
-    if payload["native_bridge_abi_version"] != 33:
-        raise ValidationError("artifact does not bind exact native bridge ABI 33")
+    if payload["native_bridge_abi_version"] != 34:
+        raise ValidationError("artifact does not bind exact native bridge ABI 34")
     if payload["privacy_production_enabled"] is not True:
         raise ValidationError("artifact must include mandatory privacy support")
     expected_features = ["privacy-production-enabled"]

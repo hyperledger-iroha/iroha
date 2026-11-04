@@ -11,12 +11,14 @@ import java.util.Locale
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 
 /** Builds canonical request signatures for Torii app endpoints. */
 object CanonicalRequestSigner {
 
     const val HEADER_ACCOUNT = "X-Iroha-Account"
     const val HEADER_SIGNATURE = "X-Iroha-Signature"
+    const val HEADER_WITNESS = "X-Iroha-Witness"
     const val HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
     const val HEADER_NONCE = "X-Iroha-Nonce"
     const val BODY_ACCOUNT_ID = "account_id"
@@ -77,6 +79,11 @@ object CanonicalRequestSigner {
         return rendered.toByteArray(StandardCharsets.UTF_8)
     }
 
+    /** Existing network-bound HTTP canonical bytes, without freshness suffix. */
+    @JvmStatic
+    fun canonicalRequestNetworkMessage(networkId: NetworkId, method: String, uri: URI, body: ByteArray?): ByteArray =
+        NETWORK_DOMAIN + networkId.bytes() + canonicalRequestMessage(method, uri, body)
+
     /** Build canonical request bytes bound to an exact network and freshness metadata. */
     @JvmStatic
     fun canonicalRequestSignatureMessage(
@@ -89,9 +96,9 @@ object CanonicalRequestSigner {
     ): ByteArray {
         require(timestampMs >= 0) { "timestampMs must be non-negative" }
         requireExactNonBlank(nonce, "nonce")
-        val base = canonicalRequestMessage(method, uri, body)
+        val base = canonicalRequestNetworkMessage(networkId, method, uri, body)
         val suffix = "\n$timestampMs\n$nonce".toByteArray(StandardCharsets.UTF_8)
-        return NETWORK_DOMAIN + networkId.bytes() + base + suffix
+        return base + suffix
     }
 
     /** Build unsigned canonical JSON bytes for body-auth endpoints. */
@@ -145,6 +152,10 @@ object CanonicalRequestSigner {
         timestampMs: Long,
         nonce: String
     ): Map<String, Any?> {
+        val canonicalAccount = canonicalAddressOrAlias(accountId)
+        require(canonicalAccount?.multisigPolicyPayload() == null) {
+            "Multisig body authentication is unsupported; use the maintained header witness route"
+        }
         val unsigned = bodyWithBodyAuthFreshness(bodyFields, accountId, timestampMs, nonce)
         val message = canonicalBodyAuthSignatureMessage(networkId, method, uri, unsigned, timestampMs, nonce)
         val signatureBytes = signCanonicalMessage(signer, message)
@@ -211,6 +222,26 @@ object CanonicalRequestSigner {
         val checkedAccountId = requireCanonicalAuthAccount(accountId)
         requireExactNonBlank(nonce, "nonce")
         val accountHeader = canonicalAccountHeaderValue(checkedAccountId)
+        val address = canonicalAddressOrAlias(checkedAccountId)
+        if (address?.multisigPolicyPayload() != null) {
+            val policy = requireNotNull(address.multisigPolicyPayload())
+            require(policy.version == 1 && policy.threshold == 1 && policy.members.size == 1 &&
+                policy.members.single().curveId == 1 && policy.members.single().weight == 1) {
+                "Canonical request witness supports only the exact one-member Ed25519 wallet"
+            }
+            val subject = address.canonicalBytes
+            val message = canonicalRequestNetworkMessage(networkId, method, uri, body)
+            val frame = NativeSignerBridge.prepareCanonicalRequestWitnessV1(subject, message, timestampMs, nonce)
+            val signature = signCanonicalMessage(signer, frame)
+            require(signature.size == 64) { "Canonical wallet witness requires one Ed25519 signature" }
+            val witness = NativeSignerBridge.finalizeCanonicalRequestWitnessV1(subject, message, timestampMs, nonce, signature)
+            // Callback code may mutate its own frame argument; private Native inputs remain
+            // untouched. Refuse locally if it changed the body that will actually be sent.
+            check(canonicalRequestNetworkMessage(networkId, method, uri, body).contentEquals(message)) {
+                "Canonical request body changed during witness signing"
+            }
+            return mapOf(HEADER_ACCOUNT to accountHeader, HEADER_WITNESS to Base64.getEncoder().encodeToString(witness))
+        }
         val message = canonicalRequestSignatureMessage(networkId, method, uri, body, timestampMs, nonce)
         val signatureBytes = signCanonicalMessage(signer, message)
         return mapOf(
@@ -219,6 +250,15 @@ object CanonicalRequestSigner {
             HEADER_TIMESTAMP_MS to timestampMs.toString(),
             HEADER_NONCE to nonce,
         )
+    }
+
+    private fun canonicalAddressOrAlias(accountId: String): AccountAddress? {
+        requireCanonicalAuthAccount(accountId)
+        return try { AccountAddress.parseEncoded(accountId, null) }
+        catch (invalid: AccountAddressException) {
+            require(isCanonicalAsciiAccountAlias(accountId)) { "Expected canonical I105 account or ASCII account alias" }
+            null
+        }
     }
 
     private fun canonicalAccountHeaderValue(accountId: String): String {

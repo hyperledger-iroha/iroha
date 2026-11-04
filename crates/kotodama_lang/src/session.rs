@@ -426,13 +426,21 @@ impl CompilerSession {
             crate::compiler::CompilerMode::Production => 0_u8,
             crate::compiler::CompilerMode::Test => 1_u8,
         };
-        iroha_crypto::Hash::new_from_chunks(&[
+        let baseline = iroha_crypto::Hash::new_from_chunks(&[
             b"kotodama-compiler-policy-v2\0",
             &[u8::from(self.options.force_zk)],
             &self.options.max_cycles.to_le_bytes(),
             &self.options.chain_discriminant.to_le_bytes(),
             &[mode],
-        ])
+        ]);
+        match self.options.host_profile {
+            ivm_abi::HostProfileV1::Baseline => baseline,
+            profile => iroha_crypto::Hash::new_from_chunks(&[
+                b"kotodama-compiler-immutable-host-target-v1\0",
+                baseline.as_ref(),
+                &profile.hash(),
+            ]),
+        }
     }
     /// Derive typed-module linker capabilities from this compiler session.
     ///

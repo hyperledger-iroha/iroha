@@ -1132,8 +1132,8 @@ impl IvmCache {
             )?,
             code_offset,
             header_len,
-            abi_hash: Hash::prehashed(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)),
-            meta_hash: Hash::new(metadata.encode()),
+            abi_hash: Hash::prehashed(verifier.host_profile().hash()),
+            meta_hash: Hash::new(metadata.encode_for_profile(verifier.host_profile())),
             metadata,
             code_hash,
         };
@@ -1168,7 +1168,7 @@ impl IvmCache {
         let metadata = prepared.metadata().clone();
         let code_offset = prepared.code_offset();
         let header_len = prepared.header_len();
-        let meta_hash = Hash::new(metadata.encode());
+        let meta_hash = Hash::new(metadata.encode_for_profile(prepared.host_profile()));
         // Contract preparation has already compared the authenticated CNTR
         // binding with the local descriptor. Preserve the artifact-carried
         // value here so manifest checks never substitute node-local metadata.
@@ -2960,3 +2960,41 @@ mod preparation_refund_tests;
 #[cfg(test)]
 #[path = "cache/range_tests.rs"]
 mod range_tests;
+
+#[cfg(test)]
+mod immutable_host_profile_cache_tests {
+    use super::*;
+    #[test]
+    fn immutable_profile_hash_and_header_survive_cold_and_warm_summary_paths() {
+        let mut cache = IvmCache::new();
+        for profile in [
+            ivm::HostProfileV1::Baseline,
+            ivm::HostProfileV1::ExecutionHeaderClock,
+        ] {
+            let contract = kotodama_lang::compiler::Compiler::new_with_options(
+                kotodama_lang::compiler::CompilerOptions {
+                    host_profile: profile,
+                    ..Default::default()
+                },
+            )
+            .compile_source("seiyaku P { view fn v() authorize(anyone) -> int { return 7; } }")
+            .unwrap();
+            for _ in 0..2 {
+                let summary = cache.summarize_program(&contract).unwrap();
+                assert_eq!(summary.prepared_contract().host_profile(), profile);
+                assert_eq!(summary.abi_hash, Hash::prehashed(profile.hash()));
+                assert_eq!(summary.meta_hash, Hash::new(&contract[..ivm::HEADER_SIZE]));
+            }
+            let mut generic = ProgramMetadata::default().encode_for_profile(profile);
+            // A canonical empty program authenticates the header without a CNTR section.
+            let summary = cache.summarize_executable(&generic).unwrap();
+            assert_eq!(summary.abi_hash(), Hash::prehashed(profile.hash()));
+            let ExecutableProgramSummary::Generic(summary) = summary else {
+                panic!("generic header")
+            };
+            assert_eq!(summary.meta_hash, Hash::new(&generic[..ivm::HEADER_SIZE]));
+            generic[17] ^= 1;
+            assert!(cache.summarize_executable(&generic).is_err());
+        }
+    }
+}

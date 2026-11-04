@@ -1552,6 +1552,16 @@ test("publisher refuses a checksum-invalid existing pair before creating a trans
   assert.deepEqual(publicationArtifacts(layout.destDir), []);
 });
 
+test("required-export probe refuses a partial ABI34 fee bridge", (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "iroha-js-fee-v2-probe-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const name of ["validationFeeCurrentPolicyProofRequestV2", "validationFeeVerifyCurrentPolicyProofV2"]) {
+    const partial = path.join(root, `${name}.cjs`);
+    writeFileSync(partial, nativeProbeFixtureSource({ omit: [name] }));
+    assert.throws(() => probeNativeBindingExports(partial), new RegExp(`missing required native exports.*${name}`, "u"));
+  }
+});
+
 test("required-export probe accepts a complete module and rejects missing symbols", (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "iroha-js-native-probe-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

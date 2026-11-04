@@ -86,8 +86,9 @@ fn koto_long_version() -> &'static str {
     LONG_VERSION.get_or_init(|| {
         let abi_hash = ivm_abi::syscalls::compute_abi_hash(ivm_abi::SyscallPolicy::AbiV1);
         format!(
-            "{KOTO_VERSION}\ncompiler: kotodama_lang/{KOTO_VERSION}\ntarget: IVM 1.1 bytecode (.to), ABI v1\nabi_hash: {}",
-            hex_lower(&abi_hash)
+            "{KOTO_VERSION}\ncompiler: kotodama_lang/{KOTO_VERSION}\ntarget: IVM 1.1 bytecode (.to), ABI v1\nabi_hash: {}\nhost_profile: baseline-v1 {}\nhost_profile: execution-header-clock-v1 {}",
+            hex_lower(&abi_hash), hex_lower(&abi_hash),
+            hex_lower(&ivm_abi::HostProfileV1::ExecutionHeaderClock.hash())
         )
     })
 }
@@ -222,6 +223,9 @@ impl LintArgs {
 }
 #[derive(Args, Debug)]
 struct BuildArgs {
+    /// Immutable host target; the matching definition must be governed into the execution root.
+    #[arg(long, value_name = "PROFILE", value_parser = parse_host_profile, default_value = "baseline-v1")]
+    host_profile: ivm_abi::HostProfileV1,
     /// Diagnostic output format.
     #[arg(long, value_enum, default_value_t)]
     format: DiagnosticFormat,
@@ -1024,6 +1028,7 @@ fn check_paths(
 }
 fn build(args: BuildArgs) -> Result<(), KotoError> {
     let BuildArgs {
+        host_profile,
         format: diagnostic_format,
         profile,
         target_dir,
@@ -1079,7 +1084,10 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
             })
         })
         .transpose()?;
-    let mut compiler_options = CompilerOptions::default();
+    let mut compiler_options = CompilerOptions {
+        host_profile,
+        ..CompilerOptions::default()
+    };
     if let Some(max_cycles) = max_cycles {
         compiler_options.max_cycles = max_cycles;
     }
@@ -1980,6 +1988,13 @@ fn entrypoint_declaration(
         is_test: false,
         fixture: None,
     })
+}
+fn parse_host_profile(raw: &str) -> Result<ivm_abi::HostProfileV1, String> {
+    match raw {
+        "baseline-v1" => Ok(ivm_abi::HostProfileV1::Baseline),
+        "execution-header-clock-v1" => Ok(ivm_abi::HostProfileV1::ExecutionHeaderClock),
+        _ => Err("host profile must be baseline-v1 or execution-header-clock-v1".to_owned()),
+    }
 }
 fn parse_chain_discriminant(raw: &str) -> Result<u16, String> {
     if raw.is_empty()
@@ -3170,6 +3185,45 @@ mod tests {
             Err(KotoError::Io(_))
         ));
         std::fs::remove_dir_all(root).expect("remove fmt tree");
+    }
+    #[test]
+    fn version_reports_exact_immutable_profile_map_and_frozen_baseline_abi() {
+        let version = koto_long_version();
+        assert_eq!(
+            version
+                .lines()
+                .filter_map(|line| line.strip_prefix("abi_hash: "))
+                .collect::<Vec<_>>(),
+            vec![hex_lower(&ivm_abi::HostProfileV1::Baseline.hash())]
+        );
+        assert_eq!(
+            version
+                .lines()
+                .filter_map(|line| line.strip_prefix("host_profile: "))
+                .collect::<Vec<_>>(),
+            vec![
+                format!(
+                    "baseline-v1 {}",
+                    hex_lower(&ivm_abi::HostProfileV1::Baseline.hash())
+                ),
+                format!(
+                    "execution-header-clock-v1 {}",
+                    hex_lower(&ivm_abi::HostProfileV1::ExecutionHeaderClock.hash())
+                ),
+            ]
+        );
+    }
+    #[test]
+    fn build_host_profile_is_explicit_exact_and_baseline_by_default() {
+        let baseline = build_args(&["clock.ko"]);
+        assert_eq!(baseline.host_profile, ivm_abi::HostProfileV1::Baseline);
+        let selected = build_args(&["--host-profile", "execution-header-clock-v1", "clock.ko"]);
+        assert_eq!(
+            selected.host_profile,
+            ivm_abi::HostProfileV1::ExecutionHeaderClock
+        );
+        assert!(parse_host_profile("latest").is_err());
+        assert!(parse_host_profile(" execution-header-clock-v1").is_err());
     }
     fn build_args(args: &[&str]) -> BuildArgs {
         let mut full = vec!["build"];

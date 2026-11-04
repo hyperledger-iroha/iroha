@@ -30,6 +30,29 @@ fn account_inspection_contract_is_public_bounded_and_syntax_only() {
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].as_str(),
         Some("#/components/schemas/AccountInspectionResponseV1")
     );
+    let response_schema = &document["components"]["schemas"]["AccountInspectionResponseV1"];
+    assert!(
+        response_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field.as_str() == Some("account_id_norito_base64"))
+    );
+    let frame = &response_schema["properties"]["account_id_norito_base64"];
+    assert_eq!(frame["maxLength"].as_u64(), Some(5464));
+    assert_eq!(frame["contentEncoding"].as_str(), Some("base64"));
+    assert!(
+        operation["description"]
+            .as_str()
+            .unwrap()
+            .contains("16384 response bytes")
+    );
+    assert!(
+        operation["description"]
+            .as_str()
+            .unwrap()
+            .contains("4096 decoded bytes")
+    );
     for schema in ["AccountInspectionRequestV1", "AccountInspectionResponseV1"] {
         assert_eq!(
             document["components"]["schemas"][schema]["additionalProperties"].as_bool(),

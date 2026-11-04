@@ -117,6 +117,17 @@ tag, separately. The descriptor-format revision does not introduce ABI v2:
 first-release artifacts still declare `abi_version = 1` and stale hashes fail
 closed.
 
+The baseline descriptor and its framing revision 10 are frozen. A distinct
+`execution-header-clock-v1` profile commits to that exact baseline descriptor
+plus an explicitly framed execution-header clock override and missing-context
+refusal. `abi_version` remains 1; header, CNTR and manifest must carry the same
+exact known profile hash. Compilation defaults to `baseline-v1` and targets the
+new profile only explicitly. `koto --version` preserves its baseline `abi_hash:`
+line and lists each exact supported commitment as `host_profile: <name> <hash>`;
+producers must select the declared profile explicitly, never a latest hash. The execution root must govern the corresponding
+new immutable host definition into its selection; recognizing a hash is not
+activation, and an existing definition never acquires new semantics in place.
+
 <!-- BEGIN GENERATED ABI HASHES -->
 | Policy | abi_hash (hex) |
 |---|---|

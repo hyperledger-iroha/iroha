@@ -54,6 +54,10 @@
 //! under it after a rebinding; obligations transfer under their preserved invariants; pending
 //! consent (multisig, §8.2), scheduled triggers and migration cursors become further kinds.
 
+mod fee;
+mod fee_transfer;
+mod institutional;
+
 use std::collections::BTreeSet;
 
 use iroha_data_model::{
@@ -299,6 +303,45 @@ pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
+    use iroha_data_model::{
+        institutional_fee::InstitutionalFeeProposalStatusV1,
+        isi::institutional_fee::{ApproveInstitutionalPaymentV1, CancelInstitutionalPaymentV1},
+    };
+    let institutional = if let Some(approve) = instruction
+        .as_any()
+        .downcast_ref::<ApproveInstitutionalPaymentV1>()
+    {
+        Some((
+            &approve.account_id,
+            approve.proposal_id,
+            approve.terms_hash,
+            Step::Continue,
+        ))
+    } else {
+        instruction
+            .as_any()
+            .downcast_ref::<CancelInstitutionalPaymentV1>()
+            .map(|cancel| {
+                (
+                    &cancel.account_id,
+                    cancel.proposal_id,
+                    cancel.terms_hash,
+                    Step::Complete,
+                )
+            })
+    };
+    if let Some((account, proposal, terms_hash, step)) = institutional {
+        return world
+            .institutional_fee_proposals_v1
+            .get(&(account.clone(), proposal.into()))
+            .is_some_and(|original| {
+                original.status == InstitutionalFeeProposalStatusV1::Pending
+                    && original.proposal_id == proposal
+                    && original.terms_hash == terms_hash
+                    && &original.terms.account_id == account
+            })
+            .then_some(step);
+    }
     if let Some((escrow_id, step)) = escrow_step(instruction) {
         return world
             .asset_escrows
@@ -392,6 +435,14 @@ impl Class {
 /// Live obligations of committed State, counted by what their completion needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveObligations {
+    /// Only the selected new service changes the executor's custody inventory semantics.
+    institutional_service_selected: bool,
+    /// Exact retained pricing, monthly maintenance, reward and receipt authority.
+    fee: fee::FeeObligationInventory,
+    /// Exact institutional originals, including terminal receipt authority.
+    institutional: institutional::Inventory,
+    /// Deferred consent/triggers have no reviewed service-transfer capability yet.
+    unmapped_deferred: usize,
     /// Asset escrows and locks in custody.
     escrows: usize,
     /// AMX transactions this root coordinates and has not decided.
@@ -403,7 +454,14 @@ pub struct LiveObligations {
 impl LiveObligations {
     /// Live obligations of `world`.
     pub(crate) fn of(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
-        Self {
+        let selected = crate::runtime::release_catalog()
+            .ok()
+            .and_then(|catalog| catalog.institutional_protocol.as_ref())
+            .is_some_and(|protocol| {
+                world.runtime_selection.get().services_profile == protocol.new_services
+            });
+        let mut live = Self {
+            institutional_service_selected: selected,
             escrows: world
                 .asset_escrows
                 .iter()
@@ -413,7 +471,26 @@ impl LiveObligations {
                 world.sumeragi_amx.get(),
                 world.sumeragi_amx_participant.get().canonical(),
             )
+        };
+        // The frozen baseline executor never scans unrelated fee history or deferred consent.
+        if selected {
+            live.capture_fee_originals(world);
         }
+        live
+    }
+
+    /// Capture the additional original authority only for a selected institutional service or
+    /// an exact governed transition into it. Baseline-only transitions retain their old cost.
+    pub(super) fn capture_fee_originals(&mut self, world: &crate::state::WorldTransaction<'_, '_>) {
+        use crate::smartcontracts::triggers::set::SetReadOnly as _;
+        self.fee = fee::FeeObligationInventory::of(world);
+        self.institutional = institutional::Inventory::capture(world);
+        self.unmapped_deferred = world
+            .smart_contract_state
+            .iter()
+            .filter(|(key, _)| key.as_ref().starts_with("multisig/proposal/"))
+            .count()
+            + world.triggers.ids().iter().count();
     }
 
     /// The live AMX participations of a root's coordinator state and of its native participant
@@ -423,6 +500,7 @@ impl LiveObligations {
         participant: Option<&NativeAmxParticipantStateV1>,
     ) -> Self {
         Self {
+            institutional_service_selected: false,
             escrows: 0,
             amx_decisions: coordinator
                 .transactions
@@ -430,12 +508,39 @@ impl LiveObligations {
                 .filter(|entry| entry.decided.is_none())
                 .count(),
             amx_settlements: participant.map_or(0, unsettled_escrows),
+            fee: fee::FeeObligationInventory::default(),
+            institutional: institutional::Inventory::default(),
+            unmapped_deferred: 0,
         }
     }
 
-    /// Whether no obligation is live.
+    /// No activation may rewrite original pricing, monthly or receipt custody while claiming
+    /// an invariant-preserving service transfer. The old and new service read the same bytes.
+    pub(crate) fn fee_originals_unchanged(
+        &self,
+        world: &crate::state::WorldTransaction<'_, '_>,
+    ) -> bool {
+        self.fee == fee::FeeObligationInventory::of(world)
+            && self.institutional == institutional::Inventory::capture(world)
+    }
+
+    /// Whether the selected service has no retained obligation. The existing baseline
+    /// executor retains its original escrow/AMX semantics, even if historical fee rows exist.
     pub(crate) fn is_empty(&self) -> bool {
-        Class::ALL.into_iter().all(|class| self.count(class) == 0)
+        if self.institutional_service_selected {
+            self.is_empty_including_fee()
+        } else {
+            Class::ALL.into_iter().all(|class| self.count(class) == 0)
+        }
+    }
+
+    /// A transition into the new service must inspect all original authority, including rows
+    /// which the predecessor's frozen executor inventory did not classify as obligations.
+    fn is_empty_including_fee(&self) -> bool {
+        self.fee.is_empty()
+            && self.institutional.is_empty()
+            && self.unmapped_deferred == 0
+            && Class::ALL.into_iter().all(|class| self.count(class) == 0)
     }
 
     /// How many live obligations of `class` there are.
@@ -461,9 +566,13 @@ impl LiveObligations {
     /// `decisions` undecided and `settlements` unsettled AMX participations and nothing else.
     pub(crate) fn with_amx(decisions: usize, settlements: usize) -> Self {
         Self {
+            institutional_service_selected: false,
             escrows: 0,
             amx_decisions: decisions,
             amx_settlements: settlements,
+            fee: fee::FeeObligationInventory::default(),
+            institutional: institutional::Inventory::default(),
+            unmapped_deferred: 0,
         }
     }
 }
@@ -577,6 +686,28 @@ fn closure_gap(
         let Some(descriptor) = published.definition(&definition) else {
             return Some(format!("needs unpublished definition {definition}"));
         };
+        let closes_host = |selection: &RootSelectionV1| {
+            selection.restrictions.iter().any(|entry| {
+                entry.definition == definition
+                    && matches!(
+                        entry.restriction,
+                        RestrictionV1::AdmissionClosed(_)
+                            | RestrictionV1::CompletionOnly(_)
+                            | RestrictionV1::Disabled(_)
+                    )
+            })
+        };
+        if matches!(descriptor, DefinitionDescriptorV1::HostProfile(_))
+            && executes(predecessor, definition)
+            && !closes_host(predecessor)
+            && closes_host(successor)
+        {
+            // Contract completion currently has no native captured-profile dispatch capability.
+            // A host restriction cannot be used to strand the actual controlled-lock caller.
+            return Some(format!(
+                "needs host profile {definition}, whose restricted dispatch has no native completion capability"
+            ));
+        }
         if let DefinitionDescriptorV1::Interface(interface) = descriptor {
             let wire_id = interface.wire_id.as_str();
             if let Some(gap) = binding_gap(predecessor, successor, "dependency", wire_id) {
@@ -596,6 +727,23 @@ fn closure_gap(
     None
 }
 
+/// Whether the separately qualified fee service owns this transition. Baseline-to-baseline
+/// governance retains the exact frozen escrow/AMX checks, without new fee-history semantics.
+pub(crate) fn institutional_fee_transition(
+    predecessor: &RootSelectionV1,
+    successor: &RootSelectionV1,
+    catalog: &crate::runtime::ReleaseCatalog,
+) -> bool {
+    catalog
+        .institutional_protocol
+        .as_ref()
+        .is_some_and(|protocol| {
+            predecessor.services_profile == protocol.new_services
+                || (predecessor.services_profile == protocol.old_services
+                    && successor.services_profile == protocol.new_services)
+        })
+}
+
 /// Why `successor` would strand `live` obligations, if it would (§7.2).
 ///
 /// No live obligation has a captured completion capability that dispatch can follow after a
@@ -603,16 +751,71 @@ fn closure_gap(
 /// through every activation, rather than silently treating a newly bound implementation as their
 /// settlement authority.
 ///
-/// TODO(§7.2): pending consent, scheduled triggers and migration cursors do not register as
-/// obligations yet; `LiveObligations::of` counts none.
+/// Generic pending consent and triggers refuse an unqualified service transfer. Institutional
+/// originals retain their separately qualified cancellation and history authority. Other
+/// migrations still require explicit obligation registration and transfer support.
 pub fn stranded(
     predecessor: &RootSelectionV1,
     successor: &RootSelectionV1,
     published: &impl DefinitionLookup,
     live: &LiveObligations,
 ) -> Option<String> {
-    if live.is_empty() {
+    let catalog = match crate::runtime::release_catalog() {
+        Ok(catalog) => catalog,
+        Err(error) => return Some(format!("runtime catalog is unavailable: {error}")),
+    };
+    let fee_service = institutional_fee_transition(predecessor, successor, catalog);
+    if (fee_service && live.is_empty_including_fee())
+        || (!fee_service && Class::ALL.into_iter().all(|class| live.count(class) == 0))
+    {
         return None;
+    }
+    if fee_service
+        && let Some(gap) =
+            institutional::retention_gap(predecessor, successor, published, &live.institutional)
+    {
+        return Some(gap);
+    }
+    if fee_service
+        && predecessor.services_profile != successor.services_profile
+        && live.unmapped_deferred != 0
+    {
+        return Some(format!(
+            "{} deferred consent/trigger obligations lack an exact services transfer capability",
+            live.unmapped_deferred
+        ));
+    }
+    let transferred;
+    let successor = if fee_service && predecessor.services_profile != successor.services_profile {
+        transferred =
+            match fee_transfer::preserved_successor(predecessor, successor, published, catalog) {
+                Ok(image) => image,
+                Err(error) => return Some(error),
+            };
+        &transferred
+    } else {
+        successor
+    };
+    if fee_service && live.fee.pending_effects != 0 {
+        return Some("fee transition meets uncommitted original fee effects".into());
+    }
+    if fee_service
+        && !live.fee.is_empty()
+        && let Some(gap) = closure_gap(
+            predecessor,
+            successor,
+            published,
+            &[
+                "iroha.instruction.v1::governance::ProposeValidationFeePolicy",
+                "iroha.instruction.v1::staking::ClaimPublicLaneRewards",
+            ],
+            false,
+        )
+    {
+        return Some(format!(
+            "retained fee pricing/monthly/reward/history authority ({} protected rows): {gap}",
+            live.fee.protected_rows
+        ));
     }
     Class::ALL.into_iter().find_map(|class| {
         let count = live.count(class);

@@ -43,8 +43,12 @@ mod private_context;
 pub use private_context::native_private_context_route_fixture;
 /// Genuine maximum payment originals shared with downstream native HTTP-owner fixtures.
 pub mod native_payment;
+#[path = "test_chain/parliament_runtime.rs"]
+mod parliament_runtime;
 #[path = "test_chain/retail_multisig.rs"]
 mod retail_multisig;
+/// Instruction-only Parliament approval and native runtime-selection activation fixture.
+pub use parliament_runtime::{ParliamentRuntimeActivation, ParliamentRuntimeFixture};
 #[cfg(test)]
 #[path = "test_chain/reward_crash_recovery.rs"]
 mod reward_crash_recovery;
@@ -156,6 +160,9 @@ pub struct TestChainConfig {
     pub clock_bootstrap_in_genesis: bool,
     /// Instructions of the genesis's ordinary transaction.
     pub genesis_instructions: Vec<InstructionBox>,
+    /// Additional explicitly authored signed genesis transactions, after topology and the
+    /// ordinary transaction. Separate physical routes must use separate input batches.
+    pub genesis_instruction_batches: Vec<Vec<InstructionBox>>,
     /// Explicit parameters carried by the authoritative signed genesis snapshot.
     /// The fixture constructor authors its fixed staking profile here; callers
     /// changing it replace that one parameter rather than append another authority.
@@ -252,6 +259,7 @@ impl TestChainConfig {
             validator_keys: None,
             clock_bootstrap_in_genesis: false,
             genesis_instructions: Vec::new(),
+            genesis_instruction_batches: Vec::new(),
             genesis_parameters: vec![authored_staking_fixture_parameter()],
             consensus_mode: SumeragiConsensusMode::Permissioned,
             root_scope: iroha_data_model::block::consensus::SumeragiRootScope::Global,
@@ -399,6 +407,30 @@ impl core::fmt::Debug for StartFailure {
 }
 
 impl CertifiedTestChain {
+    /// Install the maintained logger on a resident runtime for synchronous fixtures.
+    /// The test process selects the narrow warning filter before this call. The
+    /// logger actor and its runtime remain alive together until process exit.
+    ///
+    /// # Panics
+    /// Panics if the logger runtime cannot start, or another global logger was
+    /// already installed or disabled before the maintained test logger.
+    pub fn enable_warning_diagnostics() {
+        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        let runtime = RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("mint-warning-log")
+                .build()
+                .expect("resident synthetic warning logger runtime")
+        });
+        let _entered = runtime.enter();
+        let _ = iroha_logger::test_logger();
+        iroha_logger::warn!(
+            target: "iroha_core::sumeragi::executor",
+            "synthetic mint warning logger ready"
+        );
+    }
+
     /// Start a chain: build and sign genesis with the fixed committee, apply it to a fresh
     /// State over a fresh Kura, and spawn the executor.
     ///
@@ -432,6 +464,7 @@ impl CertifiedTestChain {
             validator_keys,
             clock_bootstrap_in_genesis,
             mut genesis_instructions,
+            genesis_instruction_batches,
             mut genesis_parameters,
             consensus_mode,
             root_scope,
@@ -524,7 +557,7 @@ impl CertifiedTestChain {
             &chain_id,
             &genesis_key,
             &validators,
-            genesis_instructions,
+            (genesis_instructions, genesis_instruction_batches),
             genesis_parameters,
             (consensus_mode, root_scope),
             (genesis_time_ms, genesis_block_cadence_ms),
@@ -2361,7 +2394,7 @@ pub(crate) fn signed_genesis_fixture(
         chain_id,
         genesis_key,
         validators,
-        instructions,
+        (instructions, Vec::new()),
         genesis_policy::npos_genesis_parameters(npos)
             .into_iter()
             .chain([authored_staking_fixture_parameter()])
@@ -2383,7 +2416,7 @@ fn build_genesis(
     chain_id: &ChainId,
     genesis_key: &KeyPair,
     validators: &[(PeerId, Vec<u8>)],
-    instructions: Vec<InstructionBox>,
+    instructions: (Vec<InstructionBox>, Vec<Vec<InstructionBox>>),
     parameters: Vec<Parameter>,
     consensus: (
         SumeragiConsensusMode,
@@ -2410,14 +2443,16 @@ fn build_genesis(
     // A raw genesis transaction emits its custom instructions before topology.
     // Put peer-dependent fixture instructions after the original topology batch,
     // so staking and other consumers see the authenticated registered peers.
-    let builder = if instructions.is_empty() {
-        builder
-    } else {
-        builder.next_transaction()
-    };
-    let builder = instructions
-        .into_iter()
-        .fold(builder, GenesisBuilder::append_instruction);
+    let (ordinary, batches) = instructions;
+    let builder = std::iter::once(ordinary)
+        .chain(batches)
+        .filter(|batch| !batch.is_empty())
+        .fold(builder, |builder, batch| {
+            batch.into_iter().fold(
+                builder.next_transaction(),
+                GenesisBuilder::append_instruction,
+            )
+        });
     let raw = builder
         .build_raw()
         .map_err(|error| format!("{error:#}"))?
@@ -3181,7 +3216,7 @@ mod tests {
             &chain_id,
             &genesis_key,
             &validators,
-            Vec::new(),
+            (Vec::new(), Vec::new()),
             vec![
                 Parameter::Custom(fees.into_custom_parameter().unwrap()),
                 authored_staking_fixture_parameter(),

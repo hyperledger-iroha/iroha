@@ -239,6 +239,8 @@ fn validation_and_migration_preserve_local_original_pool_refusal() {
         context: context.clone(),
         target: 0_u8,
     };
+    let world = crate::state::World::default();
+    let world = world.view();
     let expected = crate::execution_attempt::ExecutionDeferred::try_from_vm_error(
         LoadedExecutor::load_runtime(&loaded.raw_executor, GAS, HEAP, &budget)
             .err()
@@ -246,7 +248,7 @@ fn validation_and_migration_preserve_local_original_pool_refusal() {
     )
     .unwrap();
     assert!(
-        matches!(run_executor_validation(&loaded, &payload, "funding", GAS, HEAP, &budget),
+        matches!(run_executor_validation(&loaded, &world, context.curr_block.height().get(), &payload, "funding", GAS, HEAP, &budget),
         Err(crate::execution_attempt::ExecutionAttemptError::Deferred(reason)) if reason.reason() == expected.reason() && reason.allocation_refusal() == expected.allocation_refusal())
     );
     assert!(

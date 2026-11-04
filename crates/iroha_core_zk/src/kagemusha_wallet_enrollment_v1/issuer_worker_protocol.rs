@@ -75,9 +75,7 @@ impl VerifierPreparationV1 {
         if account.is_empty() || account.len() > 4096 {
             return Err(Error("account original bound"));
         }
-        let (algorithm, owner) = dispatch
-            .account
-            .try_signatory()
+        let (algorithm, owner) = super::super::account::account_signer(&dispatch.account)
             .ok_or(Error("account owner"))?
             .to_bytes();
         if algorithm != iroha_crypto::Algorithm::Ed25519 || owner.len() != 32 || owner == [0; 32] {

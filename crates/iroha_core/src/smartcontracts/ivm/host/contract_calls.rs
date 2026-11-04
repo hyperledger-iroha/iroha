@@ -132,6 +132,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .get()
                 .ok_or_else(|| meter(boundary_gas, ivm::VMError::PermissionDenied))?;
             state
+                .require_execution_profile(prepared.host_profile())
+                .map_err(|error| meter(boundary_gas, error))?;
+            state
                 .ensure_contract_entrypoint_lifecycle(&address, identity.code_hash, descriptor.kind)
                 .map_err(|error| meter(boundary_gas, map_validation_fail(&error)))?;
             state

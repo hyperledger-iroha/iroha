@@ -578,8 +578,8 @@ function requirePrivacyExact12NativeV1() {
       { cause },
     );
   }
-  if (abiVersion !== 33) {
-    manifestFailV1("requires exact ABI33", "native binding");
+  if (abiVersion !== 34) {
+    manifestFailV1("requires exact ABI34", "native binding");
   }
   for (const method of PRIVACY_EXACT12_NATIVE_METHODS_V1) {
     if (typeof native?.[method] !== "function") {

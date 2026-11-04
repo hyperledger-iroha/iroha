@@ -270,6 +270,16 @@ pub fn account_state(
         })
         .transpose()
 }
+
+/// Whether any protected enrollment row exists, including closed or malformed retained state.
+/// This presence proof grants no retail-state interpretation and never treats malformed state
+/// as an institutional exemption. The exact existing canonical key remains authoritative.
+pub(crate) fn has_protected_enrollment_record(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+) -> bool {
+    world.smart_contract_state().get(&key(account)).is_some()
+}
 /// Write authoritative wallet state and its exact unsettled-month frontier together.
 ///
 /// The caller must authorize the transition and discard the transaction on error.
@@ -1272,58 +1282,14 @@ pub(crate) fn finalize(
         )
         .map_err(rejection)?;
         if assessment.fee_minor > 0 {
-            // A governed bootstrap can claim this balance after its payment was
-            // observed. Recheck the same exact custody at final consumption; the
-            // complete transaction must roll back instead of skipping its fee.
-            if stx
-                .world
-                .privacy_public_reserve_owner_v1(source)
-                .map_err(rejection)?
-                .is_some()
-            {
-                return Err(rejection(
-                    "payment fee cannot debit governed privacy reserve custody",
-                ));
-            }
-            crate::validation_fee_rewards::ensure_reward_custody_debit(
+            collect_exact_payment_fee(
                 stx,
+                &policy,
                 source,
-                &quantity(assessment.fee_minor),
-            )
-            .map_err(|e| rejection(e.to_string()))?;
-            let from = stored_balance(&stx.world, source).map_err(|e| rejection(e.to_string()))?;
-            let remaining = from.checked_sub(assessment.fee_minor).ok_or_else(|| {
-                rejection("insufficient available funds for principal and assessed fee")
-            })?;
-            let treasury = AssetId::new(
-                policy.ds_asset_id.clone(),
-                policy.treasury_account_id.clone(),
-            );
-            let to = stored_balance(&stx.world, &treasury).map_err(|e| rejection(e.to_string()))?;
-            queue_collection_transcript(
-                &mut stx.world,
-                source,
-                &policy.treasury_account_id,
                 receipt_id,
-                assessment.fee_minor,
-                from,
-                to,
-            )
-            .map_err(|e| rejection(e.to_string()))?;
-            set_balance(&mut stx.world, source, remaining).map_err(|e| rejection(e.to_string()))?;
-            set_balance(
-                &mut stx.world,
-                &treasury,
-                to.checked_add(assessment.fee_minor)
-                    .ok_or_else(|| rejection("fee treasury overflow"))?,
-            )
-            .map_err(|e| rejection(e.to_string()))?;
-            observe_balance(&mut stx.world, source).map_err(|e| rejection(e.to_string()))?;
-            stx.world.retail_fee_pending_credits.push((
-                policy.clone(),
                 assessment.billing_month_start_ms,
                 assessment.fee_minor,
-            ));
+            )?;
         }
         let mut native_receipt = RetailFeeReceiptV1 {
             receipt_id,
@@ -1912,3 +1878,71 @@ pub fn receipt_page(
 #[cfg(test)]
 #[path = "retail_fee_resource_tests.rs"]
 mod resource_tests;
+
+/// Consume the opaque exact institutional collection capability through the same native kernel.
+pub(crate) fn collect_institutional_fee(
+    stx: &mut StateTransaction<'_, '_>,
+    permit: &crate::institutional_fee::InstitutionalCollectionPermit,
+) -> Result<(), TransactionRejectionReason> {
+    let (policy, source, receipt_id, month, fee) = permit.collection();
+    collect_exact_payment_fee(stx, policy, source, receipt_id, month, fee)
+}
+
+// The frozen retail path and new selected protocol share only this exact collection primitive.
+// Neither caller can create an exemption, move arbitrary value or choose another earning policy.
+fn collect_exact_payment_fee(
+    stx: &mut StateTransaction<'_, '_>,
+    policy: &ValidationFeePolicyV1,
+    source: &AssetId,
+    receipt_id: [u8; 32],
+    month: u64,
+    fee: u64,
+) -> Result<(), TransactionRejectionReason> {
+    // A governed bootstrap can claim this balance after its payment was
+    // observed. Recheck the same exact custody at final consumption; the
+    // complete transaction must roll back instead of skipping its fee.
+    if stx
+        .world
+        .privacy_public_reserve_owner_v1(source)
+        .map_err(rejection)?
+        .is_some()
+    {
+        return Err(rejection(
+            "payment fee cannot debit governed privacy reserve custody",
+        ));
+    }
+    crate::validation_fee_rewards::ensure_reward_custody_debit(stx, source, &quantity(fee))
+        .map_err(|e| rejection(e.to_string()))?;
+    let from = stored_balance(&stx.world, source).map_err(|e| rejection(e.to_string()))?;
+    let remaining = from
+        .checked_sub(fee)
+        .ok_or_else(|| rejection("insufficient available funds for principal and assessed fee"))?;
+    let treasury = AssetId::new(
+        policy.ds_asset_id.clone(),
+        policy.treasury_account_id.clone(),
+    );
+    let to = stored_balance(&stx.world, &treasury).map_err(|e| rejection(e.to_string()))?;
+    queue_collection_transcript(
+        &mut stx.world,
+        source,
+        &policy.treasury_account_id,
+        receipt_id,
+        fee,
+        from,
+        to,
+    )
+    .map_err(|e| rejection(e.to_string()))?;
+    set_balance(&mut stx.world, source, remaining).map_err(|e| rejection(e.to_string()))?;
+    set_balance(
+        &mut stx.world,
+        &treasury,
+        to.checked_add(fee)
+            .ok_or_else(|| rejection("fee treasury overflow"))?,
+    )
+    .map_err(|e| rejection(e.to_string()))?;
+    observe_balance(&mut stx.world, source).map_err(|e| rejection(e.to_string()))?;
+    stx.world
+        .retail_fee_pending_credits
+        .push((policy.clone(), month, fee));
+    Ok(())
+}

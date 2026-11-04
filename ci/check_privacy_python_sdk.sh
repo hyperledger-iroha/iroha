@@ -15,7 +15,7 @@ TEST_VENV_OVERRIDE="${PRIVACY_PYTHON_SDK_TEST_VENV:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REQUIREMENTS_LOCKFILE="${ROOT_DIR}/python/iroha_python/requirements-ci.lock"
 CHECKOUT_NATIVE_DIR="${ROOT_DIR}/python"
-ABI33_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
+ABI34_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
 WHEEL_PATH=""
 WHEEL_SEAL=""
 SDK_WHEEL_PATH=""
@@ -1045,8 +1045,8 @@ MATURIN_VERSION="$(
   "${VENV_DIR}/bin/python" -I -c \
     'from importlib.metadata import version; print(version("maturin"))'
 )"
-if [[ "${MATURIN_VERSION}" != "1.14.1" ]]; then
-  echo "error: privacy Python SDK requires authenticated Maturin 1.14.1" >&2
+if [[ "${MATURIN_VERSION}" != "1.15.0" ]]; then
+  echo "error: privacy Python SDK requires authenticated Maturin 1.15.0" >&2
   exit 1
 fi
 export IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION="${MATURIN_VERSION}"
@@ -1161,17 +1161,17 @@ case "${INSTALLED_NATIVE_PATH}" in
 esac
 assert_privacy_sdk_inputs_unchanged
 
-NATIVE_ABI33_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi33.json"
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" record \
+NATIVE_ABI34_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi34.json"
+"${VENV_DIR}/bin/python" -I -S "${ABI34_CHECKER}" record \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI34_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python" \
   --sdk python \
   --target "${AUTHENTICATED_RUST_HOST_TRIPLE}-py312"
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" verify \
+"${VENV_DIR}/bin/python" -I -S "${ABI34_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI34_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
@@ -1198,9 +1198,9 @@ PYTEST_STATUS=0
   "${ROOT_DIR}/scripts/tests/check_privacy_python_witness_boundary_test.py" || PYTEST_STATUS=$?
 assert_privacy_sdk_inputs_unchanged
 
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" verify \
+"${VENV_DIR}/bin/python" -I -S "${ABI34_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI34_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
@@ -1215,7 +1215,7 @@ if [[ -n "${EVIDENCE_OUTPUT}" ]]; then
     --native "${INSTALLED_NATIVE_PATH}" \
     --native-wheel "${WHEEL_PATH}" --native-wheel-seal "${WHEEL_SEAL}" \
     --sdk-wheel "${SDK_WHEEL_PATH}" --sdk-wheel-seal "${SDK_WHEEL_SEAL}" \
-    --manifest "${NATIVE_ABI33_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
+    --manifest "${NATIVE_ABI34_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
     --tests "${NATIVE_TEST_XML}" --test-exit "${PYTEST_STATUS}" \
     --cargo-audit "${PRIVATE_CARGO_AUDIT_PATH}"
 fi

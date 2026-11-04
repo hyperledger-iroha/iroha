@@ -1,3 +1,4 @@
+import { INSTITUTIONAL_OPERATIONS_MAX_BYTES, institutionalQueryRequest, institutionalResolveRequest, institutionalOperationalResponse } from "./institutionalOperations.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { requireNetworkPrefix } from "./networkPrefix.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
@@ -2878,6 +2879,41 @@ export class ToriiBrowserClient {
   getMultisigSpec(selector, options) {
     return this._canonicalJson("POST", "/v1/multisig/spec",
       normalizeMultisigSelectorBody(selector, "getMultisigSpec selector"), options);
+  }
+
+  /** Direct signed operational page, with no native finality claim. */
+  queryInstitutionalPaymentProposals(request, options) {
+    return this._institutionalOperationalRead("query", institutionalQueryRequest(request), options);
+  }
+
+  /** Exact retained occurrence; no quote or replacement terms are requested. */
+  resolveInstitutionalPaymentProposal(request, options) {
+    return this._institutionalOperationalRead("resolve", institutionalResolveRequest(request), options);
+  }
+
+  async _institutionalOperationalRead(action, payload, options) {
+    const path = `/v1/validation-fee/institutional-payment/proposals/${action}`;
+    const opts = requireObject(options, `${path} canonical options`);
+    rejectSuccessStatuses(opts, `${path} canonical options`);
+    if (typeof opts.sign !== FIELD_FUNCTION || this.#networkId === null) rejectType(`${path} requires a current signer and configured native network`);
+    const signed = await buildCanonicalJsonRequest({
+      accountId: requireNonEmptyString(opts.authAccountId, `${path} authAccountId`),
+      nativeIdentity: opts.nativeIdentity,
+      networkId: this.#networkId,
+      method: "POST", path, baseUrl: this.#baseUrl, body: payload,
+      headers: opts.headers, sign: opts.sign, timestampMs: opts.timestampMs, nonce: opts.nonce,
+    });
+    const body = await this._json("POST", path, {
+      rawBody: signed.body,
+      contentType: FIELD_APPLICATION_JSON,
+      headers: signed.headers,
+      oneShot: true,
+      signal: signalFrom(opts),
+      maximumBodyBytes: INSTITUTIONAL_OPERATIONS_MAX_BYTES,
+      jsonParser: (text) => parseStrictLosslessIntegerJson(text, "institutional operational response"),
+      responseObserver: (response) => requireExactJsonContentType(response.headers?.get?.(FIELD_CONTENT_TYPE), "institutional operational response"),
+    });
+    return institutionalOperationalResponse(body, payload, this.#networkId.literal, action === "query");
   }
 
   queryMultisigProposals(selector, options) {

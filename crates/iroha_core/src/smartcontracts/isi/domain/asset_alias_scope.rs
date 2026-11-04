@@ -1413,6 +1413,17 @@ impl Execute for Unregister<Account> {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let account_id = self.object().clone();
+        if crate::kagemusha_wallet_v1::account_has_unresolved_wallet(
+            state_transaction.world(), &account_id,
+        ).map_err(|value| crate::smartcontracts::isi::asset::isi::kagemusha_custody_error(&value))? {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("cannot unregister account {account_id}: a ledger-observed KAGEMUSHA incarnation may retain activation, value or claims").into(),
+            ));
+        }
+        crate::institutional_fee::ensure_pending_payer_retained(
+            &state_transaction.world,
+            &account_id,
+        )?;
         crate::smartcontracts::isi::asset::isi::ensure_account_not_retained_by_retail_daily_limit(
             state_transaction,
             &account_id,

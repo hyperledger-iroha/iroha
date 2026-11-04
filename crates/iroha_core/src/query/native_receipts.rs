@@ -7,6 +7,11 @@
 //! remaining native proof graph and
 //! receipt/tree scratch before allocation; this scoped write owner does not fund those graphs.
 
+mod institutional_accounting;
+pub use institutional_accounting::{
+    fee_evidence_window_proof_v2, institutional_fee_evidence_block_proof,
+};
+
 mod amx_begins;
 pub use amx_begins::{
     NativeAmxBeginRelayErrorV1, NativeAmxBeginRelayPollV1, NativeAmxBeginRelayReadV1,
@@ -314,6 +319,62 @@ pub fn validation_fee_policy_witness(
     Ok(proof)
 }
 
+/// Read the separately selected institutional runtime at the exact certified historical cut.
+/// `None` means the authenticated original write corpus has no new service commitment.
+/// It is checkpoint-only progress, never an inactive selection or a missing archive.
+/// # Errors
+/// Missing/corrupt archive, unavailable runtime publication or a different native certified root.
+pub fn institutional_runtime_selection_witness(
+    view: &impl StateReadOnly,
+    height: u64,
+) -> Result<
+    Option<
+        iroha_data_model::institutional_fee_projection::InstitutionalRuntimeSelectionWitnessProofV1,
+    >,
+    String,
+> {
+    let source = original_source(view, height)?;
+    if source.scope != iroha_data_model::sumeragi_finality::CertifiedResultScope::TairaGlobal {
+        return Err(
+            "institutional runtime publication belongs to the Universal Global root only".into(),
+        );
+    }
+    // Only a successfully authenticated original archive may establish that this service
+    // published no commitment. Missing/corrupt archives already returned their exact failure.
+    let tag =
+        iroha_data_model::execution_witness::ExecutionWitnessKeyTagV1::InstitutionalRuntimeSelection
+            as u8;
+    if !source
+        .witness
+        .get()
+        .writes
+        .iter()
+        .any(|entry| entry.key.first() == Some(&tag))
+    {
+        return Ok(None);
+    }
+    let (proof, root) = crate::receiver_snapshot::institutional_runtime_selection_witness_proof_v1(
+        source.witness.get(),
+    )?;
+    let execution = source
+        .finality
+        .decode_checked(source.scope)
+        .map_err(|error| error.to_string())?;
+    if root != execution.execution().ordinary_writes_root || !proof.verify(root) {
+        return Err(
+            "institutional runtime opening differs from certified ordinary-write root".into(),
+        );
+    }
+    let commitment = proof.commitment()?;
+    if commitment.evaluated_height != height
+        || commitment.network_id != *view.network_id()
+        || commitment.evaluated_timestamp_ms != source.finality.block_header.creation_time_ms
+    {
+        return Err("institutional runtime opening names another execution cut".into());
+    }
+    Ok(Some(proof))
+}
+
 /// Derive one block's complete native fee accounting corpus from certified original writes.
 ///
 /// # Errors
@@ -485,6 +546,16 @@ mod tests {
         assert!(!source.witness.get().writes.is_empty());
         assert!(validation_fee_policy_witness(&view, 2).is_ok());
         assert!(
+            institutional_runtime_selection_witness(&view, 2)
+                .unwrap()
+                .is_none(),
+            "authenticated baseline history supports checkpoint progress, never inactive projection"
+        );
+        assert!(
+            institutional_runtime_selection_witness(&view, 3).is_err(),
+            "absent original archive is an error, never checkpoint-only evidence"
+        );
+        assert!(
             parliament_casting_proof(
                 &view,
                 2,
@@ -522,6 +593,10 @@ mod tests {
         }
         assert_eq!(changed, 1);
         assert!(original_source(&chain.state().view(), 2).is_err());
+        assert!(
+            institutional_runtime_selection_witness(&chain.state().view(), 2).is_err(),
+            "corrupt retained archive cannot masquerade as pre-service history"
+        );
     }
 
     #[test]

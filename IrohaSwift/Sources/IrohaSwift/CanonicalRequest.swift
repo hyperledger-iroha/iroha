@@ -76,7 +76,7 @@ func canonicalRequestAccountHeaderValue(_ accountId: String) -> String? {
     return accountId
 }
 
-private func isCanonicalRequestAliasShape(_ value: String) -> Bool {
+func isCanonicalRequestAliasShape(_ value: String) -> Bool {
     let parts = value.split(separator: "@", omittingEmptySubsequences: false)
     guard parts.count == 2 else { return false }
     let scope = parts[1].split(separator: ".", omittingEmptySubsequences: false)

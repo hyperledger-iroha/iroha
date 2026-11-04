@@ -1724,6 +1724,9 @@ pub enum CompilerMode {
 /// Caller-selectable deployment policy.
 #[derive(Clone, Debug)]
 pub struct CompilerOptions {
+    /// Explicit immutable host target. Baseline remains the default; deployment still needs
+    /// governed selection of the corresponding host definition by the execution root.
+    pub host_profile: ivm_abi::HostProfileV1,
     /// Force ZK mode bit in header even if program does not use ZK opcodes.
     pub force_zk: bool,
     /// Maximum execution cycles to encode in the artifact header.
@@ -1744,6 +1747,7 @@ pub struct CompilerOptions {
 impl Default for CompilerOptions {
     fn default() -> Self {
         Self {
+            host_profile: ivm_abi::HostProfileV1::Baseline,
             force_zk: false,
             max_cycles: DEFAULT_MAX_CYCLES,
             chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
@@ -3152,6 +3156,23 @@ impl Compiler {
             executable_roots,
             source_name,
         } = lowered;
+        if self.opts.host_profile == ivm_abi::HostProfileV1::Baseline
+            && ir_program
+                .functions
+                .iter()
+                .flat_map(|f| &f.blocks)
+                .flat_map(|b| &b.instrs)
+                .any(|i| matches!(i, ir::Instr::BlockTimeMs { .. }))
+        {
+            return Err(native_diagnostic_bundle(
+                "K4004",
+                DiagnosticPhase::Artifact,
+                source_name.as_deref(),
+                None,
+                "context::block_time_ms requires explicit execution-header-clock-v1 host profile"
+                    .to_owned(),
+            ));
+        }
         let ssa_program = crate::ssa::Program::from_ir(ir_program).map_err(|message| {
             native_diagnostic_bundle(
                 "K3005",
@@ -8821,7 +8842,7 @@ impl Compiler {
             callables,
             seiyaku_name: typed.unit.name.clone(),
             compiler_fingerprint: COMPILER_FINGERPRINT.to_owned(),
-            abi_hash: crate::syscalls::compute_abi_hash(crate::SyscallPolicy::AbiV1),
+            abi_hash: self.opts.host_profile.hash(),
             features_bitmap: feature_bits,
             access_set_hints: access_set_hints.clone(),
             permissions: typed.permissions.clone(),
@@ -8836,7 +8857,7 @@ impl Compiler {
         // Compute the indexed literal table and patch LDLIT/LDI64 words.
         // Production contracts use `[header | CNTR | LTLB? | code]`; local
         // test harnesses use the generic `[header | LTLB? | code]` profile.
-        let meta_bytes = meta.encode();
+        let meta_bytes = meta.encode_for_profile(self.opts.host_profile);
         let contract_section = match self.opts.mode {
             CompilerMode::Production => contract_interface.encode_section(),
             CompilerMode::Test => Vec::new(),
@@ -9054,11 +9075,11 @@ impl Compiler {
         }
         let meta = parsed.metadata;
         // First release: emit manifests only for ABI v1
-        let policy = match meta.abi_version {
+        let _policy = match meta.abi_version {
             1 => crate::SyscallPolicy::AbiV1,
             v => return Err(format!("unsupported abi_version {v}; expected 1")),
         };
-        let abi_hash_bytes = crate::syscalls::compute_abi_hash(policy);
+        let abi_hash_bytes = parsed.host_profile.hash();
         if contract_interface.abi_hash != abi_hash_bytes {
             return Err(
                 "manifest assembly: compiler-owned interface abi_hash does not match the compiler ABI"

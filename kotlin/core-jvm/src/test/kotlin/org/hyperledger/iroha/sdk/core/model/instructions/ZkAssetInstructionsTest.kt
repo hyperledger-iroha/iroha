@@ -293,11 +293,11 @@ class ZkAssetInstructionsTest {
 
     @Test
     fun nativeSignerRegisterZkAssetBindsFeePaymentWhenBridgeAvailable() {
-        assertEquals(33, NativeSignerBridge.REQUIRED_BRIDGE_ABI_VERSION)
+        assertEquals(34, NativeSignerBridge.REQUIRED_BRIDGE_ABI_VERSION)
         assertEquals(7, NativeSignerBridge.REQUIRED_NATIVE_SIGNER_CONTRACT_REVISION)
         assertTrue(
             NativeSignerBridge.isNativeAvailable(),
-            "connect_norito_bridge ABI 33 native-signer contract revision 7 is required",
+            "connect_norito_bridge ABI 34 native-signer contract revision 7 is required",
         )
 
         val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(

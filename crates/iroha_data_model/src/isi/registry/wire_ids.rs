@@ -137,6 +137,10 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(asset_fi_context::AssertAssetFiTransferReceiptV1 => "iroha.asset.fi.transfer_receipt.assert.v1"),
     built_in_wire_id!(retail_daily_limit::BindRetailIdentityV1 => "iroha.asset.retail_day.identity.bind.v1"),
     built_in_wire_id!(retail_daily_limit::RetailMonetaryMovementV1 => "iroha.asset.retail_day.monetary_movement.v1"),
+    // Separate institution protocol, inactive until explicitly selected with its services.
+    built_in_wire_id!(crate::isi::institutional_fee::ProposeInstitutionalPaymentV1 => "iroha.institutional_fee.propose_payment.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::institutional_fee::ApproveInstitutionalPaymentV1 => "iroha.institutional_fee.approve_payment.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::institutional_fee::CancelInstitutionalPaymentV1 => "iroha.institutional_fee.cancel_payment.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.game_partition.v1` addition.
     built_in_wire_id!(crate::isi::game_partition::InstallGamePartitionV1 => "iroha.game_partition.install.v1", register, tolerant),
     built_in_wire_id!(crate::isi::game_partition::RegisterGamePartitionPeerV1 => "iroha.game_partition.register_peer.v1", register, tolerant),

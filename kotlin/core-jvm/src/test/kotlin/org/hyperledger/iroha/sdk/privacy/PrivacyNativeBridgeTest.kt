@@ -46,7 +46,7 @@ class PrivacyNativeBridgeTest {
 
     @Test
     fun exactClosedRegistryIsStable() {
-        assertEquals(33, PrivacyNativeBridge.REQUIRED_BRIDGE_ABI_VERSION)
+        assertEquals(34, PrivacyNativeBridge.REQUIRED_BRIDGE_ABI_VERSION)
         assertEquals(expected, PrivacyNativeBridge.protocolsV1().map { it.canonicalLabel })
         assertEquals(12, PrivacyNativeBridge.protocolsV1().size)
         assertEquals(0, PrivacyProtocolIdV1.ZK_ACE_PQ_AUTHORIZATION_V1.ordinal)
@@ -202,7 +202,7 @@ class PrivacyNativeBridgeTest {
     fun coreCapabilityManifestPassesNativeValidationAndReachesTheManagedParser() {
         assertTrue(
             PrivacyNativeBridge.isNativeAvailable(),
-            "ABI-33 connect_norito_bridge with capability manifest JNI exports is required",
+            "ABI-34 connect_norito_bridge with capability manifest JNI exports is required",
         )
         val path = "fixtures/privacy/exact12_capability_manifest_v1.norito.b64"
         val file = generateSequence(File(".").canonicalFile) { it.parentFile }
@@ -224,7 +224,7 @@ class PrivacyNativeBridgeTest {
         val available = PrivacyNativeBridge.isNativeAvailable()
         assertTrue(
             available,
-            "ABI-33 connect_norito_bridge with compiled-profile catalog JNI exports is required",
+            "ABI-34 connect_norito_bridge with compiled-profile catalog JNI exports is required",
         )
 
         val canonical = PrivacyNativeBridge.compiledProfileCatalogV1()
@@ -314,7 +314,7 @@ class PrivacyNativeBridgeTest {
         val available = PrivacyNativeBridge.isNativeAvailable()
         assertTrue(
             available,
-            "ABI-33 connect_norito_bridge with exact-12 fixture JNI exports is required",
+            "ABI-34 connect_norito_bridge with exact-12 fixture JNI exports is required",
         )
 
         val fetched = PrivacyNativeBridge.exact12FixtureBundleV1()

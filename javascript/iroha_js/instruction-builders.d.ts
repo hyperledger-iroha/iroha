@@ -112,3 +112,5 @@ export {
   normalizeAssetId,
   normalizeRwaId,
 } from "./index.js";
+
+export * from "./institutional-payment.js";

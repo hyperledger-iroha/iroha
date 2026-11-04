@@ -10,6 +10,34 @@ indexes and each retained issuance's registration, wallet and ordinal bindings.
 Universal Dataspace assets use this same registration path without a token allowlist
 or Parliament approval; the asset-management and reserve-owner permissions still apply.
 
+Activation and explicit credential/request retention also retain an immutable
+wallet-to-account binding and a reverse account index. They preserve the first
+credential original across renewals and certificate-set variations; separately
+verified certificates may be added without replacing that original. Generic
+account unregistration and multisig rekey refuse an indexed incarnation with no
+wallet row, an active wallet, or closed loads. `CloseLoads` does not establish that
+offline value or late claims are settled. Only the existing, permanently unused
+`Abandoned` state releases this particular guard, while keeping the history.
+Ordinary Unload and fee payouts retain their existing authorization and exact-once
+semantics; no account-wide financial fence is introduced.
+
+This index covers these ledger retention paths only. It is not a complete issuer
+inventory, proof of absence of undisclosed credentials, account-closure certificate,
+or permission to delete custody. In particular, an absent index is not evidence of
+settlement. Complete account closure still requires native inventory, fence and
+terminal-claim predicates that this change does not implement.
+
+Snapshot restoration checks both current and rollback generations for the exact
+forward/reverse references and first credential original. Requests require their
+retained receiver credential; active and closed wallet rows require their binding.
+An old populated snapshot without those rows is incompatible and is rejected;
+retry cannot reconstruct or silently repair it. No fallback decoder or migration
+is provided. Adoption requires separate upstream deployment qualification of an
+authenticated replay or governed transition with matching execution definitions
+and state commitments. Replaying old execution under changed semantics cannot be
+treated as preserving old finalized roots. Never patch a live snapshot or validator
+to manufacture these indexes.
+
 `IssueLoad` is an ordinary signed transaction instruction. The payer commits the exact
 asset, wallet, request identity, expected next ordinal, amount and optional charge. The
 ledger checks the ordinal before atomically debiting the payer, crediting the reserve and

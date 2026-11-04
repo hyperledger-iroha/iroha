@@ -3785,3 +3785,44 @@ fn enrollment_owner_same_owner_prekey_erasure_cannot_select_a_second_slot() {
         assert_eq!(s.keys.len(), 1);
     });
 }
+
+#[test]
+fn one_member_policy_enrollment_checks_exact_signer_before_generation_and_retains_e5() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let mut f = fixture();
+    let direct = f.account.clone();
+    f.account = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(f.account_key.public_key().clone(), 1).unwrap()],
+        )
+        .unwrap(),
+    );
+    f.challenge.account_digest = kagemusha_wallet_account_digest_v1(&f.account).unwrap();
+    assert_ne!(
+        kagemusha_wallet_account_digest_v1(&direct).unwrap(),
+        f.challenge.account_digest
+    );
+    let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 197);
+    let mut owner = owner(&f, &d);
+    let message = begin(&f, &mut owner);
+    let other = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
+    let wrong = iroha_crypto::Signature::try_new(other.private_key(), &message).unwrap();
+    assert!(owner.authorize(wrong.payload()).is_err());
+    d.platform.with(|s| assert_eq!(s.generate_calls, 0));
+    let message = begin(&f, &mut owner);
+    assert!(matches!(
+        owner.authorize(&sign(&f, &message)).unwrap(),
+        EnrollmentProgressV1::Evidence { .. }
+    ));
+    let original = request(&f, &mut owner);
+    let decoded = RequestV1::decode(&original).unwrap();
+    assert_eq!(decoded.body.account, f.account);
+    assert_eq!(
+        decoded.body.challenge.account_digest,
+        f.challenge.account_digest
+    );
+    assert_eq!(decoded.encode().unwrap(), original);
+    assert_eq!(owner.retained_request().unwrap(), Some(original));
+    d.platform.with(|s| assert_eq!(s.generate_calls, 1));
+}

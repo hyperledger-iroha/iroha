@@ -154,16 +154,9 @@ pub(super) fn check_retained_load_event(
             .unwrap()
             .register(&memory.registration)
             .unwrap();
-        tx.world.kagemusha_wallet_ledger.insert(
-            storage::key(storage::WALLET, original.scheme_id, original.wallet_id),
-            storage::encode(&WalletRecord {
-                asset: memory.registration.asset.asset_digest(),
-                phase: Phase::Active,
-                activation: [0x93; 32],
-                next_load: 0,
-            })
-            .unwrap(),
-        );
+        let enrollment = simulated_enrollment(memory);
+        assert_eq!(enrollment.credential.body.wallet_id, original.wallet_id);
+        seed_simulated_enrollment(tx, &enrollment, [0x93; 32]);
     });
     replay.replay_from(chain).unwrap();
     let expected = chain

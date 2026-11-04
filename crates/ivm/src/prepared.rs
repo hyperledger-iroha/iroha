@@ -20,6 +20,7 @@ use owner::{PreparedOwner, PreparedShell};
 pub(crate) struct PreparedContractParts {
     pub(crate) artifact: crate::cache_memory::SharedAllocation<u8>,
     pub(crate) metadata: ProgramMetadata,
+    pub(crate) host_profile: crate::HostProfileV1,
     pub(crate) manifest: ContractManifest,
     pub(crate) header_len: usize,
     pub(crate) code_offset: usize,
@@ -33,6 +34,7 @@ pub(crate) struct PreparedContractParts {
 struct PreparedContractInner {
     artifact: crate::cache_memory::SharedAllocation<u8>,
     metadata: ProgramMetadata,
+    host_profile: crate::HostProfileV1,
     manifest: SharedValue<ContractManifest>,
     header_len: usize,
     code_offset: usize,
@@ -113,6 +115,7 @@ impl PreparedContract {
             inner: shell.initialize(PreparedContractInner {
                 artifact: parts.artifact,
                 metadata: parts.metadata,
+                host_profile: parts.host_profile,
                 manifest: {
                     let exclusively_owned =
                         parts.manifest.entrypoints.as_ref().is_none_or(|entries| {
@@ -173,7 +176,12 @@ impl PreparedContract {
     pub fn shared_artifact(&self) -> crate::cache_memory::SharedAllocation<u8> {
         self.inner.artifact.clone()
     }
-    /// Return the parsed execution metadata.
+    /// Immutable profile retained from the exact admitted artifact.
+    #[must_use]
+    pub fn host_profile(&self) -> crate::HostProfileV1 {
+        self.inner.host_profile
+    }
+    /// Return the parsed execution metadata. Retain `host_profile` when encoding its header.
     #[must_use]
     pub fn metadata(&self) -> &ProgramMetadata {
         &self.inner.metadata

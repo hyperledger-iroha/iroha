@@ -49,7 +49,10 @@ pub mod multisig {
     #[cfg(test)]
     mod constructor_tests;
     mod occurrence;
-    pub use occurrence::{MultisigProposalId, MultisigProposalNonce};
+    pub use occurrence::{
+        MAX_MULTISIG_COMMITMENT_PREIMAGE_FRAME_BYTES, MultisigProposalId, MultisigProposalNonce,
+        instructions_hash_preimage_frame,
+    };
     /// Multisig-related instructions
     #[derive(
         Debug,

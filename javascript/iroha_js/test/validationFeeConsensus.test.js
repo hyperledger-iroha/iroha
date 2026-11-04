@@ -1,3 +1,4 @@
+import { verifiedPageFromProjection, inactiveRuntime } from "./helpers/validationFeePageV2.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const nativePolicy = JSON.parse(readFileSync(new URL("./fixtures/retail_fee_native_policy_v1.json", import.meta.url), "utf8"));
@@ -102,6 +103,8 @@ function completeParliamentProposal(kind, proposalOctet, offset) {
 
 function completeCurrentPolicy() {
   return {
+    schema_version: 1, previous_policy_hash: null,
+    treasury_account_id: nativePolicy.treasury_account_id, exemption_classes: ["TREASURY_PAYOUT"],
     activePolicyVersion: "1",
     activePolicyHash: "ab".repeat(32),
     feeAssetDefinitionId: nativePolicy.ds_asset_id,
@@ -121,8 +124,8 @@ function completeCurrentPolicy() {
 
 function completeVerifiedProjection() {
   return {
-    schema: "iroha.validation_fee.verified_policy_projection.v1",
-    version: 1,
+    schema: "iroha.validation_fee.verified_policy_projection.v2",
+    version: 2, ...inactiveRuntime(),
     network_id: binding.networkId.toString(),
     policy_chain_genesis_hash: binding.policyChainGenesisHash,
     registry_hash: "79".repeat(32),
@@ -151,23 +154,23 @@ function withNativeBinding(native, body) {
 test("validation-fee consensus factories isolate immutable native runtimes", async () => {
   const checkpoint = { checkpointNorito: Buffer.from([100, 3]) };
   const bindingA = {
-    connectNoritoBridgeAbiVersion: () => 33,
-    validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([0xa1]),
-    validationFeeVerifyCurrentPolicyProofV1() {},
+    connectNoritoBridgeAbiVersion: () => 34,
+    validationFeeCurrentPolicyProofRequestV2: () => Buffer.from([0xa1]),
+    validationFeeVerifyCurrentPolicyProofV2() {},
   };
   const apiA = createValidationFeeConsensusApi(createNativeRuntime(bindingA));
   const apiB = createValidationFeeConsensusApi(createNativeRuntime({
-    connectNoritoBridgeAbiVersion: () => 33,
-    validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([0xb2]),
-    validationFeeVerifyCurrentPolicyProofV1() {},
+    connectNoritoBridgeAbiVersion: () => 34,
+    validationFeeCurrentPolicyProofRequestV2: () => Buffer.from([0xb2]),
+    validationFeeVerifyCurrentPolicyProofV2() {},
   }));
-  bindingA.validationFeeCurrentPolicyProofRequestV1 = () => Buffer.from([0xff]);
+  bindingA.validationFeeCurrentPolicyProofRequestV2 = () => Buffer.from([0xff]);
 
   const [requestA, requestB] = await Promise.all([
     Promise.resolve().then(() =>
-      apiA.encodeValidationFeeCurrentPolicyProofRequestV1(checkpoint)),
+      apiA.encodeValidationFeeCurrentPolicyProofRequestV2(checkpoint)),
     Promise.resolve().then(() =>
-      apiB.encodeValidationFeeCurrentPolicyProofRequestV1(checkpoint)),
+      apiB.encodeValidationFeeCurrentPolicyProofRequestV2(checkpoint)),
   ]);
   assert.equal(Object.isFrozen(apiA), true);
   assert.deepEqual(requestA, Buffer.from([0xa1]));
@@ -175,26 +178,26 @@ test("validation-fee consensus factories isolate immutable native runtimes", asy
 });
 
 function nativePage(projection, promotedCheckpointNorito = Buffer.from([127, 189])) {
-  return { projectionJson: JSON.stringify(projection), promotedCheckpointNorito };
+  return { pageJson: JSON.stringify(verifiedPageFromProjection(projection)), promotedCheckpointNorito };
 }
 
 function verifyProjectionFixture(projection) {
   return withNativeBinding(
     {
       connectNoritoBridgeAbiVersion() {
-        return 33;
+        return 34;
       },
-      validationFeeCurrentPolicyProofRequestV1() {},
-      validationFeeVerifyCurrentPolicyProofV1() {
+      validationFeeCurrentPolicyProofRequestV2() {},
+      validationFeeVerifyCurrentPolicyProofV2() {
         return nativePage(projection);
       },
     },
-    ({ verifyValidationFeeCurrentPolicyProofV1: verify }) =>
+    ({ verifyValidationFeeCurrentPolicyProofV2: verify }) =>
       verify(
         Buffer.from([9]),
         binding,
         binding.checkpoint, 753,
-      ).projection,
+      ).page.projection,
   );
 }
 
@@ -233,15 +236,15 @@ test("request encoder delegates only full independently retained checkpoint byte
   checkpoint.checkpointNorito.fill(0);
   withNativeBinding(
     {
-      connectNoritoBridgeAbiVersion: () => 33,
-      validationFeeCurrentPolicyProofRequestV1(checkpointNorito) {
+      connectNoritoBridgeAbiVersion: () => 34,
+      validationFeeCurrentPolicyProofRequestV2(checkpointNorito) {
         nativeCalls += 1;
         assert.deepEqual(checkpointNorito, Buffer.from([100, 3]));
         return Buffer.from([1, 2, 3]);
       },
-      validationFeeVerifyCurrentPolicyProofV1() {},
+      validationFeeVerifyCurrentPolicyProofV2() {},
     },
-    ({ encodeValidationFeeCurrentPolicyProofRequestV1: encode }) => {
+    ({ encodeValidationFeeCurrentPolicyProofRequestV2: encode }) => {
       assert.deepEqual(encode(checkpoint), Buffer.from([1, 2, 3]));
       for (const [malformed, message] of [
         [{ height: 100, contextId: "03".repeat(32) }, /must contain exactly/u],
@@ -259,8 +262,8 @@ test("request encoder delegates only full independently retained checkpoint byte
 
 test("native verified projection remains bound to the release checkpoint", () => {
   const projection = {
-    schema: "iroha.validation_fee.verified_policy_projection.v1",
-    version: 1,
+    schema: "iroha.validation_fee.verified_policy_projection.v2",
+    version: 2, ...inactiveRuntime(),
     network_id: binding.networkId.toString(),
     policy_chain_genesis_hash: binding.policyChainGenesisHash,
     registry_hash: "79".repeat(32),
@@ -279,10 +282,10 @@ test("native verified projection remains bound to the release checkpoint", () =>
   withNativeBinding(
     {
       connectNoritoBridgeAbiVersion() {
-        return 33;
+        return 34;
       },
-      validationFeeCurrentPolicyProofRequestV1() {},
-      validationFeeVerifyCurrentPolicyProofV1(
+      validationFeeCurrentPolicyProofRequestV2() {},
+      validationFeeVerifyCurrentPolicyProofV2(
         proof,
         networkId,
         policyGenesis,
@@ -300,8 +303,8 @@ test("native verified projection remains bound to the release checkpoint", () =>
         return nativePage(projection);
       },
     },
-    ({ verifyValidationFeeCurrentPolicyProofV1: verify }) => {
-      const { projection: verified, promotedCheckpoint } = verify(
+    ({ verifyValidationFeeCurrentPolicyProofV2: verify }) => {
+      const { page: { projection: verified }, promotedCheckpoint } = verify(
         Buffer.from([9]),
         binding,
         binding.checkpoint, 753,
@@ -491,21 +494,21 @@ test("verified current policy rejects missing, extra, and mistyped nested fields
 });
 
 test("validation-fee proof path rejects a stale native bridge ABI", () => {
-  for (const abiVersion of [20, 29, 30, 31, 32, 34]) {
+  for (const abiVersion of [20, 29, 30, 31, 32, 33, 35]) {
     withNativeBinding(
       {
         connectNoritoBridgeAbiVersion() {
           return abiVersion;
         },
-        validationFeeCurrentPolicyProofRequestV1() {
+        validationFeeCurrentPolicyProofRequestV2() {
           return Buffer.from([1]);
         },
-        validationFeeVerifyCurrentPolicyProofV1() {},
+        validationFeeVerifyCurrentPolicyProofV2() {},
       },
-      ({ encodeValidationFeeCurrentPolicyProofRequestV1: encode }) => {
+      ({ encodeValidationFeeCurrentPolicyProofRequestV2: encode }) => {
         assert.throws(
           () => encode(binding.checkpoint),
-          /ABI 33/u,
+          /ABI 34/u,
           String(abiVersion),
         );
       },
@@ -515,12 +518,12 @@ test("validation-fee proof path rejects a stale native bridge ABI", () => {
 
 test("Torii validation-fee proofs use the client native runtime", async () => {
   const native = {
-    connectNoritoBridgeAbiVersion: () => 33,
-    validationFeeCurrentPolicyProofRequestV1(checkpointNorito) {
+    connectNoritoBridgeAbiVersion: () => 34,
+    validationFeeCurrentPolicyProofRequestV2(checkpointNorito) {
       assert.deepEqual(checkpointNorito, binding.checkpoint.checkpointNorito);
       return Buffer.from([1, 2, 3]);
     },
-    validationFeeVerifyCurrentPolicyProofV1(proofNorito) {
+    validationFeeVerifyCurrentPolicyProofV2(proofNorito) {
       assert.deepEqual(proofNorito, Buffer.from([9]));
       return nativePage(completeVerifiedProjection());
     },
@@ -550,7 +553,7 @@ test("Torii validation-fee proofs use the client native runtime", async () => {
       },
     },
   );
-  assert.equal(page.projection.evaluated_block_height, 127n);
+  assert.equal(page.page.projection.evaluated_block_height, 127n);
   assert.deepEqual(page.promotedCheckpoint.checkpointNorito, Buffer.from([127, 189]));
 });
 
@@ -615,9 +618,9 @@ function proofPageClient(response, verifyProof = () => {
   assert.fail("rejected proof responses must not reach the native verifier");
 }) {
   const native = {
-    connectNoritoBridgeAbiVersion: () => 33,
-    validationFeeCurrentPolicyProofRequestV1: () => Buffer.from([1, 2, 3]),
-    validationFeeVerifyCurrentPolicyProofV1(proofNorito) {
+    connectNoritoBridgeAbiVersion: () => 34,
+    validationFeeCurrentPolicyProofRequestV2: () => Buffer.from([1, 2, 3]),
+    validationFeeVerifyCurrentPolicyProofV2(proofNorito) {
       verifyProof(proofNorito);
       return nativePage(completeVerifiedProjection());
     },
@@ -659,7 +662,7 @@ test("Torii validation-fee proof pages accept an exact-bound streamed response",
   assert.equal(verifiedLength, PROOF_RESPONSE_MAX_BYTES);
   assert.equal(page.proofNorito.length, PROOF_RESPONSE_MAX_BYTES);
   assert.deepEqual(page.promotedCheckpoint.checkpointNorito, Buffer.from([127, 189]));
-  assert.equal(page.projection.evaluated_block_height, 127n);
+  assert.equal(page.page.projection.evaluated_block_height, 127n);
   assert.equal(streamed.streamState.cancelled, false);
   assert.equal(streamed.streamState.released, true);
 });
@@ -738,10 +741,11 @@ test("proof catch-up promotes only consecutive locally verified pages", async ()
     const nextHeight = height === 100n ? 127n : 190n;
     return Object.freeze({
       proofNorito: Buffer.from([Number(nextHeight % 256n)]),
-      projection: Object.freeze({
-        trusted_checkpoint_height: height,
-        evaluated_block_height: nextHeight,
+      page: Object.freeze({
+        trusted_checkpoint_height: String(height),
+        evaluated_block_height: String(nextHeight),
         more_available: nextHeight !== 190n,
+        projection: nextHeight !== 190n ? null : {},
       }),
       promotedCheckpoint: Object.freeze({
         checkpointNorito: Buffer.from([Number(nextHeight), 1]),
@@ -765,10 +769,10 @@ test("proof catch-up fails closed when a non-final page does not advance", async
   client.getValidationFeeCurrentPolicyProofPage = async (_binding, checkpoint) =>
     Object.freeze({
       proofNorito: Buffer.from([1]),
-      projection: Object.freeze({
-        trusted_checkpoint_height: 100n,
-        evaluated_block_height: 100n,
-        more_available: true,
+      page: Object.freeze({
+        trusted_checkpoint_height: "100",
+        evaluated_block_height: "100",
+        more_available: true, projection: null,
       }),
       promotedCheckpoint: checkpoint,
     });
@@ -802,15 +806,15 @@ test("native promotion is required and cannot be synthesized from projection sca
   const projection = completeVerifiedProjection();
   for (const result of [
     JSON.stringify(projection),
-    { projectionJson: JSON.stringify(projection) },
+    { pageJson: JSON.stringify(verifiedPageFromProjection(projection)) },
     { ...nativePage(projection), height: 127 },
     nativePage(projection, Buffer.alloc(0)),
   ]) {
     withNativeBinding({
-      connectNoritoBridgeAbiVersion: () => 33,
-      validationFeeCurrentPolicyProofRequestV1() {},
-      validationFeeVerifyCurrentPolicyProofV1() { return result; },
-    }, ({ verifyValidationFeeCurrentPolicyProofV1: verify }) => {
+      connectNoritoBridgeAbiVersion: () => 34,
+      validationFeeCurrentPolicyProofRequestV2() {},
+      validationFeeVerifyCurrentPolicyProofV2() { return result; },
+    }, ({ verifyValidationFeeCurrentPolicyProofV2: verify }) => {
       assert.throws(() => verify(Buffer.of(9), binding, binding.checkpoint, 753),
         /plain object|must contain exactly|must contain 1/u);
     });
@@ -837,5 +841,47 @@ test("native fee projection metadata must remain coherent with its verified page
     };
     assert.throws(() => verifyProjectionFixture(projection),
       /canonical Iroha hash marker|immutable binding|did not advance/u);
+  }
+});
+
+test("V2 current policy binds unchanged schema, predecessor, treasury and exemptions", () => {
+  for (const mutate of [
+    (value) => { delete value.schema_version; },
+    (value) => { value.schema_version = 2; },
+    (value) => { delete value.previous_policy_hash; },
+    (value) => { value.previous_policy_hash = "ab".repeat(32); },
+    (value) => { value.activePolicyVersion = "2"; },
+    (value) => { value.treasury_account_id = proposalOperator; },
+    (value) => { value.exemption_classes = []; },
+    (value) => { value.exemption_classes = ["TREASURY_PAYOUT", "TREASURY_PAYOUT"]; },
+    (value) => { value.institutional_multisig_accounts = []; },
+  ]) {
+    const projection = completeVerifiedProjection();
+    mutate(projection.current_policy);
+    assert.throws(() => verifyProjectionFixture(projection));
+  }
+  const next = completeVerifiedProjection();
+  next.current_policy.activePolicyVersion = "2";
+  next.current_policy.previous_policy_hash = "ad".repeat(32);
+  const result = verifyProjectionFixture(next);
+  assert.equal(result.current_policy.previous_policy_hash, "ad".repeat(32));
+  assert.equal(result.current_policy.schema_version, 1);
+  assert.equal(Object.isFrozen(result.current_policy.exemption_classes), true);
+});
+
+
+test("V2 selected institutional projection retains exact actual native accounts", () => {
+  const capture = JSON.parse(readFileSync(new URL("./fixtures/fee_page_v2_native_codec_capture.json", import.meta.url), "utf8"));
+  const projection = completeVerifiedProjection();
+  projection.institutional_protocol = capture.institutional_protocol_selected;
+  const result = verifyProjectionFixture(projection);
+  assert.deepEqual([...result.institutional_protocol.institutional_multisig_accounts],
+    capture.institutional_protocol_selected.institutional_multisig_accounts);
+  assert.equal(Object.isFrozen(result.institutional_protocol.institutional_multisig_accounts), true);
+  for (const accounts of [[], [proposalOperator], Array(33).fill(capture.institutional_protocol_selected.institutional_multisig_accounts[0]),
+    Array(2).fill(capture.institutional_protocol_selected.institutional_multisig_accounts[0])]) {
+    const invalid = completeVerifiedProjection();
+    invalid.institutional_protocol = { ...capture.institutional_protocol_selected, institutional_multisig_accounts: accounts };
+    assert.throws(() => verifyProjectionFixture(invalid));
   }
 });

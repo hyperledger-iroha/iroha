@@ -2515,6 +2515,8 @@ where
             .load_prepared(contract)
             .map_err(|error| dynamic_execution::vm_error("ivm.load_prepared", error))?,
     }
+    crate::runtime::host_profile::require_execution_profile(state_ro, vm.host_profile().hash())
+        .map_err(|error| format!("ivm.host_profile: {error}"))?;
     vm.set_gas_limit(gas_limit);
     apply_contract_call_execution_context(&mut vm, contract_call_context)
         .map_err(|e| format!("ivm.contract_call: {e}"))?;

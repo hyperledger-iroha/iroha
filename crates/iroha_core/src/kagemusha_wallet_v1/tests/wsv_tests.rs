@@ -24,6 +24,9 @@ mod load_event_evidence_tests;
 #[path = "universal_asset_registration_tests.rs"]
 mod universal_asset_registration_tests;
 
+#[path = "account_binding_tests.rs"]
+mod account_binding_tests;
+
 fn load_event_digests(events: &[iroha_data_model::events::EventBox]) -> Vec<[u8; 32]> {
     use iroha_data_model::events::{EventBox, data::DataEvent};
     events
@@ -130,6 +133,61 @@ fn balance(state: &State, memory: &Memory, owner: &AccountId) -> Quantity {
             owner.clone(),
         ))
         .map_or_else(Quantity::zero, |v| v.as_ref().clone())
+}
+
+// Explicit simulated enrollment for the certified Load tests below. Those tests exercise
+// real Load/finality owners, not enrollment signatures or Bootstrap proofs. The fixture
+// still supplies every structurally consistent row required by snapshot restoration.
+fn simulated_enrollment(memory: &Memory) -> CredentialRecord {
+    let activation: KagemushaWalletActivationV1 = fixture("KagemushaWalletActivationV1");
+    let mut credential = activation.credential;
+    credential.body.scheme_id = memory.registration.scheme.scheme_id();
+    credential.body.asset_digest = memory.registration.asset.asset_digest();
+    credential.body.account_digest = kagemusha_wallet_account_digest_v1(&memory.authority).unwrap();
+    credential.body.wallet_id = kagemusha_wallet_id_v1(
+        &credential.body.scheme_id,
+        &credential.body.asset_digest,
+        &credential.body.payment_key,
+        &credential.body.enrollment_id,
+    );
+    CredentialRecord {
+        credential,
+        certificates: activation.certificates,
+    }
+}
+
+fn seed_simulated_enrollment(
+    tx: &mut StateTransaction<'_, '_>,
+    record: &CredentialRecord,
+    activation: Digest,
+) {
+    let body = &record.credential.body;
+    let binding = account_binding::Binding::from_credential(&record.credential).unwrap();
+    for (key, bytes) in [
+        (
+            storage::key(
+                storage::CREDENTIAL,
+                body.scheme_id,
+                record.credential.credential_digest(),
+            ),
+            storage::encode(record).unwrap(),
+        ),
+        (binding.key(), storage::encode(&binding).unwrap()),
+        (binding.reference_key(), storage::encode(&binding).unwrap()),
+        (
+            storage::key(storage::WALLET, body.scheme_id, body.wallet_id),
+            storage::encode(&WalletRecord {
+                asset: body.asset_digest,
+                phase: Phase::Active,
+                activation,
+                next_load: 0,
+            })
+            .unwrap(),
+        ),
+    ] {
+        storage::validate_row(&key, &bytes).unwrap();
+        tx.world.kagemusha_wallet_ledger.insert(key, bytes);
+    }
 }
 #[test]
 fn registration_requires_dedicated_asset_permission_and_reserve_consent() {
@@ -1595,7 +1653,8 @@ fn private_root_load_rejects_before_debit_or_receipt_creation() {
     let mut chain = CertifiedTestChain::start(config).unwrap();
     memory.registration.scheme.network_id = *chain.network_id().as_bytes();
     let scheme = memory.registration.scheme.scheme_id();
-    let wallet = [0x95; 32];
+    let enrollment = simulated_enrollment(&memory);
+    let wallet = enrollment.credential.body.wallet_id;
     let request = [0x96; 32];
     // Enrollment is fixture data, as in the global happy-path test. The root scope,
     // payer source, routing, paid execution and rejection are actual chain inputs.
@@ -1607,16 +1666,7 @@ fn private_root_load_rejects_before_debit_or_receipt_creation() {
             .unwrap()
             .register(&memory.registration)
             .unwrap();
-        tx.world.kagemusha_wallet_ledger.insert(
-            storage::key(storage::WALLET, scheme, wallet),
-            storage::encode(&WalletRecord {
-                asset: memory.registration.asset.asset_digest(),
-                phase: Phase::Active,
-                activation: [0x97; 32],
-                next_load: 0,
-            })
-            .unwrap(),
-        );
+        seed_simulated_enrollment(tx, &enrollment, [0x97; 32]);
     });
     let instruction = KagemushaWalletLedgerV1::new(
         scheme,
@@ -1710,7 +1760,8 @@ fn ordinary_load_receipt_is_recovered_after_growth_and_local_qc_loss() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
     memory.registration.scheme.network_id = *chain.network_id().as_bytes();
     let scheme = memory.registration.scheme.scheme_id();
-    let wallet = [0x91; 32];
+    let enrollment = simulated_enrollment(&memory);
+    let wallet = enrollment.credential.body.wallet_id;
     let request = [0x92; 32];
     // Only Bootstrap enrollment is a fixture. Issuance, transaction/output membership,
     // ordinary permissions and exact-quorum finality use the actual chain owners.
@@ -1722,16 +1773,7 @@ fn ordinary_load_receipt_is_recovered_after_growth_and_local_qc_loss() {
             .unwrap()
             .register(&memory.registration)
             .unwrap();
-        tx.world.kagemusha_wallet_ledger.insert(
-            storage::key(storage::WALLET, scheme, wallet),
-            storage::encode(&WalletRecord {
-                asset: memory.registration.asset.asset_digest(),
-                phase: Phase::Active,
-                activation: [0x93; 32],
-                next_load: 0,
-            })
-            .unwrap(),
-        );
+        seed_simulated_enrollment(tx, &enrollment, [0x93; 32]);
     });
     let issue = |ordinal, request_id| {
         KagemushaWalletLedgerV1::new(

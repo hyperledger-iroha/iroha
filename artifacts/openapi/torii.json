@@ -621,6 +621,14 @@
             "minLength": 1,
             "type": "string"
           },
+          "account_id_norito_base64": {
+            "contentEncoding": "base64",
+            "description": "Canonical padded base64 of the complete native AccountId NRT0 frame (maximum 4096 decoded bytes), encoded with the current fixed canonical layout. Validate the native AccountId frame identity, version, flags, CRC and complete extent before using its bare payload for an exact syntax join. This is not canonical_hex and grants no ledger authority.",
+            "maxLength": 5464,
+            "minLength": 4,
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
           "canonical_hex": {
             "description": "Native canonical account bytes rendered for the ASCII X-Iroha-Account header. This carries no ledger authority.",
             "maxLength": 4098,
@@ -700,7 +708,8 @@
           "nonce",
           "account_id",
           "canonical_hex",
-          "controller"
+          "controller",
+          "account_id_norito_base64"
         ],
         "type": "object"
       },
@@ -21277,6 +21286,560 @@
         "required": [
           "session_id",
           "transcript_hash"
+        ],
+        "type": "object"
+      },
+      "InstitutionalCancellationOriginalV1": {
+        "additionalProperties": false,
+        "properties": {
+          "instructions_hash_hex": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "native_base64": {
+            "contentEncoding": "base64",
+            "description": "Exact canonical existing MultisigProposalValue frame, at most65536 decoded bytes. Native shared preparation validates canonical framing, network, payer, nonce, sole cancellation target and fingerprint. Browser JSON is not a native codec.",
+            "maxLength": 87384,
+            "minLength": 4,
+            "type": "string"
+          },
+          "proposal_id": {
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "instructions_hash_hex",
+          "native_base64"
+        ],
+        "type": "object"
+      },
+      "InstitutionalOperationalExpectationV1": {
+        "additionalProperties": false,
+        "description": "Exact original native execution expectation, never reconstructed from current configuration.",
+        "properties": {
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeBindingV1"
+            },
+            "type": "array"
+          },
+          "commitment_profile": {
+            "$ref": "#/components/schemas/RuntimeDefinitionIdV1"
+          },
+          "definitions": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeDefinitionIdV1"
+            },
+            "type": "array"
+          },
+          "exact_bindings": {
+            "const": true,
+            "type": "boolean"
+          },
+          "kernel": {
+            "$ref": "#/components/schemas/RuntimeDefinitionIdV1"
+          },
+          "services_profile": {
+            "$ref": "#/components/schemas/RuntimeDefinitionIdV1"
+          }
+        },
+        "required": [
+          "bindings",
+          "services_profile",
+          "kernel",
+          "commitment_profile",
+          "definitions",
+          "exact_bindings"
+        ],
+        "type": "object"
+      },
+      "InstitutionalOperationalObservationV1": {
+        "additionalProperties": false,
+        "description": "Ordinary current registration is separate from the exact retained original spec. Coordinates are operational observations, not certified finality or a freshness guarantee.",
+        "properties": {
+          "account_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "current_multisig_spec_base64": {
+            "anyOf": [
+              {
+                "contentEncoding": "base64",
+                "maxLength": 10924,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          },
+          "observed_at_ms": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "observed_height": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "network_id",
+          "account_id",
+          "observed_height",
+          "observed_at_ms",
+          "current_multisig_spec_base64"
+        ],
+        "type": "object"
+      },
+      "InstitutionalOperationalOriginalV1": {
+        "additionalProperties": false,
+        "properties": {
+          "approvals": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "original_multisig_spec": {
+            "contentEncoding": "base64",
+            "maxLength": 10924,
+            "type": "string"
+          },
+          "proposal_expires_at_ms": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "proposal_id": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "proposal_nonce": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "proposal_transaction_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "proposed_at_ms": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "proposer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InstitutionalOperationalStatusV1"
+          },
+          "terms": {
+            "$ref": "#/components/schemas/InstitutionalOperationalTermsV1"
+          },
+          "terms_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "proposal_id",
+          "proposal_nonce",
+          "terms",
+          "original_multisig_spec",
+          "terms_hash",
+          "proposer",
+          "proposal_transaction_hash",
+          "proposed_at_ms",
+          "proposal_expires_at_ms",
+          "approvals",
+          "status"
+        ],
+        "type": "object"
+      },
+      "InstitutionalOperationalStatusV1": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "null"
+              },
+              "kind": {
+                "const": "Pending",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "null"
+              },
+              "kind": {
+                "const": "Executed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "null"
+              },
+              "kind": {
+                "const": "Canceled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "null"
+              },
+              "kind": {
+                "const": "Expired",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "content"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "InstitutionalOperationalTermsV1": {
+        "additionalProperties": false,
+        "description": "Exact retained immutable native terms; ordinary JSON is not proof of execution or current pricing.",
+        "properties": {
+          "account_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "billing_month_start_ms": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "destination_account_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "execution_expectation": {
+            "$ref": "#/components/schemas/InstitutionalOperationalExpectationV1"
+          },
+          "expires_at_ms": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "fee_destination_asset_id": {
+            "$ref": "#/components/schemas/NativeAssetIdV1"
+          },
+          "fee_minor_units": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "fee_source_asset_id": {
+            "$ref": "#/components/schemas/NativeAssetIdV1"
+          },
+          "multisig_spec_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId"
+          },
+          "pricing_policy_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "pricing_policy_revision": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "principal_minor_units": {
+            "maxLength": 20,
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          },
+          "selector_definition_id": {
+            "$ref": "#/components/schemas/RuntimeDefinitionIdV1"
+          },
+          "selector_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source_asset_id": {
+            "$ref": "#/components/schemas/NativeAssetIdV1"
+          }
+        },
+        "required": [
+          "schema_version",
+          "network_id",
+          "selector_definition_id",
+          "selector_hash",
+          "execution_expectation",
+          "account_id",
+          "multisig_spec_hash",
+          "source_asset_id",
+          "destination_account_id",
+          "principal_minor_units",
+          "fee_source_asset_id",
+          "fee_destination_asset_id",
+          "pricing_policy_hash",
+          "pricing_policy_revision",
+          "billing_month_start_ms",
+          "fee_minor_units",
+          "expires_at_ms"
+        ],
+        "type": "object"
+      },
+      "InstitutionalPaymentQuoteRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "destination_account_id": {
+            "description": "Exact canonical native beneficiary account.",
+            "type": "string"
+          },
+          "operation": {
+            "const": "institutional_payment",
+            "type": "string"
+          },
+          "principal_minor_units": {
+            "description": "Exact positive uint64 governed minor units.",
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          },
+          "source_asset_id": {
+            "description": "Complete native payer asset holding, including scope.",
+            "type": "string"
+          },
+          "trusted_checkpoint_height": {
+            "description": "Canonical positive uint64 decimal.",
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "operation",
+          "trusted_checkpoint_height",
+          "source_asset_id",
+          "destination_account_id",
+          "principal_minor_units"
+        ],
+        "type": "object",
+        "x-iroha-norito-schema": "iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1"
+      },
+      "InstitutionalProposalResolveV1": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "cancellation_proposal_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact optional generic cancellation occurrence. Explicit null omits the native point lookup; no alias or default."
+          },
+          "proposal_id": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "account_id",
+          "proposal_id",
+          "cancellation_proposal_id"
+        ],
+        "type": "object"
+      },
+      "InstitutionalProposalResolvedV1": {
+        "additionalProperties": false,
+        "description": "Explicit null means absent at this operational read; it does not imply execution, cancellation or expiry.",
+        "properties": {
+          "cancellation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InstitutionalCancellationOriginalV1"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Requested pending wrapper in exact native framing, or explicit null. Absence is not a terminal outcome."
+          },
+          "observation": {
+            "$ref": "#/components/schemas/InstitutionalOperationalObservationV1"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InstitutionalOperationalOriginalV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "observation",
+          "proposal",
+          "cancellation"
+        ],
+        "type": "object"
+      },
+      "InstitutionalProposalsPageV1": {
+        "additionalProperties": false,
+        "description": "At most 128 inspected rows from this exact payer range. An empty page with next_cursor is a bounded scan, never proof of absence. No total-count/full-table scan.",
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observation": {
+            "$ref": "#/components/schemas/InstitutionalOperationalObservationV1"
+          },
+          "proposals": {
+            "items": {
+              "$ref": "#/components/schemas/InstitutionalOperationalOriginalV1"
+            },
+            "maxItems": 32,
+            "type": "array"
+          }
+        },
+        "required": [
+          "observation",
+          "proposals",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "InstitutionalProposalsQueryV1": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "pattern": "^[0-9a-f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          },
+          "statuses": {
+            "description": "Strict native enum order: Pending, Executed, Canceled, Expired.",
+            "items": {
+              "$ref": "#/components/schemas/InstitutionalOperationalStatusV1"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "schema_version",
+          "account_id",
+          "statuses",
+          "cursor",
+          "limit"
         ],
         "type": "object"
       },
@@ -57402,7 +57965,7 @@
         ],
         "type": "object"
       },
-      "ValidationFeeCurrentPolicyProofRequestV1": {
+      "ValidationFeeCurrentPolicyProofRequestV2": {
         "additionalProperties": false,
         "properties": {
           "trusted_checkpoint_height": {
@@ -57411,7 +57974,7 @@
             "type": "integer"
           },
           "version": {
-            "const": 1,
+            "const": 2,
             "format": "uint16",
             "type": "integer"
           }
@@ -57421,9 +57984,9 @@
           "trusted_checkpoint_height"
         ],
         "type": "object",
-        "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.current_policy_proof.request"
+        "x-iroha-norito-schema": "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofRequestV2"
       },
-      "ValidationFeeCurrentPolicyProofV1": {
+      "ValidationFeeCurrentPolicyProofV2": {
         "additionalProperties": false,
         "properties": {
           "evaluated_block_hash": {
@@ -57471,8 +58034,19 @@
               }
             ]
           },
+          "runtime_witness": {
+            "description": "Same-cut certified runtime selection, institutional selector and account eligibility. Null only on an incomplete progress page; required on every terminal page.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "version": {
-            "const": 1,
+            "const": 2,
             "format": "uint16",
             "type": "integer"
           }
@@ -57481,6 +58055,7 @@
           "version",
           "registry",
           "policy_witness",
+          "runtime_witness",
           "finality_chain",
           "evaluated_context_id",
           "evaluated_block_height",
@@ -57489,7 +58064,7 @@
           "more_available"
         ],
         "type": "object",
-        "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.current_policy_proof.response"
+        "x-iroha-norito-schema": "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofV2"
       },
       "ValidationFeeDecimalU64StringV1": {
         "description": "Canonical unsigned 64-bit integer rendered as base-10 ASCII without a sign or leading zeroes (except the value zero).",
@@ -60724,7 +61299,7 @@
     },
     "/v1/accounts/inspect": {
       "post": {
-        "description": "Native syntax-only inspection for clients without the native account codec. Accepts at most 4096 request bytes and produces at most 8192 response bytes under ordinary query admission. Checks the exact configured NetworkId, I105 prefix and roundtrip, native checksum, controller and public key. Echoes request_id and nonce for response binding. Never queries account existence, aliases, permissions, balances or private ledger data. The result grants no signing or ledger-read authority; clients authenticate Connect approval signatures separately. Authenticate the service independently through its configured TLS origin.",
+        "description": "Native syntax-only inspection for clients without the native account codec. Accepts at most 4096 request bytes and produces at most 16384 response bytes under ordinary query admission. Checks the exact configured NetworkId, I105 prefix and roundtrip, native checksum, controller and public key. Echoes request_id and nonce for response binding. Never queries account existence, aliases, permissions, balances or private ledger data. The result grants no signing or ledger-read authority; clients authenticate Connect approval signatures separately. Authenticate the service independently through its configured TLS origin. Includes a required complete canonical AccountId Norito frame of at most 4096 decoded bytes, with native type identity, version, layout flags and CRC. Its payload may be compared with native transaction account fields; canonical_hex remains a distinct SCCP controller encoding. This syntax join does not establish financial intent, policy, membership or finality.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -127814,9 +128389,1006 @@
         "x-iroha-tool-effect": "read"
       }
     },
+    "/v1/validation-fee/institutional-payment/proposals/query": {
+      "post": {
+        "description": "Ordinary canonical account-signed operational read for the exact payer or its current direct native signatory. No issuer bypass, Core ledger proxy, finality claim, fresh quote, selector or expiry gate. Terminal monetary evidence is obtained separately from native certified accounting. JSON only; no new binary frame.",
+        "operationId": "institutionalPaymentProposalsQuery",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstitutionalProposalsQueryV1"
+              }
+            }
+          },
+          "required": true,
+          "x-iroha-max-bytes": 16384
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstitutionalProposalsPageV1"
+                }
+              }
+            },
+            "description": "Bounded ordinary operational response; not certified finality.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            },
+            "x-iroha-max-bytes": 262144
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid current complete request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_proposals_request_invalid",
+                    "institutional_proposals_cursor_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authenticated account must be the payer or its direct registered multisig signatory.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Native resources, registration, original consistency or bounded response cannot complete. Retry the same request; never interpret as absence.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_proposals_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read exact retained institutional payment originals.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.institutional.proposals.query",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.institutional.proposals.query"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/validation-fee/institutional-payment/proposals/resolve": {
+      "post": {
+        "description": "Ordinary canonical account-signed operational read for the exact payer or its current direct native signatory. No issuer bypass, Core ledger proxy, finality claim, fresh quote, selector or expiry gate. Terminal monetary evidence is obtained separately from native certified accounting. JSON only; no new binary frame. An explicit cancellation_proposal_id reads one bounded native multisig original for this exact target; its canonical frame is transported without converting native u64 fields to browser numbers.",
+        "operationId": "institutionalPaymentProposalsResolve",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstitutionalProposalResolveV1"
+              }
+            }
+          },
+          "required": true,
+          "x-iroha-max-bytes": 16384
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstitutionalProposalResolvedV1"
+                }
+              }
+            },
+            "description": "Bounded ordinary operational response; not certified finality.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            },
+            "x-iroha-max-bytes": 262144
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid current complete request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_proposals_request_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authenticated account must be the payer or its direct registered multisig signatory.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Native resources, registration, original consistency or bounded response cannot complete. Retry the same request; never interpret as absence.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_proposals_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read exact retained institutional payment originals.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.institutional.proposals.resolve",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.institutional.proposals.resolve"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/validation-fee/institutional-payment/quote": {
+      "post": {
+        "description": "Authenticated payer or direct registered signatory only. Exact 24-hour maximum maker/checker window is clipped by Honiara month end and the registered multisig TTL. A partial finality page yields no quote. Clients independently verify the complete response against their trusted checkpoint and immutable deployment binding; the response alone is untrusted.",
+        "operationId": "institutionalPaymentQuote",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstitutionalPaymentQuoteRequestV1"
+              }
+            }
+          },
+          "required": true,
+          "x-iroha-max-bytes": 262144
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical original InstitutionalPaymentQuoteResponseV1 containing exact terms, native terms hash and complete ValidationFeeCurrentPolicyProofV2.",
+                  "format": "binary",
+                  "type": "string",
+                  "x-iroha-max-bytes": 4194304,
+                  "x-iroha-norito-schema": "iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteResponseV1"
+                }
+              }
+            },
+            "description": "Exact untrusted institutional terms and same-cut native proof.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid current complete request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "validation_fee_request_invalid"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Canonical account authentication is missing.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "required": true,
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable canonical-authentication rejection code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "canonical_authentication_required"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of `ErrorEnvelope`.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Authenticated account must be the payer or its direct registered multisig signatory.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable authenticated-principal mismatch code.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_fee_account_mismatch"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Catch-up is incomplete, institutional admission is unavailable, or the complete response exceeds its byte budget.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "institutional_fee_checkpoint_catch_up_required",
+                    "institutional_fee_quote_unavailable",
+                    "institutional_fee_quote_too_large",
+                    "validation_fee_policy_proof_too_large",
+                    "validation_fee_finality_page_too_large",
+                    "validation_fee_runtime_proof_unavailable"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Current originals or local resources cannot complete; retain and retry the same request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Actual stable native route refusal.",
+                "required": true,
+                "schema": {
+                  "enum": [
+                    "retail_fee_local_resources_unavailable",
+                    "ledger_catch_up_required",
+                    "validation_fee_state_inconsistent"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Verify exact institutional payment terms against a complete native policy and runtime proof.",
+        "tags": [
+          "Validation fee"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-operation": "validation_fee.institutional.quote",
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "validation_fee.institutional.quote"
+        },
+        "x-iroha-tool-effect": "expensive"
+      }
+    },
     "/v1/validation-fee/policy/current/proof": {
       "post": {
-        "description": "Return the canonical complete validation-fee registry, its fixed synthetic ordinary-write witness, and an ordered Sumeragi finality chain beginning at the caller's checkpoint. Each response advances at most 63 blocks; when more_available is true the caller promotes evaluated_context_id and requests the next page.",
+        "description": "Return the complete canonical pricing registry and same-cut selected runtime witness with an ordered native finality chain beginning at the independently trusted checkpoint. Each page advances at most 63 blocks. A nonterminal page requires checkpoint promotion and conveys no fresh quote authority. Every terminal page requires runtime evidence, including when institutional admission is inactive.",
         "operationId": "validationFeeCurrentPolicyProof",
         "parameters": [
           {
@@ -127872,7 +129444,7 @@
                 "format": "binary",
                 "type": "string",
                 "x-iroha-max-bytes": 64,
-                "x-iroha-norito-schema": "iroha.torii.v1.validation_fee.current_policy_proof.request"
+                "x-iroha-norito-schema": "iroha_torii_shared::validation_fee_api::ValidationFeeCurrentPolicyProofRequestV2"
               }
             }
           },
@@ -127883,7 +129455,7 @@
             "content": {
               "application/x-norito": {
                 "schema": {
-                  "description": "Canonical Norito encoding of `ValidationFeeCurrentPolicyProofV1`.",
+                  "description": "Canonical Norito encoding of `ValidationFeeCurrentPolicyProofV2`.",
                   "format": "binary",
                   "type": "string"
                 }
@@ -128047,7 +129619,7 @@
           "schemaVersion": 1,
           "stableRouteId": "validation_fee.policy.current_proof"
         },
-        "x-iroha-tool-effect": "write"
+        "x-iroha-tool-effect": "expensive"
       }
     },
     "/v1/validation-fee/proposals": {

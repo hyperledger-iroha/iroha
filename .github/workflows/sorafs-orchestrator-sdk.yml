@@ -154,7 +154,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Verify Python ABI-33 evidence retention contract
+      - name: Verify Python ABI-34 evidence retention contract
         run: bash scripts/tests/check_sorafs_python_native_sdk_evidence_contract.sh
       - name: Bind the canonical mobile Python
         run: |
@@ -250,23 +250,23 @@ jobs:
           release_lock="$(IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$release_lock" \
             privacy_sdk_resolve_cargo_lockfile "$GITHUB_WORKSPACE" "$MOBILE_SDK_PYTHON_BINARY")"
           echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
-      - name: Build exact ABI-33 NoritoBridge XCFramework
+      - name: Build exact ABI-34 NoritoBridge XCFramework
         run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Authenticate Apple native artifact
         run: bash scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
-      - name: Run exact Python 3.12 ABI-33 native reference parity
+      - name: Run exact Python 3.12 ABI-34 native reference parity
         env:
-          SORAFS_PYTHON_SDK_EVIDENCE_DIR: ${{ runner.temp }}/iroha-sorafs-python-native-abi33-evidence
+          SORAFS_PYTHON_SDK_EVIDENCE_DIR: ${{ runner.temp }}/iroha-sorafs-python-native-abi34-evidence
           SORAFS_PYTHON_SDK_PYTHON_BIN: python3
         run: bash ci/check_sorafs_python_native_sdk.sh
       - name: Run Rust, Python, JavaScript, and Swift fixture parity
         run: bash ci/sdk_sorafs_orchestrator.sh
-      - name: Upload verified Python ABI-33 evidence
+      - name: Upload verified Python ABI-34 evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sorafs-python-native-abi33-${{ github.run_id }}
-          path: ${{ runner.temp }}/iroha-sorafs-python-native-abi33-evidence/python-native-abi33.json
+          name: sorafs-python-native-abi34-${{ github.run_id }}
+          path: ${{ runner.temp }}/iroha-sorafs-python-native-abi34-evidence/python-native-abi34.json
           if-no-files-found: error
           retention-days: 30
       - name: Upload parity evidence
@@ -341,7 +341,7 @@ jobs:
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
       - name: Fetch the locked Rust dependency graph
         run: cargo fetch --locked
-      - name: Build and authenticate the exact ABI-33 Kotlin bridge
+      - name: Build and authenticate the exact ABI-34 Kotlin bridge
         shell: bash
         run: |
           target=x86_64-unknown-linux-gnu
@@ -355,7 +355,7 @@ jobs:
             --target "$target" --target-dir "$native_root/cargo-target"
           native_dir="$native_root/cargo-target/$target/release"
           artifact="$native_dir/libconnect_norito_bridge.so"
-          manifest="$native_root/native-sdk-abi33.json"
+          manifest="$native_root/native-sdk-abi34.json"
           python3 -I scripts/check_native_sdk_artifact.py record \
             --artifact "$artifact" --manifest "$manifest" \
             --source-root "$GITHUB_WORKSPACE" --sdk c-jni --target "$target"
@@ -372,7 +372,7 @@ jobs:
           test ! -e "$artifact_dir"
           mkdir -m 0700 "$artifact_dir"
           echo "MOBILE_SDK_ANDROID_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
-      - name: Require fresh ABI-33 JNI bridge in complete Kotlin and Java suites
+      - name: Require fresh ABI-34 JNI bridge in complete Kotlin and Java suites
         working-directory: kotlin
         shell: bash
         run: |
@@ -403,7 +403,7 @@ jobs:
         with:
           name: sorafs-orchestrator-mobile-parity-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/sorafs-mobile-native/native-sdk-abi33.json
+            ${{ runner.temp }}/sorafs-mobile-native/native-sdk-abi34.json
             ${{ runner.temp }}/sorafs-mobile-parity/test-execution.json
             ${{ runner.temp }}/sorafs-mobile-parity/gradle-build/iroha_kotlin_sdk/*/test-results/**/TEST-*.xml
           if-no-files-found: error
@@ -428,14 +428,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sorafs-orchestrator-csharp-parity
-      - name: Build and authenticate the exact ABI-33 C# bridge
+      - name: Build and authenticate the exact ABI-34 C# bridge
         shell: bash
         run: |
           target=x86_64-unknown-linux-gnu
           cargo build --locked --release -p connect_norito_bridge --target "$target"
           native_dir="$RUNNER_TEMP/sorafs-csharp-native"
           artifact="$native_dir/libconnect_norito_bridge.so"
-          manifest="$native_dir/native-sdk-abi33.json"
+          manifest="$native_dir/native-sdk-abi34.json"
           mkdir -p "$native_dir"
           cp "target/$target/release/libconnect_norito_bridge.so" "$artifact"
           python3 -I scripts/check_native_sdk_artifact.py record \
@@ -455,6 +455,6 @@ jobs:
       - name: Build C# SDK with warnings denied
         working-directory: csharp
         run: dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror
-      - name: Run complete C# ABI-33 parity suite
+      - name: Run complete C# ABI-34 parity suite
         working-directory: csharp
         run: dotnet test --solution Hyperledger.Iroha.Sdk.sln -c Release --no-build

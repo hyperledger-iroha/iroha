@@ -377,6 +377,10 @@ def test_retired_kagemusha_c_exports_are_rejected() -> None:
 def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
     retired = {
         "c-jni": {
+            "connect_norito_validation_fee_current_policy_proof_request_v1",
+            "connect_norito_validation_fee_current_policy_proof_verify_v1",
+            "Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeEncodeCurrentPolicyProofRequestV1",
+            "Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeVerifyCurrentPolicyProofV1",
             'connect_norito_parliament_timed_ovn_verify_casting_proof_page_v1',
             'connect_norito_parliament_timed_ovn_verify_casting_proof_v1',
             'connect_norito_parliament_timed_ovn_registration_from_proof_v1',
@@ -398,6 +402,8 @@ def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
             "Java_org_hyperledger_iroha_sdk_crypto_keystore_NativeFirstDeviceAuthKeyJniV1_restore",
         },
         "csharp": {
+            "connect_norito_validation_fee_current_policy_proof_request_v1",
+            "connect_norito_validation_fee_current_policy_proof_verify_v1",
             'connect_norito_parliament_timed_ovn_verify_casting_proof_page_v1',
             'connect_norito_parliament_timed_ovn_verify_casting_proof_v1',
             'connect_norito_parliament_timed_ovn_registration_from_proof_v1',
@@ -407,7 +413,7 @@ def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
             "connect_norito_kagemusha_device_response_authenticator_v1_verify",
             "connect_norito_private_settlement_auditor_capsule_response_verify_v1",
         },
-        "node": {"privateSettlementVerifyAuditorCapsuleResponseV1", "validationFeeHijiriQuoteRequestV1", "validationFeeVerifyHijiriQuoteResponseV1"},
+        "node": {"validationFeeCurrentPolicyProofRequestV1", "validationFeeVerifyCurrentPolicyProofV1", "privateSettlementVerifyAuditorCapsuleResponseV1", "validationFeeHijiriQuoteRequestV1", "validationFeeVerifyHijiriQuoteResponseV1"},
         "python": {"private_settlement_verify_auditor_capsule_response_v1", "validation_fee_hijiri_quote_request_v1", "validation_fee_verify_hijiri_quote_response_v1"},
     }
     for sdk, forbidden in retired.items():
@@ -527,17 +533,19 @@ def test_retired_abi23_manifest_and_schema_are_rejected() -> None:
     }
     MODULE.validate_manifest(manifest)
     for field, retired, expected in (
-        ("bridge_abi_version", 23, "must be exactly 33"),
-        ("bridge_abi_version", 24, "must be exactly 33"),
-        ("bridge_abi_version", 25, "must be exactly 33"),
-        ("bridge_abi_version", 26, "must be exactly 33"),
-        ("bridge_abi_version", 27, "must be exactly 33"),
-        ("bridge_abi_version", 28, "must be exactly 33"),
-        ("bridge_abi_version", 29, "must be exactly 33"),
-        ("bridge_abi_version", 30, "must be exactly 33"),
-        ("bridge_abi_version", 31, "must be exactly 33"),
-        ("bridge_abi_version", 32, "must be exactly 33"),
-        ("bridge_abi_version", 34, "must be exactly 33"),
+        ("bridge_abi_version", 23, "must be exactly 34"),
+        ("bridge_abi_version", 24, "must be exactly 34"),
+        ("bridge_abi_version", 25, "must be exactly 34"),
+        ("bridge_abi_version", 26, "must be exactly 34"),
+        ("bridge_abi_version", 27, "must be exactly 34"),
+        ("bridge_abi_version", 28, "must be exactly 34"),
+        ("bridge_abi_version", 29, "must be exactly 34"),
+        ("bridge_abi_version", 30, "must be exactly 34"),
+        ("bridge_abi_version", 31, "must be exactly 34"),
+        ("bridge_abi_version", 32, "must be exactly 34"),
+        ("bridge_abi_version", 33, "must be exactly 34"),
+        ("bridge_abi_version", 35, "must be exactly 34"),
+        ("schema", "iroha.native-sdk-abi33-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi31-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi29-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi28-artifact.v1", "schema is unsupported"),
@@ -684,8 +692,8 @@ def test_current_fee_artifact_contract_requires_real_native_owners_and_rejects_r
         "connect_norito_retail_fee_intent_hash_v1",
         "connect_norito_retail_fee_assessment_marker_v1",
         "connect_norito_retail_fee_assessment_decode_v1",
-        "connect_norito_validation_fee_current_policy_proof_request_v1",
-        "connect_norito_validation_fee_current_policy_proof_verify_v1",
+        "connect_norito_validation_fee_current_policy_proof_request_v2",
+        "connect_norito_validation_fee_current_policy_proof_verify_v2",
     )
     for sdk in ("c-jni", "csharp"):
         required = MODULE.REQUIRED_SYMBOLS[sdk]
@@ -701,8 +709,8 @@ def test_current_fee_artifact_contract_requires_real_native_owners_and_rejects_r
                     raise AssertionError("missing current fee owner was accepted")
     for method in ("nativeBridgeAbiVersion", "nativeIntentHashV1", "nativeAssessmentMarkerV1", "nativeDecodeAssessmentV1"):
         assert "Java_org_hyperledger_iroha_sdk_validationfee_RetailFeeAssessmentBridge_" + method in MODULE.REQUIRED_SYMBOLS["c-jni"]
-    assert "validationFeeCurrentPolicyProofRequestV1" in MODULE.REQUIRED_SYMBOLS["node"]
-    assert "validationFeeVerifyCurrentPolicyProofV1" in MODULE.REQUIRED_SYMBOLS["node"]
+    assert "validationFeeCurrentPolicyProofRequestV2" in MODULE.REQUIRED_SYMBOLS["node"]
+    assert "validationFeeVerifyCurrentPolicyProofV2" in MODULE.REQUIRED_SYMBOLS["node"]
     for sdk in ("c-jni", "csharp", "node", "python"):
         for symbol in MODULE.RETIRED_PROTOCOL_SYMBOLS[sdk]:
             try:
@@ -1149,7 +1157,7 @@ def test_swift_retained_bridge_exports_have_one_canonical_header_owner() -> None
     assert not prototype_counts(retention), "local bridge declarations substitute for the owner"
 
 
-def test_abi33_rejects_all_retired_timed_ovn_exports() -> None:
+def test_abi34_rejects_all_retired_timed_ovn_exports() -> None:
     for sdk, retired in (
         ("c-jni", (*MODULE.RETIRED_TIMED_OVN_C_EXPORTS, *MODULE.RETIRED_TIMED_OVN_JNI_EXPORTS)),
         ("csharp", MODULE.RETIRED_TIMED_OVN_C_EXPORTS),
@@ -1160,7 +1168,7 @@ def test_abi33_rejects_all_retired_timed_ovn_exports() -> None:
             except MODULE.ArtifactContractError as error:
                 assert "retired protocol symbols" in str(error)
             else:
-                raise AssertionError(f"ABI 33 accepted retired symbol: {symbol}")
+                raise AssertionError(f"ABI 34 accepted retired symbol: {symbol}")
 
 
 def test_csharp_x509_owner_exports_are_required_and_match_actual_imports() -> None:

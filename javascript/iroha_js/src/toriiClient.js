@@ -1,3 +1,4 @@
+import { INSTITUTIONAL_OPERATIONS_MAX_BYTES, institutionalQueryRequest, institutionalResolveRequest, institutionalOperationalResponse } from "./institutionalOperations.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { deriveMultisigProposalId } from "./multisigOccurrence.js";
 import { normalizeContractEmissionV1 } from "./contractEmissions.js";
@@ -2440,10 +2441,10 @@ export class ToriiClient {
       createValidationFeeConsensusApi,
     } = await loadToriiOptionalModule();
     const {
-      encodeValidationFeeCurrentPolicyProofRequestV1,
-      verifyValidationFeeCurrentPolicyProofV1,
+      encodeValidationFeeCurrentPolicyProofRequestV2,
+      verifyValidationFeeCurrentPolicyProofV2,
     } = createValidationFeeConsensusApi(nativeRuntime);
-    const request = encodeValidationFeeCurrentPolicyProofRequestV1(
+    const request = encodeValidationFeeCurrentPolicyProofRequestV2(
       normalizedCheckpoint,
     );
     const response = await sendRequest(
@@ -2474,7 +2475,7 @@ export class ToriiClient {
         "validation-fee proof",
       ),
     );
-    const { projection, promotedCheckpoint } = verifyValidationFeeCurrentPolicyProofV1(
+    const { page, promotedCheckpoint } = verifyValidationFeeCurrentPolicyProofV2(
       proofNorito,
       normalizedBinding,
       normalizedCheckpoint,
@@ -2482,7 +2483,7 @@ export class ToriiClient {
     );
     return objectFreeze({
       proofNorito,
-      projection,
+      page,
       promotedCheckpoint,
     });
   }
@@ -2533,14 +2534,15 @@ export class ToriiClient {
         { signal, canonicalAuth },
       );
       if (
-        page.projection.evaluated_block_height < page.projection.trusted_checkpoint_height ||
-        (page.projection.more_available &&
-          page.projection.evaluated_block_height === page.projection.trusted_checkpoint_height)
+        BigInt(page.page.evaluated_block_height) < BigInt(page.page.trusted_checkpoint_height) ||
+        (page.page.more_available &&
+          page.page.evaluated_block_height === page.page.trusted_checkpoint_height)
       ) {
         rejectError("validation-fee checkpoint promotion did not advance");
       }
       checkpoint = page.promotedCheckpoint;
-      if (!page.projection.more_available) {
+      if (!page.page.more_available) {
+        if (page.page.projection === null) rejectError("terminal validation-fee page requires a nonnull projection");
         return objectFreeze({
           ...page,
           binding: normalizedBinding,
@@ -8482,6 +8484,31 @@ export class ToriiClient {
    * @param {{signal?: AbortSignal, canonicalAuth: CanonicalRequestAuth}} options
    * @returns {Promise<object>}
    */
+  /** Direct signed ordinary page; not a quote or certified monetary result. */
+  async queryInstitutionalPaymentProposals(request, options) {
+    return this._institutionalOperationalRead("query", institutionalQueryRequest(request), options);
+  }
+
+  /** Exact retained original; null is absence at this read, not a terminal result. */
+  async resolveInstitutionalPaymentProposal(request, options) {
+    return this._institutionalOperationalRead("resolve", institutionalResolveRequest(request), options);
+  }
+
+  async _institutionalOperationalRead(action, payload, options) {
+    const context = `institutional proposals ${action}`;
+    const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
+    const network = this._localSigningContext?.networkId;
+    networkIdBytes(network, `${context} LocalSigningContext.networkId`);
+    const response = await this._request("POST", `/v1/validation-fee/institutional-payment/proposals/${action}`, {
+      headers: JSON_REQUEST_HEADERS,
+      body: JSON.stringify(payload), signal, canonicalAuth,
+      disableRetries: true,
+    });
+    await this._expectStatus(response, [200], { signal });
+    const body = await this._readBoundedLosslessIntegerJson(response, INSTITUTIONAL_OPERATIONS_MAX_BYTES, context, { signal });
+    return institutionalOperationalResponse(body, payload, network.literal, action === "query");
+  }
+
   async queryMultisigProposals(request = {}, options) {
     const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, "queryMultisigProposals");
     const payload = normalizeMultisigProposalsQueryRequest(

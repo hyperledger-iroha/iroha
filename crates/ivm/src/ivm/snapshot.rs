@@ -265,6 +265,7 @@ impl IVM {
             vector_length: self.vector_length,
             max_cycles: self.max_cycles,
             metadata: self.metadata.clone(),
+            host_profile: self.host_profile,
             code_hash: self.code_hash,
             contract_interface: self.contract_interface.clone(),
             call_layouts: self.call_layouts.clone(),

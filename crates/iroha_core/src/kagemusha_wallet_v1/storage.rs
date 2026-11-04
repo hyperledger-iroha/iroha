@@ -12,7 +12,7 @@ pub(super) const CREDENTIAL: u8 = 7;
 pub(super) const REQUEST: u8 = 8;
 
 /// Historical issuer-certified credential, retained by its credential digest.
-#[derive(Clone, Encode, Decode, norito::NoritoSchema)]
+#[derive(Debug, Clone, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::kagemusha_wallet_v1::CredentialRecord")]
 pub struct CredentialRecord {
     /// Canonical credential.
@@ -62,10 +62,19 @@ where
 /// enclosing snapshot must be authenticated against the finalized World state commitment.
 pub fn validate_row(key: &KagemushaWalletLedgerKeyV1, bytes: &[u8]) -> Result<()> {
     let (kind, scheme, owner, entry) = &key.components();
-    if *scheme == [0; 32] || *owner == [0; 32] || (*kind != ISSUANCE && *entry != [0; 32]) {
+    if *scheme == [0; 32]
+        || *owner == [0; 32]
+        || (!matches!(*kind, ISSUANCE | super::account_binding::ACCOUNT_REFERENCE)
+            && *entry != [0; 32])
+    {
         return Err(Error::Binding);
     }
     match *kind {
+        super::account_binding::BINDING | super::account_binding::ACCOUNT_REFERENCE => {
+            let value: super::account_binding::Binding =
+                decode(bytes, super::account_binding::CAP)?;
+            value.validate(key)
+        }
         super::event_evidence::KIND => {
             let value: super::event_evidence::KagemushaLoadEventPathV1 =
                 decode(bytes, super::event_evidence::CAP)?;
@@ -264,6 +273,63 @@ pub fn validate_snapshot<'a>(
         validate_row(row_key, bytes)?;
         let (kind, scheme, asset, _) = row_key.components();
         match kind {
+            super::account_binding::BINDING | super::account_binding::ACCOUNT_REFERENCE => {
+                let binding: super::account_binding::Binding =
+                    decode(bytes, super::account_binding::CAP)?;
+                binding.require_sources(&lookup)?;
+            }
+            CREDENTIAL => {
+                let credential: CredentialRecord = decode(bytes, CREDENTIAL_CAP)?;
+                let key = super::account_binding::binding_key(
+                    scheme,
+                    credential.credential.body.wallet_id,
+                );
+                let bytes = lookup(&key).ok_or(Error::Unavailable)?;
+                validate_row(&key, bytes)?;
+                let binding: super::account_binding::Binding =
+                    decode(bytes, super::account_binding::CAP)?;
+                binding.matches_credential(&credential.credential)?;
+                binding.require_sources(&lookup)?;
+            }
+            REQUEST => {
+                let request: KagemushaWalletRequestV1 =
+                    decode(bytes, KAGEMUSHA_WALLET_SESSION_MAX_BYTES_V1)?;
+                let credential_key = key(
+                    CREDENTIAL,
+                    scheme,
+                    request.receiver_credential.credential_digest(),
+                );
+                let original = lookup(&credential_key).ok_or(Error::Unavailable)?;
+                validate_row(&credential_key, original)?;
+                let credential: CredentialRecord = decode(original, CREDENTIAL_CAP)?;
+                if credential.credential != request.receiver_credential {
+                    return Err(Error::Binding);
+                }
+                let binding_key = super::account_binding::binding_key(
+                    scheme,
+                    credential.credential.body.wallet_id,
+                );
+                let binding: super::account_binding::Binding = decode(
+                    lookup(&binding_key).ok_or(Error::Unavailable)?,
+                    super::account_binding::CAP,
+                )?;
+                binding.validate(&binding_key)?;
+                binding.matches_credential(&credential.credential)?;
+                binding.require_sources(&lookup)?;
+            }
+            WALLET => {
+                let wallet: WalletRecord = decode(bytes, WALLET_CAP)?;
+                let key = super::account_binding::binding_key(scheme, asset);
+                if let Some(bytes) = lookup(&key) {
+                    validate_row(&key, bytes)?;
+                    let binding: super::account_binding::Binding =
+                        decode(bytes, super::account_binding::CAP)?;
+                    binding.require_asset(wallet.asset)?;
+                    binding.require_sources(&lookup)?;
+                } else if wallet.phase != Phase::Abandoned {
+                    return Err(Error::Unavailable);
+                }
+            }
             super::artifacts::KIND => {
                 let value: super::artifacts::VerifierInstallation =
                     decode(bytes, super::artifacts::CAP)?;

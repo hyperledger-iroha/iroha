@@ -290,44 +290,49 @@ class SorafsReferenceValidatorsTest {
         assertEquals(1, SorafsOrderbookSide.BID.bridgeCode)
         assertEquals(3, SorafsOrderbookTier.ARCHIVE.bridgeCode)
         assertEquals(4, SorafsOrderbookCancelReason.REPLACED.bridgeCode)
-        assertEquals(33, SorafsReferenceValidators.REQUIRED_BRIDGE_ABI_VERSION)
+        assertEquals(34, SorafsReferenceValidators.REQUIRED_BRIDGE_ABI_VERSION)
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(20))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(23))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(24))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(28))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(29))
-        assertTrue(SorafsReferenceValidators.isBridgeAbiSupported(33))
+        assertTrue(SorafsReferenceValidators.isBridgeAbiSupported(34))
+        assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(33))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(31))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(32))
-        assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(34))
+        assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(35))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(22))
         assertTrue(!SorafsReferenceValidators.isBridgeAbiSupported(21))
         assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(27, false))
         assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(27, true))
-        assertTrue(SorafsReferenceValidators.isGovernanceDagBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isGovernanceDagBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(27, false))
         assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(27, true))
-        assertTrue(SorafsReferenceValidators.isFixtureBundleBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isFixtureBundleBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(27, false))
         assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(27, true))
-        assertTrue(SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(27, false))
         assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(27, true))
-        assertTrue(SorafsReferenceValidators.isAppealFinanceBridgeSupported(33, true))
-        assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(33, false))
-        assertTrue(SorafsReferenceValidators.isGovernanceDagBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isAppealFinanceBridgeSupported(34, true))
+        assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(34, false))
+        assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isGovernanceDagBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(27, true))
         assertTrue(!SorafsReferenceValidators.isGovernanceDagBridgeSupported(29, true))
-        assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(33, false))
-        assertTrue(SorafsReferenceValidators.isFixtureBundleBridgeSupported(33, true))
+        assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(34, false))
+        assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isFixtureBundleBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(27, true))
         assertTrue(!SorafsReferenceValidators.isFixtureBundleBridgeSupported(29, true))
-        assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(33, false))
-        assertTrue(SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(33, true))
+        assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(34, false))
+        assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(27, true))
         assertTrue(!SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(29, true))
-        assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(33, false))
-        assertTrue(SorafsReferenceValidators.isAppealFinanceBridgeSupported(33, true))
+        assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(34, false))
+        assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(33, true))
+        assertTrue(SorafsReferenceValidators.isAppealFinanceBridgeSupported(34, true))
         assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(27, true))
         assertTrue(!SorafsReferenceValidators.isAppealFinanceBridgeSupported(29, true))
         assertEquals(64, SorafsReferenceValidators.GOVERNANCE_DAG_MAX_BLOCKS_V1)
@@ -704,7 +709,7 @@ class SorafsReferenceValidatorsTest {
     fun validatesAppealFinanceCancelAssetLockProfiles() {
         assertTrue(
             SorafsReferenceValidators.isNativeAvailable(),
-            "ABI-33 appeal-finance reference bridge is required",
+            "ABI-34 appeal-finance reference bridge is required",
         )
         val profiles =
             listOf(
@@ -1075,12 +1080,12 @@ class SorafsReferenceValidatorsTest {
 
     private fun requireGovernanceDagNativeBridge() {
         requireNativeBridge(
-            "ABI-33 connect_norito_bridge with Governance DAG symbols is required.",
+            "ABI-34 connect_norito_bridge with Governance DAG symbols is required.",
         )
     }
 
     private fun requireNativeBridge(
-        requiredMessage: String = "ABI-33 connect_norito_bridge is required.",
+        requiredMessage: String = "ABI-34 connect_norito_bridge is required.",
     ) {
         if (SorafsReferenceValidators.isNativeAvailable()) {
             return

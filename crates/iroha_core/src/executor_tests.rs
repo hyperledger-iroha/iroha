@@ -13126,12 +13126,16 @@ fn assert_executor_result_length_rejected_by_validation_and_migration(
 ) {
     let loaded = loaded_executor_with_result_prefix(declared_len, &[]);
     let context = executor_result_test_context();
+    let world = World::default();
+    let world = world.view();
     let validation_payload = ValidatePayload {
         context: context.clone(),
         target: 0_u8,
     };
     let validation_result = run_executor_validation(
         &loaded,
+        &world,
+        context.curr_block.height().get(),
         &validation_payload,
         "hostile-output-test",
         1_000_000,
@@ -13178,8 +13182,12 @@ fn executor_result_reader_rejects_short_and_gigabyte_prefixes_in_both_paths() {
 fn executor_result_reader_rejects_ranges_past_readable_memory_in_both_paths() {
     let loaded = loaded_executor_returning_past_heap_result();
     let context = executor_result_test_context();
+    let world = World::default();
+    let world = world.view();
     let validation_result = run_executor_validation(
         &loaded,
+        &world,
+        context.curr_block.height().get(),
         &ValidatePayload {
             context: context.clone(),
             target: 0_u8,
@@ -13282,6 +13290,8 @@ fn migration_result_requires_a_canonical_complete_payload() {
 #[test]
 fn executor_result_reader_preserves_legitimate_validation_and_migration_results() {
     let context = executor_result_test_context();
+    let world = World::default();
+    let world = world.view();
     let validation_verdict: Result<(), ValidationFail> = Ok(());
     let validation = loaded_executor_with_result_prefix(
         EXECUTOR_LENGTH_PREFIX_BYTES_U64
@@ -13290,6 +13300,8 @@ fn executor_result_reader_preserves_legitimate_validation_and_migration_results(
     );
     let report = run_executor_validation(
         &validation,
+        &world,
+        context.curr_block.height().get(),
         &ValidatePayload {
             context: context.clone(),
             target: 0_u8,

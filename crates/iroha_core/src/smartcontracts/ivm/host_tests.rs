@@ -82,6 +82,8 @@ fn test_state_value_gas(path: &impl AsRef<str>, value_len: usize) -> u64 {
 }
 include!("host/core_codec_and_contract_tests.rs");
 include!("host/native_event_tests.rs");
+#[path = "host/execution_clock_tests.rs"]
+mod execution_clock_tests;
 
 #[test]
 fn remote_spend_asset_scope_respects_registered_balance_policy() {
@@ -1278,7 +1280,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
     host.set_telemetry(StateTelemetry::new(Arc::clone(&metrics), true));
     host.set_query_state(&view);
     host.set_trigger_id(trigger_id.clone());
-    host.set_block_time_ms(scheduled_at_ms);
+    host.set_logical_execution_time_ms(scheduled_at_ms);
     let mut vm = IVM::new(1_000_000);
     let gas = host
         .syscall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL, &mut vm)
@@ -1517,7 +1519,7 @@ fn subscription_usage_recording_and_billing_use_nominal_quantities() {
     let mut billing_host = CoreHostImpl::new(subscriber.clone());
     billing_host.set_query_state(&view);
     billing_host.set_trigger_id(trigger_id);
-    billing_host.set_block_time_ms(1_000);
+    billing_host.set_logical_execution_time_ms(1_000);
     let mut billing_vm = IVM::new(1_000_000);
     let billing_gas = billing_host
         .syscall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL, &mut billing_vm)
@@ -1811,7 +1813,7 @@ fn subscription_bill_failed_reschedules_and_records_invoice() {
     let mut host = CoreHostImpl::new(subscriber.clone());
     host.set_query_state(&view);
     host.set_trigger_id(trigger_id.clone());
-    host.set_block_time_ms(scheduled_at_ms);
+    host.set_logical_execution_time_ms(scheduled_at_ms);
     let mut vm = IVM::new(1_000_000);
     let gas = host
         .syscall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL, &mut vm)
@@ -2007,7 +2009,7 @@ fn subscription_bill_suspends_after_max_failures() {
     let mut host = CoreHostImpl::new(subscriber.clone());
     host.set_query_state(&view);
     host.set_trigger_id(trigger_id.clone());
-    host.set_block_time_ms(scheduled_at_ms);
+    host.set_logical_execution_time_ms(scheduled_at_ms);
     let mut vm = IVM::new(1_000_000);
     let gas = host
         .syscall(ivm_sys::SYSCALL_SUBSCRIPTION_BILL, &mut vm)
@@ -3906,7 +3908,7 @@ fn get_authority_spills_to_owned_heap_after_input_exhaustion() {
 fn current_time_syscall_uses_block_time() {
     let authority: AccountId = fixture_account("alice");
     let mut host = CoreHost::new(authority);
-    host.set_block_time_ms(1_717_171_717_000);
+    host.set_logical_execution_time_ms(1_717_171_717_000);
     let mut vm = IVM::new(1_000_000);
     vm.load_program(&ivm::ProgramMetadata::default().encode())
         .expect("load meta");

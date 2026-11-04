@@ -1,6 +1,181 @@
 import type { NexusTransactionCodec } from "./nexus-app.js";
 import type { NetworkId } from "./index.js";
 
+/** Native original readers require independent network and signer selections. */
+export interface InstitutionalOriginalReadConstraintsV1 {
+  networkId: NetworkId;
+  networkPrefix: number;
+  signingPublicKey: BrowserTransactionBytes | string;
+  /** Exact canonical native terms frame, required for maker and checker. */
+  termsNativeBytes: BrowserTransactionBytes;
+}
+
+/** Binary identity fields require a separate join to canonical literal intent. */
+export interface InstitutionalTermsArchiveViewV1 {
+  readonly schemaVersion: number;
+  readonly networkIdHex: string;
+  readonly selectorDefinitionIdHex: string;
+  readonly selectorHashHex: string;
+  readonly executionExpectationArchiveHex: string;
+  readonly payerAccountArchiveHex: string;
+  readonly multisigSpecHashHex: string;
+  readonly sourceAssetArchiveHex: string;
+  readonly destinationAccountArchiveHex: string;
+  readonly principalMinorUnits: string;
+  readonly feeSourceAssetArchiveHex: string;
+  readonly feeDestinationAssetArchiveHex: string;
+  readonly pricingPolicyHashHex: string;
+  readonly pricingPolicyRevision: string;
+  readonly billingMonthStartMs: string;
+  readonly feeMinorUnits: string;
+  readonly expiresAtMs: string;
+}
+
+export interface InstitutionalOriginalViewV1 {
+  /** Detached copy of the exact original; never a reconstructed transaction. */
+  readonly payloadBytes: Uint8Array;
+  readonly networkIdHex: string;
+  readonly authorityAccountArchiveHex: string;
+  readonly authorityPublicKeyHex: string;
+  readonly creationTimeMs: string;
+  readonly ttlMs: string;
+  readonly expiresAtMs: string;
+  readonly transactionNonce: string;
+  readonly operation: Readonly<{
+    kind: "propose";
+    proposalNonceHex: string;
+    terms: InstitutionalTermsArchiveViewV1;
+    termsArchiveHex: string;
+    termsHashHex: string;
+  } | {
+    kind: "approve";
+    payerAccountArchiveHex: string;
+    proposalIdHex: string;
+    termsHashHex: string;
+    terms: InstitutionalTermsArchiveViewV1;
+    termsArchiveHex: string;
+  }>;
+  readonly executionFee: Readonly<{
+    payer: Readonly<{ kind: "authority"; accountArchiveHex: string } | {
+      kind: "sponsor"; programArchiveHex: string; programRevision: string;
+    }>;
+    chargeLimits: readonly Readonly<{
+      kind: "nexus" | "pipeline_gas";
+      assetDefinitionUuidHex: string;
+      maxAmount: string;
+    }>[];
+    gasLimit: string | null;
+  }>;
+  readonly feePaymentArchiveHex: string;
+  readonly signingMessageHex: string;
+  readonly pipelineHashHex: string;
+}
+
+/** Structural native-byte admission only, never quote, intent or financial authority. */
+export function inspectInstitutionalTransactionOriginalV1(
+  payloadBytes: BrowserTransactionBytes,
+  constraints: InstitutionalOriginalReadConstraintsV1,
+): InstitutionalOriginalViewV1;
+
+/** Verify strict Ed25519 signature and exact retained payload in canonical NRT0. */
+export function inspectInstitutionalSignedOriginalV1(
+  signedNativeBytes: BrowserTransactionBytes,
+  retainedPayloadBytes: BrowserTransactionBytes,
+  constraints: InstitutionalOriginalReadConstraintsV1,
+): InstitutionalOriginalViewV1 & Readonly<{ signedNativeBytes: Uint8Array; signatureValid: true }>;
+
+
+/** Exact native target selected independently of the untrusted wrapper. */
+export interface InstitutionalCancellationWrapperConstraintsV1 {
+  networkId: NetworkId;
+  payerAccountArchiveHex: string;
+  proposalIdHex: string;
+  termsHashHex: string;
+  cancellationProposalIdHex: string;
+}
+
+export interface InstitutionalCancellationTargetViewV1 {
+  readonly payerAccountArchiveHex: string;
+  readonly proposalIdHex: string;
+  readonly termsHashHex: string;
+  readonly instructionArchiveHex: string;
+}
+
+export interface InstitutionalCancellationWrapperViewV1 {
+  readonly status: "structural-only";
+  readonly nativeBytes: Uint8Array;
+  readonly networkIdHex: string;
+  readonly proposalNonceHex: string;
+  readonly proposalIdHex: string;
+  readonly transactionTtlMs: string | null;
+  readonly proposedAtMs: string;
+  readonly expiresAtMs: string;
+  readonly instructionsArchiveHex: string;
+  readonly target: InstitutionalCancellationTargetViewV1;
+  readonly approvals: readonly Readonly<{ accountArchiveHex: string; publicKeyHex: string }>[];
+  readonly unresolvedNativeJoins: readonly string[];
+}
+
+export type InstitutionalCancellationReadConstraintsV1 =
+  InstitutionalCancellationWrapperConstraintsV1 & {
+    networkPrefix: number;
+    signingPublicKey: BrowserTransactionBytes | string;
+    /** Reviewed canonical payer literal; equality to native archive remains unresolved. */
+    payerAccountId: string;
+    /** Selected fingerprint; native vector fingerprint derivation remains unresolved. */
+    instructionsHashHex: string;
+  } & ({
+    operation: "cancel_propose";
+    wrapperNonceHex: string;
+    cancellationNativeBytes?: never;
+  } | {
+    operation: "cancel_approve";
+    cancellationNativeBytes: BrowserTransactionBytes;
+    wrapperNonceHex?: never;
+  });
+
+export interface InstitutionalCancellationOriginalViewV1
+  extends Omit<InstitutionalOriginalViewV1, "operation"> {
+  readonly status: "structural-only";
+  readonly operation: Readonly<{
+    kind: "cancel_propose";
+    payerAccountId: string;
+    proposalNonceHex: string;
+    transactionTtlMs: string;
+    target: InstitutionalCancellationTargetViewV1;
+    /** Caller expectation only, not a derived commitment. */
+    expectedCancellationProposalIdHex: string;
+    /** Caller expectation only, not a derived commitment. */
+    expectedInstructionsHashHex: string;
+  } | {
+    kind: "cancel_approve";
+    payerAccountId: string;
+    cancellationProposalIdHex: string;
+    instructionsHashHex: string;
+    wrapper: InstitutionalCancellationWrapperViewV1;
+  }>;
+  readonly unresolvedNativeJoins: readonly string[];
+}
+
+/** Canonical retained native quorum wrapper; structural evidence, not quorum authority. */
+export function inspectInstitutionalCancellationWrapperV1(
+  nativeBytes: BrowserTransactionBytes,
+  constraints: InstitutionalCancellationWrapperConstraintsV1,
+): InstitutionalCancellationWrapperViewV1;
+
+/** Explicit custom cancellation original; never falls back to member Cancel. */
+export function inspectInstitutionalCancellationTransactionOriginalV1(
+  payloadBytes: BrowserTransactionBytes,
+  constraints: InstitutionalCancellationReadConstraintsV1,
+): InstitutionalCancellationOriginalViewV1;
+
+/** Verify canonical NRT0, exact retained cancellation payload, and selected Ed25519 signer. */
+export function inspectInstitutionalCancellationSignedOriginalV1(
+  signedNativeBytes: BrowserTransactionBytes,
+  retainedPayloadBytes: BrowserTransactionBytes,
+  constraints: InstitutionalCancellationReadConstraintsV1,
+): InstitutionalCancellationOriginalViewV1 & Readonly<{ signedNativeBytes: Uint8Array; signatureValid: true }>;
+
 /** Browser-safe structural view of the runtime KotodamaQuantity class. */
 export interface BrowserKotodamaQuantity {
   readonly mantissa: bigint;

@@ -35,6 +35,8 @@ const REQUIRED_OUTPUTS = [
   "browser.js",
   "curveRegistry.js",
   "ivmArtifact.js",
+  "institutionalPayment.js",
+  "institutionalOperations.js",
   "native.js",
   "nativeArtifactHash.js",
   "numericV1.js",

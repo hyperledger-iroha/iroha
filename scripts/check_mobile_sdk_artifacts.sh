@@ -471,8 +471,8 @@ REQUIRED_PROTOCOL_C_SYMBOLS=(
   connect_norito_sorafs_reference_validate_governance_json
   connect_norito_sorafs_reference_validate_governance_dag_block_json
   connect_norito_sorafs_reference_validate_governance_dag_head_chain_json
-  connect_norito_validation_fee_current_policy_proof_request_v1
-  connect_norito_validation_fee_current_policy_proof_verify_v1
+  connect_norito_validation_fee_current_policy_proof_request_v2
+  connect_norito_validation_fee_current_policy_proof_verify_v2
   connect_norito_retail_fee_intent_hash_v1
   connect_norito_retail_fee_assessment_marker_v1
   connect_norito_retail_fee_assessment_decode_v1
@@ -509,6 +509,27 @@ REQUIRED_PROTOCOL_C_SYMBOLS=(
   connect_norito_kagemusha_wallet_account_display_v1
   connect_norito_kagemusha_wallet_enrollment_v1
   connect_norito_kagemusha_wallet_enrollment_refusal_v1
+  connect_norito_acceleration_config_get_v1
+  connect_norito_acceleration_config_set_v1
+  connect_norito_acceleration_state_get_v1
+  connect_norito_account_address_parse
+  connect_norito_account_address_render
+  connect_norito_admit_fi_assertion_original_v1
+  connect_norito_advance_fi_checkpoint_v1
+  connect_norito_committed_transaction_candidate_block_hash_v1
+  connect_norito_committed_transaction_query_finalize_v1
+  connect_norito_committed_transaction_query_payload_hash_v1
+  connect_norito_decode_signed_transaction_json
+  connect_norito_encode_governance_cast_zk_ballot_signed_transaction
+  connect_norito_encode_governance_cast_zk_ballot_signed_transaction_alg
+  connect_norito_encode_transfer_instruction_frame_v1
+  connect_norito_verify_committed_transaction_inclusion_v1
+  connect_norito_verify_exact_successful_committed_transaction_v1
+  connect_norito_verify_fi_checkpoint_selection_v1
+  connect_norito_verify_fi_context_assertion_v1
+  connect_norito_verify_fi_context_continuation_v1
+  connect_norito_canonical_request_witness_prepare_v1
+  connect_norito_canonical_request_witness_finalize_v1
 )
 REQUIRED_WALLET_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_revision
@@ -563,6 +584,18 @@ REQUIRED_PRIVACY_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_privacy_PrivacyNativeBridge_nativeValidateExact12FixtureBundle
 )
 # Retired with the Google first-device sign-up key at bridge ABI 29.
+REQUIRED_FEE_JNI_SYMBOLS=(
+  Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeEncodeCurrentPolicyProofRequestV2
+  Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeVerifyCurrentPolicyProofV2
+)
+REQUIRED_CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS=(
+  Java_org_hyperledger_iroha_sdk_crypto_NativeSignerBridge_nativePrepareCanonicalRequestWitnessV1
+  Java_org_hyperledger_iroha_sdk_crypto_NativeSignerBridge_nativeFinalizeCanonicalRequestWitnessV1
+)
+RETIRED_FEE_JNI_SYMBOLS=(
+  Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeEncodeCurrentPolicyProofRequestV1
+  Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_nativeVerifyCurrentPolicyProofV1
+)
 RETIRED_AUTH_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_governance_ParliamentTimedOvnNativeEndpointV1_nativeBridgeAbiVersion
   Java_org_hyperledger_iroha_sdk_governance_ParliamentTimedOvnNativeEndpointV1_nativeVerifyCastingProofV1
@@ -578,6 +611,8 @@ RETIRED_AUDITOR_CAPSULE_VERIFY_PARTS=(
   v1
 )
 RETIRED_PROTOCOL_C_SYMBOLS=(
+  connect_norito_validation_fee_current_policy_proof_request_v1
+  connect_norito_validation_fee_current_policy_proof_verify_v1
   connect_norito_parliament_timed_ovn_verify_casting_proof_page_v1
   connect_norito_parliament_timed_ovn_verify_casting_proof_v1
   connect_norito_parliament_timed_ovn_registration_from_proof_v1
@@ -612,9 +647,14 @@ check_binary_symbols() {
   [[ -n "$symbols" ]] || { fail "$label has no inspectable exported symbols"; return; }
   local symbol
   if [[ "$nm_mode" == "elf" ]]; then
-    for symbol in "${REQUIRED_WALLET_JNI_SYMBOLS[@]}" "${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[@]}" "${REQUIRED_PRIVACY_JNI_SYMBOLS[@]}"; do
+    for symbol in "${REQUIRED_WALLET_JNI_SYMBOLS[@]}" "${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[@]}" "${REQUIRED_PRIVACY_JNI_SYMBOLS[@]}" "${REQUIRED_FEE_JNI_SYMBOLS[@]}" "${REQUIRED_CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS[@]}"; do
       if ! grep -Fxq "$symbol" <<<"$symbols"; then
         fail "$label is missing $symbol"
+      fi
+    done
+    for symbol in "${RETIRED_FEE_JNI_SYMBOLS[@]}"; do
+      if grep -Fxq "$symbol" <<<"$symbols"; then
+        fail "$label exposes retired fee proof JNI symbol $symbol"
       fi
     done
     for symbol in "${RETIRED_AUTH_JNI_SYMBOLS[@]}"; do

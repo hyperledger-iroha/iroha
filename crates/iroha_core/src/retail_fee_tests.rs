@@ -97,7 +97,7 @@ pub fn fixture_block(
         },
     );
 }
-fn install_retail_policy_fixture(
+pub(crate) fn install_retail_policy_fixture(
     stx: &mut StateTransaction<'_, '_>,
     deployer: &AccountId,
     code: &[u8],

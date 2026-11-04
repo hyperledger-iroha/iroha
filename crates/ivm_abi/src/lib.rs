@@ -15,6 +15,8 @@ pub mod entrypoint;
 pub mod error;
 pub mod error_types;
 pub mod host_payload;
+mod host_profile;
+pub use host_profile::HostProfileV1;
 pub mod instruction;
 pub mod json;
 pub mod list;

@@ -80,6 +80,7 @@ fn the_baseline_is_closed_and_binds_every_built_in_instruction() {
         .additions
         .iter()
         .flat_map(|addition| addition.interfaces.keys().copied())
+        .chain(catalog.institutional_payment.interfaces.keys().copied())
         .collect();
     let wire_ids: BTreeSet<&str> = iroha_data_model::isi::registry::built_in_instruction_schemas()
         .map(|instruction| instruction.wire_id)
@@ -139,6 +140,7 @@ fn every_canonical_world_field_is_founded_or_added_storage() {
         .additions
         .iter()
         .flat_map(|addition| addition.storage.values())
+        .chain(catalog.institutional_payment.storage.values())
         .collect();
     for (field, storage) in &catalog.world_storage {
         if added.contains(storage) {
@@ -234,6 +236,14 @@ mod addition_tests {
         for addition in &catalog.additions {
             expected.extend(addition.definitions());
         }
+        expected.extend(catalog.institutional_payment.storage.values().copied());
+        expected.extend(catalog.institutional_payment.interfaces.values().copied());
+        expected.insert(
+            iroha_data_model::institutional_fee::protocol_descriptor_v1()
+                .unwrap()
+                .id()
+                .unwrap(),
+        );
         assert_eq!(
             catalog.definitions.keys().copied().collect::<BTreeSet<_>>(),
             expected,
@@ -251,6 +261,7 @@ mod addition_tests {
             .additions
             .iter()
             .flat_map(|addition| addition.interfaces.keys().copied())
+            .chain(catalog.institutional_payment.interfaces.keys().copied())
             .collect();
         let registry = iroha_data_model::isi::registry::default();
         for instruction in iroha_data_model::isi::registry::built_in_instruction_schemas() {

@@ -3455,7 +3455,7 @@ impl StateBlock<'_> {
             debug!("Data triggers executed successfully");
             trigger_sequence
         };
-        crate::retail_fee::finalize(state_transaction)?;
+        crate::institutional_fee::service_finalize(state_transaction)?;
         if genesis.is_none() {
             // All instructions and callbacks have completed in this disposable overlay.
             // Authenticated genesis is checked once after its complete signed batch.

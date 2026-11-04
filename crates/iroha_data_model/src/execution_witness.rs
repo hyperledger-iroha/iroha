@@ -46,6 +46,12 @@ pub enum ExecutionWitnessKeyTagV1 {
     FeeRecord = 0xDB,
     /// Bounded historical staking exposure under original certified block custody.
     RewardExposureArchive = 0xDC,
+    /// Selected institutional runtime and immutable selector, under its new fee service only.
+    InstitutionalRuntimeSelection = 0xDD,
+    /// Selected institutional complete accounting snapshot, including authenticated zero.
+    InstitutionalAccounting = 0xDE,
+    /// Exact institutional receipt plus retained proposal/spec original.
+    InstitutionalAccountingRecord = 0xDF,
 }
 
 const fn tagged_fixed_key<const N: usize>(
@@ -88,6 +94,21 @@ pub const FEE_EVIDENCE_RECORD_TAG_V1: u8 = ExecutionWitnessKeyTagV1::FeeRecord a
 pub const REWARD_EXPOSURE_ARCHIVE_TAG_V1: u8 =
     ExecutionWitnessKeyTagV1::RewardExposureArchive as u8;
 
+/// Public bounded runtime proof; the frozen baseline never emits this synthetic write.
+pub const INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1: &[u8] = &tagged_fixed_key(
+    ExecutionWitnessKeyTagV1::InstitutionalRuntimeSelection,
+    *b"\0iroha:runtime:institutional-fee-selection:v1",
+);
+
+/// New selected-service-only accounting snapshot; baseline publishes no value.
+pub const INSTITUTIONAL_ACCOUNTING_WITNESS_KEY_V1: &[u8] = &tagged_fixed_key(
+    ExecutionWitnessKeyTagV1::InstitutionalAccounting,
+    *b"\0iroha:institutional-fee:accounting:v1",
+);
+/// New selected-service-only original receipt family, disjoint from frozen retail records.
+pub const INSTITUTIONAL_ACCOUNTING_RECORD_TAG_V1: u8 =
+    ExecutionWitnessKeyTagV1::InstitutionalAccountingRecord as u8;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +135,9 @@ mod tests {
             FeeSnapshot,
             FeeRecord,
             RewardExposureArchive,
+            InstitutionalRuntimeSelection,
+            InstitutionalAccounting,
+            InstitutionalAccountingRecord,
         ];
         let distinct = tags
             .into_iter()
@@ -137,17 +161,29 @@ mod tests {
             PARLIAMENT_TIMED_OVN_CASTING_WITNESS_KEY_V1,
             FASTPQ_ORDINARY_SOURCE_STATEMENTS_WITNESS_KEY_V1,
             FEE_EVIDENCE_WITNESS_KEY_V1,
+            INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1,
+            INSTITUTIONAL_ACCOUNTING_WITNESS_KEY_V1,
         ]
         .map(|key| key[0])
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(
             fixed.len(),
-            4,
+            6,
             "fixed-key prefix selectors must be disjoint"
         );
         assert!(!fixed.contains(&FEE_EVIDENCE_RECORD_TAG_V1));
         assert!(!fixed.contains(&REWARD_EXPOSURE_ARCHIVE_TAG_V1));
         assert_eq!(REWARD_EXPOSURE_ARCHIVE_TAG_V1, 0xDC);
+        assert!(!fixed.contains(&INSTITUTIONAL_ACCOUNTING_RECORD_TAG_V1));
+        assert_eq!(INSTITUTIONAL_ACCOUNTING_RECORD_TAG_V1, 0xDF);
+        assert_eq!(
+            INSTITUTIONAL_ACCOUNTING_WITNESS_KEY_V1,
+            b"\xdeiroha:institutional-fee:accounting:v1"
+        );
+        assert_eq!(
+            INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1,
+            b"\xddiroha:runtime:institutional-fee-selection:v1"
+        );
     }
 }

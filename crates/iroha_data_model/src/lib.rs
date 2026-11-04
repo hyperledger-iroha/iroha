@@ -122,6 +122,12 @@ pub mod bond;
 /// Canonical committed ordinary signing and controller algorithm policy.
 pub mod crypto_admission_policy;
 pub mod fee_evidence;
+/// Separately selected exact institutional payment consent and receipt types.
+pub mod institutional_fee;
+/// Separately versioned institutional accounting corpus and window evidence.
+pub mod institutional_fee_evidence;
+/// Certified bounded projection for the selected institutional fee service.
+pub mod institutional_fee_projection;
 mod json_object_key;
 /// Jurisdiction Data Guardian attestations and committee types.
 pub mod jurisdiction;

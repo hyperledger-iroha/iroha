@@ -27,6 +27,8 @@ pub mod game_partition;
 /// Authorization, signature and error-mapping helpers shared by ISI modules.
 pub(crate) mod helpers;
 pub mod identifier;
+/// Native exact institutional consent instructions.
+pub mod institutional_fee;
 /// KAGEMUSHA wallet ledger execution.
 pub mod kagemusha_wallet;
 pub mod kaigi;
@@ -402,6 +404,9 @@ define_instruction_handlers! {
 
     dispatch_instruction::<iroha_data_model::isi::retail_daily_limit::BindRetailIdentityV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::retail_daily_limit::RetailMonetaryMovementV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::institutional_fee::ProposeInstitutionalPaymentV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::institutional_fee::ApproveInstitutionalPaymentV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::institutional_fee::CancelInstitutionalPaymentV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // Native AMX two-phase commit retains exact signed-root transitions and monetary custody.
     dispatch_instruction::<iroha_data_model::isi::game_partition::InstallGamePartitionV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::game_partition::RegisterGamePartitionPeerV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],

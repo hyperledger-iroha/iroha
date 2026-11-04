@@ -5821,3 +5821,12 @@ export function buildRepoReverseInstruction(options) {
 }
 
 export { normalizeAccountId, normalizeAssetId, normalizeAssetHoldingId, normalizeRwaId };
+
+export {
+  INSTITUTIONAL_PAYMENT_INSTRUCTION_NAMES_V1,
+  INSTITUTIONAL_PAYMENT_INSTRUCTION_WIRE_IDS_V1,
+  buildInstitutionalPaymentInstructionV1,
+  buildProposeInstitutionalPaymentV1InstructionJson,
+  buildApproveInstitutionalPaymentV1InstructionJson,
+  buildCancelInstitutionalPaymentV1InstructionJson,
+} from "./institutionalPayment.js";

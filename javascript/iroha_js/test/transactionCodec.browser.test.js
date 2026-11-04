@@ -632,7 +632,7 @@ test("browser payload binds canonical authority and sponsor fee payment intents"
     sampleInput({
       feePayment: {
         payer: "sponsor",
-        programId: `${AUTHORITY}/retail/transfers`,
+        programId: `${AUTHORITY}/retail_transfers`,
         programRevision: 3,
         chargeLimits,
         gasLimit: 50_000,
@@ -679,6 +679,24 @@ test("browser payload binds canonical authority and sponsor fee payment intents"
       ),
     "invalid_fee_payment",
   );
+});
+
+test("browser sponsor literal rejects additional program separators", () => {
+  // FeeSponsorProgramId::from_str requires exactly sponsor/program. A slash
+  // remains legal in a generic native Name; do not broaden this to all names.
+  for (const programId of [
+    `${AUTHORITY}/retail/transfers`,
+    `${AUTHORITY}//default`,
+    `${AUTHORITY}/default/`,
+    `${AUTHORITY}/default//nested`,
+  ]) {
+    expectCodecError(
+      () => buildBrowserTransferPayload(sampleInput({
+        feePayment: { payer: "sponsor", programId, programRevision: 3, chargeLimits: [] },
+      })),
+      "invalid_fee_payment",
+    );
+  }
 });
 
 test("browser builder rejects ambiguous, non-canonical, and hostile inputs", () => {

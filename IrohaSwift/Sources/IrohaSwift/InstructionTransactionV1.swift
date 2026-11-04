@@ -25,18 +25,23 @@ public enum InstructionTransactionV1 {
     /// The 32-byte Iroha prehash the account key signs.
     public static func signingMessage(payload: Data) -> Data { IrohaHash.hash(payload) }
 
-    /// Assemble the versioned signed wire. An Ed25519 public key, when supplied, must verify
-    /// the detached signature over this exact payload.
+    /// Assemble the versioned signed wire after verifying the exact payload signature
+    /// against its Native-admitted direct or one-member wallet controller. An optional
+    /// caller public key must equal that actual signer.
     public static func envelope(payload: Data, signature: Data, ed25519PublicKey: Data? = nil) throws
         -> SignedTransactionEnvelope {
         guard !payload.isEmpty, signature.count == 64 else { throw ExecutableBatchInputError.invalidInstructionFrame }
-        if let ed25519PublicKey {
-            guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
-                  key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
-                throw SigningKeyError.publicKeyUnavailable
-            }
-        }
-        return SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
+        let actualSigner = try ToriiCanonicalTransactionDraft.admittedEd25519Signer(
+            transactionPayload: payload, context: "instruction transaction")
+        guard ed25519PublicKey == nil || ed25519PublicKey == actualSigner else { throw OneMemberWalletTransactionErrorV1.signerMismatch }
+        // The maintained SDK parses the actual payload's Native-admitted
+        // controller, verifies the exact prehash and encodes its typed bundle.
+        // No guessed authority, arbitrary policy or unverified-signature path.
+        let finalized = try ToriiCanonicalTransactionDraft.finalize(transactionPayload: payload,
+            publicKey: actualSigner, signature: signature)
+        return SignedTransactionEnvelope(norito: finalized.signedTransaction,
+            signedTransaction: Data(finalized.signedTransaction.dropFirst()), payload: nil,
+            transactionHash: finalized.finalization.transactionHash)
     }
 
     /// The Native ABI-bound decoder's JSON form of the envelope's unsigned payload, in the

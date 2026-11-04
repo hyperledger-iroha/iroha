@@ -130,6 +130,8 @@ export const REQUIRED_NATIVE_EXPORTS = Object.freeze([
   "accountAddressRender",
   "blockProofsVerifyAuthenticatedV1",
   "connectNoritoBridgeAbiVersion",
+  "validationFeeCurrentPolicyProofRequestV2",
+  "validationFeeVerifyCurrentPolicyProofV2",
   "noritoEncodeInstruction",
   "noritoEncodeInstructionBoxArchive",
   "noritoDecodeInstructionBoxArchive",
@@ -150,7 +152,7 @@ export const REQUIRED_NATIVE_EXPORTS = Object.freeze([
   "securePrivateFileRead",
   "securePrivateFileWriteAtomic",
 ]);
-export const REQUIRED_NATIVE_BRIDGE_ABI_VERSION = 33;
+export const REQUIRED_NATIVE_BRIDGE_ABI_VERSION = 34;
 export const REQUIRED_NATIVE_EXPORT_RESULTS = Object.freeze({
   connectNoritoBridgeAbiVersion: REQUIRED_NATIVE_BRIDGE_ABI_VERSION,
   securePrivateFileAbiVersion: 1,

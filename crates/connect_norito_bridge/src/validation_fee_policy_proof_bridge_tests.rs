@@ -27,20 +27,20 @@ mod validation_fee_policy_proof_bridge_tests {
                 .unwrap();
             assert_eq!(decoded_checkpoint.height(), height);
             assert_eq!(decoded_checkpoint.encode_canonical().unwrap(), checkpoint);
-            let request = validation_fee_current_policy_proof_request_v1(checkpoint).unwrap();
-            let decoded: ValidationFeeCurrentPolicyProofRequestV1 =
+            let request = validation_fee_current_policy_proof_request_v2(checkpoint).unwrap();
+            let decoded: ValidationFeeCurrentPolicyProofRequestV2 =
                 decode_from_bytes(&request).unwrap();
             assert_eq!(
                 decoded,
-                ValidationFeeCurrentPolicyProofRequestV1 {
-                    version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+                ValidationFeeCurrentPolicyProofRequestV2 {
+                    version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
                     trusted_checkpoint_height: height,
                 }
             );
             let mut output = ptr::null_mut();
             let mut length = 0;
             let code = unsafe {
-                connect_norito_validation_fee_current_policy_proof_request_v1(
+                connect_norito_validation_fee_current_policy_proof_request_v2(
                     checkpoint.as_ptr(),
                     checkpoint.len() as c_ulong,
                     &mut output,
@@ -55,7 +55,7 @@ mod validation_fee_policy_proof_bridge_tests {
             connect_norito_free(output);
             let mut suffix = checkpoint.to_vec();
             suffix.push(0);
-            assert!(validation_fee_current_policy_proof_request_v1(&suffix).is_err());
+            assert!(validation_fee_current_policy_proof_request_v2(&suffix).is_err());
         }
         for malformed in [
             &[][..],
@@ -64,7 +64,7 @@ mod validation_fee_policy_proof_bridge_tests {
             &[2; 32],
             &native_checkpoint(1)[..32],
         ] {
-            assert!(validation_fee_current_policy_proof_request_v1(malformed).is_err());
+            assert!(validation_fee_current_policy_proof_request_v2(malformed).is_err());
         }
     }
     #[test]
@@ -77,7 +77,7 @@ mod validation_fee_policy_proof_bridge_tests {
         for archive in [&[][..], b"not norito"] {
             for trust in [native_checkpoint(1), &[5; 32][..]] {
                 assert!(
-                    validation_fee_current_policy_proof_verify_v1(
+                    validation_fee_current_policy_proof_verify_v2(
                         archive,
                         checkpoint.network_id(),
                         [3; 32],
@@ -108,7 +108,7 @@ mod validation_fee_policy_proof_bridge_tests {
             let mut output = ptr::dangling_mut();
             let mut output_len = 99;
             let code = unsafe {
-                connect_norito_validation_fee_current_policy_proof_request_v1(
+                connect_norito_validation_fee_current_policy_proof_request_v2(
                     input,
                     length,
                     &mut output,
@@ -124,7 +124,7 @@ mod validation_fee_policy_proof_bridge_tests {
         let mut promoted = ptr::dangling_mut();
         let mut promoted_len = 99;
         let code = unsafe {
-            connect_norito_validation_fee_current_policy_proof_verify_v1(
+            connect_norito_validation_fee_current_policy_proof_verify_v2(
                 b"not norito".as_ptr(),
                 10,
                 network.as_bytes().as_ptr(),

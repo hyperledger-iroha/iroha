@@ -156,7 +156,7 @@ fn missing_genesis_authority_is_created_by_its_original_signed_registration() {
         &chain_id,
         &key,
         &validators,
-        Vec::new(),
+        (Vec::new(), Vec::new()),
         vec![authored_staking_fixture_parameter()],
         (
             SumeragiConsensusMode::Permissioned,

@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define CONNECT_NORITO_BRIDGE_ABI_VERSION 33
+#define CONNECT_NORITO_BRIDGE_ABI_VERSION 34
 
 #define CONNECT_NORITO_ERR_ACCOUNT_ADDRESS -200
 #define CONNECT_NORITO_ERR_UNSUPPORTED_ALGORITHM -21
@@ -286,11 +286,15 @@ int32_t connect_norito_committed_transaction_query_finalize_v1(
 
 // ---------------- Detached transaction verification ----------------
 
-// Accepts only exact canonical versioned SignedTransaction bytes with a
-// single-key Ed25519 authority, one primary signature slot, no nonce, no proof
-// attachments, no multisig bundle, and exactly one supported executable:
-// ContractCall or one numeric asset Transfer instruction. Returns compact,
-// key-sorted JSON using schema iroha.detached_transaction_scaffold.v1.
+// Accepts exact canonical versioned SignedTransaction scaffold bytes with one
+// primary Ed25519 slot, no nonce/proof attachments and only the existing typed
+// executable/instruction families. Existing cardinality restrictions are retained.
+// Returns compact key-sorted iroha.detached_transaction_scaffold.v1 JSON.
+// Inspection does not verify signature, permission, ledger or fee admission.
+// Direct Ed25519 or exact V1 one-member Ed25519 wallet controllers only.
+// A wallet without a bundle is an unsigned scaffold, not an admitted transaction.
+// Any present wallet bundle must contain only the actual sole policy key and
+// the identical primary signature. Other controller policies remain refused.
 int32_t connect_norito_detached_transaction_scaffold_inspect_v1(
     const uint8_t* tx,
     unsigned long tx_len,
@@ -302,6 +306,9 @@ int32_t connect_norito_detached_transaction_scaffold_inspect_v1(
 // the payload signing hash, and returns canonical versioned signed transaction
 // bytes plus iroha.detached_transaction_finalization.v1 JSON. All outputs are
 // cleared on failure and must be released with connect_norito_free on success.
+// Wallet finalization constructs the required native single-member bundle with
+// the SAME supplied signature as primary, then runs verify_signature. The exact
+// payload, controller, executable, metadata, fee intent and deadline are retained.
 int32_t connect_norito_detached_transaction_scaffold_finalize_ed25519_v1(
     const uint8_t* tx,
     unsigned long tx_len,
@@ -351,17 +358,17 @@ int32_t connect_norito_canonical_json_blake3_v1(
 
 // Encodes POST /v1/validation-fee/policy/current/proof from one independently
 // selected complete canonical native checkpoint. Its height is derived locally.
-int32_t connect_norito_validation_fee_current_policy_proof_request_v1(
+int32_t connect_norito_validation_fee_current_policy_proof_request_v2(
     const uint8_t* trusted_checkpoint,
     unsigned long trusted_checkpoint_len,
     uint8_t** out_request,
     unsigned long* out_request_len);
 
 // Verifies native finality, ordinary writes, registry and immutable network/policy
-// bindings. Returns projection JSON and the promoted canonical native checkpoint.
+// bindings. Returns verified-page JSON (object/null projection) and the promoted checkpoint.
 // Persist the pair atomically before paging. Outputs must be distinct, are both
 // cleared on failure, and each must be freed with connect_norito_free on success.
-int32_t connect_norito_validation_fee_current_policy_proof_verify_v1(
+int32_t connect_norito_validation_fee_current_policy_proof_verify_v2(
     const uint8_t* proof_norito,
     unsigned long proof_norito_len,
     const uint8_t* network_id,
@@ -370,8 +377,8 @@ int32_t connect_norito_validation_fee_current_policy_proof_verify_v1(
     unsigned long policy_chain_genesis_hash_len,
     const uint8_t* trusted_checkpoint,
     unsigned long trusted_checkpoint_len,
-    uint8_t** out_projection_json,
-    unsigned long* out_projection_json_len,
+    uint8_t** out_page_json,
+    unsigned long* out_page_json_len,
     uint8_t** out_promoted_checkpoint,
     unsigned long* out_promoted_checkpoint_len);
 
@@ -486,6 +493,40 @@ int32_t connect_norito_account_address_render(
     unsigned long* out_i105_len,
     uint8_t** out_error_json_ptr,
     unsigned long* out_error_json_len);
+
+// ---------------- One-member canonical HTTP request witnesses ----------------
+// subject is the canonical native AccountAddress byte payload. The SDK separately
+// binds its text prefix and configured network; Native requires exact V1
+// threshold-1 / total-weight-1 / one Ed25519 member of weight 1.
+// message is the SDK's existing network-bound canonical HTTP message WITHOUT
+// timestamp/nonce suffix. Torii independently reconstructs and admits the actual
+// HTTP target/body, configured network, freshness, replay and permissions.
+// prepare returns the existing shared Native witness signing frame; sign it with
+// the app-owned key, then call finalize with identical immutable arguments.
+// finalize verifies the signature and emits canonical CanonicalRequestWitnessV1
+// bytes; send only X-Iroha-Account + Base64 X-Iroha-Witness, without
+// X-Iroha-Signature, X-Iroha-Timestamp-Ms or X-Iroha-Nonce headers.
+// No private key crosses either API. Inputs remain immutable for each call.
+// Bounds: subject 1..36864; message at most 263168 bytes with network-domain prefix;
+// nonce 1..256 ASCII 0x21..0x7e; signature exactly 64 bytes. The concrete lower
+// message bound also includes the fixed network-domain length and native Hash.
+// Return 0 success, 1 invalid/unsupported, -1 null, -2 nonce UTF-8, -3 panic,
+// or the existing bridge allocator error. All outputs are cleared on failure.
+// Output slots must be writable, distinct and nonaliasing. Free output with
+// connect_norito_free. These codecs grant no HTTP or account admission authority.
+int32_t connect_norito_canonical_request_witness_prepare_v1(
+    const uint8_t* subject, unsigned long subject_len,
+    const uint8_t* message, unsigned long message_len,
+    uint64_t timestamp_ms,
+    const uint8_t* nonce_utf8, unsigned long nonce_len,
+    uint8_t** out_ptr, unsigned long* out_len);
+int32_t connect_norito_canonical_request_witness_finalize_v1(
+    const uint8_t* subject, unsigned long subject_len,
+    const uint8_t* message, unsigned long message_len,
+    uint64_t timestamp_ms,
+    const uint8_t* nonce_utf8, unsigned long nonce_len,
+    const uint8_t* signature, unsigned long signature_len,
+    uint8_t** out_ptr, unsigned long* out_len);
 
 // ---------------- Ciphertext frame ----------------
 int32_t connect_norito_encode_ciphertext_frame(

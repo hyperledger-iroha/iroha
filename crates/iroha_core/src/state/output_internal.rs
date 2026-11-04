@@ -297,8 +297,9 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             }
         };
         // Native fee settlement shares the internal invocation's disposable overlay.
-        execution = execution
-            .and_then(|()| crate::retail_fee::finalize(tx).map_err(|reason| (reason, None)));
+        execution = execution.and_then(|()| {
+            crate::institutional_fee::service_finalize(tx).map_err(|reason| (reason, None))
+        });
         if height != 1 {
             // Genesis callbacks belong to the authenticated complete genesis result.
             // Every later invocation must be coherent before publishing its overlay.

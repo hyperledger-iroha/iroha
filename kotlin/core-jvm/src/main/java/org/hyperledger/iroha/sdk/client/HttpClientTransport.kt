@@ -3113,6 +3113,7 @@ class HttpClientTransport private constructor(
         private const val COLLECTION_RESPONSE_MAX_BYTES = 32L * 1024 * 1024
         private val CANONICAL_AUTH_HEADERS = setOf(
             CanonicalRequestSigner.HEADER_ACCOUNT,
+            CanonicalRequestSigner.HEADER_WITNESS,
             CanonicalRequestSigner.HEADER_SIGNATURE,
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS,
             CanonicalRequestSigner.HEADER_NONCE,

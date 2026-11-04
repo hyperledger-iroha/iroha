@@ -81,10 +81,12 @@ export {
   VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
   VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION,
   VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA,
-  encodeValidationFeeCurrentPolicyProofRequestV1,
+  VALIDATION_FEE_VERIFIED_PAGE_SCHEMA,
+  VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES,
+  encodeValidationFeeCurrentPolicyProofRequestV2,
   normalizeValidationFeeCheckpointV1,
   normalizeValidationFeeLedgerBindingV1,
-  verifyValidationFeeCurrentPolicyProofV1,
+  verifyValidationFeeCurrentPolicyProofV2,
 } from "./validationFeeConsensus.js";
 export {
   computeValidationFeePayoutLifecycleProposalFingerprintV1,
@@ -696,3 +698,12 @@ export { requestNativeMultisigViaTransport, inspectNativeMultisigPrepareViaTrans
 export { deriveMultisigProposalId } from "./multisigOccurrence.js";
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacyX509Transaction.js";
+
+export {
+  INSTITUTIONAL_PAYMENT_INSTRUCTION_NAMES_V1,
+  INSTITUTIONAL_PAYMENT_INSTRUCTION_WIRE_IDS_V1,
+  buildInstitutionalPaymentInstructionV1,
+  buildProposeInstitutionalPaymentV1InstructionJson,
+  buildApproveInstitutionalPaymentV1InstructionJson,
+  buildCancelInstitutionalPaymentV1InstructionJson,
+} from "./institutionalPayment.js";

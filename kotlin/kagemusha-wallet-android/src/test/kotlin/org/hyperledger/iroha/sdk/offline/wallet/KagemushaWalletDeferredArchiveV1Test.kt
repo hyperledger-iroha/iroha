@@ -3,7 +3,7 @@ package org.hyperledger.iroha.sdk.offline.wallet
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
-/** Strict local ABI33 envelope checks; no fixture grants Native maintenance authority. */
+/** Strict local ABI34 envelope checks; no fixture grants Native maintenance authority. */
 class KagemushaWalletDeferredArchiveV1Test {
     private fun reply(kind: Int, low: Long = 0, high: Long = 0, detail: Int = 0,
         bytes: ByteArray = byteArrayOf(), reason: Int = -1, platform: Int = 0) =

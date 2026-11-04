@@ -198,6 +198,13 @@ impl<'borrow, 'block, 'state> WsvLedger<'borrow, 'block, 'state> {
         )?])
     }
     pub(crate) fn retain_credential(&mut self, value: &CredentialRecord) -> Result<()> {
+        let rows = self.credential_rows(value)?;
+        self.insert_immutable(rows)
+    }
+    fn credential_rows(
+        &self,
+        value: &CredentialRecord,
+    ) -> Result<Vec<(KagemushaWalletLedgerKeyV1, Vec<u8>)>> {
         let body = &value.credential.body;
         let registration = self.registration(&body.scheme_id, &body.asset_digest)?;
         value.certificates.verify(&registration.scheme)?;
@@ -206,6 +213,54 @@ impl<'borrow, 'block, 'state> WsvLedger<'borrow, 'block, 'state> {
             KagemushaWalletSignerRoleV1::Enrollment,
         )?;
         value.credential.verify(&registration.scheme, issuer)?;
+        let observed = account_binding::Binding::from_credential(&value.credential)?;
+        let binding: account_binding::Binding =
+            match self.read::<account_binding::Binding>(&observed.key())? {
+                Some(prior) => {
+                    prior.matches_credential(&value.credential)?;
+                    prior.require_sources(|key| {
+                        self.state
+                            .world
+                            .kagemusha_wallet_ledger
+                            .get(key)
+                            .map(Vec::as_slice)
+                    })?;
+                    prior
+                }
+                None => {
+                    // Do not silently reconstruct missing authoritative history. Old populated
+                    // snapshots require authenticated replay under the new execution definition.
+                    let wallet: Option<WalletRecord> = self.read(&storage::key(
+                        storage::WALLET,
+                        body.scheme_id,
+                        body.wallet_id,
+                    ))?;
+                    if let Some(wallet) = &wallet {
+                        observed.require_asset(wallet.asset)?;
+                    }
+                    if wallet.is_some_and(|row| row.phase != Phase::Abandoned)
+                        || self
+                            .state
+                            .world
+                            .kagemusha_wallet_ledger
+                            .get(&storage::key(
+                                storage::CREDENTIAL,
+                                body.scheme_id,
+                                value.credential.credential_digest(),
+                            ))
+                            .is_some()
+                        || self
+                            .state
+                            .world
+                            .kagemusha_wallet_ledger
+                            .get(&observed.reference_key())
+                            .is_some()
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    observed
+                }
+            };
         let mut rows = vec![Self::row(
             storage::key(
                 storage::CREDENTIAL,
@@ -214,6 +269,8 @@ impl<'borrow, 'block, 'state> WsvLedger<'borrow, 'block, 'state> {
             ),
             value,
         )?];
+        rows.push(Self::row(binding.key(), &binding)?);
+        rows.push(Self::row(binding.reference_key(), &binding)?);
         for certificate in &value.certificates.certificates {
             rows.push(Self::row(
                 storage::key(
@@ -224,7 +281,25 @@ impl<'borrow, 'block, 'state> WsvLedger<'borrow, 'block, 'state> {
                 certificate,
             )?);
         }
-        self.insert_immutable(rows)
+        // Keep the first credential original in either arrival order. A later
+        // valid request or claim can transport additional historical certificates;
+        // those are verified above and retained independently below.
+        for (key, bytes) in &mut rows {
+            if let Some(prior) = self.state.world.kagemusha_wallet_ledger.get(key) {
+                validate_row(key, prior)?;
+                if key.components().0 == storage::CREDENTIAL {
+                    let original: CredentialRecord =
+                        storage::decode(prior, storage::CREDENTIAL_CAP)?;
+                    if original.credential != value.credential {
+                        return Err(Error::Conflict);
+                    }
+                    *bytes = prior.clone();
+                } else if prior != bytes {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+        Ok(rows)
     }
     pub(crate) fn retain_request(&mut self, request: KagemushaWalletRequestV1) -> Result<()> {
         let scheme = request.body.scheme_id;
@@ -247,24 +322,7 @@ impl<'borrow, 'block, 'state> WsvLedger<'borrow, 'block, 'state> {
             credential: request.receiver_credential,
             certificates: request.certificates.clone(),
         };
-        rows.push(Self::row(
-            storage::key(
-                storage::CREDENTIAL,
-                scheme,
-                credential.credential.credential_digest(),
-            ),
-            &credential,
-        )?);
-        for certificate in &request.certificates.certificates {
-            rows.push(Self::row(
-                storage::key(
-                    storage::CERTIFICATE,
-                    scheme,
-                    certificate.certificate_digest(),
-                ),
-                certificate,
-            )?);
-        }
+        rows.extend(self.credential_rows(&credential)?);
         self.insert_immutable(rows)
     }
     fn require_asset(&self, registration: &Registration) -> Result<()> {
@@ -370,7 +428,11 @@ impl Transaction for WsvLedger<'_, '_, '_> {
         Ok(registration)
     }
     fn wallet(&self, scheme: &Digest, wallet: &Digest) -> Result<Option<WalletRecord>> {
-        self.read(&storage::key(storage::WALLET, *scheme, *wallet))
+        let record = self.read(&storage::key(storage::WALLET, *scheme, *wallet))?;
+        if let Some(record) = &record {
+            account_binding::require_wallet_binding(&*self.state.world, *scheme, *wallet, record)?;
+        }
+        Ok(record)
     }
     fn issuance(
         &self,
@@ -427,6 +489,14 @@ impl Transaction for WsvLedger<'_, '_, '_> {
         let registration = self.registration(&batch.scheme, &batch.asset)?;
         let mut rows = Vec::with_capacity(3);
         let mut load_event = None;
+        if let Some(credential) = batch.credential {
+            if credential.credential.body.scheme_id != batch.scheme
+                || credential.credential.body.asset_digest != batch.asset
+            {
+                return Err(Error::Binding);
+            }
+            rows.extend(self.credential_rows(&credential)?);
+        }
         if let Some((wallet, record)) = batch.wallet {
             if record.asset != batch.asset {
                 return Err(Error::Binding);

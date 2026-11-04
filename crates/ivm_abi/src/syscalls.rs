@@ -3194,6 +3194,27 @@ pub fn compute_abi_hash(policy: crate::SyscallPolicy) -> [u8; 32] {
         Err(error) => invalid_abi_surface_hash(error),
     }
 }
+/// Hash one explicitly selected immutable host profile. Baseline descriptor bytes are frozen.
+pub(crate) fn host_profile_hash(profile: crate::HostProfileV1) -> [u8; 32] {
+    match profile {
+        crate::HostProfileV1::Baseline => return compute_abi_hash(crate::SyscallPolicy::AbiV1),
+        crate::HostProfileV1::ExecutionHeaderClock => {}
+    }
+    let descriptor = (|| {
+        let baseline = abi_surface_descriptor(crate::SyscallPolicy::AbiV1)?;
+        let mut encoder = AbiDescriptorEncoder::default();
+        encoder.text("domain", "iroha.ivm.immutable-host-profile.v1")?;
+        encoder.text("profile", "execution-header-clock-v1")?;
+        encoder.field("baseline_descriptor", baseline)?;
+        encoder.text("execution_clock_semantics",
+            "CURRENT_TIME_MS=unchanged-logical-execution-time;SYSVAR_BLOCK_TIME_MS=original-native-execution-header-time-bound-by-StateBlock-or-StateTransaction;header-is-certified-with-resulting-block-not-independent-wall-time;logical-clock-never-fills-header-clock;missing-header-context=PermissionDenied-before-result-publication;query-snapshot-without-active-header=missing-context;nested-calls-use-callee-admitted-profile-and-same-original-header;replay-retains-original-header;isolated-test-hosts-require-explicit-independent-header-fixture")?;
+        Ok::<_, AbiSurfaceError>(encoder.finish())
+    })();
+    match descriptor {
+        Ok(bytes) => *iroha_crypto::Hash::new(bytes).as_ref(),
+        Err(error) => invalid_abi_surface_hash(error),
+    }
+}
 #[cfg(test)]
 #[path = "syscalls/access_profile_tests.rs"]
 mod access_profile_tests;

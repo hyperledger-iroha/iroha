@@ -120,6 +120,12 @@ struct ToriiCanonicalTransactionDraft {
       )
     }
 
+    let payload = try parsePayload(transactionPayload, context: "detached transaction")
+    let wallet = try OneMemberWalletTransactionSignerV1.fromCompactAuthority(payload.authority)
+    let expectedSigner = try wallet?.signerPublicKey ?? decodeEd25519Authority(payload.authority, context: "detached transaction.authority")
+    guard expectedSigner == publicKey else { throw OneMemberWalletTransactionErrorV1.signerMismatch }
+    let bundle = try OneMemberWalletTransactionSignerV1.encodeOptionalBundle(wallet, primarySignature: signature)
+
     var signatureBytes = CompactNoritoWriter()
     signatureBytes.writeUInt64LE(UInt64(signature.count))
     signatureBytes.writeByteFields(signature)
@@ -128,7 +134,7 @@ struct ToriiCanonicalTransactionDraft {
     var signed = CompactNoritoWriter()
     signed.writeField(signatureSet.data)
     signed.writeField(transactionPayload)
-    signed.writeField(Data([0]))
+    signed.writeField(bundle)
     var versioned = Data([1])
     versioned.append(signed.data)
 
@@ -191,15 +197,15 @@ struct ToriiCanonicalTransactionDraft {
     var reader = CanonicalNoritoReader(data: Data(bytes.dropFirst()))
     let signatureWrapper = try reader.readCompactField()
     let transactionPayload = try reader.readCompactField()
-    let attachments = try reader.readCompactField()
+    let multisigSignatures = try reader.readCompactField()
     guard reader.remaining() == 0,
-      attachments == Data([0]),
+      !multisigSignatures.isEmpty,
       !signatureWrapper.isEmpty,
       !transactionPayload.isEmpty,
       transactionPayload.count <= maximumTransactionPayloadBytes
     else {
       throw ToriiClientError.invalidPayload(
-        "\(context) must contain exactly one signature, one payload, and no attachments."
+        "\(context) must contain exactly one primary signature, one payload, and one canonical optional multisig bundle."
       )
     }
     let signature = try decodeEd25519Signature(
@@ -211,10 +217,15 @@ struct ToriiCanonicalTransactionDraft {
 
       context: context
     )
-    let signerPublicKey = try decodeEd25519Authority(
-      payload.authority,
-      context: "\(context).authority"
-    )
+    let wallet = try OneMemberWalletTransactionSignerV1.fromCompactAuthority(payload.authority)
+    let signerPublicKey = try wallet?.signerPublicKey ?? decodeEd25519Authority(payload.authority, context: "\(context).authority")
+    // Native controller admission plus the exact same primary signature defines
+    // the only supported one-member bundle. Extra/mismatched/duplicate entries,
+    // a bundle for a direct signer, and a missing wallet bundle all refuse.
+    let expectedBundle = try OneMemberWalletTransactionSignerV1.encodeOptionalBundle(wallet, primarySignature: signature)
+    guard multisigSignatures == expectedBundle else {
+      throw ToriiClientError.invalidPayload("\(context) has a noncanonical or mismatched multisig bundle.")
+    }
     guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: signerPublicKey),
       key.isValidSignature(signature, for: IrohaHash.hash(transactionPayload))
     else {
@@ -226,7 +237,7 @@ struct ToriiCanonicalTransactionDraft {
     var canonicalSigned = CompactNoritoWriter()
     canonicalSigned.writeField(signatureWrapper)
     canonicalSigned.writeField(transactionPayload)
-    canonicalSigned.writeField(Data([0]))
+    canonicalSigned.writeField(expectedBundle)
     var canonicalWire = Data([1])
     canonicalWire.append(canonicalSigned.data)
     guard canonicalWire == bytes else {
@@ -426,6 +437,12 @@ struct ToriiCanonicalTransactionDraft {
       )
     }
     return signature
+  }
+
+  static func admittedEd25519Signer(transactionPayload: Data, context: String) throws -> Data {
+    let payload = try parsePayload(transactionPayload, context: context)
+    if let wallet = try OneMemberWalletTransactionSignerV1.fromCompactAuthority(payload.authority) { return wallet.signerPublicKey }
+    return try decodeEd25519Authority(payload.authority, context: context + ".authority")
   }
 
   static func decodeEd25519Authority(

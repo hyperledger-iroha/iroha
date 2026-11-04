@@ -526,7 +526,7 @@ pub(crate) fn enforce_validation_fee_admission(
     // Always validate the protected Parliament registry; the single release model collects
     // the reviewed native charge after actual successful payment execution.
     let _ = active_policy(state_transaction)?;
-    crate::retail_fee::admit(tx, state_transaction)?;
+    crate::institutional_fee::service_admit(tx, state_transaction)?;
     Ok(())
 }
 

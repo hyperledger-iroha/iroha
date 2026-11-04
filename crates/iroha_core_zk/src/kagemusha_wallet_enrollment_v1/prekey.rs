@@ -1,7 +1,6 @@
 //! Canonical pre-key dispatch DATA. Only native and issuer owners supply admission authority.
 
 use crate::kagemusha_wallet_advance_v1::LiveEnrollmentReadingV1;
-use iroha_crypto::Algorithm;
 use iroha_data_model::{account::AccountId, kagemusha::*};
 
 /// Complete dispatch bound, independent of the 10,034-byte monetary Payment limit.
@@ -101,10 +100,7 @@ impl PreKeyDispatchV1 {
         self.asset.validate().map_err(|_| "pre-key asset")?;
         if self.policy.scheme_id != self.scheme.scheme_id()
             || self.policy.asset_digest != self.asset.asset_digest()
-            || self
-                .account
-                .try_signatory()
-                .is_none_or(|key| key.algorithm() != Algorithm::Ed25519)
+            || super::account::account_signer(&self.account).is_none()
             || !matches!(
                 (self.platform, &self.policy.platform),
                 (

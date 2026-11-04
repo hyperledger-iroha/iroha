@@ -111,7 +111,7 @@ fn prepare() -> PreparedTestChainConfig {
         &chain_id,
         &genesis_key,
         &validators,
-        instructions,
+        (instructions, Vec::new()),
         parameters,
         (
             SumeragiConsensusMode::Permissioned,

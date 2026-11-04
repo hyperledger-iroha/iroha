@@ -515,9 +515,12 @@ fn authorize_and_prepare_raw_contract_dispatch<R: StateReadOnly>(
 }
 #[cfg(any(test, feature = "iroha-core-tests"))]
 fn validate_bound_contract_manifest(
+    state: &impl StateReadOnly,
     manifest: &ContractManifest,
     summary: &ProgramSummary,
 ) -> Result<(), OverlayBuildError> {
+    crate::runtime::host_profile::require_execution_profile(state, summary.abi_hash.into())
+        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
     crate::smartcontracts::ivm::validate_manifest_hashes(
         manifest,
         summary.code_hash,
@@ -828,6 +831,8 @@ pub(crate) fn validate_contract_binding<R: StateReadOnly>(
 ) -> Result<(), OverlayBuildError> {
     let code_hash = summary.code_hash;
     let abi_hash = summary.abi_hash;
+    crate::runtime::host_profile::require_execution_profile(state_ro, abi_hash.into())
+        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
     let runtime_identity = crate::executor::resolve_raw_contract_runtime_identity(
         state_ro.world(),
         code_hash,
@@ -2281,6 +2286,8 @@ fn validate_generic_program_context<R: StateReadOnly>(
     tx: &SignedTransaction,
     summary: &GenericProgramSummary,
 ) -> Result<(), OverlayBuildError> {
+    crate::runtime::host_profile::require_execution_profile(state_ro, summary.abi_hash.into())
+        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
     crate::smartcontracts::ivm::validate_generic_execution_context(
         state_ro.world(),
         tx.metadata(),
@@ -2484,7 +2491,7 @@ where
                 ));
             }
             enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
-            validate_bound_contract_manifest(manifest, &summary)?;
+            validate_bound_contract_manifest(state_ro, manifest, &summary)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, code_bytes.as_ref())?;
             let lifecycle_transition = crate::executor::validate_prepared_contract_lifecycle_call(
                 state_ro.world(),
@@ -2866,6 +2873,11 @@ pub fn build_overlay_for_transaction_with_accounts(
         Executable::Ivm(bytecode) => {
             let parsed = ivm::ProgramMetadata::parse(bytecode.as_ref())
                 .map_err(|_| OverlayBuildError::IvmHeaderParse)?;
+            if parsed.host_profile != ivm::HostProfileV1::Baseline {
+                return Err(OverlayBuildError::ContractCall(
+                    "state-free execution cannot establish governed host-profile activation".into(),
+                ));
+            }
             let meta = parsed.metadata;
             validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
@@ -3017,7 +3029,7 @@ where
                 ));
             }
             enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
-            validate_bound_contract_manifest(manifest, &summary)?;
+            validate_bound_contract_manifest(state_ro, manifest, &summary)?;
             let tx_gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, code_bytes.as_ref())?;
             let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
@@ -3508,7 +3520,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
             }
             enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             let tx_gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
-            validate_bound_contract_manifest(manifest, &summary)?;
+            validate_bound_contract_manifest(state_ro, manifest, &summary)?;
             let mut eff = meta.max_cycles.min(upper_bound_cap.get());
             if max_cycles_cap > 0 {
                 eff = eff.min(max_cycles_cap);

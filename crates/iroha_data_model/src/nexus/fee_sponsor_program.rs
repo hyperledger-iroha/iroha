@@ -46,10 +46,27 @@ pub struct FeeSponsorProgramId {
     pub name: Name,
 }
 impl FeeSponsorProgramId {
-    /// Construct a sponsor program identifier.
+    /// Construct a sponsor program identifier from its typed fields.
+    /// Call [`Self::validate`] before admitting a program to ledger state.
     #[must_use]
     pub const fn new(sponsor: AccountId, name: Name) -> Self {
         Self { sponsor, name }
+    }
+
+    /// Validate the sponsor-local name against the identifier's literal grammar.
+    ///
+    /// Generic [`Name`] values may contain `/`, but this identifier reserves it
+    /// as the sole separator between its canonical sponsor and program name.
+    /// This also checks values constructed directly or decoded as objects.
+    ///
+    /// # Errors
+    /// Returns [`FeeSponsorProgramIdParseError::InvalidFormat`] if the name
+    /// contains the reserved separator.
+    pub fn validate(&self) -> Result<(), FeeSponsorProgramIdParseError> {
+        if self.name.as_ref().contains('/') {
+            return Err(FeeSponsorProgramIdParseError::InvalidFormat);
+        }
+        Ok(())
     }
 }
 impl fmt::Display for FeeSponsorProgramId {
@@ -1247,6 +1264,60 @@ mod tests {
         let id = program_id();
         let literal = id.to_string();
         assert_eq!(literal.parse::<FeeSponsorProgramId>().unwrap(), id);
+    }
+    #[test]
+    fn program_id_validation_rejects_separator_after_raw_and_wire_construction() {
+        let _chain = crate::account::address::ChainDiscriminantGuard::enter(369);
+        for name in ["a/b", "/a", "a/", "/"] {
+            let id = FeeSponsorProgramId::new(
+                sponsor_account(),
+                name.parse().expect("slash remains valid in generic Name"),
+            );
+            let frame = norito::encode_canonical(&id).expect("unchanged field encoding");
+            let binary: FeeSponsorProgramId =
+                norito::decode_canonical(&frame).expect("unchanged object layout");
+            let object: FeeSponsorProgramId = norito::json::from_value(
+                norito::json::to_value(&id).expect("encode typed ID object"),
+            )
+            .expect("unchanged typed JSON fields");
+            for original in [id, binary, object] {
+                assert_eq!(
+                    original.validate(),
+                    Err(FeeSponsorProgramIdParseError::InvalidFormat)
+                );
+                assert_eq!(
+                    original.to_string().parse::<FeeSponsorProgramId>(),
+                    Err(FeeSponsorProgramIdParseError::InvalidFormat)
+                );
+            }
+        }
+    }
+    #[test]
+    fn program_id_valid_storage_key_and_wire_roundtrips_are_unchanged() {
+        use norito::json::JsonKeyCodec;
+        let _chain = crate::account::address::ChainDiscriminantGuard::enter(369);
+        for name in ["retail_transfers", "program.v1-2", "\u{e9}pargne"] {
+            let id = FeeSponsorProgramId::new(
+                sponsor_account(),
+                name.parse().expect("canonical generic Name"),
+            );
+            id.validate().expect("valid sponsor-local name");
+            let frame = norito::encode_canonical(&id).expect("encode ID frame");
+            let decoded: FeeSponsorProgramId =
+                norito::decode_canonical(&frame).expect("decode ID frame");
+            assert_eq!(decoded, id);
+            assert_eq!(norito::encode_canonical(&decoded).unwrap(), frame);
+            let mut key = String::new();
+            id.encode_json_key(&mut key);
+            let literal: String = norito::json::from_str(&key).expect("JSON key token");
+            assert_eq!(literal, id.to_string());
+            assert_eq!(FeeSponsorProgramId::decode_json_key(&literal).unwrap(), id);
+            let object = norito::json::to_value(&id).expect("ID JSON object");
+            assert_eq!(
+                norito::json::from_value::<FeeSponsorProgramId>(object).unwrap(),
+                id
+            );
+        }
     }
     #[test]
     fn program_id_parse_rejects_padding_and_extra_segments() {

@@ -71,7 +71,15 @@ PRIVACY_JNI_SYMBOLS = [
         "nativeValidateExact12FixtureBundle",
     )
 ]
-REQUIRED_JNI_SYMBOLS = [*KAGEMUSHA_JNI_SYMBOLS, *PRIVACY_JNI_SYMBOLS]
+FEE_JNI_SYMBOLS = [
+    "Java_org_hyperledger_iroha_sdk_validationfee_ValidationFeeConsensusProofBridge_" + method
+    for method in ("nativeEncodeCurrentPolicyProofRequestV2", "nativeVerifyCurrentPolicyProofV2")
+]
+CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS = [
+    "Java_org_hyperledger_iroha_sdk_crypto_NativeSignerBridge_nativePrepareCanonicalRequestWitnessV1",
+    "Java_org_hyperledger_iroha_sdk_crypto_NativeSignerBridge_nativeFinalizeCanonicalRequestWitnessV1",
+]
+REQUIRED_JNI_SYMBOLS = [*KAGEMUSHA_JNI_SYMBOLS, *PRIVACY_JNI_SYMBOLS, *FEE_JNI_SYMBOLS, *CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS]
 
 
 class StrictNoritoBridgeValidatorTests(unittest.TestCase):
@@ -164,7 +172,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         rust_commit = "b" * 40
         self.payload = {
             "version": "1.0.0",
-            "native_bridge_abi_version": 33,
+            "native_bridge_abi_version": 34,
             "privacy_production_enabled": True,
             "cargo_features": ["privacy-production-enabled"],
             "build_environment": {
@@ -239,6 +247,47 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         ):
             self.assertNotIn(symbol, validator.EXPECTED_REQUIRED_SYMBOLS)
             self.assertEqual(validator.EXPECTED_FORBIDDEN_SYMBOLS.count(symbol), 1)
+
+    def test_required_inventory_covers_swift_loader_and_static_admission(self) -> None:
+        # The release inventory must cover actual fail-closed loading contracts,
+        # while retaining optional feature exports as a separate inventory.
+        swift = (REPOSITORY_ROOT / "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift").read_text()
+        arrays = dict(re.findall(
+            r"(?:private )?static let (\w*[Rr]equiredSymbols) = \[(.*?)\]", swift, re.S
+        ))
+        required = re.search(r"private static let requiredSymbols = \[(.*?)\]([^\n]*)", swift, re.S)
+        self.assertIsNotNone(required)
+        references = re.findall(r"\+\s*(\w+)", required.group(2))
+        self.assertTrue(references)
+        self.assertTrue(set(references) <= set(arrays))
+        loader = set(re.findall(r'"([a-z][a-z0-9_]+)"', required.group(1) + "\n".join(arrays[name] for name in references)))
+        self.assertTrue(loader)
+        self.assertFalse(loader - set(validator.EXPECTED_REQUIRED_SYMBOLS))
+        static = swift.split("private func installStaticallyLinkedBridgeIfAvailable()", 1)[1].split(
+            "private func withSignedOutputs", 1
+        )[0]
+        guards = set()
+        for guard in re.finditer(r"guard\s+let\s+.*?\}\)\s*else\s*\{", static, re.S):
+            guards.update(re.findall(r'dlsym\([^,]+,\s*"(\w+)"', guard.group()))
+        self.assertTrue(guards)
+        self.assertFalse(guards - set(validator.EXPECTED_REQUIRED_SYMBOLS))
+        # These current app transaction paths require Native frame construction
+        # and strict envelope decode, beyond the general loader's minimum.
+        for symbol in ("connect_norito_decode_signed_transaction_json",
+                       "connect_norito_encode_transfer_instruction_frame_v1"):
+            self.assertIn(symbol, validator.EXPECTED_REQUIRED_SYMBOLS)
+        self.assertFalse(set(validator.EXPECTED_REQUIRED_SYMBOLS) & set(validator.EXPECTED_FORBIDDEN_SYMBOLS))
+
+    def test_release_export_roots_are_retained_without_requiring_optional_features(self) -> None:
+        retention = (REPOSITORY_ROOT / "IrohaSwift/Sources/NoritoBridgeRetention/NoritoBridgeRetention.c").read_text()
+        roots = re.findall(r"\(NoritoBridgeExportReference\)([A-Za-z0-9_]+),", retention)
+        self.assertEqual(len(roots), len(set(roots)))
+        self.assertFalse(set(validator.EXPECTED_REQUIRED_SYMBOLS) - set(roots))
+        # Prove that a general optional SDK feature is not silently promoted
+        # just because it is retained for other SDK consumers.
+        optional = "connect_norito_confidential_merkle_path_derive_v3"
+        self.assertIn(optional, roots)
+        self.assertNotIn(optional, validator.EXPECTED_REQUIRED_SYMBOLS)
 
     def test_native_symbol_inventories_match_authoritative_header(self) -> None:
         """Source inventories must require current C exports before packaging."""
@@ -354,7 +403,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "connect_norito_bridge_abi_version",
             "connect_norito_domain_id_validate_v1",
             "connect_norito_name_validate_v1",
-            "connect_norito_validation_fee_current_policy_proof_verify_v1",
+            "connect_norito_validation_fee_current_policy_proof_verify_v2",
             "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
             "iroha_privacy_validate_exact12_capability_manifest_v1",
             "iroha_privacy_validate_exact12_submit_proof_construction_v1",
@@ -379,6 +428,27 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                 result = self.check_mobile_binary_symbols(exported, "elf")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"missing {missing}", result.stderr)
+
+    def test_android_wallet_http_witness_requires_both_exact_jni_symbols(self) -> None:
+        # C exports and ABI34/contract7 alone cannot admit a library missing a
+        # method which the maintained Kotlin canonical namespace actually calls.
+        c_exports = [symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS
+                     if not symbol.startswith("soranet_mldsa_")]
+        exact = [*c_exports, *REQUIRED_JNI_SYMBOLS]
+        accepted = self.check_mobile_binary_symbols(exact, "elf")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        for missing in CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS:
+            with self.subTest(missing=missing):
+                result = self.check_mobile_binary_symbols([symbol for symbol in exact if symbol != missing], "elf")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing " + missing, result.stderr)
+        self.assertEqual(len(CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS), 2)
+        self.assertTrue(all(symbol.startswith("Java_org_hyperledger_iroha_sdk_crypto_NativeSignerBridge_")
+                            for symbol in CANONICAL_REQUEST_WITNESS_JNI_SYMBOLS))
+        # Apple owns the same C2 but has no Java receiver. JNI must remain an
+        # Android ELF requirement only, rather than inventing Apple JNI symbols.
+        apple = self.check_mobile_binary_symbols(["_" + symbol for symbol in c_exports], "apple")
+        self.assertEqual(apple.returncode, 0, apple.stderr)
 
     def test_mobile_binary_guard_rejects_retired_c_and_jni_exports(self) -> None:
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
@@ -577,12 +647,45 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
     def test_accepts_only_the_canonical_inventory(self) -> None:
         self.validate()
 
+    def test_rejects_predecessor_and_unknown_native_abi(self) -> None:
+        for abi in (33, 35, "34", None):
+            with self.subTest(abi=abi):
+                self.payload["native_bridge_abi_version"] = abi
+                self.write_manifest()
+                with self.assertRaisesRegex(validator.ValidationError, "exact native bridge ABI 34"):
+                    self.validate()
+
+    def test_retired_fee_proof_exports_are_rejected(self) -> None:
+        current = [
+            symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS
+            if not symbol.startswith("soranet_mldsa_")
+        ]
+        for suffix in ("request", "verify"):
+            symbol = f"connect_norito_validation_fee_current_policy_proof_{suffix}_v1"
+            self.assertIn(symbol, validator.EXPECTED_FORBIDDEN_SYMBOLS)
+            for mode in ("apple", "elf"):
+                with self.subTest(symbol=symbol, mode=mode):
+                    exported = [*current, symbol]
+                    if mode == "apple":
+                        exported = ["_" + entry for entry in exported]
+                    else:
+                        exported += REQUIRED_JNI_SYMBOLS
+                    result = self.check_mobile_binary_symbols(exported, mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"retired protocol symbol {symbol}", result.stderr)
+        for current_symbol in FEE_JNI_SYMBOLS:
+            symbol = current_symbol.removesuffix("V2") + "V1"
+            with self.subTest(symbol=symbol):
+                result = self.check_mobile_binary_symbols([*current, *REQUIRED_JNI_SYMBOLS, symbol], "elf")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"retired fee proof JNI symbol {symbol}", result.stderr)
+
     def test_rejects_manifest_missing_current_domain_fee_settlement_or_mldsa_exports(self) -> None:
         for missing in (
             "connect_norito_domain_id_validate_v1",
             "connect_norito_name_validate_v1",
-            "connect_norito_validation_fee_current_policy_proof_request_v1",
-            "connect_norito_validation_fee_current_policy_proof_verify_v1",
+            "connect_norito_validation_fee_current_policy_proof_request_v2",
+            "connect_norito_validation_fee_current_policy_proof_verify_v2",
             "connect_norito_private_settlement_committee_proof_response_verify_v1",
             "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
             "connect_norito_private_settlement_audit_approval_response_verify_v1",

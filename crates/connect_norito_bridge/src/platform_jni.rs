@@ -27,6 +27,7 @@ pub(crate) fn with_java_env<'local, T: Default>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 mod account_address;
+mod canonical_request_witness;
 mod committed_transaction_inclusion;
 mod confidential_prover;
 mod detached_transaction;

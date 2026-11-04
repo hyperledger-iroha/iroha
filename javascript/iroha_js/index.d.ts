@@ -1,3 +1,84 @@
+/** Ordinary operational JSON; never a finality proof or a signing authorization. */
+export type InstitutionalOperationalStatusV1 = { kind: "Pending" | "Executed" | "Canceled" | "Expired"; content: null };
+export interface InstitutionalProposalsQueryV1 {
+  schema_version: 1;
+  account_id: string;
+  statuses: InstitutionalOperationalStatusV1[];
+  cursor: string | null;
+  limit: number;
+}
+export interface InstitutionalProposalResolveV1 {
+  schema_version: 1;
+  account_id: string;
+  proposal_id: string;
+  cancellation_proposal_id: string | null;
+}
+export interface InstitutionalOperationalObservationV1 {
+  schema_version: 1;
+  network_id: string;
+  account_id: string;
+  observed_height: string;
+  observed_at_ms: string;
+  current_multisig_spec_base64: string | null;
+}
+export interface InstitutionalOperationalExpectationV1 {
+  bindings: Array<{wire_id: string; interface: string; implementation: string}>;
+  services_profile: string;
+  kernel: string;
+  commitment_profile: string;
+  definitions: string[];
+  exact_bindings: true;
+}
+export interface InstitutionalOperationalTermsV1 {
+  schema_version: 1;
+  network_id: string;
+  selector_definition_id: string;
+  selector_hash: string;
+  execution_expectation: InstitutionalOperationalExpectationV1;
+  account_id: string;
+  multisig_spec_hash: string;
+  source_asset_id: string;
+  destination_account_id: string;
+  principal_minor_units: string;
+  fee_source_asset_id: string;
+  fee_destination_asset_id: string;
+  pricing_policy_hash: string;
+  pricing_policy_revision: string;
+  billing_month_start_ms: string;
+  fee_minor_units: string;
+  expires_at_ms: string;
+}
+export interface InstitutionalOperationalOriginalV1 {
+  schema_version: 1;
+  proposal_id: string;
+  proposal_nonce: string;
+  terms: InstitutionalOperationalTermsV1;
+  original_multisig_spec: string;
+  terms_hash: string;
+  proposer: string;
+  proposal_transaction_hash: string;
+  proposed_at_ms: string;
+  proposal_expires_at_ms: string;
+  approvals: string[];
+  status: InstitutionalOperationalStatusV1;
+}
+export interface InstitutionalProposalsPageV1 {
+  observation: InstitutionalOperationalObservationV1;
+  proposals: InstitutionalOperationalOriginalV1[];
+  next_cursor: string | null;
+}
+export interface InstitutionalCancellationOriginalV1 {
+  proposal_id: string;
+  instructions_hash_hex: string;
+  /** Canonical native MultisigProposalValue frame, at most 64 KiB; never reconstructed from JSON. */
+  native_base64: string;
+}
+export interface InstitutionalProposalResolvedV1 {
+  observation: InstitutionalOperationalObservationV1;
+  proposal: InstitutionalOperationalOriginalV1 | null;
+  cancellation: InstitutionalCancellationOriginalV1 | null;
+}
+
 import type { Buffer } from "buffer";
 import type { BrowserFeePayment } from "./transaction-codec.js";
 import { OperatorSigningContext } from "./operator-request.js";
@@ -156,7 +237,7 @@ export const SM2_PRIVATE_KEY_LENGTH: number;
 export const SM2_PUBLIC_KEY_LENGTH: number;
 export const SM2_SIGNATURE_LENGTH: number;
 export const SM2_DEFAULT_DISTINGUISHED_ID: string;
-export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 33;
+export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: 34;
 
 export interface SignedTransactionResult {
   /** Exact canonical VersionedSignedTransaction V1 bytes. */
@@ -10486,6 +10567,8 @@ export declare class ToriiBrowserClient {
     selector: MultisigAccountSelector,
     options: ToriiBrowserCanonicalRequestOptions,
   ): Promise<MultisigSpecResponse>;
+  queryInstitutionalPaymentProposals(request: InstitutionalProposalsQueryV1, options: ToriiBrowserCanonicalRequestOptions): Promise<InstitutionalProposalsPageV1>;
+  resolveInstitutionalPaymentProposal(request: InstitutionalProposalResolveV1, options: ToriiBrowserCanonicalRequestOptions): Promise<InstitutionalProposalResolvedV1>;
   queryMultisigProposals(
     selector: MultisigProposalsQueryRequest,
     options: ToriiBrowserCanonicalRequestOptions,
@@ -10557,6 +10640,10 @@ export interface ValidationFeeVerifiedParliamentProposalV1 {
 }
 
 export interface ValidationFeeVerifiedCurrentPolicyV1 {
+  readonly schema_version: 1;
+  readonly previous_policy_hash: string | null;
+  readonly treasury_account_id: string;
+  readonly exemption_classes: readonly ["TREASURY_PAYOUT"];
   readonly activePolicyVersion: string;
   readonly activePolicyHash: string;
   readonly feeAssetDefinitionId: string;
@@ -10571,14 +10658,36 @@ export interface ValidationFeeVerifiedCurrentPolicyV1 {
   readonly reward_custody: Readonly<ValidationFeeRewardCustodyV1>;
 }
 
-export interface ValidationFeeVerifiedPolicyProjectionV1 {
-  readonly schema: "iroha.validation_fee.verified_policy_projection.v1";
-  readonly version: 1;
+export interface ValidationFeeVerifiedRuntimeV1 {
+  readonly root_scope:
+    | Readonly<{ kind: "Universal"; content: null }>
+    | Readonly<{ kind: "DataSpace"; content: number | bigint }>;
+  readonly selection_id: string;
+  readonly services_profile_id: string;
+}
+
+export type ValidationFeeVerifiedInstitutionalProtocolV1 =
+  | Readonly<{ kind: "inactive" }>
+  | Readonly<{
+      kind: "selected";
+      protocol_definition_id: string;
+      implementation_definition_id: string;
+      selector_definition_id: string;
+      selector_hash: string;
+      max_approval_window_ms: "86400000";
+      institutional_multisig_accounts: readonly string[];
+    }>;
+
+export interface ValidationFeeVerifiedPolicyProjectionV2 {
+  readonly schema: "iroha.validation_fee.verified_policy_projection.v2";
+  readonly version: 2;
   readonly network_id: string;
   readonly policy_chain_genesis_hash: string;
   readonly registry_hash: string;
   readonly head_policy_version: bigint;
   readonly head_policy_hash: string;
+  readonly runtime: Readonly<ValidationFeeVerifiedRuntimeV1>;
+  readonly institutional_protocol: ValidationFeeVerifiedInstitutionalProtocolV1;
   readonly current_policy: Readonly<ValidationFeeVerifiedCurrentPolicyV1> | null;
   readonly conversion_policy: Readonly<ValidationFeeVerifiedConversionPolicyV1> | null;
   readonly trusted_checkpoint_height: bigint;
@@ -10590,19 +10699,36 @@ export interface ValidationFeeVerifiedPolicyProjectionV1 {
   readonly more_available: boolean;
 }
 
-export interface ValidationFeeVerifiedPageV1 {
-  readonly projection: ValidationFeeVerifiedPolicyProjectionV1;
+/** Native-verified coordinates; decimal strings preserve every uint64 value. */
+export interface ValidationFeeVerifiedPageMetadataV2 {
+  readonly schema: "iroha.validation_fee.verified_policy_page.v2";
+  readonly version: 2;
+  readonly network_id: string;
+  readonly trusted_checkpoint_height: string;
+  readonly trusted_checkpoint_context_id: string;
+  readonly evaluated_block_height: string;
+  readonly evaluated_timestamp_ms: string;
+  readonly evaluated_context_id: string;
+  readonly evaluated_block_hash: string;
+  readonly observed_ledger_tip_height: string;
+  readonly more_available: boolean;
+  /** Null is possible only during advancing, nonterminal checkpoint progress. */
+  readonly projection: Readonly<ValidationFeeVerifiedPolicyProjectionV2> | null;
+}
+
+export interface ValidationFeeVerifiedPageV2 {
+  readonly page: Readonly<ValidationFeeVerifiedPageMetadataV2>;
   readonly promotedCheckpoint: NormalizedValidationFeeCheckpointV1;
 }
 
-export interface ValidationFeeCurrentPolicyProofPageV1 extends ValidationFeeVerifiedPageV1 {
+export interface ValidationFeeCurrentPolicyProofPageV2 extends ValidationFeeVerifiedPageV2 {
   readonly proofNorito: Buffer;
 }
 
 
 
-export interface ValidationFeePolicyProofCatchUpV1
-  extends ValidationFeeCurrentPolicyProofPageV1 {
+export interface ValidationFeePolicyProofCatchUpV2
+  extends ValidationFeeCurrentPolicyProofPageV2 {
   readonly binding: NormalizedValidationFeeLedgerBindingV1;
   readonly pagesVerified: number;
 }
@@ -10723,7 +10849,7 @@ export declare class ToriiClient {
     binding: ValidationFeeLedgerBindingV1,
     checkpoint: ValidationFeeCheckpointV1 | null,
     options: RequiredCanonicalRequestOptions,
-  ): Promise<ValidationFeeCurrentPolicyProofPageV1>;
+  ): Promise<ValidationFeeCurrentPolicyProofPageV2>;
   catchUpValidationFeeCurrentPolicyProof(
     binding: ValidationFeeLedgerBindingV1,
     options: {
@@ -10732,7 +10858,7 @@ export declare class ToriiClient {
       signal?: AbortSignal;
       canonicalAuth: CanonicalRequestAuth;
     },
-  ): Promise<ValidationFeePolicyProofCatchUpV1>;
+  ): Promise<ValidationFeePolicyProofCatchUpV2>;
   listIdentifierPolicies(options?: {
     signal?: AbortSignal;
   }): Promise<IdentifierPolicyListResponse>;
@@ -11468,6 +11594,8 @@ export declare class ToriiClient {
     request: MultisigAccountSelector,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<MultisigSpecResponse>;
+  queryInstitutionalPaymentProposals(request: InstitutionalProposalsQueryV1, options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth }): Promise<InstitutionalProposalsPageV1>;
+  resolveInstitutionalPaymentProposal(request: InstitutionalProposalResolveV1, options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth }): Promise<InstitutionalProposalResolvedV1>;
   queryMultisigProposals(
     request: MultisigProposalsQueryRequest,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
@@ -12351,8 +12479,10 @@ export function signQuotedIvmProvedTransactionPayload(
 export const VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH: "/v1/validation-fee/policy/current/proof";
 export const VALIDATION_FEE_LEDGER_BINDING_SCHEMA: "iroha.validation-fee-ledger-binding.v1";
 export const VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES: 4194304;
-export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 33;
-export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA: "iroha.validation_fee.verified_policy_projection.v1";
+export const VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION: 34;
+export const VALIDATION_FEE_VERIFIED_PAGE_SCHEMA: "iroha.validation_fee.verified_policy_page.v2";
+export const VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES: 4194304;
+export const VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA: "iroha.validation_fee.verified_policy_projection.v2";
 
 export function normalizeValidationFeeCheckpointV1(
   checkpoint: ValidationFeeCheckpointV1,
@@ -12360,15 +12490,15 @@ export function normalizeValidationFeeCheckpointV1(
 export function normalizeValidationFeeLedgerBindingV1(
   binding: ValidationFeeLedgerBindingV1,
 ): NormalizedValidationFeeLedgerBindingV1;
-export function encodeValidationFeeCurrentPolicyProofRequestV1(
+export function encodeValidationFeeCurrentPolicyProofRequestV2(
   checkpoint: ValidationFeeCheckpointV1,
 ): Buffer;
-export function verifyValidationFeeCurrentPolicyProofV1(
+export function verifyValidationFeeCurrentPolicyProofV2(
   proofNorito: Buffer | ArrayBuffer | ArrayBufferView,
   binding: ValidationFeeLedgerBindingV1,
   checkpoint: ValidationFeeCheckpointV1,
   networkPrefix: number,
-): ValidationFeeVerifiedPageV1;
+): ValidationFeeVerifiedPageV2;
 
 
 
@@ -14921,3 +15051,5 @@ export function inspectToriiAccountIdentityViaNativeTransport(
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacy-x509.js";
 export type { PrivacyX509DirectTransactionInputV1, PrivacyX509BytesV1 } from "./privacy-x509.js";
+
+export * from "./institutional-payment.js";

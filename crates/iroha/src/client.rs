@@ -262,13 +262,13 @@ pub use iroha_torii_shared::sumeragi_evidence_api::{
 pub use iroha_torii_shared::validation_fee_api::{
     RetailFeeCurrentHeadResponseV1, RetailFeeQuoteResponseV1, RetailFeeReceiptsResponseV1,
     RetailFeeStatementRequestV1, RetailFeeStatementResponseV1, RetailFeeStatusResponseV1,
-    VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES, VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES, VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
     VALIDATION_FEE_PROPOSAL_API_VERSION_V1, VALIDATION_FEE_PROPOSAL_PAGE_MAX_LIMIT_V1,
-    ValidationFeeCurrentPolicyProofRequestV1, ValidationFeeCurrentPolicyProofV1,
+    ValidationFeeCurrentPolicyProofRequestV2, ValidationFeeCurrentPolicyProofV2,
     ValidationFeeProposalDetailV1, ValidationFeeProposalDraftPayloadV1,
     ValidationFeeProposalDraftRequestV1, ValidationFeeProposalDraftResponseV1,
-    ValidationFeeProposalListV1, ValidationFeeProposalRecordV1,
-    ValidationFeeVerifiedPolicyProjectionV1, decode_validation_fee_proposal_cursor_v1,
+    ValidationFeeProposalListV1, ValidationFeeProposalRecordV1, ValidationFeeVerifiedPageV2,
+    ValidationFeeVerifiedPolicyProjectionV2, decode_validation_fee_proposal_cursor_v1,
 };
 use iroha_torii_shared::{
     AccountOnboardingCurrentStateRequestV1, AccountOnboardingCurrentStateResponseV1,
@@ -2785,7 +2785,7 @@ pub struct MultisigSpecResponse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationFeePolicyProofCatchUp {
     /// Final proof page containing the most recent observed registry snapshot.
-    pub final_page: ValidationFeeCurrentPolicyProofV1,
+    pub final_page: ValidationFeeCurrentPolicyProofV2,
     /// Number of independently verified pages.
     pub pages_verified: u32,
     /// Complete authenticated native checkpoint to persist before the next request.
@@ -9344,6 +9344,89 @@ mod evidence_http_tests {
         ));
     }
     #[test]
+    fn post_multisig_proposals_query_preserves_exact_typed_cursor_and_other_http_errors() {
+        let request = MultisigProposalsQueryRequest {
+            multisig_account_id: Some(AccountId::new(
+                checked_random_keypair().public_key().clone(),
+            )),
+            multisig_account_alias: None,
+            status: vec!["COLLECTING_SIGNATURES".to_owned()],
+            cursor: Some("retained-cursor".to_owned()),
+            limit: Some(10),
+        };
+        for (status, code) in [
+            (StatusCode::BAD_REQUEST, "multisig_cursor_invalid"),
+            (StatusCode::BAD_REQUEST, "multisig_selector_invalid"),
+            (StatusCode::UNAUTHORIZED, "signature_required"),
+            (StatusCode::FORBIDDEN, "authorization_failed"),
+            (StatusCode::NOT_FOUND, "multisig_account_not_found"),
+            (StatusCode::CONFLICT, "multisig_account_not_authority"),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            (StatusCode::SERVICE_UNAVAILABLE, "route_unavailable"),
+            // A code alone is insufficient to classify a cursor reset.
+            (StatusCode::SERVICE_UNAVAILABLE, "multisig_cursor_invalid"),
+        ] {
+            let body = norito::json::to_json(&norito::json!({
+                "code": code,
+                "message": "multisig_cursor_invalid is only diagnostic text here"
+            }))
+            .unwrap();
+            let (result, snapshots) = capture_requests(json_response(status, &body), |transport| {
+                client_with_base_url(base_url())
+                    .with_test_http_transport(transport)
+                    .post_multisig_proposals_query(&request)
+            });
+            let error = result.expect_err("a rejected page never becomes an empty success");
+            let typed = error
+                .downcast_ref::<crate::Error>()
+                .expect("preserve typed HTTP failure");
+            assert_eq!(typed.http_status(), Some(status.as_u16()));
+            assert_eq!(typed.code(), Some(code));
+            assert!(matches!(
+                typed,
+                crate::Error::Api {
+                    operation: "multisig.proposals.query",
+                    ..
+                }
+            ));
+            assert_eq!(
+                typed.http_status() == Some(400) && typed.code() == Some("multisig_cursor_invalid"),
+                status == StatusCode::BAD_REQUEST && code == "multisig_cursor_invalid",
+            );
+            assert_eq!(
+                snapshots.len(),
+                1,
+                "the SDK must not retry or reset the cursor"
+            );
+        }
+        for status in [StatusCode::BAD_REQUEST, StatusCode::BAD_GATEWAY] {
+            let response = Response::builder()
+                .status(status)
+                .header("Content-Type", "text/plain")
+                .body(b"multisig_cursor_invalid: upstream unavailable".to_vec())
+                .unwrap();
+            let (result, snapshots) = capture_requests(response, |transport| {
+                client_with_base_url(base_url())
+                    .with_test_http_transport(transport)
+                    .post_multisig_proposals_query(&request)
+            });
+            let error = result.unwrap_err();
+            let typed = error
+                .downcast_ref::<crate::Error>()
+                .expect("preserve raw HTTP failure");
+            assert_eq!(typed.http_status(), Some(status.as_u16()));
+            assert_eq!(
+                typed.code(),
+                None,
+                "diagnostic text cannot invent a machine code"
+            );
+            assert!(matches!(typed, crate::Error::Http {
+                operation: "multisig.proposals.query", body, ..
+            } if body == b"multisig_cursor_invalid: upstream unavailable"));
+            assert_eq!(snapshots.len(), 1);
+        }
+    }
+    #[test]
     fn post_multisig_proposals_query_builds_request() {
         let client = client_with_base_url(base_url());
         let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
@@ -15712,6 +15795,117 @@ impl AccountClient {
         Ok(response)
     }
 
+    /// Fetch exact institutional terms and verify their complete native proof.
+    ///
+    /// The caller supplies independently trusted deployment and checkpoint anchors.
+    /// The returned opaque quote cannot be constructed by decoding public JSON. The
+    /// original response bytes are retained for durable custody before browser review.
+    /// No request is retried and a progress page never produces a quote.
+    ///
+    /// # Errors
+    /// Invalid intent, non-direct account authentication, transport or typed route
+    /// rejection, noncanonical/oversized response, or any native proof/terms mismatch.
+    pub async fn institutional_payment_quote(
+        &self,
+        request: &iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1,
+        policy_genesis_hash: [u8; 32],
+        trusted_checkpoint: &SumeragiFinalityCheckpoint,
+    ) -> Result<(
+        iroha_torii_shared::institutional_payment_quote::VerifiedInstitutionalPaymentQuoteV1,
+        SumeragiFinalityCheckpoint,
+        Vec<u8>,
+    )> {
+        use iroha_torii_shared::{
+            institutional_payment_quote::InstitutionalPaymentQuoteResponseV1,
+            validation_fee_api::VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
+        };
+        const OPERATION: &str = "validation_fee.institutional.quote";
+        self.ensure_direct_signing_capability()?;
+        let (height, _) = request
+            .validate()
+            .map_err(|details| crate::Error::InvalidRequest {
+                operation: OPERATION,
+                details,
+            })?;
+        let client = self.client();
+        if height != trusted_checkpoint.height()
+            || trusted_checkpoint.network_id() != client.network_id
+        {
+            return Err(crate::Error::InvalidRequest {
+                operation: OPERATION,
+                details: "institutional quote differs from the trusted network/checkpoint".into(),
+            }
+            .into());
+        }
+        let body = norito::json::to_json_bounded(request, 256 * 1024)?.into_bytes();
+        let url = join_torii_url(
+            &client.torii_url,
+            "/v1/validation-fee/institutional-payment/quote",
+        );
+        let builder = client
+            .account_signed_request(HttpMethod::POST, url, body)?
+            .header("Accept", APPLICATION_NORITO)
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Cache-Control", "no-store")
+            .max_response_bytes(VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES);
+        let response = client
+            .dispatch_request(builder.build()?)
+            .await
+            .map_err(|error| dispatch::transport_error(OPERATION, error))?;
+        // The transport applies the same cap to success and failure bodies before
+        // retaining either. Keep the explicit boundary for alternate transports too.
+        if response.body().len() > VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES {
+            return Err(crate::Error::Decode {
+                operation: OPERATION,
+                details: "institutional quote response exceeds its byte limit".into(),
+            }
+            .into());
+        }
+        if response.status() != StatusCode::OK {
+            return Err(crate::error::http_error(OPERATION, response).into());
+        }
+        let content_type =
+            exact_single_response_header_bytes(&response, "content-type").map_err(|error| {
+                crate::Error::Decode {
+                    operation: OPERATION,
+                    details: format!(
+                        "institutional quote has ambiguous or missing content-type: {error}"
+                    ),
+                }
+            })?;
+        if content_type != APPLICATION_NORITO.as_bytes() || response.body().is_empty() {
+            return Err(crate::Error::Decode {
+                operation: OPERATION,
+                details: "institutional quote requires nonempty canonical Norito with its exact media type".into(),
+            }.into());
+        }
+        let offered: InstitutionalPaymentQuoteResponseV1 =
+            norito::core::classify_decode_attempt(|| {
+                norito::decode_canonical_with_limits(
+                    response.body(),
+                    norito::canonical_decode_limits(response.body().len()),
+                )
+            })
+            .map_err(|source| {
+                crate::Error::CanonicalDecode(Box::new(crate::error::CanonicalDecodeFailure {
+                    operation: OPERATION,
+                    source,
+                }))
+            })?;
+        let (verified, promoted) = offered
+            .verify(
+                request,
+                client.network_id,
+                policy_genesis_hash,
+                trusted_checkpoint,
+            )
+            .map_err(|error| crate::Error::Decode {
+                operation: OPERATION,
+                details: format!("institutional quote verification failed: {error}"),
+            })?;
+        Ok((verified, promoted, response.into_body()))
+    }
+
     /// Read a bounded page of immutable fee receipts with native membership evidence.
     ///
     /// Evidence is returned for independent checkpoint verification. This call does
@@ -18295,12 +18489,9 @@ impl Client {
                 .header("Content-Type", APPLICATION_JSON)
                 .header("Accept", APPLICATION_JSON),
         )?;
-        Self::ensure_response_status(
-            &resp,
-            StatusCode::OK,
-            "Failed to query multisig proposals with HTTP status",
-            ". ",
-        )?;
+        if resp.status() != StatusCode::OK {
+            return Err(crate::error::http_error("multisig.proposals.query", resp).into());
+        }
         let decoded: MultisigProposalsQueryResponse = norito::json::from_slice(resp.body())
             .map_err(|err| {
                 eyre!("failed to decode closed multisig proposals query response: {err}")
@@ -20085,13 +20276,13 @@ impl Client {
         if request_norito.is_empty() || request_norito.len() > MAX_RELAY_REQUEST {
             return Err(eyre!("validation-fee proof relay request exceeds bound"));
         }
-        let request: ValidationFeeCurrentPolicyProofRequestV1 =
+        let request: ValidationFeeCurrentPolicyProofRequestV2 =
             norito::decode_canonical_with_limits(
                 request_norito,
                 norito::canonical_decode_limits(request_norito.len()),
             )
             .wrap_err("validation-fee proof relay request is not canonical current Norito")?;
-        if request.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V1
+        if request.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V2
             || request.trusted_checkpoint_height == 0
         {
             return Err(eyre!(
@@ -20128,10 +20319,10 @@ impl Client {
         if body.is_empty() || body.len() > VALIDATION_FEE_PROOF_RESPONSE_MAX_BYTES {
             return Err(eyre!("validation-fee proof relay response exceeds bound"));
         }
-        let proof: ValidationFeeCurrentPolicyProofV1 =
+        let proof: ValidationFeeCurrentPolicyProofV2 =
             norito::decode_canonical_with_limits(body, norito::canonical_decode_limits(body.len()))
                 .wrap_err("validation-fee proof relay response is not canonical current Norito")?;
-        if proof.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V1
+        if proof.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V2
             || proof.evaluated_block_height == 0
             || proof.observed_ledger_tip_height < proof.evaluated_block_height
             || proof.more_available != (proof.evaluated_block_height < proof.observed_ledger_tip_height)
@@ -20160,14 +20351,14 @@ impl Client {
         &self,
         trusted_checkpoint: &SumeragiFinalityCheckpoint,
     ) -> Result<(
-        ValidationFeeCurrentPolicyProofV1,
+        ValidationFeeCurrentPolicyProofV2,
         SumeragiFinalityCheckpoint,
     )> {
         if trusted_checkpoint.network_id() != self.network_id {
             return Err(eyre!("trusted checkpoint belongs to a different network"));
         }
-        let request = ValidationFeeCurrentPolicyProofRequestV1 {
-            version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+        let request = ValidationFeeCurrentPolicyProofRequestV2 {
+            version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
             trusted_checkpoint_height: trusted_checkpoint.height(),
         };
         let body = to_bytes(&request)
@@ -20195,8 +20386,11 @@ impl Client {
                 "validation-fee policy proof response has invalid content type {content_type}"
             ));
         }
-        let proof: ValidationFeeCurrentPolicyProofV1 = decode_from_bytes(response.body())
-            .wrap_err("failed to decode validation-fee policy proof")?;
+        let proof: ValidationFeeCurrentPolicyProofV2 = norito::decode_canonical_with_limits(
+            response.body(),
+            norito::canonical_decode_limits(response.body().len()),
+        )
+        .wrap_err("failed to decode canonical validation-fee policy proof")?;
         let promoted_checkpoint = proof
             .verify_against(self.network_id, trusted_checkpoint)
             .map_err(|error| eyre!("validation-fee policy proof verification failed: {error}"))?;
@@ -24073,8 +24267,8 @@ mod tests {
         TransactionSchemaCompatibilityError, TransactionSigningError,
         TransactionSubmissionDisposition, TxGossipSnapshot, UaidBindingsQuery,
         UaidBindingsResponse, UaidManifestRecord, UaidManifestStatus, UaidPortfolioQuery,
-        UaidPortfolioResponse, Uptime, Url, VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
-        VALIDATION_FEE_PROOF_RESPONSE_MAX_BYTES, ValidationFeeCurrentPolicyProofRequestV1,
+        UaidPortfolioResponse, Uptime, Url, VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
+        VALIDATION_FEE_PROOF_RESPONSE_MAX_BYTES, ValidationFeeCurrentPolicyProofRequestV2,
         WireFormatPreference, account_onboarding_test_fixture, apply_fee_quote_intent,
         attach_client_fixture_outputs, blocks_api, canonical_network_request_hash,
         canonical_network_request_message, canonical_network_request_signature_message,
@@ -25590,8 +25784,8 @@ mod tests {
     #[test]
     fn raw_fee_proof_relay_rejects_noncanonical_requests_before_http() {
         let client = client_with_base_url(base_url());
-        let valid = to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
-            version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+        let valid = to_bytes(&ValidationFeeCurrentPolicyProofRequestV2 {
+            version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
             trusted_checkpoint_height: 1,
         })
         .expect("request");
@@ -25601,13 +25795,13 @@ mod tests {
             Vec::new(),
             vec![0; 4097],
             trailing,
-            to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
-                version: 2,
+            to_bytes(&ValidationFeeCurrentPolicyProofRequestV2 {
+                version: 1,
                 trusted_checkpoint_height: 1,
             })
             .unwrap(),
-            to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
-                version: 1,
+            to_bytes(&ValidationFeeCurrentPolicyProofRequestV2 {
+                version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
                 trusted_checkpoint_height: 0,
             })
             .unwrap(),
@@ -25631,8 +25825,8 @@ mod tests {
     fn raw_fee_proof_relay_signs_exact_bounded_request_and_rejects_response_shortcuts() {
         let mut client = client_with_base_url(base_url());
         client.headers.insert("X-Dataspace-Id".into(), "is2".into());
-        let request = to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
-            version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+        let request = to_bytes(&ValidationFeeCurrentPolicyProofRequestV2 {
+            version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
             trusted_checkpoint_height: 3,
         })
         .unwrap();
@@ -28424,6 +28618,326 @@ mod tests {
             );
         }
     }
+    // Transport-boundary fixtures only: no quote, payment, or finality is fabricated.
+    fn institutional_payment_quote_http_fixture() -> (
+        Client,
+        iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1,
+        iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint,
+    ) {
+        use iroha_data_model::{asset::AssetId, testing::native_finality::NativeFinalityFixture};
+        let chain = NativeFinalityFixture::new();
+        let checkpoint = chain.checkpoint();
+        let mut client = client_with_base_url(base_url());
+        client.network_id = chain.network_id();
+        let second = checked_random_keypair();
+        let payer = AccountId::new_multisig(
+            MultisigPolicy::new(
+                2,
+                vec![
+                    MultisigMember::new(client.key_pair.public_key().clone(), 1).unwrap(),
+                    MultisigMember::new(second.public_key().clone(), 1).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+        let definition = AssetDefinitionId::parse_address_literal("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
+            .expect("native asset definition fixture");
+        let request =
+            iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1 {
+                schema_version: 1,
+                operation: "institutional_payment".into(),
+                trusted_checkpoint_height: checkpoint.height().to_string(),
+                source_asset_id: AssetId::new(definition, payer),
+                destination_account_id: client.account.clone(),
+                principal_minor_units: "100".into(),
+            };
+        (client, request, checkpoint)
+    }
+
+    async fn institutional_payment_quote_http_response(
+        client: &Client,
+        request: &iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1,
+        checkpoint: &iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint,
+        snapshots: &SnapshotStore,
+        response: HttpResponse<Vec<u8>>,
+    ) -> Result<()> {
+        let transport = DefaultHttpTransport::mock(Arc::new(respond_with(snapshots, response)));
+        let client = client.clone().with_test_http_transport(transport);
+        account_context(&client)
+            .institutional_payment_quote(request, [1; 32], checkpoint)
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn institutional_payment_quote_preserves_typed_http_refusals_without_retry() {
+        let (client, request, checkpoint) = institutional_payment_quote_http_fixture();
+        for (status, code, native) in [
+            (
+                StatusCode::CONFLICT,
+                "institutional_fee_checkpoint_catch_up_required",
+                false,
+            ),
+            (
+                StatusCode::CONFLICT,
+                "institutional_fee_quote_unavailable",
+                false,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "retail_fee_local_resources_unavailable",
+                true,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "institutional_fee_account_mismatch",
+                false,
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited", false),
+        ] {
+            let envelope = ErrorEnvelope::new(code, "original request did not produce a quote");
+            let mut response = if native {
+                mk_response(
+                    status,
+                    to_bytes(&envelope).unwrap(),
+                    Some(APPLICATION_NORITO),
+                )
+            } else {
+                json_response(status, &norito::json::to_json(&envelope).unwrap())
+            };
+            response
+                .headers_mut()
+                .insert("retry-after", "1".parse().unwrap());
+            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let error = institutional_payment_quote_http_response(
+                &client,
+                &request,
+                &checkpoint,
+                &snapshots,
+                response,
+            )
+            .await
+            .expect_err("HTTP refusal never yields an admitted quote");
+            let typed = error
+                .downcast_ref::<crate::Error>()
+                .expect("typed HTTP error");
+            assert_eq!(typed.http_status(), Some(status.as_u16()));
+            assert_eq!(
+                typed.api_error().expect("exact native envelope").code(),
+                code
+            );
+            let snapshots = snapshots.lock().unwrap();
+            assert_eq!(
+                snapshots.len(),
+                1,
+                "Retry-After must not replay a quote request"
+            );
+            let sent = &snapshots[0];
+            assert_eq!(sent.method, HttpMethod::POST);
+            assert_eq!(
+                sent.url.path(),
+                "/v1/validation-fee/institutional-payment/quote"
+            );
+            assert_eq!(
+                sent.max_response_bytes,
+                super::VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES
+            );
+            assert!(sent.body.len() <= 256 * 1024);
+            let decoded: iroha_torii_shared::institutional_payment_quote::InstitutionalPaymentQuoteRequestV1 =
+                norito::json::from_slice(&sent.body).unwrap();
+            assert_eq!(decoded, request);
+            assert_canonical_account_signed_json_request(&client, sent);
+        }
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let error = institutional_payment_quote_http_response(
+            &client,
+            &request,
+            &checkpoint,
+            &snapshots,
+            mk_response(
+                StatusCode::BAD_GATEWAY,
+                b"original proxy refusal".to_vec(),
+                Some("text/html"),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<crate::Error>(), Some(crate::Error::Http {
+            operation: "validation_fee.institutional.quote", status: 502, body, ..
+        }) if body == b"original proxy refusal")
+        );
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn institutional_payment_quote_rejects_ambiguous_media_before_decoding() {
+        let (client, request, checkpoint) = institutional_payment_quote_http_fixture();
+        for media in [
+            None,
+            Some(APPLICATION_JSON),
+            Some("application/x-norito, application/json"),
+            Some("application/x-norito; charset=utf-8"),
+            Some("application/x-norito "),
+        ] {
+            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let error = institutional_payment_quote_http_response(
+                &client,
+                &request,
+                &checkpoint,
+                &snapshots,
+                mk_response(StatusCode::OK, vec![1], media),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<crate::Error>(),
+                Some(crate::Error::Decode { .. })
+            ));
+            assert_eq!(snapshots.lock().unwrap().len(), 1);
+        }
+        let mut duplicate = mk_response(StatusCode::OK, vec![1], Some(APPLICATION_NORITO));
+        duplicate
+            .headers_mut()
+            .append("content-type", APPLICATION_NORITO.parse().unwrap());
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let error = institutional_payment_quote_http_response(
+            &client,
+            &request,
+            &checkpoint,
+            &snapshots,
+            duplicate,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::Error>(),
+            Some(crate::Error::Decode { .. })
+        ));
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let error = institutional_payment_quote_http_response(
+            &client,
+            &request,
+            &checkpoint,
+            &snapshots,
+            mk_response(StatusCode::OK, vec![1], Some(APPLICATION_NORITO)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::Error>(),
+                Some(crate::Error::CanonicalDecode(_))
+            ),
+            "canonical decoder failure must retain its original typed cause: {error:#}"
+        );
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn institutional_payment_quote_enforces_response_cap_on_every_status() {
+        let (client, request, checkpoint) = institutional_payment_quote_http_fixture();
+        let maximum = super::VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES;
+        for status in [StatusCode::OK, StatusCode::CONFLICT] {
+            for length in [maximum, maximum + 1] {
+                let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+                let error = institutional_payment_quote_http_response(
+                    &client,
+                    &request,
+                    &checkpoint,
+                    &snapshots,
+                    mk_response(status, vec![b'x'; length], Some(APPLICATION_NORITO)),
+                )
+                .await
+                .unwrap_err();
+                let typed = error
+                    .downcast_ref::<crate::Error>()
+                    .expect("typed boundary failure");
+                if length > maximum {
+                    assert!(
+                        matches!(typed, crate::Error::ResponseTooLarge { maximum: limit, actual: Some(actual) }
+                            if *limit == maximum && *actual == length),
+                        "{error:#}"
+                    );
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("response exceeds the {maximum} byte limit")),
+                        "{error:#}"
+                    );
+                } else if status == StatusCode::OK {
+                    assert!(
+                        matches!(typed, crate::Error::CanonicalDecode(_)),
+                        "{error:#}"
+                    );
+                } else {
+                    assert!(
+                        matches!(typed, crate::Error::Http { status: 409, body, .. } if body.len() == maximum)
+                    );
+                }
+                assert_eq!(snapshots.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn institutional_payment_quote_refuses_invalid_intent_before_dispatch() {
+        let (client, valid, checkpoint) = institutional_payment_quote_http_fixture();
+        for case in 0..3 {
+            let mut request = valid.clone();
+            match case {
+                0 => request.principal_minor_units = "01".into(),
+                1 => request.operation = "retail_payment".into(),
+                _ => request.trusted_checkpoint_height = (checkpoint.height() + 1).to_string(),
+            }
+            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let error = institutional_payment_quote_http_response(
+                &client,
+                &request,
+                &checkpoint,
+                &snapshots,
+                empty_response(StatusCode::OK),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<crate::Error>(),
+                Some(crate::Error::InvalidRequest { .. })
+            ));
+            assert!(snapshots.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn institutional_payment_quote_preserves_transport_kind_without_retry() {
+        let (client, request, checkpoint) = institutional_payment_quote_http_fixture();
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let captured = snapshots.clone();
+        let transport = DefaultHttpTransport::mock(Arc::new(move |snapshot| {
+            captured.lock().unwrap().push(snapshot);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "original quote read interrupted",
+            )
+            .into())
+        }));
+        let client = client.with_test_http_transport(transport);
+        let error = account_context(&client)
+            .institutional_payment_quote(&request, [1; 32], &checkpoint)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::Error>(),
+            Some(crate::Error::Transport {
+                operation: "validation_fee.institutional.quote",
+                kind: crate::TransportErrorKind::Io(std::io::ErrorKind::ConnectionReset),
+                ..
+            })
+        ));
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn fee_quote_preserves_the_exact_unsigned_payload_and_is_canonically_signed() {
         let client = client_with_base_url(base_url());
@@ -36754,3 +37268,6 @@ fn captured_contract_code_frame_identity() {
         "iroha::client::ContractCodeBytesResponse",
     );
 }
+
+#[path = "client/institutional_payment_operations.rs"]
+mod institutional_payment_operations;

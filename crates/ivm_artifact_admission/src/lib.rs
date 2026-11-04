@@ -40,6 +40,7 @@ pub struct VerifiedContractArtifact {
     // Only the native verifier creates the immutable executable range seal.
     admitted_program: admitted_program::AdmittedProgramSeal,
     private_input_entrypoints: Vec<String>,
+    host_profile: ivm_abi::HostProfileV1,
     /// Validated fixed-header execution metadata.
     pub metadata: ProgramMetadata,
     /// Fixed metadata header length in artifact bytes.
@@ -57,6 +58,11 @@ pub struct VerifiedContractArtifact {
     pub manifest: ContractManifest,
 }
 impl VerifiedContractArtifact {
+    /// Immutable profile admitted from matching original header and contract-interface hashes.
+    #[must_use]
+    pub fn host_profile(&self) -> ivm_abi::HostProfileV1 {
+        self.host_profile
+    }
     /// Entrypoints whose admitted control-flow graph reaches raw private-witness input.
     ///
     /// Derived from the same transitive syscall analysis used by artifact admission. These
@@ -193,6 +199,7 @@ fn verified_from_parts(
         provenance: None,
     };
     VerifiedContractArtifact {
+        host_profile: parsed.host_profile,
         private_input_entrypoints,
         admitted_program: admitted_program::AdmittedProgramSeal::new(
             &parsed.metadata,
@@ -264,7 +271,7 @@ fn validate_contract_envelope<'a>(
         .contract_interface
         .as_ref()
         .ok_or_else(|| ContractArtifactError::invalid("missing required CNTR section"))?;
-    let policy = match metadata.abi_version {
+    let _policy = match metadata.abi_version {
         1 => SyscallPolicy::AbiV1,
         other => {
             return Err(ContractArtifactError::invalid(format!(
@@ -272,7 +279,7 @@ fn validate_contract_envelope<'a>(
             )));
         }
     };
-    let expected_abi_hash = ivm_abi::syscalls::compute_abi_hash(policy);
+    let expected_abi_hash = parsed.host_profile.hash();
     if contract_interface.abi_hash != expected_abi_hash {
         return Err(ContractArtifactError::abi_hash_mismatch(
             expected_abi_hash,
@@ -329,7 +336,7 @@ fn validate_koto_test_envelope(
             "generic IVM 1.1 Kotodama test harness must not embed DBG1 metadata",
         ));
     }
-    let expected_abi_hash = ivm_abi::syscalls::compute_abi_hash(SyscallPolicy::AbiV1);
+    let expected_abi_hash = parsed.host_profile.hash();
     if contract_interface.abi_hash != expected_abi_hash {
         return Err(ContractArtifactError::abi_hash_mismatch(
             expected_abi_hash,
@@ -964,3 +971,6 @@ mod tests {
         norito::to_bytes(value).expect("encode canonical capability value")
     }
 }
+
+#[cfg(test)]
+mod host_profile_tests;

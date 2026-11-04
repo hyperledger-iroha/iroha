@@ -119,6 +119,10 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
         "Read the current execution authority.",
     ),
     ("context::block_height", "Read the current block height."),
+    (
+        "context::block_time_ms",
+        "Read the native execution-header timestamp under the explicit execution-header-clock-v1 target; baseline compilation and missing ledger context reject.",
+    ),
     ("context::chain_id", "Read the encoded chain identity."),
     (
         "context::kotoage",

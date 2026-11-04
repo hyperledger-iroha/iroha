@@ -753,3 +753,92 @@ fn block_start_lapses_a_change_set_that_would_strand_a_live_amx_transaction() {
     assert_eq!(activated, Some(ChangeSetStatusV1::Activated(150)));
     assert_eq!(selection.id().unwrap(), change.successor);
 }
+
+#[test]
+fn immutable_clock_host_activation_requires_validator_support_and_preserves_baseline() {
+    use crate::runtime::{
+        catalog::HEADER_CLOCK_MODULE,
+        host_profile::{HostProfileUse, require_host_profile},
+    };
+    let catalog = release_catalog().unwrap();
+    let storage = published();
+    let change = catalog
+        .activation(
+            HEADER_CLOCK_MODULE,
+            &catalog.baseline,
+            &PublishedDefinitions(&storage.view()),
+            network(),
+            150,
+            [0x51; 32],
+        )
+        .unwrap();
+    admit(
+        &change,
+        &network(),
+        50,
+        notice(),
+        &baseline(),
+        &BTreeMap::new(),
+        &PublishedDefinitions(&storage.view()),
+    )
+    .unwrap();
+    let baseline_profile = ivm::HostProfileV1::Baseline;
+    let clock = ivm::HostProfileV1::ExecutionHeaderClock;
+    let without_support = scheduled_state(&change, &validators(), 0);
+    let not_activated = without_support.try_block(header_at(150)).unwrap();
+    assert!(
+        require_host_profile(
+            &not_activated.world,
+            clock.hash(),
+            150,
+            HostProfileUse::Execute
+        )
+        .is_err()
+    );
+    assert_eq!(
+        require_host_profile(
+            &not_activated.world,
+            baseline_profile.hash(),
+            150,
+            HostProfileUse::Execute
+        )
+        .unwrap(),
+        baseline_profile
+    );
+    let supported = scheduled_state(&change, &validators(), 4);
+    {
+        let before = supported.try_block(header_at(149)).unwrap();
+        assert!(
+            require_host_profile(&before.world, clock.hash(), 149, HostProfileUse::Publish)
+                .is_err()
+        );
+    }
+    let activated = supported.try_block(header_at(150)).unwrap();
+    assert_eq!(
+        activated
+            .world
+            .runtime_change_sets
+            .get(&change.id().unwrap())
+            .unwrap()
+            .status,
+        ChangeSetStatusV1::Activated(150)
+    );
+    for profile in [baseline_profile, clock] {
+        assert_eq!(
+            require_host_profile(
+                &activated.world,
+                profile.hash(),
+                150,
+                HostProfileUse::Execute
+            )
+            .unwrap(),
+            profile
+        );
+    }
+    let mut expected = catalog.baseline.clone();
+    expected
+        .active
+        .push(catalog.host_profile_definition(clock).unwrap());
+    expected.active.sort_unstable();
+    assert_eq!(*activated.world.runtime_selection.get(), expected);
+}

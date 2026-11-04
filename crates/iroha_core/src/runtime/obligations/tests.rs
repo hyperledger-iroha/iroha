@@ -945,3 +945,43 @@ fn live_obligations_are_empty_only_without_any_class() {
         assert!(!live.is_empty(), "{live:?}");
     }
 }
+
+#[test]
+fn immutable_host_restrictions_cannot_strand_known_controlled_lock_completion() {
+    let catalog = release_catalog().unwrap();
+    let baseline = &catalog.baseline;
+    let host = catalog
+        .host_profile_definition(ivm::HostProfileV1::Baseline)
+        .unwrap();
+    let live = LiveObligations::with_escrows(1);
+    for restriction in [
+        RestrictionV1::AdmissionClosed(10),
+        RestrictionV1::CompletionOnly(10),
+        RestrictionV1::Disabled(10),
+    ] {
+        let mut successor = baseline.clone();
+        successor.restrictions = vec![RestrictionEntryV1 {
+            definition: host,
+            restriction,
+        }];
+        assert!(stranded(baseline, &successor, &catalog.definitions, &live).is_some());
+        assert_eq!(
+            stranded(
+                baseline,
+                &successor,
+                &catalog.definitions,
+                &LiveObligations::default()
+            ),
+            None
+        );
+    }
+    let mut deprecated = baseline.clone();
+    deprecated.restrictions = vec![RestrictionEntryV1 {
+        definition: host,
+        restriction: RestrictionV1::Deprecated(10),
+    }];
+    assert_eq!(
+        stranded(baseline, &deprecated, &catalog.definitions, &live),
+        None
+    );
+}

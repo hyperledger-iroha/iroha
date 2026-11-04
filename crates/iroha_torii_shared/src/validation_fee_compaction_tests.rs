@@ -36,7 +36,7 @@ fn authorized(proposal: &ProposalKind, height: u64) -> ValidationFeeParliamentAu
     authorization
 }
 
-fn registry(network_id: NetworkId) -> ValidationFeePolicyRegistryV1 {
+pub(crate) fn registry(network_id: NetworkId) -> ValidationFeePolicyRegistryV1 {
     let asset = |domain, name: &str| {
         AssetDefinitionId::derive_from_components(
             DomainId::try_new(domain, "universal").expect("fixture asset domain"),
@@ -131,11 +131,14 @@ fn registry(network_id: NetworkId) -> ValidationFeePolicyRegistryV1 {
 
 // Independently construct the ordinary-write path for the two fixture leaves. The
 // fixture's native lane proof computes and authenticates the same root separately.
-fn policy_path(witness: &ExecWitness) -> ValidationFeePolicyWitnessProofV1 {
+pub(crate) fn ordinary_path(
+    witness: &ExecWitness,
+    key: &[u8],
+) -> ValidationFeePolicyWitnessProofV1 {
     let write = witness
         .writes
         .iter()
-        .find(|write| write.key == VALIDATION_FEE_POLICY_WITNESS_KEY_V1)
+        .find(|write| write.key == key)
         .expect("policy ordinary write");
     let empty = Hash::new([]);
     let mut nodes: BTreeMap<[u8; 32], Hash> = witness
@@ -185,8 +188,25 @@ fn policy_path(witness: &ExecWitness) -> ValidationFeePolicyWitnessProofV1 {
     }
 }
 
-#[test]
-fn compacted_policy_proof_preserves_immutable_genesis_and_rejects_tampering() {
+fn certified_projection_fixture(
+    include_runtime: bool,
+    more_available: bool,
+    adjust: impl FnOnce(&mut iroha_data_model::institutional_fee_projection::InstitutionalRuntimeSelectionCommitmentV1),
+) -> (
+    ValidationFeeCurrentPolicyProofV2,
+    SumeragiFinalityCheckpoint,
+    [u8; 32],
+) {
+    use iroha_data_model::{
+        institutional_fee_projection::{
+            INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1, InstitutionalProtocolStateV1,
+            InstitutionalRuntimeSelectionCommitmentV1, InstitutionalRuntimeSelectionWitnessProofV1,
+        },
+        runtime::{
+            definition::{DefinitionId, SelectionId},
+            lifecycle::RootScopeV1,
+        },
+    };
     let mut chain = NativeFinalityFixture::new();
     let network = chain.network_id();
     let checkpoint = chain.checkpoint();
@@ -212,7 +232,7 @@ fn compacted_policy_proof_preserves_immutable_genesis_and_rejects_tampering() {
     let lanes =
         SumeragiLaneStateCommitment::from_state(network, height, &SumeragiLaneState::default())
             .expect("canonical empty lane state");
-    let witness = ExecWitness {
+    let mut witness = ExecWitness {
         writes: vec![
             ExecKv {
                 key: SUMERAGI_LANE_STATE_WITNESS_KEY.to_vec(),
@@ -225,29 +245,72 @@ fn compacted_policy_proof_preserves_immutable_genesis_and_rejects_tampering() {
         ],
         ..ExecWitness::default()
     };
+    let mut runtime = InstitutionalRuntimeSelectionCommitmentV1 {
+        schema_version: 1,
+        network_id: network,
+        evaluated_height: height,
+        evaluated_timestamp_ms: timestamp,
+        root_scope: RootScopeV1::Universal,
+        selection_id: SelectionId([0xab; 32]),
+        services_profile_id: DefinitionId([0xcd; 32]),
+        institutional_protocol: InstitutionalProtocolStateV1::Inactive,
+    };
+    adjust(&mut runtime);
+    if include_runtime {
+        witness.writes.push(ExecKv {
+            key: INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1.to_vec(),
+            value: norito::encode_canonical(&runtime).unwrap(),
+        });
+    }
+    let runtime_witness = include_runtime.then(|| {
+        let path = ordinary_path(&witness, INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1);
+        InstitutionalRuntimeSelectionWitnessProofV1 {
+            key: path.key,
+            value: path.value,
+            siblings: path.siblings,
+        }
+    });
     let block = chain.block_with_submitted_work(header);
     let certified = chain.certify_with_witness(block, &witness);
     let verified = chain
         .verifier()
         .verify_retained_decision(&certified)
         .expect("genuine exact-quorum certificate");
-    let proof = ValidationFeeCurrentPolicyProofV1 {
-        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+    let proof = ValidationFeeCurrentPolicyProofV2 {
+        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V2,
         registry: Some(compacted),
-        policy_witness: policy_path(&witness),
+        policy_witness: ordinary_path(&witness, VALIDATION_FEE_POLICY_WITNESS_KEY_V1),
+        runtime_witness,
         finality_chain: vec![checkpoint.tip().clone(), certified],
         evaluated_context_id: verified.context_id(),
         evaluated_block_height: height,
         evaluated_block_hash: hex::encode(verified.header().hash().as_ref()),
-        observed_ledger_tip_height: height,
-        more_available: false,
+        observed_ledger_tip_height: height + u64::from(more_available),
+        more_available,
     };
+    (proof, checkpoint, genesis_hash)
+}
+
+#[test]
+fn compacted_policy_proof_preserves_immutable_genesis_and_rejects_tampering() {
+    let (proof, checkpoint, genesis_hash) = certified_projection_fixture(true, false, |_| {});
+    let network = checkpoint.network_id();
+    let height = proof.evaluated_block_height;
     let encoded = norito::encode_canonical(&proof).expect("canonical compacted proof");
-    let proof: ValidationFeeCurrentPolicyProofV1 =
+    let proof: ValidationFeeCurrentPolicyProofV2 =
         norito::decode_canonical(&encoded).expect("compacted proof Norito roundtrip");
-    let (projection, promoted) = proof
+    let (page, promoted) = proof
         .verify_with_immutable_binding(network, genesis_hash, &checkpoint)
         .expect("compaction preserves original immutable deployment binding");
+    let projection = page
+        .projection
+        .as_ref()
+        .expect("authenticated same-cut runtime");
+    assert_eq!(page.schema, "iroha.validation_fee.verified_policy_page.v2");
+    assert_eq!(page.version, 2);
+    assert_eq!(page.evaluated_block_height, height.to_string());
+    assert_eq!(page.evaluated_context_id, projection.evaluated_context_id);
+    assert!(!page.more_available);
     assert_eq!(
         projection.policy_chain_genesis_hash,
         hex::encode(genesis_hash)
@@ -278,5 +341,200 @@ fn compacted_policy_proof_preserves_immutable_genesis_and_rejects_tampering() {
                 "changing both offered and pinned anchor cannot forge the certified registry"
             )
             .contains("differs from its finalized snapshot commitment")
+    );
+}
+
+#[test]
+fn progress_page_promotes_checkpoint_without_inventing_runtime_or_refreshing_policy() {
+    let (proof, checkpoint, genesis_hash) = certified_projection_fixture(false, true, |_| {});
+    let (page, promoted) = proof
+        .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+        .unwrap();
+    assert!(page.projection.is_none());
+    assert!(page.more_available);
+    assert!(promoted.height() > checkpoint.height());
+    assert_eq!(page.evaluated_block_height, promoted.height().to_string());
+    let json = norito::json::to_value(&page).unwrap();
+    assert!(json["projection"].is_null());
+    assert_eq!(
+        json["evaluated_block_height"].as_str(),
+        Some(page.evaluated_block_height.as_str())
+    );
+    let decoded: ValidationFeeVerifiedPageV2 = norito::json::from_value(json).unwrap();
+    assert_eq!(decoded, page);
+    let mut absent_at_final_tip = proof;
+    absent_at_final_tip.more_available = false;
+    absent_at_final_tip.observed_ledger_tip_height = absent_at_final_tip.evaluated_block_height;
+    assert!(
+        absent_at_final_tip
+            .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+            .unwrap_err()
+            .contains("no authenticated institutional runtime")
+    );
+}
+
+#[test]
+fn authenticated_runtime_must_join_exact_network_root_height_and_time() {
+    use iroha_data_model::runtime::lifecycle::RootScopeV1;
+    for mutation in 0..4 {
+        let (proof, checkpoint, genesis_hash) =
+            certified_projection_fixture(true, false, |runtime| match mutation {
+                0 => runtime.evaluated_height += 1,
+                1 => runtime.evaluated_timestamp_ms += 1,
+                2 => runtime.root_scope = RootScopeV1::DataSpace(DataSpaceId::new(12)),
+                _ => {
+                    runtime.network_id = NetworkId::from_genesis_hash(
+                        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"another genesis")),
+                    )
+                }
+            });
+        assert!(
+            proof
+                .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+                .unwrap_err()
+                .contains("exact certified policy cut")
+        );
+    }
+}
+
+#[test]
+fn runtime_inclusion_cannot_be_substituted_or_relabelled_as_inactive() {
+    let (proof, checkpoint, genesis_hash) = certified_projection_fixture(true, true, |_| {});
+    let (page, _) = proof
+        .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+        .unwrap();
+    assert!(page.more_available);
+    assert!(
+        page.projection.is_some(),
+        "nonnull intermediate evidence is still historical only"
+    );
+    let mut altered = proof.clone();
+    altered.runtime_witness.as_mut().unwrap().siblings[0] = Hash::new(b"unrelated tree");
+    assert!(
+        altered
+            .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+            .unwrap_err()
+            .contains("synthetic write proof is invalid")
+    );
+    let mut altered = proof.clone();
+    altered.runtime_witness.as_mut().unwrap().key = VALIDATION_FEE_POLICY_WITNESS_KEY_V1.to_vec();
+    assert!(
+        altered
+            .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+            .is_err()
+    );
+    let mut altered = proof;
+    altered.runtime_witness.as_mut().unwrap().value.push(0);
+    assert!(
+        altered
+            .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+            .is_err()
+    );
+}
+
+#[test]
+fn nonterminal_page_must_advance_but_exact_terminal_tip_can_be_reverified() {
+    let (mut proof, checkpoint, genesis_hash) = certified_projection_fixture(true, false, |_| {});
+    let (_, promoted) = proof
+        .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &checkpoint)
+        .unwrap();
+    proof.finality_chain = vec![proof.finality_chain.last().unwrap().clone()];
+    let (page, again) = proof
+        .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &promoted)
+        .unwrap();
+    assert_eq!(
+        again.encode_canonical().unwrap(),
+        promoted.encode_canonical().unwrap()
+    );
+    assert_eq!(page.trusted_checkpoint_height, page.evaluated_block_height);
+    assert!(page.projection.is_some());
+    proof.more_available = true;
+    proof.observed_ledger_tip_height += 1;
+    assert!(
+        proof
+            .verify_with_immutable_binding(checkpoint.network_id(), genesis_hash, &promoted)
+            .is_err()
+    );
+}
+
+#[test]
+fn complete_pricing_projection_retains_every_unchanged_native_policy_field() {
+    let chain = NativeFinalityFixture::new();
+    for entry in registry(chain.network_id()).registered_policies {
+        let projected = verified_current_policy(&entry).unwrap().unwrap();
+        assert_eq!(projected.schema_version, entry.policy.schema_version);
+        assert_eq!(
+            projected.previous_policy_hash,
+            entry.policy.previous_policy_hash.map(hex::encode)
+        );
+        assert_eq!(
+            projected.treasury_account_id,
+            entry.policy.treasury_account_id
+        );
+        assert_eq!(projected.exemption_classes, entry.policy.exemption_classes);
+        let json = norito::json::to_value(&projected).unwrap();
+        assert!(
+            json.as_object()
+                .unwrap()
+                .contains_key("previous_policy_hash")
+        );
+        assert!(
+            !json
+                .as_object()
+                .unwrap()
+                .contains_key("institutional_multisig_accounts")
+        );
+        let decoded: ValidationFeeVerifiedCurrentPolicyV1 = norito::json::from_value(json).unwrap();
+        assert_eq!(decoded, projected);
+    }
+}
+
+#[test]
+fn verified_policy_page_json_has_an_independent_exact_utf8_output_bound() {
+    let captured: norito::json::Value = norito::json::from_str(include_str!(
+        "../tests/fixtures/fee_page_v2_native_codec_capture.json"
+    ))
+    .unwrap();
+    let mut page: ValidationFeeVerifiedPageV2 =
+        norito::json::from_value(captured["page_terminal"].clone()).unwrap();
+    let network: NetworkId =
+        norito::json::from_str(&norito::json::to_json(&page.network_id).unwrap()).unwrap();
+    let registry = registry(network);
+    let projection = page.projection.as_mut().unwrap();
+    projection.current_policy = verified_current_policy(&registry.registered_policies[0]).unwrap();
+    let conversion = &registry.payout_policies.entries[0];
+    projection.conversion_policy = Some(ValidationFeeVerifiedConversionPolicyV1 {
+        revision: conversion.revision,
+        binding: conversion.payout_binding.clone(),
+        authority: verified_parliament_proposal(
+            "ValidationFeePayoutLifecycleV1",
+            &conversion.parliament_authorization,
+        )
+        .unwrap(),
+        lifecycle_seal_hash: hex::encode(conversion.lifecycle_seal),
+    });
+    for protocol in [
+        ValidationFeeVerifiedInstitutionalProtocolV1::Inactive,
+        norito::json::from_value(captured["institutional_protocol_selected"].clone()).unwrap(),
+    ] {
+        page.projection.as_mut().unwrap().institutional_protocol = protocol;
+        assert_eq!(
+            verified_policy_page_json_v2(&page).unwrap(),
+            norito::json::to_json(&page).unwrap()
+        );
+    }
+    page.projection = None;
+    page.more_available = true;
+    let length = verified_policy_page_json_v2(&page).unwrap().len();
+    page.schema
+        .push_str(&"x".repeat(VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES_V2 - length));
+    assert_eq!(
+        verified_policy_page_json_v2(&page).unwrap().len(),
+        VALIDATION_FEE_VERIFIED_PAGE_MAX_JSON_BYTES_V2
+    );
+    page.schema.push('界');
+    assert!(
+        verified_policy_page_json_v2(&page).is_err(),
+        "UTF-8 bytes, not character count, bound the output"
     );
 }

@@ -39,10 +39,10 @@ export {
   VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH,
   VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
   createValidationFeeConsensusApi,
-  encodeValidationFeeCurrentPolicyProofRequestV1,
+  encodeValidationFeeCurrentPolicyProofRequestV2,
   normalizeValidationFeeCheckpointV1,
   normalizeValidationFeeLedgerBindingV1,
-  verifyValidationFeeCurrentPolicyProofV1,
+  verifyValidationFeeCurrentPolicyProofV2,
 } from "./validationFeeConsensus.js";
 
 export { createSorafsReplicationResponseNormalizer } from "./sorafsReplicationResponses.js";

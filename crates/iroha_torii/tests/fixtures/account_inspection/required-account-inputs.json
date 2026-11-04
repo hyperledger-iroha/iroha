@@ -1,0 +1,2422 @@
+{
+  "schema": "cbsi.native_account_capture_inputs.v1",
+  "scope": "Public static account selectors only; no frames, archive re-encoding, secrets, network calls, or native generation.",
+  "native_capture_requirement": "Capture native parse result for exact account_id and context, full account_id_norito_base64 from encode_canonical(AccountId), exact native controller and canonical_hex. Do not reinterpret fixture_canonical_hex or promote predecessor bare account_archive_b64 to full frames.",
+  "account_count": 46,
+  "distinct_literal_prefix_pair_count": 46,
+  "conflicting_prefix_literal_count": 0,
+  "shared_e2e_prefix_validation_count": 4,
+  "source_count": 15,
+  "sources": [
+    {
+      "id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+      "path": "cbsi-banking-wallet/tests/fixtures/native-fee-accounts.json",
+      "bytes": 2980,
+      "sha256": "20868c80f01c8950ea2d93e99a76a8ae431d8aae51e6e8cc65785134a933d2b5"
+    },
+    {
+      "id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+      "path": "cbsi-banking-wallet/tests/fixtures/browser_review_fixture_v1.json",
+      "bytes": 25021,
+      "sha256": "0e2a45f71a6acc528724ecfb070095fb4358fb245871449e79fdbefa70350120"
+    },
+    {
+      "id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+      "path": "cbsi-banking-wallet/tests/fixtures/native-e2e-accounts.json",
+      "bytes": 6046,
+      "sha256": "6e03ee578a0bc09186812eb1d9dfd7822136c69c3ca42974fac00d16ca19be7d"
+    },
+    {
+      "id": "live/cbsi-fi-core/native-fee-accounts.json",
+      "path": "cbsi-fi-core/tests/fixtures/native-fee-accounts.json",
+      "bytes": 2980,
+      "sha256": "20868c80f01c8950ea2d93e99a76a8ae431d8aae51e6e8cc65785134a933d2b5"
+    },
+    {
+      "id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+      "path": "cbsi-fi-core/tests/fixtures/browser_review_fixture_v1.json",
+      "bytes": 25021,
+      "sha256": "0e2a45f71a6acc528724ecfb070095fb4358fb245871449e79fdbefa70350120"
+    },
+    {
+      "id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-fee-accounts.json",
+      "bytes": 2980,
+      "sha256": "20868c80f01c8950ea2d93e99a76a8ae431d8aae51e6e8cc65785134a933d2b5"
+    },
+    {
+      "id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/fixtures/browser_review_fixture_v1.json",
+      "bytes": 25021,
+      "sha256": "0e2a45f71a6acc528724ecfb070095fb4358fb245871449e79fdbefa70350120"
+    },
+    {
+      "id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-e2e-accounts.json",
+      "bytes": 6046,
+      "sha256": "6e03ee578a0bc09186812eb1d9dfd7822136c69c3ca42974fac00d16ca19be7d"
+    },
+    {
+      "id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/fixtures/native-fee-accounts.json",
+      "bytes": 2980,
+      "sha256": "20868c80f01c8950ea2d93e99a76a8ae431d8aae51e6e8cc65785134a933d2b5"
+    },
+    {
+      "id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/fixtures/browser_review_fixture_v1.json",
+      "bytes": 25021,
+      "sha256": "0e2a45f71a6acc528724ecfb070095fb4358fb245871449e79fdbefa70350120"
+    },
+    {
+      "id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-fee-accounts.json",
+      "bytes": 2980,
+      "sha256": "20868c80f01c8950ea2d93e99a76a8ae431d8aae51e6e8cc65785134a933d2b5"
+    },
+    {
+      "id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/fixtures/browser_review_fixture_v1.json",
+      "bytes": 25021,
+      "sha256": "0e2a45f71a6acc528724ecfb070095fb4358fb245871449e79fdbefa70350120"
+    },
+    {
+      "id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-e2e-accounts.json",
+      "bytes": 6046,
+      "sha256": "6e03ee578a0bc09186812eb1d9dfd7822136c69c3ca42974fac00d16ca19be7d"
+    },
+    {
+      "id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/fixtures/native-fee-accounts.json",
+      "bytes": 2980,
+      "sha256": "20868c80f01c8950ea2d93e99a76a8ae431d8aae51e6e8cc65785134a933d2b5"
+    },
+    {
+      "id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/fixtures/browser_review_fixture_v1.json",
+      "bytes": 25021,
+      "sha256": "0e2a45f71a6acc528724ecfb070095fb4358fb245871449e79fdbefa70350120"
+    }
+  ],
+  "accounts": [
+    {
+      "account_id": "soramYXkｿuDｦMﾆHJﾚｱGXTｷﾆ166ﾄpｸﾜﾂVﾍﾁxｱUｱzﾒT9ﾋG7DwﾛTｾﾕXvヰﾊﾗMVjoｴfpﾄﾔeFﾛヰｸﾄC2W4sﾒｺrqﾒTｷev6ﾂﾏErﾌuuuｾｱrｴpﾊ7T7PDX",
+      "fixture_canonical_hex": "0x0a010100020002010001002043046bfe4092b3e94994eada15dcc20d8aaa07b658fd3954eb8e0efb8bdca5de0100010020884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "fixture_public_key_hex": null,
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Nnﾗwｽzﾖhﾍ1X2UR6ﾄvﾂaﾊﾑﾀｲKBgZﾀﾖﾚpﾂﾌGLz2ｴｴS9BX9Y",
+      "fixture_canonical_hex": "0x020001200e34c045c22372f70828069cdc3df899c02d55ccc932a5470c2d152023a644aa",
+      "fixture_public_key_hex": "0e34c045c22372f70828069cdc3df899c02d55ccc932a5470c2d152023a644aa",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/8/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/8/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/8/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/8/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/8/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/8/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Nqﾛﾓﾃj4pU63QHｻ4ZﾁyﾔrｹLｻFWｦpﾏｼnGqReｱﾎﾕﾁﾃDBV8VM",
+      "fixture_canonical_hex": "0x0200012011fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+      "fixture_public_key_hex": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/7/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/7/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/7/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/7/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/7/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/7/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Nwﾖﾖ4ヰﾃtﾀvｴｹﾁnﾒEﾆSwKHﾏMｽoヱVｹﾍ9ｻCｱﾛVDｳ8xLHB99X",
+      "fixture_canonical_hex": "0x020001201a381879f8a8dc97361d012e3b472207cc7313ed1a81c918eebfa872b93414d9",
+      "fixture_public_key_hex": "1a381879f8a8dc97361d012e3b472207cc7313ed1a81c918eebfa872b93414d9",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/4/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/4/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/4/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/4/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/4/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/4/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1NxﾋkTｶpｵfﾁykﾐ9fKWAﾌﾔｹhﾌﾓｼﾉUSﾕWQpﾄﾒﾄﾀc1XRYF6A9",
+      "fixture_canonical_hex": "0x020001201bee74bb8f513f1b5357bc477c886ad96949d04740ccd13a22f912edf00dfe27",
+      "fixture_public_key_hex": "1bee74bb8f513f1b5357bc477c886ad96949d04740ccd13a22f912edf00dfe27",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/14/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/14/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/14/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/14/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/14/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/14/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Nｸ4ﾔｲnCJyq1phYｼﾎｲｿｻVｸEreﾊヰmﾎpﾋRｹLdcﾎﾚzﾃGJELS7",
+      "fixture_canonical_hex": "0x0200012043046bfe4092b3e94994eada15dcc20d8aaa07b658fd3954eb8e0efb8bdca5de",
+      "fixture_public_key_hex": "43046bfe4092b3e94994eada15dcc20d8aaa07b658fd3954eb8e0efb8bdca5de",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1NﾀUPaWﾁA1aipｶﾂYQmfWdﾍﾃﾙｦfﾜbznnGfsｹヱﾚ111U2NHTE",
+      "fixture_canonical_hex": "0x02000120332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5",
+      "fixture_public_key_hex": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/13/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/13/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/13/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/13/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/13/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/13/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Nﾃ62ﾃｴｿﾄGsLFﾂfz9VFﾁiCﾓｿjWﾚa2kZhhTヰ2ｶbﾔﾓ1R99XY",
+      "fixture_canonical_hex": "0x020001204c71b3dc27513f994bd3391fdfcc6300b2e7daf180979468b34e432cf14e5e35",
+      "fixture_public_key_hex": "4c71b3dc27513f994bd3391fdfcc6300b2e7daf180979468b34e432cf14e5e35",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/9/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/9/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/9/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/9/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/9/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/9/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Nﾆﾗ23ﾗbﾍWﾛJﾎｸﾀpHkwezｽﾒiﾄhﾖyﾋ5ﾄｵXPaﾚヰ8ｲrS6EXUB",
+      "fixture_canonical_hex": "0x0200012023b631709df22832a04b29a1677ab761058ecb42329e14fd484269e63fe55c60",
+      "fixture_public_key_hex": "23b631709df22832a04b29a1677ab761058ecb42329e14fd484269e63fe55c60",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/16/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/16/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/16/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/16/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/16/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/16/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1NﾉZK5XﾂzﾀﾔﾃZﾅbC1Cqsヱﾏｽﾖ4A1ｸRkﾅKbCQﾂRﾀ9ﾄVCP9T1",
+      "fixture_canonical_hex": "0x0200012040b0f498a16f2b943d74dc4f9d4acc05d0de9c935dd569ae831cf8fcdd4e3feb",
+      "fixture_public_key_hex": "40b0f498a16f2b943d74dc4f9d4acc05d0de9c935dd569ae831cf8fcdd4e3feb",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/17/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/17/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/17/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/17/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/17/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/17/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PJLｻﾕ1cwﾚﾔﾅFｲｱjﾚﾊｸｹﾜBﾒｼﾛPﾑｳｦｴwﾏｵヰvaヱﾌヰtC8XCY4",
+      "fixture_canonical_hex": "0x0200012074f85cda34d1c27c4621484731e91579c3d9c6cfc0d94b281aa11e9162058aa9",
+      "fixture_public_key_hex": "74f85cda34d1c27c4621484731e91579c3d9c6cfc0d94b281aa11e9162058aa9",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PPbﾐ3ｿﾇｻS1PqRLEAE7R9ﾓﾃMvskｿﾏﾁJ1ﾋGﾈｾｵｻﾁｷ37P89L",
+      "fixture_canonical_hex": "0x020001207be29b98ba0937eadfa1fc1b47931f05dfce49faeee896c0f40c24a78d649fe6",
+      "fixture_public_key_hex": "7be29b98ba0937eadfa1fc1b47931f05dfce49faeee896c0f40c24a78d649fe6",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/12/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/12/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/12/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/12/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/12/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/12/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PQｿKﾒLｾ9ｷgoGﾗrGﾘﾀNhoq59iﾔXｽfﾖMﾃKrﾗｲｿDiQ8HEB4J",
+      "fixture_canonical_hex": "0x020001207dbebbdfb06cb2aefd5d856b69c37426a7abc2530e7dc876e2d80853c6fe29d6",
+      "fixture_public_key_hex": "7dbebbdfb06cb2aefd5d856b69c37426a7abc2530e7dc876e2d80853c6fe29d6",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/10/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/10/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/10/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/10/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/10/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/10/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PTYｷEヱｿsYbe7ｾｵﾆﾐﾓﾕiﾋｵYヱfﾍuGFTmｺiSaHxgﾅｼ3BYUD1",
+      "fixture_canonical_hex": "0x020001208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "fixture_public_key_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/0",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": true,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PYﾛ9ｵﾆﾘﾐ3Yf8wﾜｿﾋﾉajｼｱ6eﾑbHｱﾜｶBｳdUｺcヰｲnﾌNP21YC",
+      "fixture_canonical_hex": "0x02000120884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "fixture_public_key_hex": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+      "fixture_canonical_hex": "0x020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "fixture_public_key_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/1",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": true,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PbuReﾀｿヰzｿﾊoﾙｿﾖｸｶﾑaxZｻﾙ6Ta2knｲﾒcGZdﾕ1ｼﾋQAU8P2",
+      "fixture_canonical_hex": "0x020001208c3da879bd09c821b6356d9524de7386e422416aec74139a46f0301197d1b2db",
+      "fixture_public_key_hex": "8c3da879bd09c821b6356d9524de7386e422416aec74139a46f0301197d1b2db",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/1/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/1/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/1/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/1/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/1/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/1/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PbｵDｿﾏﾈﾐoV7zﾁｦ4cHﾌqk7ﾀw6NpﾐWqxﾘﾀzﾄCﾋﾆﾅ6UBPJP9",
+      "fixture_canonical_hex": "0x020001208ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+      "fixture_public_key_hex": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/5/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/5/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/5/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/5/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/5/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/5/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L",
+      "fixture_canonical_hex": "0x02000120a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "fixture_public_key_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PxﾏﾕgvAｵRkEKﾔｹiｻxGﾕｳヱwoﾐﾄgﾍgﾌcTkMｱHUﾋﾑD7KR8G3",
+      "fixture_canonical_hex": "0x02000120a8eebe0df1d72f384ba6d6172b1ade07d02a13b8e55a39a1c7e70676a86d5a07",
+      "fixture_public_key_hex": "a8eebe0df1d72f384ba6d6172b1ade07d02a13b8e55a39a1c7e70676a86d5a07",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/3/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/3/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/3/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/3/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/3/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/3/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PzｲヰuﾕNN9STD1JｾﾙﾅCﾘUｴｻｺvFﾂS4ﾁa2AﾀuｵﾃWﾗｾQTUTM3",
+      "fixture_canonical_hex": "0x02000120ab3fa2fdab77f98706c76697b42bc99d7b5f967cadcd59c19633ea502fd1dcf3",
+      "fixture_public_key_hex": "ab3fa2fdab77f98706c76697b42bc99d7b5f967cadcd59c19633ea502fd1dcf3",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/2/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/2/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/2/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/2/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/2/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/2/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1PヱﾊBﾁoeoﾉvTrbrQｹKkｻﾓFﾍｶｲｴﾃﾋXt9ﾎﾂrvﾊTﾉﾂiP8SDRE",
+      "fixture_canonical_hex": "0x02000120e5145a37d984d244ce11e69388cb36dedc828c1a277ca347d50f5076a60959e8",
+      "fixture_public_key_hex": "e5145a37d984d244ce11e69388cb36dedc828c1a277ca347d50f5076a60959e8",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/15/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/15/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/15/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/15/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/15/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/15/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Pﾅ7ﾘjﾕaヱb2MHﾅﾁipﾐｦﾕｺCヱﾜ5zﾅCdtFｿWｸﾏk64ﾃv9BTGEM",
+      "fixture_canonical_hex": "0x02000120c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109",
+      "fixture_public_key_hex": "c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/6/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/6/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/6/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/6/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/6/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/6/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Pﾐ8fｵ9VJﾔヰﾊSeｶPﾊ3s6ｼeﾛｾﾎ4ﾈﾉSAbHﾏｲYﾒｹﾀヰヰHFXWJQ",
+      "fixture_canonical_hex": "0x02000120e1b71abfd3232804261e423f36556f6b4185bed41fdfd00d769ce15a394f43ce",
+      "fixture_public_key_hex": "e1b71abfd3232804261e423f36556f6b4185bed41fdfd00d769ce15a394f43ce",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/11/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/11/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/11/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/11/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/11/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/11/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Pﾑｺg4yﾁJ6ﾙﾀXZﾉSj3iｦﾚSﾖqFﾕdndｴ5ﾈﾓaｾSfﾋ9ｶ1TN5EN",
+      "fixture_canonical_hex": "0x02000120ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "fixture_public_key_hex": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/2",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": true,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1Q2ﾜﾓ4bｳEDHﾏﾇｿSyFﾘk6bX74ﾙｦRﾙﾄM2GｻSｳｴpPヰｱ6HEY4T",
+      "fixture_canonical_hex": "0x02000120ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "fixture_public_key_hex": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/shared_fixture_literals/3",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": true,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "sorauﾛ1QEKCxThｷcﾒﾇEﾐﾉ4ﾇmﾀ5nMbﾉﾃｱﾔﾜrW6yﾆYyuﾏﾅFtVBFACH",
+      "fixture_canonical_hex": "0x02000120fcbe38632417bb5b875d49a3c02270633917c6093fd01ebb59ff6416e37afe0c",
+      "fixture_public_key_hex": "fcbe38632417bb5b875d49a3c02270633917c6093fd01ebb59ff6416e37afe0c",
+      "declared_network_prefixes": [
+        753
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/0/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/0/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/0/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/0/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/0/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/dashboard_accounts/accounts/0/account",
+          "declared_network_prefix": 753,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1NkﾍﾒRAﾌﾎzLsﾉaPg53ﾊﾐp6SﾏﾅﾏcgNJsﾇzkjﾃUｽAﾗMUUXV1",
+      "fixture_canonical_hex": "0x020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "fixture_public_key_hex": "0b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/12",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/12",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/12",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1Nm85vA3MburiyzsBﾙｷｿｾT8PdzuｾWSrMNﾘﾀbﾃTdN8MEM5T",
+      "fixture_canonical_hex": "0x020001200beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0cc",
+      "fixture_public_key_hex": "0beef5a9e679e6a3e134fe27837bff32c7cb5f5d44ea09bcb0e542bad6a4c0cc",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/14",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/14",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/14",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1NrﾑﾛﾔﾎRﾓMNｹEﾔﾙﾗdｶrﾎuﾑﾚcﾔKfﾆyﾓｸjVﾌTﾙﾖｾﾋｷGK5P4K",
+      "fixture_canonical_hex": "0x020001201398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+      "fixture_public_key_hex": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/8",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/8",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/8",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1Nｱdo2ｶｶｽｦﾃ4iTWzyoﾗGﾜ3ﾃtﾀ8Vﾆym5ywtt5PﾗﾋwP7NP2R",
+      "fixture_canonical_hex": "0x020001204e30e537da0d74adc0642b2c330da7732994c460585e39a70a1dd511a608c47b",
+      "fixture_public_key_hex": "4e30e537da0d74adc0642b2c330da7732994c460585e39a70a1dd511a608c47b",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/signer",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/signer",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/signer",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1NｸvrｼEﾋsﾅﾙshｶｸ7ヰPﾐﾔiﾔｦLRﾚｽYﾓﾕｲvﾑﾜ3ﾉｶqﾁZPKGSX5",
+      "fixture_canonical_hex": "0x0200012043a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c",
+      "fixture_public_key_hex": "43a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/10",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/10",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/10",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1P7ﾍﾕgｼﾀ6ヰﾔRﾚﾖﾀﾖgZeﾜヱFDﾑ47ﾍﾖｷQﾔTYVKMﾜWヱpH5N18R",
+      "fixture_canonical_hex": "0x0200012066be7e332c7a453332bd9d0a7f7db055f5c5ef1a06ada66d98b39fb6810c473a",
+      "fixture_public_key_hex": "66be7e332c7a453332bd9d0a7f7db055f5c5ef1a06ada66d98b39fb6810c473a",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/11",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/11",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/11",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1PDeﾔ2ｾaﾐ6ﾑﾘjﾀgﾚﾄﾌ6ｾyｸC7ﾛppｸJﾐJヱLｺoｳﾚi7SR26GU2",
+      "fixture_canonical_hex": "0x020001206e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+      "fixture_public_key_hex": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/4",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1PTYｷEヱｿsYbe7ｾｵﾆﾐﾓﾕiﾋｵYヱfﾍuGFTmｺiSaHxgﾅｼ3BYUD1",
+      "fixture_canonical_hex": "0x020001208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "fixture_public_key_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/1",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1PaQxﾄﾇRCﾛPﾑﾅLfｹiﾒｶHMﾖ9iPLw4ﾖPｦXKﾚﾁｦヰCv13TKYJL",
+      "fixture_canonical_hex": "0x020001208a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17",
+      "fixture_public_key_hex": "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/6",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/6",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/5",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/6",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/5",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+      "fixture_canonical_hex": "0x020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "fixture_public_key_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/1",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/0",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1PfvsﾜAUﾓCV9KkpUﾄ7XﾘoﾙEﾄhﾅoKﾖｷﾕGﾎｺSmｲｴヰｱCHHAFJ",
+      "fixture_canonical_hex": "0x0200012091a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+      "fixture_public_key_hex": "91a28a0b74381593a4d9469579208926afc8ad82c8839b7644359b9eba9a4b3a",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/13",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/13",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/13",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A",
+      "fixture_canonical_hex": "0x02000120cef83a365f125ef1cb8f040290a4c5d23561a24cc4c6782ac07506c77003af00",
+      "fixture_public_key_hex": "cef83a365f125ef1cb8f040290a4c5d23561a24cc4c6782ac07506c77003af00",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/runtime_sponsor/account",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/runtime_sponsor/account",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/runtime_sponsor/account",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/runtime_sponsor/account",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/runtime_sponsor/account",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/runtime_sponsor/account",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1Pﾑｺg4yﾁJ6ﾙﾀXZﾉSj3iｦﾚSﾖqFﾕdndｴ5ﾈﾓaｾSfﾋ9ｶ1TN5EN",
+      "fixture_canonical_hex": "0x02000120ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "fixture_public_key_hex": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/4",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/3",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1Q2ﾜﾓ4bｳEDHﾏﾇｿSyFﾘk6bX74ﾙｦRﾙﾄM2GｻSｳｴpPヰｱ6HEY4T",
+      "fixture_canonical_hex": "0x02000120ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "fixture_public_key_hex": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "live/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-fee-accounts.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/3",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/native-fee-accounts.json",
+          "json_pointer": "/accounts/2",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testuﾛ1QEnRヰ7Dﾑzmg1ﾊｻ4ﾈAcckｻsafiｳヱufｴｻｻPﾆｴﾖﾁﾉDR1Y5PX",
+      "fixture_canonical_hex": "0x02000120fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+      "fixture_public_key_hex": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/9",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/9",
+          "declared_network_prefix": 369
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/native-e2e-accounts.json",
+          "json_pointer": "/seeded/9",
+          "declared_network_prefix": 369
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testﾜヰ8ｽWﾔA8ﾋNbXﾀKﾛﾏﾐﾘrﾗWｱhﾁRNZLﾅAEiQｹﾎJﾈWzUﾛh2vﾑazﾎ4ﾑﾇﾄWﾋﾖ7ﾐﾎﾂｺ7M9A88H",
+      "fixture_canonical_hex": "0x0200033083128161698668c68ac2bfe35e5fa5b6494ed1937a9c8dd5dde8b2a666052ec13caad31ab50d6c74db477caa5021f5d4",
+      "fixture_public_key_hex": null,
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/3",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/3",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/3",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/3",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/3",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/3",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testﾜヰ8ｽXﾌﾊﾑﾄxｴｴｷvﾚbWﾅ8Vﾄヱ6odｦvｸﾋm5xﾉｿBFkwｸｺrﾍtﾖﾐヰQﾚTヱYﾏﾂYGGdHNkP9H4CNY",
+      "fixture_canonical_hex": "0x02000330841a9b897ef137fcf265621293e262afef741bcab8ebe5fe2933ac4ef43e115c6de6843eda328393165bee39d8c5bab0",
+      "fixture_public_key_hex": null,
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/2",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/2",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/2",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/2",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/2",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/2",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testﾜヰ8ｽuimdh9FﾂｦUｸﾈbﾕﾆヱMUYｴGｷﾙｹﾐRヱbﾐｷwﾄ6ﾃdDLPQﾋW496uﾙﾜFpﾈtHd4Hﾙﾎ45M1L5",
+      "fixture_canonical_hex": "0x02000330999c999f728b0829387f4e93732ee0479f911de0ce1e9409c8cea66cf99376f57db2e709892648f222d9f4e90db29b84",
+      "fixture_public_key_hex": null,
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/0",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/0",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/0",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/0",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/0",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/0",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    },
+    {
+      "account_id": "testﾜヰ8ｽﾙAQAｴﾆﾋﾍﾈﾋuﾙx1YｳBeﾌヱGﾕrﾔﾉｼｷU2ﾄｶUﾋdﾇｶiｻﾘヱnﾎﾀｦhﾛ6KApﾄｹtﾌmfWUGVEJ8",
+      "fixture_canonical_hex": "0x02000330a947d2f40023034c1514f07182b201e744a218d7082434474806f16bf9365761b31997709d21bb0ba8f275936d1926cc",
+      "fixture_public_key_hex": null,
+      "declared_network_prefixes": [
+        369
+      ],
+      "sources": [
+        {
+          "source_id": "live/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/1",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "live/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/1",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/1",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/1",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-banking-wallet/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/1",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        },
+        {
+          "source_id": "portal-v2-height/cbsi-fi-core/browser_review_fixture_v1.json",
+          "json_pointer": "/reviewed_bls_recipients/accounts/1",
+          "declared_network_prefix": 369,
+          "declared_network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+        }
+      ],
+      "context_conflict_requires_native_resolution": false,
+      "shared_e2e_literal_requires_native_prefix_validation": false,
+      "controller_kind": "native_inspection_required"
+    }
+  ],
+  "inspection_mock_and_dynamic_helper_sources": [
+    {
+      "path": "cbsi-banking-wallet/tests/crossapp-e2e/fixtures/stack.ts",
+      "sha256": "bc891565f1f1093983d551b868d28f4f07c8b5bcb1861a55e749c6ca91969a82",
+      "lines": [
+        1835
+      ]
+    },
+    {
+      "path": "cbsi-banking-wallet/tests/e2e/support.ts",
+      "sha256": "24e12147d2f0473374fbe4ec6f9e239fbef951696b4d07e28b8c1e26356930f6",
+      "lines": [
+        1190
+      ]
+    },
+    {
+      "path": "cbsi-banking-wallet/tests/fixtures/native-fee-receipt.ts",
+      "sha256": "5990106db055f3629c2f2190d3d142c190151455c97cdddc8dbd1216ac59d1ba",
+      "lines": [
+        30
+      ]
+    },
+    {
+      "path": "cbsi-banking-wallet/tests/fixtures/native-ui-account-admission.ts",
+      "sha256": "8904d274f585ba9937c0725e6ba25a85922bc9654aa834a8e4d47c517a27db1c",
+      "lines": [
+        27
+      ]
+    },
+    {
+      "path": "cbsi-banking-wallet/tests/runtime-config-ui.test.ts",
+      "sha256": "1e37230feda19351ea2919b8b8c08540ea2064fe1d5f95f8496d481b12a246db",
+      "lines": [
+        72,
+        719
+      ]
+    },
+    {
+      "path": "cbsi-banking-wallet/tests/support/nativeBrowserAccounts.ts",
+      "sha256": "9e0fbf7a3f685ec286cfc3dc88515c2cc862d07ab1b5a6c335f55bfac25a6136",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "cbsi-fi-core/tests/e2e/support.ts",
+      "sha256": "c1cf94a77f0c043524e29287fc8a2da07a3d3d9313c4e814ce9049cc8ef83658",
+      "lines": [
+        1337
+      ]
+    },
+    {
+      "path": "cbsi-fi-core/tests/fixtures/native-fee-receipt.ts",
+      "sha256": "5990106db055f3629c2f2190d3d142c190151455c97cdddc8dbd1216ac59d1ba",
+      "lines": [
+        30
+      ]
+    },
+    {
+      "path": "cbsi-fi-core/tests/runtime-config-fetch.test.ts",
+      "sha256": "19fefa5358c793ae790e61a66b003dc7e41c9d928581d108854873de020b9996",
+      "lines": [
+        70
+      ]
+    },
+    {
+      "path": "cbsi-fi-core/tests/runtime-config-override-storage.test.ts",
+      "sha256": "1477afab42355feddf6fc1d92b84606d8500e1ae40e574f7205f59419d45dd72",
+      "lines": [
+        44
+      ]
+    },
+    {
+      "path": "cbsi-fi-core/tests/support/nativeBrowserAccounts.ts",
+      "sha256": "9e0fbf7a3f685ec286cfc3dc88515c2cc862d07ab1b5a6c335f55bfac25a6136",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/crossapp-e2e/fixtures/stack.ts",
+      "sha256": "bc891565f1f1093983d551b868d28f4f07c8b5bcb1861a55e749c6ca91969a82",
+      "lines": [
+        1835
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/e2e/support.ts",
+      "sha256": "f9d0c0ca9cb21b8a2377ba7d8f546a4ed2e84358d7d3dbc41e13e1d415a2b0ef",
+      "lines": [
+        1190
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-fee-receipt.ts",
+      "sha256": "5990106db055f3629c2f2190d3d142c190151455c97cdddc8dbd1216ac59d1ba",
+      "lines": [
+        30
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-ui-account-admission.ts",
+      "sha256": "8904d274f585ba9937c0725e6ba25a85922bc9654aa834a8e4d47c517a27db1c",
+      "lines": [
+        27
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/runtime-config-ui.test.ts",
+      "sha256": "5806fa2934ae340db5bd68d9c019ff9235adfd25e85b3f31e78b29ab2a4d7ad6",
+      "lines": [
+        71,
+        718
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-banking-wallet/tests/support/nativeBrowserAccounts.ts",
+      "sha256": "9e0fbf7a3f685ec286cfc3dc88515c2cc862d07ab1b5a6c335f55bfac25a6136",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/e2e/support.ts",
+      "sha256": "c1cf94a77f0c043524e29287fc8a2da07a3d3d9313c4e814ce9049cc8ef83658",
+      "lines": [
+        1337
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/fixtures/native-fee-receipt.ts",
+      "sha256": "5990106db055f3629c2f2190d3d142c190151455c97cdddc8dbd1216ac59d1ba",
+      "lines": [
+        30
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/runtime-config-fetch.test.ts",
+      "sha256": "f996084b208afc3ada7dd22279f9328c74351c92f594c7f2a57b47d87e2b660b",
+      "lines": [
+        68
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/runtime-config-override-storage.test.ts",
+      "sha256": "1477afab42355feddf6fc1d92b84606d8500e1ae40e574f7205f59419d45dd72",
+      "lines": [
+        44
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-consumer-staging/candidate/cbsi-fi-core/tests/support/nativeBrowserAccounts.ts",
+      "sha256": "9e0fbf7a3f685ec286cfc3dc88515c2cc862d07ab1b5a6c335f55bfac25a6136",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/crossapp-e2e/fixtures/stack.ts",
+      "sha256": "bc891565f1f1093983d551b868d28f4f07c8b5bcb1861a55e749c6ca91969a82",
+      "lines": [
+        1835
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/e2e/support.ts",
+      "sha256": "24e12147d2f0473374fbe4ec6f9e239fbef951696b4d07e28b8c1e26356930f6",
+      "lines": [
+        1190
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-fee-receipt.ts",
+      "sha256": "5990106db055f3629c2f2190d3d142c190151455c97cdddc8dbd1216ac59d1ba",
+      "lines": [
+        30
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/fixtures/native-ui-account-admission.ts",
+      "sha256": "8904d274f585ba9937c0725e6ba25a85922bc9654aa834a8e4d47c517a27db1c",
+      "lines": [
+        27
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/runtime-config-ui.test.ts",
+      "sha256": "1e37230feda19351ea2919b8b8c08540ea2064fe1d5f95f8496d481b12a246db",
+      "lines": [
+        72,
+        719
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-banking-wallet/tests/support/nativeBrowserAccounts.ts",
+      "sha256": "9e0fbf7a3f685ec286cfc3dc88515c2cc862d07ab1b5a6c335f55bfac25a6136",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/e2e/support.ts",
+      "sha256": "c1cf94a77f0c043524e29287fc8a2da07a3d3d9313c4e814ce9049cc8ef83658",
+      "lines": [
+        1337
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/fixtures/native-fee-receipt.ts",
+      "sha256": "5990106db055f3629c2f2190d3d142c190151455c97cdddc8dbd1216ac59d1ba",
+      "lines": [
+        30
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/runtime-config-fetch.test.ts",
+      "sha256": "19fefa5358c793ae790e61a66b003dc7e41c9d928581d108854873de020b9996",
+      "lines": [
+        70
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/runtime-config-override-storage.test.ts",
+      "sha256": "1477afab42355feddf6fc1d92b84606d8500e1ae40e574f7205f59419d45dd72",
+      "lines": [
+        44
+      ]
+    },
+    {
+      "path": "output/claude-codex-collab-20261104/portal-v2-height-successor-staging/candidate/cbsi-fi-core/tests/support/nativeBrowserAccounts.ts",
+      "sha256": "9e0fbf7a3f685ec286cfc3dc88515c2cc862d07ab1b5a6c335f55bfac25a6136",
+      "lines": [
+        17
+      ]
+    }
+  ],
+  "dynamic_requirements": [
+    {
+      "source": "cbsi-banking-wallet/tests/crossapp-e2e/fixtures/stack.ts",
+      "function": "accountLiteralFromPublicKey",
+      "call_sites": [
+        1961,
+        3372
+      ],
+      "requirement": "Retain native helper for run-selected fixed bootstrap and identifier policy public keys. Capture full AccountId frame from the same native AccountId instance when these runtime identities are needed; no finite static identity list is asserted. Private configuration was not read."
+    },
+    {
+      "source": "cbsi-banking-wallet/tests/e2e/support.ts",
+      "function": "createI105FixtureAccount",
+      "requirement": "Existing supported seed selectors index native-e2e-accounts.json; these identities are already included as static inputs. New selectors require a genuine native capture, not JavaScript account encoding."
+    },
+    {
+      "source": "cbsi-fi-core/tests/approvals.test.ts",
+      "function": "mock AccountAddress.fromAccount",
+      "requirement": "Synthetic i105:byte-list mock is excluded from native capture inputs; it is not a canonical admitted account. If that path starts using real account inspection, migrate it to a suitable captured native fixture or provide a native helper."
+    }
+  ],
+  "findings": [
+    "Four wallet shared_fixture_literals inherit native-e2e prefix 369 and use sorau-prefixed literals, while native-fee-accounts records with the same public key/canonical_hex use distinct testu-prefixed literals. The exact shared treasury sorau literal also appears in native SDK address_vectors.json case addr-single-treasury-ed25519 at prefix 753. Native prefix validation is required; do not infer a successful inspection at 369 or substitute the other literal.",
+    "Null fixture_public_key_hex is not a controller-kind signal. reviewed_bls_recipients contains four native BLS recipient identities; nativeBrowserAccounts currently maps every null key to multisig. Native controller output must decide the migrated fixture shape.",
+    "Network IDs in sources describe test admission contexts and can be caller-overridden. Account frames must come from native AccountId encoding; tests must still independently bind each mock request network, account, nonce, request ID, and Torii origin."
+  ]
+}

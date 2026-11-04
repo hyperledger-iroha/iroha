@@ -359,6 +359,8 @@ need a custom build directory for local experimentation, export
 
 ## Privacy SDK dependency graph
 
+Native SDK build and consumer guards require bridge ABI 34 and the V2 current-policy proof exports. ABI 33 artifacts and retired V1 proof exports are rejected. Rebuild and authenticate fresh artifacts from the selected source; retained signed manifests and historical evidence are never relabeled as ABI 34.
+
 `ci/privacy_sdk_cargo_lockfile.sh` owns the one reviewed Cargo graph digest for
 both the workspace and native SDKs. `provision-ci` authenticates the tracked
 root lock, creates a separate read-only external snapshot from those exact

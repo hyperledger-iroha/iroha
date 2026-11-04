@@ -320,7 +320,7 @@ pub(crate) fn spec_key() -> Name {
     Name::from_str(&format!("{MULTISIG}{DELIMITER}spec"))
         .expect("constant string must be a valid name")
 }
-fn home_domain_key() -> Name {
+pub(crate) fn home_domain_key() -> Name {
     (*MULTISIG_HOME_DOMAIN_KEY).clone()
 }
 pub(crate) fn multisig_account_state_key(account: &AccountId) -> StatePath {
@@ -481,6 +481,17 @@ fn rekey_account_id(
     new_account: &AccountId,
     home_domain: Option<&iroha_model_base::domain::DomainId>,
 ) -> Result<(), InstructionExecutionError> {
+    if crate::kagemusha_wallet_v1::account_has_unresolved_wallet(
+        state_transaction.world(),
+        old_account,
+    )
+    .map_err(|value| super::asset::isi::kagemusha_custody_error(&value))?
+    {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!("cannot rekey account {old_account}: a ledger-observed KAGEMUSHA incarnation may retain activation, value or claims").into(),
+        ));
+    }
+    crate::institutional_fee::ensure_pending_payer_retained(&state_transaction.world, old_account)?;
     // A controller change cannot silently create a new retail identity or
     // discard an existing issuer attestation. A future owner-governed rekey
     // instruction must preserve the exact identity and DAY usage atomically.
@@ -2768,6 +2779,115 @@ pub(crate) fn read_proposal_state<W: WorldReadOnly>(
     Ok(Some(proposal))
 }
 
+/// Read one pending original with a physical predecode bound, retaining native local deferral.
+/// A completed wrapper is absent; no terminal status or replacement is synthesized.
+pub(crate) fn read_proposal_value_bounded<W: WorldReadOnly>(
+    world: &W,
+    account: &AccountId,
+    proposal_id: &MultisigProposalId,
+    maximum_bytes: usize,
+) -> Result<Option<MultisigProposalValue>, Attempt<ValidationFail>> {
+    let key = multisig_proposal_state_key(account, proposal_id);
+    if world
+        .smart_contract_state()
+        .get(&key)
+        .is_some_and(|bytes| bytes.len() > maximum_bytes)
+    {
+        return Err(ValidationFail::NotPermitted(
+            "native multisig original exceeds bounded operational read".into(),
+        )
+        .into());
+    }
+    read_proposal_state(world, account, proposal_id)
+        .map(|original| original.as_ref().map(proposal_state_value))
+}
+
+#[cfg(test)]
+mod bounded_operational_original_tests {
+    use super::*;
+    use iroha_executor_data_model::isi::multisig::MultisigProposalNonce;
+
+    #[test]
+    fn operational_wrapper_cap_precedes_native_decode_and_preserves_original_retry() {
+        crate::institutional_fee::with_pending_original(|stx, original| {
+            let nonce = MultisigProposalNonce::new([93; 32]).unwrap();
+            let account = &original.terms.account_id;
+            let id = MultisigProposalId::derive(&original.terms.network_id, account, &nonce);
+            let instructions = vec![InstructionBox::from(
+                iroha_data_model::isi::institutional_fee::CancelInstitutionalPaymentV1 {
+                    account_id: account.clone(),
+                    proposal_id: original.proposal_id,
+                    terms_hash: original.terms_hash,
+                },
+            )];
+            let state = MultisigProposalState {
+                network_id: original.terms.network_id,
+                multisig_account_id: account.clone(),
+                proposal_nonce: nonce,
+                proposal_id: id,
+                instructions_hash: HashOf::new(&instructions),
+                transaction_ttl_ms: std::num::NonZeroU64::new(60_000),
+                instructions,
+                proposed_at_ms: (1u64 << 53) + 1,
+                expires_at_ms: (1u64 << 53) + 60_001,
+                approvals: BTreeSet::from([original.proposer.clone()]),
+            };
+            let key = multisig_proposal_state_key(account, &id);
+            // Structural retained-row fixture: this does not assert execution or finality.
+            let bytes = norito::encode_canonical(&state).unwrap();
+            stx.world
+                .smart_contract_state
+                .insert(key.clone(), bytes.clone());
+            let rejected = read_proposal_value_bounded(&stx.world, account, &id, bytes.len() - 1);
+            assert!(matches!(rejected, Err(Attempt::Rejected(_))));
+            let deferred = norito::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+                || read_proposal_value_bounded(&stx.world, account, &id, bytes.len()),
+            );
+            assert!(
+                matches!(deferred, Err(Attempt::Deferred(ref owner)) if owner.decode_refusal().is_some())
+            );
+            let rejected_before_decode = norito::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+                || read_proposal_value_bounded(&stx.world, account, &id, bytes.len() - 1),
+            );
+            assert!(matches!(rejected_before_decode, Err(Attempt::Rejected(_))));
+            let expected = proposal_state_value(&state);
+            assert_eq!(
+                read_proposal_value_bounded(&stx.world, account, &id, bytes.len()).unwrap(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                crate::institutional_fee::operational_cancellation_original(
+                    &stx.world, original, &id
+                )
+                .unwrap(),
+                Some(norito::encode_canonical(&expected).unwrap())
+            );
+            let mut changed_target = original.clone();
+            changed_target.terms_hash = Hash::new(b"other institutional consent");
+            assert!(
+                crate::institutional_fee::operational_cancellation_original(
+                    &stx.world,
+                    &changed_target,
+                    &id
+                )
+                .is_err()
+            );
+            stx.world
+                .smart_contract_state
+                .insert(key.clone(), vec![0; 64 * 1024 + 1]);
+            let rejected = read_proposal_value_bounded(&stx.world, account, &id, 64 * 1024);
+            assert!(matches!(rejected, Err(Attempt::Rejected(_))));
+            stx.world.smart_contract_state.insert(key, bytes);
+            assert_eq!(
+                read_proposal_value_bounded(&stx.world, account, &id, 64 * 1024).unwrap(),
+                Some(expected)
+            );
+        });
+    }
+}
+
 fn invalid_proposal_binding() -> ValidationFail {
     ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
         "native multisig proposal does not match its exact network, account, occurrence key or approved body"
@@ -3068,6 +3188,7 @@ fn map_validation_fail(err: ValidationFail) -> InstructionExecutionError {
 #[cfg(test)]
 mod tests {
     mod cancellation;
+    mod kagemusha_retention;
     mod proposal_attempt;
     mod sccp_record;
     use super::*;
@@ -4373,6 +4494,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rekey_pending_institutional_payer_preserves_original_and_account() {
+        crate::institutional_fee::with_pending_original(|stx, original| {
+            let account = &original.terms.account_id;
+            let replacement = AccountId::new(
+                KeyPair::try_from_seed(vec![0xD2; 32], Algorithm::Ed25519)
+                    .unwrap()
+                    .public_key()
+                    .clone(),
+            );
+            let key = (account.clone(), original.proposal_id.into());
+            let before = stx.world.accounts.get(account).unwrap().clone();
+            let error = rekey_account_id(stx, account, &replacement, None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("retained payer of pending institutional proposal")
+            );
+            assert_eq!(stx.world.accounts.get(account), Some(&before));
+            assert!(stx.world.accounts.get(&replacement).is_none());
+            assert_eq!(
+                stx.world.institutional_fee_proposals_v1.get(&key),
+                Some(original)
+            );
+            assert!(
+                stx.world
+                    .institutional_fee_receipts_v1
+                    .iter()
+                    .next()
+                    .is_none()
+            );
+        });
+    }
     #[test]
     fn aliasless_rekey_rejects_active_kaigi_host_without_partial_mutation() {
         tx!(

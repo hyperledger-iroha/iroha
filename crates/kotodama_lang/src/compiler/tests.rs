@@ -7647,6 +7647,10 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
             "let _now = context::transaction_time_ms()",
         ),
         (
+            Builtin::BlockTimeMs,
+            "let _block = context::block_time_ms()",
+        ),
+        (
             Builtin::Sha256Hash,
             "let _digest = crypto::sha256(evidence)",
         ),
@@ -7655,9 +7659,12 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
         let source = format!(
             "seiyaku Probe {{ permission ProbeAccess; kotoage fn probe({PARAMS}) authorize(ProbeAccess) {{ {body} }} }}"
         );
-        let bytes = Compiler::new()
-            .compile_source(&source)
-            .unwrap_or_else(|error| panic!("`{body}` must compile: {error}"));
+        let bytes = Compiler::new_with_options(CompilerOptions {
+            host_profile: ivm_abi::HostProfileV1::ExecutionHeaderClock,
+            ..Default::default()
+        })
+        .compile_source(&source)
+        .unwrap_or_else(|error| panic!("`{body}` must compile: {error}"));
         emitted_syscalls(&bytes)
     };
     let baseline = compile("").into_iter().collect::<HashSet<_>>();
@@ -7767,9 +7774,12 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
             "seiyaku Probe {{ permission ProbeAccess; error enum ProbeError {{ Rejected = 1 }} \
              kotoage fn probe({PARAMS}) authorize(ProbeAccess) {{ {body} }} }}"
         );
-        Compiler::new()
-            .compile_source(&source)
-            .map(|bytes| emitted_syscalls(&bytes))
+        Compiler::new_with_options(CompilerOptions {
+            host_profile: ivm_abi::HostProfileV1::ExecutionHeaderClock,
+            ..Default::default()
+        })
+        .compile_source(&source)
+        .map(|bytes| emitted_syscalls(&bytes))
     };
     let baseline = compile("")
         .expect("empty probe compiles")
@@ -7883,9 +7893,12 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
             "seiyaku Probe {{ permission ProbeAccess; state StateMap<int, int> Balances; fn run({PARAMS}) {{ {body} }} \
              kotoage fn probe({PARAMS}) authorize(ProbeAccess) {{ run({ARGS}); }} }}"
         );
-        Compiler::new()
-            .compile_source(&source)
-            .map(|bytes| emitted_syscalls(&bytes))
+        Compiler::new_with_options(CompilerOptions {
+            host_profile: ivm_abi::HostProfileV1::ExecutionHeaderClock,
+            ..Default::default()
+        })
+        .compile_source(&source)
+        .map(|bytes| emitted_syscalls(&bytes))
     };
     let method_baseline = compile_method("")
         .expect("empty method probe compiles")
@@ -8435,3 +8448,40 @@ fn literal_scalar_and_tuple_map_keys_keep_exact_canonical_child_hints() {
 
 #[path = "tests/fi_waterfall.rs"]
 mod fi_waterfall;
+
+#[test]
+fn explicit_header_clock_target_binds_header_interface_manifest_and_cache_policy() {
+    let source = "seiyaku Clock { view fn time() authorize(anyone) -> int { return context::block_time_ms(); } }";
+    assert!(
+        Compiler::new()
+            .compile_source(source)
+            .unwrap_err()
+            .contains("explicit execution-header-clock-v1")
+    );
+    let options = CompilerOptions {
+        host_profile: ivm_abi::HostProfileV1::ExecutionHeaderClock,
+        ..Default::default()
+    };
+    let compiler = Compiler::new_with_options(options.clone());
+    let (artifact, manifest) = compiler.compile_source_with_manifest(source).unwrap();
+    let parsed = crate::metadata::ProgramMetadata::parse(&artifact).unwrap();
+    assert_eq!(parsed.host_profile, options.host_profile);
+    assert_eq!(parsed.encode_header(), artifact[..parsed.header_len]);
+    assert_eq!(
+        parsed.contract_interface.unwrap().abi_hash,
+        options.host_profile.hash()
+    );
+    assert_eq!(
+        manifest.abi_hash.unwrap().as_ref(),
+        &options.host_profile.hash()
+    );
+    assert_ne!(
+        crate::session::CompilerSession::new(options).policy_fingerprint(),
+        crate::session::CompilerSession::default().policy_fingerprint()
+    );
+    let dormant = "seiyaku Clock { fn dormant() -> int { return context::block_time_ms(); } view fn value() authorize(anyone) -> int { return 7; } }";
+    assert!(
+        Compiler::new().compile_source(dormant).is_err(),
+        "baseline refuses the clock before dead-code removal"
+    );
+}

@@ -1,6 +1,6 @@
 //! Original enrollment carrier. Parsing never certifies hardware, policy approval or liveness.
 
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::Signature;
 use iroha_data_model::{account::AccountId, kagemusha::*};
 
 /// Existing E5 custody limit, shared with the credential-request record.
@@ -123,7 +123,8 @@ impl RequestBodyV1 {
     ///
     /// # Errors
     /// Returns an error for invalid challenge/policy, asset or marker bindings, a
-    /// non-Ed25519 account, a different version or account/asset identity, or malformed
+    /// controller outside direct Ed25519 or exact one-member Ed25519 policy, a different
+    /// version or account/asset identity, or malformed
     /// platform evidence. This does not authenticate the platform attestation.
     pub fn validate(&self) -> Result<(), &'static str> {
         self.policy
@@ -131,10 +132,7 @@ impl RequestBodyV1 {
             .map_err(|_| "challenge policy bindings")?;
         self.asset.validate().map_err(|_| "asset scope")?;
         self.marker.validate().map_err(|_| "enrollment marker")?;
-        self.account
-            .try_signatory()
-            .filter(|key| key.algorithm() == Algorithm::Ed25519)
-            .ok_or("existing account")?;
+        super::account::account_signer(&self.account).ok_or("existing account")?;
         let expected =
             KagemushaWalletMarkerV1::enrollment(&self.challenge, self.marker.payment_key)
                 .map_err(|_| "enrollment marker derivation")?;
@@ -189,11 +187,7 @@ impl RequestV1 {
     /// or an account signature that does not authenticate the exact account challenge.
     pub fn validate(&self) -> Result<(), &'static str> {
         let message = self.body.account_challenge()?;
-        let key = self
-            .body
-            .account
-            .try_signatory()
-            .ok_or("existing account")?;
+        let key = super::account::account_signer(&self.body.account).ok_or("existing account")?;
         Signature::from_bytes(&self.account_signature)
             .verify(key, &message)
             .map_err(|_| "enrollment account signature")

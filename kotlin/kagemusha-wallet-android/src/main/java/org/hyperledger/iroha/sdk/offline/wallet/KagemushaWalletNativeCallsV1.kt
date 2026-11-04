@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.hyperledger.iroha.sdk.offline.wallet
 
-/** Synchronous ABI33 SDK boundary. Exchange controls bypass worker queues. */
+/** Synchronous ABI34 SDK boundary. Exchange controls bypass worker queues. */
 internal object KagemushaWalletNativeCallsV1 {
     private val worker get() = KagemushaWalletNativeWorkerV1.shared
 

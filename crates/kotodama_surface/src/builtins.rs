@@ -826,8 +826,8 @@ pub enum Builtin {
     TransactionTimeMs,
     /// Read the current block height.
     BlockHeight,
-    /// Internal `SYSVAR_BLOCK_TIME_MS` read; hosts bind it to the same logical
-    /// time as [`Self::TransactionTimeMs`], so it is not a source clock.
+    /// Read the native execution header time; missing ledger context rejects.
+    /// This is distinct from the signer-supplied transaction logical time.
     BlockTimeMs,
     /// Read the encoded chain identity.
     ChainId,
@@ -1980,12 +1980,7 @@ impl Builtin {
             | Self::RegisterSmartContractBytes
             | Self::ActivateContractInstance
             | Self::SetVl
-            | Self::SysvarAuthority
-            // Every host binds SYSVAR_BLOCK_TIME_MS to the same logical time as
-            // CURRENT_TIME_MS (transaction creation time for transaction calls),
-            // so a second source clock would only suggest a trust difference
-            // that does not exist. `context::transaction_time_ms` is the clock.
-            | Self::BlockTimeMs => BuiltinMode::CompilerInternal,
+            | Self::SysvarAuthority => BuiltinMode::CompilerInternal,
             _ => BuiltinMode::Any,
         }
     }
@@ -4439,11 +4434,15 @@ mod tests {
             Builtin::TransactionTimeMs.operation_syscalls(),
             &[ivm_abi::syscalls::SYSCALL_CURRENT_TIME_MS]
         );
+        assert_eq!(Builtin::BlockTimeMs.surface(), BuiltinSurface::Function);
         assert_eq!(
-            Builtin::BlockTimeMs.surface(),
-            BuiltinSurface::CompilerInternal
+            Builtin::from_source_name("context::block_time_ms"),
+            Some(Builtin::BlockTimeMs)
         );
-        assert_eq!(Builtin::from_source_name("context::block_time_ms"), None);
+        assert_eq!(
+            Builtin::BlockTimeMs.operation_syscalls(),
+            &[ivm_abi::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS]
+        );
         assert_eq!(Builtin::from_source_name("context::current_time_ms"), None);
         assert_eq!(Builtin::from_name("current_time_ms"), None);
     }

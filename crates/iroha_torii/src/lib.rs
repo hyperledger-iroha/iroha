@@ -28,6 +28,8 @@ mod game_partitions;
 mod history_producer;
 #[cfg(feature = "app_api")]
 mod identifier_resolution;
+#[cfg(feature = "app_api")]
+mod institutional_payment_operations;
 mod iso_profile;
 #[cfg(feature = "app_api")]
 mod kagemusha_enrollment;
@@ -39040,6 +39042,9 @@ impl Torii {
                 GOV_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(handler_gov_parliament_transition_draft, app_state, runtime_governance_body_limit);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);
                 VALIDATION_FEE_RETAIL_QUOTE => canonical_account_post(validation_fee_api::handler_retail_quote, app_state, 256 * 1024);
+                VALIDATION_FEE_INSTITUTIONAL_QUOTE => canonical_account_post(validation_fee_api::handler_institutional_quote, app_state, 256 * 1024);
+                VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_QUERY => canonical_account_post(institutional_payment_operations::query, app_state, 16 * 1024);
+                VALIDATION_FEE_INSTITUTIONAL_PROPOSALS_RESOLVE => canonical_account_post(institutional_payment_operations::resolve, app_state, 16 * 1024);
                 VALIDATION_FEE_RETAIL_STATUS => canonical_account_get(validation_fee_api::handler_retail_status, app_state, 0);
                 VALIDATION_FEE_RETAIL_RECEIPTS => canonical_account_get(validation_fee_api::handler_retail_receipts, app_state, 0);
                 VALIDATION_FEE_RETAIL_STATEMENT_HEAD => canonical_account_get(validation_fee_api::handler_retail_statement_head, app_state, 0);

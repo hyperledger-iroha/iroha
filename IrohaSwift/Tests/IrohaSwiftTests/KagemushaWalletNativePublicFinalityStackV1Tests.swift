@@ -62,7 +62,7 @@ final class KagemushaWalletNativePublicFinalityStackV1Tests: XCTestCase {
     private func canonicalCheckpointRequest(_ checkpoint: Data) throws -> Data {
         let bridge = NoritoNativeBridge.shared
         guard bridge.isAvailable,
-              let request: RequestFn = bridge.resolveNativeSymbol("connect_norito_validation_fee_current_policy_proof_request_v1", as: RequestFn.self),
+              let request: RequestFn = bridge.resolveNativeSymbol("connect_norito_validation_fee_current_policy_proof_request_v2", as: RequestFn.self),
               let free: FreeFn = bridge.resolveNativeSymbol("connect_norito_free", as: FreeFn.self) else { throw Failure.missingSymbol }
         var pointer: UnsafeMutablePointer<UInt8>?
         var length: UInt = 0

@@ -7120,6 +7120,10 @@ impl Executor {
             contract_subject,
             summary,
         } = resolved;
+        crate::runtime::host_profile::require_execution_profile(
+            state_transaction,
+            summary.abi_hash.into(),
+        )?;
         let effective_cycles =
             validate_prepared_ivm_execution_policy(state_transaction, &summary.metadata)?;
         let effective_limit = effective_limit.min(
@@ -7222,10 +7226,10 @@ impl Executor {
         host.hydrate_axt_state(state_transaction).map_err(|error| {
             ValidationFail::InternalError(format!("invalid AXT policy snapshot: {error}"))
         })?;
-        // User contract calls execute before the enclosing block has a finalized creation
-        // timestamp, so their caller supplies the deterministic logical time. Trigger callers
-        // additionally bind the trigger id and deterministic NFT sequence base.
-        host.set_block_time_ms(logical_time_ms);
+        // Preserve the signed transaction / trigger logical clock. The distinct block clock
+        // is bound below from the original StateTransaction header by set_query_state.
+        // Trigger callers also bind their id and deterministic NFT sequence base.
+        host.set_logical_execution_time_ms(logical_time_ms);
         if let Some((trigger_id, nft_seq_base)) = trigger_context {
             host.set_trigger_id(trigger_id.clone());
             host.set_nft_seq_base(nft_seq_base);
@@ -8319,6 +8323,10 @@ impl Executor {
             ExecutableProgramSummary::Generic(summary) => {
                 let artifact =
                     root_scope::captured_artifact_id(state_transaction, summary.code_hash)?;
+                crate::runtime::host_profile::require_execution_profile(
+                    state_transaction,
+                    summary.abi_hash.into(),
+                )?;
                 crate::smartcontracts::ivm::validate_generic_execution_context(
                     &state_transaction.world,
                     md,
@@ -9337,6 +9345,8 @@ impl Executor {
                 let heap_limit = executor_parameters.memory().get();
                 let report = run_executor_validation(
                     loaded_executor,
+                    world_ro,
+                    latest_block.map_or(0, |header| header.height().get()),
                     &payload,
                     query_label,
                     gas_limit,
@@ -9406,6 +9416,13 @@ impl Executor {
                 Err(error) => ExecutorMigrationError::Rejected(error),
             }
         })?;
+        crate::runtime::host_profile::require_host_profile(
+            &state_transaction.world,
+            loaded_executor.host_profile.hash(),
+            state_transaction.block_height(),
+            crate::runtime::host_profile::HostProfileUse::Publish,
+        )
+        .map_err(|_| ExecutorMigrationError::Rejected(VMError::PermissionDenied))?;
         let curr_block = state_transaction._curr_block;
         let context = ExecutorContext {
             authority: authority.clone(),
@@ -9470,6 +9487,8 @@ pub(crate) fn initial_executor_data_model_fallback() -> ExecutorDataModel {
 }
 fn run_executor_validation<T>(
     executor: &LoadedExecutor,
+    world: &impl WorldReadOnly,
+    height: u64,
     payload: &ValidatePayload<T>,
     verdict_context: &str,
     gas_limit: u64,
@@ -9479,6 +9498,13 @@ fn run_executor_validation<T>(
 where
     ValidatePayload<T>: Encode,
 {
+    crate::runtime::host_profile::require_host_profile(
+        world,
+        executor.host_profile.hash(),
+        height,
+        crate::runtime::host_profile::HostProfileUse::Execute,
+    )
+    .map_err(ValidationFail::InstructionFailed)?;
     let mut ivm = executor
         .checkout_runtime_for_gas_limit(gas_limit, heap_limit, budget)
         .map_err(|error| {
@@ -9705,6 +9731,8 @@ fn dispatch_instruction_with_ivm(
         .get();
     let report = run_executor_validation(
         executor,
+        &state_transaction.world,
+        state_transaction.block_height(),
         &payload,
         instruction_id,
         gas_limit,
@@ -10172,6 +10200,7 @@ pub struct LoadedExecutor {
     /// Sharing immutable bytecode makes executor clones cheap.
     /// See [`crate::tx::TransactionExecutor::validate_with_runtime_executor`].
     raw_executor: ivm::cache_memory::SharedValue<data_model_executor::Executor>,
+    host_profile: ivm::HostProfileV1,
 }
 impl core::fmt::Debug for LoadedExecutor {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -10489,6 +10518,9 @@ impl LoadedExecutor {
             }
         }
         IVM::validate_program(original_executor.bytecode().as_ref())?;
+        let host_profile =
+            ivm::ProgramMetadata::parse_header(original_executor.bytecode().as_ref())?
+                .host_profile();
         // Normalize caller spare Vec capacity, then charge the actual owned Vec.
         let bytecode = original_executor.bytecode().as_ref().to_vec();
         let bytecode_capacity = bytecode.capacity();
@@ -10520,6 +10552,7 @@ impl LoadedExecutor {
             pool_memory,
             _eviction: eviction,
             raw_executor,
+            host_profile,
         })
     }
     fn load_runtime(

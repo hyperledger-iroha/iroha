@@ -466,6 +466,15 @@ enum SingleInstructionSwiftNoritoEncoder {
         )
     }
 
+    static func signedEnvelope(transactionPayload: Data, signature: Data,
+                               walletSigner: OneMemberWalletTransactionSignerV1?) throws -> SignedTransactionEnvelope {
+        let signed = try encodeCompactSignedTransaction(signature: signature, transactionPayload: transactionPayload, walletSigner: walletSigner)
+        return SignedTransactionEnvelope(
+            norito: encodeVersionedSignedTransaction(signed), signedTransaction: signed, payload: nil,
+            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
+        )
+    }
+
     static func encodeExecutableBatch(
         networkId: NetworkId,
         authority: String,
@@ -477,15 +486,16 @@ enum SingleInstructionSwiftNoritoEncoder {
         metadata: [String: ToriiJSONValue],
         signingKey: SigningKey
     ) throws -> SignedTransactionEnvelope {
+        let walletSigner = try OneMemberWalletTransactionSignerV1.authorized(authority: authority, signingKey: signingKey)
         let payload = try executableBatchPayload(
             networkId: networkId, authority: authority, creationTimeMs: creationTimeMs,
             ttlMs: ttlMs, nonce: nonce, entries: entries, feePayment: feePayment,
             metadata: metadata
         )
         let signature = try signingKey.sign(IrohaHash.hash(payload))
-        let signed = encodeCompactSignedTransaction(
+        let signed = try encodeCompactSignedTransaction(
             signature: signature,
-            transactionPayload: payload
+            transactionPayload: payload, walletSigner: walletSigner
         )
         return SignedTransactionEnvelope(
             norito: encodeVersionedSignedTransaction(signed),
@@ -502,6 +512,7 @@ enum SingleInstructionSwiftNoritoEncoder {
         feePayment: FeePaymentIntent,
         signingKey: SigningKey
     ) throws -> SignedTransactionEnvelope {
+        let walletSigner = try OneMemberWalletTransactionSignerV1.authorized(authority: authority, signingKey: signingKey)
         var payload = CanonicalNoritoWriter()
         payload.writeField(CanonicalNorito.encodeUInt64(expectedDeployNonce))
         payload.writeField(CanonicalNorito.encodeString(contractAddress))
@@ -520,9 +531,9 @@ enum SingleInstructionSwiftNoritoEncoder {
             ttlMs: ttlMs, feePayment: feePayment, instructionPayload: wire.data
         )
         let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signed = encodeCompactSignedTransaction(
+        let signed = try encodeCompactSignedTransaction(
             signature: signature,
-            transactionPayload: transactionPayload
+            transactionPayload: transactionPayload, walletSigner: walletSigner
         )
         return SignedTransactionEnvelope(
             norito: encodeVersionedSignedTransaction(signed), signedTransaction: signed,
@@ -542,6 +553,7 @@ enum SingleInstructionSwiftNoritoEncoder {
         signingKey: SigningKey,
         decodeAndReencode: (String, Data) throws -> DecodedEnsureAliasFrame
     ) throws -> SignedTransactionEnvelope {
+        let walletSigner = try OneMemberWalletTransactionSignerV1.authorized(authority: plan.body.authority, signingKey: signingKey)
         guard plan.body.networkId == networkId else {
             throw AliasSetupModelError.planValidation(["alias.plan.network_mismatch"])
         }
@@ -573,9 +585,9 @@ enum SingleInstructionSwiftNoritoEncoder {
             instructionPayloads: instructionPayloads
         )
         let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signedTransaction = encodeCompactSignedTransaction(
+        let signedTransaction = try encodeCompactSignedTransaction(
             signature: signature,
-            transactionPayload: transactionPayload
+            transactionPayload: transactionPayload, walletSigner: walletSigner
         )
         return SignedTransactionEnvelope(
             norito: encodeVersionedSignedTransaction(signedTransaction),
@@ -613,6 +625,7 @@ enum SingleInstructionSwiftNoritoEncoder {
             throw AliasSetupModelError.planValidation(["alias.lifecycle.plan.expired"])
         }
         guard let instruction = plan.body.instruction else { return nil }
+        let walletSigner = try OneMemberWalletTransactionSignerV1.authorized(authority: plan.body.authority, signingKey: signingKey)
         var wire = CompactNoritoWriter()
         wire.writeField(CompactNorito.encodeString(instruction.wireId))
         wire.writeField(CompactNorito.encodeBytesVec(instruction.framedPayload))
@@ -625,9 +638,9 @@ enum SingleInstructionSwiftNoritoEncoder {
             instructionPayload: wire.data
         )
         let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signedTransaction = encodeCompactSignedTransaction(
+        let signedTransaction = try encodeCompactSignedTransaction(
             signature: signature,
-            transactionPayload: transactionPayload
+            transactionPayload: transactionPayload, walletSigner: walletSigner
         )
         return SignedTransactionEnvelope(
             norito: encodeVersionedSignedTransaction(signedTransaction),
@@ -749,19 +762,25 @@ enum SingleInstructionSwiftNoritoEncoder {
     }
 
     private static func encodeCompactSignedTransaction(
-        signature: Data,
-        transactionPayload: Data
+        signature: Data, transactionPayload: Data,
+        walletSigner: OneMemberWalletTransactionSignerV1?
+    ) throws -> Data {
+        encodeCompactSignedTransaction(signature: signature, transactionPayload: transactionPayload,
+            multisigSignatureOption: try OneMemberWalletTransactionSignerV1.encodeOptionalBundle(walletSigner, primarySignature: signature))
+    }
+
+    private static func encodeCompactSignedTransaction(
+        signature: Data, transactionPayload: Data,
+        multisigSignatureOption: Data = Data([0])
     ) -> Data {
-        // `SignedTransaction.signature` contains the `TransactionSignature`
-        // tuple-newtype. Its sole field wraps the transparent
-        // `SignatureOf<TransactionPayload>`/`Signature` byte-vector payload.
+        // TransactionSignature is a tuple wrapper; SignatureOf in the bundle
+        // directly wraps the SAME ConstVec signature, with no tuple wrapper.
         var transactionSignature = CompactNoritoWriter()
         transactionSignature.writeField(CompactNorito.encodeConstVec(signature))
-
         var signedTransaction = CompactNoritoWriter()
         signedTransaction.writeField(transactionSignature.data)
         signedTransaction.writeField(transactionPayload)
-        signedTransaction.writeField(encodeNoneOption())
+        signedTransaction.writeField(multisigSignatureOption)
         return signedTransaction.data
     }
 
@@ -824,10 +843,11 @@ struct SwiftTransactionEncoder {
     static func encodeTransfer(transfer: TransferRequest,
                                signingKey: SigningKey,
                                creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
+        let walletSigner = try OneMemberWalletTransactionSignerV1.authorized(authority: transfer.authority, signingKey: signingKey)
         _ = try privateKeyBytes(from: signingKey)
         let payload = try transferPayload(transfer: transfer, creationTimeMs: creationTimeMs)
         let signature = try signingKey.sign(IrohaHash.hash(payload))
-        return SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
+        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature, walletSigner: walletSigner)
     }
 
     /// One canonical native transfer instruction, with the exact caller memo in signed metadata.

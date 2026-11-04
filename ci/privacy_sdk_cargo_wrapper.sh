@@ -174,7 +174,7 @@ assert_authenticated_maturin_darwin_rustc_policy() {
   if [[ "${AUTHENTICATED_COMMAND_NAME}" != "rustc" || \
     "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" != \
       "1.99.1-aarch64-apple-darwin" || \
-    "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION:-}" != "1.14.1" || \
+    "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION:-}" != "1.15.0" || \
     "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_ENCODED_RUSTFLAGS:-}" != \
       "${expected_encoded}" || \
     "${CARGO_ENCODED_RUSTFLAGS:-}" != "${expected_encoded}" || \
@@ -237,7 +237,7 @@ assert_authenticated_python_build_policy() {
   )"
   if [[ "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY}" != \
       "${expected_policy}" || \
-    "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION:-}" != "1.14.1" || \
+    "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION:-}" != "1.15.0" || \
     -z "${IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON:-}" || \
     "${PYO3_PYTHON:-}" != \
       "${IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON}" || \
@@ -360,11 +360,11 @@ assert_authenticated_maturin_arguments() {
         --offline
         --manifest-path "${native_manifest}"
         --lib
+        -- -C strip=none
       )
       if [[ "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" == \
         "1.99.1-aarch64-apple-darwin" ]]; then
         expected_arguments+=(
-          --
           -C
           "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_RUSTC_LINK_ARG}"
         )
@@ -372,14 +372,14 @@ assert_authenticated_maturin_arguments() {
       ;;
   esac
   if [[ "${argument_count}" -ne "${#expected_arguments[@]}" ]]; then
-    echo "error: Maturin Cargo arguments do not match pinned 1.14.1" >&2
+    echo "error: Maturin Cargo arguments do not match pinned 1.15.0" >&2
     return 1
   fi
   argument_index=0
   while [[ "${argument_index}" -lt "${argument_count}" ]]; do
     if [[ "${original_arguments[${argument_index}]}" != \
       "${expected_arguments[${argument_index}]}" ]]; then
-      echo "error: Maturin Cargo arguments do not match pinned 1.14.1" >&2
+      echo "error: Maturin Cargo arguments do not match pinned 1.15.0" >&2
       return 1
     fi
     argument_index=$((argument_index + 1))
@@ -1155,20 +1155,29 @@ done
 privacy_sdk_assert_stock_cargo_manifest \
   "${IROHA_PRIVACY_SDK_ROOT}" "${selected_manifest}" "${PYTHON_BIN}" || exit 1
 
-# Maturin 1.14.1 needs one exact, authenticated install-name pair for this
-# abi3 module on Darwin. Every other post-`--` rustc surface stays closed.
+# Maturin 1.15.0 forwards the exact pyproject strip policy on both hosts and
+# appends one authenticated Darwin install-name pair. No other rustc flags pass.
 if [[ "${command_name}" == "rustc" ]]; then
   post_rustc_argument_count=$((argument_count - cargo_argument_limit - 1))
-  if [[ -n "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" && \
-    "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" == \
-      "1.99.1-aarch64-apple-darwin" ]]; then
-    if ! assert_authenticated_maturin_darwin_rustc_policy || \
-      [[ "${post_rustc_argument_count}" -ne 2 ]] || \
-      [[ "${original_arguments[$((cargo_argument_limit + 1))]-}" != "-C" ]] || \
-      [[ "${original_arguments[$((cargo_argument_limit + 2))]-}" != \
-        "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_RUSTC_LINK_ARG:-}" ]]; then
+  if [[ -n "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" ]]; then
+    if [[ "${original_arguments[$((cargo_argument_limit + 1))]-}" != "-C" || \
+      "${original_arguments[$((cargo_argument_limit + 2))]-}" != "strip=none" ]]; then
       reject_cargo_invocation \
-        "rejected unauthenticated Maturin Darwin rustc-side compiler arguments"
+        "rejected unauthenticated Maturin rustc strip policy"
+    fi
+    if [[ "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" == \
+      "1.99.1-aarch64-apple-darwin" ]]; then
+      if ! assert_authenticated_maturin_darwin_rustc_policy || \
+        [[ "${post_rustc_argument_count}" -ne 4 ]] || \
+        [[ "${original_arguments[$((cargo_argument_limit + 3))]-}" != "-C" ]] || \
+        [[ "${original_arguments[$((cargo_argument_limit + 4))]-}" != \
+          "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_RUSTC_LINK_ARG:-}" ]]; then
+        reject_cargo_invocation \
+          "rejected unauthenticated Maturin Darwin rustc-side compiler arguments"
+      fi
+    elif [[ "${post_rustc_argument_count}" -ne 2 ]]; then
+      reject_cargo_invocation \
+        "rejected unauthenticated Maturin rustc-side compiler arguments"
     fi
   elif [[ "${post_rustc_argument_count}" -gt 0 ]]; then
     reject_cargo_invocation \

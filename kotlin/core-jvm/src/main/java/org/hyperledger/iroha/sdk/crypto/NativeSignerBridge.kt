@@ -10,13 +10,72 @@ import org.hyperledger.iroha.sdk.core.model.instructions.RegisterZkAssetInstruct
 class NativeSignerBridge private constructor() {
     companion object {
         private const val LIBRARY_NAME = "connect_norito_bridge"
-        const val REQUIRED_BRIDGE_ABI_VERSION: Int = 33
+        const val REQUIRED_BRIDGE_ABI_VERSION: Int = 34
         const val REQUIRED_NATIVE_SIGNER_CONTRACT_REVISION: Int = 7
         private const val HASH_BYTES = 32
         private val nativeAvailable: Boolean = loadLibrary()
 
         @JvmStatic
         fun isNativeAvailable(): Boolean = nativeAvailable
+
+        private const val CANONICAL_WITNESS_MAX_SUBJECT_BYTES = 36 * 1024
+        private const val CANONICAL_WITNESS_MAX_NETWORK_MESSAGE_BYTES = 4 * 64 * 1024 + 1024
+        private const val CANONICAL_WITNESS_MAX_OUTPUT_BYTES = 4096
+
+        private fun witnessNonce(nonce: String): ByteArray {
+            require(nonce.length in 1..256 && nonce.all { it.code in 0x21..0x7e }) {
+                "canonical witness nonce must contain 1..256 exact printable ASCII bytes"
+            }
+            return nonce.toByteArray(StandardCharsets.US_ASCII)
+        }
+
+        private fun requireWitnessInputs(subject: ByteArray, networkMessage: ByteArray, timestampMs: Long) {
+            require(subject.size in 1..CANONICAL_WITNESS_MAX_SUBJECT_BYTES) { "canonical witness subject exceeds the native bound" }
+            require(networkMessage.size in 1..CANONICAL_WITNESS_MAX_NETWORK_MESSAGE_BYTES) { "canonical witness request exceeds the native bound" }
+            require(timestampMs >= 0) { "canonical witness timestamp must be non-negative" }
+            check(nativeAvailable) { "$LIBRARY_NAME is not available in this runtime" }
+        }
+
+        /** Native frame for exactly one Ed25519 member of weight1/threshold1. The supplied
+         * message is the SDK's network-bound HTTP canonical bytes WITHOUT freshness suffix.
+         * Private keys remain in the app; signing this frame alone grants no server admission.
+         */
+        @JvmStatic
+        fun prepareCanonicalRequestWitnessV1(subject: ByteArray, networkMessage: ByteArray, timestampMs: Long, nonce: String): ByteArray {
+            requireWitnessInputs(subject, networkMessage, timestampMs)
+            val nonceBytes = witnessNonce(nonce)
+            val frame = try {
+                checkNotNull(nativePrepareCanonicalRequestWitnessV1(subject.copyOf(), networkMessage.copyOf(), timestampMs, nonceBytes)) {
+                    "Native canonical witness preparation returned no frame"
+                }
+            } catch (missing: UnsatisfiedLinkError) {
+                throw IllegalStateException("Native canonical witness preparation is unavailable", missing)
+            }
+            check(frame.size in 1..CANONICAL_WITNESS_MAX_OUTPUT_BYTES) { "Native canonical witness frame exceeds its bound" }
+            return frame.copyOf()
+        }
+
+        /** Native reconstructs the exact frame, verifies the sole member's detached signature,
+         * and emits the existing canonical witness codec. No SDK-side Norito implementation.
+         */
+        @JvmStatic
+        fun finalizeCanonicalRequestWitnessV1(subject: ByteArray, networkMessage: ByteArray, timestampMs: Long, nonce: String, signature: ByteArray): ByteArray {
+            requireWitnessInputs(subject, networkMessage, timestampMs)
+            require(signature.size == 64) { "canonical witness requires one Ed25519 signature" }
+            val nonceBytes = witnessNonce(nonce)
+            val witness = try {
+                checkNotNull(nativeFinalizeCanonicalRequestWitnessV1(subject.copyOf(), networkMessage.copyOf(), timestampMs, nonceBytes, signature.copyOf())) {
+                    "Native canonical witness finalization returned no bytes"
+                }
+            } catch (missing: UnsatisfiedLinkError) {
+                throw IllegalStateException("Native canonical witness finalization is unavailable", missing)
+            }
+            check(witness.size in 1..CANONICAL_WITNESS_MAX_OUTPUT_BYTES) { "Native canonical witness exceeds its bound" }
+            return witness.copyOf()
+        }
+
+        @JvmStatic private external fun nativePrepareCanonicalRequestWitnessV1(subject: ByteArray, networkMessage: ByteArray, timestampMs: Long, nonce: ByteArray): ByteArray?
+        @JvmStatic private external fun nativeFinalizeCanonicalRequestWitnessV1(subject: ByteArray, networkMessage: ByteArray, timestampMs: Long, nonce: ByteArray, signature: ByteArray): ByteArray?
 
         /** Decode and review the exact native bytes; never trust a server-supplied digest alone. */
         @JvmStatic
@@ -60,7 +119,7 @@ class NativeSignerBridge private constructor() {
             scaffold: ByteArray, publicKey: ByteArray, signature: ByteArray,
         ): Array<ByteArray?>?
 
-        /** Admit a complete canonical account controller through the ABI-33 Rust owner. */
+        /** Admit a complete canonical account controller through the ABI-34 Rust owner. */
         @JvmStatic
         internal fun validateAccountAddressCanonical(canonical: ByteArray) {
             require(canonical.size in 1..64 * 1024 * 1024) { "canonical account address exceeds the JNI input bound" }

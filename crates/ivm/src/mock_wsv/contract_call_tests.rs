@@ -5,9 +5,22 @@ use iroha_data_model::smart_contract::{ContractLifecycleControlV1, manifest::Ent
 use ivm_abi::contract_call::ContractCallBindingV1;
 
 fn install(host: &mut WsvHost, nonce: u64, source: &str) -> ContractAddress {
-    let artifact = kotodama_lang::compiler::Compiler::new()
-        .compile_source(source)
-        .unwrap();
+    install_for_profile(host, nonce, source, crate::HostProfileV1::Baseline)
+}
+fn install_for_profile(
+    host: &mut WsvHost,
+    nonce: u64,
+    source: &str,
+    host_profile: crate::HostProfileV1,
+) -> ContractAddress {
+    let artifact = kotodama_lang::compiler::Compiler::new_with_options(
+        kotodama_lang::compiler::CompilerOptions {
+            host_profile,
+            ..Default::default()
+        },
+    )
+    .compile_source(source)
+    .unwrap();
     let hash = crate::contract_code_hash(&artifact);
     let address = ContractAddress::derive(
         &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
@@ -493,3 +506,6 @@ fn diagnostic_fixture_state_scope_does_not_grant_runtime_invocation_authority() 
         contract_state_path(&root, &logical).unwrap()
     );
 }
+
+#[path = "contract_call_tests/mint_clock.rs"]
+mod mint_clock;

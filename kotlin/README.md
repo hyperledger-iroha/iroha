@@ -10,7 +10,7 @@ APIs using the JDK 21 toolchain. Run the Norito consumer suite with:
 ./gradlew :core-jvm:test --tests 'org.hyperledger.iroha.sdk.norito.*' --console=plain
 ```
 
-Account and public-key admission requires the ABI-33 `connect_norito_bridge`
+Account and public-key admission requires the ABI-34 `connect_norito_bridge`
 native library, including `nativeValidateAccountAddressCanonical`. Address
 construction and parsing use Rust to validate every key and complete multisig
 policy, then require identical canonical bytes. The V1 identity catalog includes
@@ -20,6 +20,19 @@ I105 strings without surrounding whitespace. For host tests, set
 `IROHA_NATIVE_LIBRARY_PATH` to the absolute directory containing the freshly
 built bridge. Android packages the bridge through the generated native artifact
 pipeline described in `CLAUDE.md`.
+
+`ValidationFeeConsensusProofBridge.encodeCurrentPolicyProofRequestV2` and
+`verifyCurrentPolicyProofV2` require the same ABI-34 native bridge. Verification
+returns the whole opaque `pageJson`, including verified progress metadata and
+an explicit object or null policy projection, together with a copied promoted
+checkpoint. Binary proofs and UTF-8 JSON output each have a separate 4 MiB
+limit; malformed UTF-8 output is rejected without replacement. A progress page
+with a null projection does not authorize fee admission. Consumers must decode
+the current page schema and require a terminal authenticated policy projection
+before new admission. Persist each page and its checkpoint atomically only if
+the stored checkpoint still equals the original checkpoint used for that
+verification; otherwise discard that result and restart from current storage.
+The Kotlin bridge does not implement application policy admission or storage.
 
 `ParliamentApiV1.Proposal.fromJson` validates all 18 SCCP action bodies and the
 exact ordered subject-revision set. It checks numeric and network bounds,
@@ -48,7 +61,7 @@ choice-free conviction update to Kotlin and Java callers. It emits the registere
 transaction encoding reject direction fields, noncanonical selectors, account
 addresses, quantities, durations, and malformed frames. The focused
 `UpdatePlainConviction*` Kotlin/Java-source tests compiled on 2026-09-24, but
-execution still requires a same-source ABI-33 native bridge for account
+execution still requires a same-source ABI-34 native bridge for account
 admission. This SDK slice does not establish Rust fixture parity or complete
 private standalone elections.
 
@@ -659,7 +672,7 @@ local-only: `KagemushaWalletExchangeCallV1.installBlacklist` stores it on the ph
 version must increase), and Native then refuses to pay a listed receiver or
 accept a Payment from a listed payer with `KagemushaWalletExceptionV1.BLOCKED` (-15). No proof,
 wallet state or peer message carries it.
-ABI33 wallet mutations require an explicit logical exchange. Call
+ABI34 wallet mutations require an explicit logical exchange. Call
 `wallet.beginExchange()` synchronously before UI or worker enqueue, then
 `exchange.admit()` for each accepted task and finish that task after its last
 result. Keep the exchange across confirmation and carrier waits. Fence it with
