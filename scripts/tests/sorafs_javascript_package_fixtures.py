@@ -20,15 +20,15 @@ CHECKSUM = b'{"component_control":"opaque original manifest; not native qualific
 # seven dependency fixtures contribute 14 members plus one hidden lock. The
 # private-settlement/privacy-X509 exports add five modules and two typings, and
 # Petal and query helpers add four more modules. The institutional-payment
-# public surface adds one native-backed module and one published typing;
-# the exact checker/cancellation wrapper adds institutionalOperations.js.
-SOURCE_FILES = 275
-PROJECTED_MEMBERS = 272
-PROJECTED_DIST_MEMBERS = 230
-INSTALLED_MEMBERS = 287
+# public surface adds a native-backed module and a published typing. The checker
+# adds institutionalOperations.js. Account/asset and fee comparisons add two dist modules.
+SOURCE_FILES = 277
+PROJECTED_MEMBERS = 274
+PROJECTED_DIST_MEMBERS = 232
+INSTALLED_MEMBERS = 289
 REQUIRED_OUTPUTS = (
     "address.js", "atomicPrivateSettlement.js", "privateSettlement.js", "browser.js", "curveRegistry.js",
-    "ivmArtifact.js", "institutionalPayment.js", "institutionalOperations.js", "native.js", "nativeArtifactHash.js", "numericV1.js",
+    "ivmArtifact.js", "institutionalPayment.js", "institutionalOperations.js", "nativeIdentityArchiveBindings.js", "nativeFeeIdentityBindings.js", "native.js", "nativeArtifactHash.js", "numericV1.js",
     "strictLosslessJson.js", "boundedByteSnapshot.js", "validationFeeTrust.js", "sorafsOrderbookPreflight.js", "sorafsOrderbookSubmission.js", "sorafsOrderbookSubmission.d.ts",
     "smartContractDeploymentSubmit.js", "sumeragiTyped.js", "tairaTestnetProfile.js",
     "toriiBrowserClient.js", "toriiClient.js", "toriiOptional.js", "kotodamaCompiler/index.js",

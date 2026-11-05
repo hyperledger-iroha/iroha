@@ -1917,7 +1917,7 @@ export class ToriiBrowserClient {
       omitCredentials: true,
       oneShot: true,
       signal: signalFrom(opts),
-      maximumBodyBytes: 8192,
+      maximumBodyBytes: 16384,
       responseObserver: (response) => {
         if (!isExactJsonMediaType(response.headers.get("content-type"))) {
           rejectType("native account inspection response must use application/json");

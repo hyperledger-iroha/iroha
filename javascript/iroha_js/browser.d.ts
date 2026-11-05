@@ -53,6 +53,7 @@ export {
   BrowserTransactionCodecError,
   browserSignedTransactionHashHex,
   browserTransactionCodec,
+  inspectInstitutionalCommitmentPreimagesV1,
   browserTransactionPayloadHashHex,
   buildBrowserExecutableBatchPayload,
   buildBrowserInstructionTransactionPayload,
@@ -143,3 +144,7 @@ export {
 } from "./index.js";
 
 export { buildCanonicalMultisigContractCall } from "./index.js";
+
+export { assertNativeAccountIdentityArchiveV1, assertNativeAssetIdentityArchiveV1 } from "./index.js";
+
+export { assertNativeFeeSponsorProgramArchiveV1, assertNativeAssetDefinitionUuidV1 } from "./index.js";

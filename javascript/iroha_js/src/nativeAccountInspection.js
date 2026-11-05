@@ -2,6 +2,7 @@ import { sha256 as hashBytes } from "@noble/hashes/sha2.js";
 import { networkIdBytes } from "./networkId.js";
 import { getCurveEntryByAlgorithm } from "./curveRegistry.js";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
+import { crc64Xz } from "./crc64Xz.js";
 
 const RESPONSE_KEYS = ["schema", "requestId", "nonce", "actorAccountId", "actorPublicKeyHex", "intentSha256", "requestSha256", "inspection"];
 const INSPECTION_KEYS = ["schema", "networkId", "accountId", "publicKeyHex", "scope"];
@@ -16,7 +17,7 @@ function object(value, keys, label) {
     !descriptors[key] || !("value" in descriptors[key]))) {
     throw new TypeError(`${label} has unexpected fields`);
   }
-  return value;
+  return Object.fromEntries(keys.map((key) => [key, descriptors[key].value]));
 }
 
 function text(value, maximum, label) {
@@ -82,8 +83,14 @@ function nativeInspectionRandomBytes(length) {
 }
 
 const TORII_NATIVE_IDENTITIES = new WeakMap();
+// Kept separately so the existing internal identity record cannot leak an archive.
+const TORII_NATIVE_ACCOUNT_ARCHIVES = new WeakMap();
+const TORII_ACCOUNT_INSPECTION_REQUEST_MAX_BYTES = 4096;
+const TORII_ACCOUNT_INSPECTION_RESPONSE_MAX_BYTES = 16384;
+const TORII_ACCOUNT_ID_FRAME_MAX_BYTES = 4096;
 const TORII_INSPECTION_RESPONSE_KEYS = [
   "version", "network_id", "request_id", "nonce", "account_id", "canonical_hex", "controller",
+  "account_id_norito_base64",
 ];
 
 /** @internal Exact transport origin binding; no account codec is implemented here. */
@@ -119,6 +126,9 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
   if (/^0+$/u.test(nonce)) throw new Error("native inspection entropy must be nonzero");
   const body = JSON.stringify({ version: 1, network_id: networkId, request_id: requestId,
     nonce, account_id: accountId });
+  if (new TextEncoder().encode(body).length > TORII_ACCOUNT_INSPECTION_REQUEST_MAX_BYTES) {
+    throw new TypeError("Torii native account request exceeds the 4096-byte limit");
+  }
   const response = object(await transport(Object.freeze({ requestId, body })),
     TORII_INSPECTION_RESPONSE_KEYS, "Torii native account response");
   if (response.version !== 1 || response.network_id !== networkId || response.request_id !== requestId
@@ -149,8 +159,18 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
     }
     controller = Object.freeze({ kind: "single", algorithm: value.algorithm, publicKeyHex: value.public_key_hex });
   }
+  const accountArchive = inspectToriiNativeAccountFrame(response.account_id_norito_base64);
+  // The transport enforces the original HTTP body bound. This also bounds direct
+  // callback DTOs after exact data-field validation, without invoking accessors.
+  const responseSnapshot = { ...response, controller: controller.kind === "multisig"
+    ? { kind: "multisig" }
+    : { kind: "single", algorithm: controller.algorithm, public_key_hex: controller.publicKeyHex } };
+  if (new TextEncoder().encode(JSON.stringify(responseSnapshot)).length > TORII_ACCOUNT_INSPECTION_RESPONSE_MAX_BYTES) {
+    throw new TypeError("Torii native account response exceeds the 16384-byte limit");
+  }
   const identity = Object.freeze({ accountId, networkId, baseUrl });
   TORII_NATIVE_IDENTITIES.set(identity, Object.freeze({ accountId, networkId, baseUrl, canonicalHex, controller }));
+  TORII_NATIVE_ACCOUNT_ARCHIVES.set(identity, Uint8Array.from(accountArchive));
   return identity;
 }
 
@@ -172,4 +192,79 @@ export function toriiNativeIdentityEd25519Key(identity, binding) {
     throw new TypeError("Connect approval account id must be a canonical single-key Ed25519 I105 address");
   }
   return Uint8Array.from(controller.publicKeyHex.match(/../gu), byte => Number.parseInt(byte, 16));
+}
+
+
+// Emitted by the Rust AccountId owner and checked by the captured-frame tests.
+const TORII_ACCOUNT_ID_FRAME_IDENTITY = Object.freeze({ major: 0, minor: 0, flags: 2, schemaHex: "60e81473aed0a1276f1c5776d0f69c38" });
+function inspectToriiNativeAccountFrame(encoded) {
+  if (typeof encoded !== "string" || encoded.length === 0
+      || encoded.length > Math.ceil(TORII_ACCOUNT_ID_FRAME_MAX_BYTES / 3) * 4
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(encoded)) {
+    throw new TypeError("native AccountId frame must be bounded canonical padded base64");
+  }
+  const binary = atob(encoded);
+  if (binary.length <= 40 || binary.length > TORII_ACCOUNT_ID_FRAME_MAX_BYTES || btoa(binary) !== encoded) {
+    throw new TypeError("native AccountId frame must be nonempty canonical base64 within 4096 bytes");
+  }
+  const frame = Uint8Array.from(binary, char => char.charCodeAt(0));
+  const header = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const identity = TORII_ACCOUNT_ID_FRAME_IDENTITY;
+  if (frame[0] !== 0x4e || frame[1] !== 0x52 || frame[2] !== 0x54 || frame[3] !== 0x30
+      || frame[4] !== identity.major || frame[5] !== identity.minor || frame[22] !== 0
+      || frame[39] !== identity.flags) {
+    throw new TypeError("native AccountId frame has the wrong NRT0 version or canonical layout");
+  }
+  const schemaHex = Array.from(frame.subarray(6, 22), byte => byte.toString(16).padStart(2, "0")).join("");
+  if (schemaHex !== identity.schemaHex) {
+    throw new TypeError("native AccountId frame has the wrong current type identity");
+  }
+  if (header.getBigUint64(23, true) !== BigInt(frame.length - 40)) {
+    throw new TypeError("native AccountId frame length differs from its complete extent");
+  }
+  const payload = frame.subarray(40);
+  if (crc64Xz(payload) !== header.getBigUint64(31, true)) {
+    throw new TypeError("native AccountId frame CRC64 differs from its exact payload");
+  }
+  return Uint8Array.from(payload);
+}
+
+/**
+ * @internal Compare an exact decoded native account archive with a genuine
+ * inspection for this account/network/Torii URL. No archive is exposed and no
+ * ledger membership, signing permission or financial authority is granted.
+ */
+export function requireToriiNativeAccountArchiveMatch(identity, binding, exactArchiveBytes) {
+  const selected = object(binding, ["accountId", "networkId", "baseUrl"], "native account archive binding");
+  requireToriiNativeIdentity(identity, selected);
+  const admitted = TORII_NATIVE_ACCOUNT_ARCHIVES.get(identity);
+  if (!admitted) {
+    throw new TypeError("native account archive match requires a genuine inspected identity");
+  }
+  const actual = copyNativeAccountArchiveBytes(exactArchiveBytes);
+  if (actual.length !== admitted.length || actual.some((byte, index) => byte !== admitted[index])) {
+    throw new TypeError("native account archive differs from this exact inspected identity");
+  }
+  return true;
+}
+
+// Read typed-array internal slots, not caller-provided byteLength/buffer/iterator
+// properties. Buffer is a Uint8Array internally and uses the same bounded copy.
+const nativeAccountTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const nativeAccountTypedArrayTag = Object.getOwnPropertyDescriptor(nativeAccountTypedArrayPrototype, Symbol.toStringTag).get;
+const nativeAccountTypedArrayLength = Object.getOwnPropertyDescriptor(nativeAccountTypedArrayPrototype, "byteLength").get;
+const nativeAccountTypedArrayOffset = Object.getOwnPropertyDescriptor(nativeAccountTypedArrayPrototype, "byteOffset").get;
+const nativeAccountTypedArrayBuffer = Object.getOwnPropertyDescriptor(nativeAccountTypedArrayPrototype, "buffer").get;
+function copyNativeAccountArchiveBytes(value) {
+  if (!ArrayBuffer.isView(value) || nativeAccountTypedArrayTag.call(value) !== "Uint8Array") {
+    throw new TypeError("native account archive match requires exact Uint8Array bytes");
+  }
+  const length = nativeAccountTypedArrayLength.call(value);
+  if (length === 0 || length > TORII_ACCOUNT_ID_FRAME_MAX_BYTES) {
+    throw new TypeError("native account archive match exceeds the bounded account archive size");
+  }
+  const view = new Uint8Array(nativeAccountTypedArrayBuffer.call(value), nativeAccountTypedArrayOffset.call(value), length);
+  const copy = new Uint8Array(length);
+  copy.set(view);
+  return copy;
 }

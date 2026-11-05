@@ -20,3 +20,12 @@ client.proposeMultisigContractCall({ ...body, draft_intent: reviewed });
 client.proposeMultisigContractCall({ ...body, draftIntent: reviewed, draft_intent: reviewed });
 // @ts-expect-error Executable bytes alone do not bind the separately returned content hash.
 client.proposeMultisigContractCall({ ...body, draftIntent: { executableB64: "AQ==", metadataB64: "AQ==" } });
+
+import { buildCanonicalMultisigContractCall, type CanonicalMultisigContractCallInput } from "../../../index.js";
+
+declare const canonicalCall: CanonicalMultisigContractCallInput;
+buildCanonicalMultisigContractCall(canonicalCall, 369);
+// @ts-expect-error Fixed callback arguments are removed, including explicit null.
+buildCanonicalMultisigContractCall({ ...canonicalCall, arguments_hex: null }, 369);
+// @ts-expect-error A hex record cannot replace the exact ExecuteTrigger event payload.
+buildCanonicalMultisigContractCall({ ...canonicalCall, arguments_hex: "00" }, 369);

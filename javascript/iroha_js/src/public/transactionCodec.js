@@ -2,6 +2,7 @@ export {
   BrowserTransactionCodecError,
   inspectInstitutionalTransactionOriginalV1,
   inspectInstitutionalSignedOriginalV1,
+  inspectInstitutionalCommitmentPreimagesV1,
   inspectInstitutionalCancellationWrapperV1,
   inspectInstitutionalCancellationTransactionOriginalV1,
   inspectInstitutionalCancellationSignedOriginalV1,

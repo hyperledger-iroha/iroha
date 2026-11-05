@@ -12,6 +12,7 @@ import {
 import { blake3 } from "@noble/hashes/blake3.js";
 import { AccountAddress } from "./address.js";
 import { blake2b256 } from "./blake2b.js";
+import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
 import { assertValidEd25519PublicKey, verifyEd25519Strict as verifyEd25519 } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
@@ -1872,7 +1873,7 @@ function validateFeePaymentArchive(payload, context) {
 }
 
 function validateFrame(frame, context, schemaHash = TRANSFER_SCHEMA_HASH) {
-  if (frame.length < 40 || frame.subarray(0, 4).toString("ascii") !== "NRT0") {
+  if (frame.length < 40 || !frame.subarray(0, 4).equals(Buffer.from("NRT0", "ascii"))) {
     fail(MALFORMED_PAYLOAD, `${context} is not an NRT0 frame`);
   }
   const reader = new Reader(frame, context, false);
@@ -3583,6 +3584,114 @@ function cancellationSoleVector(archive,target) {
 }
 function cancellationOccurrenceArchive(archive,context) {
   const reader=new Reader(archive,context);const value=institutionalHash(reader.readField("value"),context,false);reader.assertEof();return value.toString(HEX_ENCODING);
+}
+
+// Wire identities from native coherent7 commitment captures.
+const COMMITMENT_FRAME_LIMIT = 8 * 1024;
+const COMMITMENT_SCHEMAS = Object.freeze({
+  institutional: Buffer.from("f7b1f56d36e62c463acb26d024bdc733", "hex"),
+  cancellation: Buffer.from("f7cd78a140168b33369b2100ddd1e67e", "hex"),
+  instructions: Buffer.from("daa0deafd0a708c3de7810928eb1654d", "hex"),
+});
+const COMMITMENT_FRAME_FIELDS = new Set([
+  "institutionalOccurrenceFrame", "cancellationOccurrenceFrame", "cancellationInstructionsFrame",
+]);
+const COMMITMENT_BASE_FIELDS = [
+  "operation", "networkId", "payerAccountArchiveHex", "institutionalProposalNonceHex", "institutionalProposalIdHex",
+];
+const COMMITMENT_CANCEL_FIELDS = [
+  ...COMMITMENT_BASE_FIELDS, "termsHashHex", "cancellationProposalNonceHex", "cancellationProposalIdHex", "instructionsHashHex",
+];
+const COMMITMENT_FIELDS = new Set([
+  ...COMMITMENT_CANCEL_FIELDS, "cancellationInstructionArchiveHex", "cancellationInstructionsArchiveHex",
+]);
+
+function requireCommitmentFields(record, fields, context) {
+  if (Object.keys(record).length !== fields.length || fields.some((field) => !Object.hasOwn(record, field))) {
+    fail(INVALID_INPUT, `${context} requires its exact native fields`);
+  }
+}
+
+function requireCommitmentValue(actual, expected, field) {
+  if (actual !== expected) fail(MALFORMED_PAYLOAD, `${field} differs from the selected native original`);
+}
+
+function commitmentFrame(value, kind) {
+  let frame;
+  try {
+    frame = snapshotBoundedBytes(value, `${kind} commitment frame`, COMMITMENT_FRAME_LIMIT, RangeError);
+  } catch (error) {
+    fail(error instanceof RangeError ? BOUNDS_EXCEEDED : INVALID_BYTES, error.message);
+  }
+  const payload = validateFrame(frame, `${kind} commitment frame`, COMMITMENT_SCHEMAS[kind]);
+  return { frame, payload };
+}
+
+// Norito serializes the institutional tuple's [u8; 32] as 32 framed scalar fields.
+// The generic ProposalIdentity instead contains a newtype with a single byte field.
+function institutionalCommitmentNonce(archive) {
+  const reader = new Reader(archive, "institutional commitment nonce");
+  const nonce = Buffer.alloc(32);
+  for (let index = 0; index < nonce.length; index += 1) {
+    const scalar = reader.readField("nonce byte");
+    if (scalar.length !== 1) fail(MALFORMED_PAYLOAD, "institutional commitment nonce byte has invalid width");
+    nonce[index] = scalar[0];
+  }
+  reader.assertEof();
+  return cancellationHex(nonce.toString("hex"), "institutional commitment nonce");
+}
+
+/** Compare the native occurrence and fingerprint to the exact reviewed operation originals. */
+export function inspectInstitutionalCommitmentPreimagesV1(frames, constraints) {
+  frames = snapshotAllowedFields(frames, COMMITMENT_FRAME_FIELDS, "commitment frames");
+  requireCommitmentFields(frames, [...COMMITMENT_FRAME_FIELDS], "commitment frames");
+  constraints = snapshotAllowedFields(constraints, COMMITMENT_FIELDS, "commitment constraints");
+  const { operation } = constraints;
+  const cancel = operation === "cancel_propose" || operation === "cancel_approve";
+  if (!cancel && operation !== "propose" && operation !== "approve") fail(INVALID_INPUT, "unknown commitment operation");
+  const archiveField = operation === "cancel_propose" ? "cancellationInstructionArchiveHex" : "cancellationInstructionsArchiveHex";
+  requireCommitmentFields(constraints, cancel ? [...COMMITMENT_CANCEL_FIELDS, archiveField] : COMMITMENT_BASE_FIELDS, "commitment constraints");
+
+  const network = exactNetworkId(constraints.networkId);
+  const institutional = commitmentFrame(frames.institutionalOccurrenceFrame, "institutional");
+  const tuple = new Reader(institutional.payload, "institutional occurrence tuple");
+  requireExpectedNetworkId(tuple.readField("network"), network, "institutional commitment network");
+  const payer = institutionalAccount(tuple.readField("payer"), "institutional commitment payer", true);
+  const payerAccountArchiveHex = payer.toString("hex");
+  requireCommitmentValue(payerAccountArchiveHex, constraints.payerAccountArchiveHex, "institutional commitment payer");
+  const institutionalProposalNonceHex = institutionalCommitmentNonce(tuple.readField("nonce"));
+  tuple.assertEof();
+  requireCommitmentValue(institutionalProposalNonceHex, constraints.institutionalProposalNonceHex, "institutional proposal nonce");
+  const domain = Buffer.from("iroha.institutional_fee.occurrence.v1\0", "utf8");
+  const institutionalProposalIdHex = irohaHash(Buffer.concat([domain, institutional.frame])).toString("hex");
+  requireCommitmentValue(institutionalProposalIdHex, constraints.institutionalProposalIdHex, "institutional proposal occurrence");
+  const common = { status: "structural-only", operation, networkIdHex: network.toString("hex"), payerAccountArchiveHex, institutionalProposalNonceHex, institutionalProposalIdHex };
+  if (!cancel) {
+    if (frames.cancellationOccurrenceFrame !== null || frames.cancellationInstructionsFrame !== null) fail(INVALID_INPUT, "direct operations require null cancellation frames");
+    return Object.freeze({ ...common, cancellationProposalNonceHex: null, cancellationProposalIdHex: null, instructionsHashHex: null });
+  }
+
+  const occurrence = commitmentFrame(frames.cancellationOccurrenceFrame, "cancellation");
+  const identity = new Reader(occurrence.payload, "cancellation ProposalIdentity");
+  const identityDomain = validateStringArchive(identity.readField("domain"), "cancellation occurrence domain", { maxBytes: 64 });
+  requireCommitmentValue(identityDomain, "iroha.multisig.proposal-occurrence.v1", "cancellation occurrence domain");
+  requireExpectedNetworkId(identity.readField("network"), network, "cancellation commitment network");
+  requireCommitmentValue(identity.readField("payer").toString("hex"), payerAccountArchiveHex, "cancellation commitment payer");
+  const cancellationProposalNonceHex = cancellationOccurrenceArchive(identity.readField("nonce"), "cancellation occurrence nonce");
+  identity.assertEof();
+  requireCommitmentValue(cancellationProposalNonceHex, constraints.cancellationProposalNonceHex, "cancellation proposal nonce");
+  const cancellationProposalIdHex = irohaHash(occurrence.payload).toString("hex");
+  requireCommitmentValue(cancellationProposalIdHex, constraints.cancellationProposalIdHex, "cancellation proposal occurrence");
+
+  const vector = commitmentFrame(frames.cancellationInstructionsFrame, "instructions").payload;
+  const target = cancellationSoleVector(vector, {
+    payer, proposalIdHex: institutionalProposalIdHex, termsHashHex: exactHashHex(constraints.termsHashHex, "cancellation terms hash"),
+  });
+  const selected = operation === "cancel_propose" ? target.instructionArchiveHex : vector.toString("hex");
+  requireCommitmentValue(selected, constraints[archiveField], "cancellation native instruction archive");
+  const instructionsHashHex = irohaHash(vector).toString("hex");
+  requireCommitmentValue(instructionsHashHex, constraints.instructionsHashHex, "cancellation instruction fingerprint");
+  return Object.freeze({ ...common, cancellationProposalNonceHex, cancellationProposalIdHex, instructionsHashHex });
 }
 
 /** Read a canonical retained generic multisig wrapper; structural evidence only. */

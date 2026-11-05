@@ -80,6 +80,11 @@ fn block_clock_query_snapshot_does_not_inherit_an_execution_header() {
 fn signed_contract_execution_keeps_transaction_and_native_header_times_distinct() {
     let authority = ALICE_ID.clone();
     let state = contract_test_state(&authority);
+    let original_parent = state
+        .view()
+        .latest_block_hash()
+        .expect("original signed host genesis");
+    assert_eq!(state.committed_height(), 1);
     // Component fixture only: ordinary change-set application selects the explicit profile.
     // Certified-chain governance is qualified separately; this fixture grants no production path.
     {
@@ -116,9 +121,10 @@ fn signed_contract_execution_keeps_transaction_and_native_header_times_distinct(
     .compile_source_with_manifest(
         r#"
 seiyaku Clock {
+    error enum ClockError { HeaderMismatch = 1, TransactionMismatch = 2 }
     kotoage fn check(int expected_header, int expected_transaction) authorize(anyone) {
-        assert(context::block_time_ms() == expected_header);
-        assert(context::transaction_time_ms() == expected_transaction);
+        require(context::block_time_ms() == expected_header, ClockError::HeaderMismatch);
+        require(context::transaction_time_ms() == expected_transaction, ClockError::TransactionMismatch);
     }
 }"#,
     )
@@ -131,10 +137,12 @@ seiyaku Clock {
         false,
         |_| {},
     );
-    state
-        .block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0))
-        .commit_empty_block_for_testing()
-        .unwrap();
+    assert_eq!(state.committed_height(), 1);
+    assert_eq!(
+        state.view().latest_block_hash(),
+        Some(original_parent),
+        "contract installation retains the original signed genesis"
+    );
     let header_ms = 1_800_000_000_000_u64;
     let mut cache = crate::smartcontracts::ivm::cache::IvmCache::new();
     for transaction_ms in [header_ms - 30_000, header_ms + 30_000] {

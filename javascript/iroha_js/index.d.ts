@@ -14768,14 +14768,13 @@ export * from "./nexus-app.js";
 export * from "./transaction-codec.js";
 export * from "./smart-contract-deployment.js";
 
-/** Exact independently reviewed target and canonical native argument record. */
+/** Exact independently reviewed target and ExecuteTrigger event payload. */
 export interface CanonicalMultisigContractCallInput {
   multisig_account_id: string;
   contract_address: string;
   contract_alias: string;
   entrypoint: string;
   payload: Record<string, unknown>;
-  arguments_hex: string | null;
   code_hash_hex: string;
   /** Positive creation_time_ms of the exact frozen native Propose attempt. */
   creation_time_ms: number;
@@ -15043,6 +15042,31 @@ export interface NativeAccountIdentity {
   readonly networkId: string;
   readonly baseUrl: string;
 }
+/** Narrow account/native archive equality only; never signing or financial authority. */
+export function assertNativeAccountIdentityArchiveV1(
+  identity: NativeAccountIdentity,
+  binding: Readonly<{ accountId: string; networkId: NetworkId; baseUrl: string }>,
+  exactArchive: Uint8Array,
+): true;
+/** Exact definition#account[#dataspace:u64] native bucket equality; no archive extraction. */
+export function assertNativeAssetIdentityArchiveV1(
+  identity: NativeAccountIdentity,
+  binding: Readonly<{ assetId: string; networkId: NetworkId; baseUrl: string }>,
+  exactAssetArchive: Uint8Array,
+): true;
+
+/** Exact sponsor account/name equality only, not program eligibility or sponsorship authority. */
+export function assertNativeFeeSponsorProgramArchiveV1(
+  identity: NativeAccountIdentity,
+  binding: Readonly<{ programId: string; networkId: NetworkId; baseUrl: string }>,
+  exactProgramArchive: Uint8Array,
+): true;
+/** Exact UUID field equality only; no asset registration or fee policy authority. */
+export function assertNativeAssetDefinitionUuidV1(
+  assetDefinitionId: string,
+  exactUuid: Uint8Array,
+): true;
+
 /** Exact native response binding; the supplied transport must authenticate the HTTPS service. */
 export function inspectToriiAccountIdentityViaNativeTransport(
   input: { networkId: NetworkId; baseUrl: string; accountId: string },

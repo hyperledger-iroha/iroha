@@ -515,3 +515,39 @@ export declare function inspectCanonicalTransactionAttachmentContextV1(
   payloadBytes: Uint8Array,
   expected: { networkId: Uint8Array; authority: string },
 ): TransactionAttachmentContextV1;
+
+export interface InstitutionalCommitmentFramesV1 {
+  institutionalOccurrenceFrame: BrowserTransactionBytes;
+  cancellationOccurrenceFrame: BrowserTransactionBytes | null;
+  cancellationInstructionsFrame: BrowserTransactionBytes | null;
+}
+
+export type InstitutionalCommitmentConstraintsV1 = {
+  networkId: NetworkId;
+  payerAccountArchiveHex: string;
+  /** Take from the maker instruction or the retained original institutional proposal. */
+  institutionalProposalNonceHex: string;
+  institutionalProposalIdHex: string;
+} & ({ operation: "propose" | "approve" } | ({
+  termsHashHex: string;
+  cancellationProposalNonceHex: string;
+  cancellationProposalIdHex: string;
+  instructionsHashHex: string;
+} & ({ operation: "cancel_propose"; cancellationInstructionArchiveHex: string }
+  | { operation: "cancel_approve"; cancellationInstructionsArchiveHex: string })));
+
+/** Derive native occurrence IDs and the Cancel vector fingerprint from bounded originals. */
+export function inspectInstitutionalCommitmentPreimagesV1(
+  frames: InstitutionalCommitmentFramesV1,
+  constraints: InstitutionalCommitmentConstraintsV1,
+): Readonly<{
+  status: "structural-only";
+  operation: InstitutionalCommitmentConstraintsV1["operation"];
+  networkIdHex: string;
+  payerAccountArchiveHex: string;
+  institutionalProposalNonceHex: string;
+  institutionalProposalIdHex: string;
+  cancellationProposalNonceHex: string | null;
+  cancellationProposalIdHex: string | null;
+  instructionsHashHex: string | null;
+}>;

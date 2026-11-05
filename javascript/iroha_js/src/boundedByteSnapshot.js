@@ -1,4 +1,4 @@
-import { Buffer } from "node:buffer";
+import { Buffer } from "buffer";
 
 // Read branded backing geometry, never caller-supplied byteLength/buffer fields.
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
