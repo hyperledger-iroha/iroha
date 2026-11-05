@@ -278,14 +278,17 @@ def authenticate_cargo_environment(
     }
 
 
-def path_independent_rustflags(environment: dict[str, str], rustc: pathlib.Path) -> str:
+def path_independent_environment(environment: dict[str, str], rustc: pathlib.Path) -> dict[str, str]:
     """Name host-specific source roots by fixed virtual paths in compiled bytes.
 
     Panic locations embed the paths rustc compiles from: registry sources below
     CARGO_HOME and, when the toolchain ships rust-src, the standard library below
-    its sysroot. Both vary with the build lane or account, so independent lanes
-    would produce different libraries. Map them to Cargo's conventional root and
-    rustc's own virtual standard-library root; callers still cannot add flags.
+    its sysroot. C and assembly objects that build scripts compile record the
+    same registry sources, reached through CARGO_HOME or their resolved cache, in
+    their debug information. All of these vary with the build lane or account, so
+    independent lanes would produce different libraries. Map them to Cargo's
+    conventional root and rustc's own virtual standard-library root; callers
+    still cannot add flags.
     """
     def query(*arguments: str) -> str:
         completed = subprocess.run(
@@ -300,10 +303,24 @@ def path_independent_rustflags(environment: dict[str, str], rustc: pathlib.Path)
     sysroot = pathlib.Path(query("--print", "sysroot").strip())
     if len(commits) != 1 or not sysroot.is_absolute() or sysroot.resolve(strict=True) != sysroot:
         raise RuntimeError("authenticated RUSTC must report one commit hash and a canonical sysroot")
-    return "\x1f".join((
-        f"--remap-path-prefix={environment['CARGO_HOME']}=/cargo",
-        f"--remap-path-prefix={sysroot / 'lib/rustlib/src/rust'}=/rustc/{commits[0]}",
-    ))
+    cargo_home = pathlib.Path(environment["CARGO_HOME"])
+    c_maps = [(cargo_home, "/cargo")]
+    for name in ("registry", "git"):
+        cache = cargo_home / name
+        if cache.exists() and cache.resolve(strict=True) != cache:
+            c_maps.append((cache.resolve(strict=True), f"/cargo/{name}"))
+    # Build scripts' C compilers split CFLAGS on whitespace.
+    if any(re.search(r"\s", str(path)) for path, _ in c_maps):
+        raise RuntimeError("CARGO_HOME and its caches must not contain whitespace")
+    c_flags = " ".join(f"-ffile-prefix-map={path}={virtual}" for path, virtual in c_maps)
+    return {
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join((
+            f"--remap-path-prefix={cargo_home}=/cargo",
+            f"--remap-path-prefix={sysroot / 'lib/rustlib/src/rust'}=/rustc/{commits[0]}",
+        )),
+        "CFLAGS": c_flags,
+        "CXXFLAGS": c_flags,
+    }
 
 
 def authenticate_android_cargo_arguments(
@@ -591,11 +608,9 @@ def main() -> int:
     child_environment = environment
     if args.profile in AUTHENTICATED_CARGO_PROFILES:
         authenticated_tools = authenticate_cargo_environment(environment)
-        child_environment = environment | {
-            "CARGO_ENCODED_RUSTFLAGS": path_independent_rustflags(
-                environment, authenticated_tools["RUSTC"][0]
-            ),
-        }
+        child_environment = environment | path_independent_environment(
+            environment, authenticated_tools["RUSTC"][0]
+        )
     if args.profile in {"android-cargo", "android-armv7-diagnostic-cargo"}:
         authenticated_files["Android root Cargo.lock"] = authenticate_android_cargo_arguments(
             args.command

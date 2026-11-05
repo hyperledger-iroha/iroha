@@ -61,8 +61,10 @@ class AndroidProductionCargoConfigurationTests(unittest.TestCase):
                 self.assertEqual(observed["cache"], str(self.cache))
                 self.assertEqual(observed["target"], str(self.target))
                 self.assertEqual(set(observed["keys"]),
-                                 runner.PROFILES["android-cargo"] | {"CARGO_ENCODED_RUSTFLAGS"})
+                                 runner.PROFILES["android-cargo"]
+                                 | {"CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS"})
                 self.assertEqual(observed["rustflags"], self.rustflags)
+                self.assertEqual((observed["cflags"], observed["cxxflags"]), (self.cflags, self.cflags))
         self.assertEqual(self.retained.read_bytes(), b"keep warm target original")
 
     def test_effective_config_refuses_all_compiler_override_tables_before_child(self):
