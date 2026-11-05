@@ -10372,6 +10372,26 @@ export interface ToriiBrowserCanonicalRequestOptions
   nonce?: string;
 }
 
+export type InstitutionalPipelineSubmissionV1 = Readonly<{
+  signedNativeBytes: ArrayBufferView | ArrayBuffer;
+  payloadBytes: ArrayBufferView | ArrayBuffer;
+  pipelineHashHex: string;
+  signedNativeSha256Hex: string;
+  toriiOrigin: string;
+  method: "POST";
+  path: "/v1/pipeline/transactions";
+  signal?: AbortSignal;
+}> & (
+  { operation: "propose" | "approve"; constraints: import("./transaction-codec.js").InstitutionalOriginalReadConstraintsV1 } |
+  { operation: "cancel_propose"; constraints: Extract<import("./transaction-codec.js").InstitutionalCancellationReadConstraintsV1, {operation: "cancel_propose"}> } |
+  { operation: "cancel_approve"; constraints: Extract<import("./transaction-codec.js").InstitutionalCancellationReadConstraintsV1, {operation: "cancel_approve"}> }
+);
+
+export interface InstitutionalPipelineAcknowledgementV1 {
+  readonly status: 202;
+  readonly pipelineHashHex: string | null;
+}
+
 export declare class ToriiBrowserClient {
   readonly baseUrl: string;
   readonly networkId: NetworkId | null;
@@ -10417,6 +10437,9 @@ export declare class ToriiBrowserClient {
   readonly transactions: ToriiHistoryCollection<ToriiTransactionRow, ToriiBrowserCollectionRequestOptions>;
   /** Transactions of one account, newest first (`POST /v1/accounts/{account_id}/transactions/query`). */
   accountTransactions(accountId: string): ToriiHistoryCollection<ToriiTransactionRow, ToriiBrowserCollectionRequestOptions>;
+  submitVerifiedInstitutionalTransactionV1(
+    request: InstitutionalPipelineSubmissionV1,
+  ): Promise<InstitutionalPipelineAcknowledgementV1>;
   submitTransaction(
     signedTransaction: ArrayBufferView | ArrayBuffer | Buffer,
     options?: ToriiBrowserRequestOptions,
@@ -14768,14 +14791,13 @@ export * from "./nexus-app.js";
 export * from "./transaction-codec.js";
 export * from "./smart-contract-deployment.js";
 
-/** Exact independently reviewed target and canonical native argument record. */
+/** Exact independently reviewed target and ExecuteTrigger event payload. */
 export interface CanonicalMultisigContractCallInput {
   multisig_account_id: string;
   contract_address: string;
   contract_alias: string;
   entrypoint: string;
   payload: Record<string, unknown>;
-  arguments_hex: string | null;
   code_hash_hex: string;
   /** Positive creation_time_ms of the exact frozen native Propose attempt. */
   creation_time_ms: number;
@@ -15043,6 +15065,31 @@ export interface NativeAccountIdentity {
   readonly networkId: string;
   readonly baseUrl: string;
 }
+/** Narrow account/native archive equality only; never signing or financial authority. */
+export function assertNativeAccountIdentityArchiveV1(
+  identity: NativeAccountIdentity,
+  binding: Readonly<{ accountId: string; networkId: NetworkId; baseUrl: string }>,
+  exactArchive: Uint8Array,
+): true;
+/** Exact definition#account[#dataspace:u64] native bucket equality; no archive extraction. */
+export function assertNativeAssetIdentityArchiveV1(
+  identity: NativeAccountIdentity,
+  binding: Readonly<{ assetId: string; networkId: NetworkId; baseUrl: string }>,
+  exactAssetArchive: Uint8Array,
+): true;
+
+/** Exact sponsor account/name equality only, not program eligibility or sponsorship authority. */
+export function assertNativeFeeSponsorProgramArchiveV1(
+  identity: NativeAccountIdentity,
+  binding: Readonly<{ programId: string; networkId: NetworkId; baseUrl: string }>,
+  exactProgramArchive: Uint8Array,
+): true;
+/** Exact UUID field equality only; no asset registration or fee policy authority. */
+export function assertNativeAssetDefinitionUuidV1(
+  assetDefinitionId: string,
+  exactUuid: Uint8Array,
+): true;
+
 /** Exact native response binding; the supplied transport must authenticate the HTTPS service. */
 export function inspectToriiAccountIdentityViaNativeTransport(
   input: { networkId: NetworkId; baseUrl: string; accountId: string },

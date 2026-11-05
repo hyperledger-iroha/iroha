@@ -17550,7 +17550,7 @@ fn build_multisig_contract_call_instructions(
 multisig_account_id: &iroha_data_model::account::AccountId,
 (contract_address, contract_alias): (&iroha_data_model::smart_contract::ContractAddress, Option<&iroha_data_model::smart_contract::ContractAlias>),
 entrypoint: &str,
-(payload, arguments): (Option<&IrohaJson>, Option<&[u8]>),
+payload: Option<&IrohaJson>,
 manifest: &manifest::ContractManifest,
 code_hash: &Hash,
 attempt_created_at_ms: NonZeroU64,
@@ -17571,15 +17571,12 @@ attempt_created_at_ms: NonZeroU64,
             "contract multisig proposals require an exact object payload",
         )
     })?;
-    let arguments =
-        bound_signed_contract_arguments(arguments.map(<[u8]>::to_vec)).map_err(conversion_error)?;
     let call = iroha_data_model::smart_contract::multisig_call::build_multisig_contract_call(
         multisig_account_id,
         contract_address,
         contract_alias,
         entrypoint,
         payload,
-        arguments,
         code_hash,
         attempt_created_at_ms,
     )
@@ -19787,7 +19784,7 @@ mod multisig_contract_call_tests {
 &multisig,
 (&contract_address, Some(&contract_alias)),
 "main",
-(Some(&payload), None),
+Some(&payload),
 &manifest,
 &code_hash,
 NonZeroU64::new(1).expect("positive fixture attempt"),
@@ -19795,6 +19792,12 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
         .expect("instructions");
         assert_eq!(instructions.len(), 2);
         assert_eq!(instructions_hash, HashOf::new(&instructions));
+        let register = instructions[0].as_any()
+            .downcast_ref::<iroha_data_model::isi::RegisterBox>().expect("trigger registration");
+        let iroha_data_model::isi::RegisterBox::Trigger(trigger) = register else { panic!("fixture trigger") };
+        let iroha_data_model::transaction::Executable::ContractCall(callback) = trigger.object().action().executable()
+            else { panic!("fixture deployed callback") };
+        assert!(callback.arguments.is_none(), "only the signed firing event supplies callback arguments");
         let execute_trigger = instructions[1]
             .as_any()
             .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
@@ -19888,7 +19891,7 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
 &multisig,
 (&contract_address, Some(alias)),
 entrypoint,
-(Some(payload), None),
+Some(payload),
 &manifest,
 &code_hash,
 NonZeroU64::new(1).expect("positive fixture attempt"),
@@ -23895,7 +23898,7 @@ seiyaku BytesPayloadNormalizeTest { permission CanEnactGovernance;
         let normalized_payload = normalize_contract_payload(entrypoint, Some(&request_payload))
             .expect("canonical blob payload should validate")
             .expect("validated payload");
-        let arguments = encode_contract_argument_record(
+        let _validated_arguments = encode_contract_argument_record(
             program.prepared_contract(),
             "create",
             Some(&normalized_payload),
@@ -23905,7 +23908,7 @@ seiyaku BytesPayloadNormalizeTest { permission CanEnactGovernance;
 &multisig_account_id,
 (&contract_address, Some(&contract_alias)),
 "create",
-(Some(&normalized_payload), arguments.as_deref()),
+Some(&normalized_payload),
 &manifest,
 &code_hash,
 NonZeroU64::new(1_700_000_000_345).expect("frozen proposer attempt"),
@@ -25019,7 +25022,7 @@ pub async fn handle_post_contract_call_multisig_propose(
         &multisig_account_id,
         (&contract_address, contract_alias.as_ref()),
         &entrypoint,
-        (normalized_payload.as_ref(), arguments.as_deref()),
+        normalized_payload.as_ref(),
         &manifest,
         &code_hash,
         attempt_created_at_ms,

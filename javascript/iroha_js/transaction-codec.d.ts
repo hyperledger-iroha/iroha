@@ -515,3 +515,80 @@ export declare function inspectCanonicalTransactionAttachmentContextV1(
   payloadBytes: Uint8Array,
   expected: { networkId: Uint8Array; authority: string },
 ): TransactionAttachmentContextV1;
+
+export interface InstitutionalCommitmentFramesV1 {
+  institutionalOccurrenceFrame: BrowserTransactionBytes;
+  cancellationOccurrenceFrame: BrowserTransactionBytes | null;
+  cancellationInstructionsFrame: BrowserTransactionBytes | null;
+}
+
+export type InstitutionalCommitmentConstraintsV1 = {
+  networkId: NetworkId;
+  payerAccountArchiveHex: string;
+  /** Take from the maker instruction or the retained original institutional proposal. */
+  institutionalProposalNonceHex: string;
+  institutionalProposalIdHex: string;
+} & ({ operation: "propose" | "approve" } | ({
+  termsHashHex: string;
+  cancellationProposalNonceHex: string;
+  cancellationProposalIdHex: string;
+  instructionsHashHex: string;
+} & ({ operation: "cancel_propose"; cancellationInstructionArchiveHex: string }
+  | { operation: "cancel_approve"; cancellationInstructionsArchiveHex: string })));
+
+/** Derive native occurrence IDs and the Cancel vector fingerprint from bounded originals. */
+export function inspectInstitutionalCommitmentPreimagesV1(
+  frames: InstitutionalCommitmentFramesV1,
+  constraints: InstitutionalCommitmentConstraintsV1,
+): Readonly<{
+  status: "structural-only";
+  operation: InstitutionalCommitmentConstraintsV1["operation"];
+  networkIdHex: string;
+  payerAccountArchiveHex: string;
+  institutionalProposalNonceHex: string;
+  institutionalProposalIdHex: string;
+  cancellationProposalNonceHex: string | null;
+  cancellationProposalIdHex: string | null;
+  instructionsHashHex: string | null;
+}>;
+
+/** A structurally verified pending native original. Current registration,
+ * occurrence derivation, signing permission and finality require separate checks. */
+export interface InstitutionalRetainedPendingProposalV1 {
+  readonly status: "pending";
+  readonly proposalIdHex: string;
+  readonly proposalNonceHex: string;
+  readonly termsHashHex: string;
+  readonly terms: InstitutionalTermsArchiveViewV1;
+  readonly originalSpec: Readonly<{
+    signatories: ReadonlyArray<Readonly<{publicKeyHex: string; weight: number}>>;
+    quorum: number;
+    transactionTtlMs: string;
+  }>;
+  readonly proposerPublicKeyHex: string;
+  readonly proposalTransactionHashHex: string;
+  readonly proposedAtMs: string;
+  readonly proposalExpiresAtMs: string;
+  readonly approvals: readonly string[];
+}
+
+/** Read a canonical retained proposal and separately framed native terms.
+ * Use the returned original nonce/payer with inspectInstitutionalCommitmentPreimagesV1. */
+export function inspectInstitutionalRetainedPendingProposalV1(
+  nativeBytes: BrowserTransactionBytes,
+  constraints: Readonly<{networkId: NetworkId; termsNativeBytes: BrowserTransactionBytes; proposalIdHex: string; termsHashHex: string}>,
+): InstitutionalRetainedPendingProposalV1;
+
+/** Produce canonical native custody bytes for this original and strict Ed25519 signature. */
+export function finalizeInstitutionalSignedOriginalV1(
+  payloadBytes: BrowserTransactionBytes,
+  signature: BrowserTransactionBytes,
+  constraints: InstitutionalOriginalReadConstraintsV1,
+): ReturnType<typeof inspectInstitutionalSignedOriginalV1>;
+
+/** Produce canonical native custody bytes for this original and strict Ed25519 signature. */
+export function finalizeInstitutionalCancellationSignedOriginalV1(
+  payloadBytes: BrowserTransactionBytes,
+  signature: BrowserTransactionBytes,
+  constraints: InstitutionalCancellationReadConstraintsV1,
+): ReturnType<typeof inspectInstitutionalCancellationSignedOriginalV1>;

@@ -13,10 +13,7 @@ use crate::{
     events::execute_trigger::ExecuteTriggerEventFilter,
     isi::{ExecuteTrigger, InstructionBox, Register, RegisterBox},
     smart_contract::{ContractAddress, ContractAlias},
-    transaction::{
-        Executable,
-        executable::{ContractArgumentRecord, ContractInvocation},
-    },
+    transaction::{Executable, executable::ContractInvocation},
     trigger::{
         Trigger, TriggerId,
         action::{Action, Repeats},
@@ -125,21 +122,18 @@ fn derive_trigger_id_checked(
 /// The positive attempt timestamp must equal the frozen Propose transaction's
 /// creation time. A fresh retry receives a distinct real instruction identity;
 /// approvals continue to bind the original attempt's exact instruction hash.
+/// Callback arguments are supplied only by the signed `ExecuteTrigger` payload;
+/// the current native callback dispatcher authenticates and encodes its schema.
 ///
 /// # Errors
 /// Rejects an empty, overlong, or whitespace-padded entrypoint, a payload that is
 /// not a JSON object, or a failure to derive the trigger ID or construct its action.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "keep the independently reviewed signing inputs explicit at the canonical construction boundary"
-)]
 pub fn build_multisig_contract_call(
     authority: &AccountId,
     address: &ContractAddress,
     alias: &ContractAlias,
     entrypoint: &str,
     payload: &Json,
-    arguments: Option<ContractArgumentRecord>,
     code_hash: &Hash,
     attempt_created_at_ms: NonZeroU64,
 ) -> Result<CanonicalMultisigContractCall, String> {
@@ -172,7 +166,7 @@ pub fn build_multisig_contract_call(
         contract_address: address.clone(),
         expected_code_hash: *code_hash,
         entrypoint: entrypoint.to_owned(),
-        arguments,
+        arguments: None,
     };
     let (trigger, execute) =
         contract_call_pair(authority, invocation, payload, trigger_id, metadata.clone())?;
@@ -253,6 +247,8 @@ fn read_recognition_json<T: norito::json::JsonDeserialize>(
 /// All six reserved metadata values, positive attempt timestamp, derived trigger
 /// identity, exact action and execute payload are checked. Extra instructions or
 /// metadata, nested native instructions and IVM executables are not recognized.
+/// Fixed callback argument records are rejected; only the exact signed firing
+/// event payload may supply the current native callback arguments.
 /// The whole typed pair is compared without `InstructionBox::eq` (which invokes
 /// an infallible encoder) or `Trigger::eq` (which compares identifiers only).
 ///
@@ -279,6 +275,7 @@ pub fn recognize_multisig_contract_call(
     };
     let metadata = trigger.action().metadata();
     if metadata.iter().len() != 6
+        || invocation.arguments.is_some()
         || invocation.entrypoint.is_empty()
         || invocation.entrypoint.len() > 128
         || invocation.entrypoint.trim() != invocation.entrypoint
@@ -367,6 +364,7 @@ pub fn recognize_multisig_contract_call(
 mod tests {
     use super::*;
     use crate::id::NetworkId;
+    use crate::transaction::executable::ContractArgumentRecord;
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_model_base::topology::DataSpaceId;
     fn fixture() -> (AccountId, ContractAddress, ContractAlias, Hash) {
@@ -385,27 +383,30 @@ mod tests {
     fn exact_call_binds_arguments_target_code_and_instruction_order() {
         let (owner, address, alias, code) = fixture();
         let payload = Json::new(norito::json!({"proposal_id":"case-1", "finalized_at_ms":12}));
-        let build = |args, code| {
+        let build = |payload: &Json, code| {
             build_multisig_contract_call(
                 &owner,
                 &address,
                 &alias,
                 "finalize_mint_request",
-                &payload,
-                Some(ContractArgumentRecord::try_new(args).expect("args")),
+                payload,
                 code,
                 NonZeroU64::new(1).unwrap(),
             )
             .expect("call")
         };
-        let original = build(vec![1, 2, 3], &code);
+        let original = build(&payload, &code);
         assert_ne!(
             original.instructions_hash,
-            build(vec![1, 2, 4], &code).instructions_hash
+            build(
+                &Json::new(norito::json!({"proposal_id":"case-1", "finalized_at_ms":13})),
+                &code
+            )
+            .instructions_hash
         );
         assert_ne!(
             original.instructions_hash,
-            build(vec![1, 2, 3], &Hash::new(b"different-artifact")).instructions_hash
+            build(&payload, &Hash::new(b"different-artifact")).instructions_hash
         );
         let mut reordered = original.instructions.clone();
         reordered.reverse();
@@ -429,7 +430,6 @@ mod tests {
                 &alias,
                 "finalize_mint_request",
                 &Json::new("scalar"),
-                None,
                 &code,
                 NonZeroU64::new(1).unwrap(),
             )
@@ -465,7 +465,6 @@ mod tests {
                 &alias,
                 " ",
                 &Json::new(norito::json!({})),
-                None,
                 &code,
                 NonZeroU64::new(1).unwrap(),
             )
@@ -483,7 +482,6 @@ mod tests {
                 &alias,
                 "finalize_mint_request",
                 &payload,
-                None,
                 &code,
                 NonZeroU64::new(attempt).unwrap(),
             )
@@ -526,7 +524,6 @@ mod tests {
             &alias,
             "issue_dpn",
             &Json::new(norito::json!({"invoice_id":"invoice-7"})),
-            Some(ContractArgumentRecord::try_new(vec![1, 2, 3]).unwrap()),
             &code,
             NonZeroU64::new(1_700_000_000_001).unwrap(),
         )
@@ -561,9 +558,14 @@ mod tests {
         assert_eq!(recognized.invocation.contract_address, address);
         assert_eq!(recognized.invocation.expected_code_hash, code);
         assert_eq!(recognized.invocation.entrypoint, "issue_dpn");
+        assert!(recognized.invocation.arguments.is_none());
+        let execute = call.instructions[1]
+            .as_any()
+            .downcast_ref::<ExecuteTrigger>()
+            .unwrap();
         assert_eq!(
-            recognized.invocation.arguments.as_ref().unwrap().as_bytes(),
-            &[1, 2, 3]
+            execute.args,
+            Json::new(norito::json!({"invoice_id":"invoice-7"}))
         );
         assert_eq!(recognized.attempt_created_at_ms.get(), 1_700_000_000_001);
         let encoded = norito::encode_canonical(&call.instructions).unwrap();
@@ -573,6 +575,35 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn canonical_recognition_rejects_fixed_callback_argument_records() {
+        let (owner, call) = recognition_fixture();
+        for bytes in [Vec::new(), vec![1, 2, 3]] {
+            let mut instructions = call.instructions.clone();
+            replace_recognition_action(&mut instructions, |trigger| {
+                let Executable::ContractCall(mut invocation) =
+                    trigger.action().executable().clone()
+                else {
+                    panic!("fixture contract callback")
+                };
+                invocation.arguments = Some(ContractArgumentRecord::try_new(bytes).unwrap());
+                Action::new(
+                    Executable::ContractCall(invocation),
+                    Repeats::Exactly(1),
+                    owner.clone(),
+                    ExecuteTriggerEventFilter::new().for_trigger(trigger.id().clone()),
+                )
+                .unwrap()
+                .with_metadata(trigger.action().metadata().clone())
+            });
+            assert!(
+                recognize_multisig_contract_call(&owner, &instructions)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

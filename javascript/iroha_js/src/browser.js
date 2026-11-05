@@ -55,6 +55,7 @@ export {
   BrowserTransactionCodecError,
   browserSignedTransactionHashHex,
   browserTransactionCodec,
+  inspectInstitutionalCommitmentPreimagesV1,
   browserTransactionPayloadHashHex,
   buildBrowserExecutableBatchPayload,
   buildBrowserInstructionTransactionPayload,
@@ -171,3 +172,7 @@ export { buildCanonicalMultisigContractCall } from "./multisigContractCall.js";
 
 export { inspectAccountViaNativeTransport, inspectToriiAccountIdentityViaNativeTransport } from "./nativeAccountInspection.js";
 export { requestNativeMultisigViaTransport, inspectNativeMultisigPrepareViaTransport, inspectNativeMultisigSignedViaTransport, queryNativeMultisigFinalityViaTransport, queryNativeMultisigProposalFinalityViaTransport } from "./nativeMultisigTransport.js";
+
+export { assertNativeAccountIdentityArchiveV1, assertNativeAssetIdentityArchiveV1 } from "./nativeIdentityArchiveBindings.js";
+
+export { assertNativeFeeSponsorProgramArchiveV1, assertNativeAssetDefinitionUuidV1 } from "./nativeFeeIdentityBindings.js";

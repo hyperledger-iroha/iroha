@@ -707,3 +707,7 @@ export {
   buildApproveInstitutionalPaymentV1InstructionJson,
   buildCancelInstitutionalPaymentV1InstructionJson,
 } from "./institutionalPayment.js";
+
+export { assertNativeAccountIdentityArchiveV1, assertNativeAssetIdentityArchiveV1 } from "./nativeIdentityArchiveBindings.js";
+
+export { assertNativeFeeSponsorProgramArchiveV1, assertNativeAssetDefinitionUuidV1 } from "./nativeFeeIdentityBindings.js";

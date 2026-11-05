@@ -32,6 +32,7 @@ import {
   toHex,
 } from "../src/connect.browser.js";
 import { AccountAddress } from "../src/address.js";
+import { nativeFixtureAccount, nativeFixtureInspection } from "./helpers/nativeAccountFixture.js";
 import { inspectToriiAccountIdentityViaNativeTransport } from "../src/nativeAccountInspection.js";
 import {
   buildCanonicalJsonRequest,
@@ -562,8 +563,9 @@ function makePreview() {
 function makeAccount() {
   const privateKey = new Uint8Array(32).fill(0x77);
   const publicKey = ed25519.getPublicKey(privateKey);
-  const accountId = AccountAddress.fromAccount({ publicKey, algorithm: "ed25519" }).toI105();
-  return { accountId, privateKey, publicKey };
+  const captured = nativeFixtureAccount("connect");
+  assert.equal(captured.controller.public_key_hex, Buffer.from(publicKey).toString("hex"));
+  return { accountId: captured.account_id, privateKey, publicKey };
 }
 
 function makeNativeInspectionFixtureAccount() {
@@ -603,13 +605,7 @@ async function createApprovedTestSession({ permissions = null, nativeInspection 
     webSocketImpl: RecordingWebSocket,
     inspectAccountIdentity: nativeInspection ? async () => inspectToriiAccountIdentityViaNativeTransport({
       networkId: preview.networkId, baseUrl: "https://taira.sora.org", accountId: account.accountId,
-    }, async ({ body }) => ({
-      ...JSON.parse(body),
-      canonical_hex: account.canonicalHex,
-      controller: {
-        kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(account.publicKey).toString("hex"),
-      },
-    })) : undefined,
+    }, async ({ body }) => nativeFixtureInspection(body, nativeFixtureAccount("treasury"))) : undefined,
   });
   const socket = RecordingWebSocket.instances[0];
   socket.open();
@@ -1706,10 +1702,7 @@ test("createConnectCanonicalRequestAuth rejects valid multisig and non-Ed25519 a
 async function inspectedTestIdentity(account, networkId = CANONICAL_NETWORK_ID) {
   return inspectToriiAccountIdentityViaNativeTransport({
     networkId, baseUrl: "https://taira.sora.org", accountId: account.accountId,
-  }, async ({ body }) => ({
-    ...JSON.parse(body), canonical_hex: AccountAddress.fromI105(account.accountId).canonicalHex().toLowerCase(),
-    controller: { kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(account.publicKey).toString("hex") },
-  }));
+  }, async ({ body }) => nativeFixtureInspection(body, nativeFixtureAccount("connect")));
 }
 
 function nativeInspectedTestSession(inspectAccountIdentity) {
@@ -1817,10 +1810,7 @@ test("browser-only Connect verifies approval and raw signature using native Tori
   });
   const publicClient = new browser.ToriiBrowserClient("https://taira.sora.org", {
     networkId: preview.networkId,
-    fetchImpl: async (_url, init) => new Response(JSON.stringify({
-      ...JSON.parse(init.body), canonical_hex: AccountAddress.fromI105(account.accountId).canonicalHex().toLowerCase(),
-      controller: { kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(account.publicKey).toString("hex") },
-    }), { headers: { "content-type": "application/json" } }),
+    fetchImpl: async (_url, init) => new Response(JSON.stringify(nativeFixtureInspection(init.body, nativeFixtureAccount("connect"))), { headers: { "content-type": "application/json" } }),
   });
   RecordingWebSocket.instances.length = 0;
   const session = browser.createConnectAppSession({

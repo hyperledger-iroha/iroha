@@ -37,6 +37,8 @@ const REQUIRED_OUTPUTS = [
   "ivmArtifact.js",
   "institutionalPayment.js",
   "institutionalOperations.js",
+  "nativeIdentityArchiveBindings.js",
+  "nativeFeeIdentityBindings.js",
   "native.js",
   "nativeArtifactHash.js",
   "numericV1.js",

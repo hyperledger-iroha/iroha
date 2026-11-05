@@ -10,8 +10,10 @@ import {
   UTF8_ENCODING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { AccountAddress } from "./address.js";
 import { blake2b256 } from "./blake2b.js";
+import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
 import { assertValidEd25519PublicKey, verifyEd25519Strict as verifyEd25519 } from "./ed25519Strict.js";
 import { crc64Xz } from "./crc64Xz.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
@@ -1178,11 +1180,11 @@ function feePaymentArchive(feePayment) {
   ]);
 }
 
-function frameTransferPayload(payload) {
+function frameCanonicalPayload(payload, schemaHash) {
   return Buffer.concat([
     Buffer.from("NRT0", "ascii"),
     Buffer.of(0, 0),
-    TRANSFER_SCHEMA_HASH,
+    schemaHash,
     Buffer.of(0),
     u64(payload.length),
     u64(crc64Xz(payload)),
@@ -1198,7 +1200,7 @@ function transferInstructionArchive(source, quantity, destination) {
     accountArchive(destination),
   ]);
   const innerPayload = Buffer.concat([u32(2), field(body)]);
-  const innerFrame = frameTransferPayload(innerPayload);
+  const innerFrame = frameCanonicalPayload(innerPayload, TRANSFER_SCHEMA_HASH);
   return Buffer.concat([
     field(stringValue(WIRE_ID_IROHA_TRANSFER)),
     field(fieldU64(innerFrame)),
@@ -1872,7 +1874,7 @@ function validateFeePaymentArchive(payload, context) {
 }
 
 function validateFrame(frame, context, schemaHash = TRANSFER_SCHEMA_HASH) {
-  if (frame.length < 40 || frame.subarray(0, 4).toString("ascii") !== "NRT0") {
+  if (frame.length < 40 || !frame.subarray(0, 4).equals(Buffer.from("NRT0", "ascii"))) {
     fail(MALFORMED_PAYLOAD, `${context} is not an NRT0 frame`);
   }
   const reader = new Reader(frame, context, false);
@@ -3585,6 +3587,114 @@ function cancellationOccurrenceArchive(archive,context) {
   const reader=new Reader(archive,context);const value=institutionalHash(reader.readField("value"),context,false);reader.assertEof();return value.toString(HEX_ENCODING);
 }
 
+// Wire identities from native coherent7 commitment captures.
+const COMMITMENT_FRAME_LIMIT = 8 * 1024;
+const COMMITMENT_SCHEMAS = Object.freeze({
+  institutional: Buffer.from("f7b1f56d36e62c463acb26d024bdc733", "hex"),
+  cancellation: Buffer.from("f7cd78a140168b33369b2100ddd1e67e", "hex"),
+  instructions: Buffer.from("daa0deafd0a708c3de7810928eb1654d", "hex"),
+});
+const COMMITMENT_FRAME_FIELDS = new Set([
+  "institutionalOccurrenceFrame", "cancellationOccurrenceFrame", "cancellationInstructionsFrame",
+]);
+const COMMITMENT_BASE_FIELDS = [
+  "operation", "networkId", "payerAccountArchiveHex", "institutionalProposalNonceHex", "institutionalProposalIdHex",
+];
+const COMMITMENT_CANCEL_FIELDS = [
+  ...COMMITMENT_BASE_FIELDS, "termsHashHex", "cancellationProposalNonceHex", "cancellationProposalIdHex", "instructionsHashHex",
+];
+const COMMITMENT_FIELDS = new Set([
+  ...COMMITMENT_CANCEL_FIELDS, "cancellationInstructionArchiveHex", "cancellationInstructionsArchiveHex",
+]);
+
+function requireCommitmentFields(record, fields, context) {
+  if (Object.keys(record).length !== fields.length || fields.some((field) => !Object.hasOwn(record, field))) {
+    fail(INVALID_INPUT, `${context} requires its exact native fields`);
+  }
+}
+
+function requireCommitmentValue(actual, expected, field) {
+  if (actual !== expected) fail(MALFORMED_PAYLOAD, `${field} differs from the selected native original`);
+}
+
+function commitmentFrame(value, kind) {
+  let frame;
+  try {
+    frame = snapshotBoundedBytes(value, `${kind} commitment frame`, COMMITMENT_FRAME_LIMIT, RangeError);
+  } catch (error) {
+    fail(error instanceof RangeError ? BOUNDS_EXCEEDED : INVALID_BYTES, error.message);
+  }
+  const payload = validateFrame(frame, `${kind} commitment frame`, COMMITMENT_SCHEMAS[kind]);
+  return { frame, payload };
+}
+
+// Norito serializes the institutional tuple's [u8; 32] as 32 framed scalar fields.
+// The generic ProposalIdentity instead contains a newtype with a single byte field.
+function institutionalCommitmentNonce(archive) {
+  const reader = new Reader(archive, "institutional commitment nonce");
+  const nonce = Buffer.alloc(32);
+  for (let index = 0; index < nonce.length; index += 1) {
+    const scalar = reader.readField("nonce byte");
+    if (scalar.length !== 1) fail(MALFORMED_PAYLOAD, "institutional commitment nonce byte has invalid width");
+    nonce[index] = scalar[0];
+  }
+  reader.assertEof();
+  return cancellationHex(nonce.toString("hex"), "institutional commitment nonce");
+}
+
+/** Compare the native occurrence and fingerprint to the exact reviewed operation originals. */
+export function inspectInstitutionalCommitmentPreimagesV1(frames, constraints) {
+  frames = snapshotAllowedFields(frames, COMMITMENT_FRAME_FIELDS, "commitment frames");
+  requireCommitmentFields(frames, [...COMMITMENT_FRAME_FIELDS], "commitment frames");
+  constraints = snapshotAllowedFields(constraints, COMMITMENT_FIELDS, "commitment constraints");
+  const { operation } = constraints;
+  const cancel = operation === "cancel_propose" || operation === "cancel_approve";
+  if (!cancel && operation !== "propose" && operation !== "approve") fail(INVALID_INPUT, "unknown commitment operation");
+  const archiveField = operation === "cancel_propose" ? "cancellationInstructionArchiveHex" : "cancellationInstructionsArchiveHex";
+  requireCommitmentFields(constraints, cancel ? [...COMMITMENT_CANCEL_FIELDS, archiveField] : COMMITMENT_BASE_FIELDS, "commitment constraints");
+
+  const network = exactNetworkId(constraints.networkId);
+  const institutional = commitmentFrame(frames.institutionalOccurrenceFrame, "institutional");
+  const tuple = new Reader(institutional.payload, "institutional occurrence tuple");
+  requireExpectedNetworkId(tuple.readField("network"), network, "institutional commitment network");
+  const payer = institutionalAccount(tuple.readField("payer"), "institutional commitment payer", true);
+  const payerAccountArchiveHex = payer.toString("hex");
+  requireCommitmentValue(payerAccountArchiveHex, constraints.payerAccountArchiveHex, "institutional commitment payer");
+  const institutionalProposalNonceHex = institutionalCommitmentNonce(tuple.readField("nonce"));
+  tuple.assertEof();
+  requireCommitmentValue(institutionalProposalNonceHex, constraints.institutionalProposalNonceHex, "institutional proposal nonce");
+  const domain = Buffer.from("iroha.institutional_fee.occurrence.v1\0", "utf8");
+  const institutionalProposalIdHex = irohaHash(Buffer.concat([domain, institutional.frame])).toString("hex");
+  requireCommitmentValue(institutionalProposalIdHex, constraints.institutionalProposalIdHex, "institutional proposal occurrence");
+  const common = { status: "structural-only", operation, networkIdHex: network.toString("hex"), payerAccountArchiveHex, institutionalProposalNonceHex, institutionalProposalIdHex };
+  if (!cancel) {
+    if (frames.cancellationOccurrenceFrame !== null || frames.cancellationInstructionsFrame !== null) fail(INVALID_INPUT, "direct operations require null cancellation frames");
+    return Object.freeze({ ...common, cancellationProposalNonceHex: null, cancellationProposalIdHex: null, instructionsHashHex: null });
+  }
+
+  const occurrence = commitmentFrame(frames.cancellationOccurrenceFrame, "cancellation");
+  const identity = new Reader(occurrence.payload, "cancellation ProposalIdentity");
+  const identityDomain = validateStringArchive(identity.readField("domain"), "cancellation occurrence domain", { maxBytes: 64 });
+  requireCommitmentValue(identityDomain, "iroha.multisig.proposal-occurrence.v1", "cancellation occurrence domain");
+  requireExpectedNetworkId(identity.readField("network"), network, "cancellation commitment network");
+  requireCommitmentValue(identity.readField("payer").toString("hex"), payerAccountArchiveHex, "cancellation commitment payer");
+  const cancellationProposalNonceHex = cancellationOccurrenceArchive(identity.readField("nonce"), "cancellation occurrence nonce");
+  identity.assertEof();
+  requireCommitmentValue(cancellationProposalNonceHex, constraints.cancellationProposalNonceHex, "cancellation proposal nonce");
+  const cancellationProposalIdHex = irohaHash(occurrence.payload).toString("hex");
+  requireCommitmentValue(cancellationProposalIdHex, constraints.cancellationProposalIdHex, "cancellation proposal occurrence");
+
+  const vector = commitmentFrame(frames.cancellationInstructionsFrame, "instructions").payload;
+  const target = cancellationSoleVector(vector, {
+    payer, proposalIdHex: institutionalProposalIdHex, termsHashHex: exactHashHex(constraints.termsHashHex, "cancellation terms hash"),
+  });
+  const selected = operation === "cancel_propose" ? target.instructionArchiveHex : vector.toString("hex");
+  requireCommitmentValue(selected, constraints[archiveField], "cancellation native instruction archive");
+  const instructionsHashHex = irohaHash(vector).toString("hex");
+  requireCommitmentValue(instructionsHashHex, constraints.instructionsHashHex, "cancellation instruction fingerprint");
+  return Object.freeze({ ...common, cancellationProposalNonceHex, cancellationProposalIdHex, instructionsHashHex });
+}
+
 /** Read a canonical retained generic multisig wrapper; structural evidence only. */
 export function inspectInstitutionalCancellationWrapperV1(nativeBytes,constraints) {
   constraints=snapshotAllowedFields(constraints,INSTITUTIONAL_CANCELLATION_WRAPPER_FIELDS,"cancellation wrapper constraints");
@@ -3718,4 +3828,218 @@ export function inspectInstitutionalCancellationTransactionOriginalV1(payloadByt
  */
 export function inspectInstitutionalCancellationSignedOriginalV1(signedNativeBytes, retainedPayloadBytes, constraints) {
   return inspectInstitutionalSignedOriginalWithReader(signedNativeBytes, retainedPayloadBytes, constraints, inspectInstitutionalCancellationTransactionOriginalV1);
+}
+
+// Staged addition to the reviewed transactionCodec.js. All inputs come from
+// retained native originals. This reader accepts only the pending action state.
+const RETAINED_PROPOSAL_SCHEMA = Buffer.from("54b967a714f943b6dab1ba55aa9367d8", "hex");
+const RETAINED_SPEC_SCHEMA = Buffer.from("84a59e33a3009ccc39950a621b2f6458", "hex");
+
+function retainedRegisteredSpec(field, expectedDigest, payerAccountArchiveHex) {
+  // Vec<u8> is a u64 byte count and raw bytes, unlike the [u8; 32] nonce.
+  const archive = new Reader(field, "original registered spec", false);
+  const framed = archive.readField("native frame");
+  archive.assertEof();
+  if (framed.length > 8192) fail(BOUNDS_EXCEEDED, "registered spec exceeds native bound");
+  if (irohaHash(framed).toString("hex") !== expectedDigest) {
+    fail(MALFORMED_PAYLOAD, "registered spec differs from original terms");
+  }
+  const spec = new Reader(validateFrame(framed, "registered spec", RETAINED_SPEC_SCHEMA), "registered spec");
+  const map = new Reader(spec.readField("signatories"), "registered signatories");
+  const count = map.readU64("count");
+  if (count === 0n || count > BigInt(map.bytes.length - map.offset)) {
+    fail(MALFORMED_PAYLOAD, "invalid registered signatory count");
+  }
+  const signatories = [];
+  let total = 0n;
+  let previous = null;
+  for (let i = 0; i < Number(count); i++) {
+    const account = map.readField("signatory");
+    const key = validateAccountArchive(account, "registered signatory");
+    if (previous !== null && Buffer.compare(previous, key) >= 0) {
+      fail(MALFORMED_PAYLOAD, "registered signatories must be distinct and ordered");
+    }
+    previous = key;
+    const weight = institutionalScalar(map.readField("weight"), 1, "registered weight");
+    if (weight === 0n) fail(MALFORMED_PAYLOAD, "zero registered signatory weight");
+    total += weight;
+    signatories.push(Object.freeze({ publicKeyHex: key.toString("hex"), weight: Number(weight) }));
+  }
+  map.assertEof();
+  const quorum = institutionalScalar(spec.readField("quorum"), 2, "registered quorum");
+  const ttl = institutionalScalar(spec.readField("transaction_ttl_ms"), 8, "registered TTL");
+  spec.assertEof();
+  if (quorum === 0n || quorum > total || ttl === 0n) fail(MALFORMED_PAYLOAD, "invalid registered spec");
+  // The terms reader already validated every policy field. Join its weight and
+  // quorum to the separately retained registration before interpreting approvals.
+  const account = new Reader(Buffer.from(payerAccountArchiveHex, "hex"), "retained payer");
+  if (account.readU32("tag") !== 1) fail(MALFORMED_PAYLOAD, "payer requires a multisig policy");
+  const policy = new Reader(account.readField("policy"), "retained payer policy");
+  account.assertEof();
+  if (institutionalScalar(policy.readField("version"), 1, "version") !== 1n ||
+      institutionalScalar(policy.readField("threshold"), 2, "threshold") !== quorum) {
+    fail(MALFORMED_PAYLOAD, "registered quorum differs from payer policy");
+  }
+  const payerMembers = institutionalVector(policy.readField("members"), "payer members", (item, index) => {
+    const member = new Reader(item, "payer member");
+    const key = validateConstVecBytes(member.readField("publicKey"), "payer member key", 33);
+    const weight = institutionalScalar(member.readField("weight"), 2, "payer member weight");
+    member.assertEof();
+    const expected = signatories[index];
+    if (!expected || key[0] !== 0 || key.subarray(1).toString("hex") !== expected.publicKeyHex ||
+        Number(weight) !== expected.weight) fail(MALFORMED_PAYLOAD, "registered member differs from payer policy");
+  });
+  policy.assertEof();
+  if (payerMembers !== signatories.length) fail(MALFORMED_PAYLOAD, "registered signatory count differs from payer policy");
+  return Object.freeze({ signatories: Object.freeze(signatories), quorum: Number(quorum), transactionTtlMs: String(ttl) });
+}
+
+export function inspectInstitutionalRetainedPendingProposalV1(nativeBytes, constraints) {
+  const allowed = new Set(["networkId", "termsNativeBytes", "proposalIdHex", "termsHashHex"]);
+  constraints = snapshotAllowedFields(constraints, allowed, "retained pending proposal constraints");
+  const network = exactNetworkId(constraints.networkId);
+  const original = snapshotBoundedBytes(nativeBytes, "retained pending proposal", 65536, RangeError);
+  const proposal = new Reader(validateFrame(original, "retained proposal", RETAINED_PROPOSAL_SCHEMA), "retained proposal");
+  if (institutionalScalar(proposal.readField("schema_version"), 2, "proposal schema") !== 1n) {
+    fail(MALFORMED_PAYLOAD, "unsupported retained proposal schema");
+  }
+  const proposalIdHex = institutionalHash(proposal.readField("proposal_id"), "proposal id").toString("hex");
+  if (proposalIdHex !== exactHashHex(constraints.proposalIdHex, "selected proposal id")) {
+    fail(MALFORMED_PAYLOAD, "selected proposal id differs from original");
+  }
+  const nonce = validateFixedByteArchive(proposal.readField("proposal_nonce"), 32, "retained proposal nonce");
+  const proposalNonceHex = cancellationHex(nonce.toString("hex"), "retained proposal nonce");
+  const termsArchive = proposal.readField("terms");
+  const nativeTerms = snapshotBoundedBytes(constraints.termsNativeBytes, "original native terms", 65536, RangeError);
+  const bareTerms = validateFrame(nativeTerms, "original native terms", INSTITUTIONAL_TERMS_SCHEMA);
+  if (!termsArchive.equals(bareTerms)) fail(MALFORMED_PAYLOAD, "separately framed terms differ from retained proposal");
+  validateInstitutionalTermsArchive(termsArchive, "retained proposal terms", network);
+  const terms = institutionalTermsProjection(termsArchive);
+  const originalSpec = retainedRegisteredSpec(proposal.readField("original_multisig_spec"), terms.multisigSpecHashHex, terms.payerAccountArchiveHex);
+  const termsHashHex = institutionalHash(proposal.readField("terms_hash"), "retained terms hash").toString("hex");
+  const calculated = irohaHash(Buffer.concat([Buffer.from("iroha.institutional_fee.terms.v1\0", "utf8"), nativeTerms])).toString("hex");
+  if (termsHashHex !== calculated || termsHashHex !== exactHashHex(constraints.termsHashHex, "selected terms hash")) {
+    fail(MALFORMED_PAYLOAD, "retained terms hash differs");
+  }
+  const proposer = validateAccountArchive(proposal.readField("proposer"), "proposal maker").toString("hex");
+  const proposalTransactionHashHex = institutionalHash(proposal.readField("proposal_transaction_hash"), "maker transaction hash").toString("hex");
+  const created = institutionalScalar(proposal.readField("proposed_at_ms"), 8, "original creation");
+  const expires = institutionalScalar(proposal.readField("proposal_expires_at_ms"), 8, "original expiry");
+  const termsExpiry = BigInt(terms.expiresAtMs);
+  if (created < BigInt(terms.billingMonthStartMs) || created >= termsExpiry || termsExpiry > expires ||
+      created + 86400000n > UINT64_MAX || termsExpiry > created + 86400000n) {
+    fail(MALFORMED_PAYLOAD, "retained proposal exceeds native terms window");
+  }
+  const approvals = [];
+  institutionalVector(proposal.readField("approvals"), "proposal approvals", (account) => {
+    const key = validateAccountArchive(account, "proposal approving identity").toString("hex");
+    if (approvals.length && approvals.at(-1) >= key) fail(MALFORMED_PAYLOAD, "unordered or duplicate original approval");
+    approvals.push(key);
+  });
+  if (!approvals.includes(proposer)) fail(MALFORMED_PAYLOAD, "missing original maker approval");
+  if (created + BigInt(originalSpec.transactionTtlMs) !== expires) fail(MALFORMED_PAYLOAD, "original lifetime differs from retained spec");
+  const weights = new Map(originalSpec.signatories.map(member => [member.publicKeyHex, member.weight]));
+  let approvedWeight = 0;
+  for (const key of approvals) {
+    const weight = weights.get(key);
+    if (!weight) fail(MALFORMED_PAYLOAD, "unregistered original approving identity");
+    approvedWeight += weight;
+  }
+  if (approvedWeight >= originalSpec.quorum) fail(MALFORMED_PAYLOAD, "pending original already has quorum");
+  const status = new Reader(proposal.readField("status"), "original proposal status");
+  if (status.readU32("kind") !== 0) fail(MALFORMED_PAYLOAD, "retained action proposal must be pending");
+  status.assertEof();
+  proposal.assertEof();
+  return Object.freeze({ status: "pending", proposalIdHex, proposalNonceHex, termsHashHex, terms, originalSpec,
+    proposerPublicKeyHex: proposer, proposalTransactionHashHex, proposedAtMs: String(created),
+    proposalExpiresAtMs: String(expires), approvals: Object.freeze(approvals) });
+}
+
+
+const MEMBER_FINALIZER_FIELDS = new Set(["networkId", "networkPrefix", "signingPublicKey", "termsNativeBytes"]);
+const CANCELLATION_FINALIZER_FIELDS = new Set([
+  "networkId", "networkPrefix", "signingPublicKey", "operation", "payerAccountId",
+  "payerAccountArchiveHex", "proposalIdHex", "termsHashHex", "cancellationProposalIdHex",
+  "instructionsHashHex", "wrapperNonceHex", "cancellationNativeBytes",
+]);
+
+function snapshotInstitutionalConstraints(constraints, fields) {
+  const selected = Object.assign(Object.create(null), snapshotAllowedFields(constraints, fields, "institutional original constraints"));
+  if (typeof selected.signingPublicKey !== "string") {
+    selected.signingPublicKey = snapshotBoundedBytes(selected.signingPublicKey, "institutional signer", 32);
+  }
+  for (const field of ["termsNativeBytes", "cancellationNativeBytes"]) {
+    if (field in selected) {
+      selected[field] = snapshotBoundedBytes(selected[field], field, INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+    }
+  }
+  if (fields === CANCELLATION_FINALIZER_FIELDS &&
+      ((selected.operation === "cancel_propose" && "cancellationNativeBytes" in selected) ||
+       (selected.operation === "cancel_approve" && "wrapperNonceHex" in selected))) {
+    fail(INVALID_INPUT, "unexpected cancellation evidence for the selected operation");
+  }
+  return selected;
+}
+
+function finalizeInstitutionalOriginal(payloadBytes, signature, constraints, fields, inspectSigned) {
+  const selected = snapshotInstitutionalConstraints(constraints, fields);
+  const payload = snapshotBoundedBytes(payloadBytes, "institutional unsigned original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+  const rawSignature = snapshotBoundedBytes(signature, "institutional Ed25519 signature", 64);
+  if (rawSignature.length !== 64) fail(INVALID_SIGNATURE, "Ed25519 signature must be exactly 64 bytes");
+  const bare = bareSignedTransaction(payload, rawSignature);
+  const framed = frameCanonicalPayload(bare, INSTITUTIONAL_SIGNED_SCHEMA);
+  return inspectSigned(framed, payload, selected);
+}
+
+/** Assemble native service custody bytes, rechecking the member original and its strict signature. */
+export function finalizeInstitutionalSignedOriginalV1(payloadBytes, signature, constraints) {
+  return finalizeInstitutionalOriginal(payloadBytes, signature, constraints, MEMBER_FINALIZER_FIELDS, inspectInstitutionalSignedOriginalV1);
+}
+
+/** Assemble native cancellation custody bytes using the independently selected cancellation operation. */
+export function finalizeInstitutionalCancellationSignedOriginalV1(payloadBytes, signature, constraints) {
+  return finalizeInstitutionalOriginal(payloadBytes, signature, constraints, CANCELLATION_FINALIZER_FIELDS, inspectInstitutionalCancellationSignedOriginalV1);
+}
+
+const INSTITUTIONAL_SUBMISSION_FIELDS = new Set([
+  "operation", "signedNativeBytes", "payloadBytes", "constraints", "pipelineHashHex",
+  "signedNativeSha256Hex", "toriiOrigin", "method", "path", "signal",
+]);
+
+// Private SDK module export for the Torii transport. All wire bytes are copied before dispatch.
+export function prepareInstitutionalPipelineSubmission(request, clientNetwork, clientPrefix, clientBaseUrl) {
+  const input = snapshotAllowedFields(request, INSTITUTIONAL_SUBMISSION_FIELDS, "institutional submission");
+  if (typeof input.toriiOrigin !== "string" || input.toriiOrigin !== clientBaseUrl ||
+      !input.toriiOrigin.startsWith("https://") || new URL(input.toriiOrigin).origin !== input.toriiOrigin ||
+      input.method !== "POST" || input.path !== "/v1/pipeline/transactions") {
+    fail(INVALID_INPUT, "institutional submission differs from the selected HTTPS Torii origin or pipeline route");
+  }
+  const member = input.operation === "propose" || input.operation === "approve";
+  if (!member && input.operation !== "cancel_propose" && input.operation !== "cancel_approve") {
+    fail(INVALID_INPUT, "institutional submission requires an exact operation");
+  }
+  const constraints = snapshotInstitutionalConstraints(input.constraints, member ? MEMBER_FINALIZER_FIELDS : CANCELLATION_FINALIZER_FIELDS);
+  if (clientPrefix !== constraints.networkPrefix ||
+      !exactNetworkId(clientNetwork).equals(exactNetworkId(constraints.networkId)) ||
+      (!member && constraints.operation !== input.operation)) {
+    fail(INVALID_INPUT, "institutional submission differs from the selected network, prefix or operation");
+  }
+  if (typeof input.signedNativeSha256Hex !== "string" || !/^[0-9a-f]{64}$/u.test(input.signedNativeSha256Hex) ||
+      typeof input.pipelineHashHex !== "string" || !/^[0-9a-f]{63}[13579bdf]$/u.test(input.pipelineHashHex)) {
+    fail(INVALID_INPUT, "institutional submission requires canonical retained digests");
+  }
+  const signed = snapshotBoundedBytes(input.signedNativeBytes, "institutional signed original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+  const payload = snapshotBoundedBytes(input.payloadBytes, "institutional unsigned original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+  if (Buffer.from(sha256(signed)).toString(HEX_ENCODING) !== input.signedNativeSha256Hex) {
+    fail(PAYLOAD_HASH_MISMATCH, "institutional signed archive differs from its retained SHA-256");
+  }
+  const inspect = member ? inspectInstitutionalSignedOriginalV1 : inspectInstitutionalCancellationSignedOriginalV1;
+  const verified = inspect(signed, payload, constraints);
+  if (verified.operation.kind !== input.operation || verified.pipelineHashHex !== input.pipelineHashHex) {
+    fail(PAYLOAD_HASH_MISMATCH, "institutional operation or pipeline hash differs from the retained original");
+  }
+  // Native SignedTransaction::encode_wire_v1 prefixes the canonical bare signed archive
+  // with its version byte. The storage frame itself is exclusively a custody format.
+  const bare = validateFrame(signed, "institutional signed original", INSTITUTIONAL_SIGNED_SCHEMA);
+  return { body: Buffer.concat([Buffer.of(1), bare]), pipelineHashHex: verified.pipelineHashHex, signal: input.signal };
 }

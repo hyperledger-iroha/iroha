@@ -33,7 +33,7 @@ import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdenti
 import {
   noritoDecodeBlockProofs,
 } from "./norito.js";
-import { browserSignedTransactionHashHex } from "./transactionCodec.js";
+import { browserSignedTransactionHashHex, prepareInstitutionalPipelineSubmission } from "./transactionCodec.js";
 import { buildCanonicalJsonRequest } from "./canonicalRequest.js";
 import { requireCanonicalAuthAccount } from "./canonicalAccount.js";
 import { rejectPrecomputedCanonicalHeaders } from "./applicationPostAuth.js";
@@ -1917,7 +1917,7 @@ export class ToriiBrowserClient {
       omitCredentials: true,
       oneShot: true,
       signal: signalFrom(opts),
-      maximumBodyBytes: 8192,
+      maximumBodyBytes: 16384,
       responseObserver: (response) => {
         if (!isExactJsonMediaType(response.headers.get("content-type"))) {
           rejectType("native account inspection response must use application/json");
@@ -2162,6 +2162,52 @@ export class ToriiBrowserClient {
       oneShot: true,
       signal: signalFrom(opts),
     });
+  }
+
+  /** Dispatch one receipt-bound institutional original as native version-1 pipeline bytes. */
+  async submitVerifiedInstitutionalTransactionV1(request) {
+    const prepared = prepareInstitutionalPipelineSubmission(request, this.#networkId, this.#networkPrefix, this.#baseUrl);
+    let callerSignal;
+    if (prepared.signal !== undefined) {
+      // Brand-check with the platform getter and use an internal follower. An object
+      // posing as a signal cannot run its own aborted/reason/listener properties.
+      const getAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted").get;
+      Reflect.apply(getAborted, prepared.signal, []);
+      callerSignal = AbortSignal.any([prepared.signal]);
+    }
+    const { signal, cleanup } = requestSignal({ signal: callerSignal }, this.#timeoutMs);
+    try {
+      throwIfAborted(signal);
+      const url = this.#baseUrl + "/v1/pipeline/transactions";
+      const init = {
+        method: "POST",
+        body: prepared.body,
+        headers: {
+          Accept: FIELD_APPLICATION_JSON, "Content-Type": FIELD_APPLICATION_X_NORITO,
+          Prefer: "return=minimal",
+        },
+        signal, credentials: "omit", redirect: "error", cache: "no-store",
+      };
+      const { response, status } = await fetchToriiResponse(
+        this.#fetchImpl, url, init, TRANSACTION_ADMISSION_SUCCESS_STATUSES, cleanup,
+        { maximumBodyBytes: 16 * 1024, context: "institutional submission error", signal },
+      );
+      if (response.url && response.url !== url) rejectType("Institutional pipeline response came from another URL");
+      let pipelineHashHex = null;
+      for (const name of ["x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"]) {
+        if (response.headers.get(name) !== null) {
+          requireMatchingReceiptHashHeader(response, name, prepared.pipelineHashHex);
+          pipelineHashHex = prepared.pipelineHashHex;
+        }
+      }
+      // Torii's return=minimal response has zero bytes. A full fee receipt or a
+      // contradictory intermediary body cannot be accepted as this acknowledgement.
+      await readBoundedResponseBytes(response, 0, "institutional pipeline acknowledgement", signal);
+      throwIfAborted(signal);
+      return Object.freeze({ status, pipelineHashHex });
+    } finally {
+      cleanup();
+    }
   }
 
   /** Submit exact locally signed version-1 transaction bytes to the pipeline. */
