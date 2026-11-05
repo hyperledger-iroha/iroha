@@ -128,14 +128,15 @@ class CargoInvocationTests(unittest.TestCase):
             with (
                 mock.patch.object(runner, "parse_args", return_value=args),
                 mock.patch.object(runner, "authenticate_cargo_environment", return_value=tools),
-                mock.patch.object(runner, "path_independent_rustflags", return_value="fixture-remap") as remap,
+                mock.patch.object(runner, "path_independent_environment",
+                                  return_value={"CARGO_ENCODED_RUSTFLAGS": "fixture-remap", "CFLAGS": "fixture-c"}) as remap,
                 mock.patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as command,
             ):
                 self.assertEqual(runner.main(), 0)
             remap.assert_called_once_with(environment, executable)
             self.assertEqual(command.call_args.kwargs["cwd"], self.invocation)
             self.assertEqual(command.call_args.kwargs["env"],
-                             environment | {"CARGO_ENCODED_RUSTFLAGS": "fixture-remap"})
+                             environment | {"CARGO_ENCODED_RUSTFLAGS": "fixture-remap", "CFLAGS": "fixture-c"})
         finally:
             os.chdir(before)
 
@@ -147,14 +148,27 @@ class CargoInvocationTests(unittest.TestCase):
                          "  -vV) printf 'rustc 1.99.1\\ncommit-hash: " + "b" * 40 + "\\n' ;;\n"
                          "  --print) echo '" + str(sysroot) + "' ;;\nesac\n")
         rustc.chmod(0o755)
-        flags = runner.path_independent_rustflags({"CARGO_HOME": str(self.cache), "PATH": "/usr/bin:/bin"}, rustc)
-        self.assertEqual(flags.split("\x1f"), [
+        # A lane's private Cargo home links the shared registry cache; C debug info records both names.
+        shared_registry = self.base / "shared-registry"
+        shared_registry.mkdir()
+        self.cache.mkdir(exist_ok=True)
+        (self.cache / "registry").symlink_to(shared_registry, target_is_directory=True)
+        environment = {"CARGO_HOME": str(self.cache), "PATH": "/usr/bin:/bin"}
+        derived = runner.path_independent_environment(environment, rustc)
+        self.assertEqual(derived["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
             f"--remap-path-prefix={self.cache}=/cargo",
             f"--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{'b' * 40}",
         ])
+        c_flags = f"-ffile-prefix-map={self.cache}=/cargo -ffile-prefix-map={shared_registry}=/cargo/registry"
+        self.assertEqual(derived, derived | {"CFLAGS": c_flags, "CXXFLAGS": c_flags})
+        self.assertEqual(set(derived), {"CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS"})
+        spaced = self.base / "spaced home"
+        spaced.mkdir()
+        with self.assertRaisesRegex(RuntimeError, "whitespace"):
+            runner.path_independent_environment(environment | {"CARGO_HOME": str(spaced)}, rustc)
         rustc.write_text("#!/bin/sh\necho 'commit-hash: unknown'\n")
         with self.assertRaisesRegex(RuntimeError, "one commit hash"):
-            runner.path_independent_rustflags({"CARGO_HOME": str(self.cache), "PATH": "/usr/bin:/bin"}, rustc)
+            runner.path_independent_environment(environment, rustc)
 
     def test_parser_accepts_explicit_cwd_without_changing_environment_contract(self) -> None:
         with mock.patch.object(sys, "argv", ["runner", "--profile", "apple-macos", "--working-directory", str(self.invocation), "--", "/fixture/cargo", "build"]):

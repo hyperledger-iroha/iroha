@@ -75,6 +75,7 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
         self.rustflags = ("--remap-path-prefix=" + str(self.cache) + "=/cargo\x1f"
                           "--remap-path-prefix=" + str(self.sysroot / "lib/rustlib/src/rust")
                           + "=/rustc/" + "a" * 40)
+        self.cflags = "-ffile-prefix-map=" + str(self.cache) + "=/cargo"
         self.environment = {
             "ANDROID_NDK_HOME": str(self.base / "ndk"),
             "ANDROID_NDK_ROOT": str(self.base / "ndk"),
@@ -111,6 +112,7 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
                    "print encode_json({cwd => getcwd(), cache => $ENV{CARGO_HOME}, "
                    "target => $ENV{CARGO_TARGET_DIR}, argv => \\@ARGV, "
                    "rustflags => $ENV{CARGO_ENCODED_RUSTFLAGS}, "
+                   "cflags => $ENV{CFLAGS}, cxxflags => $ENV{CXXFLAGS}, "
                    "keys => [sort keys %ENV]});\n")
         (self.tools / "cargo").write_text(program)
         (self.tools / "cargo").chmod(0o755)
@@ -150,8 +152,10 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
         self.assertEqual(observed["target"], str(self.target))
         self.assertEqual(observed["argv"], self.arguments)
         self.assertEqual(set(observed["keys"]),
-                         runner.PROFILES["android-armv7-diagnostic-cargo"] | {"CARGO_ENCODED_RUSTFLAGS"})
+                         runner.PROFILES["android-armv7-diagnostic-cargo"]
+                         | {"CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS"})
         self.assertEqual(observed["rustflags"], self.rustflags)
+        self.assertEqual((observed["cflags"], observed["cxxflags"]), (self.cflags, self.cflags))
         self.assertEqual(global_config.read_bytes(), original)
         self.assertEqual(self.retained.read_bytes(), b"keep warm target original")
         rejected = self.launch(environment=dict(self.environment, CARGO_TARGET_DIR=str(self.cwd)))

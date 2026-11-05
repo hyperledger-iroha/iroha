@@ -115,8 +115,9 @@ All mutable collections and byte arrays are copied on construction and access. U
   `rustdoc`, plus `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`,
   and `CARGO_NET_OFFLINE=true`. The hermetic launcher adds only its own
   `--remap-path-prefix` flags, naming `CARGO_HOME` `/cargo` and the toolchain's
-  rust-src `/rustc/<commit>`, so independent build lanes produce identical
-  bytes and no account path reaches the library. Stock Cargo receives
+  rust-src `/rustc/<commit>`, plus matching C/C++ `-ffile-prefix-map` flags for
+  sources that build scripts compile, so independent build lanes produce
+  identical raw and stripped bytes. Stock Cargo receives
   `--locked --offline --jobs 1 --manifest-path <canonical-iroha-root>/Cargo.toml`
   and consumes the authenticated repository-root `Cargo.lock`. Bootstrap,
   alternate locks, and compiler or profile configuration overrides are rejected;
