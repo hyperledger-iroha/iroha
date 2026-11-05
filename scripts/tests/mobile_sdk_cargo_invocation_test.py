@@ -128,13 +128,33 @@ class CargoInvocationTests(unittest.TestCase):
             with (
                 mock.patch.object(runner, "parse_args", return_value=args),
                 mock.patch.object(runner, "authenticate_cargo_environment", return_value=tools),
+                mock.patch.object(runner, "path_independent_rustflags", return_value="fixture-remap") as remap,
                 mock.patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as command,
             ):
                 self.assertEqual(runner.main(), 0)
+            remap.assert_called_once_with(environment, executable)
             self.assertEqual(command.call_args.kwargs["cwd"], self.invocation)
-            self.assertEqual(command.call_args.kwargs["env"], environment)
+            self.assertEqual(command.call_args.kwargs["env"],
+                             environment | {"CARGO_ENCODED_RUSTFLAGS": "fixture-remap"})
         finally:
             os.chdir(before)
+
+    def test_path_remapping_names_cargo_home_and_rust_source_by_virtual_roots(self) -> None:
+        sysroot = self.base / "toolchain"
+        sysroot.mkdir()
+        rustc = self.base / "rustc"
+        rustc.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                         "  -vV) printf 'rustc 1.99.1\\ncommit-hash: " + "b" * 40 + "\\n' ;;\n"
+                         "  --print) echo '" + str(sysroot) + "' ;;\nesac\n")
+        rustc.chmod(0o755)
+        flags = runner.path_independent_rustflags({"CARGO_HOME": str(self.cache), "PATH": "/usr/bin:/bin"}, rustc)
+        self.assertEqual(flags.split("\x1f"), [
+            f"--remap-path-prefix={self.cache}=/cargo",
+            f"--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{'b' * 40}",
+        ])
+        rustc.write_text("#!/bin/sh\necho 'commit-hash: unknown'\n")
+        with self.assertRaisesRegex(RuntimeError, "one commit hash"):
+            runner.path_independent_rustflags({"CARGO_HOME": str(self.cache), "PATH": "/usr/bin:/bin"}, rustc)
 
     def test_parser_accepts_explicit_cwd_without_changing_environment_contract(self) -> None:
         with mock.patch.object(sys, "argv", ["runner", "--profile", "apple-macos", "--working-directory", str(self.invocation), "--", "/fixture/cargo", "build"]):

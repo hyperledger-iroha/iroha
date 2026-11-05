@@ -5,6 +5,8 @@ This launcher is shared by the Apple, Android, and host-JNI build gates.  Its
 profiles are deliberately closed inventories: a caller must provide every
 declared variable and cannot add undeclared variables.  In particular, ambient
 Cargo/Rust compiler flags and wrapper variables never reach the child process.
+Authenticated Cargo profiles receive only the launcher's own source-path
+remapping, so build lanes and accounts leave no trace in compiled bytes.
 The launcher creates no runtime, hardware or financial authority.
 """
 
@@ -274,6 +276,34 @@ def authenticate_cargo_environment(
         name: authenticate_regular_executable(name, environment[name])
         for name in ("CARGO", "RUSTC", "RUSTDOC")
     }
+
+
+def path_independent_rustflags(environment: dict[str, str], rustc: pathlib.Path) -> str:
+    """Name host-specific source roots by fixed virtual paths in compiled bytes.
+
+    Panic locations embed the paths rustc compiles from: registry sources below
+    CARGO_HOME and, when the toolchain ships rust-src, the standard library below
+    its sysroot. Both vary with the build lane or account, so independent lanes
+    would produce different libraries. Map them to Cargo's conventional root and
+    rustc's own virtual standard-library root; callers still cannot add flags.
+    """
+    def query(*arguments: str) -> str:
+        completed = subprocess.run(
+            [str(rustc), *arguments], env=environment, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, close_fds=True, check=False,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(f"authenticated RUSTC {' '.join(arguments)} exited {completed.returncode}")
+        return completed.stdout
+
+    commits = re.findall(r"(?m)^commit-hash: ([0-9a-f]{40})$", query("-vV"))
+    sysroot = pathlib.Path(query("--print", "sysroot").strip())
+    if len(commits) != 1 or not sysroot.is_absolute() or sysroot.resolve(strict=True) != sysroot:
+        raise RuntimeError("authenticated RUSTC must report one commit hash and a canonical sysroot")
+    return "\x1f".join((
+        f"--remap-path-prefix={environment['CARGO_HOME']}=/cargo",
+        f"--remap-path-prefix={sysroot / 'lib/rustlib/src/rust'}=/rustc/{commits[0]}",
+    ))
 
 
 def authenticate_android_cargo_arguments(
@@ -558,8 +588,14 @@ def main() -> int:
         build_configuration = authenticate_build_cargo_configuration(
             invocation_directory, pathlib.Path(environment["CARGO_HOME"])
         )
+    child_environment = environment
     if args.profile in AUTHENTICATED_CARGO_PROFILES:
         authenticated_tools = authenticate_cargo_environment(environment)
+        child_environment = environment | {
+            "CARGO_ENCODED_RUSTFLAGS": path_independent_rustflags(
+                environment, authenticated_tools["RUSTC"][0]
+            ),
+        }
     if args.profile in {"android-cargo", "android-armv7-diagnostic-cargo"}:
         authenticated_files["Android root Cargo.lock"] = authenticate_android_cargo_arguments(
             args.command
@@ -584,7 +620,7 @@ def main() -> int:
 
     completed = subprocess.run(
         [str(resolved), *args.command[1:]],
-        env=environment,
+        env=child_environment,
         close_fds=True,
         check=False,
         cwd=invocation_directory,

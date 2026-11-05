@@ -113,7 +113,10 @@ All mutable collections and byte arrays are copied on construction and access. U
   into provenance. AGP packages those generated outputs and explicitly excludes
   `src/main/jniLibs`. Every ABI uses canonical Rust 1.99.1 `cargo`, `rustc`, and
   `rustdoc`, plus `CARGO_BUILD_JOBS=1`, `CARGO_INCREMENTAL=0`,
-  and `CARGO_NET_OFFLINE=true`. Stock Cargo receives
+  and `CARGO_NET_OFFLINE=true`. The hermetic launcher adds only its own
+  `--remap-path-prefix` flags, naming `CARGO_HOME` `/cargo` and the toolchain's
+  rust-src `/rustc/<commit>`, so independent build lanes produce identical
+  bytes and no account path reaches the library. Stock Cargo receives
   `--locked --offline --jobs 1 --manifest-path <canonical-iroha-root>/Cargo.toml`
   and consumes the authenticated repository-root `Cargo.lock`. Bootstrap,
   alternate locks, and compiler or profile configuration overrides are rejected;

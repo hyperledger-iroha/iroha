@@ -1457,6 +1457,19 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
         self.assertIn('"CARGO_BUILD_JOBS"', runner)
         self.assertIn('"RUSTDOC"', runner)
 
+    def write_hermetic_rustc(self, tools: Path) -> None:
+        """Synthetic toolchain identity that the runner reads for path remapping."""
+        sysroot = self.root / "hermetic-toolchain"
+        sysroot.mkdir(exist_ok=True)
+        (tools / "rustc").write_text(
+            '#!/bin/sh\nif [ "${RUSTC_BOOTSTRAP+x}" = x ]; then exit 77; fi\n'
+            'case "$1" in\n'
+            f"  -vV) echo 'commit-hash: {'1' * 40}' ;;\n"
+            f"  --print) echo '{sysroot}' ;;\n"
+            "esac\nexit 0\n",
+            encoding="utf-8",
+        )
+
     def test_apple_hermetic_runner_rejects_incomplete_or_noncanonical_envelope(
         self,
     ) -> None:
@@ -1468,6 +1481,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             executable = tools / name
             executable.write_text('#!/bin/sh\nif [ "${RUSTC_BOOTSTRAP+x}" = x ]; then exit 77; fi\nexit 0\n', encoding="utf-8")
             executable.chmod(0o755)
+        self.write_hermetic_rustc(tools)
         environment = {
             "CARGO": str(tools / "cargo"),
             "CARGO_BUILD_JOBS": "1",
@@ -1690,6 +1704,7 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
             executable = tools / name
             executable.write_text('#!/bin/sh\nif [ "${RUSTC_BOOTSTRAP+x}" = x ]; then exit 77; fi\nexit 0\n', encoding="utf-8")
             executable.chmod(0o755)
+        self.write_hermetic_rustc(tools)
         environment = {
             "ANDROID_NDK_HOME": str(ndk),
             "ANDROID_NDK_ROOT": str(ndk),

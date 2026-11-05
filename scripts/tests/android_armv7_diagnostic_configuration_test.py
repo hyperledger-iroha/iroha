@@ -64,6 +64,17 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
             tool = self.tools / name
             tool.write_text("#!/bin/sh\nexit 0\n")
             tool.chmod(0o755)
+        # Synthetic public toolchain identity for the launcher's path remapping.
+        self.sysroot = self.base / "toolchain"
+        self.sysroot.mkdir()
+        (self.tools / "rustc").write_text(
+            "#!/bin/sh\ncase \"$1\" in\n"
+            "  -vV) echo 'commit-hash: " + "a" * 40 + "' ;;\n"
+            "  --print) echo '" + str(self.sysroot) + "' ;;\n"
+            "esac\n")
+        self.rustflags = ("--remap-path-prefix=" + str(self.cache) + "=/cargo\x1f"
+                          "--remap-path-prefix=" + str(self.sysroot / "lib/rustlib/src/rust")
+                          + "=/rustc/" + "a" * 40)
         self.environment = {
             "ANDROID_NDK_HOME": str(self.base / "ndk"),
             "ANDROID_NDK_ROOT": str(self.base / "ndk"),
@@ -99,6 +110,7 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
                    "use strict; use warnings; use Cwd qw(getcwd); use JSON::PP qw(encode_json);\n"
                    "print encode_json({cwd => getcwd(), cache => $ENV{CARGO_HOME}, "
                    "target => $ENV{CARGO_TARGET_DIR}, argv => \\@ARGV, "
+                   "rustflags => $ENV{CARGO_ENCODED_RUSTFLAGS}, "
                    "keys => [sort keys %ENV]});\n")
         (self.tools / "cargo").write_text(program)
         (self.tools / "cargo").chmod(0o755)
@@ -138,7 +150,8 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
         self.assertEqual(observed["target"], str(self.target))
         self.assertEqual(observed["argv"], self.arguments)
         self.assertEqual(set(observed["keys"]),
-                         runner.PROFILES["android-armv7-diagnostic-cargo"])
+                         runner.PROFILES["android-armv7-diagnostic-cargo"] | {"CARGO_ENCODED_RUSTFLAGS"})
+        self.assertEqual(observed["rustflags"], self.rustflags)
         self.assertEqual(global_config.read_bytes(), original)
         self.assertEqual(self.retained.read_bytes(), b"keep warm target original")
         rejected = self.launch(environment=dict(self.environment, CARGO_TARGET_DIR=str(self.cwd)))
