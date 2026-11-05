@@ -1,0 +1,103 @@
+{
+  "native_producer": "iroha_data_model::transaction::SignedTransaction::encode_wire_v1",
+  "source_capture_sha256": "8463085ac6fdaa10f7c73c3d043d62f9a3c57e9c44ac1017d810aa42dca63e17",
+  "native_evidence_sha256": "0c4bbd3501110773f55e90f6e0300b3702ed5bea1f7335e2486c68ff8d10efc8",
+  "vectors": [
+    {
+      "id": "actions-cbsi-authority-capped.json:approve",
+      "pipelineHashHex": "0553c513b58d2b122865c7e6f8f32563a6bac11ae85b18d6378bce62fd454f5b",
+      "signedNativeSha256": "563f1c54f63c12bd6faf7151df1781fafe91f35d9804b50bfbd860c9914dcbd5",
+      "versionedWireSha256": "2ab22c80a66a098e18643695e1d94e5fc96f7cd66e8f8c745249fc1f4e20b976"
+    },
+    {
+      "id": "actions-cbsi-authority-capped.json:cancel_propose",
+      "pipelineHashHex": "b68cbfea64e9ca4a98c3a5aa1aae3098270ab9faedd77e3bff7139b492f40851",
+      "signedNativeSha256": "1695acd66b8984095cf5f62506393b22be6190596b5cc582feea6b5d55c0e5d2",
+      "versionedWireSha256": "8bfa23e2641798e2667769f315f49b39b14271cedbfe19a21373ebf47eab3b43"
+    },
+    {
+      "id": "actions-cbsi-authority-capped.json:cancel_approve",
+      "pipelineHashHex": "7f65ec479889b93782360427f3a943c587ac638d4f0290f3936858547855bdc9",
+      "signedNativeSha256": "79db8a476ef2445260537982de084fc225b02dd09d2e86145771b7e5aa74fce6",
+      "versionedWireSha256": "111ac871b4e4ffd7f2e011d58d453058c32f32a531d485021d7d5e0438c2db81"
+    },
+    {
+      "id": "actions-cbsi-sponsored-capped.json:approve",
+      "pipelineHashHex": "a3ae521faddd8ed6cba2b84c8bd3c26d4da6c1ae824c22405a8ade7cc7705465",
+      "signedNativeSha256": "52a84d4a7d6ef4305b80937f56ca2d89f3f05746cd12a2897f41fe3ecb7e3f34",
+      "versionedWireSha256": "ac82f66861f652017eb4efaad3c72fbd0f0c78a0a92a87bb4f326c4dc5c4e527"
+    },
+    {
+      "id": "actions-cbsi-sponsored-capped.json:cancel_propose",
+      "pipelineHashHex": "ec13a04224a4076d8f5ce9ed51e681b9ae470e3148a4e135604e0e38a26f6d19",
+      "signedNativeSha256": "2e76228209176b5c8283fb0246255967c18263e72fe31ca62ce64821ceb20743",
+      "versionedWireSha256": "522554e45e86c66e8925ca99a50f9df74f3128a56b8cc72534de5ae8326de37a"
+    },
+    {
+      "id": "actions-cbsi-sponsored-capped.json:cancel_approve",
+      "pipelineHashHex": "7db0442bd3158298f8582365e97bddc5263bab778e3d9fe30d9355a3ecf00d75",
+      "signedNativeSha256": "f87fa8edbb0d460506d743244266b44456eac1c2cc38a8c24a52cbbd0be14d6b",
+      "versionedWireSha256": "fceddeb28b0ab76569c3e5a2002cd461807120b608d67c88e8bee031affe7762"
+    },
+    {
+      "id": "actions-pob.cbsi-authority-capped.json:approve",
+      "pipelineHashHex": "0553c513b58d2b122865c7e6f8f32563a6bac11ae85b18d6378bce62fd454f5b",
+      "signedNativeSha256": "563f1c54f63c12bd6faf7151df1781fafe91f35d9804b50bfbd860c9914dcbd5",
+      "versionedWireSha256": "2ab22c80a66a098e18643695e1d94e5fc96f7cd66e8f8c745249fc1f4e20b976"
+    },
+    {
+      "id": "actions-pob.cbsi-authority-capped.json:cancel_propose",
+      "pipelineHashHex": "b68cbfea64e9ca4a98c3a5aa1aae3098270ab9faedd77e3bff7139b492f40851",
+      "signedNativeSha256": "1695acd66b8984095cf5f62506393b22be6190596b5cc582feea6b5d55c0e5d2",
+      "versionedWireSha256": "8bfa23e2641798e2667769f315f49b39b14271cedbfe19a21373ebf47eab3b43"
+    },
+    {
+      "id": "actions-pob.cbsi-authority-capped.json:cancel_approve",
+      "pipelineHashHex": "7f65ec479889b93782360427f3a943c587ac638d4f0290f3936858547855bdc9",
+      "signedNativeSha256": "79db8a476ef2445260537982de084fc225b02dd09d2e86145771b7e5aa74fce6",
+      "versionedWireSha256": "111ac871b4e4ffd7f2e011d58d453058c32f32a531d485021d7d5e0438c2db81"
+    },
+    {
+      "id": "actions-pob.cbsi-sponsored-capped.json:approve",
+      "pipelineHashHex": "a3ae521faddd8ed6cba2b84c8bd3c26d4da6c1ae824c22405a8ade7cc7705465",
+      "signedNativeSha256": "52a84d4a7d6ef4305b80937f56ca2d89f3f05746cd12a2897f41fe3ecb7e3f34",
+      "versionedWireSha256": "ac82f66861f652017eb4efaad3c72fbd0f0c78a0a92a87bb4f326c4dc5c4e527"
+    },
+    {
+      "id": "actions-pob.cbsi-sponsored-capped.json:cancel_propose",
+      "pipelineHashHex": "ec13a04224a4076d8f5ce9ed51e681b9ae470e3148a4e135604e0e38a26f6d19",
+      "signedNativeSha256": "2e76228209176b5c8283fb0246255967c18263e72fe31ca62ce64821ceb20743",
+      "versionedWireSha256": "522554e45e86c66e8925ca99a50f9df74f3128a56b8cc72534de5ae8326de37a"
+    },
+    {
+      "id": "actions-pob.cbsi-sponsored-capped.json:cancel_approve",
+      "pipelineHashHex": "7db0442bd3158298f8582365e97bddc5263bab778e3d9fe30d9355a3ecf00d75",
+      "signedNativeSha256": "f87fa8edbb0d460506d743244266b44456eac1c2cc38a8c24a52cbbd0be14d6b",
+      "versionedWireSha256": "fceddeb28b0ab76569c3e5a2002cd461807120b608d67c88e8bee031affe7762"
+    },
+    {
+      "id": "maker-cbsi-authority-capped.json:propose",
+      "pipelineHashHex": "14b3649ac40f45385ed7c3dbc58869d786f249eb5baccb37ea019d99d6dc5537",
+      "signedNativeSha256": "20856dcf098bc982b31c43e29f355b17a4a34235c1fcb3e111fbe097a7a828b2",
+      "versionedWireSha256": "4873551025045aada4f49bf4c131ea4b2ecbcdec678245c9bee468639fe40919"
+    },
+    {
+      "id": "maker-cbsi-sponsored-capped.json:propose",
+      "pipelineHashHex": "ad7b1cb67db2d2584a1baf9867611f2698c8d66bc9820eefd6fd14ba903ad737",
+      "signedNativeSha256": "b4c8d585c2333820aad8eaa029bb007ce65e8c249789257a1f6ac43df26798f6",
+      "versionedWireSha256": "09a7ed82532daa6d87c6394bccf52852bdf4365b0392d6c6b4ffd476b02c0bee"
+    },
+    {
+      "id": "maker-pob.cbsi-authority-capped.json:propose",
+      "pipelineHashHex": "14b3649ac40f45385ed7c3dbc58869d786f249eb5baccb37ea019d99d6dc5537",
+      "signedNativeSha256": "20856dcf098bc982b31c43e29f355b17a4a34235c1fcb3e111fbe097a7a828b2",
+      "versionedWireSha256": "4873551025045aada4f49bf4c131ea4b2ecbcdec678245c9bee468639fe40919"
+    },
+    {
+      "id": "maker-pob.cbsi-sponsored-capped.json:propose",
+      "pipelineHashHex": "ad7b1cb67db2d2584a1baf9867611f2698c8d66bc9820eefd6fd14ba903ad737",
+      "signedNativeSha256": "b4c8d585c2333820aad8eaa029bb007ce65e8c249789257a1f6ac43df26798f6",
+      "versionedWireSha256": "09a7ed82532daa6d87c6394bccf52852bdf4365b0392d6c6b4ffd476b02c0bee"
+    }
+  ]
+}

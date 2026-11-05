@@ -58,3 +58,9 @@ Portable regression fixtures preserve the exact compiled native checker capture
 (prefix 753) and action capture (prefix 369). The latter includes genuine retained
 cancel_propose and cancel_approve test-key signatures. They qualify structural
 reading and signature verification only, not monetary or production authority.
+
+## Submit a retained institutional original
+
+After authenticating the custody receipt, matching the active operator and binding the native commitment preimages, call `ToriiBrowserClient.submitVerifiedInstitutionalTransactionV1` with the receipt's exact operation, signed archive, unsigned payload, pipeline hash and signed archive SHA-256. Supply the original reader constraints, the independently selected HTTPS Torii origin, `method: "POST"` and `path: "/v1/pipeline/transactions"`. The client checks the original signature and requires its constructor's network, prefix and origin to match before it sends the native version-1 wire once. An optional AbortSignal covers dispatch and the response.
+
+The client asks Torii for a minimal acknowledgement and requires an empty HTTP 202 body. It returns `{status: 202, pipelineHashHex}`. The hash comes from the exposed Torii identity headers after equality with the retained hash. It is null when the browser sees neither header. An error after dispatch can leave the submission outcome uncertain. Use the original hash for native finality recovery. A 202 acknowledges transport admission. Settlement requires certified execution evidence.

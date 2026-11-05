@@ -10372,6 +10372,26 @@ export interface ToriiBrowserCanonicalRequestOptions
   nonce?: string;
 }
 
+export type InstitutionalPipelineSubmissionV1 = Readonly<{
+  signedNativeBytes: ArrayBufferView | ArrayBuffer;
+  payloadBytes: ArrayBufferView | ArrayBuffer;
+  pipelineHashHex: string;
+  signedNativeSha256Hex: string;
+  toriiOrigin: string;
+  method: "POST";
+  path: "/v1/pipeline/transactions";
+  signal?: AbortSignal;
+}> & (
+  { operation: "propose" | "approve"; constraints: import("./transaction-codec.js").InstitutionalOriginalReadConstraintsV1 } |
+  { operation: "cancel_propose"; constraints: Extract<import("./transaction-codec.js").InstitutionalCancellationReadConstraintsV1, {operation: "cancel_propose"}> } |
+  { operation: "cancel_approve"; constraints: Extract<import("./transaction-codec.js").InstitutionalCancellationReadConstraintsV1, {operation: "cancel_approve"}> }
+);
+
+export interface InstitutionalPipelineAcknowledgementV1 {
+  readonly status: 202;
+  readonly pipelineHashHex: string | null;
+}
+
 export declare class ToriiBrowserClient {
   readonly baseUrl: string;
   readonly networkId: NetworkId | null;
@@ -10417,6 +10437,9 @@ export declare class ToriiBrowserClient {
   readonly transactions: ToriiHistoryCollection<ToriiTransactionRow, ToriiBrowserCollectionRequestOptions>;
   /** Transactions of one account, newest first (`POST /v1/accounts/{account_id}/transactions/query`). */
   accountTransactions(accountId: string): ToriiHistoryCollection<ToriiTransactionRow, ToriiBrowserCollectionRequestOptions>;
+  submitVerifiedInstitutionalTransactionV1(
+    request: InstitutionalPipelineSubmissionV1,
+  ): Promise<InstitutionalPipelineAcknowledgementV1>;
   submitTransaction(
     signedTransaction: ArrayBufferView | ArrayBuffer | Buffer,
     options?: ToriiBrowserRequestOptions,

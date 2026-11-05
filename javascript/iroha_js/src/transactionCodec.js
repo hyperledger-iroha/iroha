@@ -10,6 +10,7 @@ import {
   UTF8_ENCODING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { AccountAddress } from "./address.js";
 import { blake2b256 } from "./blake2b.js";
 import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
@@ -3962,8 +3963,8 @@ const CANCELLATION_FINALIZER_FIELDS = new Set([
   "instructionsHashHex", "wrapperNonceHex", "cancellationNativeBytes",
 ]);
 
-function finalizeInstitutionalOriginal(payloadBytes, signature, constraints, fields, inspectSigned) {
-  const selected = Object.assign(Object.create(null), snapshotAllowedFields(constraints, fields, "institutional finalizer constraints"));
+function snapshotInstitutionalConstraints(constraints, fields) {
+  const selected = Object.assign(Object.create(null), snapshotAllowedFields(constraints, fields, "institutional original constraints"));
   if (typeof selected.signingPublicKey !== "string") {
     selected.signingPublicKey = snapshotBoundedBytes(selected.signingPublicKey, "institutional signer", 32);
   }
@@ -3977,6 +3978,11 @@ function finalizeInstitutionalOriginal(payloadBytes, signature, constraints, fie
        (selected.operation === "cancel_approve" && "wrapperNonceHex" in selected))) {
     fail(INVALID_INPUT, "unexpected cancellation evidence for the selected operation");
   }
+  return selected;
+}
+
+function finalizeInstitutionalOriginal(payloadBytes, signature, constraints, fields, inspectSigned) {
+  const selected = snapshotInstitutionalConstraints(constraints, fields);
   const payload = snapshotBoundedBytes(payloadBytes, "institutional unsigned original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
   const rawSignature = snapshotBoundedBytes(signature, "institutional Ed25519 signature", 64);
   if (rawSignature.length !== 64) fail(INVALID_SIGNATURE, "Ed25519 signature must be exactly 64 bytes");
@@ -3993,4 +3999,47 @@ export function finalizeInstitutionalSignedOriginalV1(payloadBytes, signature, c
 /** Assemble native cancellation custody bytes using the independently selected cancellation operation. */
 export function finalizeInstitutionalCancellationSignedOriginalV1(payloadBytes, signature, constraints) {
   return finalizeInstitutionalOriginal(payloadBytes, signature, constraints, CANCELLATION_FINALIZER_FIELDS, inspectInstitutionalCancellationSignedOriginalV1);
+}
+
+const INSTITUTIONAL_SUBMISSION_FIELDS = new Set([
+  "operation", "signedNativeBytes", "payloadBytes", "constraints", "pipelineHashHex",
+  "signedNativeSha256Hex", "toriiOrigin", "method", "path", "signal",
+]);
+
+// Private SDK module export for the Torii transport. All wire bytes are copied before dispatch.
+export function prepareInstitutionalPipelineSubmission(request, clientNetwork, clientPrefix, clientBaseUrl) {
+  const input = snapshotAllowedFields(request, INSTITUTIONAL_SUBMISSION_FIELDS, "institutional submission");
+  if (typeof input.toriiOrigin !== "string" || input.toriiOrigin !== clientBaseUrl ||
+      !input.toriiOrigin.startsWith("https://") || new URL(input.toriiOrigin).origin !== input.toriiOrigin ||
+      input.method !== "POST" || input.path !== "/v1/pipeline/transactions") {
+    fail(INVALID_INPUT, "institutional submission differs from the selected HTTPS Torii origin or pipeline route");
+  }
+  const member = input.operation === "propose" || input.operation === "approve";
+  if (!member && input.operation !== "cancel_propose" && input.operation !== "cancel_approve") {
+    fail(INVALID_INPUT, "institutional submission requires an exact operation");
+  }
+  const constraints = snapshotInstitutionalConstraints(input.constraints, member ? MEMBER_FINALIZER_FIELDS : CANCELLATION_FINALIZER_FIELDS);
+  if (clientPrefix !== constraints.networkPrefix ||
+      !exactNetworkId(clientNetwork).equals(exactNetworkId(constraints.networkId)) ||
+      (!member && constraints.operation !== input.operation)) {
+    fail(INVALID_INPUT, "institutional submission differs from the selected network, prefix or operation");
+  }
+  if (typeof input.signedNativeSha256Hex !== "string" || !/^[0-9a-f]{64}$/u.test(input.signedNativeSha256Hex) ||
+      typeof input.pipelineHashHex !== "string" || !/^[0-9a-f]{63}[13579bdf]$/u.test(input.pipelineHashHex)) {
+    fail(INVALID_INPUT, "institutional submission requires canonical retained digests");
+  }
+  const signed = snapshotBoundedBytes(input.signedNativeBytes, "institutional signed original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+  const payload = snapshotBoundedBytes(input.payloadBytes, "institutional unsigned original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+  if (Buffer.from(sha256(signed)).toString(HEX_ENCODING) !== input.signedNativeSha256Hex) {
+    fail(PAYLOAD_HASH_MISMATCH, "institutional signed archive differs from its retained SHA-256");
+  }
+  const inspect = member ? inspectInstitutionalSignedOriginalV1 : inspectInstitutionalCancellationSignedOriginalV1;
+  const verified = inspect(signed, payload, constraints);
+  if (verified.operation.kind !== input.operation || verified.pipelineHashHex !== input.pipelineHashHex) {
+    fail(PAYLOAD_HASH_MISMATCH, "institutional operation or pipeline hash differs from the retained original");
+  }
+  // Native SignedTransaction::encode_wire_v1 prefixes the canonical bare signed archive
+  // with its version byte. The storage frame itself is exclusively a custody format.
+  const bare = validateFrame(signed, "institutional signed original", INSTITUTIONAL_SIGNED_SCHEMA);
+  return { body: Buffer.concat([Buffer.of(1), bare]), pipelineHashHex: verified.pipelineHashHex, signal: input.signal };
 }
