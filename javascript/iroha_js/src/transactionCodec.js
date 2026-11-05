@@ -1179,11 +1179,11 @@ function feePaymentArchive(feePayment) {
   ]);
 }
 
-function frameTransferPayload(payload) {
+function frameCanonicalPayload(payload, schemaHash) {
   return Buffer.concat([
     Buffer.from("NRT0", "ascii"),
     Buffer.of(0, 0),
-    TRANSFER_SCHEMA_HASH,
+    schemaHash,
     Buffer.of(0),
     u64(payload.length),
     u64(crc64Xz(payload)),
@@ -1199,7 +1199,7 @@ function transferInstructionArchive(source, quantity, destination) {
     accountArchive(destination),
   ]);
   const innerPayload = Buffer.concat([u32(2), field(body)]);
-  const innerFrame = frameTransferPayload(innerPayload);
+  const innerFrame = frameCanonicalPayload(innerPayload, TRANSFER_SCHEMA_HASH);
   return Buffer.concat([
     field(stringValue(WIRE_ID_IROHA_TRANSFER)),
     field(fieldU64(innerFrame)),
@@ -3952,4 +3952,45 @@ export function inspectInstitutionalRetainedPendingProposalV1(nativeBytes, const
   return Object.freeze({ status: "pending", proposalIdHex, proposalNonceHex, termsHashHex, terms, originalSpec,
     proposerPublicKeyHex: proposer, proposalTransactionHashHex, proposedAtMs: String(created),
     proposalExpiresAtMs: String(expires), approvals: Object.freeze(approvals) });
+}
+
+
+const MEMBER_FINALIZER_FIELDS = new Set(["networkId", "networkPrefix", "signingPublicKey", "termsNativeBytes"]);
+const CANCELLATION_FINALIZER_FIELDS = new Set([
+  "networkId", "networkPrefix", "signingPublicKey", "operation", "payerAccountId",
+  "payerAccountArchiveHex", "proposalIdHex", "termsHashHex", "cancellationProposalIdHex",
+  "instructionsHashHex", "wrapperNonceHex", "cancellationNativeBytes",
+]);
+
+function finalizeInstitutionalOriginal(payloadBytes, signature, constraints, fields, inspectSigned) {
+  const selected = Object.assign(Object.create(null), snapshotAllowedFields(constraints, fields, "institutional finalizer constraints"));
+  if (typeof selected.signingPublicKey !== "string") {
+    selected.signingPublicKey = snapshotBoundedBytes(selected.signingPublicKey, "institutional signer", 32);
+  }
+  for (const field of ["termsNativeBytes", "cancellationNativeBytes"]) {
+    if (field in selected) {
+      selected[field] = snapshotBoundedBytes(selected[field], field, INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+    }
+  }
+  if (fields === CANCELLATION_FINALIZER_FIELDS &&
+      ((selected.operation === "cancel_propose" && "cancellationNativeBytes" in selected) ||
+       (selected.operation === "cancel_approve" && "wrapperNonceHex" in selected))) {
+    fail(INVALID_INPUT, "unexpected cancellation evidence for the selected operation");
+  }
+  const payload = snapshotBoundedBytes(payloadBytes, "institutional unsigned original", INSTITUTIONAL_ORIGINAL_MAX_BYTES);
+  const rawSignature = snapshotBoundedBytes(signature, "institutional Ed25519 signature", 64);
+  if (rawSignature.length !== 64) fail(INVALID_SIGNATURE, "Ed25519 signature must be exactly 64 bytes");
+  const bare = bareSignedTransaction(payload, rawSignature);
+  const framed = frameCanonicalPayload(bare, INSTITUTIONAL_SIGNED_SCHEMA);
+  return inspectSigned(framed, payload, selected);
+}
+
+/** Assemble native service custody bytes, rechecking the member original and its strict signature. */
+export function finalizeInstitutionalSignedOriginalV1(payloadBytes, signature, constraints) {
+  return finalizeInstitutionalOriginal(payloadBytes, signature, constraints, MEMBER_FINALIZER_FIELDS, inspectInstitutionalSignedOriginalV1);
+}
+
+/** Assemble native cancellation custody bytes using the independently selected cancellation operation. */
+export function finalizeInstitutionalCancellationSignedOriginalV1(payloadBytes, signature, constraints) {
+  return finalizeInstitutionalOriginal(payloadBytes, signature, constraints, CANCELLATION_FINALIZER_FIELDS, inspectInstitutionalCancellationSignedOriginalV1);
 }

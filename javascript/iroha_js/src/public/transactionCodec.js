@@ -3,6 +3,8 @@ export {
   inspectInstitutionalTransactionOriginalV1,
   inspectInstitutionalRetainedPendingProposalV1,
   inspectInstitutionalSignedOriginalV1,
+  finalizeInstitutionalSignedOriginalV1,
+  finalizeInstitutionalCancellationSignedOriginalV1,
   inspectInstitutionalCommitmentPreimagesV1,
   inspectInstitutionalCancellationWrapperV1,
   inspectInstitutionalCancellationTransactionOriginalV1,

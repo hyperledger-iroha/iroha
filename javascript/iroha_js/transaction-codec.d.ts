@@ -578,3 +578,17 @@ export function inspectInstitutionalRetainedPendingProposalV1(
   nativeBytes: BrowserTransactionBytes,
   constraints: Readonly<{networkId: NetworkId; termsNativeBytes: BrowserTransactionBytes; proposalIdHex: string; termsHashHex: string}>,
 ): InstitutionalRetainedPendingProposalV1;
+
+/** Produce canonical native custody bytes for this original and strict Ed25519 signature. */
+export function finalizeInstitutionalSignedOriginalV1(
+  payloadBytes: BrowserTransactionBytes,
+  signature: BrowserTransactionBytes,
+  constraints: InstitutionalOriginalReadConstraintsV1,
+): ReturnType<typeof inspectInstitutionalSignedOriginalV1>;
+
+/** Produce canonical native custody bytes for this original and strict Ed25519 signature. */
+export function finalizeInstitutionalCancellationSignedOriginalV1(
+  payloadBytes: BrowserTransactionBytes,
+  signature: BrowserTransactionBytes,
+  constraints: InstitutionalCancellationReadConstraintsV1,
+): ReturnType<typeof inspectInstitutionalCancellationSignedOriginalV1>;
