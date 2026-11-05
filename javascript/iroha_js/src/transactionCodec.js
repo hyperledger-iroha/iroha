@@ -3828,3 +3828,128 @@ export function inspectInstitutionalCancellationTransactionOriginalV1(payloadByt
 export function inspectInstitutionalCancellationSignedOriginalV1(signedNativeBytes, retainedPayloadBytes, constraints) {
   return inspectInstitutionalSignedOriginalWithReader(signedNativeBytes, retainedPayloadBytes, constraints, inspectInstitutionalCancellationTransactionOriginalV1);
 }
+
+// Staged addition to the reviewed transactionCodec.js. All inputs come from
+// retained native originals. This reader accepts only the pending action state.
+const RETAINED_PROPOSAL_SCHEMA = Buffer.from("54b967a714f943b6dab1ba55aa9367d8", "hex");
+const RETAINED_SPEC_SCHEMA = Buffer.from("84a59e33a3009ccc39950a621b2f6458", "hex");
+
+function retainedRegisteredSpec(field, expectedDigest, payerAccountArchiveHex) {
+  // Vec<u8> is a u64 byte count and raw bytes, unlike the [u8; 32] nonce.
+  const archive = new Reader(field, "original registered spec", false);
+  const framed = archive.readField("native frame");
+  archive.assertEof();
+  if (framed.length > 8192) fail(BOUNDS_EXCEEDED, "registered spec exceeds native bound");
+  if (irohaHash(framed).toString("hex") !== expectedDigest) {
+    fail(MALFORMED_PAYLOAD, "registered spec differs from original terms");
+  }
+  const spec = new Reader(validateFrame(framed, "registered spec", RETAINED_SPEC_SCHEMA), "registered spec");
+  const map = new Reader(spec.readField("signatories"), "registered signatories");
+  const count = map.readU64("count");
+  if (count === 0n || count > BigInt(map.bytes.length - map.offset)) {
+    fail(MALFORMED_PAYLOAD, "invalid registered signatory count");
+  }
+  const signatories = [];
+  let total = 0n;
+  let previous = null;
+  for (let i = 0; i < Number(count); i++) {
+    const account = map.readField("signatory");
+    const key = validateAccountArchive(account, "registered signatory");
+    if (previous !== null && Buffer.compare(previous, key) >= 0) {
+      fail(MALFORMED_PAYLOAD, "registered signatories must be distinct and ordered");
+    }
+    previous = key;
+    const weight = institutionalScalar(map.readField("weight"), 1, "registered weight");
+    if (weight === 0n) fail(MALFORMED_PAYLOAD, "zero registered signatory weight");
+    total += weight;
+    signatories.push(Object.freeze({ publicKeyHex: key.toString("hex"), weight: Number(weight) }));
+  }
+  map.assertEof();
+  const quorum = institutionalScalar(spec.readField("quorum"), 2, "registered quorum");
+  const ttl = institutionalScalar(spec.readField("transaction_ttl_ms"), 8, "registered TTL");
+  spec.assertEof();
+  if (quorum === 0n || quorum > total || ttl === 0n) fail(MALFORMED_PAYLOAD, "invalid registered spec");
+  // The terms reader already validated every policy field. Join its weight and
+  // quorum to the separately retained registration before interpreting approvals.
+  const account = new Reader(Buffer.from(payerAccountArchiveHex, "hex"), "retained payer");
+  if (account.readU32("tag") !== 1) fail(MALFORMED_PAYLOAD, "payer requires a multisig policy");
+  const policy = new Reader(account.readField("policy"), "retained payer policy");
+  account.assertEof();
+  if (institutionalScalar(policy.readField("version"), 1, "version") !== 1n ||
+      institutionalScalar(policy.readField("threshold"), 2, "threshold") !== quorum) {
+    fail(MALFORMED_PAYLOAD, "registered quorum differs from payer policy");
+  }
+  const payerMembers = institutionalVector(policy.readField("members"), "payer members", (item, index) => {
+    const member = new Reader(item, "payer member");
+    const key = validateConstVecBytes(member.readField("publicKey"), "payer member key", 33);
+    const weight = institutionalScalar(member.readField("weight"), 2, "payer member weight");
+    member.assertEof();
+    const expected = signatories[index];
+    if (!expected || key[0] !== 0 || key.subarray(1).toString("hex") !== expected.publicKeyHex ||
+        Number(weight) !== expected.weight) fail(MALFORMED_PAYLOAD, "registered member differs from payer policy");
+  });
+  policy.assertEof();
+  if (payerMembers !== signatories.length) fail(MALFORMED_PAYLOAD, "registered signatory count differs from payer policy");
+  return Object.freeze({ signatories: Object.freeze(signatories), quorum: Number(quorum), transactionTtlMs: String(ttl) });
+}
+
+export function inspectInstitutionalRetainedPendingProposalV1(nativeBytes, constraints) {
+  const allowed = new Set(["networkId", "termsNativeBytes", "proposalIdHex", "termsHashHex"]);
+  constraints = snapshotAllowedFields(constraints, allowed, "retained pending proposal constraints");
+  const network = exactNetworkId(constraints.networkId);
+  const original = snapshotBoundedBytes(nativeBytes, "retained pending proposal", 65536, RangeError);
+  const proposal = new Reader(validateFrame(original, "retained proposal", RETAINED_PROPOSAL_SCHEMA), "retained proposal");
+  if (institutionalScalar(proposal.readField("schema_version"), 2, "proposal schema") !== 1n) {
+    fail(MALFORMED_PAYLOAD, "unsupported retained proposal schema");
+  }
+  const proposalIdHex = institutionalHash(proposal.readField("proposal_id"), "proposal id").toString("hex");
+  if (proposalIdHex !== exactHashHex(constraints.proposalIdHex, "selected proposal id")) {
+    fail(MALFORMED_PAYLOAD, "selected proposal id differs from original");
+  }
+  const nonce = validateFixedByteArchive(proposal.readField("proposal_nonce"), 32, "retained proposal nonce");
+  const proposalNonceHex = cancellationHex(nonce.toString("hex"), "retained proposal nonce");
+  const termsArchive = proposal.readField("terms");
+  const nativeTerms = snapshotBoundedBytes(constraints.termsNativeBytes, "original native terms", 65536, RangeError);
+  const bareTerms = validateFrame(nativeTerms, "original native terms", INSTITUTIONAL_TERMS_SCHEMA);
+  if (!termsArchive.equals(bareTerms)) fail(MALFORMED_PAYLOAD, "separately framed terms differ from retained proposal");
+  validateInstitutionalTermsArchive(termsArchive, "retained proposal terms", network);
+  const terms = institutionalTermsProjection(termsArchive);
+  const originalSpec = retainedRegisteredSpec(proposal.readField("original_multisig_spec"), terms.multisigSpecHashHex, terms.payerAccountArchiveHex);
+  const termsHashHex = institutionalHash(proposal.readField("terms_hash"), "retained terms hash").toString("hex");
+  const calculated = irohaHash(Buffer.concat([Buffer.from("iroha.institutional_fee.terms.v1\0", "utf8"), nativeTerms])).toString("hex");
+  if (termsHashHex !== calculated || termsHashHex !== exactHashHex(constraints.termsHashHex, "selected terms hash")) {
+    fail(MALFORMED_PAYLOAD, "retained terms hash differs");
+  }
+  const proposer = validateAccountArchive(proposal.readField("proposer"), "proposal maker").toString("hex");
+  const proposalTransactionHashHex = institutionalHash(proposal.readField("proposal_transaction_hash"), "maker transaction hash").toString("hex");
+  const created = institutionalScalar(proposal.readField("proposed_at_ms"), 8, "original creation");
+  const expires = institutionalScalar(proposal.readField("proposal_expires_at_ms"), 8, "original expiry");
+  const termsExpiry = BigInt(terms.expiresAtMs);
+  if (created < BigInt(terms.billingMonthStartMs) || created >= termsExpiry || termsExpiry > expires ||
+      created + 86400000n > UINT64_MAX || termsExpiry > created + 86400000n) {
+    fail(MALFORMED_PAYLOAD, "retained proposal exceeds native terms window");
+  }
+  const approvals = [];
+  institutionalVector(proposal.readField("approvals"), "proposal approvals", (account) => {
+    const key = validateAccountArchive(account, "proposal approving identity").toString("hex");
+    if (approvals.length && approvals.at(-1) >= key) fail(MALFORMED_PAYLOAD, "unordered or duplicate original approval");
+    approvals.push(key);
+  });
+  if (!approvals.includes(proposer)) fail(MALFORMED_PAYLOAD, "missing original maker approval");
+  if (created + BigInt(originalSpec.transactionTtlMs) !== expires) fail(MALFORMED_PAYLOAD, "original lifetime differs from retained spec");
+  const weights = new Map(originalSpec.signatories.map(member => [member.publicKeyHex, member.weight]));
+  let approvedWeight = 0;
+  for (const key of approvals) {
+    const weight = weights.get(key);
+    if (!weight) fail(MALFORMED_PAYLOAD, "unregistered original approving identity");
+    approvedWeight += weight;
+  }
+  if (approvedWeight >= originalSpec.quorum) fail(MALFORMED_PAYLOAD, "pending original already has quorum");
+  const status = new Reader(proposal.readField("status"), "original proposal status");
+  if (status.readU32("kind") !== 0) fail(MALFORMED_PAYLOAD, "retained action proposal must be pending");
+  status.assertEof();
+  proposal.assertEof();
+  return Object.freeze({ status: "pending", proposalIdHex, proposalNonceHex, termsHashHex, terms, originalSpec,
+    proposerPublicKeyHex: proposer, proposalTransactionHashHex, proposedAtMs: String(created),
+    proposalExpiresAtMs: String(expires), approvals: Object.freeze(approvals) });
+}

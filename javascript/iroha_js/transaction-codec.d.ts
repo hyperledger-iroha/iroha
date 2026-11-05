@@ -551,3 +551,30 @@ export function inspectInstitutionalCommitmentPreimagesV1(
   cancellationProposalIdHex: string | null;
   instructionsHashHex: string | null;
 }>;
+
+/** A structurally verified pending native original. Current registration,
+ * occurrence derivation, signing permission and finality require separate checks. */
+export interface InstitutionalRetainedPendingProposalV1 {
+  readonly status: "pending";
+  readonly proposalIdHex: string;
+  readonly proposalNonceHex: string;
+  readonly termsHashHex: string;
+  readonly terms: InstitutionalTermsArchiveViewV1;
+  readonly originalSpec: Readonly<{
+    signatories: ReadonlyArray<Readonly<{publicKeyHex: string; weight: number}>>;
+    quorum: number;
+    transactionTtlMs: string;
+  }>;
+  readonly proposerPublicKeyHex: string;
+  readonly proposalTransactionHashHex: string;
+  readonly proposedAtMs: string;
+  readonly proposalExpiresAtMs: string;
+  readonly approvals: readonly string[];
+}
+
+/** Read a canonical retained proposal and separately framed native terms.
+ * Use the returned original nonce/payer with inspectInstitutionalCommitmentPreimagesV1. */
+export function inspectInstitutionalRetainedPendingProposalV1(
+  nativeBytes: BrowserTransactionBytes,
+  constraints: Readonly<{networkId: NetworkId; termsNativeBytes: BrowserTransactionBytes; proposalIdHex: string; termsHashHex: string}>,
+): InstitutionalRetainedPendingProposalV1;

@@ -1,6 +1,7 @@
 export {
   BrowserTransactionCodecError,
   inspectInstitutionalTransactionOriginalV1,
+  inspectInstitutionalRetainedPendingProposalV1,
   inspectInstitutionalSignedOriginalV1,
   inspectInstitutionalCommitmentPreimagesV1,
   inspectInstitutionalCancellationWrapperV1,
