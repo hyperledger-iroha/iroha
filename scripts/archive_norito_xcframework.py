@@ -584,7 +584,8 @@ def _validate_native_binaries(
                 f"XCFramework native architecture mismatch for {identifier}: "
                 f"expected {expected['architectures']}, found {architectures}"
             )
-        raw_symbols = _run_native_tool(nm, ["-gUj", str(binary)], **tool_arguments)
+        # Rust's LLVM is newer than Xcode's: read the Mach-O symbol tables, not embedded bitcode.
+        raw_symbols = _run_native_tool(nm, ["--no-llvm-bc", "-gUj", str(binary)], **tool_arguments)
         symbols = {
             line.strip().removeprefix("_")
             for line in raw_symbols.splitlines()

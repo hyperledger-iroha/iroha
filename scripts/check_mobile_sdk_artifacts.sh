@@ -640,7 +640,7 @@ check_binary_symbols() {
     return
   fi
   if [[ "$nm_mode" == "apple" ]]; then
-    symbols="$(nm -gUj "$binary" 2>/dev/null || true)"
+    symbols="$(nm --no-llvm-bc -gUj "$binary" 2>/dev/null || true)"
   else
     symbols="$(nm -D --defined-only "$binary" 2>/dev/null | awk '{print $NF}' || true)"
   fi

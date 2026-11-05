@@ -1054,7 +1054,7 @@ else:
         )
         self.assertIn("run_source_authenticated_python", checker)
         self.assertIn("--verify-repository-provenance", checker)
-        self.assertIn('symbols="$(nm -gUj "$binary"', checker)
+        self.assertIn('symbols="$(nm --no-llvm-bc -gUj "$binary"', checker)
 
     def test_native_architecture_and_export_inventory_is_authenticated(self) -> None:
         owner = load_owner_module()
@@ -1082,7 +1082,7 @@ else:
                 return " ".join(
                     NativePolicy.EXPECTED_SLICES[identifier]["architectures"]
                 ) + "\n"
-            self.assertEqual(arguments[:-1], ["-gUj"])
+            self.assertEqual(arguments[:-1], ["--no-llvm-bc", "-gUj"])
             return (
                 "_connect_norito_bridge_abi_version\n"
                 "_connect_norito_domain_id_validate_v1\n_connect_norito_name_validate_v1\n"
@@ -1145,7 +1145,7 @@ else:
                     "_connect_norito_bridge_abi_version\n"
                     "_connect_norito_domain_id_validate_v1\n_connect_norito_name_validate_v1\n"
                 )
-            self.assertEqual(arguments[:-1], ["-gUj"])
+            self.assertEqual(arguments[:-1], ["--no-llvm-bc", "-gUj"])
             return "_connect_norito_bridge_abi_version\n"
 
         with (
