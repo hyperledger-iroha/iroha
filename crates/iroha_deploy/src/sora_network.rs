@@ -863,7 +863,47 @@ pub fn generate_network_with_chain<T: Write>(
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
 ) -> Result<()> {
-    generate_localnet_runtime(opts, writer, chain_id, configured_discriminant)
+    generate_localnet_runtime(
+        opts,
+        writer,
+        chain_id,
+        configured_discriminant,
+        ParticipantLanes::ChainDefault,
+    )
+}
+
+/// Participant-lane layout of a generated Sora network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticipantLanes {
+    /// The layout of the chain identity: Taira's participant lanes on the public Taira chain,
+    /// the profile's own lanes on every other chain.
+    #[default]
+    ChainDefault,
+    /// Taira's participant lanes (`dpn`, `is2`, `bpng`, `cbsi`, `is`) under another chain
+    /// identity, so a dedicated network keeps each participant's SNS-derived dataspace id and
+    /// lane index. Only the catalogs, routing, lane manifests and public validator lanes follow
+    /// Taira; the chain's identity, accounts and node profile stay its own.
+    Taira,
+}
+
+/// Generate a Sora network bundle with an explicit participant-lane layout.
+///
+/// # Errors
+/// As [`generate_network_with_chain`]; Taira's participant lanes also require the Nexus profile.
+pub fn generate_network_with_participant_lanes<T: Write>(
+    opts: &NetworkOptions,
+    writer: &mut BufWriter<T>,
+    chain_id: Option<&str>,
+    configured_discriminant: Option<u16>,
+    participant_lanes: ParticipantLanes,
+) -> Result<()> {
+    generate_localnet_runtime(
+        opts,
+        writer,
+        chain_id,
+        configured_discriminant,
+        participant_lanes,
+    )
 }
 
 fn generate_localnet_runtime<T: Write>(
@@ -871,6 +911,7 @@ fn generate_localnet_runtime<T: Write>(
     writer: &mut BufWriter<T>,
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
+    participant_lanes: ParticipantLanes,
 ) -> Result<()> {
     init_instruction_registry();
     let chain_id = resolve_network_chain_id(chain_id)?;
@@ -887,6 +928,13 @@ fn generate_localnet_runtime<T: Write>(
     }
     if taira {
         require_taira_private_output_outside_git(&opts.out_dir)?;
+    }
+    // Taira's lanes on the Taira chain, or on another chain that asks for them.
+    let taira_layout = taira || participant_lanes == ParticipantLanes::Taira;
+    if taira_layout && opts.sora_profile != SoraProfile::Nexus {
+        return Err(eyre!(
+            "Taira's participant lanes require the Nexus Sora profile"
+        ));
     }
     crate::shell::quote_path(&opts.out_dir)
         .wrap_err("validate requested localnet output path for shell handoff commands")?;
@@ -917,6 +965,7 @@ fn generate_localnet_runtime<T: Write>(
         &peers,
         chain_discriminant,
         taira,
+        taira_layout,
     )?;
     let client_identity = localnet_ephemeral_identity(seed_bytes, b"operator-root")?;
     let http_operator_identity = localnet_ephemeral_identity(seed_bytes, b"http-operator-root")?;
@@ -946,7 +995,9 @@ fn generate_localnet_runtime<T: Write>(
         &chain_id,
         localnet_staking_policy(&genesis_public_key, Some(sora_profile), taira)?,
     )?;
-    genesis = append_localnet_private_root_admission_policy(genesis, &chain_id)?;
+    if !taira_layout {
+        genesis = append_localnet_private_root_admission_policy(genesis, &chain_id)?;
+    }
     genesis = append_localnet_service_accounts(
         genesis,
         &[
@@ -997,6 +1048,7 @@ fn generate_localnet_runtime<T: Write>(
             client_account_id: &client_identity.account_id,
             onboarding_account_id: &onboarding_identity.account_id,
             taira,
+            taira_layout,
         },
     )?;
     genesis = append_private_dataspace_genesis_bootstrap_for_client(
@@ -1080,6 +1132,7 @@ fn generate_localnet_runtime<T: Write>(
             mcp_enabled: true,
             npos_bootstrap: true,
             taira,
+            taira_layout,
             operator_account: &operator_account_literal,
             operator_public_key: &http_operator_identity.public_key,
             onboarding_account: &onboarding_account_literal,
@@ -1183,6 +1236,7 @@ fn generate_localnet_runtime<T: Write>(
                     mcp_enabled: true,
                     npos_bootstrap: true,
                     taira,
+                    taira_layout,
                     operator_account: &operator_account_literal,
                     operator_public_key: &http_operator_identity.public_key,
                     onboarding_account: &onboarding_account_literal,
@@ -1516,9 +1570,10 @@ fn write_localnet_lane_manifests(
     peers: &[Peer],
     chain_discriminant: Option<u16>,
     taira: bool,
+    taira_layout: bool,
 ) -> Result<Option<PathBuf>> {
     // Every restricted lane is governed by exactly one Parliament manifest named by its alias.
-    let aliases = if taira {
+    let aliases = if taira_layout {
         assert_eq!(sora_profile, Some(SoraProfile::Nexus));
         TAIRA_PARTICIPANT_LANES
             .iter()
@@ -1965,6 +2020,8 @@ struct RenderPeerFeatures<'a> {
     mcp_enabled: bool,
     npos_bootstrap: bool,
     taira: bool,
+    /// Taira's participant lanes; true on Taira and on a network generated with its layout.
+    taira_layout: bool,
     operator_account: &'a str,
     operator_public_key: &'a iroha_crypto::PublicKey,
     onboarding_account: &'a str,
@@ -2071,6 +2128,7 @@ fn render_peer_config(
         mcp_enabled,
         npos_bootstrap,
         taira,
+        taira_layout,
         operator_account,
         operator_public_key,
         onboarding_account,
@@ -2270,7 +2328,7 @@ fn render_peer_config(
     insert_localnet_signed_nexus_settings(
         &mut nexus,
         sora_profile,
-        taira,
+        taira_layout,
         dataspace_fault_tolerance,
         lane_manifest_directory,
     );
@@ -3616,6 +3674,8 @@ pub(crate) struct LocalnetNposBootstrapContext<'a, V> {
     pub(crate) client_account_id: &'a AccountId,
     pub(crate) onboarding_account_id: &'a AccountId,
     pub(crate) taira: bool,
+    /// Taira's participant lanes, which add Taira's public validator lanes.
+    pub(crate) taira_layout: bool,
 }
 pub(crate) fn append_localnet_npos_bootstrap(
     genesis: RawGenesisTransaction,
@@ -3635,7 +3695,8 @@ pub(crate) fn append_localnet_npos_bootstrap(
     let universal_domain = DomainId::parse_fully_qualified(LOCALNET_UNIVERSAL_DOMAIN)?;
     let stake_asset_id = &policy.stake_asset_id;
     let fee_asset_id = localnet_xor_asset_definition_id();
-    let public_validator_lanes = localnet_public_validator_lanes(sora_profile, taira);
+    let public_validator_lanes =
+        localnet_public_validator_lanes(sora_profile, context.taira_layout);
     let lane_count = u64::try_from(public_validator_lanes.len())
         .expect("public validator lane count must fit in u64");
     let stake_mint_amount = stake_amount

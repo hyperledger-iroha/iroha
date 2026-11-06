@@ -491,6 +491,7 @@ fn compose_network_genesis(
                 client_account_id: operator_account_id,
                 onboarding_account_id: operator_account_id,
                 taira: false,
+                taira_layout: false,
             },
         )?;
     } else {

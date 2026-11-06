@@ -536,6 +536,7 @@ fn prepare_fresh(
                 mcp_enabled: false,
                 npos_bootstrap: false,
                 taira: false,
+                taira_layout: false,
                 operator_account: &owner_literal,
                 operator_public_key: &operator.public_key,
                 onboarding_account: &owner_literal,

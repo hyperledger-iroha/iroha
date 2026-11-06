@@ -1289,6 +1289,7 @@ fn localnet_genesis_for_opts_and_client(
             client_account_id,
             onboarding_account_id: client_account_id,
             taira: false,
+            taira_layout: false,
         },
     )
     .expect("append localnet NPoS bootstrap");

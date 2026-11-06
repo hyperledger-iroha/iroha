@@ -4,8 +4,8 @@ use crate::{Outcome, RunArgs};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use iroha_deploy::sora_network::{
-    DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, NetworkOptions, SoraProfile,
-    generate_network_with_chain, validate_beacon_launch,
+    DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, NetworkOptions, ParticipantLanes,
+    SoraProfile, generate_network_with_participant_lanes, validate_beacon_launch,
 };
 use std::{
     io::{BufWriter, Write},
@@ -144,6 +144,10 @@ pub struct Args {
     /// Leave unset to use the one-second default cadence.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
+    /// Use Taira's participant lanes (`dpn`, `is2`, `bpng`, `cbsi`, `is`) under this chain id,
+    /// keeping each participant's dataspace id and lane. Requires `--profile nexus`.
+    #[arg(long)]
+    taira_participant_lanes: bool,
 }
 impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
@@ -160,6 +164,7 @@ impl<T: Write> RunArgs<T> for Args {
             base_p2p_port,
             out_dir,
             block_cadence_ms,
+            taira_participant_lanes,
         } = self;
         // Own the CLI seed in a zeroizing guard before any fallible request
         // validation. Once validation succeeds, `NetworkOptions` takes over
@@ -177,7 +182,18 @@ impl<T: Write> RunArgs<T> for Args {
             out_dir,
             block_cadence_ms,
         };
-        generate_network_with_chain(&opts, writer, Some(&chain_id), chain_discriminant)
+        let participant_lanes = if taira_participant_lanes {
+            ParticipantLanes::Taira
+        } else {
+            ParticipantLanes::ChainDefault
+        };
+        generate_network_with_participant_lanes(
+            &opts,
+            writer,
+            Some(&chain_id),
+            chain_discriminant,
+            participant_lanes,
+        )
     }
 }
 

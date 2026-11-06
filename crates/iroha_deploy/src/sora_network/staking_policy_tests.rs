@@ -263,6 +263,7 @@ fn localnet_bootstrap_uses_original_custody_without_increasing_declared_stake() 
             client_account_id: &authority,
             onboarding_account_id: &authority,
             taira: false,
+            taira_layout: false,
         },
     )
     .unwrap();
