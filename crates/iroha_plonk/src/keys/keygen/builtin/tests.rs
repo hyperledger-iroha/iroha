@@ -356,6 +356,43 @@ fn profile_and_role_selection_are_closed_fresh_and_unambiguous() {
     );
 }
 
+#[test]
+fn distinct_complete_profiles_select_only_their_own_originals() {
+    // Synthetic strict fixtures test finite registry isolation, never an installed wallet.
+    const FIRST: &[u8] = b"complete synthetic strict graph A";
+    const SECOND: &[u8] = b"complete synthetic strict graph B";
+    let first = Fixture::<Ep>::new();
+    let second = Fixture::<Eq>::new();
+    let registry = Box::leak(
+        vec![
+            BuiltinProfileEntry {
+                profile: blob(SECOND),
+                contract: CONTRACT,
+                members: Box::leak(vec![second.entry()].into_boxed_slice()),
+            },
+            BuiltinProfileEntry {
+                profile: blob(FIRST),
+                contract: CONTRACT,
+                members: Box::leak(vec![first.entry()].into_boxed_slice()),
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    assert_eq!(FIRST.len(), SECOND.len());
+    let first_member = select_profile(registry, FIRST, &CONTRACT, true, None)
+        .unwrap()
+        .member(ROLE)
+        .unwrap();
+    let second_member = select_profile(registry, SECOND, &CONTRACT, true, None)
+        .unwrap()
+        .member(ROLE)
+        .unwrap();
+    assert!(first.admit(first_member).is_ok());
+    assert!(second.admit(second_member).is_ok());
+    assert!(first.admit(second_member).is_err());
+    assert!(second.admit(first_member).is_err());
+}
+
 fn mutations<C: PastaCurve>() {
     let f = Fixture::<C>::new();
     let member = profile(entries(vec![f.entry()])).member(ROLE).unwrap();
