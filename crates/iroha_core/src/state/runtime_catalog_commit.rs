@@ -58,31 +58,32 @@ impl StateBlock<'_> {
     fn validate_owned_runtime_catalog_overlay(&self) -> Result<(), LaneLifecycleError> {
         // Static execution inputs belong to the captured owner. A later physical
         // cache is neither a new policy authority nor this block's predecessor.
-        let captured_digest =
-            iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies(
-                &self.runtime_policy.nexus,
-                self.world.parameters.get_before_block().root_fees(),
+        let predecessor_parameters = self.world.parameters.get_before_block();
+        let captured_digest = compute_nexus_policy_digest_and_recipe_v1(
+            &self.runtime_policy.nexus,
+            predecessor_parameters,
+            self.runtime_policy
+                .compliance
+                .as_deref()
+                .map(LaneComplianceEngine::consensus_policy_digest),
+            Some(
                 self.runtime_policy
-                    .compliance
-                    .as_deref()
-                    .map(LaneComplianceEngine::consensus_policy_digest),
-                Some(
-                    self.runtime_policy
-                        .manifests
-                        .baseline_consensus_policy_digest(),
-                ),
-            )
-            .map_err(runtime_catalog_invalid)?;
-        let working_digest =
-            iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies(
-                &self.nexus,
-                self.world.parameters.get_before_block().root_fees(),
-                self.lane_compliance
-                    .as_deref()
-                    .map(LaneComplianceEngine::consensus_policy_digest),
-                Some(self.lane_manifests.baseline_consensus_policy_digest()),
-            )
-            .map_err(runtime_catalog_invalid)?;
+                    .manifests
+                    .baseline_consensus_policy_digest(),
+            ),
+        )
+        .map_err(runtime_catalog_invalid)?
+        .0;
+        let working_digest = compute_nexus_policy_digest_and_recipe_v1(
+            &self.nexus,
+            predecessor_parameters,
+            self.lane_compliance
+                .as_deref()
+                .map(LaneComplianceEngine::consensus_policy_digest),
+            Some(self.lane_manifests.baseline_consensus_policy_digest()),
+        )
+        .map_err(runtime_catalog_invalid)?
+        .0;
         if working_digest != captured_digest
             || compute_zk_consensus_policy_hash(&self.zk) != self.runtime_policy.zk_hash
         {
@@ -195,7 +196,8 @@ impl StateBlock<'_> {
             &pending.plan,
         )?;
         let mut expected = prepare_lane_lifecycle_update(
-            &prospective,(&incarnations, &lineage, &activation_heights),
+            &prospective,
+            (&incarnations, &lineage, &activation_heights),
             &self.network_id,
             self._curr_block.hash(),
             &pending.plan,

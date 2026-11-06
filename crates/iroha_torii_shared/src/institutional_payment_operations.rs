@@ -151,11 +151,11 @@ impl InstitutionalCancellationOriginalV1 {
         if norito::encode_canonical(&wrapper).map_err(|e| e.to_string())? != frame {
             return Err("cancellation original is not canonical native framing".into());
         }
-        let sole: InstructionBox = CancelInstitutionalPaymentV1 {
-            account_id: original.terms.account_id.clone(),
-            proposal_id: original.proposal_id,
-            terms_hash: original.terms_hash,
-        }
+        let sole: InstructionBox = CancelInstitutionalPaymentV1::new(
+            original.terms.account_id.clone(),
+            original.proposal_id,
+            original.terms_hash,
+        )
         .into();
         if wrapper.network_id != original.terms.network_id
             || wrapper.proposal_id != self.proposal_id
@@ -720,11 +720,11 @@ impl ReviewedInstitutionalOriginalV1 {
             now,
             nonce,
             fee,
-            ApproveInstitutionalPaymentV1 {
-                account_id: self.original.terms.account_id.clone(),
-                proposal_id: self.original.proposal_id,
-                terms_hash: self.original.terms_hash,
-            }
+            ApproveInstitutionalPaymentV1::new(
+                self.original.terms.account_id.clone(),
+                self.original.proposal_id,
+                self.original.terms_hash,
+            )
             .into(),
             self.original
                 .terms
@@ -734,11 +734,11 @@ impl ReviewedInstitutionalOriginalV1 {
         )
     }
     fn cancel_instruction(&self) -> InstructionBox {
-        CancelInstitutionalPaymentV1 {
-            account_id: self.original.terms.account_id.clone(),
-            proposal_id: self.original.proposal_id,
-            terms_hash: self.original.terms_hash,
-        }
+        CancelInstitutionalPaymentV1::new(
+            self.original.terms.account_id.clone(),
+            self.original.proposal_id,
+            self.original.terms_hash,
+        )
         .into()
     }
     /// Prepare a genuine payer multisig proposal containing exactly one cancellation.

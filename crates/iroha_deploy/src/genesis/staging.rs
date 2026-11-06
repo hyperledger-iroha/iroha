@@ -634,7 +634,8 @@ fn staged_genesis_with_projection_on_bounded_stack<T>(
         }
     })?;
     let nexus_amx_context_preimage =
-        iroha_core::sumeragi::staged_genesis_nexus_amx_context_preimage(&staged);
+        iroha_core::sumeragi::staged_genesis_nexus_amx_context_preimage(&staged)
+            .map_err(|error| eyre!("derive staged genesis AMX policy: {error}"))?;
     let nexus_amx_context_hash = Hash::new(&nexus_amx_context_preimage);
     let execution_policy_hash = iroha_core::sumeragi::staged_genesis_execution_policy_hash(&staged)
         .map_err(|error| eyre!("derive staged genesis execution policy: {error}"))?;

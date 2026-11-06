@@ -117,3 +117,104 @@ fn canonical_refusal_happens_before_initialization_and_preserves_original_decode
     drop(restore(&source, &pool).unwrap());
     collect(&pool);
 }
+
+#[test]
+fn explicit_source_restores_both_original_cuts_without_changing_snapshot_bytes() {
+    let original = fixture();
+    let pool = AllocationBudget::new(1 << 24);
+    let (native_source, owner) = crate::pre_adoption::fixture::owner(&pool);
+    let source_charge = pool.reserved_bytes();
+    let cell = restore_pre_adoption(&original, &pool, &native_source, &owner).unwrap();
+    assert_eq!(
+        json::to_json(&cell).unwrap(),
+        original,
+        "configured terms never enter canonical Parameters"
+    );
+    {
+        let current = cell.view();
+        assert!(current.get().belongs_to(&pool));
+        assert_eq!(current.sumeragi.max_clock_drift_ms, 7);
+        assert!(std::ptr::eq(
+            current.crypto_policy().unwrap(),
+            owner.crypto()
+        ));
+        let previous = cell.predecessor_view();
+        let previous = previous.get().as_ref().unwrap();
+        assert!(previous.belongs_to(&pool));
+        assert_eq!(
+            previous.sumeragi.max_clock_drift_ms,
+            Parameters::default().sumeragi.max_clock_drift_ms
+        );
+        assert!(std::ptr::eq(
+            previous.crypto_policy().unwrap(),
+            owner.crypto()
+        ));
+        assert!(std::ptr::eq(
+            previous.staking_policy().unwrap(),
+            owner.staking()
+        ));
+    }
+    let late = cell.view().get().clone();
+    drop(owner);
+    drop(cell);
+    for _ in 0..32 {
+        crossbeam_epoch::pin().flush();
+    }
+    assert!(pool.reserved_bytes() >= source_charge);
+    assert!(late.require_crypto_policy().is_ok());
+    drop(late);
+    collect(&pool);
+}
+
+#[test]
+fn explicit_source_scope_and_canonical_refusals_publish_no_cell() {
+    use crate::pipeline_gas_policy::ParameterRetentionError;
+    let original = fixture();
+    let pool = AllocationBudget::new(1 << 24);
+    let (native_source, owner) = crate::pre_adoption::fixture::owner(&pool);
+    let charge = pool.reserved_bytes();
+    let private_original = crate::sumeragi::epoch::tests::genesis_fixture_with_scope(
+        iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
+        1,
+        false,
+        iroha_data_model::block::consensus::SumeragiRootScope::Dataspace {
+            parent_network_id: native_source.network_id(),
+            dataspace_id: iroha_model_base::topology::DataSpaceId::new(17),
+        },
+    );
+    let private_source =
+        iroha_data_model::sumeragi_finality::authenticated_genesis(&private_original).unwrap();
+    assert!(matches!(
+        restore_pre_adoption("not JSON", &pool, &private_source, &owner),
+        Err(ParameterCellRestoreError::Ingress(
+            ParameterIngressAttemptError::Original(ParameterIngressError::Retention(
+                ParameterRetentionError::ForeignPreAdoptionScope
+            ))
+        ))
+    ));
+    assert_eq!(
+        pool.reserved_bytes(),
+        charge,
+        "foreign scope refuses before controls or parsing"
+    );
+    let other = AllocationBudget::new(1 << 24);
+    assert!(matches!(
+        restore_pre_adoption(&original, &other, &native_source, &owner),
+        Err(ParameterCellRestoreError::Ingress(
+            ParameterIngressAttemptError::Original(ParameterIngressError::Retention(
+                ParameterRetentionError::ForeignPool
+            ))
+        ))
+    ));
+    assert_eq!(other.reserved_bytes(), 0);
+    assert!(restore_pre_adoption(&format!(" {original}"), &pool, &native_source, &owner).is_err());
+    assert_eq!(pool.reserved_bytes(), charge);
+    let ordinary = restore(&original, &pool).unwrap();
+    assert!(
+        ordinary.view().require_crypto_policy().is_err(),
+        "selected neighbor cannot affect ordinary restore"
+    );
+    drop(ordinary);
+    drop(owner);
+    collect(&pool);
+}

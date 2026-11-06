@@ -353,7 +353,7 @@ impl FinalizedPublicationSurface {
                 &block.pipeline,
                 &block.oracle,
                 &block.nexus,
-                block.world.parameters.get_before_block().root_fees(),
+                block.world.parameters.get_before_block(),
                 &block.lane_manifests,
                 block.lane_compliance.as_deref(),
                 &block.fraud_monitoring,

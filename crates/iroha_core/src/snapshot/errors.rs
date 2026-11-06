@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Terminal failure of the explicitly selected historical snapshot route.
+///
+/// The original typed failure remains intact. This distinct result is intentionally not an
+/// ordinary recoverable snapshot failure: callers must retain it and refuse empty State or
+/// genesis replay after the selected Strict generations are exhausted.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "selected pre-adoption snapshot restore failed; empty-State fallback is unavailable: {original}"
+)]
+pub struct PreAdoptionSnapshotReadError {
+    #[source]
+    pub(super) original: TryReadError,
+}
+impl PreAdoptionSnapshotReadError {
+    /// Borrow the actual failure for diagnosis or a later exact-source snapshot retry.
+    /// This observation supplies no empty-State, genesis-replay or checkpoint authority.
+    #[must_use]
+    pub const fn original(&self) -> &TryReadError {
+        &self.original
+    }
+}
+
 /// Error variants for snapshot reading
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 #[ignore_extra_doc_attributes]
@@ -118,6 +140,8 @@ pub enum TryReadError {
     },
     /// A committed snapshot requires original signed-genesis and certified-history execution on fresh State
     NativeExecutionReplayRequired,
+    /// Selected pre-adoption source requires a committed Strict snapshot with original history
+    PreAdoptionRequiresCommittedHistory,
     /// Snapshot at height `{snapshot_height}` has no certified successor block in Kura to authenticate its World
     SuccessorRequired {
         /// Height of the snapshot tip.
@@ -195,6 +219,9 @@ impl From<crate::state::deserialize::StateRestoreError> for TryReadError {
             crate::state::deserialize::StateRestoreError::NativeExecutionReplayRequired => {
                 Self::NativeExecutionReplayRequired
             }
+            crate::state::deserialize::StateRestoreError::PreAdoptionRequiresCommittedHistory => {
+                Self::PreAdoptionRequiresCommittedHistory
+            }
             crate::state::deserialize::StateRestoreError::Serialization(error) => {
                 Self::Serialization(error)
             }
@@ -261,8 +288,22 @@ impl TryReadError {
             | Self::StateNativeAmx(_)
             | Self::ChainIdMismatch { .. }
             | Self::NetworkIdMismatch { .. }
+            | Self::PreAdoptionRequiresCommittedHistory
             | Self::ZkConfigInstall(_)
             | Self::MismatchedHeight { .. } => true,
+            Self::StateParameterCell(_) => true,
+            Self::StateParameterDecode(original) => original.local_refusal().is_some(),
+            Self::StateParameterIngress(original) => parameter_ingress_halts_restore(original),
+            Self::StateWorldInitialization(original) => match original {
+                crate::state::WorldConstructionError::Parameters(original) => {
+                    parameter_ingress_halts_restore(original)
+                }
+                crate::state::WorldConstructionError::ParameterCell(_)
+                | crate::state::WorldConstructionError::Storage(_) => true,
+                crate::state::WorldConstructionError::Initialization(original) => {
+                    matches!(original, crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+                }
+            },
             // Nested resource refusals halt; completed rejections of the data do not.
             Self::StateEvidence(error) => matches!(
                 error,
@@ -280,6 +321,55 @@ impl TryReadError {
         }
     }
 }
+// Classification borrows the exact cause. A naked protocol-resource error without an
+// observed local decoder owner is never reclassified as local by its numeric limit.
+fn parameter_ingress_halts_restore(
+    original: &crate::pipeline_gas_policy::ParameterIngressError,
+) -> bool {
+    use crate::pipeline_gas_policy::{
+        ParameterIngressError as Ingress, ParameterRetentionError as Retention,
+    };
+    use iroha_data_model::parameter::CustomParametersAdmissionError as Custom;
+    match original {
+        Ingress::Allocation(_) => true,
+        Ingress::Retention(original) => match original {
+            Retention::Admission(_)
+            | Retention::Buffer(_)
+            | Retention::Shared(_)
+            | Retention::Numeric(_)
+            | Retention::ForeignPool
+            | Retention::ForeignPreAdoptionScope
+            | Retention::StalePredecessor
+            | Retention::PlanMismatch => true,
+            Retention::Custom(original) => match original {
+                Custom::Admission(_) | Custom::Buffer(_) => true,
+                Custom::Json(original) => json_retention_halts_restore(original),
+                Custom::Codec(_) | Custom::RetainedMutation | Custom::KeyValueMismatch => false,
+            },
+            Retention::Codec(_) | Retention::MissingInitializedPolicy => false,
+        },
+        Ingress::Json(original) => json_retention_halts_restore(original),
+        Ingress::Codec(_)
+        | Ingress::ExecutorParameterIdentity
+        | Ingress::Handshake(_)
+        | Ingress::NposZeroField(_)
+        | Ingress::Pipeline(_)
+        | Ingress::Fraud(_)
+        | Ingress::Zk(_)
+        | Ingress::Staking(_) => false,
+    }
+}
+fn json_retention_halts_restore(original: &iroha_primitives::json::JsonRetentionError) -> bool {
+    use iroha_primitives::json::JsonRetentionError;
+    match original {
+        JsonRetentionError::Admission(_)
+        | JsonRetentionError::Shared(_)
+        | JsonRetentionError::Text(_)
+        | JsonRetentionError::Scratch(_) => true,
+        JsonRetentionError::Decode(_) => false,
+    }
+}
+
 /// Error variants for snapshot writing
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 pub(super) enum TryWriteError {
@@ -511,6 +601,7 @@ mod parameter_restore_tests {
                 CellInitializationError::Admission(refusal()),
             ),
         ));
+        assert!(cell.halts_restore());
         let TryReadError::StateParameterCell(CellInitializationError::Admission(original)) = cell
         else {
             panic!("parameter Cell refusal must retain its typed cause");
@@ -521,6 +612,7 @@ mod parameter_restore_tests {
                 ParameterIngressError::Allocation(ChargedBufferError::Admission(refusal())),
             )),
         ));
+        assert!(ingress.halts_restore());
         let TryReadError::StateParameterIngress(ParameterIngressError::Allocation(
             ChargedBufferError::Admission(original),
         )) = ingress
@@ -531,6 +623,7 @@ mod parameter_restore_tests {
         let world = TryReadError::from(StateRestoreError::WorldInitialization(
             WorldConstructionError::ParameterCell(CellInitializationError::Admission(refusal())),
         ));
+        assert!(world.halts_restore());
         let TryReadError::StateWorldInitialization(WorldConstructionError::ParameterCell(
             CellInitializationError::Admission(original),
         )) = world
@@ -552,6 +645,10 @@ mod parameter_restore_tests {
         let error = TryReadError::from(StateRestoreError::Parameters(
             ParameterCellRestoreError::Ingress(original),
         ));
+        assert!(
+            !error.halts_restore(),
+            "completed semantic decoder rejection stays retryable"
+        );
         assert!(matches!(error, TryReadError::StateParameterDecode(_)));
     }
 }

@@ -62,6 +62,21 @@ impl NexusStaticAuthorityV1 {
     }
 }
 
+/// The unfinished complete-State V1 definition encodes only the ordinary policy layout.
+/// A historical selection needs a genuinely governed definition rather than new bytes under
+/// this immutable identity. Check the actual retained owner, never a node-local mode flag.
+pub(super) fn require_ordinary_definition(
+    parameters: &crate::pipeline_gas_policy::StateParameters,
+) -> Result<(), norito::Error> {
+    if parameters.pre_adoption_owner().is_some() {
+        return Err(norito::Error::Message(
+            "complete-State SORA Nexus V1 definition does not authorize pre-adoption policy bytes"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Capture the actual effective Nexus authority from one stable State generation.
 ///
 /// The State view validates canonical runtime ownership against the protected
@@ -91,6 +106,7 @@ pub(super) fn canonical_preimage_once(
         if view.lane_manifests.baseline_consensus_policy_digest() != manifest_digest {
             return Ok(None);
         }
+        require_ordinary_definition(view.world.parameters()).map_err(|error| error.to_string())?;
         let authority = NexusStaticAuthorityV1::from_actual(
             &view.nexus,
             view.world.parameters().root_fees(),
@@ -102,6 +118,8 @@ pub(super) fn canonical_preimage_once(
             .map_err(|error| format!("effective Nexus policy cannot be encoded: {error}"))?;
         drop(view);
         let current = state.try_view_once()?;
+        require_ordinary_definition(current.world.parameters())
+            .map_err(|error| error.to_string())?;
         let current_authority = NexusStaticAuthorityV1::from_actual(
             &current.nexus,
             current.world.parameters().root_fees(),
@@ -767,6 +785,37 @@ mod tests {
             error
                 .to_string()
                 .contains("effective Nexus policy is invalid"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn selected_pre_adoption_owner_cannot_relabel_the_ordinary_complete_state_definition() {
+        use crate::pipeline_gas_policy::RetainedStateParameters;
+        let mut state = materialized_state();
+        let pool = state.ivm_execution_budget();
+        let (native, owner) = crate::pre_adoption::fixture::owner(&pool);
+        let canonical = norito::json::to_json(state.world.parameters.view().get()).unwrap();
+        let mut parser = norito::json::Parser::new(&canonical);
+        parser.preflight_document().unwrap();
+        let selected = RetainedStateParameters::try_decode_json_pre_adoption(
+            &mut parser,
+            &pool,
+            &native,
+            &owner,
+        )
+        .unwrap();
+        parser.finish_document().unwrap();
+        assert!(require_ordinary_definition(&selected).is_err());
+        state.world.parameters =
+            mv::cell::CellInitialization::<RetainedStateParameters>::try_reserve(&pool)
+                .unwrap()
+                .initialize(selected, None);
+        let error = canonical_preimage_once(&state).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not authorize pre-adoption"),
             "{error}"
         );
     }

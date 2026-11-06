@@ -1990,6 +1990,7 @@ Root {
         default_hash: "blake2b-256",
         sm2_distid_default: "1234567812345678",
     },
+    pre_adoption_genesis: None,
     settlement: Settlement {
         router: Router {
             twap_window: 60s,

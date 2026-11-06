@@ -1005,3 +1005,176 @@ fn snapshot_streaming_boundaries_preserve_digest_original_charge_and_rewind() {
         );
     }
 }
+
+#[tokio::test]
+async fn parameter_local_refusal_opens_no_older_snapshot_generation() {
+    use crate::pipeline_gas_policy::ParameterIngressError;
+    let root = tempdir().unwrap();
+    let mut chain = native_snapshot_chain();
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let key = checked_random_snapshot_keypair();
+    try_write_snapshot(chain.state(), root.path(), &key, TEST_CHUNK_SIZE).unwrap();
+    chain.commit(Vec::new());
+    try_write_snapshot(chain.state(), root.path(), &key, TEST_CHUNK_SIZE).unwrap();
+    chain.commit(Vec::new());
+    let pointer = std::fs::read(root.path().join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
+    let refused_pool = AllocationBudget::new(1);
+    let occupied = refused_pool.try_reserve_bytes(1).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let before = SNAPSHOT_DEEP_VALIDATION_PASSES.with(std::cell::Cell::get);
+    let result = strict_snapshot_read_for_custody_test(
+        root.path(),
+        chain.state(),
+        chain.kura(),
+        &key,
+        &snapshot_read_budget_for_testing(),
+        &|_| {
+            calls.set(calls.get() + 1);
+            Err(TryReadError::StateParameterIngress(
+                ParameterIngressError::Allocation(iroha_allocation::ChargedBufferError::Admission(
+                    refused_pool.try_reserve_bytes(1).unwrap_err(),
+                )),
+            ))
+        },
+    );
+    let error = result.err().expect("actual original-pool refusal");
+    assert!(matches!(
+        error,
+        TryReadError::StateParameterIngress(ParameterIngressError::Allocation(_))
+    ));
+    assert!(error.halts_restore());
+    assert_eq!(calls.get(), 1, "no older State was initialized");
+    assert_eq!(
+        SNAPSHOT_DEEP_VALIDATION_PASSES.with(std::cell::Cell::get) - before,
+        1,
+        "no older snapshot payload was opened for deep validation"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap(),
+        pointer
+    );
+    assert_eq!(refused_pool.reserved_bytes(), 1);
+    drop(occupied);
+    assert_eq!(refused_pool.reserved_bytes(), 0);
+}
+
+#[tokio::test]
+async fn semantic_parameter_rejection_still_restores_authentic_older_generation() {
+    use crate::pipeline_gas_policy::ParameterIngressError;
+    let root = tempdir().unwrap();
+    let mut chain = native_snapshot_chain();
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let older_height = chain.state().committed_height();
+    let older_tip = chain.state().latest_block_hash_fast();
+    let key = checked_random_snapshot_keypair();
+    try_write_snapshot(chain.state(), root.path(), &key, TEST_CHUNK_SIZE).unwrap();
+    chain.commit(Vec::new());
+    try_write_snapshot(chain.state(), root.path(), &key, TEST_CHUNK_SIZE).unwrap();
+    chain.commit(Vec::new());
+    let calls = std::cell::Cell::new(0);
+    let before = SNAPSHOT_DEEP_VALIDATION_PASSES.with(std::cell::Cell::get);
+    let restored = strict_snapshot_read_for_custody_test(
+        root.path(),
+        chain.state(),
+        chain.kura(),
+        &key,
+        &snapshot_read_budget_for_testing(),
+        &|_| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(TryReadError::StateParameterIngress(
+                    ParameterIngressError::ExecutorParameterIdentity,
+                ))
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .expect("completed semantic refusal permits the genuine older signed generation");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        SNAPSHOT_DEEP_VALIDATION_PASSES.with(std::cell::Cell::get) - before,
+        2
+    );
+    assert_eq!(restored.committed_height(), older_height);
+    assert_eq!(restored.latest_block_hash_fast(), older_tip);
+}
+
+#[test]
+fn selected_snapshot_entry_keeps_terminal_error_and_never_opens_empty_state() {
+    use crate::pipeline_gas_policy::{ParameterIngressError, ParameterRetentionError};
+    let root = tempdir().unwrap();
+    let missing = root.path().join("no-snapshot");
+    let pool = AllocationBudget::new(1 << 24);
+    let foreign = AllocationBudget::new(0);
+    let (native, owner) = crate::pre_adoption::fixture::owner(&pool);
+    let context = crate::pre_adoption::fixture::context(&native, &owner);
+    let nexus = iroha_config::parameters::actual::Nexus::default();
+    let manifests =
+        Arc::new(crate::governance::manifest::LaneManifestRegistry::from_statuses(BTreeMap::new()));
+    let key = checked_random_snapshot_keypair();
+    let query_calls = std::cell::Cell::new(0);
+    for (budget, kura, kind) in [
+        (&pool, Kura::blank_kura_for_testing(), 0),
+        (&foreign, Kura::blank_kura_for_testing(), 1),
+        (
+            &pool,
+            Kura::blank_kura_for_testing_in_emergency_fast_mode(),
+            2,
+        ),
+    ] {
+        let failure = try_read_snapshot_with_pre_adoption_source(
+            budget,
+            &context,
+            &missing,
+            &kura,
+            &manifests,
+            &nexus,
+            || {
+                query_calls.set(query_calls.get() + 1);
+                LiveQueryStore::start_test()
+            },
+            BlockCount(0),
+            TEST_CHUNK_SIZE,
+            defaults::snapshot::MAX_PAYLOAD_BYTES,
+            SnapshotResourcePolicy::default(),
+            key.public_key(),
+            &"selected-structural-source".parse().unwrap(),
+            &native.network_id(),
+            &crate::state::default_zk_config(),
+            #[cfg(feature = "telemetry")]
+            <_>::default(),
+            &AllocationBudget::new(0),
+        )
+        .err()
+        .expect("the selected route returns a distinct terminal failure");
+        match kind {
+            0 => assert!(matches!(failure.original(), TryReadError::NotFound)),
+            1 => assert!(matches!(
+                failure.original(),
+                TryReadError::StateParameterIngress(ParameterIngressError::Retention(
+                    ParameterRetentionError::ForeignPool
+                ))
+            )),
+            _ => assert!(matches!(
+                failure.original(),
+                TryReadError::PreAdoptionRequiresCommittedHistory
+            )),
+        }
+        assert!(
+            std::error::Error::source(&failure)
+                .unwrap()
+                .is::<TryReadError>(),
+            "the terminal selected error owns the exact original typed cause"
+        );
+    }
+    assert_eq!(
+        query_calls.get(),
+        0,
+        "no fallback State or query service is constructed"
+    );
+    assert_eq!(foreign.reserved_bytes(), 0);
+    assert!(!missing.exists());
+}

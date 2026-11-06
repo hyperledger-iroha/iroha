@@ -49,14 +49,34 @@ fn key_buffer(length: usize, pool: &AllocationBudget) -> Result<KeyBuffer, Param
 fn restore_inner<const CANONICAL: bool>(
     source: &str,
     pool: &AllocationBudget,
+    pre_adoption: Option<(
+        &iroha_data_model::sumeragi_finality::AuthenticatedGenesis,
+        &crate::pre_adoption::AdmittedPreAdoptionParametersV1,
+    )>,
 ) -> Result<Cell<RetainedStateParameters, AllocationCharge>, ParameterCellRestoreError> {
+    // No control or canonical graph is reserved for a foreign State/network/pool.
+    if let Some((state_source, owner)) = pre_adoption {
+        owner.require_scope(state_source, pool).map_err(|error| {
+            ParameterCellRestoreError::Ingress(ParameterIngressAttemptError::Original(error.into()))
+        })?;
+    }
     let controls = CellInitialization::<RetainedStateParameters>::try_reserve(pool)?;
     let (current, undo) = ParameterIngressAttemptError::observe(|| {
         let mut parser = json::Parser::new(source);
         parser.preflight_document()?;
         let (current, undo) = mv::json::parse_cell_values_with(
             &mut parser,
-            |parser| RetainedStateParameters::try_decode_json(parser, pool),
+            |parser| match pre_adoption {
+                Some((state_source, owner)) => {
+                    RetainedStateParameters::try_decode_json_pre_adoption(
+                        parser,
+                        pool,
+                        state_source,
+                        owner,
+                    )
+                }
+                None => RetainedStateParameters::try_decode_json(parser, pool),
+            },
             |length| key_buffer(length, pool),
         )?;
         parser.finish_document()?;
@@ -89,15 +109,30 @@ pub(super) fn restore(
     source: &str,
     pool: &AllocationBudget,
 ) -> Result<Cell<RetainedStateParameters, AllocationCharge>, ParameterCellRestoreError> {
-    restore_inner::<true>(source, pool)
+    restore_inner::<true>(source, pool, None)
 }
+/// Restore the exact current and optional undo cuts with one explicit selected source owner.
+/// Both versions share its immutable funded backing; neither canonical Parameters encoding nor
+/// the source byte comparison gains a fabricated policy slot. Ordinary restore stays strict.
+///
+/// The explicit whole-State snapshot context supplies the Native source and charged owner;
+/// no ambient, process-global or decoded snapshot label selects this path.
+pub(super) fn restore_pre_adoption(
+    source: &str,
+    pool: &AllocationBudget,
+    state_source: &iroha_data_model::sumeragi_finality::AuthenticatedGenesis,
+    owner: &crate::pre_adoption::AdmittedPreAdoptionParametersV1,
+) -> Result<Cell<RetainedStateParameters, AllocationCharge>, ParameterCellRestoreError> {
+    restore_inner::<true>(source, pool, Some((state_source, owner)))
+}
+
 /// Test-owned DOM fixtures have intentionally discarded original field order.
 #[cfg(test)]
 pub(super) fn restore_authored_fixture(
     source: &str,
     pool: &AllocationBudget,
 ) -> Result<Cell<RetainedStateParameters, AllocationCharge>, ParameterCellRestoreError> {
-    restore_inner::<false>(source, pool)
+    restore_inner::<false>(source, pool, None)
 }
 
 struct Comparison<'a> {

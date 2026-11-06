@@ -416,7 +416,8 @@ pub fn execute_fixture_genesis(
             )
         }
     };
-    let nexus_context = iroha_core::sumeragi::staged_genesis_nexus_amx_context_preimage(&staged);
+    let nexus_context = iroha_core::sumeragi::staged_genesis_nexus_amx_context_preimage(&staged)
+        .expect("validated fixture retains original AMX policy");
     let nexus_hash = Hash::new(&nexus_context);
     let execution_hash =
         iroha_core::sumeragi::staged_genesis_execution_policy_hash(&staged).unwrap();

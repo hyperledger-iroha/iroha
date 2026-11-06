@@ -111,11 +111,8 @@ impl VerifiedInstitutionalPaymentQuoteV1 {
             &proposal_nonce,
         )
         .map_err(|error| error.to_string())?;
-        let instruction: InstructionBox = ProposeInstitutionalPaymentV1 {
-            proposal_nonce,
-            terms: self.terms().clone(),
-        }
-        .into();
+        let instruction: InstructionBox =
+            ProposeInstitutionalPaymentV1::new(proposal_nonce, self.terms().clone()).into();
         let mut builder = TransactionBuilder::new(self.terms().network_id, maker, fee_payment)
             .with_instructions([instruction]);
         builder.set_creation_time(Duration::from_millis(creation_time_ms));

@@ -68,6 +68,11 @@ use std::{
 mod actual_soranet_handshake_debug;
 mod amx_relay;
 pub use amx_relay::{AmxRelay, AmxRelayRoute};
+mod legacy_genesis;
+pub use legacy_genesis::{
+    LegacyGenesisCryptoRefV1, LegacyGenesisCryptoV1, LegacyGenesisRefV1, LegacyGenesisStakingRefV1,
+    LegacyGenesisStakingV1, LegacyGenesisV1,
+};
 mod kagemusha_enrollment;
 pub use kagemusha_enrollment::{
     KagemushaEnrollmentIssuer, KagemushaEnrollmentProvider, KagemushaEnrollmentWorker,
@@ -184,6 +189,10 @@ pub struct Root<G = Genesis> {
     pub confidential: Confidential,
     /// Cryptography feature toggles and defaults.
     pub crypto: Crypto,
+    /// Staged historical source DATA, held only by the configuration reader.
+    /// It is deliberately outside Nexus so State/catalog clones cannot retain it uncharged.
+    /// A qualified original State pool must copy/admit exact recipe backing before use.
+    pub pre_adoption_genesis: Option<LegacyGenesisV1>,
     /// Settlement conversion-routing configuration.
     pub settlement: Settlement,
     /// Streaming configuration (control-plane key material).
@@ -1035,6 +1044,7 @@ impl<G> Root<G> {
             concurrency,
             confidential,
             crypto,
+            pre_adoption_genesis,
             settlement,
             streaming,
             sccp,
@@ -1078,6 +1088,7 @@ impl<G> Root<G> {
             concurrency,
             confidential,
             crypto,
+            pre_adoption_genesis,
             settlement,
             streaming,
             sccp,
@@ -3538,6 +3549,15 @@ pub enum NexusConsensusPolicyDigestError {
     /// Compliance enforcement was enabled without binding the loaded policy set.
     #[error("Nexus compliance is enabled but no loaded policy-set digest was supplied")]
     MissingCompliancePolicyDigest,
+    /// A selected historical recipe could not borrow its exact charged original backing.
+    #[error("selected pre-adoption policy recipe has inconsistent retained original backing")]
+    PreAdoptionRecipeInvariant,
+    /// A selected historical monetary recipe has no exact initialized original fee policy.
+    #[error("selected pre-adoption policy recipe requires its exact original root fee policy")]
+    MissingPreAdoptionRootFees,
+    /// A validated staged genesis no longer retains its mandatory authored fee original.
+    #[error("validated staged genesis requires its mandatory original root fee policy")]
+    MissingGenesisRootFees,
 }
 #[derive(Encode)]
 struct NexusConsensusPolicyPreimageV1<'a> {
@@ -3852,6 +3872,47 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
     compliance_policy_digest: Option<[u8; 32]>,
     lane_manifest_policy_digest: Option<[u8; 32]>,
 ) -> core::result::Result<Vec<u8>, NexusConsensusPolicyDigestError> {
+    nexus_consensus_policy_preimage_inner(
+        nexus,
+        original_fees,
+        compliance_policy_digest,
+        lane_manifest_policy_digest,
+        None,
+    )
+}
+
+/// Reproduce the original pre-adoption SORA Nexus policy layout from explicit public terms.
+/// This function computes DATA only; it authenticates no genesis and selects no State owner.
+/// Unlike the ordinary entry point, fees must be explicitly present.
+///
+/// # Errors
+/// Preserves ordinary floating-point and authenticated policy-set validation failures.
+pub fn pre_adoption_nexus_consensus_policy_preimage_v1(
+    nexus: &Nexus,
+    original_fees: &iroha_data_model::block::consensus::RootFeePolicy,
+    compliance_policy_digest: Option<[u8; 32]>,
+    lane_manifest_policy_digest: Option<[u8; 32]>,
+    profile: LegacyGenesisRefV1<'_>,
+) -> core::result::Result<Vec<u8>, NexusConsensusPolicyDigestError> {
+    nexus_consensus_policy_preimage_inner(
+        nexus,
+        Some(original_fees),
+        compliance_policy_digest,
+        lane_manifest_policy_digest,
+        Some((profile, original_fees)),
+    )
+}
+
+fn nexus_consensus_policy_preimage_inner(
+    nexus: &Nexus,
+    original_fees: Option<&iroha_data_model::block::consensus::RootFeePolicy>,
+    compliance_policy_digest: Option<[u8; 32]>,
+    lane_manifest_policy_digest: Option<[u8; 32]>,
+    pre_adoption: Option<(
+        LegacyGenesisRefV1<'_>,
+        &iroha_data_model::block::consensus::RootFeePolicy,
+    )>,
+) -> core::result::Result<Vec<u8>, NexusConsensusPolicyDigestError> {
     const CONFIGURED_LANE_CATALOG_DOMAIN: &[u8] = b"iroha:nexus:configured-lane-catalog:v1\0";
     const VERSION: u8 = 1;
     let _canonical_flags =
@@ -4015,6 +4076,11 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
             )?,
         },
     };
+    if let Some((profile, fees)) = pre_adoption {
+        return Ok(legacy_genesis::nexus_policy_preimage(
+            preimage, profile, fees,
+        ));
+    }
     Ok(preimage.encode())
 }
 #[derive(Encode)]
@@ -4100,6 +4166,59 @@ pub fn execution_policy_digest_v1(
     settlement: &Settlement,
     nexus_policy_digest: [u8; 32],
     zk_policy_digest: [u8; 32],
+) -> [u8; 32] {
+    execution_policy_digest_inner(
+        pipeline,
+        oracle,
+        fraud_monitoring,
+        governance,
+        content,
+        settlement,
+        nexus_policy_digest,
+        zk_policy_digest,
+        None,
+    )
+}
+
+/// Reproduce the original pre-adoption execution recipe from explicit configured crypto terms.
+/// It computes DATA only and supplies no original-genesis or State authority.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn pre_adoption_execution_policy_digest_v1(
+    pipeline: &Pipeline,
+    oracle: &Oracle,
+    fraud_monitoring: &FraudMonitoring,
+    governance: &Governance,
+    content: &Content,
+    settlement: &Settlement,
+    nexus_policy_digest: [u8; 32],
+    zk_policy_digest: [u8; 32],
+    profile: LegacyGenesisRefV1<'_>,
+) -> [u8; 32] {
+    execution_policy_digest_inner(
+        pipeline,
+        oracle,
+        fraud_monitoring,
+        governance,
+        content,
+        settlement,
+        nexus_policy_digest,
+        zk_policy_digest,
+        Some(profile.crypto),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn execution_policy_digest_inner(
+    pipeline: &Pipeline,
+    oracle: &Oracle,
+    fraud_monitoring: &FraudMonitoring,
+    governance: &Governance,
+    content: &Content,
+    settlement: &Settlement,
+    nexus_policy_digest: [u8; 32],
+    zk_policy_digest: [u8; 32],
+    legacy_crypto: Option<LegacyGenesisCryptoRefV1<'_>>,
 ) -> [u8; 32] {
     const DOMAIN: &[u8] = b"iroha:execution-policy:v1\0";
     const VERSION: u16 = 1;
@@ -4192,6 +4311,9 @@ pub fn execution_policy_digest_v1(
         &pipeline.amx_per_memory_access_ns,
     );
     policy.push("pipeline.amx_per_syscall_ns", &pipeline.amx_per_syscall_ns);
+    if let Some(crypto) = legacy_crypto {
+        legacy_genesis::push_execution_crypto(&mut policy, crypto);
+    }
     // Ordinary crypto admission belongs exclusively to committed Parameters.
     // Local generation defaults and implementation selection carry no execution authority.
     // Oracle state transitions, economics, governance, and binding admission.
@@ -5543,6 +5665,48 @@ pub fn sumeragi_nexus_amx_context_preimage(
     active_validators: &[GenesisActiveNexusLaneRecord],
     retained_lane_lineage: &[SumeragiLaneLifecycleEntry],
 ) -> Vec<u8> {
+    sumeragi_nexus_amx_context_preimage_inner(
+        nexus,
+        original_fees,
+        pipeline,
+        active_validators,
+        retained_lane_lineage,
+        None,
+    )
+}
+
+/// Reproduce the original pre-adoption SORA Nexus/AMX recipe from explicit public terms.
+/// No fallback is selected from an ordinary Nexus configuration or missing parameter.
+#[must_use]
+pub fn pre_adoption_sumeragi_nexus_amx_context_preimage_v1(
+    nexus: &Nexus,
+    original_fees: &iroha_data_model::block::consensus::RootFeePolicy,
+    pipeline: &Pipeline,
+    active_validators: &[GenesisActiveNexusLaneRecord],
+    retained_lane_lineage: &[SumeragiLaneLifecycleEntry],
+    profile: LegacyGenesisRefV1<'_>,
+) -> Vec<u8> {
+    sumeragi_nexus_amx_context_preimage_inner(
+        nexus,
+        Some(original_fees),
+        pipeline,
+        active_validators,
+        retained_lane_lineage,
+        Some((profile, original_fees)),
+    )
+}
+
+fn sumeragi_nexus_amx_context_preimage_inner(
+    nexus: &Nexus,
+    original_fees: Option<&iroha_data_model::block::consensus::RootFeePolicy>,
+    pipeline: &Pipeline,
+    active_validators: &[GenesisActiveNexusLaneRecord],
+    retained_lane_lineage: &[SumeragiLaneLifecycleEntry],
+    pre_adoption: Option<(
+        LegacyGenesisRefV1<'_>,
+        &iroha_data_model::block::consensus::RootFeePolicy,
+    )>,
+) -> Vec<u8> {
     use iroha_data_model::nexus::{NexusAmxContextWriterV1, tag};
     let _canonical_flags =
         norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
@@ -5612,16 +5776,20 @@ pub fn sumeragi_nexus_amx_context_preimage(
         tag::STAKING_RESTRICTED_VALIDATOR_MODE,
         &restricted_validator_mode,
     );
-    preimage.field(
-        tag::STAKING_MAX_VALIDATORS,
-        &nexus.staking.max_validators.get(),
-    );
-    // The exact caller-owned original policy is encoded once as a typed option.
-    // No node-local fee defaults, account rendering or monetary mirror is consulted.
-    preimage.field(
-        tag::ROOT_FEE_POLICY,
-        &original_fees.map(norito::core::PayloadRef),
-    );
+    if let Some((profile, fees)) = pre_adoption {
+        legacy_genesis::write_amx_staking_and_fees(&mut preimage, nexus, profile, fees);
+    } else {
+        preimage.field(
+            tag::STAKING_MAX_VALIDATORS,
+            &nexus.staking.max_validators.get(),
+        );
+        // The exact caller-owned original policy is encoded once as a typed option.
+        // No node-local fee defaults, account rendering or monetary mirror is consulted.
+        preimage.field(
+            tag::ROOT_FEE_POLICY,
+            &original_fees.map(norito::core::PayloadRef),
+        );
+    }
     preimage.field(
         tag::DATASPACE_FEE_SPONSOR_PROGRAM_IDS,
         &nexus.dataspace_fee_sponsor_program_ids,

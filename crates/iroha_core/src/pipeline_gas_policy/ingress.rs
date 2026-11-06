@@ -218,7 +218,13 @@ impl RetainedStateParameters {
         let shell = ReservedParameterGraph::try_reserve(budget)?;
         let canonical =
             AdmittedParameters::try_with_parameter(&self.get().parameters, parameter, budget)?;
-        let next = project_with_cadence(shell, canonical, cadence, budget)?;
+        let next = project_with_pre_adoption(
+            shell,
+            canonical,
+            cadence,
+            self.get().pre_adoption.clone(),
+            budget,
+        )?;
         self.prepare_admitted(next, budget)
             .map_err(|(_next, error)| error.into())
     }
@@ -233,7 +239,13 @@ impl RetainedStateParameters {
         let shell = ReservedParameterGraph::try_reserve(budget)?;
         let canonical =
             AdmittedParameters::try_with_custom(&self.get().parameters, parameter, budget)?;
-        let next = project_with_cadence(shell, canonical, None, budget)?;
+        let next = project_with_pre_adoption(
+            shell,
+            canonical,
+            None,
+            self.get().pre_adoption.clone(),
+            budget,
+        )?;
         self.prepare_admitted(next, budget)
             .map_err(|(_next, error)| error.into())
     }
@@ -247,7 +259,13 @@ impl RetainedStateParameters {
         self.require_original_pool(budget)?;
         let shell = ReservedParameterGraph::try_reserve(budget)?;
         let canonical = AdmittedParameters::try_without_custom(&self.get().parameters, id, budget)?;
-        let next = project(shell, canonical, budget)?;
+        let next = project_with_pre_adoption(
+            shell,
+            canonical,
+            None,
+            self.get().pre_adoption.clone(),
+            budget,
+        )?;
         self.prepare_admitted(next, budget)
             .map_err(|(_next, error)| error.into())
     }
@@ -264,7 +282,13 @@ impl RetainedStateParameters {
         let shell = ReservedParameterGraph::try_reserve(budget)?;
         let canonical =
             AdmittedParameters::try_with_sumeragi(&self.get().parameters, family, budget)?;
-        let next = project(shell, canonical, budget)?;
+        let next = project_with_pre_adoption(
+            shell,
+            canonical,
+            None,
+            self.get().pre_adoption.clone(),
+            budget,
+        )?;
         self.prepare_admitted(next, budget)
             .map_err(|(_next, error)| error.into())
     }
@@ -288,6 +312,34 @@ impl RetainedStateParameters {
         let shell = ReservedParameterGraph::try_reserve(budget)?;
         let canonical = AdmittedParameters::try_decode_json(parser, budget)?;
         project(shell, canonical, budget)
+    }
+
+    /// Restore a parameter cut under the caller's exact admitted State/network source.
+    /// Ordinary decoding never calls this explicit path or learns authority from absence.
+    pub(crate) fn try_decode_json_pre_adoption(
+        parser: &mut json::Parser<'_>,
+        budget: &AllocationBudget,
+        state_source: &iroha_data_model::sumeragi_finality::AuthenticatedGenesis,
+        source: &crate::pre_adoption::AdmittedPreAdoptionParametersV1,
+    ) -> Result<Self, ParameterIngressError> {
+        source.require_scope(state_source, budget)?;
+        let shell = ReservedParameterGraph::try_reserve(budget)?;
+        let canonical = AdmittedParameters::try_decode_json(parser, budget)?;
+        project_with_pre_adoption(shell, canonical, None, Some(source.clone()), budget)
+    }
+
+    /// Fund pristine structural test DATA with an explicit pre-adoption owner.
+    /// Production has only committed snapshot ingress, never an empty-State constructor.
+    #[cfg(test)]
+    pub(crate) fn try_pre_adoption_default(
+        budget: &AllocationBudget,
+        state_source: &iroha_data_model::sumeragi_finality::AuthenticatedGenesis,
+        source: &crate::pre_adoption::AdmittedPreAdoptionParametersV1,
+    ) -> Result<Self, ParameterIngressError> {
+        source.require_scope(state_source, budget)?;
+        let shell = ReservedParameterGraph::try_reserve(budget)?;
+        let canonical = AdmittedParameters::try_protocol_default(budget)?;
+        project_with_pre_adoption(shell, canonical, None, Some(source.clone()), budget)
     }
 
     /// Fund empty pre-genesis State directly without an ordinary default graph.
@@ -334,6 +386,15 @@ fn project_with_cadence(
     shell: ReservedParameterGraph,
     canonical: AdmittedParameters,
     cadence: Option<std::num::NonZeroU64>,
+    budget: &AllocationBudget,
+) -> Result<RetainedStateParameters, ParameterIngressError> {
+    project_with_pre_adoption(shell, canonical, cadence, None, budget)
+}
+fn project_with_pre_adoption(
+    shell: ReservedParameterGraph,
+    canonical: AdmittedParameters,
+    cadence: Option<std::num::NonZeroU64>,
+    pre_adoption: Option<crate::pre_adoption::AdmittedPreAdoptionParametersV1>,
     budget: &AllocationBudget,
 ) -> Result<RetainedStateParameters, ParameterIngressError> {
     let parameters = canonical.get();
@@ -394,7 +455,7 @@ fn project_with_cadence(
         staking,
     };
     shell
-        .finish_with_cadence(parts, cadence, budget)
+        .finish_with_pre_adoption(parts, cadence, pre_adoption, budget)
         .map_err(|(_shell, _parts, error)| error.into())
 }
 

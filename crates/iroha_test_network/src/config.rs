@@ -1578,7 +1578,8 @@ fn validate_genesis_on_current_thread(
         }
     };
     let staged_hashes = StagedGenesisPolicyHashes {
-        nexus_amx: iroha_core::sumeragi::staged_genesis_nexus_amx_context_hash(&state_block),
+        nexus_amx: iroha_core::sumeragi::staged_genesis_nexus_amx_context_hash(&state_block)
+            .map_err(Report::from)?,
         execution_policy: iroha_core::sumeragi::staged_genesis_execution_policy_hash(&state_block)
             .map_err(Report::from)?,
     };

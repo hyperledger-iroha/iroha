@@ -7962,7 +7962,9 @@ fn validate_game_partition_persistence_cut(
             return Err(invalid("game partition world retention bound"));
         }
         if *world_id != partition.world_id {
-            return Err(invalid("key differs from the authenticated world identifier"));
+            return Err(invalid(
+                "key differs from the authenticated world identifier",
+            ));
         }
         partition.validate().map_err(|reason| invalid(&reason))?;
     }
@@ -8288,14 +8290,28 @@ fn expect_completed_restore_rejection(error: StateRestoreError) -> json::Error {
 #[inline(never)]
 fn decode_world_fields(
     execution_budget: &iroha_allocation::AllocationBudget,
+    map: SnapshotJsonMap<'_>,
+    ivm_seed: &IvmSeed<'_, World>,
+) -> Result<World, StateRestoreError> {
+    decode_world_fields_with_pre_adoption(execution_budget, map, ivm_seed, None)
+}
+#[inline(never)]
+fn decode_world_fields_with_pre_adoption(
+    execution_budget: &iroha_allocation::AllocationBudget,
     mut map: SnapshotJsonMap<'_>,
     ivm_seed: &IvmSeed<'_, World>,
+    pre_adoption: Option<&crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>>,
 ) -> Result<World, StateRestoreError> {
     // Check the admitted index itself; no caller's earlier check is assumed.
     if !cfg!(all(test, sumeragi_core_mutation = "HC930")) {
         map.require_source_order(canonical_world_field_order(), "world")?;
     }
-    let parameters = take_parameters_cell(&mut map, "parameters", execution_budget)?;
+    let parameters = take_parameters_cell_with_pre_adoption(
+        &mut map,
+        "parameters",
+        execution_budget,
+        pre_adoption,
+    )?;
     let peers: Cell<Peers> = take_required(&mut map, "peers")?;
     let consensus_schedule = take_native_consensus_schedule(&mut map, execution_budget)?;
     // Derived from the restored World: accelerated restoration recomputes it by a cold capture
@@ -8998,12 +9014,18 @@ fn decode_world_fields(
     let game_sessions = take_optional(&mut map, "game_sessions")?.unwrap_or_default();
     let game_partitions: Storage<Hash, iroha_data_model::game_partition::GamePartitionStateV1> =
         take_required(&mut map, "game_partitions")?;
-    let institutional_fee_proposals_v1: Storage<crate::institutional_fee::InstitutionalProposalKeyV1, iroha_data_model::institutional_fee::InstitutionalFeeProposalV1> =
-        take_required(&mut map, "institutional_fee_proposals_v1")?;
-    let institutional_fee_receipts_v1: Storage<crate::institutional_fee::InstitutionalReceiptKeyV1, iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1> =
-        take_required(&mut map, "institutional_fee_receipts_v1")?;
-    let institutional_fee_heads_v1: Storage<AccountId, iroha_data_model::institutional_fee::InstitutionalFeeHeadV1> =
-        take_required(&mut map, "institutional_fee_heads_v1")?;
+    let institutional_fee_proposals_v1: Storage<
+        crate::institutional_fee::InstitutionalProposalKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeProposalV1,
+    > = take_required(&mut map, "institutional_fee_proposals_v1")?;
+    let institutional_fee_receipts_v1: Storage<
+        crate::institutional_fee::InstitutionalReceiptKeyV1,
+        iroha_data_model::institutional_fee::InstitutionalFeeReceiptV1,
+    > = take_required(&mut map, "institutional_fee_receipts_v1")?;
+    let institutional_fee_heads_v1: Storage<
+        AccountId,
+        iroha_data_model::institutional_fee::InstitutionalFeeHeadV1,
+    > = take_required(&mut map, "institutional_fee_heads_v1")?;
     let nft_sale_offers = take_optional(&mut map, "nft_sale_offers")?.unwrap_or_default();
     let nft_custody_records = take_optional(&mut map, "nft_custody_records")?.unwrap_or_default();
 
@@ -9367,7 +9389,16 @@ fn parse_world(
     map: SnapshotJsonMap<'_>,
     ivm_seed: &IvmSeed<'_, World>,
 ) -> Result<World, StateRestoreError> {
-    let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
+    parse_world_with_pre_adoption(execution_budget, map, ivm_seed, None)
+}
+fn parse_world_with_pre_adoption(
+    execution_budget: &iroha_allocation::AllocationBudget,
+    map: SnapshotJsonMap<'_>,
+    ivm_seed: &IvmSeed<'_, World>,
+    pre_adoption: Option<&crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>>,
+) -> Result<World, StateRestoreError> {
+    let mut world =
+        decode_world_fields_with_pre_adoption(execution_budget, map, ivm_seed, pre_adoption)?;
     super::institutional_fee_restore::validate_world(&world).map_err(|message| {
         StateRestoreError::Serialization(json::Error::InvalidField {
             field: "world.institutional_fee_proposals_v1/receipts_v1/heads_v1".into(),
@@ -13508,5 +13539,107 @@ mod privacy_root_refusal_tests {
                 if field == "world.privacy_state")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pre_adoption_world_restore_tests {
+    use super::*;
+
+    #[test]
+    fn exact_world_current_and_undo_keep_one_charged_source_without_serializing_it() {
+        let pool = iroha_allocation::AllocationBudget::new(1 << 28);
+        let world = World::try_with_execution_budget([], [], [], &pool).unwrap();
+        {
+            let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
+            crate::state::set_parameter_cell_for_testing(
+                &mut parameters,
+                Parameter::Transaction(
+                    iroha_data_model::parameter::system::TransactionParameter::MaxInstructions(
+                        std::num::NonZeroU64::new(81).unwrap(),
+                    ),
+                ),
+                &pool,
+            )
+            .unwrap();
+            parameters.commit();
+        }
+        let exact = json::to_json(&world).unwrap();
+        let (native, owner) = crate::pre_adoption::fixture::owner(&pool);
+        let context = crate::pre_adoption::fixture::context(&native, &owner);
+        let ivm = IVM::try_new(0).unwrap();
+        let seed = IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        };
+        let restored = parse_world_with_pre_adoption(
+            &pool,
+            SnapshotJsonMap::parse_admitted(&exact, "world", canonical_world_field_order(), &pool)
+                .unwrap(),
+            &seed,
+            Some(&context),
+        )
+        .expect("structural World DATA, without execution or history authority");
+        assert_eq!(
+            json::to_json(&restored).unwrap(),
+            exact,
+            "the sidecar never changes canonical World or MV bytes"
+        );
+        let current = restored.parameters.view();
+        assert!(
+            current
+                .get()
+                .pre_adoption_owner()
+                .unwrap()
+                .same_owner(&owner)
+        );
+        let previous = restored.try_block_and_revert(&pool).unwrap();
+        assert!(
+            previous
+                .parameters()
+                .pre_adoption_owner()
+                .unwrap()
+                .same_owner(&owner)
+        );
+        assert!(previous.parameters().custom().get(
+            &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::parameter_id()
+        ).is_none());
+        assert_ne!(
+            current.get().transaction().max_instructions(),
+            previous.parameters().transaction().max_instructions()
+        );
+        let foreign = iroha_allocation::AllocationBudget::new(0);
+        let error = KuraSeed {
+            execution_budget: foreign.clone(),
+            kura: Kura::blank_kura_for_testing(),
+            lane_manifests: Arc::new(
+                crate::governance::manifest::LaneManifestRegistry::from_statuses(BTreeMap::new()),
+            ),
+            query_handle: crate::query::store::LiveQueryStore::start_test(),
+            #[cfg(feature = "telemetry")]
+            telemetry: <_>::default(),
+        }
+        .into_state_from_json_str_with_pre_adoption(
+            "not JSON",
+            &iroha_config::parameters::actual::Nexus::default(),
+            &context,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                error,
+                StateRestoreError::Parameters(parameter_cell::ParameterCellRestoreError::Ingress(
+                    crate::pipeline_gas_policy::ParameterIngressAttemptError::Original(
+                        crate::pipeline_gas_policy::ParameterIngressError::Retention(
+                            crate::pipeline_gas_policy::ParameterRetentionError::ForeignPool
+                        )
+                    )
+                ))
+            ),
+            "Native source/pool is checked before parsing the State claim"
+        );
+        assert_eq!(foreign.reserved_bytes(), 0);
     }
 }

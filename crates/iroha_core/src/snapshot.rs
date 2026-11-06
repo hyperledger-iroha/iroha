@@ -49,8 +49,8 @@ mod startup_recovery;
 pub use startup_recovery::StartupRecovery;
 pub(crate) use startup_recovery::{StartupRecoveryPublisher, channel as startup_recovery_channel};
 
-pub use errors::TryReadError;
 use errors::TryWriteError;
+pub use errors::{PreAdoptionSnapshotReadError, TryReadError};
 
 #[cfg(test)]
 mod state_snapshot_decode_error_tests {
@@ -2994,6 +2994,7 @@ fn try_read_snapshot_bundle<F>(
     initialize_state: &F,
     #[cfg(feature = "telemetry")] telemetry: StateTelemetry,
     read_buffer_budget: &AllocationBudget,
+    pre_adoption: Option<&crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>>,
 ) -> Result<SnapshotReadOutcome, TryReadError>
 where
     F: Fn(&mut State) -> Result<(), TryReadError>,
@@ -3141,6 +3142,9 @@ where
     {
         return Err(TryReadError::MissingSpaceDirectoryManifestSection { snapshot_height });
     }
+    if pre_adoption.is_some() && !summary.block_hash_count.is_some_and(|height| height >= 2) {
+        return Err(TryReadError::PreAdoptionRequiresCommittedHistory);
+    }
     let input = std::str::from_utf8(bytes)
         .map_err(|_| TryReadError::Serialization(json::Error::InvalidUtf8))?;
     verify_snapshot_restore_preflight(
@@ -3157,8 +3161,14 @@ where
         #[cfg(feature = "telemetry")]
         telemetry,
     };
-    let decoded_state =
-        seed.into_state_from_json_str_with_configured_nexus(input, configured_nexus.clone());
+    let decoded_state = match pre_adoption {
+        Some(source) => {
+            seed.into_state_from_json_str_with_pre_adoption(input, configured_nexus, source, true)
+        }
+        None => {
+            seed.into_state_from_json_str_with_configured_nexus(input, configured_nexus.clone())
+        }
+    };
     let mut state = decoded_state.map_err(|err| {
         iroha_logger::warn!(
             ?err,
@@ -3337,6 +3347,64 @@ pub fn try_read_snapshot_with_limits(
         read_buffer_budget,
     )
 }
+/// Restore a strict committed snapshot through an explicit authenticated historical source.
+///
+/// Source qualification and charged policy custody add no checkpoint/history authority. The
+/// same signature, Merkle, network, World and certified-history checks as ordinary restore run.
+/// No emergency manifest, empty-State construction or genesis replay is available on this path.
+///
+/// # Errors
+/// Preserves original source/pool, snapshot verification and Native restore refusals. A selected
+/// source requires a matching exact network, Strict mode and at least two committed blocks.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_pass_by_value)]
+pub fn try_read_snapshot_with_pre_adoption_source(
+    execution_budget: &AllocationBudget,
+    source: &crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>,
+    store_dir: impl AsRef<Path>,
+    kura: &Arc<Kura>,
+    lane_manifests: &LaneManifestRegistryHandle,
+    configured_nexus: &iroha_config::parameters::actual::Nexus,
+    live_query_store_lazy: impl FnOnce() -> LiveQueryStoreHandle,
+    block_count: BlockCount,
+    merkle_chunk_size: NonZeroUsize,
+    max_payload_bytes: NonZeroUsize,
+    resource_policy: SnapshotResourcePolicy,
+    verification_key: &PublicKey,
+    expected_chain_id: &ChainId,
+    expected_network_id: &NetworkId,
+    zk: &iroha_config::parameters::actual::Zk,
+    #[cfg(feature = "telemetry")] telemetry: StateTelemetry,
+    read_buffer_budget: &AllocationBudget,
+) -> Result<Box<State>, PreAdoptionSnapshotReadError> {
+    try_read_snapshot_with_initializer_and_source(
+        execution_budget,
+        store_dir,
+        kura,
+        lane_manifests,
+        configured_nexus,
+        live_query_store_lazy,
+        block_count,
+        merkle_chunk_size,
+        max_payload_bytes,
+        resource_policy,
+        verification_key,
+        expected_chain_id,
+        expected_network_id,
+        &|state| {
+            // The restored World decides validity; `zk` supplies local resources only.
+            state
+                .install_node_zk(zk.clone())
+                .map(|_ignored| ())
+                .map_err(TryReadError::ZkConfigInstall)
+        },
+        #[cfg(feature = "telemetry")]
+        telemetry,
+        read_buffer_budget,
+        Some(source),
+    )
+    .map_err(|original| PreAdoptionSnapshotReadError { original })
+}
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_pass_by_value)]
@@ -3361,6 +3429,65 @@ fn try_read_snapshot_with_initializer<F>(
 where
     F: Fn(&mut State) -> Result<(), TryReadError>,
 {
+    try_read_snapshot_with_initializer_and_source(
+        execution_budget,
+        store_dir,
+        kura,
+        lane_manifests,
+        configured_nexus,
+        live_query_store_lazy,
+        BlockCount(block_count),
+        merkle_chunk_size,
+        max_payload_bytes,
+        resource_policy,
+        verification_key,
+        expected_chain_id,
+        expected_network_id,
+        initialize_state,
+        #[cfg(feature = "telemetry")]
+        telemetry,
+        read_buffer_budget,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_pass_by_value)]
+fn try_read_snapshot_with_initializer_and_source<F>(
+    execution_budget: &AllocationBudget,
+    store_dir: impl AsRef<Path>,
+    kura: &Arc<Kura>,
+    lane_manifests: &LaneManifestRegistryHandle,
+    configured_nexus: &iroha_config::parameters::actual::Nexus,
+    live_query_store_lazy: impl FnOnce() -> LiveQueryStoreHandle,
+    BlockCount(block_count): BlockCount,
+    merkle_chunk_size: NonZeroUsize,
+    max_payload_bytes: NonZeroUsize,
+    resource_policy: SnapshotResourcePolicy,
+    verification_key: &PublicKey,
+    expected_chain_id: &ChainId,
+    expected_network_id: &NetworkId,
+    initialize_state: &F,
+    #[cfg(feature = "telemetry")] telemetry: StateTelemetry,
+    read_buffer_budget: &AllocationBudget,
+    pre_adoption: Option<&crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>>,
+) -> Result<Box<State>, TryReadError>
+where
+    F: Fn(&mut State) -> Result<(), TryReadError>,
+{
+    if let Some(source) = pre_adoption {
+        source
+            .require_destination(execution_budget)
+            .map_err(|original| TryReadError::StateParameterIngress(original.into()))?;
+        if source.network_id() != *expected_network_id {
+            return Err(TryReadError::NetworkIdMismatch {
+                expected: *expected_network_id,
+                actual: source.network_id(),
+            });
+        }
+        if kura.emergency_fast_startup_enabled() {
+            return Err(TryReadError::PreAdoptionRequiresCommittedHistory);
+        }
+    }
     read_buffer_budget.with_deferred_refund_notifications(|_| {
         let store_dir = store_dir.as_ref();
         if matches!(
@@ -3399,6 +3526,7 @@ where
                 #[cfg(feature = "telemetry")]
                 telemetry,
                 read_buffer_budget,
+                pre_adoption,
             )?;
             return Ok(outcome.state);
         }
@@ -3453,6 +3581,7 @@ where
                     #[cfg(feature = "telemetry")]
                     telemetry.clone(),
                     read_buffer_budget,
+                    pre_adoption,
                 )?;
                 generation.verify_generation_unchanged()?;
                 Ok(outcome)
@@ -4657,12 +4786,64 @@ fn validate_generated_snapshot_for_restart_with_policy(
         #[cfg(feature = "telemetry")]
         telemetry: StateTelemetry::default(),
     };
-    let mut restored = seed
-        .into_state_from_json_str_with_configured_nexus_without_durable_recovery(
-            input,
-            state.nexus_snapshot(),
+    let parameters = state.world.parameters.view();
+    // An existing funded owner is the selection authority; Kura supplies the exact original
+    // Native signed root again. Neither the decoded tip nor a current config can create it.
+    let original = if parameters.get().pre_adoption_owner().is_some() {
+        Some(
+            state
+                .kura_handle()
+                .get_block(NonZeroUsize::MIN, &state.ivm_execution_budget())
+                .map_err(|original| match original {
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(original) => {
+                        TryReadError::Kura(original)
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        TryReadError::StateExecutionDeferred(original)
+                    }
+                })?
+                .ok_or(TryReadError::MissingBlock { height: 1 })?,
         )
-        .map_err(TryReadError::from)?;
+    } else {
+        None
+    };
+    let native_source = original
+        .as_ref()
+        .map(|original| {
+            iroha_data_model::sumeragi_finality::authenticated_genesis(original.as_ref()).map_err(
+                |original| match crate::execution_attempt::genesis_read_attempt_error(
+                    original,
+                    |original| TryReadError::WorldAuthentication(original.to_string()),
+                ) {
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(original) => original,
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        TryReadError::StateExecutionDeferred(original)
+                    }
+                },
+            )
+        })
+        .transpose()?;
+    let context = native_source
+        .as_ref()
+        .map(|native_source| {
+            crate::pre_adoption::PreAdoptionSnapshotContextV1::from_retained(
+                native_source,
+                parameters.get(),
+                &state.ivm_execution_budget(),
+            )
+            .map_err(|original| TryReadError::StateParameterIngress(original.into()))
+        })
+        .transpose()?
+        .flatten();
+    let nexus = state.nexus_snapshot();
+    let restored_result = match context.as_ref() {
+        Some(context) => {
+            seed.into_state_from_json_str_with_pre_adoption(input, &nexus, context, false)
+        }
+        None => seed
+            .into_state_from_json_str_with_configured_nexus_without_durable_recovery(input, nexus),
+    };
+    let mut restored = restored_result.map_err(TryReadError::from)?;
     if restored.network_id_ref() != state.network_id_ref() {
         return Err(TryReadError::NetworkIdMismatch {
             expected: *state.network_id_ref(),

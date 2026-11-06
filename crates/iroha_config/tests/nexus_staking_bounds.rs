@@ -1,4 +1,4 @@
-//! Original monetary staking bounds and strict removal of node-local overrides.
+//! Original monetary staking bounds and refusal of unqualified historical configuration.
 
 use std::{num::NonZeroU32, path::PathBuf};
 
@@ -95,7 +95,7 @@ const RETIRED: [(&str, &str); 8] = [
 ];
 
 #[test]
-fn each_node_monetary_override_is_unknown_even_in_a_later_layer() {
+fn each_unqualified_historical_monetary_input_is_refused_in_a_later_layer() {
     for (field, literal) in RETIRED {
         let allowed: toml::Table = "[nexus.staking]\nmax_validators = 7\n".parse().unwrap();
         let retired: toml::Table = format!("[nexus.staking]\n{field} = {literal}\n")
@@ -105,12 +105,13 @@ fn each_node_monetary_override_is_unknown_even_in_a_later_layer() {
             .with_toml_source(TomlSource::inline(allowed))
             .with_toml_source(TomlSource::inline(retired))
             .read_and_complete::<UserConfig>()
-            .expect_err("retired monetary input must not be silently ignored");
+            .expect("known historical monetary DATA")
+            .parse()
+            .expect_err("historical monetary input must not select an unqualified source profile");
         let message = format!("{error:?}");
-        assert!(message.contains("unknown parameter"), "{message}");
         assert!(
-            message.contains(&format!("nexus.staking.{field}")),
-            "{message}"
+            message.contains("crypto.allowed_signing") && message.contains("legacy genesis"),
+            "{field}: {message}"
         );
     }
 }

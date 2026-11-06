@@ -19,8 +19,13 @@ use mv::storage::StorageReadOnly;
 /// contains height one, and the complete retained lane-incarnation lineage,
 /// including retired lane identifiers. Signed genesis commits its hash; light
 /// clients decode the exact bytes with `iroha_data_model::nexus::decode_nexus_amx_context_v1`.
-#[must_use]
-pub fn staged_genesis_nexus_amx_context_preimage(staged: &StateBlock<'_>) -> Vec<u8> {
+///
+/// # Errors
+/// Returns typed missing-original-fee or retained-recipe invariant errors; the ordinary
+/// standalone preimage's pre-genesis absence semantics are unchanged.
+pub fn staged_genesis_nexus_amx_context_preimage(
+    staged: &StateBlock<'_>,
+) -> Result<Vec<u8>, NexusConsensusPolicyDigestError> {
     const GENESIS_CONTEXT_HEIGHT: u64 = 1;
     let eligible_validators = staged
         .world()
@@ -40,26 +45,47 @@ pub fn staged_genesis_nexus_amx_context_preimage(staged: &StateBlock<'_>) -> Vec
             activation_height: lineage.activation_height,
         })
         .collect::<Vec<_>>();
-    let authored_fees = staged
-        .world()
-        .parameters()
-        .root_fees()
-        .expect("validated signed genesis retains its mandatory fee policy");
-    sumeragi_nexus_amx_context_preimage(
-        &staged.nexus,
-        Some(authored_fees),
-        &staged.pipeline,
-        &eligible_validators,
-        &retained_lane_lineage,
-    )
+    let parameters = staged.world().parameters();
+    let recipe = parameters.pre_adoption_recipe_profile().map_err(
+        |crate::pre_adoption::PreAdoptionRecipeInvariant| {
+            NexusConsensusPolicyDigestError::PreAdoptionRecipeInvariant
+        },
+    )?;
+    let authored_fees = parameters.root_fees().ok_or(match recipe {
+        Some(_) => NexusConsensusPolicyDigestError::MissingPreAdoptionRootFees,
+        None => NexusConsensusPolicyDigestError::MissingGenesisRootFees,
+    })?;
+    Ok(match recipe {
+        Some(profile) => {
+            iroha_config::parameters::actual::pre_adoption_sumeragi_nexus_amx_context_preimage_v1(
+                &staged.nexus,
+                authored_fees,
+                &staged.pipeline,
+                &eligible_validators,
+                &retained_lane_lineage,
+                profile,
+            )
+        }
+        None => sumeragi_nexus_amx_context_preimage(
+            &staged.nexus,
+            Some(authored_fees),
+            &staged.pipeline,
+            &eligible_validators,
+            &retained_lane_lineage,
+        ),
+    })
 }
 
 /// Compute the canonical Nexus/AMX commitment from a validated genesis state
 /// block without committing that block: the hash of
 /// [`staged_genesis_nexus_amx_context_preimage`].
-#[must_use]
-pub fn staged_genesis_nexus_amx_context_hash(staged: &StateBlock<'_>) -> Hash {
-    Hash::new(staged_genesis_nexus_amx_context_preimage(staged))
+///
+/// # Errors
+/// Preserves the exact preimage's typed recipe or missing-original-fee error.
+pub fn staged_genesis_nexus_amx_context_hash(
+    staged: &StateBlock<'_>,
+) -> Result<Hash, NexusConsensusPolicyDigestError> {
+    staged_genesis_nexus_amx_context_preimage(staged).map(Hash::new)
 }
 
 /// Compute the canonical V1 execution policy from a validated, uncommitted genesis block.
@@ -162,7 +188,7 @@ pub(crate) mod tests {
 
     fn staged_context_hash(state: &State) -> Hash {
         let block = state.block(genesis_header());
-        staged_genesis_nexus_amx_context_hash(&block)
+        staged_genesis_nexus_amx_context_hash(&block).expect("fixture genesis fee policy")
     }
 
     fn staged_context_hash_with_record(record: PublicLaneValidatorRecord) -> Hash {
@@ -172,7 +198,7 @@ pub(crate) mod tests {
             .world
             .public_lane_validators
             .insert((record.lane_id, record.validator.clone()), record);
-        staged_genesis_nexus_amx_context_hash(&block)
+        staged_genesis_nexus_amx_context_hash(&block).expect("fixture genesis fee policy")
     }
 
     fn peer(seed: u8) -> PeerId {
@@ -286,13 +312,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn staged_missing_fee_original_is_typed_without_changing_ordinary_none_recipe() {
+        let mut state = lane_hash_world(&[]);
+        let pool = state.ivm_execution_budget();
+        let absent =
+            crate::pipeline_gas_policy::RetainedStateParameters::try_protocol_default(&pool)
+                .unwrap();
+        state.world.parameters = mv::cell::CellInitialization::<
+            crate::pipeline_gas_policy::RetainedStateParameters,
+        >::try_reserve(&pool)
+        .unwrap()
+        .initialize(absent, None);
+        let block = state.block(genesis_header());
+        assert!(matches!(
+            staged_genesis_nexus_amx_context_preimage(&block),
+            Err(NexusConsensusPolicyDigestError::MissingGenesisRootFees)
+        ));
+        let ordinary =
+            sumeragi_nexus_amx_context_preimage(&block.nexus, None, &block.pipeline, &[], &[]);
+        assert!(
+            !ordinary.is_empty(),
+            "standalone ordinary absence remains its existing DATA encoding"
+        );
+    }
+
+    #[test]
     fn staged_preimage_hashes_to_the_staged_context_and_decodes() {
         let state = lane_hash_world(&[(LaneId::SINGLE, peer(0x65), 4)]);
         let block = state.block(genesis_header());
-        let preimage = staged_genesis_nexus_amx_context_preimage(&block);
+        let preimage =
+            staged_genesis_nexus_amx_context_preimage(&block).expect("fixture AMX policy");
         assert_eq!(
             Hash::new(&preimage),
-            staged_genesis_nexus_amx_context_hash(&block)
+            staged_genesis_nexus_amx_context_hash(&block).expect("fixture genesis fee policy")
         );
         let catalog = iroha_data_model::nexus::decode_nexus_amx_context_v1(&preimage)
             .expect("the staged preimage is a canonical context");

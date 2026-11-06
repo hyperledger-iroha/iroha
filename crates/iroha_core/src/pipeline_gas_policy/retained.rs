@@ -39,6 +39,9 @@ pub enum ParameterRetentionError {
     /// A different original pool was offered to an existing retained version.
     #[error("parameter owner belongs to a different original allocation pool")]
     ForeignPool,
+    /// A pre-adoption source belongs to another State/network or retained source owner.
+    #[error("parameter owner belongs to a different pre-adoption State/network source")]
+    ForeignPreAdoptionScope,
     /// A sibling update replaced the exact predecessor used for preparation.
     #[error("prepared parameters refer to a different predecessor version")]
     StalePredecessor,
@@ -151,6 +154,11 @@ impl RetainedStateParameters {
         self.0.belongs_to(budget)
             && self.0.custody.belongs_to(budget)
             && self.get().parameters.custom().belongs_to(budget)
+            && self
+                .get()
+                .pre_adoption
+                .as_ref()
+                .is_none_or(|source| source.belongs_to(budget))
     }
 
     /// Exact identity of the original retained version, independent of value equality.
@@ -168,7 +176,15 @@ impl RetainedStateParameters {
     ) -> Result<PreparedParameters, (Self, ParameterRetentionError)> {
         let error = if !self.belongs_to(budget) || !next.belongs_to(budget) {
             Some(ParameterRetentionError::ForeignPool)
-        } else if (self.crypto_policy().is_some() && next.crypto_policy().is_none())
+        } else if match (&self.get().pre_adoption, &next.get().pre_adoption) {
+            (None, None) => false,
+            (Some(before), Some(after)) => !before.same_owner(after),
+            _ => true,
+        } {
+            Some(ParameterRetentionError::ForeignPreAdoptionScope)
+        } else if (self.get().crypto.is_some() && next.get().crypto.is_none())
+            || (self.get().staking.is_some() && next.get().staking.is_none())
+            || (self.crypto_policy().is_some() && next.crypto_policy().is_none())
             || (self.staking_policy().is_some() && next.staking_policy().is_none())
             || (self.root_fees().is_some() && next.root_fees().is_none())
         {

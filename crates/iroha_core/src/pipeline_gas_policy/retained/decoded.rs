@@ -130,7 +130,25 @@ impl ReservedParameterGraph {
         budget: &AllocationBudget,
     ) -> Result<RetainedStateParameters, (Self, DecodedParameterParts, ParameterRetentionError)>
     {
-        if !self.0.belongs_to(budget) || !parts.belongs_to(budget) {
+        self.finish_with_pre_adoption(parts, cadence, None, budget)
+    }
+
+    /// Close the same original graph with an explicitly selected, same-pool State sidecar.
+    /// Ordinary callers always use `finish_with_cadence` and retain no configured policy.
+    pub(in crate::pipeline_gas_policy) fn finish_with_pre_adoption(
+        self,
+        parts: DecodedParameterParts,
+        cadence: Option<std::num::NonZeroU64>,
+        pre_adoption: Option<crate::pre_adoption::AdmittedPreAdoptionParametersV1>,
+        budget: &AllocationBudget,
+    ) -> Result<RetainedStateParameters, (Self, DecodedParameterParts, ParameterRetentionError)>
+    {
+        if !self.0.belongs_to(budget)
+            || !parts.belongs_to(budget)
+            || pre_adoption
+                .as_ref()
+                .is_some_and(|source| !source.belongs_to(budget))
+        {
             return Err((self, parts, ParameterRetentionError::ForeignPool));
         }
         // SAFETY: each input owns these exact immutable allocations. After the
@@ -169,6 +187,7 @@ impl ReservedParameterGraph {
                     root_fees,
                     crypto,
                     staking,
+                    pre_adoption,
                 },
                 custody: DecodedCustody {
                     parameters: parameter_custody,

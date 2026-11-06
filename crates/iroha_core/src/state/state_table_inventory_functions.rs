@@ -107,6 +107,15 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/query/native_receipts.rs",
+        "institutional_runtime_selection_witness",
+        1,
+        UseOwner::Roots(&[
+            "execution_witness_roots",
+            "institutional_runtime_selection_snapshot",
+        ]),
+    ),
+    function(
+        "crates/iroha_core/src/query/native_receipts.rs",
         "parliament_casting_proof",
         1,
         UseOwner::Roots(&[
@@ -142,6 +151,27 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["execution_witness_roots"]),
     ),
     function(
+        "crates/iroha_core/src/query/native_receipts/institutional_accounting.rs",
+        "fee_evidence_window_proof_v2",
+        1,
+        UseOwner::Roots(&[
+            "execution_witness_roots",
+            "fee_evidence_record_root",
+            "validation_fee_policy_snapshot",
+            "institutional_runtime_selection_snapshot",
+            "institutional_fee_accounting_records",
+        ]),
+    ),
+    function(
+        "crates/iroha_core/src/query/native_receipts/institutional_accounting.rs",
+        "institutional_fee_evidence_block_proof",
+        1,
+        UseOwner::Roots(&[
+            "execution_witness_roots",
+            "institutional_fee_accounting_records",
+        ]),
+    ),
+    function(
         "crates/iroha_core/src/query/native_receipts/reward_history.rs",
         "committed_fee_evidence",
         1,
@@ -164,6 +194,33 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
             Use::Record,
             "Lists the identities of the active containments that still hold a restriction they imposed, so block start can close their ratification cases after the height's change sets: record identifiers, no digest over a table or cell",
         ),
+    ),
+    function(
+        "crates/iroha_core/src/runtime/obligations.rs",
+        "of",
+        1,
+        UseOwner::Roots(&[
+            "runtime_fee_obligation_originals",
+            "runtime_institutional_originals",
+        ]),
+    ),
+    function(
+        "crates/iroha_core/src/runtime/obligations/fee.rs",
+        "capture",
+        1,
+        UseOwner::Roots(&["runtime_fee_obligation_originals"]),
+    ),
+    function(
+        "crates/iroha_core/src/runtime/obligations/fee.rs",
+        "of",
+        1,
+        UseOwner::Roots(&["runtime_fee_obligation_originals"]),
+    ),
+    function(
+        "crates/iroha_core/src/runtime/obligations/institutional.rs",
+        "capture",
+        1,
+        UseOwner::Roots(&["runtime_institutional_originals"]),
     ),
     function(
         "crates/iroha_core/src/smartcontracts/code.rs",
@@ -533,6 +590,18 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "compute_confidential_feature_digest",
         1,
         UseOwner::Roots(&["confidential_feature_digest"]),
+    ),
+    function(
+        "crates/iroha_core/src/state.rs",
+        "compute_execution_policy_digest_v1",
+        1,
+        UseOwner::Roots(&["execution_policy_digest"]),
+    ),
+    function(
+        "crates/iroha_core/src/state.rs",
+        "compute_nexus_policy_digest_and_recipe_v1",
+        1,
+        UseOwner::Roots(&["execution_policy_digest"]),
     ),
     function(
         "crates/iroha_core/src/state.rs",

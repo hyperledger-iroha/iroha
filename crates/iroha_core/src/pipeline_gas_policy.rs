@@ -50,6 +50,8 @@ pub struct StateParameters {
     crypto: Option<CryptoAdmissionPolicyV1>,
     // None is explicit pre-genesis absence, never a node-local monetary default.
     staking: Option<PublicLaneStakingPolicy>,
+    // Explicit per-State original-source sidecar; never serialized or selected by absence.
+    pre_adoption: Option<crate::pre_adoption::AdmittedPreAdoptionParametersV1>,
 }
 
 impl Default for StateParameters {
@@ -63,6 +65,7 @@ impl Default for StateParameters {
             root_fees: None,
             crypto: None,
             staking: None,
+            pre_adoption: None,
         }
     }
 }
@@ -122,6 +125,7 @@ impl TryFrom<Parameters> for StateParameters {
             root_fees,
             crypto,
             staking,
+            pre_adoption: None,
         })
     }
 }
@@ -167,10 +171,32 @@ impl StateParameters {
         self.root_fees.as_ref()
     }
 
-    /// Borrow the policy from this exact parameters version, if genesis initialized it.
-    /// Absence is never an ordinary-admission default.
+    /// Borrow the authored policy or this version's explicitly admitted pre-adoption source.
+    /// An ordinary owner with no initialized policy still has no admission default.
     pub fn crypto_policy(&self) -> Option<&CryptoAdmissionPolicyV1> {
-        self.crypto.as_ref()
+        self.crypto
+            .as_ref()
+            .or_else(|| self.pre_adoption.as_ref().map(|source| source.crypto()))
+    }
+
+    /// Borrow historical digest inputs from this exact frozen parameter version, if selected.
+    /// The strings/list backing is original-pool owned; no configured Nexus profile is read.
+    pub(crate) fn pre_adoption_recipe_profile(
+        &self,
+    ) -> Result<
+        Option<iroha_config::parameters::actual::LegacyGenesisRefV1<'_>>,
+        crate::pre_adoption::PreAdoptionRecipeInvariant,
+    > {
+        self.pre_adoption
+            .as_ref()
+            .map(|owner| owner.recipe_profile())
+            .transpose()
+    }
+
+    pub(crate) fn pre_adoption_owner(
+        &self,
+    ) -> Option<&crate::pre_adoption::AdmittedPreAdoptionParametersV1> {
+        self.pre_adoption.as_ref()
     }
 
     /// Require the explicit committed policy for ordinary admission or publication.
@@ -183,9 +209,12 @@ impl StateParameters {
     }
 
     /// Borrow this exact version's validated staking policy, if genesis initialized it.
-    /// No JSON decoder or node-local fallback runs on this read path.
+    /// Only an explicitly retained State/network source can supply pre-adoption terms.
+    /// No JSON decoder or process-local fallback runs on this read path.
     pub fn staking_policy(&self) -> Option<&PublicLaneStakingPolicy> {
-        self.staking.as_ref()
+        self.staking
+            .as_ref()
+            .or_else(|| self.pre_adoption.as_ref().map(|source| source.staking()))
     }
 
     /// Require the initialized monetary policy without allocating a substitute.
@@ -361,7 +390,8 @@ impl StateParameters {
     /// or pipeline policy cannot form a valid projection. The existing owner
     /// remains unchanged.
     pub fn replace(&mut self, parameters: Parameters) -> Result<(), norito::Error> {
-        let replacement = Self::try_from(parameters)?;
+        let mut replacement = Self::try_from(parameters)?;
+        replacement.pre_adoption = self.pre_adoption.clone();
         if self.crypto.is_some() && replacement.crypto.is_none() {
             return Err(norito::Error::Message(
                 "initialized ordinary crypto policy cannot be removed".into(),

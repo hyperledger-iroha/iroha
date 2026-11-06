@@ -38067,12 +38067,55 @@ pub fn compute_zk_consensus_policy_hash(
     zk_policy_put_u64(&mut h, "gas.per_commitment", zk_config.gas.per_commitment);
     Sha2Digest::finalize(h).into()
 }
+/// Select the exact original recipe and fees from one retained parameter version.
+/// The returned view borrows that same version for the execution digest's remaining fields.
+fn compute_nexus_policy_digest_and_recipe_v1<'a>(
+    nexus: &iroha_config::parameters::actual::Nexus,
+    parameters: &'a StateParameters,
+    compliance_policy_digest: Option<[u8; 32]>,
+    lane_manifest_policy_digest: Option<[u8; 32]>,
+) -> Result<
+    (
+        [u8; 32],
+        Option<iroha_config::parameters::actual::LegacyGenesisRefV1<'a>>,
+    ),
+    iroha_config::parameters::actual::NexusConsensusPolicyDigestError,
+> {
+    use iroha_config::parameters::actual::{self, NexusConsensusPolicyDigestError};
+    let recipe = parameters.pre_adoption_recipe_profile().map_err(
+        |crate::pre_adoption::PreAdoptionRecipeInvariant| {
+            NexusConsensusPolicyDigestError::PreAdoptionRecipeInvariant
+        },
+    )?;
+    let digest = match recipe {
+        Some(profile) => {
+            let fees = parameters
+                .root_fees()
+                .ok_or(NexusConsensusPolicyDigestError::MissingPreAdoptionRootFees)?;
+            let preimage = actual::pre_adoption_nexus_consensus_policy_preimage_v1(
+                nexus,
+                fees,
+                compliance_policy_digest,
+                lane_manifest_policy_digest,
+                profile,
+            )?;
+            Hash::new_from_chunks(&[b"iroha:nexus:consensus-policy:v1\0", &preimage]).into()
+        }
+        None => actual::nexus_consensus_policy_digest_with_runtime_policies(
+            nexus,
+            parameters.root_fees(),
+            compliance_policy_digest,
+            lane_manifest_policy_digest,
+        )?,
+    };
+    Ok((digest, recipe))
+}
 #[allow(clippy::too_many_arguments)]
 fn compute_execution_policy_digest_v1(
     pipeline: &iroha_config::parameters::actual::Pipeline,
     oracle: &iroha_config::parameters::actual::Oracle,
     nexus: &iroha_config::parameters::actual::Nexus,
-    original_fees: Option<&iroha_data_model::block::consensus::RootFeePolicy>,
+    parameters: &StateParameters,
     lane_manifests: &LaneManifestRegistry,
     lane_compliance: Option<&LaneComplianceEngine>,
     fraud_monitoring: &iroha_config::parameters::actual::FraudMonitoring,
@@ -38084,15 +38127,15 @@ fn compute_execution_policy_digest_v1(
 {
     let compliance_policy_digest =
         lane_compliance.map(LaneComplianceEngine::consensus_policy_digest);
-    let nexus_policy_digest =
-        iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies(
-            nexus,
-            original_fees,
-            compliance_policy_digest,
-            Some(lane_manifests.baseline_consensus_policy_digest()),
-        )?;
-    Ok(
-        iroha_config::parameters::actual::execution_policy_digest_v1(
+    let (nexus_policy_digest, recipe) = compute_nexus_policy_digest_and_recipe_v1(
+        nexus,
+        parameters,
+        compliance_policy_digest,
+        Some(lane_manifests.baseline_consensus_policy_digest()),
+    )?;
+    let zk_policy_digest = compute_zk_consensus_policy_hash(zk);
+    Ok(match recipe {
+        Some(profile) => iroha_config::parameters::actual::pre_adoption_execution_policy_digest_v1(
             pipeline,
             oracle,
             fraud_monitoring,
@@ -38100,10 +38143,24 @@ fn compute_execution_policy_digest_v1(
             content,
             settlement,
             nexus_policy_digest,
-            compute_zk_consensus_policy_hash(zk),
+            zk_policy_digest,
+            profile,
         ),
-    )
+        None => iroha_config::parameters::actual::execution_policy_digest_v1(
+            pipeline,
+            oracle,
+            fraud_monitoring,
+            governance,
+            content,
+            settlement,
+            nexus_policy_digest,
+            zk_policy_digest,
+        ),
+    })
 }
+#[cfg(test)]
+#[path = "state/pre_adoption_digest_tests.rs"]
+mod pre_adoption_digest_tests;
 include!("state/diagnostic_state_generation.rs");
 impl State {
     /// Compute the canonical V1 identity of all process-local policy that can affect execution.
@@ -38157,7 +38214,7 @@ impl State {
             &pipeline,
             &self.oracle,
             nexus,
-            parameters.get().root_fees(),
+            parameters.get(),
             lane_manifests,
             lane_compliance,
             &self.fraud_monitoring_snapshot(),
@@ -38192,7 +38249,7 @@ impl StateBlock<'_> {
             &self.pipeline,
             &self.oracle,
             &self.nexus,
-            self.world.parameters.get().root_fees(),
+            self.world.parameters.get(),
             self.lane_manifests.as_ref(),
             self.lane_compliance.as_deref(),
             &authored_fraud,
@@ -38219,7 +38276,7 @@ impl StateBlock<'_> {
             &self.pipeline,
             &self.oracle,
             &self.nexus,
-            self.world.parameters.get_before_block().root_fees(),
+            self.world.parameters.get_before_block(),
             self.lane_manifests.as_ref(),
             self.lane_compliance.as_deref(),
             &self.fraud_monitoring,

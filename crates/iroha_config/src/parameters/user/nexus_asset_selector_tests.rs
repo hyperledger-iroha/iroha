@@ -17,16 +17,33 @@ fn nexus_contract_fixture_uses_checked_ed25519_key_generation() {
 }
 #[test]
 fn nexus_staking_rejects_retired_asset_alias_selector() {
-    let table = "stake_asset_id = 'xor#universal'"
-        .parse()
-        .expect("retired asset selector is valid TOML syntax");
+    // Historical TOML is DATA only and must pass complete Root validation. The
+    // explicitly selected profile still refuses retired asset aliases.
+    let account = AccountId::new(
+        "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+            .parse()
+            .unwrap(),
+    )
+    .canonical_i105()
+    .unwrap();
+    let table = format!("[crypto]\nallowed_signing = ['ed25519']\n[nexus.staking]\nstake_asset_id = 'xor#universal'\nstake_escrow_account_id = '{account}'\nslash_sink_account_id = '{account}'\n")
+        .parse().expect("historical source DATA is valid TOML syntax");
     let error = ConfigReader::new()
+        .without_env()
+        .read_toml_with_extends(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/base.toml"),
+        )
+        .unwrap()
         .with_toml_source(TomlSource::inline(table))
-        .read_and_complete::<NexusStaking>()
-        .expect_err("staking currency must come from the original signed policy");
+        .read_and_complete::<Root>()
+        .unwrap()
+        .parse()
+        .expect_err("historical DATA cannot select a retired asset alias");
     let message = format!("{error:?}");
-    assert!(message.contains("unknown parameter"), "{message}");
-    assert!(message.contains("stake_asset_id"), "{message}");
+    assert!(
+        message.contains("invalid nexus.staking.stake_asset_id"),
+        "{message}"
+    );
 
     let encoded = r#"{"public_validator_mode":"stake_elected","restricted_validator_mode":"admin_managed","max_validators":7,"stake_asset_id":"xor#universal"}"#;
     let error = norito::json::from_str::<NexusStaking>(encoded)
@@ -42,6 +59,7 @@ fn nexus_staking_parse_preserves_retained_modes_and_capacity() {
         public_validator_mode: LaneValidatorModeConfig::AdminManaged,
         restricted_validator_mode: LaneValidatorModeConfig::StakeElected,
         max_validators: NonZeroU32::new(7).expect("nonzero validator capacity"),
+        ..NexusStaking::default()
     };
     let mut emitter = Emitter::new();
     let parsed = cfg

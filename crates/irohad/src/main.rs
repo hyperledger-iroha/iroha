@@ -16,6 +16,7 @@ mod compatibility_probe;
 #[path = "main/input_close.rs"]
 mod input_close;
 use input_close::spawn_input_close_shutdown;
+mod game_partition;
 /// Field-level explanation of a signed genesis policy mismatch for `--check-config`.
 mod genesis_policy_diagnostics;
 /// Iroha server command-line interface and node bootstrap entrypoint.
@@ -42,7 +43,6 @@ pub mod runtime_provider_registry;
 #[cfg(unix)]
 #[path = "sccp_keeper.rs"]
 mod sccp_keeper;
-mod game_partition;
 mod sccp_staking_policy;
 /// Embedded Soracloud runtime-manager reconciliation.
 #[path = "soracloud_runtime.rs"]
@@ -11564,7 +11564,8 @@ mod tests {
             {
                 Ok((_, staged)) => (
                     iroha_data_model::nexus::NexusAmxContextPreimageV1::new(
-                        iroha_core::sumeragi::staged_genesis_nexus_amx_context_preimage(&staged),
+                        iroha_core::sumeragi::staged_genesis_nexus_amx_context_preimage(&staged)
+                            .expect("executed fixture AMX policy"),
                     ),
                     iroha_core::sumeragi::staged_genesis_execution_policy_hash(&staged)
                         .expect("executed genesis policy"),

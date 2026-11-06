@@ -55,6 +55,72 @@ pub(super) struct OtherDomains {
 /// Every discovered domain literal that no commitment and no application accumulator owns.
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
+        usage: Use::WitnessKey,
+        reason: "Reserved ordinary execution-witness fixed keys, including exact expected tagged-key fixture bytes. Names of witnessed writes, not independent State digests.",
+        literals: &[
+            r"\0iroha:institutional-fee:accounting:v1",
+            r"\0iroha:runtime:institutional-fee-selection:v1",
+            r"\xddiroha:runtime:institutional-fee-selection:v1",
+            r"\xdeiroha:institutional-fee:accounting:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Immutable Native instruction/interface, service-reference semantic marker, parameter/projection and host-profile identities. These select declared codecs/definitions; the names do not authenticate State or grant publication/monetary authority.",
+        literals: &[
+            r"fees:exact-payment-contained-admission-policy-projection-v2-complete-accounting-v2",
+            r"iroha.institutional_fee.approve_payment.v1",
+            r"iroha.institutional_fee.cancel_payment.v1",
+            r"iroha.institutional_fee.payment.v1",
+            r"iroha.institutional_fee.propose_payment.v1",
+            r"iroha.institutional_fee.protocol.v1",
+            r"iroha.institutional_fee.window_policy.v1",
+            r"iroha.ivm.execution_header_clock.v1",
+            r"iroha.validation_fee.verified_policy_projection.v2",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Existing exact canonical World table and diagnostic field identities. Table contents remain State-owned; these path/name literals compute no root.",
+        literals: &[
+            r"world.institutional_fee_heads_v1",
+            r"world.institutional_fee_proposals_v1",
+            r"world.institutional_fee_proposals_v1/receipts_v1/heads_v1",
+            r"world.institutional_fee_receipts_v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Canonical content bindings of one exact supplied execution-expectation, occurrence nonce/account/network tuple, receipt, result reference, selector or payment terms record. They provide no table membership or finality; existing native source/consent/current-expectation checks and certified-write witnesses remain independent.",
+        literals: &[
+            r"iroha.institutional_fee.execution_expectation.v1\0",
+            r"iroha.institutional_fee.occurrence.v1\0",
+            r"iroha.institutional_fee.receipt.v1\0",
+            r"iroha.institutional_fee.result.v1\0",
+            r"iroha.institutional_fee.selector.v1\0",
+            r"iroha.institutional_fee.terms.v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Fixed hash-derived namespace for the account-wallet binding ledger key, not a digest over index/table contents.",
+        literals: &[r"iroha:kagemusha:account-wallet-index:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Derived reference-key identity over supplied scheme+wallet identifiers, not State contents or independent binding/finality proof.",
+        literals: &[r"iroha:kagemusha:account-wallet-reference:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "Exact existing cfg(test) names/paths exercised by storage-key roundtrip and original-fee custody tests. Keep explicit literal classification; do not change scanner exclusions.",
+        literals: &[
+            r"program.v1-2",
+            r"retail_fee_receipts_v1/fixture/terminal",
+            r"retail_fee_receipts_v1/original/history",
+        ],
+    },
+    OtherDomains {
         usage: Use::Name,
         reason: "Exact first-release wire identities of privacy consensus-policy scheduling, protocol-limit scheduling and the proof-free X.509 request, including built-in dispatch entries. They select instruction layouts; these identifiers compute no State digest and confer no governance or proof authority",
         literals: &[

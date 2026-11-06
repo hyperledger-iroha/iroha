@@ -97,6 +97,9 @@ pub mod pipeline;
 mod pipeline_gas_policy;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod pipeline_validity_policy;
+/// Explicit original-genesis source and State/network-bound pre-adoption policy custody.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod pre_adoption;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 mod resource_coherence;
 /// Internal privacy owner paths used by Core and Sumeragi-owned tests.

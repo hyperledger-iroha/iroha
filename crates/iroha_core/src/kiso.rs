@@ -1875,6 +1875,7 @@ mod tests {
                 verify_timeout: iroha_config::parameters::defaults::confidential::VERIFY_TIMEOUT,
             },
             crypto: iroha_config::parameters::actual::Crypto::default(),
+            pre_adoption_genesis: None,
             settlement: Settlement::default(),
             streaming: Streaming {
                 key_material: StreamingKeyMaterial::new(streaming_identity)

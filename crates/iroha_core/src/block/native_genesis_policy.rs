@@ -83,7 +83,8 @@ impl ValidBlock {
             .map_err(|error| Self::execution_context_error(error.to_string()))?;
         // Retain the exact derived context: a refusal then carries the fields it differs in.
         let actual_nexus = iroha_data_model::nexus::NexusAmxContextPreimageV1::new(
-            crate::sumeragi::staged_genesis_nexus_amx_context_preimage(state),
+            crate::sumeragi::staged_genesis_nexus_amx_context_preimage(state)
+                .map_err(|error| Self::execution_context_error(error.to_string()))?,
         );
         Self::require_native_genesis_policy(
             Hash::prehashed(metadata.sumeragi_context.execution_policy_hash),

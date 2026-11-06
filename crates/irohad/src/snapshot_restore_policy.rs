@@ -115,6 +115,49 @@ mod tests {
     }
 
     #[test]
+    fn parameter_local_source_and_pool_refusals_never_allow_empty_state() {
+        use iroha_core::state::{ParameterIngressError, ParameterRetentionError};
+        let pool = AllocationBudget::new(1);
+        let occupied = pool.try_reserve_bytes(1).unwrap();
+        for error in [
+            TryReadSnapshotError::StateParameterCell(mv::cell::CellInitializationError::Admission(
+                pool.try_reserve_bytes(1).unwrap_err(),
+            )),
+            TryReadSnapshotError::StateParameterIngress(ParameterIngressError::Allocation(
+                iroha_allocation::ChargedBufferError::Admission(
+                    pool.try_reserve_bytes(1).unwrap_err(),
+                ),
+            )),
+            TryReadSnapshotError::StateParameterIngress(
+                ParameterRetentionError::ForeignPool.into(),
+            ),
+            TryReadSnapshotError::StateParameterIngress(
+                ParameterRetentionError::ForeignPreAdoptionScope.into(),
+            ),
+            TryReadSnapshotError::PreAdoptionRequiresCommittedHistory,
+        ] {
+            for emergency_fast in [false, true] {
+                assert!(!snapshot_failure_allows_empty_state_fallback(
+                    &error,
+                    emergency_fast
+                ));
+            }
+        }
+        let semantic = TryReadSnapshotError::StateParameterIngress(
+            ParameterIngressError::ExecutorParameterIdentity,
+        );
+        assert!(snapshot_failure_allows_empty_state_fallback(
+            &semantic, false
+        ));
+        assert!(!snapshot_failure_allows_empty_state_fallback(
+            &semantic, true
+        ));
+        assert_eq!(pool.reserved_bytes(), 1);
+        drop(occupied);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn classification_borrows_raw_failure_and_preserves_original_release_observation() {
         use iroha_allocation::release::ReleaseRegistration;
         for kind in 0..8 {

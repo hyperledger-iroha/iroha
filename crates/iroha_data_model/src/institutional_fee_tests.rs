@@ -367,3 +367,53 @@ fn institutional_commitment_preimage_refuses_oversized_account_without_changing_
         Hash::new_from_chunks(&[b"iroha.institutional_fee.occurrence.v1\0", &original])
     );
 }
+
+#[test]
+fn institutional_instruction_constructors_preserve_exact_native_binary_and_json() {
+    use crate::isi::institutional_fee::{
+        ApproveInstitutionalPaymentV1, CancelInstitutionalPaymentV1, ProposeInstitutionalPaymentV1,
+    };
+    let exact_terms = terms(1_793_451_601_000);
+    let account_id = exact_terms.account_id.clone();
+    let proposal_id = Hash::new(b"public structural occurrence");
+    let terms_hash = exact_terms.terms_hash().unwrap();
+    macro_rules! unchanged {
+        ($ty:ty, $actual:expr, $original:expr) => {{
+            let actual = $actual;
+            let original = $original;
+            assert_eq!(actual, original);
+            let frame = norito::encode_canonical(&actual).unwrap();
+            assert_eq!(frame, norito::encode_canonical(&original).unwrap());
+            assert_eq!(norito::decode_canonical::<$ty>(&frame).unwrap(), actual);
+            let text = norito::json::to_json(&actual).unwrap();
+            assert_eq!(text, norito::json::to_json(&original).unwrap());
+            assert_eq!(norito::json::from_str::<$ty>(&text).unwrap(), actual);
+        }};
+    }
+    unchanged!(
+        ProposeInstitutionalPaymentV1,
+        ProposeInstitutionalPaymentV1::new([37; 32], exact_terms.clone()),
+        ProposeInstitutionalPaymentV1 {
+            proposal_nonce: [37; 32],
+            terms: exact_terms
+        }
+    );
+    unchanged!(
+        ApproveInstitutionalPaymentV1,
+        ApproveInstitutionalPaymentV1::new(account_id.clone(), proposal_id, terms_hash),
+        ApproveInstitutionalPaymentV1 {
+            account_id: account_id.clone(),
+            proposal_id,
+            terms_hash
+        }
+    );
+    unchanged!(
+        CancelInstitutionalPaymentV1,
+        CancelInstitutionalPaymentV1::new(account_id.clone(), proposal_id, terms_hash),
+        CancelInstitutionalPaymentV1 {
+            account_id,
+            proposal_id,
+            terms_hash
+        }
+    );
+}

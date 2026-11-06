@@ -25,6 +25,9 @@ pub enum StateRestoreError {
         "native World restoration requires fresh-State signed-genesis and certified-history replay"
     )]
     NativeExecutionReplayRequired,
+    /// An explicit historical source cannot authorize an empty State or genesis replay.
+    #[error("pre-adoption source requires a committed strict snapshot with original history")]
+    PreAdoptionRequiresCommittedHistory,
     /// The snapshot does not satisfy the canonical typed schema.
     #[error(transparent)]
     Serialization(#[from] json::Error),
@@ -1527,9 +1530,52 @@ impl KuraSeed {
     }
     fn into_state_from_snapshot_map(
         self,
+        map: SnapshotJsonMap<'_>,
+        allow_durable_recovery: bool,
+        replay_nexus: Option<&iroha_config::parameters::actual::Nexus>,
+    ) -> Result<Box<State>, StateRestoreError> {
+        self.into_state_from_snapshot_map_with_pre_adoption(
+            map,
+            allow_durable_recovery,
+            replay_nexus,
+            None,
+        )
+    }
+    pub(crate) fn into_state_from_json_str_with_pre_adoption(
+        self,
+        input: &str,
+        configured_nexus: &iroha_config::parameters::actual::Nexus,
+        source: &crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>,
+        allow_durable_recovery: bool,
+    ) -> Result<Box<State>, StateRestoreError> {
+        source
+            .require_destination(&self.execution_budget)
+            .map_err(|original| {
+                StateRestoreError::Parameters(parameter_cell::ParameterCellRestoreError::Ingress(
+                    crate::pipeline_gas_policy::ParameterIngressAttemptError::Original(
+                        original.into(),
+                    ),
+                ))
+            })?;
+        let map = SnapshotJsonMap::parse_admitted(
+            input,
+            "state",
+            STATE_SNAPSHOT_FIELDS,
+            &self.execution_budget,
+        )?;
+        self.into_state_from_snapshot_map_with_pre_adoption(
+            map,
+            allow_durable_recovery,
+            Some(configured_nexus),
+            Some(source),
+        )
+    }
+    fn into_state_from_snapshot_map_with_pre_adoption(
+        self,
         mut map: SnapshotJsonMap<'_>,
         allow_durable_recovery: bool,
         replay_nexus: Option<&iroha_config::parameters::actual::Nexus>,
+        pre_adoption: Option<&crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>>,
     ) -> Result<Box<State>, StateRestoreError> {
         map.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
         let world_value = map
@@ -1550,7 +1596,12 @@ impl KuraSeed {
             ivm: &ivm_runtime,
             _marker: PhantomData,
         };
-        let mut world = parse_world(&self.execution_budget, world_map, &ivm_seed)?;
+        let mut world = parse_world_with_pre_adoption(
+            &self.execution_budget,
+            world_map,
+            &ivm_seed,
+            pre_adoption,
+        )?;
         world.public_lane_validators =
             take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
                 .decode(
@@ -1636,6 +1687,19 @@ impl KuraSeed {
         let chain_id: ChainId = take_required(&mut map, "chain_id")?;
         let network_id: NetworkId = take_required(&mut map, "network_id")?;
         let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
+        if let Some(source) = pre_adoption {
+            if network_id != source.network_id() {
+                return Err(json::Error::InvalidField {
+                    field: "state.network_id".into(),
+                    message: "snapshot network differs from its authenticated original source"
+                        .into(),
+                }
+                .into());
+            }
+            if block_hashes.hash_count() < 2 {
+                return Err(StateRestoreError::PreAdoptionRequiresCommittedHistory);
+            }
+        }
         let committed_height =
             u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
                 field: "state.block_hashes".to_owned(),
@@ -3091,13 +3155,37 @@ fn take_parameters_cell(
     key: &str,
     execution_budget: &iroha_allocation::AllocationBudget,
 ) -> Result<Cell<RetainedStateParameters, iroha_allocation::AllocationCharge>, StateRestoreError> {
+    take_parameters_cell_with_pre_adoption(map, key, execution_budget, None)
+}
+fn take_parameters_cell_with_pre_adoption(
+    map: &mut SnapshotJsonMap<'_>,
+    key: &str,
+    execution_budget: &iroha_allocation::AllocationBudget,
+    pre_adoption: Option<&crate::pre_adoption::PreAdoptionSnapshotContextV1<'_>>,
+) -> Result<Cell<RetainedStateParameters, iroha_allocation::AllocationCharge>, StateRestoreError> {
     let source = map
         .remove(key)
         .ok_or_else(|| json::Error::missing_field(key))?;
     let result = match source {
-        SnapshotJsonField::Borrowed { raw } => parameter_cell::restore(raw, execution_budget),
+        SnapshotJsonField::Borrowed { raw } => match pre_adoption {
+            Some(context) => {
+                let (native_source, owner) = context.parts();
+                parameter_cell::restore_pre_adoption(raw, execution_budget, native_source, owner)
+            }
+            None => parameter_cell::restore(raw, execution_budget),
+        },
         #[cfg(test)]
         SnapshotJsonField::Owned(value) => {
+            if pre_adoption.is_some() {
+                return Err(StateRestoreError::Serialization(
+                    json::Error::InvalidField {
+                        field: key.into(),
+                        message:
+                            "selected source restoration requires exact canonical original bytes"
+                                .into(),
+                    },
+                ));
+            }
             // Authored test Value has no authenticated original byte order. Its
             // rendering belongs to fixture construction, never production ingress.
             let authored = json::to_json(&value)?;

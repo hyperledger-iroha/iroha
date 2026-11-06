@@ -1499,6 +1499,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             verify_timeout: defaults::confidential::VERIFY_TIMEOUT,
         },
         crypto: A::Crypto::default(),
+        pre_adoption_genesis: None,
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
             key_material: StreamingKeyMaterial::new(checked_random_keypair(

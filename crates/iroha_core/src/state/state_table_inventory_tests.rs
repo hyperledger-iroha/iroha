@@ -688,7 +688,7 @@ const ROOTS: &[Root] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/sumeragi/genesis_meta.rs",
-                "pub fn staged_genesis_nexus_amx_context_hash(staged: &StateBlock<'_>) -> Hash {",
+                "pub fn staged_genesis_nexus_amx_context_hash(",
             ),
             (
                 "crates/iroha_config/src/parameters/actual.rs",
@@ -700,7 +700,7 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_core/src/block/native_genesis_policy.rs",
-                "crate::sumeragi::staged_genesis_nexus_amx_context_preimage(state),",
+                "crate::sumeragi::staged_genesis_nexus_amx_context_preimage(state)",
             ),
         ],
     },
@@ -1267,6 +1267,114 @@ const ROOTS: &[Root] = &[
         ],
     },
     Root {
+        id: "institutional_runtime_selection_snapshot",
+        class: RootClass::CertifiedWitnessValue,
+        carrier: "InstitutionalRuntimeSelectionCommitmentV1 at reserved fixed ordinary-write key, with per-block sparse inclusion under certified ordinary_writes_root",
+        keyed: false,
+        scope: "Actual Universal Global selection/services-profile/protocol/selector/interfaces/implementation and account eligibility at exact block height/timestamp. Baseline without new-service publication is unavailable/checkpoint-only, never synthetic inactive state.",
+        construction: "Canonical exact Native value; its selected IDs are original definition/selection identities. Sparse ordinary-write proof binds the complete bytes, not an independent State root.",
+        witnesses: "the fixed-key sparse Merkle path under the certified ordinary-write root; not a keyed State read",
+        owner: "G.3",
+        disposition: "Retained certified per-block witness value only; State-read consumers still require keyed State witnesses. No new publication/proof protocol is added by inventory classification.",
+        defect: None,
+        domains: &[],
+        evidence: &[
+            (
+                "crates/iroha_core/src/institutional_fee/capture.rs",
+                "let commitment = InstitutionalRuntimeSelectionCommitmentV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub struct InstitutionalRuntimeSelectionCommitmentV1 {",
+            ),
+            (
+                "crates/iroha_core/src/query/native_receipts.rs",
+                "pub fn institutional_runtime_selection_witness(",
+            ),
+        ],
+    },
+    Root {
+        id: "institutional_fee_accounting_records",
+        class: RootClass::CertifiedWitnessValue,
+        carrier: "InstitutionalFeeEvidenceSnapshotV1.records_root/count and ending account_heads in reserved ordinary-write snapshot; each exact original record is also a reserved witnessed write",
+        keyed: false,
+        scope: "Selected service block changes: immutable executed receipts joined to original proposals and selector/account heads, sorted by exact account+sequence. Baseline absence is never an empty corpus.",
+        construction: "Native typed-leaf Merkle root/count or fixed empty domain, authenticated with exact complete ordinary-write source and Global result",
+        witnesses: "the fixed-key sparse ordinary-write opening plus exact bounded original record corpus; application accounting, not canonical table State membership",
+        owner: "G.3",
+        disposition: "Retained per-block accounting application statement; not canonical table State-read authority, no replacement for keyed State witnesses.",
+        defect: None,
+        domains: &[r"iroha.institutional_fee.accounting.empty.v1"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/institutional_fee/accounting.rs",
+                "snapshot.bind_records(&records)?;",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_evidence.rs",
+                "self.records_root = MerkleTree::<InstitutionalFeeEvidenceRecordV1>::root_from_typed_leaves(",
+            ),
+            (
+                "crates/iroha_core/src/receiver_snapshot/institutional_accounting.rs",
+                "pub fn institutional_fee_evidence_block_proof_v1(",
+            ),
+        ],
+    },
+    Root {
+        id: "runtime_fee_obligation_originals",
+        class: RootClass::LocalBindingDigest,
+        carrier: "Private FeeObligationInventory.originals_hash retained only inside LiveObligations during native activation",
+        keyed: false,
+        scope: "Original pricing parameter and exact protected retail/reward/conversion key/value rows in retained native order",
+        construction: "Domain-separated streamed exact presence/length/key/value bytes; no State-witness or persisted carrier",
+        witnesses: "none: private original-custody comparison; mismatches require local recovery",
+        owner: "Native runtime activation original-custody owner",
+        disposition: "kept only as original-custody comparison; failure is local UnsupportedRuntime/RecoveryRequired, not a verdict on consensus or transaction data. No State-read/finality authority or protocol root. It never authenticates State reads or determines transaction validity; the maintained failure path is local recovery required.",
+        defect: None,
+        domains: &[r"iroha:runtime:fee-obligation-inventory:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/runtime/obligations/fee.rs",
+                "originals_hash: Option<Hash>,",
+            ),
+            (
+                "crates/iroha_core/src/runtime/change_set.rs",
+                "if preserve_fee_originals && !live.fee_originals_unchanged(wtx) {",
+            ),
+            (
+                "crates/iroha_core/src/sumeragi/executor/preparation.rs",
+                "| StateStorageAdmissionError::UnsupportedRuntime { .. }",
+            ),
+        ],
+    },
+    Root {
+        id: "runtime_institutional_originals",
+        class: RootClass::LocalBindingDigest,
+        carrier: "Private runtime::obligations::institutional::Inventory.originals_hash retained only inside LiveObligations",
+        keyed: false,
+        scope: "Original canonical proposal/receipt/head key/value bytes in exact Native iterator order",
+        construction: "Domain-separated exact family discriminator/length/key/value stream",
+        witnesses: "none: private original-custody comparison; mismatches require local recovery",
+        owner: "Native runtime activation original-custody owner",
+        disposition: "kept only as original-custody comparison through actual local UnsupportedRuntime/RecoveryRequired. Cannot declare State-read authority, consensus/transaction invalidity, renewed payment approval or monetary finality. It never authenticates State reads or determines transaction validity; the maintained failure path is local recovery required.",
+        defect: None,
+        domains: &[r"iroha:runtime:institutional-originals:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/runtime/obligations/institutional.rs",
+                "originals_hash: Option<Hash>,",
+            ),
+            (
+                "crates/iroha_core/src/runtime/change_set.rs",
+                "if preserve_fee_originals && !live.fee_originals_unchanged(wtx) {",
+            ),
+            (
+                "crates/iroha_core/src/sumeragi/executor/preparation.rs",
+                "| StateStorageAdmissionError::UnsupportedRuntime { .. }",
+            ),
+        ],
+    },
+    Root {
         id: "retail_fee_receipt_head_root",
         class: RootClass::CertifiedStateRoot,
         carrier: "FeeEvidenceSnapshotV1.account_heads_root: certified through the fee-evidence write under ordinary_writes_root; its tree nodes are rows of world.smart_contract_state",
@@ -1797,7 +1905,12 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/receiver_snapshot.rs",
-        uses: &[("MerkleTree", 2), ("smt::", 5)],
+        uses: &[("MerkleTree", 2), ("smt::", 6)],
+        owner: UseOwner::Roots(&["execution_witness_roots"]),
+    },
+    ConstructionUse {
+        path: "crates/iroha_core/src/receiver_snapshot/institutional_accounting.rs",
+        uses: &[("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
@@ -2040,6 +2153,11 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_data_model/src/fee_evidence.rs",
         uses: &[("MerkleTree", 5)],
         owner: UseOwner::Roots(&["fee_evidence_record_root"]),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/institutional_fee_evidence.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Roots(&["institutional_fee_accounting_records"]),
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/load_finality.rs",
@@ -2588,6 +2706,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "PublishedBlockHashes",
     "PublishedSet",
     "PublishedTransactions",
+    "RetainedStateParameters",
     "SccpHistoryNodeCache",
     "Set",
     "SetBlock",
@@ -2599,6 +2718,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "State",
     "StateBlock",
     "StateBlockFields",
+    "StateParameters",
     "StateQueryView",
     "StateReadOnly",
     "StateReadOnlyWithTransactions",
@@ -2651,6 +2771,9 @@ const ROOT_BEARING_RECORDS: &[&str] = &[
     "CapturedCanonicalTables",
     "CapturedMembershipTables",
     "CapturedSnapshotIdentity",
+    "FeeObligationInventory",
+    "Inventory",
+    "LiveObligations",
     "LocalRetailContractStateSnapshotV1",
     "MembershipRootPublicationResult",
     "NativeExecutionTipRecord",
@@ -3588,6 +3711,285 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
             (
                 FEE_REWARDS,
                 "let mut key = vec![FEE_EVIDENCE_RECORD_TAG_V1];",
+            ),
+        ],
+    },
+    WitnessFamily {
+        id: "institutional_selected_fee_evidence",
+        tags: &[
+            "InstitutionalRuntimeSelection",
+            "InstitutionalAccounting",
+            "InstitutionalAccountingRecord",
+        ],
+        key: "fixed DD runtime-selection and DE accounting snapshot keys; DF followed by Native Hash(canonical(account, sequence)) for each original record",
+        value: "complete selected runtime/eligibility snapshot, exact end-of-block accounting snapshot and every original receipt joined to its immutable proposal/specification",
+        reads: false,
+        fields: &[],
+        source: "actual execution network/height/header time, selected compiled protocol closure and original changed receipt journal; baseline emits none of these writes",
+        derivation: &[
+            (
+                "crates/iroha_core/src/institutional_fee/capture.rs",
+                "pub(crate) fn capture_runtime_selection(",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee/capture.rs",
+                "pub(super) fn account_eligibility(",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee.rs",
+                "pub(crate) fn selected_protocol(",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee.rs",
+                "fn exact_expectation(world: &impl WorldReadOnly) -> ExpectationV1 {",
+            ),
+            (
+                "crates/iroha_core/src/retail_fee.rs",
+                "pub(crate) fn has_protected_enrollment_record(",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs",
+                "pub fn read_registered_account_state<W: WorldReadOnly>(",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs",
+                "fn validate_registered_account_state<W: WorldReadOnly>(",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee/accounting.rs",
+                "pub(crate) fn capture_accounting(",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee/accounting.rs",
+                "fn capture_from_touches<'a>(",
+            ),
+        ],
+        accessors: &[
+            ("account", Access::Field("world.accounts")),
+            (
+                "institutional_fee_heads_v1",
+                Access::Field("world.institutional_fee_heads_v1"),
+            ),
+            (
+                "institutional_fee_proposals_v1",
+                Access::Field("world.institutional_fee_proposals_v1"),
+            ),
+            (
+                "institutional_fee_receipts_v1",
+                Access::Field("world.institutional_fee_receipts_v1"),
+            ),
+            (
+                "runtime_definitions",
+                Access::Field("world.runtime_definitions"),
+            ),
+            (
+                "runtime_selection",
+                Access::Field("world.runtime_selection"),
+            ),
+            (
+                "smart_contract_state",
+                Access::Field("world.smart_contract_state"),
+            ),
+        ],
+        digests: &[
+            "institutional_runtime_selection_snapshot",
+            "institutional_fee_accounting_records",
+        ],
+        value_types: &[
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub struct InstitutionalRuntimeSelectionCommitmentV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub enum InstitutionalProtocolStateV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub struct InstitutionalSelectedProtocolV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub struct InstitutionalAccountEligibilityV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub enum InstitutionalMultisigSpecV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_projection.rs",
+                "pub enum InstitutionalSpecRefusalV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_evidence.rs",
+                "pub struct InstitutionalFeeEvidenceSnapshotV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_evidence.rs",
+                "pub struct InstitutionalFeeEvidenceRecordV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee.rs",
+                "pub struct InstitutionalFeeWindowPolicyV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee.rs",
+                "pub struct InstitutionalFeeTermsV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee.rs",
+                "pub struct InstitutionalFeeProposalV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee.rs",
+                "pub enum InstitutionalFeeProposalStatusV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee.rs",
+                "pub struct InstitutionalFeeReceiptV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee.rs",
+                "pub struct InstitutionalFeeHeadV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/runtime/definition.rs",
+                "pub struct BindingV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/runtime/lifecycle.rs",
+                "pub struct ExpectationV1 {",
+            ),
+            (
+                "crates/iroha_data_model/src/runtime/lifecycle.rs",
+                "pub enum RootScopeV1 {",
+            ),
+        ],
+        hashes: &[
+            (
+                "InstitutionalSelectedProtocolV1.selector_hash",
+                HashUse::State("institutional_runtime_selection_snapshot"),
+            ),
+            (
+                "InstitutionalSelectedProtocolV1.execution_expectation_hash",
+                HashUse::State("institutional_runtime_selection_snapshot"),
+            ),
+            (
+                "InstitutionalFeeEvidenceSnapshotV1.execution_expectation_hash",
+                HashUse::State("institutional_runtime_selection_snapshot"),
+            ),
+            (
+                "InstitutionalFeeEvidenceSnapshotV1.records_root",
+                HashUse::State("institutional_fee_accounting_records"),
+            ),
+            (
+                "InstitutionalFeeHeadV1.receipt_hash",
+                HashUse::State("institutional_fee_accounting_records"),
+            ),
+            (
+                "InstitutionalFeeTermsV1.selector_hash",
+                HashUse::Block(
+                    "original proposal selector identity, copied with the immutable terms; not current selector State-read authority",
+                ),
+            ),
+            (
+                "InstitutionalFeeTermsV1.multisig_spec_hash",
+                HashUse::Block(
+                    "content hash of the proposal original native specification, retained as original consent",
+                ),
+            ),
+            (
+                "InstitutionalFeeTermsV1.pricing_policy_hash",
+                HashUse::Block(
+                    "pricing-policy identity in original proposal consent, not a proof of current policy State",
+                ),
+            ),
+            (
+                "InstitutionalFeeProposalV1.proposal_id",
+                HashUse::Block("domain-separated proposal occurrence identity"),
+            ),
+            (
+                "InstitutionalFeeProposalV1.proposal_nonce",
+                HashUse::Block("original signed maker nonce, not a State digest"),
+            ),
+            (
+                "InstitutionalFeeProposalV1.terms_hash",
+                HashUse::Block("content hash of the original proposal terms"),
+            ),
+            (
+                "InstitutionalFeeProposalV1.proposal_transaction_hash",
+                HashUse::Block("original signed proposal transaction identity"),
+            ),
+            (
+                "InstitutionalFeeReceiptV1.previous_receipt_hash",
+                HashUse::State("institutional_fee_accounting_records"),
+            ),
+            (
+                "InstitutionalFeeReceiptV1.receipt_id",
+                HashUse::Block("domain-separated immutable receipt identity"),
+            ),
+            (
+                "InstitutionalFeeReceiptV1.proposal_id",
+                HashUse::Block("original proposal occurrence identity retained in the receipt"),
+            ),
+            (
+                "InstitutionalFeeReceiptV1.terms_hash",
+                HashUse::Block("content hash of the original receipt terms"),
+            ),
+            (
+                "InstitutionalFeeReceiptV1.proposal_transaction_hash",
+                HashUse::Block(
+                    "original signed proposal transaction identity retained in the receipt",
+                ),
+            ),
+            (
+                "InstitutionalFeeReceiptV1.execution_transaction_hash",
+                HashUse::Block("successful approval transaction identity"),
+            ),
+        ],
+        opaque: &[
+            (
+                "NetworkId",
+                "genesis-derived network identity, not a canonical State-read root",
+            ),
+            (
+                "AccountId",
+                "canonical subject/controller identity, copied without a new State digest",
+            ),
+            (
+                "AssetId",
+                "canonical scoped asset holding identity in original consent",
+            ),
+            (
+                "DefinitionId",
+                "immutable content-addressed runtime definition identity, not a complete State root",
+            ),
+            (
+                "SelectionId",
+                "content identity of the exact root selection; its State-derived selection facts belong to institutional_runtime_selection_snapshot, not canonical State-read authority",
+            ),
+            ("DataSpaceId", "root-scope dataspace identity"),
+        ],
+        evidence: &[
+            (
+                "crates/iroha_core/src/state.rs",
+                "crate::institutional_fee::capture_runtime_selection(",
+            ),
+            (
+                "crates/iroha_core/src/state.rs",
+                "crate::institutional_fee::capture_accounting(",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee/capture.rs",
+                "key: INSTITUTIONAL_RUNTIME_SELECTION_WITNESS_KEY_V1.to_vec(),",
+            ),
+            (
+                "crates/iroha_core/src/institutional_fee/accounting.rs",
+                "key: INSTITUTIONAL_ACCOUNTING_WITNESS_KEY_V1.to_vec(),",
+            ),
+            (
+                "crates/iroha_data_model/src/institutional_fee_evidence.rs",
+                "let mut key = vec![INSTITUTIONAL_ACCOUNTING_RECORD_TAG_V1];",
             ),
         ],
     },
@@ -12835,5 +13237,135 @@ fn parent_service_byte_custody_inventory_preserves_exact_leaf_and_rejects_hidden
     assert_eq!(
         unclassified_value_fields(&types, parent.hashes, parent.opaque),
         ["unclassified hash field Storage.shadow_root: Hash"]
+    );
+}
+
+#[test]
+fn institutional_inventory_keeps_certified_values_and_original_custody_distinct() {
+    for id in [
+        "institutional_runtime_selection_snapshot",
+        "institutional_fee_accounting_records",
+    ] {
+        let row = ROOTS.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.class, RootClass::CertifiedWitnessValue, "{id}");
+        assert!(!row.keyed && row.defect.is_none());
+        assert!(row.witnesses.contains("ordinary-write"));
+    }
+    for id in [
+        "runtime_fee_obligation_originals",
+        "runtime_institutional_originals",
+    ] {
+        let row = ROOTS.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.class, RootClass::LocalBindingDigest, "{id}");
+        assert!(!row.class.certified());
+        assert!(row.witnesses.starts_with("none"));
+        assert!(
+            row.disposition
+                .contains("never authenticates State reads or determines transaction validity")
+        );
+    }
+    let activation = source("crates/iroha_core/src/runtime/change_set.rs");
+    assert!(
+        activation.contains("if preserve_fee_originals && !live.fee_originals_unchanged(wtx) {")
+    );
+    assert!(
+        activation
+            .contains("return Err(crate::state::StateStorageAdmissionError::UnsupportedRuntime {")
+    );
+    let preparation = source("crates/iroha_core/src/sumeragi/executor/preparation.rs");
+    assert!(preparation.contains("| StateStorageAdmissionError::UnsupportedRuntime { .. }"));
+    assert!(preparation.contains("PublicationError::RecoveryRequired(original.to_string())"));
+}
+
+#[test]
+fn source_scan_covers_obligation_hash_records_without_exempting_kura_inventory() {
+    for (path, names) in [
+        (
+            "crates/iroha_core/src/runtime/obligations/fee.rs",
+            &["capture", "of"][..],
+        ),
+        (
+            "crates/iroha_core/src/runtime/obligations/institutional.rs",
+            &["capture"][..],
+        ),
+        ("crates/iroha_core/src/runtime/obligations.rs", &["of"][..]),
+    ] {
+        let text = source(path);
+        let (_, code) = split_source(&text);
+        let matches = fn_signatures(&code)
+            .into_iter()
+            .filter(|f| f.reads_state && f.returns_hash)
+            .collect::<Vec<_>>();
+        for name in names {
+            assert_eq!(
+                matches.iter().filter(|f| f.name == *name).count(),
+                1,
+                "{path}: {name}"
+            );
+            assert!(
+                STATE_HASH_FUNCTIONS
+                    .iter()
+                    .any(|f| f.path == path && f.name == *name && f.count == 1)
+            );
+        }
+    }
+    // These unrelated existing Inventory types have no State-reading hash result. They
+    // remain in the ordinary scan; adding a match must fail and be classified, never skipped.
+    for path in [
+        "crates/iroha_core/src/kura/fastpq_artifact_store.rs",
+        "crates/iroha_core/src/kura/resource_inventory.rs",
+    ] {
+        let text = source(path);
+        let (_, code) = split_source(&text);
+        let found = fn_signatures(&code)
+            .into_iter()
+            .filter(|f| f.reads_state && f.returns_hash)
+            .map(|f| f.name)
+            .collect::<Vec<_>>();
+        assert!(
+            found.is_empty(),
+            "review each new actual Kura Inventory reader: {path}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn institutional_witness_inventory_walks_originals_and_rejects_nested_hashes() {
+    let family = WITNESS_FAMILIES
+        .iter()
+        .find(|family| family.id == "institutional_selected_fee_evidence")
+        .unwrap();
+    assert_eq!(
+        family.tags,
+        [
+            "InstitutionalRuntimeSelection",
+            "InstitutionalAccounting",
+            "InstitutionalAccountingRecord"
+        ]
+    );
+    assert_eq!(
+        family_fields(family),
+        [
+            "world.accounts",
+            "world.institutional_fee_heads_v1",
+            "world.institutional_fee_proposals_v1",
+            "world.institutional_fee_receipts_v1",
+            "world.runtime_definitions",
+            "world.runtime_selection",
+            "world.smart_contract_state"
+        ]
+    );
+    let mut types = family_value_types(family);
+    assert!(unclassified_value_fields(&types, family.hashes, family.opaque).is_empty());
+    // Original rows remain walked even though capture copies them unchanged. A new
+    // nested hash must never be hidden by treating the original as opaque bytes.
+    let terms = types
+        .iter_mut()
+        .find(|(name, _)| *name == "InstitutionalFeeTermsV1")
+        .unwrap();
+    terms.1.push(("shadow_root".to_owned(), "Hash".to_owned()));
+    assert_eq!(
+        unclassified_value_fields(&types, family.hashes, family.opaque),
+        ["unclassified hash field InstitutionalFeeTermsV1.shadow_root: Hash"]
     );
 }

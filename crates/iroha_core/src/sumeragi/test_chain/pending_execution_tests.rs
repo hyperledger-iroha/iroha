@@ -381,7 +381,8 @@ fn prepared_genesis_derives_then_enforces_both_signed_native_policies() {
     );
     assert_eq!(
         iroha_crypto::Hash::prehashed(metadata.sumeragi_context.nexus_amx_context_hash),
-        super::super::super::staged_genesis_nexus_amx_context_hash(&overlay),
+        super::super::super::staged_genesis_nexus_amx_context_hash(&overlay)
+            .expect("validated fixture AMX policy"),
     );
     drop(overlay);
     assert_eq!(prepared.state.view().height(), 0);

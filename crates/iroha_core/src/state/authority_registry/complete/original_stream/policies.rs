@@ -44,6 +44,10 @@ pub(super) fn append(
     {
         return Err(CaptureError::Changed("world.parameters"));
     }
+    // This future complete-State definition retains its ordinary immutable meaning. A
+    // pre-adoption owner cannot silently introduce a different selected policy preimage.
+    nexus_policy::require_ordinary_definition(current_parameters).map_err(CaptureError::Codec)?;
+    nexus_policy::require_ordinary_definition(before_parameters).map_err(CaptureError::Codec)?;
     if current_parameters.root_fees().is_none()
         || (fields._curr_block.height().get() > 1 && before_parameters.root_fees().is_none())
     {

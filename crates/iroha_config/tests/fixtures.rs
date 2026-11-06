@@ -2333,23 +2333,26 @@ fn crypto_section_defaults_applied() {
     );
 }
 #[test]
-fn crypto_section_rejects_retired_admission_overrides() {
-    for (field, value, unknown) in [
-        ("allowed_signing", "['ed25519']", "allowed_signing"),
-        ("curves.allowed_curve_ids", "[1]", "curves"),
+fn crypto_section_cannot_select_admission_from_unqualified_historical_data() {
+    for (field, value) in [
+        ("allowed_signing", "['ed25519']"),
+        ("curves.allowed_curve_ids", "[1]"),
     ] {
         let table = format!("[crypto]\n{field} = {value}\n")
             .parse()
-            .expect("well-formed retired configuration");
-        let error = ConfigReader::new()
+            .expect("well-formed historical DATA");
+        let user = ConfigReader::new()
             .read_toml_with_extends(fixtures_dir().join("base.toml"))
             .expect("base config should load")
             .with_toml_source(TomlSource::inline(table))
             .read_and_complete::<UserConfig>()
-            .expect_err("node configuration must not select crypto admission policy");
+            .expect("known historical DATA is parsed without selecting runtime authority");
+        let error = user
+            .parse()
+            .expect_err("incomplete historical DATA cannot select an actual source profile");
         let report = strip_ansi_codes(&format!("{error:?}"));
         assert!(
-            report.contains(&format!("unknown parameter: `crypto.{unknown}`")),
+            report.contains("legacy genesis") && report.contains("nexus.staking"),
             "{report}"
         );
     }
