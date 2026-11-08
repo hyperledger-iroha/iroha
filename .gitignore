@@ -420,3 +420,7 @@ tools/soranet-relay/.tmp*
 !/docs/validation/parliament_ballot_request_machine/components/response-l0/source/target/
 !/docs/validation/parliament_ballot_request_machine/reviews/generator/check.log
 !/docs/validation/parliament_ballot_lifetime_ledger/capture/source-snapshots/target/
+
+# Generated widget bundles and package installs are not native source inputs.
+/javascript/iroha_connect_widget/dist/
+/javascript/iroha_connect_widget/node_modules/
