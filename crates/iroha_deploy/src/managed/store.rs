@@ -261,6 +261,15 @@ impl ManagedStore {
         Ok(self.networks.open_child(name)?)
     }
 
+    /// Whether a generation has been published for this context, without creating anything.
+    pub(super) fn generation_exists(&self, name: &str) -> Result<bool> {
+        validate_name(name)?;
+        match self.networks.open_child_optional(name)? {
+            Some(network) => Ok(generation::read_optional(&network)?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// Start or reconnect to a named network, preparing its generation only once.
     ///
     /// Canonical generation runs only for a new context, with private fixed-path seed custody

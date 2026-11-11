@@ -990,15 +990,6 @@ impl ManagedStore {
         self.dataspace_status_until(name, Instant::now() + transport::IO_TIMEOUT * 2)
     }
 
-    /// Whether a generation has been published for this context, without creating anything.
-    fn generation_exists(&self, name: &str) -> Result<bool> {
-        match self.directory(name) {
-            Ok(network) => Ok(generation::read_optional(&network)?.is_some()),
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     fn dataspace_status_until(
         &self,
         name: &str,
