@@ -1834,7 +1834,7 @@ fn invalid_child_choices_fail_before_parent_io_or_custody() {
         &InstalledNetworkProfiles::new(vec![profile(
             "fixture-parent-chain",
             369,
-            "https://fixture.invalid/",
+            "http://127.0.0.1:9/",
         )])
         .unwrap(),
     );
@@ -1871,4 +1871,83 @@ fn invalid_child_choices_fail_before_parent_io_or_custody() {
     }
     assert!(store.contexts().unwrap().is_empty());
     assert!(!root.join("attachments").exists());
+}
+
+#[test]
+fn unprepared_existing_owner_context_needs_its_key_and_corrects_choices_before_parent_io() {
+    let _guard = super::super::native_test_guard();
+    let temporary = tempfile::tempdir().unwrap();
+    let store = ManagedStore::open(&temporary.path().join("managed")).unwrap();
+    let installed = profile("fixture-parent-chain", 369, "http://127.0.0.1:9/");
+    let runtime = runtime(
+        &temporary.path().join("bundle"),
+        &InstalledNetworkProfiles::new(vec![installed.clone()]).unwrap(),
+    );
+    let owner = KeyPair::from_seed(vec![81; 32], Algorithm::Ed25519);
+    let retained = ChildBinding::from_options(&PrivateChildOptions {
+        owner: Some(owner.clone()),
+        chain_id: Some("cbsi-private-root-81".into()),
+        account_chain_discriminant: Some(369),
+        torii_listen: Some("127.0.0.1:18080".parse().unwrap()),
+    });
+    let binding = Binding {
+        profile: ProfileBinding::from_profile(&installed),
+        spec: super::super::tests::private_spec(),
+        account_alias: "admin".into(),
+        context: None,
+        child: retained.clone(),
+    };
+    let directory = store
+        .publish_attachment(
+            "privateapp",
+            &[("request.lock", b""), (BINDING, &encode(&binding).unwrap())],
+        )
+        .unwrap();
+    let request = DataspaceRequest {
+        name: "privateapp".into(),
+        network: "fixture".into(),
+        alias: "privateapp".into(),
+        account_alias: "admin".into(),
+        timeout: MAX_ATTACH,
+    };
+    // Without the owner's key no generation can be prepared, and nothing is rewritten.
+    let error = store
+        .up_dataspace_with(&runtime, &request, &PrivateChildOptions::default())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("--owner-key-file"), "{error}");
+    assert_eq!(read_binding(&directory).unwrap().child, retained);
+    // A generated-owner request cannot silently replace the existing owner either.
+    assert!(
+        store
+            .up_dataspace_with(
+                &runtime,
+                &request,
+                &PrivateChildOptions {
+                    chain_id: Some("cbsi-private-root-82".into()),
+                    ..PrivateChildOptions::default()
+                },
+            )
+            .is_err()
+    );
+    // Before any generation exists, an explicit correction is retained (the parent read that
+    // follows fails offline here) while omitted choices keep their original values.
+    assert!(
+        store
+            .up_dataspace_with(
+                &runtime,
+                &request,
+                &PrivateChildOptions {
+                    owner: Some(owner.clone()),
+                    torii_listen: Some("127.0.0.1:18090".parse().unwrap()),
+                    ..PrivateChildOptions::default()
+                },
+            )
+            .is_err()
+    );
+    let corrected = read_binding(&directory).unwrap().child;
+    assert_eq!(corrected.torii_listen.as_deref(), Some("127.0.0.1:18090"));
+    assert_eq!(corrected.chain_id, retained.chain_id);
+    assert_eq!(corrected.existing_owner, retained.existing_owner);
+    assert!(store.contexts().unwrap().is_empty());
 }

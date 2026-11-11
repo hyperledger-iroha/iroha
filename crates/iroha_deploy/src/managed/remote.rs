@@ -844,29 +844,31 @@ impl ManagedStore {
                 "context already selects a different dataspace or owner alias".into(),
             ));
         }
-        if binding.context.is_none() && !self.generation_exists(&request.name)? {
-            // Nothing is prepared or provisioned yet, so explicit choices may still be corrected
-            // (for example after a busy Torii port); omitted ones keep their retained values.
+        // Nothing is prepared or provisioned before a generation exists, so explicit choices may
+        // still be corrected then (for example after a busy Torii port); omitted ones keep their
+        // retained values. Afterwards every explicit choice must match.
+        let correctable = binding.context.is_none() && !self.generation_exists(&request.name)?;
+        let choices = if correctable {
             let merged = binding.child.merged_with(&requested);
-            if merged != binding.child {
-                merged.validate()?;
-                binding.child = merged;
-                directory.write_atomic(BINDING, &encode(&binding)?, PublishMode::Replace)?;
-            }
+            merged.validate()?;
+            merged
         } else {
             binding.child.admit(&requested)?;
-        }
+            binding.child.clone()
+        };
         // Preparing a generation for an existing owner needs that owner's key again; a
         // generated replacement would silently change the parent owner and genesis signer.
-        if binding.context.is_none()
-            && binding.child.existing_owner.is_some()
-            && child.owner.is_none()
+        if binding.context.is_none() && choices.existing_owner.is_some() && child.owner.is_none()
         {
             return Err(Error::Invalid(
                 "this context reuses an existing parent owner; pass the same --owner-key-file until its child is prepared".into(),
             ));
         }
-        let creation = binding.child.creation_options(child.owner.clone())?;
+        let creation = choices.creation_options(child.owner.clone())?;
+        if choices != binding.child {
+            binding.child = choices;
+            directory.write_atomic(BINDING, &encode(&binding)?, PublishMode::Replace)?;
+        }
         advance_profile(&directory, &mut binding, profile)?;
         // A completed binding permanently remembers the child even if its local generation
         // is reset. Do not generate replacement keys before detecting that mismatch.
