@@ -733,7 +733,7 @@ fn prepare_fresh(
             &api_token,
             &torii_host.addr_literal(peers[index].api_port),
         )?;
-        managed_peer_config(&configured, &managed_node_dir(render_root, index))
+        managed_peer_config(&configured, &managed_node_dir(render_root, index), &chain)
     };
     let bootstrap = render(
         &root,

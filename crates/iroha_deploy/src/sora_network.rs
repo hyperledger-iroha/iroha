@@ -7175,7 +7175,11 @@ fn prepare_managed_node_directories(out_dir: &Path, peer_count: usize) -> Result
     Ok(())
 }
 
-fn managed_peer_config(rendered: &str, data_dir: &Path) -> Result<Zeroizing<String>> {
+fn managed_peer_config(
+    rendered: &str,
+    data_dir: &Path,
+    managed_chain: &str,
+) -> Result<Zeroizing<String>> {
     use toml::Value;
     let mut table = crate::secret_toml::Table::new(crate::secret_toml::parse_table(
         rendered,
@@ -7189,7 +7193,7 @@ fn managed_peer_config(rendered: &str, data_dir: &Path) -> Result<Zeroizing<Stri
         table.get("sumeragi").and_then(Value::as_table).is_some(),
         "generated validator configuration has no sumeragi section"
     );
-    managed_puzzle::apply_if_loopback(&mut table);
+    managed_puzzle::apply_if_loopback(&mut table, managed_chain);
     toml::to_string(&*table)
         .map(Zeroizing::new)
         .map_err(|_| eyre!("cannot encode managed validator configuration"))
@@ -7203,7 +7207,7 @@ mod managed_tests {
     fn native_layout_uses_data_dir_without_inherited_descriptor() {
         let source = "chain = 'local'\n[sumeragi]\nrole = 'validator'\n";
         let directory = Path::new("/private/runtime/peer0");
-        let rendered = managed_peer_config(source, directory).unwrap();
+        let rendered = managed_peer_config(source, directory, DEFAULT_CHAIN_ID).unwrap();
         let table = rendered.parse::<toml::Table>().unwrap();
         assert_eq!(table["data_dir"].as_str(), directory.to_str());
         assert_eq!(table["sumeragi"]["role"].as_str(), Some("validator"));
@@ -7214,7 +7218,7 @@ mod managed_tests {
                 .get("mint_finality_seed_fd")
                 .is_none()
         );
-        assert!(managed_peer_config("[other]\nx=1", directory).is_err());
+        assert!(managed_peer_config("[other]\nx=1", directory, DEFAULT_CHAIN_ID).is_err());
     }
 
     #[test]
