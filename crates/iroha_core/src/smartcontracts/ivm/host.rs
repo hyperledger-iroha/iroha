@@ -14278,7 +14278,9 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let mut vm = ivm::IVM::new(1_000);
         let pointer = store_tlv(&mut vm, PointerType::AccountId, &norito_blob(&account));
         vm.set_register(10, pointer);
-        host.syscall(ivm::syscalls::SYSCALL_REGISTER_ACCOUNT, &mut vm)
+        // Unlabeled account registration has a reviewed private-root owner; account removal
+        // does not, so a generated removal must still stop at the scope boundary.
+        host.syscall(ivm::syscalls::SYSCALL_UNREGISTER_ACCOUNT, &mut vm)
             .expect("VM produces one canonical native instruction");
         assert_eq!(host.queued.len(), 1);
         let error = host

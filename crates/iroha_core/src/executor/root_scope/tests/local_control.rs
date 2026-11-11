@@ -178,16 +178,24 @@ fn root_state(private: bool) -> (State, DataSpaceId) {
         ..Default::default()
     };
     nexus.configured_dataspace_catalog = nexus.dataspace_catalog.clone();
-    nexus.lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
-        1_u32.try_into().unwrap(),
-        vec![iroha_data_model::nexus::LaneConfig {
-            dataspace_id: ds,
-            alias: ALIAS.into(),
-            ..iroha_data_model::nexus::LaneConfig::default()
-        }],
-    )
-    .unwrap();
-    nexus.configured_lane_catalog = nexus.lane_catalog.clone();
+    if private {
+        // A private root's sole lane-zero geometry routes its own data space by default.
+        nexus.lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
+            1_u32.try_into().unwrap(),
+            vec![iroha_data_model::nexus::LaneConfig {
+                dataspace_id: ds,
+                alias: ALIAS.into(),
+                visibility: iroha_data_model::nexus::LaneVisibility::Restricted,
+                ..iroha_data_model::nexus::LaneConfig::default()
+            }],
+        )
+        .unwrap();
+        nexus.configured_lane_catalog = nexus.lane_catalog.clone();
+        nexus.lane_config =
+            iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
+        nexus.routing_policy.default_dataspace = ds;
+        nexus.fees.fee_asset_id = gas();
+    }
     (
         State::new_with_nexus_for_testing(world, nexus, LiveQueryStore::start_test()),
         ds,
