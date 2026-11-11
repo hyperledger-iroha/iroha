@@ -304,7 +304,10 @@ mod tests {
         table.insert("chain".into(), Value::String("cbsi-private-root".into()));
         let original = table.clone();
         apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
-        assert_eq!(table, original, "another generator's label keeps public costs");
+        assert_eq!(
+            table, original,
+            "another generator's label keeps public costs"
+        );
         apply_if_loopback(&mut table, "cbsi-private-root");
         assert_eq!(
             table["network"]["soranet_handshake"]["pow"]["puzzle"]["memory_kib"].as_integer(),

@@ -441,9 +441,14 @@ fn classify_existing_private_namespace(
             ExistingNamespaceConflict::Inactive,
         ));
     }
-    let Ok(admission) =
-        admit_catalog_collision(catalog, retirements, alias, dataspace_id, owner, Some(record))
-    else {
+    let Ok(admission) = admit_catalog_collision(
+        catalog,
+        retirements,
+        alias,
+        dataspace_id,
+        owner,
+        Some(record),
+    ) else {
         return Ok(ExistingPrivateNamespace::Conflict(
             ExistingNamespaceConflict::PhysicalCatalog,
         ));
@@ -454,7 +459,8 @@ fn classify_existing_private_namespace(
             expires_at_ms: record.expires_at_ms,
         });
     }
-    if *account_alias != resolve_private_owner_alias(alias, account_alias.canonical_name.label.as_ref())?
+    if *account_alias
+        != resolve_private_owner_alias(alias, account_alias.canonical_name.label.as_ref())?
     {
         return Err(eyre!(
             "private owner alias differs from the exact dataspace scope"

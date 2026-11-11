@@ -527,8 +527,10 @@ fn owner_alias_lease(alias: &str, owner: &AccountId, now: u64, remaining: u64) -
 fn physical(alias: &str) -> NexusDataspaceCatalogStatus {
     NexusDataspaceCatalogStatus {
         alias: alias.into(),
-        dataspace_id: DataSpaceId::from_hash(&private_dataspace_selector(alias).unwrap().name_hash())
-            .as_u64(),
+        dataspace_id: DataSpaceId::from_hash(
+            &private_dataspace_selector(alias).unwrap().name_hash(),
+        )
+        .as_u64(),
         ..NexusDataspaceCatalogStatus::default()
     }
 }
@@ -591,7 +593,10 @@ fn runtime_catalog_retirements_are_optional_tolerant_and_strictly_shaped() {
             r#""expected_ownership_generation":3"#,
             r#""expected_ownership_generation":0"#,
         ),
-        payload.replace(&format!(r#""dataspace_id":{}"#, id.as_u64()), r#""dataspace_id":0"#),
+        payload.replace(
+            &format!(r#""dataspace_id":{}"#, id.as_u64()),
+            r#""dataspace_id":0"#,
+        ),
         payload.replace(r#""alias":"cbsi""#, r#""alias":"""#),
         payload.replace(&owner_json, r#""not-an-account""#),
     ] {
@@ -648,7 +653,9 @@ fn physical_catalog_admission_requires_exact_owner_generation_retirement() {
     }
     let mut renamed = exact.clone();
     renamed.alias = "other".into();
-    assert!(admit_catalog_collision(&catalog, &[renamed], "cbsi", id, &owner, Some(&lease)).is_err());
+    assert!(
+        admit_catalog_collision(&catalog, &[renamed], "cbsi", id, &owner, Some(&lease)).is_err()
+    );
     // Another physical entry sharing the derived identifier or alias is never re-admitted.
     let mut shared_id = physical("cbsi");
     shared_id.alias = "elsewhere".into();
@@ -792,7 +799,12 @@ fn existing_owner_namespace_is_reused_only_when_both_leases_are_active_and_not_e
     }
     // A still-executing physical dataspace is reported before any lease reuse or renewal.
     assert_eq!(
-        classify(&[physical("cbsi")], &[], Some(&expiring), Some(&alias_lease)),
+        classify(
+            &[physical("cbsi")],
+            &[],
+            Some(&expiring),
+            Some(&alias_lease)
+        ),
         ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::PhysicalCatalog)
     );
     let retired = retirement("cbsi", &owner, 1);
@@ -842,10 +854,14 @@ fn existing_namespace_inspection_does_not_dispatch_after_deadline_or_for_invalid
         private_key = (iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string())
     };
     let config = Config::load_table("existing-namespace-tests.toml", table).unwrap();
-    let error = inspect_existing_private_namespace(&config, "cbsi", "admin", Instant::now())
-        .unwrap_err();
+    let error =
+        inspect_existing_private_namespace(&config, "cbsi", "admin", Instant::now()).unwrap_err();
     assert!(error.to_string().contains("deadline expired"));
-    for (alias, label) in [("universal", "admin"), ("Cbsi", "admin"), ("cbsi", "admin@cbsi")] {
+    for (alias, label) in [
+        ("universal", "admin"),
+        ("Cbsi", "admin"),
+        ("cbsi", "admin@cbsi"),
+    ] {
         assert!(
             inspect_existing_private_namespace(
                 &config,

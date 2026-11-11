@@ -242,21 +242,20 @@ impl ChildBinding {
             return Ok(());
         }
         let client = prepared.context.load_client_config()?;
-        let differs = self
-            .chain_id
-            .as_ref()
-            .is_some_and(|chain| *chain != prepared.context.chain_id)
-            || self
-                .account_chain_discriminant
-                .is_some_and(|prefix| prefix != client.account_chain_discriminant)
-            || self
-                .existing_owner
+        let differs =
+            self.chain_id
                 .as_ref()
-                .is_some_and(|owner| *owner != client.key_pair.public_key().to_string())
-            || self
-                .torii_listen
-                .as_ref()
-                .is_some_and(|listen| prepared.context.torii_url != format!("http://{listen}/"));
+                .is_some_and(|chain| *chain != prepared.context.chain_id)
+                || self
+                    .account_chain_discriminant
+                    .is_some_and(|prefix| prefix != client.account_chain_discriminant)
+                || self
+                    .existing_owner
+                    .as_ref()
+                    .is_some_and(|owner| *owner != client.key_pair.public_key().to_string())
+                || self.torii_listen.as_ref().is_some_and(|listen| {
+                    prepared.context.torii_url != format!("http://{listen}/")
+                });
         if differs {
             return Err(Error::Invalid(
                 "prepared private child differs from the attachment's creation choices".into(),
@@ -858,8 +857,7 @@ impl ManagedStore {
         };
         // Preparing a generation for an existing owner needs that owner's key again; a
         // generated replacement would silently change the parent owner and genesis signer.
-        if binding.context.is_none() && choices.existing_owner.is_some() && child.owner.is_none()
-        {
+        if binding.context.is_none() && choices.existing_owner.is_some() && child.owner.is_none() {
             return Err(Error::Invalid(
                 "this context reuses an existing parent owner; pass the same --owner-key-file until its child is prepared".into(),
             ));
@@ -907,11 +905,8 @@ impl ManagedStore {
             remaining(deadline)?.min(Duration::from_secs(30)),
         );
         local_request.private_child = creation;
-        let local = self.up_private_root_with_amx_bound(
-            &local_request,
-            &spec,
-            &sources,
-            |prepared| {
+        let local =
+            self.up_private_root_with_amx_bound(&local_request, &spec, &sources, |prepared| {
                 retain_prepared_activation(
                     self,
                     &request.name,
@@ -920,8 +915,7 @@ impl ManagedStore {
                     prepared,
                     deadline,
                 )
-            },
-        )?;
+            })?;
         if local.phase != ManagedPhase::Ready {
             return Err(Error::Invalid(local.failure.unwrap_or_else(|| {
                 "private validators did not establish readiness".into()

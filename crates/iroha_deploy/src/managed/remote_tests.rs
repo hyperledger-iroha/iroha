@@ -1743,7 +1743,10 @@ fn child_choices_are_omitted_by_default_and_fixed_once_bound() {
     let child = ChildBinding::from_options(&options);
     assert_eq!(child.existing_owner, Some(key.public_key().to_string()));
     assert_eq!(child.parent_owner(), ParentOwner::Existing);
-    assert_eq!(ChildBinding::default().parent_owner(), ParentOwner::Generated);
+    assert_eq!(
+        ChildBinding::default().parent_owner(),
+        ParentOwner::Generated
+    );
     child.validate().unwrap();
     let bound = Binding {
         child: child.clone(),
@@ -1752,9 +1755,7 @@ fn child_choices_are_omitted_by_default_and_fixed_once_bound() {
     let bytes = encode(&bound).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(
-        !text.contains(
-            &iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string()
-        ),
+        !text.contains(&iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string()),
         "an existing owner is retained by public key only"
     );
     assert_eq!(decode::<Binding>(&bytes).unwrap().child, child);

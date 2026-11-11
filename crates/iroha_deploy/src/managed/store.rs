@@ -1338,7 +1338,8 @@ pub(super) fn validate_prepared(
             .torii_url
             .parse()
             .map_err(|_| Error::Invalid("invalid managed Torii URL".into()))?;
-        let loopback = matches!(url.host(), Some(url::Host::Ipv4(address)) if address.is_loopback());
+        let loopback =
+            matches!(url.host(), Some(url::Host::Ipv4(address)) if address.is_loopback());
         if url.scheme() != "http"
             || !loopback
             || url.port().is_none()

@@ -2388,12 +2388,8 @@ mod tests {
         );
         assert_eq!(args.chain_id.as_deref(), Some("cbsi-private-20261111"));
         assert_eq!(args.chain_discriminant, Some(369));
-        assert_eq!(
-            args.torii_listen,
-            Some("127.0.0.1:18080".parse().unwrap())
-        );
-        let crate::Command::Dataspace(DataspaceCommand::Up(defaults)) =
-            parse(&[]).unwrap().command
+        assert_eq!(args.torii_listen, Some("127.0.0.1:18080".parse().unwrap()));
+        let crate::Command::Dataspace(DataspaceCommand::Up(defaults)) = parse(&[]).unwrap().command
         else {
             panic!("expected private dataspace startup");
         };
@@ -2436,22 +2432,23 @@ mod tests {
         std::fs::write(&path, format!("{literal}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let args = |file: &str| {
-            let crate::Command::Dataspace(DataspaceCommand::Up(args)) = crate::Cli::try_parse_from([
-                "kagami",
-                "dataspace",
-                "up",
-                "cbsi",
-                "--network",
-                "taira",
-                "--workspace",
-                workspace.path().to_str().unwrap(),
-                "--owner-key-file",
-                file,
-                "--chain-discriminant",
-                "369",
-            ])
-            .unwrap()
-            .command
+            let crate::Command::Dataspace(DataspaceCommand::Up(args)) =
+                crate::Cli::try_parse_from([
+                    "kagami",
+                    "dataspace",
+                    "up",
+                    "cbsi",
+                    "--network",
+                    "taira",
+                    "--workspace",
+                    workspace.path().to_str().unwrap(),
+                    "--owner-key-file",
+                    file,
+                    "--chain-discriminant",
+                    "369",
+                ])
+                .unwrap()
+                .command
             else {
                 panic!("expected private dataspace startup");
             };
@@ -2459,7 +2456,10 @@ mod tests {
         };
         let options = args("owner.key").child_options().unwrap();
         assert_eq!(
-            options.owner.as_ref().map(iroha_crypto::KeyPair::public_key),
+            options
+                .owner
+                .as_ref()
+                .map(iroha_crypto::KeyPair::public_key),
             Some(key.public_key())
         );
         assert_eq!(options.account_chain_discriminant, Some(369));

@@ -159,9 +159,9 @@ impl PrivateChildOptions {
                 .owner
                 .as_ref()
                 .is_some_and(|owner| owner.public_key() != client.key_pair.public_key())
-            || self.torii_listen.is_some_and(|listen| {
-                prepared.context.torii_url != format!("http://{listen}/")
-            });
+            || self
+                .torii_listen
+                .is_some_and(|listen| prepared.context.torii_url != format!("http://{listen}/"));
         if differs {
             return Err(Error::Invalid(
                 "retained private child differs from the requested chain, address prefix, owner or Torii listener; these are fixed at creation".into(),

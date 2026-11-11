@@ -421,15 +421,14 @@ fn genuine_private_genesis_owner_is_imported_into_only_its_bound_parent_wallet()
     )
     .unwrap();
     let child = prepared.context.load_client_config().unwrap();
-    let parent =
-        RemoteProvisioning::load_parent_config(
-            &path,
-            &fixture.bootstrap,
-            &prepared,
-            "admin",
-            ParentOwner::Generated,
-        )
-        .unwrap();
+    let parent = RemoteProvisioning::load_parent_config(
+        &path,
+        &fixture.bootstrap,
+        &prepared,
+        "admin",
+        ParentOwner::Generated,
+    )
+    .unwrap();
     assert_eq!(
         child.http_transport_policy,
         iroha::config::HttpTransportPolicy::DirectLoopback

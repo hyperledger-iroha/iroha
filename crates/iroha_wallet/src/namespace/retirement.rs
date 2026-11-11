@@ -178,7 +178,9 @@ pub fn parse_runtime_catalog_retirements(payload: &str) -> Result<Vec<CatalogRet
         .as_array()
         .ok_or_else(|| eyre!("runtime catalog retirement history must be an array"))?;
     if history.len() > MAX_RETIREMENT_RECORDS {
-        return Err(eyre!("runtime catalog retirement history exceeds its bound"));
+        return Err(eyre!(
+            "runtime catalog retirement history exceeds its bound"
+        ));
     }
     history.iter().map(parse_retirement_record).collect()
 }
@@ -198,13 +200,9 @@ fn parse_retirement_record(value: &Value) -> Result<CatalogRetirementV1> {
         .get("alias")
         .and_then(Value::as_str)
         .ok_or_else(malformed)?;
-    let owner: AccountId = norito::json::from_value(
-        retirement
-            .get("owner")
-            .cloned()
-            .ok_or_else(malformed)?,
-    )
-    .map_err(|_| malformed())?;
+    let owner: AccountId =
+        norito::json::from_value(retirement.get("owner").cloned().ok_or_else(malformed)?)
+            .map_err(|_| malformed())?;
     let expected_ownership_generation = retirement
         .get("expected_ownership_generation")
         .and_then(Value::as_u64)
