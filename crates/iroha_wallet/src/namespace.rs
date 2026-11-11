@@ -22,7 +22,20 @@ use iroha_primitives::numeric::Quantity;
 use iroha_torii_shared::status::NexusDataspaceCatalogStatus;
 use std::time::{Duration, Instant};
 
+mod retirement;
+pub use retirement::{
+    CatalogAdmission, CatalogRetirementV1, RETIRED_DATASPACES_FIELD, RUNTIME_CATALOG_PARAMETER,
+    admit_catalog_collision, catalog_collides, parse_runtime_catalog_retirements,
+    read_parent_retirements,
+};
+
 const MAX_QUOTE_LIFETIME_MS: u64 = 300_000;
+
+/// Minimum remaining term an existing owner's lease must keep before a private root reuses it.
+///
+/// Thirty days leaves time to renew on the parent before registration and anchoring depend on
+/// the lease. A lease inside this window is reported as [`ExistingPrivateNamespace::RenewalDue`].
+pub const EXISTING_LEASE_RENEWAL_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// One year of namespace rent, with the exact native request ready for fee quoting and planning.
 #[derive(Debug, Clone)]
@@ -108,6 +121,16 @@ pub fn prepare_private_dataspace_request(
         SnsNamespacePath::AccountAlias,
         &owner_alias.canonical_text(),
     )?;
+    // Retirement evidence is read only when the parent still lists this name physically.
+    let retirements = if catalog_collides(
+        &status.dataspace_catalog,
+        alias,
+        DataSpaceId::from_hash(&selector.name_hash()),
+    ) {
+        read_parent_retirements(client.client())?
+    } else {
+        Vec::new()
+    };
     let quote = quote_private_dataspace(
         &policy,
         &selector,
@@ -115,6 +138,7 @@ pub fn prepare_private_dataspace_request(
         status.observed_at_ms,
         config.transaction_ttl,
         &status.dataspace_catalog,
+        &retirements,
         record.as_ref(),
         &account_policy,
         owner_alias,
@@ -167,6 +191,7 @@ fn quote_private_dataspace(
     observed_at_ms: u64,
     ttl: Duration,
     catalog: &[NexusDataspaceCatalogStatus],
+    retirements: &[CatalogRetirementV1],
     record: Option<&NameRecordV1>,
     account_policy: &SuffixPolicyV1,
     account_alias: ResolvedAccountAliasV1,
@@ -174,16 +199,13 @@ fn quote_private_dataspace(
 ) -> Result<PrivateDataspaceNamespaceQuote> {
     let alias = selector.normalized_label();
     let dataspace_id = DataSpaceId::from_hash(&selector.name_hash());
-    if observed_at_ms == 0
-        || dataspace_id == DataSpaceId::UNIVERSAL
-        || catalog
-            .iter()
-            .any(|entry| entry.alias == alias || entry.dataspace_id == dataspace_id.as_u64())
-    {
+    if observed_at_ms == 0 || dataspace_id == DataSpaceId::UNIVERSAL {
         return Err(eyre!(
             "private dataspace requires fresh time and an independent namespace"
         ));
     }
+    // A physical parent dataspace stays refused unless its current lease owner retired it.
+    admit_catalog_collision(catalog, retirements, alias, dataspace_id, &owner, record)?;
     if let Some(record) = record
         && (active_dataspace(record, alias, observed_at_ms)? != dataspace_id
             || record.owner != owner)
@@ -275,6 +297,210 @@ fn quote_private_dataspace(
         payment_asset: price.payment_asset,
         valid_until_ms,
     })
+}
+
+/// Why an existing owner's private namespace cannot be reused as it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingNamespaceConflict {
+    /// Another account holds the dataspace or owner-alias lease.
+    Owner,
+    /// A lease exists but is not an exact active lease, or pins a different dataspace identifier.
+    Inactive,
+    /// The parent still executes this dataspace from its physical catalog for this owner.
+    PhysicalCatalog,
+}
+
+/// Read-only classification of an existing owner's private namespace on the parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExistingPrivateNamespace {
+    /// Both leases are active for the owner beyond the renewal window; no paid step is needed.
+    Active {
+        /// Expiry of the dataspace lease.
+        dataspace_expires_at_ms: u64,
+        /// Expiry of the owner-alias lease.
+        account_alias_expires_at_ms: u64,
+        /// Relationship of the name to the parent's physical dataspace catalog.
+        catalog: CatalogAdmission,
+    },
+    /// At least one lease is absent; the ordinary paid request acquires only what is missing.
+    Incomplete,
+    /// A lease held by the owner ends within [`EXISTING_LEASE_RENEWAL_WINDOW_MS`].
+    RenewalDue {
+        /// `dataspace` or `account_alias`.
+        resource: &'static str,
+        /// Current lease expiry in parent milliseconds.
+        expires_at_ms: u64,
+    },
+    /// The namespace cannot be reused by this owner.
+    Conflict(ExistingNamespaceConflict),
+}
+
+/// Inspect whether an existing parent owner already holds the private dataspace lease and its
+/// `LABEL@ALIAS` owner alias, without quoting, signing or writing anything.
+///
+/// The parent status, SNS records and (only for a physical-catalog collision) retirement
+/// history share one absolute deadline. These are preflight observations: a reused lease is
+/// later authenticated against independently verified parent finality, and parent execution
+/// rechecks ownership and generation.
+///
+/// # Errors
+/// Noncanonical names, a changed network/profile, transport failure or an exhausted deadline.
+pub fn inspect_existing_private_namespace(
+    config: &Config,
+    alias: &str,
+    account_alias: &str,
+    deadline: Instant,
+) -> Result<ExistingPrivateNamespace> {
+    let selector = private_dataspace_selector(alias)?;
+    let owner_alias = resolve_private_owner_alias(alias, account_alias)?;
+    let _profile = ChainDiscriminantGuard::enter(config.account_chain_discriminant);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(eyre!("existing namespace inspection deadline expired"));
+    }
+    let discovery = blocking::account_bootstrap::Client::new(
+        config.torii_api_url.clone(),
+        remaining.min(config.torii_request_timeout),
+    )?;
+    let capabilities = discovery.capabilities()?;
+    if capabilities.network_id != config.network_id
+        || capabilities.network_prefix != config.account_chain_discriminant
+    {
+        return Err(eyre!(
+            "existing namespace endpoint changed the selected network/profile"
+        ));
+    }
+    let client = blocking::Client::from_client(
+        iroha::client::Client::builder(config.clone())
+            .build()?
+            .with_request_deadline(deadline),
+    )?;
+    let status = client.status().get()?;
+    let record = client
+        .client()
+        .sns()
+        .get_name_optional(SnsNamespacePath::Dataspace, alias)?;
+    let account_record = client.client().sns().get_name_optional(
+        SnsNamespacePath::AccountAlias,
+        &owner_alias.canonical_text(),
+    )?;
+    let retirements = if catalog_collides(
+        &status.dataspace_catalog,
+        alias,
+        DataSpaceId::from_hash(&selector.name_hash()),
+    ) {
+        read_parent_retirements(client.client())?
+    } else {
+        Vec::new()
+    };
+    if Instant::now() >= deadline {
+        return Err(eyre!("existing namespace inspection deadline expired"));
+    }
+    classify_existing_private_namespace(
+        &selector,
+        &config.account,
+        status.observed_at_ms,
+        &status.dataspace_catalog,
+        &retirements,
+        record.as_ref(),
+        &owner_alias,
+        account_record.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_existing_private_namespace(
+    selector: &NameSelectorV1,
+    owner: &AccountId,
+    now_ms: u64,
+    catalog: &[NexusDataspaceCatalogStatus],
+    retirements: &[CatalogRetirementV1],
+    record: Option<&NameRecordV1>,
+    account_alias: &ResolvedAccountAliasV1,
+    account_record: Option<&NameRecordV1>,
+) -> Result<ExistingPrivateNamespace> {
+    if now_ms == 0 {
+        return Err(eyre!(
+            "existing namespace inspection requires current parent time"
+        ));
+    }
+    let alias = selector.normalized_label();
+    let dataspace_id = DataSpaceId::from_hash(&selector.name_hash());
+    // Without a dataspace lease the ordinary paid request applies; its quote performs the
+    // same physical-catalog admission before any payment can be prepared.
+    let Some(record) = record else {
+        return Ok(ExistingPrivateNamespace::Incomplete);
+    };
+    if record.owner != *owner {
+        return Ok(ExistingPrivateNamespace::Conflict(
+            ExistingNamespaceConflict::Owner,
+        ));
+    }
+    if !active_dataspace(record, alias, now_ms).is_ok_and(|id| id == dataspace_id) {
+        return Ok(ExistingPrivateNamespace::Conflict(
+            ExistingNamespaceConflict::Inactive,
+        ));
+    }
+    let Ok(admission) =
+        admit_catalog_collision(catalog, retirements, alias, dataspace_id, owner, Some(record))
+    else {
+        return Ok(ExistingPrivateNamespace::Conflict(
+            ExistingNamespaceConflict::PhysicalCatalog,
+        ));
+    };
+    if within_renewal_window(record.expires_at_ms, now_ms) {
+        return Ok(ExistingPrivateNamespace::RenewalDue {
+            resource: "dataspace",
+            expires_at_ms: record.expires_at_ms,
+        });
+    }
+    if *account_alias != resolve_private_owner_alias(alias, account_alias.canonical_name.label.as_ref())?
+    {
+        return Err(eyre!(
+            "private owner alias differs from the exact dataspace scope"
+        ));
+    }
+    let Some(account_record) = account_record else {
+        return Ok(ExistingPrivateNamespace::Incomplete);
+    };
+    if account_record.owner != *owner {
+        return Ok(ExistingPrivateNamespace::Conflict(
+            ExistingNamespaceConflict::Owner,
+        ));
+    }
+    let account_selector = NameSelectorV1 {
+        version: NameSelectorV1::VERSION,
+        suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
+        label: account_alias.canonical_text(),
+    };
+    if account_record.selector != account_selector
+        || account_record.name_hash != account_selector.name_hash()
+        || !matches!(account_record.status, NameStatus::Active)
+        || account_record.ownership_generation == 0
+        || account_record.registered_at_ms > now_ms
+        || account_record.expires_at_ms <= now_ms
+    {
+        return Ok(ExistingPrivateNamespace::Conflict(
+            ExistingNamespaceConflict::Inactive,
+        ));
+    }
+    if within_renewal_window(account_record.expires_at_ms, now_ms) {
+        return Ok(ExistingPrivateNamespace::RenewalDue {
+            resource: "account_alias",
+            expires_at_ms: account_record.expires_at_ms,
+        });
+    }
+    Ok(ExistingPrivateNamespace::Active {
+        dataspace_expires_at_ms: record.expires_at_ms,
+        account_alias_expires_at_ms: account_record.expires_at_ms,
+        catalog: admission,
+    })
+}
+
+/// Whether a lease ends within [`EXISTING_LEASE_RENEWAL_WINDOW_MS`] of `now_ms`.
+#[must_use]
+pub fn within_renewal_window(expires_at_ms: u64, now_ms: u64) -> bool {
+    expires_at_ms.saturating_sub(now_ms) < EXISTING_LEASE_RENEWAL_WINDOW_MS
 }
 
 /// Read current policy and resolve a full domain into one bounded, owner-bound native request.

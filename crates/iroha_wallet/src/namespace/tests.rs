@@ -217,6 +217,7 @@ fn private_dpn_quote_refuses_changed_account_scope_owner_expiry_and_policy() {
             1_000,
             Duration::from_secs(60),
             &[],
+            &[],
             None,
             policy,
             account_alias,
@@ -273,6 +274,7 @@ fn private_dataspace_quote_pays_dataspace_and_owner_alias_without_parent_catalog
         owner.clone(),
         1_000,
         Duration::from_secs(60),
+        &[],
         &[],
         None,
         &account_policy(),
@@ -352,6 +354,7 @@ fn private_dataspace_quote_pays_dataspace_and_owner_alias_without_parent_catalog
             1_000,
             Duration::from_secs(60),
             &[],
+            &[],
             Some(&existing),
             &account_policy(),
             resolve_private_owner_alias("builders", "admin").unwrap(),
@@ -390,6 +393,7 @@ fn private_dataspace_quote_refuses_reserved_aliases_physical_scopes_and_changed_
             now,
             ttl,
             catalog,
+            &[],
             record,
             &account_policy(),
             resolve_private_owner_alias("builders", "admin").unwrap(),
@@ -483,4 +487,373 @@ fn private_dataspace_preparation_does_not_dispatch_after_deadline_or_for_invalid
         )
         .is_err()
     );
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn dataspace_lease(alias: &str, owner: &AccountId, now: u64, remaining: u64) -> NameRecordV1 {
+    NameRecordV1::new(
+        private_dataspace_selector(alias).unwrap(),
+        owner.clone(),
+        Vec::new(),
+        0,
+        1,
+        now + remaining,
+        now + remaining + DAY_MS,
+        now + remaining + 2 * DAY_MS,
+        Metadata::default(),
+    )
+}
+
+fn owner_alias_lease(alias: &str, owner: &AccountId, now: u64, remaining: u64) -> NameRecordV1 {
+    let resolved = resolve_private_owner_alias(alias, "admin").unwrap();
+    NameRecordV1::new(
+        NameSelectorV1 {
+            version: NameSelectorV1::VERSION,
+            suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
+            label: resolved.canonical_text(),
+        },
+        owner.clone(),
+        Vec::new(),
+        0,
+        1,
+        now + remaining,
+        now + remaining + DAY_MS,
+        now + remaining + 2 * DAY_MS,
+        Metadata::default(),
+    )
+}
+
+fn physical(alias: &str) -> NexusDataspaceCatalogStatus {
+    NexusDataspaceCatalogStatus {
+        alias: alias.into(),
+        dataspace_id: DataSpaceId::from_hash(&private_dataspace_selector(alias).unwrap().name_hash())
+            .as_u64(),
+        ..NexusDataspaceCatalogStatus::default()
+    }
+}
+
+fn retirement(alias: &str, owner: &AccountId, generation: u64) -> CatalogRetirementV1 {
+    CatalogRetirementV1 {
+        dataspace_id: DataSpaceId::from_hash(
+            &private_dataspace_selector(alias).unwrap().name_hash(),
+        ),
+        alias: alias.into(),
+        owner: owner.clone(),
+        expected_ownership_generation: generation,
+        retirement_height: 42,
+    }
+}
+
+#[test]
+fn cbsi_physical_catalog_identity_is_the_private_root_name_hash() {
+    // Taira's physical catalog pins `cbsi` by its canonical SNS name hash
+    // (configs/soranexus/taira/config.toml), so a private root derives the same identifier.
+    let selector = private_dataspace_selector("cbsi").unwrap();
+    assert_eq!(
+        hex::encode(selector.name_hash()),
+        "fc4918b622c5eb60bf6cb1e3ef0e95425c04ec1d14c5bbd651a93631c8bae08e"
+    );
+}
+
+#[test]
+fn runtime_catalog_retirements_are_optional_tolerant_and_strictly_shaped() {
+    let owner = steward_account();
+    let owner_json = norito::json::to_json(&owner).unwrap();
+    let id = DataSpaceId::from_hash(&private_dataspace_selector("cbsi").unwrap().name_hash());
+    assert!(
+        parse_runtime_catalog_retirements(r#"{"version":1,"dataspaces":[],"manifests":[]}"#)
+            .unwrap()
+            .is_empty(),
+        "a parent without retirement support reports none"
+    );
+    let payload = format!(
+        r#"{{"version":1,"future_field":true,"retired_dataspaces":[{{"retirement":{{"dataspace_id":{id},"alias":"cbsi","owner":{owner_json},"expected_ownership_generation":3}},"retirement_height":99,"future_record_field":"kept"}}],"retired_lanes":[]}}"#,
+        id = id.as_u64(),
+    );
+    assert_eq!(
+        parse_runtime_catalog_retirements(&payload).unwrap(),
+        vec![CatalogRetirementV1 {
+            dataspace_id: id,
+            alias: "cbsi".into(),
+            owner: owner.clone(),
+            expected_ownership_generation: 3,
+            retirement_height: 99,
+        }]
+    );
+    for malformed in [
+        "[]".to_owned(),
+        "not json".to_owned(),
+        r#"{"retired_dataspaces":{}}"#.to_owned(),
+        r#"{"retired_dataspaces":[{"retirement_height":9}]}"#.to_owned(),
+        payload.replace(r#""retirement_height":99"#, r#""retirement_height":1"#),
+        payload.replace(
+            r#""expected_ownership_generation":3"#,
+            r#""expected_ownership_generation":0"#,
+        ),
+        payload.replace(&format!(r#""dataspace_id":{}"#, id.as_u64()), r#""dataspace_id":0"#),
+        payload.replace(r#""alias":"cbsi""#, r#""alias":"""#),
+        payload.replace(&owner_json, r#""not-an-account""#),
+    ] {
+        assert!(
+            parse_runtime_catalog_retirements(&malformed).is_err(),
+            "{malformed}"
+        );
+    }
+}
+
+#[test]
+fn physical_catalog_admission_requires_exact_owner_generation_retirement() {
+    let owner = steward_account();
+    let foreign = iroha_test_samples::gen_account_in("foreign").0;
+    let selector = private_dataspace_selector("cbsi").unwrap();
+    let id = DataSpaceId::from_hash(&selector.name_hash());
+    let mut lease = dataspace_lease("cbsi", &owner, 1_000, 365 * DAY_MS);
+    lease.ownership_generation = 3;
+    let catalog = [physical("cbsi")];
+    assert_eq!(
+        admit_catalog_collision(&[physical("other")], &[], "cbsi", id, &owner, None).unwrap(),
+        CatalogAdmission::Independent
+    );
+    let exact = retirement("cbsi", &owner, 3);
+    assert_eq!(
+        admit_catalog_collision(
+            &catalog,
+            std::slice::from_ref(&exact),
+            "cbsi",
+            id,
+            &owner,
+            Some(&lease)
+        )
+        .unwrap(),
+        CatalogAdmission::Retired(exact.clone())
+    );
+    // Still executing, foreign owner, stale generation, duplicated history or missing lease.
+    let mut moved = lease.clone();
+    moved.owner = foreign.clone();
+    let mut inactive = lease.clone();
+    inactive.status = NameStatus::GracePeriod;
+    for (retirements, record) in [
+        (vec![], Some(&lease)),
+        (vec![retirement("cbsi", &foreign, 3)], Some(&lease)),
+        (vec![retirement("cbsi", &owner, 2)], Some(&lease)),
+        (vec![exact.clone(), exact.clone()], Some(&lease)),
+        (vec![exact.clone()], Some(&moved)),
+        (vec![exact.clone()], Some(&inactive)),
+        (vec![exact.clone()], None),
+    ] {
+        assert!(
+            admit_catalog_collision(&catalog, &retirements, "cbsi", id, &owner, record).is_err()
+        );
+    }
+    let mut renamed = exact.clone();
+    renamed.alias = "other".into();
+    assert!(admit_catalog_collision(&catalog, &[renamed], "cbsi", id, &owner, Some(&lease)).is_err());
+    // Another physical entry sharing the derived identifier or alias is never re-admitted.
+    let mut shared_id = physical("cbsi");
+    shared_id.alias = "elsewhere".into();
+    let mut shared_alias = physical("cbsi");
+    shared_alias.dataspace_id = 7;
+    for catalog in [vec![physical("cbsi"), shared_id], vec![shared_alias]] {
+        assert!(
+            admit_catalog_collision(
+                &catalog,
+                std::slice::from_ref(&exact),
+                "cbsi",
+                id,
+                &owner,
+                Some(&lease)
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn retired_physical_dataspace_quotes_only_for_its_retiring_owner() {
+    let owner = steward_account();
+    let selector = private_dataspace_selector("builders").unwrap();
+    let lease = dataspace_lease("builders", &owner, 1_000, 365 * DAY_MS);
+    let quote = |retirements: &[CatalogRetirementV1], record: Option<&NameRecordV1>| {
+        quote_private_dataspace(
+            &dataspace_policy(),
+            &selector,
+            owner.clone(),
+            1_000,
+            Duration::from_secs(60),
+            &[physical("builders")],
+            retirements,
+            record,
+            &account_policy(),
+            resolve_private_owner_alias("builders", "admin").unwrap(),
+            None,
+        )
+    };
+    assert!(quote(&[], Some(&lease)).is_err());
+    assert!(quote(&[retirement("builders", &owner, 1)], None).is_err());
+    let foreign = iroha_test_samples::gen_account_in("foreign").0;
+    assert!(quote(&[retirement("builders", &foreign, 1)], Some(&lease)).is_err());
+    let admitted = quote(&[retirement("builders", &owner, 1)], Some(&lease)).unwrap();
+    assert_eq!(admitted.request.intents.len(), 2);
+    assert_eq!(
+        admitted.dataspace.dataspace_id,
+        DataSpaceId::from_hash(&selector.name_hash())
+    );
+}
+
+#[test]
+fn existing_owner_namespace_is_reused_only_when_both_leases_are_active_and_not_expiring() {
+    let owner = steward_account();
+    let foreign = iroha_test_samples::gen_account_in("foreign").0;
+    let selector = private_dataspace_selector("cbsi").unwrap();
+    let account_alias = resolve_private_owner_alias("cbsi", "admin").unwrap();
+    let now = 10 * DAY_MS;
+    let year = 365 * DAY_MS;
+    let classify = |catalog: &[NexusDataspaceCatalogStatus],
+                    retirements: &[CatalogRetirementV1],
+                    record: Option<&NameRecordV1>,
+                    account: Option<&NameRecordV1>| {
+        classify_existing_private_namespace(
+            &selector,
+            &owner,
+            now,
+            catalog,
+            retirements,
+            record,
+            &account_alias,
+            account,
+        )
+        .unwrap()
+    };
+    let lease = dataspace_lease("cbsi", &owner, now, year);
+    let alias_lease = owner_alias_lease("cbsi", &owner, now, year);
+    assert_eq!(
+        classify(&[], &[], Some(&lease), Some(&alias_lease)),
+        ExistingPrivateNamespace::Active {
+            dataspace_expires_at_ms: now + year,
+            account_alias_expires_at_ms: now + year,
+            catalog: CatalogAdmission::Independent,
+        }
+    );
+    assert_eq!(
+        classify(&[], &[], None, Some(&alias_lease)),
+        ExistingPrivateNamespace::Incomplete
+    );
+    assert_eq!(
+        classify(&[], &[], Some(&lease), None),
+        ExistingPrivateNamespace::Incomplete
+    );
+    let expiring = dataspace_lease("cbsi", &owner, now, 29 * DAY_MS);
+    assert_eq!(
+        classify(&[], &[], Some(&expiring), Some(&alias_lease)),
+        ExistingPrivateNamespace::RenewalDue {
+            resource: "dataspace",
+            expires_at_ms: now + 29 * DAY_MS,
+        }
+    );
+    let expiring_alias = owner_alias_lease("cbsi", &owner, now, DAY_MS);
+    assert_eq!(
+        classify(&[], &[], Some(&lease), Some(&expiring_alias)),
+        ExistingPrivateNamespace::RenewalDue {
+            resource: "account_alias",
+            expires_at_ms: now + DAY_MS,
+        }
+    );
+    assert!(within_renewal_window(now + 29 * DAY_MS, now));
+    assert!(!within_renewal_window(now + 31 * DAY_MS, now));
+    let foreign_lease = dataspace_lease("cbsi", &foreign, now, year);
+    let foreign_alias = owner_alias_lease("cbsi", &foreign, now, year);
+    assert_eq!(
+        classify(&[], &[], Some(&foreign_lease), Some(&alias_lease)),
+        ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::Owner)
+    );
+    assert_eq!(
+        classify(&[], &[], Some(&lease), Some(&foreign_alias)),
+        ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::Owner)
+    );
+    let mut grace = lease.clone();
+    grace.status = NameStatus::GracePeriod;
+    let mut pinned = lease.clone();
+    pinned.metadata.insert(
+        "sns.dataspace_id".parse().unwrap(),
+        iroha_primitives::json::Json::new(7_u64),
+    );
+    let mut lapsed_alias = alias_lease.clone();
+    lapsed_alias.expires_at_ms = now;
+    for (record, account) in [
+        (&grace, &alias_lease),
+        (&pinned, &alias_lease),
+        (&lease, &lapsed_alias),
+    ] {
+        assert_eq!(
+            classify(&[], &[], Some(record), Some(account)),
+            ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::Inactive)
+        );
+    }
+    // A still-executing physical dataspace is reported before any lease reuse or renewal.
+    assert_eq!(
+        classify(&[physical("cbsi")], &[], Some(&expiring), Some(&alias_lease)),
+        ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::PhysicalCatalog)
+    );
+    let retired = retirement("cbsi", &owner, 1);
+    assert_eq!(
+        classify(
+            &[physical("cbsi")],
+            std::slice::from_ref(&retired),
+            Some(&lease),
+            Some(&alias_lease)
+        ),
+        ExistingPrivateNamespace::Active {
+            dataspace_expires_at_ms: now + year,
+            account_alias_expires_at_ms: now + year,
+            catalog: CatalogAdmission::Retired(retired),
+        }
+    );
+    assert!(
+        classify_existing_private_namespace(
+            &selector,
+            &owner,
+            0,
+            &[],
+            &[],
+            Some(&lease),
+            &account_alias,
+            Some(&alias_lease)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn existing_namespace_inspection_does_not_dispatch_after_deadline_or_for_invalid_names() {
+    let (_, key) = iroha_test_samples::gen_account_in("tests");
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+            b"existing namespace deadline fixture",
+        )),
+    );
+    let table = toml::toml! {
+        chain = "existing-namespace-deadline"
+        network_id = (network.to_string())
+        torii_url = "https://unreachable.invalid/"
+        [account]
+        chain_discriminant = 753
+        public_key = (key.public_key().to_string())
+        private_key = (iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string())
+    };
+    let config = Config::load_table("existing-namespace-tests.toml", table).unwrap();
+    let error = inspect_existing_private_namespace(&config, "cbsi", "admin", Instant::now())
+        .unwrap_err();
+    assert!(error.to_string().contains("deadline expired"));
+    for (alias, label) in [("universal", "admin"), ("Cbsi", "admin"), ("cbsi", "admin@cbsi")] {
+        assert!(
+            inspect_existing_private_namespace(
+                &config,
+                alias,
+                label,
+                Instant::now() + Duration::from_secs(1)
+            )
+            .is_err()
+        );
+    }
 }
