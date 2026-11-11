@@ -48,6 +48,8 @@ norito = { workspace = true, features = ["node-codec", "bench-internal", "simd-a
 tempfile = { workspace = true }
 iroha_core = { workspace = true, default-features = false, features = ["node"] }
 iroha_core_zk = { workspace = true, default-features = false }
+# `fastpq` includes scripts/fastpq/src/digest384_report.rs, which reads the FASTPQ catalog.
+fastpq_isi = { path = "../crates/fastpq_isi" }
 iroha_config = { workspace = true }
 iroha_torii = { workspace = true, features = [
     "node-api",
