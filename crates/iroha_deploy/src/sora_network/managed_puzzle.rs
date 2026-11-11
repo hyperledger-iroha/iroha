@@ -9,9 +9,10 @@ const DIFFICULTY: i64 = 6;
 
 // This adapter is called only by managed_peer_config. Ordinary exported localnets never
 // enter it. Requiring every original endpoint avoids treating localhost DNS or a loopback
-// advertisement with a public listener as an isolated local deployment.
-pub(super) fn apply_if_loopback(table: &mut Table) {
-    if !all_endpoints_loopback(table) {
+// advertisement with a public listener as an isolated local deployment. `managed_chain` is the
+// chain label the managed generator itself selected; a public network label never qualifies.
+pub(super) fn apply_if_loopback(table: &mut Table, managed_chain: &str) {
+    if !all_endpoints_loopback(table, managed_chain) {
         return;
     }
     let Some(pow) = table
@@ -35,10 +36,14 @@ pub(super) fn apply_if_loopback(table: &mut Table) {
     );
 }
 
-fn all_endpoints_loopback(table: &Table) -> bool {
-    // Stock Global and private-root genesis share this local chain label. Parent-network
-    // identity and the private dataspace alias live separately in signed private genesis.
-    if table.get("chain").and_then(Value::as_str) != Some(super::DEFAULT_CHAIN_ID) {
+fn all_endpoints_loopback(table: &Table, managed_chain: &str) -> bool {
+    // Stock managed generations use the local all-zero label; a private root may select its
+    // own creation-time label. Parent-network identity and the private dataspace alias live
+    // separately in signed private genesis. Public network labels always keep public costs.
+    if managed_chain == super::PUBLIC_TAIRA_CHAIN_ID
+        || managed_chain == super::PUBLIC_NEXUS_CHAIN_ID
+        || table.get("chain").and_then(Value::as_str) != Some(managed_chain)
+    {
         return false;
     }
     let Some(network) = table.get("network").and_then(Value::as_table) else {
@@ -177,7 +182,7 @@ mod tests {
         .parse::<Table>()
         .unwrap();
         // Confirm the fully selected fixture independently before changing any endpoint.
-        assert!(all_endpoints_loopback(&table));
+        assert!(all_endpoints_loopback(&table, DEFAULT_CHAIN_ID));
         table["network"]["soranet_handshake"]["pow"]
             .as_table_mut()
             .unwrap()
@@ -190,7 +195,7 @@ mod tests {
         for host in ["127.0.0.1", "::1"] {
             let mut table = fixture(host);
             let original = table.clone();
-            apply_if_loopback(&mut table);
+            apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
             assert_eq!(
                 table["network"]["soranet_handshake"]["pow"]["difficulty"].as_integer(),
                 Some(6)
@@ -227,8 +232,8 @@ mod tests {
                     table["network"][field] = value;
                 }
                 let original = table.clone();
-                assert!(!all_endpoints_loopback(&table));
-                apply_if_loopback(&mut table);
+                assert!(!all_endpoints_loopback(&table, DEFAULT_CHAIN_ID));
+                apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
                 assert_eq!(table, original);
             }
             let mut table = fixture("127.0.0.1");
@@ -241,7 +246,7 @@ mod tests {
                     norito::literal::format("addr", endpoint)
                 )));
             let original = table.clone();
-            apply_if_loopback(&mut table);
+            apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
             assert_eq!(
                 table, original,
                 "a foreign roster endpoint must retain public costs"
@@ -260,7 +265,7 @@ mod tests {
                 .unwrap()
                 .push(Value::String(endpoint.into()));
             let original = table.clone();
-            apply_if_loopback(&mut table);
+            apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
             assert_eq!(table, original);
         }
     }
@@ -288,7 +293,31 @@ mod tests {
         cases.push(malformed);
         for mut table in cases {
             let original = table.clone();
-            apply_if_loopback(&mut table);
+            apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
+            assert_eq!(table, original);
+        }
+    }
+
+    #[test]
+    fn private_root_selected_chain_keeps_managed_costs_but_public_labels_do_not() {
+        let mut table = fixture("127.0.0.1");
+        table.insert("chain".into(), Value::String("cbsi-private-root".into()));
+        let original = table.clone();
+        apply_if_loopback(&mut table, DEFAULT_CHAIN_ID);
+        assert_eq!(
+            table, original,
+            "another generator's label keeps public costs"
+        );
+        apply_if_loopback(&mut table, "cbsi-private-root");
+        assert_eq!(
+            table["network"]["soranet_handshake"]["pow"]["puzzle"]["memory_kib"].as_integer(),
+            Some(4_096)
+        );
+        for public in [PUBLIC_TAIRA_CHAIN_ID, PUBLIC_NEXUS_CHAIN_ID] {
+            let mut table = fixture("127.0.0.1");
+            table.insert("chain".into(), Value::String(public.into()));
+            let original = table.clone();
+            apply_if_loopback(&mut table, public);
             assert_eq!(table, original);
         }
     }

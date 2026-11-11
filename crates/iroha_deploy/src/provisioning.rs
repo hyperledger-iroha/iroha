@@ -85,6 +85,24 @@ pub enum ProvisioningError {
         "private provisioning: cannot authenticate current namespace lease; retry from fresh parent quorum"
     )]
     NamespaceObservation,
+    /// The existing owner's parent namespace could not be inspected; nothing was prepared.
+    #[error("private provisioning: cannot inspect the existing owner's parent namespace; retry")]
+    NamespaceInspection,
+    /// An existing owner's lease ends within the renewal window; nothing was prepared.
+    #[error(
+        "private provisioning: an existing parent namespace lease expires within the renewal window; renew it on the parent, then retry"
+    )]
+    NamespaceRenewalRequired,
+    /// The parent namespace is held by another account or is not an exact active lease.
+    #[error(
+        "private provisioning: the parent dataspace or owner alias is held by another account or is not active"
+    )]
+    NamespaceConflict,
+    /// The parent still executes this dataspace from its physical catalog for this owner.
+    #[error(
+        "private provisioning: the parent still executes this dataspace from its physical catalog; retire it for this owner first"
+    )]
+    CatalogNotRetired,
     /// The caller's existing finite operation budget elapsed without establishing completion.
     #[error("private provisioning: operation deadline elapsed")]
     Deadline,
@@ -118,6 +136,16 @@ impl ProvisioningStage {
             Self::Attached => "attached",
         }
     }
+}
+
+/// How the retained parent owner (also child genesis signer and administrator) was selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentOwner {
+    /// A key generated with the child; the signed faucet allowance funds its parent work.
+    Generated,
+    /// An existing parent account supplied by the operator. It pays parent fees and any missing
+    /// rent from its own balance, so the faucet is never claimed, and active leases are reused.
+    Existing,
 }
 
 /// Historical provisioning observations; this does not assert fresh parent or local readiness.
@@ -160,6 +188,7 @@ struct Record {
 pub struct RemoteProvisioning {
     directory: PrivateDirectory,
     lock: File,
+    owner: ParentOwner,
     record: Record,
     child: Config,
     parent: Config,
@@ -182,6 +211,7 @@ impl RemoteProvisioning {
         bootstrap: &AuthenticatedBootstrap,
         prepared: &PreparedLocalnet,
         account_alias: &str,
+        owner: ParentOwner,
     ) -> Result<Self> {
         let registration = prepared.load_private_registration().map_err(|_| {
             ProvisioningError::Invalid("cannot authenticate retained private genesis")
@@ -197,6 +227,7 @@ impl RemoteProvisioning {
             prepared.context.dataspace_alias.clone(),
             account_alias.into(),
             registration,
+            owner,
         )
     }
 
@@ -214,6 +245,7 @@ impl RemoteProvisioning {
         bootstrap: &AuthenticatedBootstrap,
         prepared: &PreparedLocalnet,
         account_alias: &str,
+        owner: ParentOwner,
     ) -> Result<Config> {
         let registration = prepared.load_private_registration().map_err(|_| {
             ProvisioningError::Invalid("cannot authenticate retained private genesis")
@@ -229,6 +261,7 @@ impl RemoteProvisioning {
             &prepared.context.dataspace_alias,
             account_alias,
             &registration,
+            owner,
         )
     }
 
@@ -239,11 +272,12 @@ impl RemoteProvisioning {
         alias: &str,
         account_alias: &str,
         registration: &PrivateDataspaceRegistration,
+        owner: ParentOwner,
     ) -> Result<Config> {
         let directory = PrivateDirectory::open(path)?;
         let lock = directory.open_existing_lock("lock")?;
         let record = decode_record(&directory.read("provisioning.nrt", MAX_RECORD_BYTES)?)?;
-        record.validate()?;
+        record.validate(owner)?;
         record.binding.validate_parent(bootstrap)?;
         let expected = Binding::new(
             bootstrap,
@@ -281,6 +315,7 @@ impl RemoteProvisioning {
         alias: String,
         account_alias: String,
         registration: PrivateDataspaceRegistration,
+        owner: ParentOwner,
     ) -> Result<Self> {
         let binding = Binding::new(bootstrap, &child, alias, account_alias, registration)?;
         let parent = OwnerDirectory::open_or_create(
@@ -296,7 +331,7 @@ impl RemoteProvisioning {
             namespace: None,
             lease_generation: None,
         };
-        let initial_bytes = record_bytes(&initial)?;
+        let initial_bytes = record_bytes(&initial, owner)?;
         let directory = match parent
             .publish_private_child(name, &[("lock", &[]), ("provisioning.nrt", &initial_bytes)])
         {
@@ -322,7 +357,7 @@ impl RemoteProvisioning {
                 "retained child identity differs; local reset cannot replace a parent attachment",
             ));
         }
-        record.validate()?;
+        record.validate(owner)?;
         // A missing wallet is retryable only before it has been atomically installed. The retained
         // child's exact key is the source on every retry; no new signer is generated here.
         let wallets = directory.ensure_child("wallets")?;
@@ -356,6 +391,7 @@ impl RemoteProvisioning {
         let result = Self {
             directory,
             lock,
+            owner,
             record,
             child,
             parent: parent_config,
@@ -460,79 +496,59 @@ impl RemoteProvisioning {
         self.finality.refresh_certified(source)?;
         let operations = self.directory.ensure_child("operations")?;
         if !self.record.faucet_observed {
-            let mut config = self.parent.clone();
-            config.torii_api_url = self
-                .record
-                .binding
-                .faucet
-                .torii_root
-                .parse()
-                .map_err(|_| ProvisioningError::Invalid("retained faucet endpoint"))?;
-            let faucet_journal = operations.path().join("faucet");
-            if !path_exists(&faucet_journal)? {
-                self.require_active()?;
+            if self.owner == ParentOwner::Generated {
+                let mut config = self.parent.clone();
+                config.torii_api_url = self
+                    .record
+                    .binding
+                    .faucet
+                    .torii_root
+                    .parse()
+                    .map_err(|_| ProvisioningError::Invalid("retained faucet endpoint"))?;
+                let faucet_journal = operations.path().join("faucet");
+                if !path_exists(&faucet_journal)? {
+                    self.require_active()?;
+                }
+                let status = backend.fund(
+                    &config,
+                    &self.record.binding.faucet_request(),
+                    &faucet_journal,
+                    deadline,
+                )?;
+                if !status.is_complete() {
+                    return Ok(ProvisioningProgress {
+                        wallet_status: Some(status),
+                        ..self.progress()
+                    });
+                }
             }
-            let status = backend.fund(
-                &config,
-                &self.record.binding.faucet_request(),
-                &faucet_journal,
-                deadline,
-            )?;
+            // An existing owner pays parent fees and any missing rent from its own balance;
+            // the developer faucet is never claimed for it. Either way funding is settled.
+            let mut record = self.record.clone();
+            record.faucet_observed = true;
+            self.publish(record)?;
+        }
+        let journal = operations.path().join("namespace");
+        // An existing owner whose dataspace and owner-alias leases are both active, outside the
+        // renewal window and (if physically catalogued) retired for it, needs no paid namespace
+        // operation. The lease is still authenticated against verified parent finality below.
+        let reuse_existing = self.owner == ParentOwner::Existing
+            && self.record.namespace.is_none()
+            && !path_exists(&journal)?
+            && self.existing_namespace_active(backend, deadline)?;
+        let status = if reuse_existing {
+            None
+        } else {
+            let status = self.reserve_namespace(backend, &journal, deadline)?;
             if !status.is_complete() {
                 return Ok(ProvisioningProgress {
                     wallet_status: Some(status),
                     ..self.progress()
                 });
             }
-            let mut record = self.record.clone();
-            record.faucet_observed = true;
-            self.publish(record)?;
-        }
-        let journal = operations.path().join("namespace");
-        if self.record.namespace.is_none() {
-            self.require_active()?;
-            if path_exists(&journal)? {
-                return Err(ProvisioningError::Invalid(
-                    "namespace journal has no retained request",
-                ));
-            }
-            // Publish the exact two-lease quote once, before preparation can become ambiguous.
-            // Every retry retains its original rent guards and fee allowance, even if no
-            // transaction journal was installed before the previous attempt failed.
-            let request = backend.namespace_request(
-                &self.parent,
-                &self.record.binding.alias,
-                &self.record.binding.account_alias,
-                deadline,
-            )?;
-            self.record.binding.validate_namespace(&request)?;
-            let mut record = self.record.clone();
-            record.namespace = Some(request);
-            self.publish(record)?;
-        }
-        let request = self
-            .record
-            .namespace
-            .as_ref()
-            .ok_or(ProvisioningError::Invalid(
-                "namespace journal has no retained request",
-            ))?;
-        if !path_exists(&journal)? {
-            self.require_active()?;
-        }
-        let status = backend.reserve(
-            &self.parent,
-            request,
-            &self.record.binding.options(deadline),
-            &journal,
-        )?;
-        if !status.is_complete() {
-            return Ok(ProvisioningProgress {
-                wallet_status: Some(status),
-                ..self.progress()
-            });
-        }
-        // Applied/NoOp is not a certified namespace generation. Verify a parent cut after
+            Some(status)
+        };
+        // Applied/NoOp/reuse is not a certified namespace generation. Verify a parent cut after
         // the operation and its SNS row; registration also enforces that exact generation.
         self.finality.refresh_certified(source)?;
         let tip = self
@@ -558,10 +574,14 @@ impl RemoteProvisioning {
                 "namespace proof differs from the independently selected current parent",
             ));
         }
-        let generation = self
-            .record
-            .binding
-            .lease_generation(lease.record(), unix_ms()?)?;
+        let now = unix_ms()?;
+        // A reused lease must also keep its renewal margin under verified parent state.
+        if self.owner == ParentOwner::Existing
+            && iroha_wallet::namespace::within_renewal_window(lease.record().expires_at_ms, now)
+        {
+            return Err(ProvisioningError::NamespaceRenewalRequired);
+        }
+        let generation = self.record.binding.lease_generation(lease.record(), now)?;
         let mut record = self.record.clone();
         record.lease_generation = Some(generation);
         self.publish(record)?;
@@ -576,9 +596,81 @@ impl RemoteProvisioning {
         }
         self.attachment = Some(attachment);
         Ok(ProvisioningProgress {
-            wallet_status: Some(status),
+            wallet_status: status,
             ..self.progress()
         })
+    }
+
+    /// Classify an existing owner's namespace without quoting, signing or journaling.
+    fn existing_namespace_active<B: ProvisioningOperations>(
+        &self,
+        backend: &B,
+        deadline: Instant,
+    ) -> Result<bool> {
+        use iroha_wallet::namespace::{ExistingNamespaceConflict, ExistingPrivateNamespace};
+        self.require_active()?;
+        match backend.existing_namespace(
+            &self.parent,
+            &self.record.binding.alias,
+            &self.record.binding.account_alias,
+            deadline,
+        )? {
+            ExistingPrivateNamespace::Active { .. } => Ok(true),
+            ExistingPrivateNamespace::Incomplete => Ok(false),
+            ExistingPrivateNamespace::RenewalDue { .. } => {
+                Err(ProvisioningError::NamespaceRenewalRequired)
+            }
+            ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::PhysicalCatalog) => {
+                Err(ProvisioningError::CatalogNotRetired)
+            }
+            ExistingPrivateNamespace::Conflict(_) => Err(ProvisioningError::NamespaceConflict),
+        }
+    }
+
+    /// Quote once, retain the exact request, then prepare/submit or reconcile its journal.
+    fn reserve_namespace<B: ProvisioningOperations>(
+        &mut self,
+        backend: &B,
+        journal: &Path,
+        deadline: Instant,
+    ) -> Result<OperationStatus> {
+        if self.record.namespace.is_none() {
+            self.require_active()?;
+            if path_exists(journal)? {
+                return Err(ProvisioningError::Invalid(
+                    "namespace journal has no retained request",
+                ));
+            }
+            // Publish the exact two-lease quote once, before preparation can become ambiguous.
+            // Every retry retains its original rent guards and fee allowance, even if no
+            // transaction journal was installed before the previous attempt failed.
+            let request = backend.namespace_request(
+                &self.parent,
+                &self.record.binding.alias,
+                &self.record.binding.account_alias,
+                deadline,
+            )?;
+            self.record.binding.validate_namespace(&request)?;
+            let mut record = self.record.clone();
+            record.namespace = Some(request);
+            self.publish(record)?;
+        }
+        let request = self
+            .record
+            .namespace
+            .as_ref()
+            .ok_or(ProvisioningError::Invalid(
+                "namespace journal has no retained request",
+            ))?;
+        if !path_exists(journal)? {
+            self.require_active()?;
+        }
+        backend.reserve(
+            &self.parent,
+            request,
+            &self.record.binding.options(deadline),
+            journal,
+        )
     }
 
     /// Recover registration or relay one contiguous compact certificate after provisioning.
@@ -684,8 +776,9 @@ impl RemoteProvisioning {
 
     fn publish(&mut self, record: Record) -> Result<()> {
         self.revalidate()?;
-        record.validate()?;
-        if let Err(error) = write_record(&self.directory, &record, PublishMode::Replace) {
+        record.validate(self.owner)?;
+        if let Err(error) = write_record(&self.directory, &record, PublishMode::Replace, self.owner)
+        {
             self.publication_uncertain = true;
             return Err(error);
         }
@@ -724,17 +817,22 @@ fn decode_record(bytes: &[u8]) -> Result<Record> {
         .map_err(|_| ProvisioningError::Invalid("noncanonical provisioning record"))
 }
 
-fn write_record(directory: &PrivateDirectory, record: &Record, mode: PublishMode) -> Result<()> {
-    let bytes = record_bytes(record)?;
+fn write_record(
+    directory: &PrivateDirectory,
+    record: &Record,
+    mode: PublishMode,
+    owner: ParentOwner,
+) -> Result<()> {
+    let bytes = record_bytes(record, owner)?;
     directory.write_atomic("provisioning.nrt", &bytes, mode)?;
     Ok(())
 }
 
-fn record_bytes(record: &Record) -> Result<Vec<u8>> {
-    record.validate()?;
+fn record_bytes(record: &Record, owner: ParentOwner) -> Result<Vec<u8>> {
+    record.validate(owner)?;
     let bytes = norito::encode_canonical(record)
         .map_err(|_| ProvisioningError::Invalid("cannot encode provisioning record"))?;
-    decode_record(&bytes)?.validate()?;
+    decode_record(&bytes)?.validate(owner)?;
     Ok(bytes)
 }
 

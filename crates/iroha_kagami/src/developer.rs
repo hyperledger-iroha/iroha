@@ -170,8 +170,49 @@ pub struct DataspaceUpArgs {
     /// Complete parent authentication, local startup, and attachment budget in seconds.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=60))]
     timeout: u64,
+    /// Existing parent SNS owner's private key file (one key literal, owner-only 0600/0400).
+    ///
+    /// The owner becomes the child's genesis signer, ledger owner and administrator, pays parent
+    /// fees from its own balance (no faucet claim), and reuses its active dataspace and
+    /// LABEL@ALIAS leases. Needed again only until the child's generation is prepared.
+    #[arg(long, value_name = "PATH")]
+    owner_key_file: Option<PathBuf>,
+    /// Child chain id, fixed at creation (default: the local all-zero chain label).
+    #[arg(long, value_name = "CHAIN_ID")]
+    chain_id: Option<String>,
+    /// Child I105 account-address prefix, fixed at creation (default: 753).
+    ///
+    /// Choosing the parent's prefix makes account literals identical on both networks; replay
+    /// protection comes from the child's genesis-derived network id, not from the literal.
+    #[arg(long, value_name = "PREFIX")]
+    chain_discriminant: Option<u16>,
+    /// Numeric IPv4 loopback Torii listener for validator 0, such as 127.0.0.1:18080;
+    /// validators 1-3 use the next three ports. Fixed at creation; publish it through a
+    /// same-host reverse proxy (default: OS-assigned 127.0.0.1 ports).
+    #[arg(long, value_name = "IPV4:PORT")]
+    torii_listen: Option<std::net::SocketAddrV4>,
     #[command(flatten)]
     store: StoreArgs,
+}
+
+impl DataspaceUpArgs {
+    /// Creation-time child choices; the key file is read with owner-only custody checks.
+    fn child_options(&self) -> Result<iroha_deploy::sora_network::PrivateChildOptions> {
+        let owner = match &self.owner_key_file {
+            Some(path) => Some(iroha_deploy::sora_network::load_owner_key_file(
+                &self.store.resolve_path(path)?,
+            )?),
+            None => None,
+        };
+        let options = iroha_deploy::sora_network::PrivateChildOptions {
+            owner,
+            chain_id: self.chain_id.clone(),
+            account_chain_discriminant: self.chain_discriminant,
+            torii_listen: self.torii_listen,
+        };
+        options.validate()?;
+        Ok(options)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -544,6 +585,7 @@ impl<T: Write> RunArgs<T> for DataspaceCommand {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         match self {
             Self::Up(args) => {
+                let child = args.child_options()?;
                 let store = args.store.open()?;
                 let request = DataspaceRequest {
                     name: args.name.unwrap_or_else(|| args.alias.clone()),
@@ -554,7 +596,7 @@ impl<T: Write> RunArgs<T> for DataspaceCommand {
                 };
                 tui::status("Authenticating the installed parent and preparing private validators");
                 match InstalledRuntime::discover()
-                    .and_then(|runtime| store.up_dataspace(&runtime, &request))
+                    .and_then(|runtime| store.up_dataspace_with(&runtime, &request, &child))
                 {
                     Ok(status) => print_dataspace_status(writer, &status, args.store.json),
                     Err(error) => {
@@ -2317,6 +2359,124 @@ mod tests {
         };
         assert_eq!(args.alias, "dpn");
         assert_eq!(args.account_alias, "treasury");
+    }
+
+    #[test]
+    fn dataspace_up_accepts_an_existing_owner_and_fixed_creation_choices() {
+        let parse = |extra: &[&str]| {
+            let mut line = vec!["kagami", "dataspace", "up", "cbsi", "--network", "taira"];
+            line.extend_from_slice(extra);
+            crate::Cli::try_parse_from(line)
+        };
+        let cli = parse(&[
+            "--owner-key-file",
+            "secrets/cbsi-owner.key",
+            "--chain-id",
+            "cbsi-private-20261111",
+            "--chain-discriminant",
+            "369",
+            "--torii-listen",
+            "127.0.0.1:18080",
+        ])
+        .unwrap();
+        let crate::Command::Dataspace(DataspaceCommand::Up(args)) = cli.command else {
+            panic!("expected private dataspace startup");
+        };
+        assert_eq!(
+            args.owner_key_file.as_deref(),
+            Some(Path::new("secrets/cbsi-owner.key"))
+        );
+        assert_eq!(args.chain_id.as_deref(), Some("cbsi-private-20261111"));
+        assert_eq!(args.chain_discriminant, Some(369));
+        assert_eq!(args.torii_listen, Some("127.0.0.1:18080".parse().unwrap()));
+        let crate::Command::Dataspace(DataspaceCommand::Up(defaults)) = parse(&[]).unwrap().command
+        else {
+            panic!("expected private dataspace startup");
+        };
+        assert!(defaults.owner_key_file.is_none());
+        assert!(defaults.chain_id.is_none());
+        assert!(defaults.chain_discriminant.is_none());
+        assert!(defaults.torii_listen.is_none());
+        assert!(defaults.child_options().unwrap().is_default());
+        for invalid in [
+            ["--torii-listen", "localhost:18080"],
+            ["--torii-listen", "[::1]:18080"],
+            ["--torii-listen", "127.0.0.1"],
+            ["--chain-discriminant", "70000"],
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid:?}");
+        }
+        // Semantic refusals happen before any store or network access.
+        for invalid in [
+            ["--torii-listen", "0.0.0.0:18080"],
+            ["--torii-listen", "127.0.0.1:65534"],
+            ["--chain-id", " padded"],
+        ] {
+            let crate::Command::Dataspace(DataspaceCommand::Up(args)) =
+                parse(&invalid).unwrap().command
+            else {
+                panic!("expected private dataspace startup");
+            };
+            assert!(args.child_options().is_err(), "{invalid:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_key_file_is_owner_only_workspace_relative_and_never_echoed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let workspace = tempfile::tempdir().unwrap();
+        let key = iroha_crypto::KeyPair::from_seed(vec![37; 32], iroha_crypto::Algorithm::Ed25519);
+        let literal = iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string();
+        let path = workspace.path().join("owner.key");
+        std::fs::write(&path, format!("{literal}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let args = |file: &str| {
+            let crate::Command::Dataspace(DataspaceCommand::Up(args)) =
+                crate::Cli::try_parse_from([
+                    "kagami",
+                    "dataspace",
+                    "up",
+                    "cbsi",
+                    "--network",
+                    "taira",
+                    "--workspace",
+                    workspace.path().to_str().unwrap(),
+                    "--owner-key-file",
+                    file,
+                    "--chain-discriminant",
+                    "369",
+                ])
+                .unwrap()
+                .command
+            else {
+                panic!("expected private dataspace startup");
+            };
+            args
+        };
+        let options = args("owner.key").child_options().unwrap();
+        assert_eq!(
+            options
+                .owner
+                .as_ref()
+                .map(iroha_crypto::KeyPair::public_key),
+            Some(key.public_key())
+        );
+        assert_eq!(options.account_chain_discriminant, Some(369));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = args("owner.key").child_options().unwrap_err().to_string();
+        assert!(!error.contains(&literal));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for contents in [
+            format!("{literal} {literal}\n"),
+            String::new(),
+            format!("not-a-key-{literal}"),
+        ] {
+            std::fs::write(&path, &contents).unwrap();
+            let error = args("owner.key").child_options().unwrap_err();
+            assert!(!format!("{error:?}").contains(&literal));
+        }
+        assert!(args("missing.key").child_options().is_err());
     }
 
     #[test]

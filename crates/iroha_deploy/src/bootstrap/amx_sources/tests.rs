@@ -358,6 +358,7 @@ fn managed_amx_sources_feed_real_private_staging_and_exact_retained_generation()
         &fixture.spec,
         None,
         &sources,
+        &crate::sora_network::PrivateChildOptions::default(),
     )
     .unwrap();
     sources.require_signed_generation(&prepared).unwrap();
@@ -370,6 +371,7 @@ fn managed_amx_sources_feed_real_private_staging_and_exact_retained_generation()
         &fixture.spec,
         None,
         &reopened_sources,
+        &crate::sora_network::PrivateChildOptions::default(),
     )
     .unwrap();
     assert_eq!(prepared, reopened);

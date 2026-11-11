@@ -41,6 +41,38 @@ impl LocalnetPorts {
         })
     }
 
+    /// Reserve four consecutive Torii ports at an explicitly selected numeric IPv4 loopback
+    /// listener, and an OS-assigned `127.0.0.1` block for P2P.
+    ///
+    /// # Errors
+    /// A non-loopback or unrepresentable listener, or any port of the block already in use.
+    pub fn reserve_with_torii(listen: std::net::SocketAddrV4) -> Result<Self> {
+        if !listen.ip().is_loopback() || listen.port() == 0 || listen.port() > u16::MAX - 3 {
+            return Err(Error::Invalid(
+                "selected Torii listener must be a numeric IPv4 loopback address with four consecutive ports".into(),
+            ));
+        }
+        let mut reservations = Vec::with_capacity(8);
+        for offset in 0..4 {
+            let address = (*listen.ip(), listen.port() + offset).into();
+            reservations.push(bind_reserved_listener(address).map_err(|error| {
+                Error::Invalid(format!(
+                    "selected Torii port {} on {} is unavailable: {}",
+                    listen.port() + offset,
+                    listen.ip(),
+                    error.kind()
+                ))
+            })?);
+        }
+        let (base_p2p, p2p) = reserve_block()?;
+        reservations.extend(p2p);
+        Ok(Self {
+            base_api: listen.port(),
+            base_p2p,
+            reservations,
+        })
+    }
+
     /// Reopen the exact stopped generation's listeners without choosing new endpoints.
     pub(super) fn reserve_prepared(prepared: &PreparedLocalnet) -> Result<Self> {
         let addresses = listeners::expected_addresses(prepared)?;
@@ -229,6 +261,15 @@ impl ManagedStore {
         Ok(self.networks.open_child(name)?)
     }
 
+    /// Whether a generation has been published for this context, without creating anything.
+    pub(super) fn generation_exists(&self, name: &str) -> Result<bool> {
+        validate_name(name)?;
+        match self.networks.open_child_optional(name)? {
+            Some(network) => Ok(generation::read_optional(&network)?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// Start or reconnect to a named network, preparing its generation only once.
     ///
     /// Canonical generation runs only for a new context, with private fixed-path seed custody
@@ -369,6 +410,12 @@ impl ManagedStore {
                 "service-authority profiles require a global managed root".into(),
             ));
         }
+        if matches!(root_kind, RootKind::Global) && !request.private_child.is_default() {
+            return Err(Error::Invalid(
+                "private child options require a private managed root".into(),
+            ));
+        }
+        request.private_child.validate()?;
         transport::supported()?;
         validate_name(&request.name)?;
         if request.startup_timeout.is_zero() || request.startup_timeout > WORKER_STARTUP_MAXIMUM {
@@ -429,6 +476,9 @@ impl ManagedStore {
                 &retained.prepared,
                 &root_kind,
             )?;
+            // Creation-only child options never re-derive a retained generation; explicit
+            // values must already be its signed identity and listener.
+            request.private_child.verify_retained(&retained.prepared)?;
             if programs_changed(&retained, &launcher, &daemon) {
                 adopt_rebuilt_programs(
                     &directory,
@@ -454,7 +504,12 @@ impl ManagedStore {
                         .into(),
                 ));
             }
-            let ports = LocalnetPorts::reserve()?;
+            let ports = match (&root_kind, request.private_child.torii_listen) {
+                (RootKind::Private { .. }, Some(listen)) => {
+                    LocalnetPorts::reserve_with_torii(listen)?
+                }
+                _ => LocalnetPorts::reserve()?,
+            };
             let retained = if let Some(sources) = amx_sources.as_ref() {
                 generation::prepare_with_amx(
                     &directory, request, root_kind, launcher, daemon, &ports, sources,
@@ -1292,8 +1347,10 @@ pub(super) fn validate_prepared(
             .torii_url
             .parse()
             .map_err(|_| Error::Invalid("invalid managed Torii URL".into()))?;
+        let loopback =
+            matches!(url.host(), Some(url::Host::Ipv4(address)) if address.is_loopback());
         if url.scheme() != "http"
-            || url.host_str() != Some("127.0.0.1")
+            || !loopback
             || url.port().is_none()
             || !url.username().is_empty()
             || url.password().is_some()

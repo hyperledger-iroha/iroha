@@ -7,8 +7,8 @@ use crate::{
         AuthenticatedBootstrap, BootstrapError, BootstrapStore, InstalledNetworkProfile,
         discover_native_bootstrap,
     },
-    provisioning::{ProvisioningProgress, ProvisioningStage, RemoteProvisioning},
-    sora_network::PrivateRootSpec,
+    provisioning::{ParentOwner, ProvisioningProgress, ProvisioningStage, RemoteProvisioning},
+    sora_network::{PrivateChildOptions, PrivateRootSpec},
 };
 use iroha_data_model::sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1};
 #[cfg(test)]
@@ -92,6 +92,177 @@ struct Binding {
     spec: PrivateRootSpec,
     account_alias: String,
     context: Option<ManagedContext>,
+    /// Creation-time child choices; omitted entirely when every default was kept.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "ChildBinding::is_default")]
+    child: ChildBinding,
+}
+
+/// Public creation-time child choices retained with an attachment; absent values are defaults.
+///
+/// An existing parent owner is recorded only by public key. Explicit values must be repeated
+/// unchanged on later starts (or omitted); they never re-derive a retained generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct ChildBinding {
+    /// Public key of an existing parent SNS owner reused as child genesis signer and admin.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    existing_owner: Option<String>,
+    /// Explicit child chain label.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    chain_id: Option<String>,
+    /// Explicit child I105 account-address discriminant.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    account_chain_discriminant: Option<u16>,
+    /// Explicit numeric loopback Torii listener of validator 0.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    torii_listen: Option<String>,
+}
+
+impl ChildBinding {
+    fn from_options(options: &PrivateChildOptions) -> Self {
+        Self {
+            existing_owner: options
+                .owner
+                .as_ref()
+                .map(|owner| owner.public_key().to_string()),
+            chain_id: options.chain_id.clone(),
+            account_chain_discriminant: options.account_chain_discriminant,
+            torii_listen: options.torii_listen.map(|listen| listen.to_string()),
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn parent_owner(&self) -> ParentOwner {
+        if self.existing_owner.is_some() {
+            ParentOwner::Existing
+        } else {
+            ParentOwner::Generated
+        }
+    }
+
+    fn torii_listen(&self) -> Result<Option<std::net::SocketAddrV4>> {
+        self.torii_listen
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Error::Invalid("retained child Torii listener is invalid".into()))
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(owner) = &self.existing_owner {
+            owner
+                .parse::<iroha_crypto::PublicKey>()
+                .map_err(|_| Error::Invalid("retained existing owner key is invalid".into()))?;
+        }
+        PrivateChildOptions {
+            owner: None,
+            chain_id: self.chain_id.clone(),
+            account_chain_discriminant: self.account_chain_discriminant,
+            torii_listen: self.torii_listen()?,
+        }
+        .validate()
+    }
+
+    /// Explicitly requested values replace retained ones; omitted values are kept.
+    fn merged_with(&self, requested: &Self) -> Self {
+        Self {
+            existing_owner: requested
+                .existing_owner
+                .clone()
+                .or_else(|| self.existing_owner.clone()),
+            chain_id: requested.chain_id.clone().or_else(|| self.chain_id.clone()),
+            account_chain_discriminant: requested
+                .account_chain_discriminant
+                .or(self.account_chain_discriminant),
+            torii_listen: requested
+                .torii_listen
+                .clone()
+                .or_else(|| self.torii_listen.clone()),
+        }
+    }
+
+    /// Every explicitly requested value must equal the retained creation choice.
+    fn admit(&self, requested: &Self) -> Result<()> {
+        fn conflicts<T: PartialEq>(retained: Option<&T>, requested: Option<&T>) -> bool {
+            requested.is_some() && retained != requested
+        }
+        if conflicts(
+            self.existing_owner.as_ref(),
+            requested.existing_owner.as_ref(),
+        ) || conflicts(self.chain_id.as_ref(), requested.chain_id.as_ref())
+            || conflicts(
+                self.account_chain_discriminant.as_ref(),
+                requested.account_chain_discriminant.as_ref(),
+            )
+            || conflicts(self.torii_listen.as_ref(), requested.torii_listen.as_ref())
+        {
+            return Err(Error::Invalid(
+                "context was created with a different owner, chain id, address prefix or Torii listener; these are fixed at creation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creation options for a generation, reusing the retained public choices.
+    fn creation_options(
+        &self,
+        owner: Option<iroha_crypto::KeyPair>,
+    ) -> Result<PrivateChildOptions> {
+        if let (Some(expected), Some(owner)) = (&self.existing_owner, &owner)
+            && *expected != owner.public_key().to_string()
+        {
+            return Err(Error::Invalid(
+                "owner key differs from the context's existing parent owner".into(),
+            ));
+        }
+        if self.existing_owner.is_none() && owner.is_some() {
+            return Err(Error::Invalid(
+                "context was created with a generated owner; an existing owner key cannot replace it".into(),
+            ));
+        }
+        Ok(PrivateChildOptions {
+            owner,
+            chain_id: self.chain_id.clone(),
+            account_chain_discriminant: self.account_chain_discriminant,
+            torii_listen: self.torii_listen()?,
+        })
+    }
+
+    /// Refuse a prepared child whose signed identity or listener differs from these choices.
+    fn verify_prepared(&self, prepared: &PreparedLocalnet) -> Result<()> {
+        if self.is_default() {
+            return Ok(());
+        }
+        let client = prepared.context.load_client_config()?;
+        let differs =
+            self.chain_id
+                .as_ref()
+                .is_some_and(|chain| *chain != prepared.context.chain_id)
+                || self
+                    .account_chain_discriminant
+                    .is_some_and(|prefix| prefix != client.account_chain_discriminant)
+                || self
+                    .existing_owner
+                    .as_ref()
+                    .is_some_and(|owner| *owner != client.key_pair.public_key().to_string())
+                || self.torii_listen.as_ref().is_some_and(|listen| {
+                    prepared.context.torii_url != format!("http://{listen}/")
+                });
+        if differs {
+            return Err(Error::Invalid(
+                "prepared private child differs from the attachment's creation choices".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 #[derive(JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -119,6 +290,7 @@ fn read_binding(directory: &PrivateDirectory) -> Result<Binding> {
         .spec
         .validate()
         .map_err(|_| Error::Invalid("invalid retained private identity".into()))?;
+    binding.child.validate()?;
     iroha_wallet::namespace::resolve_private_owner_alias(
         &binding.spec.dataspace_alias,
         &binding.account_alias,
@@ -165,6 +337,28 @@ fn terminal_operation_error(status: &ManagedAttachmentStatus) -> Option<Error> {
         .map(|failure| {
             Error::Invalid(format!(
                 "parent attachment cannot complete during {}: {failure}; inspect `kagami dataspace status` and retain the original journals",
+                status.stage,
+            ))
+        })
+}
+
+/// Conditions only the operator can resolve on the parent (renewal, ownership, retirement).
+/// They end the foreground wait early but are not terminal: the supervisor keeps retrying and
+/// proceeds once the parent state changes, without any new local choice.
+fn operator_action_error(status: &ManagedAttachmentStatus) -> Option<Error> {
+    status
+        .failure
+        .filter(|failure| {
+            matches!(
+                failure,
+                ManagedAttachmentFailure::NamespaceRenewalRequired
+                    | ManagedAttachmentFailure::NamespaceConflict
+                    | ManagedAttachmentFailure::CatalogNotRetired
+            )
+        })
+        .map(|failure| {
+            Error::Invalid(format!(
+                "parent attachment needs operator action during {}: {failure}; the supervisor keeps retrying, inspect `kagami dataspace status`",
                 status.stage,
             ))
         })
@@ -304,6 +498,7 @@ fn retain_prepared_context(
     prepared: &PreparedLocalnet,
 ) -> Result<()> {
     verify_private_generation(store, name, binding, prepared)?;
+    binding.child.verify_prepared(prepared)?;
     if binding.context.is_some() {
         verify_context(binding, prepared)?;
     } else {
@@ -401,6 +596,7 @@ pub(super) fn build_registry_context(
         &bootstrap,
         prepared,
         &binding.account_alias,
+        binding.child.parent_owner(),
     )
     .map_err(|error| Error::Invalid(error.to_string()))?;
     if !registry
@@ -535,6 +731,7 @@ impl ManagedStore {
             &bootstrap,
             &prepared,
             &binding.account_alias,
+            binding.child.parent_owner(),
         )
         .map_err(|error| Error::Invalid(error.to_string()))?;
         let spending = iroha_wallet::operations::BoundedTransactionOptions {
@@ -573,12 +770,35 @@ impl ManagedStore {
         runtime: &InstalledRuntime,
         request: &DataspaceRequest,
     ) -> Result<ManagedDataspaceStatus> {
+        self.up_dataspace_with(runtime, request, &PrivateChildOptions::default())
+    }
+
+    /// [`Self::up_dataspace`] with creation-time child choices.
+    ///
+    /// An existing parent SNS owner key becomes the child's genesis signer, ledger owner and
+    /// administrator; it pays parent fees from its own balance and reuses its active dataspace
+    /// and owner-alias leases. A chain id, address prefix and loopback Torii listener select the
+    /// child's identity and endpoint. Every choice is fixed when the context is created and must
+    /// be omitted or repeated unchanged afterwards. The existing owner's key is needed again
+    /// only while the context has no prepared generation.
+    ///
+    /// # Errors
+    /// As [`Self::up_dataspace`], plus invalid or changed child choices, a chain id equal to the
+    /// parent's, or a missing or different existing owner key.
+    pub fn up_dataspace_with(
+        &self,
+        runtime: &InstalledRuntime,
+        request: &DataspaceRequest,
+        child: &PrivateChildOptions,
+    ) -> Result<ManagedDataspaceStatus> {
         validate_name(&request.name)?;
         if request.timeout.is_zero() || request.timeout > MAX_ATTACH {
             return Err(Error::Invalid(
                 "dataspace startup budget must be positive and at most sixty seconds".into(),
             ));
         }
+        child.validate()?;
+        let requested = ChildBinding::from_options(child);
         iroha_wallet::namespace::resolve_private_owner_alias(
             &request.alias,
             &request.account_alias,
@@ -589,6 +809,13 @@ impl ManagedStore {
         let profile = profiles
             .select(&request.network)
             .map_err(|error| Error::Invalid(error.to_string()))?;
+        // Signed work binds the genesis-derived network id; a distinct chain label additionally
+        // keeps parent and child unambiguous in configuration, tooling and the root instance.
+        if child.chain_id.as_deref() == Some(profile.chain_id()) {
+            return Err(Error::Invalid(
+                "a private child cannot reuse its parent's chain id".into(),
+            ));
+        }
         let selector = NameSelectorV1::new(DATASPACE_ALIAS_SUFFIX_ID, &request.alias)
             .map_err(|_| Error::Invalid("invalid dataspace alias".into()))?;
         if selector.normalized_label() != request.alias || request.alias == "universal" {
@@ -619,6 +846,7 @@ impl ManagedStore {
                 spec,
                 account_alias: request.account_alias.clone(),
                 context: None,
+                child: requested.clone(),
             };
             discovered = Some(bootstrap);
             self.publish_attachment(
@@ -636,6 +864,30 @@ impl ManagedStore {
             return Err(Error::Invalid(
                 "context already selects a different dataspace or owner alias".into(),
             ));
+        }
+        // Nothing is prepared or provisioned before a generation exists, so explicit choices may
+        // still be corrected then (for example after a busy Torii port); omitted ones keep their
+        // retained values. Afterwards every explicit choice must match.
+        let correctable = binding.context.is_none() && !self.generation_exists(&request.name)?;
+        let choices = if correctable {
+            let merged = binding.child.merged_with(&requested);
+            merged.validate()?;
+            merged
+        } else {
+            binding.child.admit(&requested)?;
+            binding.child.clone()
+        };
+        // Preparing a generation for an existing owner needs that owner's key again; a
+        // generated replacement would silently change the parent owner and genesis signer.
+        if binding.context.is_none() && choices.existing_owner.is_some() && child.owner.is_none() {
+            return Err(Error::Invalid(
+                "this context reuses an existing parent owner; pass the same --owner-key-file until its child is prepared".into(),
+            ));
+        }
+        let creation = choices.creation_options(child.owner.clone())?;
+        if choices != binding.child {
+            binding.child = choices;
+            directory.write_atomic(BINDING, &encode(&binding)?, PublishMode::Replace)?;
         }
         advance_profile(&directory, &mut binding, profile)?;
         // A completed binding permanently remembers the child even if its local generation
@@ -670,14 +922,13 @@ impl ManagedStore {
             attachment: &directory,
             deadline,
         };
-        let local = self.up_private_root_with_amx_bound(
-            &runtime.private_root_request(
-                &request.name,
-                remaining(deadline)?.min(Duration::from_secs(30)),
-            ),
-            &spec,
-            &sources,
-            |prepared| {
+        let mut local_request = runtime.private_root_request(
+            &request.name,
+            remaining(deadline)?.min(Duration::from_secs(30)),
+        );
+        local_request.private_child = creation;
+        let local =
+            self.up_private_root_with_amx_bound(&local_request, &spec, &sources, |prepared| {
                 retain_prepared_activation(
                     self,
                     &request.name,
@@ -686,8 +937,7 @@ impl ManagedStore {
                     prepared,
                     deadline,
                 )
-            },
-        )?;
+            })?;
         if local.phase != ManagedPhase::Ready {
             return Err(Error::Invalid(local.failure.unwrap_or_else(|| {
                 "private validators did not establish readiness".into()
@@ -714,6 +964,9 @@ impl ManagedStore {
                 .ok_or_else(|| Error::Invalid("worker has no bound attachment".into()))?;
             if attachment_complete(&status.attachment, deadline)? {
                 return Ok(status);
+            }
+            if let Some(error) = operator_action_error(&status.attachment) {
+                return Err(error);
             }
             if status.local.phase != ManagedPhase::Ready {
                 return Err(Error::Invalid(
@@ -971,6 +1224,7 @@ fn relay_turn(
     if retained.spec != binding.spec
         || retained.account_alias != binding.account_alias
         || retained.context != binding.context
+        || retained.child != binding.child
     {
         return Err(ManagedAttachmentFailure::ContextRejected);
     }
@@ -989,6 +1243,7 @@ fn relay_turn(
                 &bootstrap,
                 prepared,
                 &binding.account_alias,
+                binding.child.parent_owner(),
             )
             .and_then(|service| service.with_cancellation(Arc::clone(cancelled)))
             .map_err(ManagedAttachmentFailure::from)?,

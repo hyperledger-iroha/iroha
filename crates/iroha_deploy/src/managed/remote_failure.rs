@@ -32,6 +32,15 @@ pub enum ManagedAttachmentFailure {
     /// A current SNS lease could not be independently authenticated.
     #[error("current namespace lease is unverified; retry from fresh parent quorum")]
     NamespaceUnverified,
+    /// An existing owner's parent lease ends within the renewal window; nothing was prepared.
+    #[error("existing parent namespace lease expires soon; renew it on the parent, then retry")]
+    NamespaceRenewalRequired,
+    /// The parent namespace belongs to another account or is not an exact active lease.
+    #[error("parent namespace belongs to another account or is inactive; check the owner key")]
+    NamespaceConflict,
+    /// The parent still executes the dataspace from its physical catalog for this owner.
+    #[error("parent still executes this dataspace physically; retire it for this owner first")]
+    CatalogNotRetired,
     /// Exact retained identity, policy or authorization did not validate.
     #[error("retained attachment identity or policy was rejected; inspect the selected context")]
     ContextRejected,
@@ -96,6 +105,9 @@ impl ManagedAttachmentFailure {
             Self::OperationRejected => "operation_rejected",
             Self::QuoteUnavailable => "quote_unavailable",
             Self::NamespaceUnverified => "namespace_unverified",
+            Self::NamespaceRenewalRequired => "namespace_renewal_required",
+            Self::NamespaceConflict => "namespace_conflict",
+            Self::CatalogNotRetired => "catalog_not_retired",
             Self::ContextRejected => "context_rejected",
             Self::CustodyUnavailable => "custody_unavailable",
             Self::ParentAuthenticationFailed => "parent_authentication_failed",
@@ -165,6 +177,9 @@ impl JsonDeserialize for ManagedAttachmentFailure {
             "operation_rejected" => Ok(Self::OperationRejected),
             "quote_unavailable" => Ok(Self::QuoteUnavailable),
             "namespace_unverified" => Ok(Self::NamespaceUnverified),
+            "namespace_renewal_required" => Ok(Self::NamespaceRenewalRequired),
+            "namespace_conflict" => Ok(Self::NamespaceConflict),
+            "catalog_not_retired" => Ok(Self::CatalogNotRetired),
             "context_rejected" => Ok(Self::ContextRejected),
             "custody_unavailable" => Ok(Self::CustodyUnavailable),
             "parent_authentication_failed" => Ok(Self::ParentAuthenticationFailed),
@@ -194,6 +209,10 @@ impl From<ProvisioningError> for ManagedAttachmentFailure {
             }
             ProvisioningError::NamespaceQuote => Self::QuoteUnavailable,
             ProvisioningError::NamespaceObservation => Self::NamespaceUnverified,
+            ProvisioningError::NamespaceInspection => Self::ParentUnavailable,
+            ProvisioningError::NamespaceRenewalRequired => Self::NamespaceRenewalRequired,
+            ProvisioningError::NamespaceConflict => Self::NamespaceConflict,
+            ProvisioningError::CatalogNotRetired => Self::CatalogNotRetired,
             ProvisioningError::Deadline => Self::AwaitingCompletion,
             ProvisioningError::Cancelled => Self::SupervisorStopped,
             ProvisioningError::Io(_) => Self::CustodyUnavailable,

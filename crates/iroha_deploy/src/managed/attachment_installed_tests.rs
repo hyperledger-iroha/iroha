@@ -500,6 +500,7 @@ impl Harness {
             &read_bootstrap,
             &child_prepared,
             "admin",
+            crate::provisioning::ParentOwner::Generated,
         )?;
         // Read directly from the independently selected original parent listener.
         owner_parent.torii_api_url = parent_config.torii_api_url.clone();

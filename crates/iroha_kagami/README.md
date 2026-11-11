@@ -134,6 +134,74 @@ and fee allowance survive interrupted preparation. A timeout leaves that work
 available for status and retry. No separately published checkpoint or server access is
 required. Combined live Taira attachment testing remains open.
 
+### Attach an existing owner's data space
+
+Use this when the parent SNS name (for example `cbsi` on Taira) is already leased by an
+account you control. That owner becomes the child's genesis signer, ledger owner and
+administrator:
+
+```bash
+kagami dataspace up cbsi --network taira \
+  --owner-key-file /etc/cbsi/dataspace-owner.key \
+  --chain-id cbsi-private-root-1 --chain-discriminant 369 \
+  --torii-listen 127.0.0.1:18080 \
+  --state /var/lib/cbsi-dataspace --json
+kagami dataspace status cbsi --state /var/lib/cbsi-dataspace --json
+```
+
+- **Key file.** One private key literal (as in `iroha` client config), owned by the
+  invoking user, mode `0600` or `0400`, a regular single-link file under directories that
+  are not group- or world-writable. It is never printed. The key is copied into the store's
+  owner-only custody (child client, genesis signer and parent wallet), so protect and back up
+  `--state` like the key itself. The file is needed again only until the child is prepared.
+- **Funding.** The faucet is never claimed for an existing owner. It pays registration and
+  anchor fees in the parent fee asset, each capped by the signed profile's per-operation
+  allowance, so it must hold that asset.
+- **Leases.** When the data space lease and `admin@ALIAS` (or `--account-alias`) are both
+  active for this owner with more than 30 days left, no namespace transaction is sent; the
+  lease generation is still authenticated against verified parent finality. A missing owner
+  alias is acquired by the ordinary paid request (rent capped by the signed allowance). A
+  lease inside the 30-day window stops `up` with `namespace_renewal_required`: renew it with
+  `iroha app alias lease renew plan|apply`; the supervisor keeps retrying and continues on
+  its own (or repeat the command). Another holder or an inactive lease reports
+  `namespace_conflict`.
+- **Retired catalog entries.** Retirement keeps the name in the parent's `/status` catalog. A
+  catalogued name reports `catalog_not_retired` until the parent's
+  `nexus_dataspace_retirements_v1` record (version 1) has exactly one entry for this alias and
+  identifier, retired by this owner (the lease owner and key-file signer) at the lease's
+  current ownership generation, and the parent height is above its `retirement_height`. This
+  preflight reads the record from the signed parameters query; parent registration enforces
+  the same conditions itself.
+- **Identity.** `--chain-id` (default `00000000-0000-0000-0000-000000000000`) and
+  `--chain-discriminant` (I105 prefix, default 753) are fixed at creation. Signed
+  transactions and queries bind the network id derived from the child's own signed genesis,
+  which is what separates parent and child replay; the chain id is the label carried in
+  genesis, node and client configuration and the registered root instance. Use a unique
+  one; the parent's chain id is refused. Choosing the parent's prefix (369 on Taira) makes
+  account literals identical on both networks, so clients must select the network by
+  endpoint and network id, never by the literal.
+- **Reachability.** Torii stays on numeric IPv4 loopback. `--torii-listen` fixes validator 0's
+  address and port (validators 1-3 use the next three ports); P2P keeps OS-assigned
+  `127.0.0.1` ports. Every request needs exactly one `X-API-Token` header carrying the
+  `api_token` from the client config that `kagami context show` names; responses are
+  `Cache-Control: private, no-store`. The Rust client sends it from `Config.api_token` or
+  `ClientBuilder::api_token`; the JS SDK takes `new ToriiClient(url, { apiToken })`, or
+  `ToriiBrowserClient` `defaultHeaders` over HTTPS. Do not ship the token to browsers: put a
+  same-host TLS reverse proxy in front of the loopback port that authenticates users and
+  injects the header for the routes it allows, or route browser calls through the app's
+  backend. A non-loopback bind is not supported.
+- **Linux.** Build the bundle on the target platform (`cargo xtask kagami-bundle --profile
+  release` on Ubuntu x86-64 produces `kagami-linux-x86_64-release`); packages are not
+  cross-built. Linux opens every ancestor of `--state` and of the key file for reading, so
+  they must be readable (not search-only) by the service user and not group- or
+  world-writable. Keep `--state` short: the control socket lives beside it only while its path
+  stays under about 100 bytes, otherwise under `/tmp/iroha-UID/`, which a systemd
+  `PrivateTmp=` unit hides from other shells. `up` leaves a detached supervisor in its own
+  process group, so a systemd unit needs `Type=oneshot`, `RemainAfterExit=yes` and
+  `ExecStop=kagami localnet down cbsi --state /var/lib/cbsi-dataspace`. The key file must be
+  owned by the invoking user; if a `LoadCredential=` file is root-owned and shared by ACL,
+  copy it to an owner-only file for the first start.
+
 Views and calls use an existing selected context and the verified deployed alias.
 A call's positive `--max-fee` caps the combined self-grant and call in that private
 root's native fee asset. `--timeout` fixes the original authorization and signed
