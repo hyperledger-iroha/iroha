@@ -143,6 +143,7 @@ impl HttpTransport for BalanceTransport {
                 .body(b"<html>missing ingress route</html>".to_vec())?);
         }
         if (name != "holding" && self.missing == Some(name))
+            || (self.missing == Some("account-and-holding") && matches!(name, "account" | "holding"))
             || (name == "holding"
                 && matches!(
                     self.missing,
@@ -210,14 +211,19 @@ fn balance_reads_exact_holding_and_only_matching_typed_absence_becomes_zero() {
     for (missing, foreign, expected) in [
         (None, false, Some(77_u32)),
         (Some("holding"), false, Some(0)),
-        (Some("account"), false, None),
+        // A present holding proves the account; its record is not read, so a record the
+        // authority cannot read (a retired restricted home) or a substituted record is moot.
+        (Some("account"), false, Some(77)),
+        (None, true, Some(77)),
+        // An absent holding still requires the authority's own registered account record.
+        (Some("account-and-holding"), false, None),
+        (Some("holding"), true, None),
         (Some("definition"), false, None),
         (Some("malformed-holding"), false, None),
         (Some("missing-query"), false, None),
         (Some("foreign-holding"), false, None),
         (Some("wrong-missing-holding"), false, None),
         (Some("missing-details-holding"), false, None),
-        (None, true, None),
     ] {
         let config = fixture_config();
         let client = Client::with_http_transport(

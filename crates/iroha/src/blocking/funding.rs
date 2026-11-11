@@ -62,10 +62,9 @@ impl Client {
     pub fn balance(&self, asset_id: &AssetId) -> Result<BalanceReport> {
         let _profile = ChainDiscriminantGuard::enter(self.client().account_chain_discriminant);
         self.require_balance_authority(asset_id)?;
-        self.require_balance_account()?;
         let policy = self.balance_policy(asset_id.definition())?;
         validate_scope(asset_id, policy)?;
-        let amount = self.exact_holding(asset_id)?;
+        let amount = self.funded_holding(asset_id)?;
         Ok(BalanceReport {
             network_id: self.client().network_id,
             chain_discriminant: self.client().account_chain_discriminant,
@@ -93,9 +92,23 @@ impl Client {
         }
         Ok(definition.balance_scope_policy)
     }
-    fn exact_holding(&self, id: &AssetId) -> Result<Quantity> {
+    /// Read one exact holding of the authority. A present holding proves the account exists, so
+    /// the account record is read only to show that an absent holding belongs to a registered
+    /// account. A record that is unreadable to its own authority (for example, homed in a retired
+    /// restricted dataspace) therefore never blocks a funded account.
+    fn funded_holding(&self, id: &AssetId) -> Result<Quantity> {
+        match self.exact_holding(id)? {
+            Some(amount) => Ok(amount),
+            None => {
+                self.require_balance_account()?;
+                Ok(Quantity::zero())
+            }
+        }
+    }
+    /// `None` only for the server's typed absence of exactly this holding.
+    fn exact_holding(&self, id: &AssetId) -> Result<Option<Quantity>> {
         match self.client().query_single(FindAssetById::new(id.clone())) {
-            Ok(asset) if &asset.id == id => Ok(asset.value),
+            Ok(asset) if &asset.id == id => Ok(Some(asset.value)),
             Ok(_) => {
                 eyre::bail!("balance query returned a substituted asset identity");
             }
@@ -103,7 +116,7 @@ impl Client {
                 iroha_data_model::ValidationFail::QueryFailed(QueryExecutionFail::Find(
                     FindError::Asset(missing),
                 )),
-            )) if missing.as_ref() == id => Ok(Quantity::zero()),
+            )) if missing.as_ref() == id => Ok(None),
             Err(error) => Err(eyre!(error).wrap_err("cannot establish the exact asset holding; unavailable or malformed reads are never a zero balance")),
         }
     }
@@ -146,9 +159,6 @@ impl Client {
             }))
             .collect::<std::collections::BTreeSet<_>>();
         let mut policies = BTreeMap::new();
-        if !definitions.is_empty() {
-            self.require_balance_account()?;
-        }
         for definition in definitions {
             policies.insert(definition.clone(), self.balance_policy(&definition)?);
         }
@@ -156,7 +166,7 @@ impl Client {
             aggregate_funding(&self.client().account, principal, quotes, &policies)?;
         let mut result = Vec::with_capacity(required.len() + sponsors.len());
         for (asset_id, required) in required {
-            let available = self.exact_holding(&asset_id)?;
+            let available = self.funded_holding(&asset_id)?;
             ensure_funded(
                 &asset_id,
                 &required,
