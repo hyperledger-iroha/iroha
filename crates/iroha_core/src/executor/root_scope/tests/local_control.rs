@@ -272,11 +272,11 @@ fn run(
 fn private_namespace_is_created_bound_renewed_and_paid_inside_the_root() {
     let (state, ds) = root_state(true);
     let mut block = state.block(header(2));
-    let mut tx = block.transaction();
+    // Lease payments are asset movements: the direct fixture retains one producer invocation
+    // and its call hash, as a signed transaction does.
+    let mut tx =
+        block.transaction_for_fastpq_testing(Hash::new(b"private root namespace lease payments"));
     bind_scope(&mut tx, ds);
-    // Lease payments are asset movements; direct execution supplies the transcript identity
-    // that a signed transaction carries.
-    tx.tx_call_hash = Some(Hash::new(b"private root namespace lease payments"));
     let before = balance(&tx, &treasury(), ds);
     // The root owner provisions an FI domain owned by the FI administrator (BOB).
     run(
