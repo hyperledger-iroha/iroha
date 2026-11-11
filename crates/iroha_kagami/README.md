@@ -188,7 +188,9 @@ kagami dataspace status cbsi --state /var/lib/cbsi-dataspace --json
   backend. A non-loopback bind is not supported.
 - **Linux.** Build the bundle on the target platform (`cargo xtask kagami-bundle --profile
   release` on Ubuntu x86-64 produces `kagami-linux-x86_64-release`); packages are not
-  cross-built. Keep `--state` short: the control socket lives beside it only while its path
+  cross-built. Linux opens every ancestor of `--state` and of the key file for reading, so
+  they must be readable (not search-only) by the service user and not group- or
+  world-writable. Keep `--state` short: the control socket lives beside it only while its path
   stays under about 100 bytes, otherwise under `/tmp/iroha-UID/`, which a systemd
   `PrivateTmp=` unit hides from other shells. `up` leaves a detached supervisor in its own
   process group, so a systemd unit needs `Type=oneshot`, `RemainAfterExit=yes` and
