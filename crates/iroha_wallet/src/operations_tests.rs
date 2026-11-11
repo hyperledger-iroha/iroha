@@ -656,6 +656,51 @@ pub(super) fn private_options() -> BoundedTransactionOptions {
 }
 
 #[test]
+fn private_registration_renders_the_parent_prefix_without_a_caller_guard() {
+    // A parent such as Taira uses its own I105 prefix (369). The attachment supervisor calls
+    // these operations without a guard, so each operation must enter the parent's prefix itself;
+    // otherwise its quote carries default-prefix literals and the parent refuses it.
+    let mut config = fixture_config();
+    config.account_chain_discriminant = 369;
+    let transport = Arc::new(Transport::default());
+    let service = AccountService {
+        client: Client::with_http_transport(config.clone(), transport.clone()).unwrap(),
+        config,
+        deadline: None,
+        cancellation: None,
+    };
+    let parent = {
+        let _profile = ChainDiscriminantGuard::enter(369);
+        service.config.account.to_string()
+    };
+    let default = service.config.account.to_string();
+    assert_ne!(parent, default, "the parent prefix must differ from the default");
+    let (_fixture, registration) = private_root_fixture();
+    let request = PrivateRootRegistrationRequest {
+        alias: "walletroot".into(),
+        expected_ownership_generation: u64::MAX,
+        registration,
+        options: private_options(),
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("registration");
+    let report = service
+        .prepare_private_root_registration(&request, &path)
+        .unwrap();
+    assert_eq!(report.status, OperationStatus::Prepared);
+    assert_eq!(transport.quote_count.load(Ordering::SeqCst), 1);
+    let mut rendered = String::new();
+    for entry in std::fs::read_dir(&path).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            rendered.push_str(&String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()));
+        }
+    }
+    assert!(rendered.contains(&parent), "journal must name the parent-prefix authority");
+    assert!(!rendered.contains(&default), "journal must not carry default-prefix literals");
+}
+
+#[test]
 fn private_registration_is_exact_bounded_and_recovery_never_resubmits() {
     let (service, transport) = service();
     let (_fixture, registration) = private_root_fixture();

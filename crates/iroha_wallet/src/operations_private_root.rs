@@ -152,6 +152,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootAnchorRequest,
     ) -> Result<VerifiedNativePreparation> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.inspect_preparation(
             journal,
             NativeOperationKind::PrivateRootAnchor,
@@ -168,6 +171,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootAnchorRequest,
     ) -> Result<RetiredNativeRequest> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.retire_preparation(
             journal,
             NativeOperationKind::PrivateRootAnchor,
@@ -183,6 +189,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootRegistrationRequest,
     ) -> Result<VerifiedNativePreparation> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.inspect_preparation(
             journal,
             NativeOperationKind::PrivateRootRegistration,
@@ -199,6 +208,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootRegistrationRequest,
     ) -> Result<RetiredNativeRequest> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.retire_preparation(
             journal,
             NativeOperationKind::PrivateRootRegistration,
@@ -243,6 +255,9 @@ impl AccountService {
         request: &PrivateRootRegistrationRequest,
         journal: &Path,
     ) -> Result<OperationReport> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         if let Some(report) = self
             .with_deadline(request.options.deadline)?
             .finish_existing_preparation(
@@ -280,6 +295,9 @@ impl AccountService {
         request: &PrivateRootAnchorRequest,
         journal: &Path,
     ) -> Result<OperationReport> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         if let Some(report) = self
             .with_deadline(request.options.deadline)?
             .finish_existing_preparation(
@@ -429,6 +447,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootRegistrationRequest,
     ) -> Result<()> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.inspect_private_root_registration_preparation(journal, expected)?
             .into_signed_transaction()?;
         Ok(())
@@ -443,6 +464,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootAnchorRequest,
     ) -> Result<()> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.inspect_private_root_anchor_preparation(journal, expected)?
             .into_signed_transaction()?;
         Ok(())
@@ -457,6 +481,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootRegistrationRequest,
     ) -> Result<OperationReport> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.with_deadline(expected.options.deadline)?
             .run_transaction(
                 journal,
@@ -475,6 +502,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootRegistrationRequest,
     ) -> Result<OperationReport> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.with_deadline(expected.options.deadline)?
             .run_transaction(
                 journal,
@@ -493,6 +523,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootAnchorRequest,
     ) -> Result<OperationReport> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.with_deadline(expected.options.deadline)?
             .run_transaction(
                 journal,
@@ -511,6 +544,9 @@ impl AccountService {
         journal: &Path,
         expected: &PrivateRootAnchorRequest,
     ) -> Result<OperationReport> {
+        let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+            self.config.account_chain_discriminant,
+        );
         self.with_deadline(expected.options.deadline)?
             .run_transaction(
                 journal,
