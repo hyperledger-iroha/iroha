@@ -161,9 +161,10 @@ kagami dataspace status cbsi --state /var/lib/cbsi-dataspace --json
   active for this owner with more than 30 days left, no namespace transaction is sent; the
   lease generation is still authenticated against verified parent finality. A missing owner
   alias is acquired by the ordinary paid request (rent capped by the signed allowance). A
-  lease inside the 30-day window stops with `namespace_renewal_required`: renew it with
-  `iroha app alias lease renew plan|apply`, then repeat the command. Another holder or an
-  inactive lease reports `namespace_conflict`.
+  lease inside the 30-day window stops `up` with `namespace_renewal_required`: renew it with
+  `iroha app alias lease renew plan|apply`; the supervisor keeps retrying and continues on
+  its own (or repeat the command). Another holder or an inactive lease reports
+  `namespace_conflict`.
 - **Retired catalog entries.** A name the parent still executes from its physical catalog
   reports `catalog_not_retired` until the owner's retirement (`dataspace_id`, alias, owner,
   ownership generation) is recorded on the parent. This preflight reads the parent's runtime
