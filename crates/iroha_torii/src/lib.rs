@@ -4530,6 +4530,10 @@ enum ApiTokenEvaluation {
     Unavailable,
     Invalid,
     Authenticated(limits::ApiTokenPrincipal),
+    /// The private-root listener gate admitted this token-less request (a browser bootstrap
+    /// route or a verified participant). It carries no token principal, so a route serves it as
+    /// it serves an anonymous caller and never with token-holder authority.
+    PrivateRootAdmitted,
 }
 impl ApiTokenEvaluation {
     /// Returns a rate-limit principal only after successful authentication.
@@ -4540,9 +4544,42 @@ impl ApiTokenEvaluation {
     fn authenticated_principal(self) -> Option<limits::ApiTokenPrincipal> {
         match self {
             Self::Authenticated(principal) => Some(principal),
-            Self::Disabled | Self::Unavailable | Self::Invalid => None,
+            Self::Disabled | Self::Unavailable | Self::Invalid | Self::PrivateRootAdmitted => None,
         }
     }
+}
+/// Internal request header through which the private-root listener gate tells route handlers
+/// that it admitted a token-less request. The gate removes every client-supplied copy before
+/// anything else runs, and its value is a per-process random secret.
+const HEADER_PRIVATE_ROOT_ADMISSION: &str = "x-iroha-private-root-admission";
+fn private_root_admission_marker_with_rng<R>(rng: &mut R) -> Option<HeaderValue>
+where
+    R: rand::rand_core::TryCryptoRng + ?Sized,
+{
+    let mut secret = [0_u8; 32];
+    rng.try_fill_bytes(&mut secret).ok()?;
+    let mut value = HeaderValue::from_str(&hex::encode(secret)).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+/// The per-process admission marker, or `None` when operating-system randomness is
+/// unavailable, in which case the gate admits nothing without a token.
+fn private_root_admission_marker() -> Option<&'static HeaderValue> {
+    static MARKER: std::sync::OnceLock<Option<HeaderValue>> = std::sync::OnceLock::new();
+    MARKER
+        .get_or_init(|| private_root_admission_marker_with_rng(&mut rand::rngs::SysRng))
+        .as_ref()
+}
+/// Whether the listener gate admitted this token-less private-root request.
+fn private_root_request_admitted(app: &AppState, headers: &HeaderMap) -> bool {
+    if !app.is_private_root() || headers.contains_key(HEADER_API_TOKEN) {
+        return false;
+    }
+    let Some(marker) = private_root_admission_marker() else {
+        return false;
+    };
+    let mut values = headers.get_all(HEADER_PRIVATE_ROOT_ADMISSION).iter();
+    matches!((values.next(), values.next()), (Some(value), None) if value.as_bytes() == marker.as_bytes())
 }
 fn evaluate_api_token(
     require_api_token: bool,
@@ -4587,7 +4624,9 @@ fn api_token_rejection_with_policy(
     headers: &HeaderMap,
 ) -> Option<Response> {
     match evaluate_api_token(require_api_token, configured_tokens, headers) {
-        ApiTokenEvaluation::Disabled | ApiTokenEvaluation::Authenticated(_) => None,
+        ApiTokenEvaluation::Disabled
+        | ApiTokenEvaluation::Authenticated(_)
+        | ApiTokenEvaluation::PrivateRootAdmitted => None,
         ApiTokenEvaluation::Unavailable => {
             let format = early_rejection_response_format(headers);
             let payload = ErrorEnvelope::new(
@@ -4824,11 +4863,145 @@ fn root_scope_unavailable_response(headers: &HeaderMap) -> Response {
     response
 }
 
-async fn enforce_api_token(
-    State(app): State<SharedAppState>,
+/// Largest token-less private-root participant request body the listener gate buffers.
+///
+/// The gate must hash the exact body before admitting it; a larger request keeps the listener
+/// API token. Browser application requests are a few kilobytes.
+const PRIVATE_ROOT_PARTICIPANT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Private-root bootstrap routes that a browser calls before any account can sign.
+///
+/// Account capability discovery (network identity, address prefix and admitted key algorithms)
+/// and account-literal inspection read no ledger data. Every other private-root route keeps the
+/// listener API token or a registered participant's signature; `/status` stays closed because
+/// it reports the root's transaction activity.
+fn private_root_anonymous_bootstrap_route(route: &MatchedRouteMetadata) -> bool {
+    let id = route.stable_route_id();
+    id == route_catalog::application_api::ACCOUNTS_CAPABILITIES_GET.stable_route_id()
+        || id == route_catalog::application_api::ACCOUNTS_INSPECT_POST.stable_route_id()
+}
+
+/// Application routes a registered private-root account may call without the listener token.
+///
+/// Only public HTTP application routes governed by the listener default or by canonical
+/// account authentication qualify. Operator, diagnostic and protocol surfaces, streaming
+/// transports, and routes with a credential of their own (owner token, onboarding token, signed
+/// body, operator or identity signatures, content manifests, nested gateways) keep the token.
+fn private_root_participant_route(route: &MatchedRouteMetadata) -> bool {
+    use route_catalog::{AdmissionPolicy, ApiSurface, AuthenticationPolicy, RouteTransport};
+    route.surface() == Some(ApiSurface::Public)
+        && route.transport() == Some(RouteTransport::Http)
+        && matches!(
+            route.admission(),
+            Some(
+                AdmissionPolicy::AuthenticatedAccount
+                    | AdmissionPolicy::DataspaceVisible
+                    | AdmissionPolicy::Public
+            )
+        )
+        && matches!(
+            route.authentication(),
+            Some(
+                AuthenticationPolicy::ToriiDefault
+                    | AuthenticationPolicy::CanonicalAccountSignature
+                    | AuthenticationPolicy::OptionalCanonicalAccountSignature
+            )
+        )
+}
+
+/// Whether a verified account holds the private root's revocable read grant: the root
+/// dataspace's `CanReadRestrictedDataspace`, or `CanReadAllLedgerData`. Registration alone does
+/// not admit an account, matching the root's account-read routes.
+fn private_root_participant_can_read(app: &AppState, account: &AccountId) -> bool {
+    let Some(iroha_data_model::block::consensus::SumeragiRootScope::Dataspace {
+        dataspace_id, ..
+    }) = app.state.authenticated_root_scope()
+    else {
+        return false;
+    };
+    let view = app.state.view();
+    let world = view.world();
+    let all: Permission = CanReadAllLedgerData.into();
+    let own: Permission = CanReadRestrictedDataspace {
+        dataspace: dataspace_id,
+    }
+    .into();
+    torii_account_has_permission(world, account, &all)
+        || torii_account_has_permission(world, account, &own)
+}
+
+fn canonical_account_auth_headers_present(headers: &HeaderMap) -> bool {
+    headers.contains_key(HEADER_ACCOUNT)
+        || headers.contains_key(HEADER_SIGNATURE)
+        || headers.contains_key(HEADER_TIMESTAMP_MS)
+        || headers.contains_key(HEADER_NONCE)
+        || headers.contains_key(HEADER_WITNESS)
+}
+
+/// Admit a token-less private-root request signed by one of the root's participants: a
+/// registered account holding the root's read grant.
+///
+/// The bounded exact body is verified the way a route handler verifies it, against separate
+/// admission replay evidence; the selected route then authenticates and authorizes the same
+/// request itself. Every refusal is the listener's ordinary token rejection, so an anonymous
+/// caller cannot learn which accounts are registered.
+async fn admit_private_root_participant(
+    app: &SharedAppState,
     req: axum::http::Request<Body>,
     next: Next,
+) -> axum::response::Response {
+    let refusal = |headers: &HeaderMap| {
+        api_token_rejection(app, headers)
+            .unwrap_or_else(|| StatusCode::UNAUTHORIZED.into_response())
+    };
+    let (parts, body) = req.into_parts();
+    let limit = PRIVATE_ROOT_PARTICIPANT_MAX_BODY_BYTES.min(app.transaction_max_content_len.max(1));
+    if validate_bounded_content_length(&parts.headers, limit).is_err() {
+        return refusal(&parts.headers);
+    }
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
+        return refusal(&parts.headers);
+    };
+    // The authorization-read owner is released before the route runs.
+    let verified = match crate::history_producer::HistoryProducerOwner::authentication_read(app) {
+        Ok(owner) => crate::app_auth::verify_private_root_participant_request(
+            &app.state,
+            &parts.headers,
+            crate::app_auth::CanonicalRequestParts {
+                method: &parts.method,
+                uri: &parts.uri,
+                body: body.as_ref(),
+            },
+            owner.allocation_context(),
+        ),
+        Err(error) => return error.into_response(),
+    };
+    match verified {
+        Ok(Some(participant)) if private_root_participant_can_read(app, &participant.account) => {}
+        Ok(_) => return refusal(&parts.headers),
+        Err(error) => {
+            iroha_logger::debug!(?error, "private-root participant admission refused");
+            return refusal(&parts.headers);
+        }
+    }
+    let Some(marker) = private_root_admission_marker() else {
+        return refusal(&parts.headers);
+    };
+    let mut parts = parts;
+    parts
+        .headers
+        .insert(HEADER_PRIVATE_ROOT_ADMISSION, marker.clone());
+    next.run(axum::http::Request::from_parts(parts, Body::from(body)))
+        .await
+}
+
+async fn enforce_api_token(
+    State(app): State<SharedAppState>,
+    mut req: axum::http::Request<Body>,
+    next: Next,
 ) -> Result<axum::response::Response, Infallible> {
+    // Only this gate may tell a route that it admitted a token-less private-root request.
+    req.headers_mut().remove(HEADER_PRIVATE_ROOT_ADMISSION);
     // Pre-genesis and incomplete recovery do not establish public listener authority.
     // P2P bootstrap is independent; even diagnostics wait for an authenticated scope.
     if app.state.authenticated_root_scope().is_none() {
@@ -4836,6 +5009,36 @@ async fn enforce_api_token(
     }
     if !app.is_private_root() && is_public_sorafs_gateway_route(&req) {
         return Ok(next.run(req).await);
+    }
+    // A private root admits, without its deployment token, the two browser bootstrap routes and
+    // requests signed by its own registered accounts. A presented token is never bypassed.
+    if app.is_private_root() && !req.headers().contains_key(HEADER_API_TOKEN) {
+        if let Some(route) = req.extensions().get::<MatchedRouteMetadata>().cloned() {
+            if private_root_anonymous_bootstrap_route(&route) {
+                let Some(marker) = private_root_admission_marker() else {
+                    return Ok(api_token_rejection(&app, req.headers())
+                        .unwrap_or_else(|| StatusCode::UNAUTHORIZED.into_response()));
+                };
+                req.headers_mut()
+                    .insert(HEADER_PRIVATE_ROOT_ADMISSION, marker.clone());
+                let mut response = next.run(req).await;
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                return Ok(response);
+            }
+            if private_root_participant_route(&route)
+                && canonical_account_auth_headers_present(req.headers())
+            {
+                let mut response = admit_private_root_participant(&app, req, next).await;
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                return Ok(response);
+            }
+        }
     }
     let api_token_required = app.requires_api_token();
     if let Some(mut response) = api_token_rejection(&app, req.headers()) {
@@ -6828,7 +7031,14 @@ fn validate_api_token(
         headers,
     );
     match evaluation {
-        ApiTokenEvaluation::Disabled | ApiTokenEvaluation::Authenticated(_) => Ok(evaluation),
+        ApiTokenEvaluation::Disabled
+        | ApiTokenEvaluation::Authenticated(_)
+        | ApiTokenEvaluation::PrivateRootAdmitted => Ok(evaluation),
+        ApiTokenEvaluation::Unavailable | ApiTokenEvaluation::Invalid
+            if private_root_request_admitted(app, headers) =>
+        {
+            Ok(ApiTokenEvaluation::PrivateRootAdmitted)
+        }
         ApiTokenEvaluation::Unavailable => Err(Error::Query(
             iroha_data_model::ValidationFail::NotPermitted(
                 "Torii requires an API token but none are configured".to_string(),

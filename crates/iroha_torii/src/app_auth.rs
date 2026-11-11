@@ -224,6 +224,9 @@ impl From<&AppApiConfig> for CanonicalRequestAuthConfig {
 struct CanonicalRequestAuthRuntime {
     config: CanonicalRequestAuthConfig,
     replay_cache: Arc<ReplayCache>,
+    /// Nonces spent by the private-root listener gate. Kept apart from `replay_cache` so the
+    /// selected route still verifies the same request once against its own replay evidence.
+    private_root_admission_cache: Arc<ReplayCache>,
 }
 impl CanonicalRequestAuthRuntime {
     fn new(config: CanonicalRequestAuthConfig) -> Self {
@@ -234,8 +237,21 @@ impl CanonicalRequestAuthRuntime {
                 config.nonce_ttl,
                 config.replay_cache_capacity,
             )),
+            private_root_admission_cache: Arc::new(ReplayCache::new(
+                config.nonce_ttl,
+                config.replay_cache_capacity,
+            )),
         }
     }
+}
+/// Which replay evidence a canonical-request verification spends its nonce against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayScope {
+    /// The selected route's own authentication boundary.
+    Route,
+    /// The private-root listener gate that admits a registered participant without the
+    /// deployment API token, before the route runs.
+    PrivateRootAdmission,
 }
 fn auth_runtime() -> &'static RwLock<CanonicalRequestAuthRuntime> {
     static STATE: OnceLock<RwLock<CanonicalRequestAuthRuntime>> = OnceLock::new();
@@ -246,10 +262,17 @@ fn auth_runtime() -> &'static RwLock<CanonicalRequestAuthRuntime> {
     })
 }
 fn auth_runtime_snapshot() -> (CanonicalRequestAuthConfig, Arc<ReplayCache>) {
+    auth_runtime_snapshot_for(ReplayScope::Route)
+}
+fn auth_runtime_snapshot_for(scope: ReplayScope) -> (CanonicalRequestAuthConfig, Arc<ReplayCache>) {
     let guard = auth_runtime()
         .read()
         .expect("canonical request auth config lock");
-    (guard.config, guard.replay_cache.clone())
+    let cache = match scope {
+        ReplayScope::Route => guard.replay_cache.clone(),
+        ReplayScope::PrivateRootAdmission => guard.private_root_admission_cache.clone(),
+    };
+    (guard.config, cache)
 }
 /// Configure app-facing canonical request freshness enforcement.
 ///
@@ -267,6 +290,9 @@ pub fn configure(
     guard.config = config;
     guard
         .replay_cache
+        .configure(config.nonce_ttl, config.replay_cache_capacity);
+    guard
+        .private_root_admission_cache
         .configure(config.nonce_ttl, config.replay_cache_capacity);
     Ok(())
 }
@@ -1993,6 +2019,7 @@ pub fn verify_canonical_request(
         state.network_id_ref(),
         context,
         None,
+        ReplayScope::Route,
     )
 }
 /// Borrowed HTTP target and exact body authenticated as one canonical request.
@@ -2032,6 +2059,7 @@ pub fn verify_canonical_network_request(
         network_id,
         context,
         None,
+        ReplayScope::Route,
     )
 }
 
@@ -2062,6 +2090,33 @@ pub fn verify_canonical_network_request_with_replay_admission(
             request_binding,
             admission,
         }),
+        ReplayScope::Route,
+    )
+}
+
+/// Authenticate a request to a private root as one of its registered participants.
+///
+/// The private-root listener gate calls this for a request that carries no deployment API
+/// token. It applies the same world-state-backed verification as route handlers: the account
+/// must be registered on this root, and its signature (or multisig witness) must cover the
+/// exact method, target, body and `NetworkId` within the freshness window. The nonce is spent
+/// against separate admission replay evidence, so the selected route's own authentication of
+/// the same request still sees a fresh nonce. Absent canonical headers return `Ok(None)`.
+pub fn verify_private_root_participant_request(
+    state: &Arc<CoreState>,
+    headers: &HeaderMap,
+    request: CanonicalRequestParts<'_>,
+    context: &norito::core::DecodeBudgetContext,
+) -> Result<Option<VerifiedCanonicalRequest>, crate::Error> {
+    verify_canonical_request_for_network(
+        state,
+        headers,
+        request,
+        None,
+        state.network_id_ref(),
+        context,
+        None,
+        ReplayScope::PrivateRootAdmission,
     )
 }
 
@@ -2123,6 +2178,7 @@ fn verify_canonical_request_for_network(
     network_id: &NetworkId,
     context: &norito::core::DecodeBudgetContext,
     replay: Option<&mut CanonicalRequestReplayContext<'_>>,
+    replay_scope: ReplayScope,
 ) -> Result<Option<VerifiedCanonicalRequest>, crate::Error> {
     context.with(|| {
 
@@ -2178,7 +2234,7 @@ fn verify_canonical_request_for_network(
                 "signed account does not match request path".to_owned(),
             )));
         }
-        let (auth_config, replay_cache) = auth_runtime_snapshot();
+        let (auth_config, replay_cache) = auth_runtime_snapshot_for(replay_scope);
         validate_freshness(
             &auth_config,
             witness.timestamp_ms,
@@ -2239,7 +2295,7 @@ fn verify_canonical_request_for_network(
         HEADER_TIMESTAMP_MS,
     )?)?;
     let nonce = parse_required_header_exact_text(headers, HEADER_NONCE)?;
-    let (auth_config, replay_cache) = auth_runtime_snapshot();
+    let (auth_config, replay_cache) = auth_runtime_snapshot_for(replay_scope);
     validate_freshness(&auth_config, timestamp_ms, nonce, "X-Iroha-Nonce")?;
     let signature_b64 = parse_required_header_exact_text(headers, HEADER_SIGNATURE)?;
     let signature_bytes = decode_signature_bytes_value(signature_b64, "X-Iroha-Signature")?;
@@ -2305,6 +2361,7 @@ pub fn verify_fee_quote_canonical_request(
             state.network_id_ref(),
             context,
             None,
+            ReplayScope::Route,
         ) {
             Ok(verified) => return Ok(verified),
             Err(error) => error,

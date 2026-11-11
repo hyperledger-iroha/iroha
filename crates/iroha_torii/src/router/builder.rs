@@ -64,6 +64,7 @@ pub struct MatchedRouteMetadata {
     listener: Option<Listener>,
     effect: Option<RouteEffect>,
     admission: Option<AdmissionPolicy>,
+    authentication: Option<AuthenticationPolicy>,
     transport: Option<RouteTransport>,
     private_no_store: bool,
     projections: RouteProjections,
@@ -109,10 +110,16 @@ impl MatchedRouteMetadata {
         self.effect
     }
     /// Principal admission requirement, when the route is cataloged.
-    #[cfg(test)]
     #[must_use]
     pub(crate) const fn admission(&self) -> Option<AdmissionPolicy> {
         self.admission
+    }
+    /// Authentication contract of an exact catalog operation.
+    ///
+    /// Framework responses (404, 405, CORS preflight) return `None`.
+    #[must_use]
+    pub(crate) const fn authentication(&self) -> Option<AuthenticationPolicy> {
+        self.authentication
     }
     /// Application transport selected by an exact catalog operation.
     ///
@@ -142,6 +149,7 @@ impl MatchedRouteMetadata {
             listener: Some(descriptor.listener()),
             effect: Some(descriptor.effect()),
             admission: Some(descriptor.admission()),
+            authentication: Some(descriptor.authentication()),
             transport: Some(descriptor.transport()),
             private_no_store: descriptor.requires_private_no_store(),
             projections: descriptor.projections(),
@@ -180,6 +188,7 @@ impl MatchedRouteMetadata {
             listener,
             effect,
             admission,
+            authentication: None,
             transport: None,
             private_no_store,
             projections: RouteProjections::NONE,

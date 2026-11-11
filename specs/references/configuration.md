@@ -67,6 +67,24 @@ Defaults first: configuration values are curated for typical Iroha blockchain de
   stream-token issuance require fresh exact-network operator signatures before
   request-body decoding. Public SoraFS reads accept only canonical content in
   the node's authoritative local store and do not accept client storage tokens.
+- A private root always applies the token gate, whatever
+  `torii.require_api_token` says, but it also serves its own participants'
+  browsers. `GET /v1/accounts/capabilities` and `POST /v1/accounts/inspect`
+  answer without a token because neither reads ledger data; `/status` stays
+  closed because it reports the root's transaction activity. A request without
+  a token is admitted when it carries canonical `X-Iroha-*` authentication from
+  a participant of that root (an account registered on it that holds the
+  root's read grant, `CanReadRestrictedDataspace` for its dataspace or
+  `CanReadAllLedgerData`), for public HTTP application routes whose
+  authentication is the listener default or canonical account authentication.
+  The gate verifies the signature or witness over the exact method, target,
+  body (at most 1 MiB) and `NetworkId` within the freshness window, spending
+  the nonce against its own replay evidence so the route still authenticates
+  the same request itself. Every refusal is the ordinary `api_token_required`
+  response, so an anonymous caller cannot learn which accounts exist. A
+  presented token is never bypassed, and operator, diagnostic and protocol
+  routes, streaming routes and routes with their own credential keep requiring
+  the token.
 - Torii App API pagination limits are exact non-zero values.
   `app_api_max_list_limit` and `app_api_max_fetch_size` must each be at least
   `app_api_default_list_limit`; Torii rejects reversed or zero bounds instead of
