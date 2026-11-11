@@ -945,6 +945,11 @@ fn initial_permission_delegation_allowed(
     {
         return Ok(authority_has_permission(&state_transaction.world, authority, &executor_permission::query::CanReadAllLedgerData.into())?);
     }
+    if let Some(allowed) =
+        private_root_capability_delegation(state_transaction, authority, permission)?
+    {
+        return Ok(allowed);
+    }
     if initial_permission_is_genesis_only(permission) {
         return Ok(false);
     }
@@ -990,6 +995,54 @@ fn initial_permission_delegation_allowed(
         return Ok(true);
     }
     Ok(capability_root.unwrap_or(false))
+}
+/// Root-scoped capabilities of a committed private root are delegated and revoked only by the
+/// root's current namespace owner; holders cannot pass them on. `None` leaves every other case,
+/// including the Global root where these tokens remain genesis-only, unchanged.
+fn private_root_capability_delegation(
+    state_transaction: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+    permission: &Permission,
+) -> Result<Option<bool>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    if is_initial_genesis_context(state_transaction)
+        || !matches!(
+            permission.name(),
+            "CanManageRoles" | "CanRegisterDomain" | "CanReadRestrictedDataspace"
+        )
+    {
+        return Ok(None);
+    }
+    let Some(root) = root_scope::committed_private_root(&state_transaction.world)
+        .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    else {
+        return Ok(None);
+    };
+    let scoped_dataspace = match permission.name() {
+        "CanManageRoles" => {
+            let _ = executor_permission::role::CanManageRoles::try_from(permission)
+                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            None
+        }
+        "CanRegisterDomain" => {
+            let _ = executor_permission::domain::CanRegisterDomain::try_from(permission)
+                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            None
+        }
+        _ => Some(
+            executor_permission::query::CanReadRestrictedDataspace::try_from(permission)
+                .map_err(|error| invalid_initial_permission_payload(permission, error))?
+                .dataspace,
+        ),
+    };
+    if scoped_dataspace.is_some_and(|dataspace| dataspace != root) {
+        return Ok(Some(false));
+    }
+    root_scope::is_private_root_owner(
+        &state_transaction.world,
+        authority,
+        state_transaction.block_unix_timestamp_ms(),
+    )
+    .map(Some)
 }
 /// The enrollment capability is direct, exact-domain and evaluated against current native SNS
 /// ownership. Account registration alone or a stale alias index never confers this authority.
@@ -2032,6 +2085,16 @@ fn validate_initial_native_instruction_authority(
                 state_transaction,
                 authority,
                 &(executor_permission::parameter::CanSetParameters.into()),
+            )?
+        {
+            return Ok(());
+        }
+        // A committed private root's namespace owner governs its parameter allowlist.
+        if crate::queue::private_root_parameter_is_local(set_parameter.inner())
+            && root_scope::is_private_root_owner(
+                &state_transaction.world,
+                authority,
+                state_transaction.block_unix_timestamp_ms(),
             )?
         {
             return Ok(());

@@ -1,5 +1,6 @@
 //! Lane routing (`specs/sumeragi_lanes.md` §5.1) from immutable root scope and committed state.
-//! A private root owns lane zero in its signed dataspace and admits no foreign/global work.
+//! A private root owns lane zero in its signed dataspace and admits no foreign/global work;
+//! its own alias leases and allow-listed parameters are reviewed local control there.
 //! Missing or malformed genesis metadata grants no execution route.
 //!
 //! Concrete instruction/address scopes choose the matching admitted fixed dataspace lane;
@@ -144,9 +145,9 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         };
         let target =
             match native_execution_target(tx, self.dataspaces, self.world, self.ledger_time_ms) {
-                Ok(target) => target,
+                Ok(target) => Some(target),
                 Err(crate::queue::RoutingResolveError::Deferred(reason)) => return Err(reason),
-                Err(_) => return Ok(None),
+                Err(_) => None,
             };
         if let SumeragiRootScope::Dataspace { dataspace_id, .. } = scope {
             if self.dataspaces.by_id(dataspace_id).is_none() {
@@ -161,18 +162,37 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
             ) {
                 return Ok(None);
             }
-            // TODO: Define a typed local-control allowlist before private roots admit
-            // parameter changes. Mixed batches must not disguise global control work.
             let changes_parameters = tx.any_matching_instruction(&mut |instruction| {
                 instruction
                     .as_any()
                     .is::<iroha_data_model::isi::SetParameter>()
             });
-            return Ok((!target.global
-                && !changes_parameters
-                && target.dataspace.is_none_or(|target| target == dataspace_id))
-            .then_some(GLOBAL_LANE));
+            if target.is_some_and(|target| {
+                !target.global
+                    && !changes_parameters
+                    && target.dataspace.is_none_or(|target| target == dataspace_id)
+            }) {
+                return Ok(Some(GLOBAL_LANE));
+            }
+            // The typed local-control allowlist: this root's own alias leases and allow-listed
+            // parameters. Every other instruction in the same batch must also resolve inside
+            // the root, so a mixed batch cannot disguise global control work. Execution checks
+            // each actual instruction again (`crate::executor::root_scope`).
+            return match crate::queue::private_root_local_control_transaction(
+                tx,
+                dataspace_id,
+                self.dataspaces,
+                self.world,
+                self.ledger_time_ms,
+            ) {
+                Ok(local) => Ok(local.then_some(GLOBAL_LANE)),
+                Err(crate::queue::RoutingResolveError::Deferred(reason)) => Err(reason),
+                Err(_) => Ok(None),
+            };
         }
+        let Some(target) = target else {
+            return Ok(None);
+        };
         if target.global {
             return Ok(Some(GLOBAL_LANE));
         }

@@ -6,8 +6,13 @@
 //! instead of collapsing metrics to the primary lane.
 use iroha_data_model::NetworkId;
 use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
+mod private_root;
 mod settlement_atomic;
 mod settlement_pair;
+pub(crate) use private_root::{
+    private_root_instruction_execution_target, private_root_local_control_transaction,
+    private_root_parameter_is_local,
+};
 
 use crate::execution_attempt::ExecutionDeferred;
 use crate::governance::manifest::lane_uses_reserved_autoscale_metadata;
@@ -837,6 +842,17 @@ fn evaluate_policy_plan_with_catalog_and_world_at_opt<W: WorldReadOnly>(
     ledger_time_ms: Option<u64>,
     autoscale_range: Option<AutoscaleElasticRange>,
 ) -> Result<RoutingPlan, RoutingResolveError> {
+    // A committed private root owns its own alias leases and allow-listed parameters; the
+    // universal-control route below has no lane there. Global roots are unaffected.
+    if let Some(plan) = private_root::private_root_local_control_plan(
+        lane_catalog,
+        dataspace_catalog,
+        tx,
+        world,
+        ledger_time_ms,
+    )? {
+        return Ok(plan);
+    }
     let matched_rule = first_matching_rule(&policy.rules, |rule| {
         rule_matches_with_world(rule, tx, dataspace_catalog, world, ledger_time_ms)
     })?;
@@ -10078,6 +10094,7 @@ impl LaneRouter for ConfigLaneRouter {
         // where that parser preserves the predecessor's opaque nonmatch.
         if dataspace_scoped_permission_routing_requires_state(tx)
             || transaction_target_routing_requires_state(tx)
+            || private_root::universal_control_requires_root_scope(tx, &self.lane_catalog)
         {
             return Ok(None);
         }

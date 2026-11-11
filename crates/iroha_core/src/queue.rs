@@ -114,7 +114,8 @@ pub use router::{
 };
 pub(crate) use router::{
     matchers_match_with_world, native_execution_target, native_instruction_execution_target,
-    private_genesis_instruction_target,
+    private_genesis_instruction_target, private_root_instruction_execution_target,
+    private_root_local_control_transaction, private_root_parameter_is_local,
 };
 #[cfg(test)]
 use std::sync::mpsc;
