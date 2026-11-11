@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 
 mod retirement;
 pub use retirement::{
-    CatalogAdmission, CatalogRetirementV1, RETIRED_DATASPACES_FIELD, RUNTIME_CATALOG_PARAMETER,
-    admit_catalog_collision, catalog_collides, parse_runtime_catalog_retirements,
-    read_parent_retirements,
+    CatalogAdmission, CatalogRetirementV1, DATASPACE_RETIREMENTS_PARAMETER,
+    DATASPACE_RETIREMENTS_VERSION, admit_catalog_collision, catalog_collides, parent_retirements,
+    parse_dataspace_retirements, read_parent_retirements,
 };
 
 const MAX_QUOTE_LIFETIME_MS: u64 = 300_000;
@@ -139,6 +139,7 @@ pub fn prepare_private_dataspace_request(
         config.transaction_ttl,
         &status.dataspace_catalog,
         &retirements,
+        status.blocks,
         record.as_ref(),
         &account_policy,
         owner_alias,
@@ -192,6 +193,7 @@ fn quote_private_dataspace(
     ttl: Duration,
     catalog: &[NexusDataspaceCatalogStatus],
     retirements: &[CatalogRetirementV1],
+    parent_height: u64,
     record: Option<&NameRecordV1>,
     account_policy: &SuffixPolicyV1,
     account_alias: ResolvedAccountAliasV1,
@@ -205,7 +207,15 @@ fn quote_private_dataspace(
         ));
     }
     // A physical parent dataspace stays refused unless its current lease owner retired it.
-    admit_catalog_collision(catalog, retirements, alias, dataspace_id, &owner, record)?;
+    admit_catalog_collision(
+        catalog,
+        retirements,
+        alias,
+        dataspace_id,
+        &owner,
+        record,
+        parent_height,
+    )?;
     if let Some(record) = record
         && (active_dataspace(record, alias, observed_at_ms)? != dataspace_id
             || record.owner != owner)
@@ -402,6 +412,7 @@ pub fn inspect_existing_private_namespace(
         status.observed_at_ms,
         &status.dataspace_catalog,
         &retirements,
+        status.blocks,
         record.as_ref(),
         &owner_alias,
         account_record.as_ref(),
@@ -415,6 +426,7 @@ fn classify_existing_private_namespace(
     now_ms: u64,
     catalog: &[NexusDataspaceCatalogStatus],
     retirements: &[CatalogRetirementV1],
+    parent_height: u64,
     record: Option<&NameRecordV1>,
     account_alias: &ResolvedAccountAliasV1,
     account_record: Option<&NameRecordV1>,
@@ -448,6 +460,7 @@ fn classify_existing_private_namespace(
         dataspace_id,
         owner,
         Some(record),
+        parent_height,
     ) else {
         return Ok(ExistingPrivateNamespace::Conflict(
             ExistingNamespaceConflict::PhysicalCatalog,

@@ -165,10 +165,13 @@ kagami dataspace status cbsi --state /var/lib/cbsi-dataspace --json
   `iroha app alias lease renew plan|apply`; the supervisor keeps retrying and continues on
   its own (or repeat the command). Another holder or an inactive lease reports
   `namespace_conflict`.
-- **Retired catalog entries.** A name the parent still executes from its physical catalog
-  reports `catalog_not_retired` until the owner's retirement (`dataspace_id`, alias, owner,
-  ownership generation) is recorded on the parent. This preflight reads the parent's runtime
-  catalog; parent registration enforces the rule independently.
+- **Retired catalog entries.** Retirement keeps the name in the parent's `/status` catalog. A
+  catalogued name reports `catalog_not_retired` until the parent's
+  `nexus_dataspace_retirements_v1` record (version 1) has exactly one entry for this alias and
+  identifier, retired by this owner (the lease owner and key-file signer) at the lease's
+  current ownership generation, and the parent height is above its `retirement_height`. This
+  preflight reads the record from the signed parameters query; parent registration enforces
+  the same conditions itself.
 - **Identity.** `--chain-id` (default `00000000-0000-0000-0000-000000000000`) and
   `--chain-discriminant` (I105 prefix, default 753) are fixed at creation. Signed
   transactions and queries bind the network id derived from the child's own signed genesis,
