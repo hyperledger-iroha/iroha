@@ -788,7 +788,8 @@ impl ManagedStore {
         let profile = profiles
             .select(&request.network)
             .map_err(|error| Error::Invalid(error.to_string()))?;
-        // Cross-network replay protection relies on distinct chain ids and network ids.
+        // Signed work binds the genesis-derived network id; a distinct chain label additionally
+        // keeps parent and child unambiguous in configuration, tooling and the root instance.
         if child.chain_id.as_deref() == Some(profile.chain_id()) {
             return Err(Error::Invalid(
                 "a private child cannot reuse its parent's chain id".into(),

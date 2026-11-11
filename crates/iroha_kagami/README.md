@@ -170,11 +170,12 @@ kagami dataspace status cbsi --state /var/lib/cbsi-dataspace --json
   catalog; parent registration enforces the rule independently.
 - **Identity.** `--chain-id` (default `00000000-0000-0000-0000-000000000000`) and
   `--chain-discriminant` (I105 prefix, default 753) are fixed at creation. Signed
-  transactions bind the chain id and the genesis-derived network id, so a unique chain id
-  plus the child's own genesis keep parent and child replay-separated; the parent's chain id
-  is refused. Choosing the parent's prefix (369 on Taira) makes account literals identical
-  on both networks, so clients must select the network by endpoint and chain, never by the
-  literal.
+  transactions and queries bind the network id derived from the child's own signed genesis,
+  which is what separates parent and child replay; the chain id is the label carried in
+  genesis, node and client configuration and the registered root instance. Use a unique
+  one; the parent's chain id is refused. Choosing the parent's prefix (369 on Taira) makes
+  account literals identical on both networks, so clients must select the network by
+  endpoint and network id, never by the literal.
 - **Reachability.** Torii stays on numeric IPv4 loopback. `--torii-listen` fixes validator 0's
   address and port (validators 1-3 use the next three ports); P2P keeps OS-assigned
   `127.0.0.1` ports. Every request needs exactly one `X-API-Token` header carrying the

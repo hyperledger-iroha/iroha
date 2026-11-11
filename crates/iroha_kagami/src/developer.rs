@@ -183,7 +183,7 @@ pub struct DataspaceUpArgs {
     /// Child I105 account-address prefix, fixed at creation (default: 753).
     ///
     /// Choosing the parent's prefix makes account literals identical on both networks; replay
-    /// protection still comes from the distinct chain id and genesis-bound network id.
+    /// protection comes from the child's genesis-derived network id, not from the literal.
     #[arg(long, value_name = "PREFIX")]
     chain_discriminant: Option<u16>,
     /// Numeric IPv4 loopback Torii listener for validator 0, such as 127.0.0.1:18080;
