@@ -61,6 +61,7 @@ This document contains the help content for the `kagami` command-line program.
 * [`kagami advanced codec norito-to-json`↴](#kagami-advanced-codec-norito-to-json)
 * [`kagami advanced codec json-to-norito`↴](#kagami-advanced-codec-json-to-norito)
 * [`kagami advanced kura`↴](#kagami-advanced-kura)
+* [`kagami advanced kura checkpoint`↴](#kagami-advanced-kura-checkpoint)
 * [`kagami advanced kura beacon-history`↴](#kagami-advanced-kura-beacon-history)
 * [`kagami advanced kura print`↴](#kagami-advanced-kura-print)
 * [`kagami advanced kura finality`↴](#kagami-advanced-kura-finality)
@@ -429,6 +430,14 @@ Create, fund, register, and select four private validators without supplying con
 * `--timeout <TIMEOUT>` — Complete parent authentication, local startup, and attachment budget in seconds
 
   Default value: `60`
+* `--owner-key-file <PATH>` — Existing parent SNS owner's private key file (one key literal, owner-only 0600/0400).
+
+   The owner becomes the child's genesis signer, ledger owner and administrator, pays parent fees from its own balance (no faucet claim), and reuses its active dataspace and LABEL@ALIAS leases. Needed again only until the child's generation is prepared.
+* `--chain-id <CHAIN_ID>` — Child chain id, fixed at creation (default: the local all-zero chain label)
+* `--chain-discriminant <PREFIX>` — Child I105 account-address prefix, fixed at creation (default: 753).
+
+   Choosing the parent's prefix makes account literals identical on both networks; replay protection comes from the child's genesis-derived network id, not from the literal.
+* `--torii-listen <IPV4:PORT>` — Numeric IPv4 loopback Torii listener for validator 0, such as 127.0.0.1:18080; validators 1-3 use the next three ports. Fixed at creation; publish it through a same-host reverse proxy (default: OS-assigned 127.0.0.1 ports)
 * `--state <STATE>` — Private runtime store. By default each workspace has its own OS application-state directory
 * `--workspace <WORKSPACE>` — Workspace whose managed context is selected (defaults to the enclosing git repository or Musubi workspace, otherwise the current directory)
 * `--json` — Emit one public JSON result; progress remains on stderr
@@ -1244,11 +1253,32 @@ Commands related to block inspection
 
 ###### **Subcommands:**
 
+* `checkpoint` — Verify a copied Global ledger from a pinned genesis and export its checkpoint
 * `beacon-history` — Project bounded typed public beacon candidates, with explicit coverage limits
 * `print` — Print contents of a certain length of the blocks
 * `finality` — Verify a locally anchored retained prefix and export its exact finality proof
 * `pack-native-contexts` — Rewrite a stopped node's canonical native context records in packed form
 * `sidecar` — Print the pipeline recovery sidecar JSON for a given height
+
+
+
+## `kagami advanced kura checkpoint`
+
+Verify a copied Global ledger from a pinned genesis and export its checkpoint
+
+**Usage:** `kagami advanced kura checkpoint --chain-id <CHAIN_ID> --network-id <NETWORK_ID> --height <HEIGHT> --max-read-bytes <MAX_READ_BYTES> --output-dir <OUTPUT_DIR> <PATH_TO_BLOCK_STORE>`
+
+###### **Arguments:**
+
+* `<PATH_TO_BLOCK_STORE>` — Exact copied lane directory containing the canonical block journals
+
+###### **Options:**
+
+* `--chain-id <CHAIN_ID>` — Independently selected chain label, not a value discovered in the journal
+* `--network-id <NETWORK_ID>` — Independently authenticated signed-genesis network identity
+* `-H`, `--height <HEIGHT>` — Verify every height from genesis through this exact height (2..=1000000)
+* `--max-read-bytes <MAX_READ_BYTES>` — Explicit cumulative wire-byte budget, at most 64 GiB; each frame is <=32 MiB
+* `--output-dir <OUTPUT_DIR>` — New child directory outside the store; its existing parent must be owner-private
 
 
 
