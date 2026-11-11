@@ -4,6 +4,8 @@ mod amx_approvals;
 mod amx_roles;
 mod contract_permissions;
 mod decode_refusal;
+mod local_control;
+mod local_control_chain;
 mod role_removal;
 
 use super::*;
@@ -132,13 +134,15 @@ fn parameter_control_cannot_hide_in_deferred_multisig_or_an_unknown_local_target
         iroha_crypto::bls_normal_pop_prove(peer_key.private_key()).expect("fixture PoP"),
     )
     .into();
-    let register_account: InstructionBox =
-        iroha_data_model::isi::Register::account(Account::new(ALICE_ID.clone())).into();
-    for unreviewed in [no_scope, register_peer, register_account] {
+    for unreviewed in [no_scope, register_peer] {
         assert!(
             matches!(ensure_instruction_scope(&unreviewed, &mut tx), Err(ValidationFail::NotPermitted(reason)) if reason.contains("reviewed private-root scope owner"))
         );
     }
+    // An unlabeled universal account has this root's World as its reviewed scope owner.
+    let register_account: InstructionBox =
+        iroha_data_model::isi::Register::account(Account::new(ALICE_ID.clone())).into();
+    assert!(ensure_instruction_scope(&register_account, &mut tx).is_ok());
 }
 
 #[test]
