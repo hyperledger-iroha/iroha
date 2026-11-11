@@ -30,7 +30,10 @@ use iroha_executor_data_model::permission::{
     account::{AccountAliasPermissionScope, CanManageAccountAlias},
     domain::CanRegisterDomain,
     peer::CanManagePeers,
-    query::{CanReadAccountData, CanReadRestrictedDataspace},
+    query::{
+        CanReadAccountData, CanReadAllLedgerData, CanReadCertifiedOriginals,
+        CanReadRestrictedDataspace, CanReadStateRow,
+    },
     role::CanManageRoles,
 };
 use iroha_model_base::domain::DomainId;
@@ -545,6 +548,8 @@ fn global_root_keeps_genesis_only_role_read_and_parameter_authority() {
         Register::role(Role::new("empty".parse().unwrap(), ALICE_ID.clone())).into(),
         Grant::account_permission(CanReadRestrictedDataspace { dataspace: ds }, carol()).into(),
         Grant::account_permission(CanRegisterDomain, carol()).into(),
+        Grant::account_permission(CanReadAllLedgerData, carol()).into(),
+        Revoke::account_permission(CanReadAllLedgerData, carol()).into(),
         set_fee_policy(fee_policy(2)),
     ] {
         assert!(
@@ -564,6 +569,10 @@ fn global_root_keeps_genesis_only_role_read_and_parameter_authority() {
         "the Global root keeps public owner-or-manager registration"
     );
     assert!(!is_private_root_owner(&tx.world, &ALICE_ID, 0).unwrap());
+    // Ledger-wide reads stay genesis-only on the Global root, for grants and revocations.
+    let all: Permission = CanReadAllLedgerData.into();
+    assert!(!crate::executor::initial_permission_delegation_allowed(&tx, &ALICE_ID, &all).unwrap());
+    assert!(!crate::executor::initial_permission_revocation_allowed(&tx, &ALICE_ID, &all).unwrap());
 }
 
 #[test]
@@ -614,5 +623,252 @@ fn private_alias_creation_authority_is_the_root_owner_or_exact_namespace_authori
             &account_alias_intent("api@other.privapp", BOB_ID.clone(), ds)
         ),
         Some(false)
+    );
+}
+
+#[test]
+fn root_owner_delegates_ledger_wide_reads_that_holders_cannot_pass_on() {
+    let (state, ds) = root_state(true);
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    bind_scope(&mut tx, ds);
+    let all: Permission = CanReadAllLedgerData.into();
+    let holds = |tx: &StateTransaction<'_, '_>, account: &AccountId| {
+        crate::executor::authority_has_permission(&tx.world, account, &all).unwrap()
+    };
+    // The root owner gives a service key ledger-wide reads of its own root directly...
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &Grant::account_permission(all.clone(), carol()).into(),
+    )
+    .unwrap();
+    assert!(holds(&tx, &carol()));
+    // ...and through a role it governs.
+    let reader: RoleId = "ledger_reader".parse().unwrap();
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &Register::role(Role::new(reader.clone(), ALICE_ID.clone()).add_permission(all.clone()))
+            .into(),
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &Grant::account_role(reader.clone(), BOB_ID.clone()).into(),
+    )
+    .unwrap();
+    assert!(holds(&tx, &BOB_ID));
+    // Holders cannot pass the capability on or take it away, directly or through the role.
+    for (authority, instruction) in [
+        (
+            carol(),
+            InstructionBox::from(Grant::account_permission(all.clone(), treasury())),
+        ),
+        (
+            BOB_ID.clone(),
+            Grant::account_role(reader.clone(), treasury()).into(),
+        ),
+        (
+            BOB_ID.clone(),
+            Revoke::account_permission(all.clone(), carol()).into(),
+        ),
+    ] {
+        let error = run(&mut tx, &authority, &instruction).unwrap_err();
+        assert!(error.to_string().contains("cannot grant"), "{error}");
+    }
+    assert!(!holds(&tx, &treasury()));
+    // Capabilities rooted in ledger-wide reads gain no private-root scope owner, even for the
+    // root owner or a holder.
+    let rooted: [Permission; 2] = [
+        CanReadCertifiedOriginals.into(),
+        CanReadStateRow {
+            table: "accounts".into(),
+            key_hex: String::new(),
+        }
+        .into(),
+    ];
+    for (authority, permission) in [ALICE_ID.clone(), carol()]
+        .into_iter()
+        .flat_map(|authority| {
+            rooted
+                .clone()
+                .map(|permission| (authority.clone(), permission))
+        })
+    {
+        let error = run(
+            &mut tx,
+            &authority,
+            &Grant::account_permission(permission, treasury()).into(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reviewed private-root scope owner"),
+            "{error}"
+        );
+    }
+    // A scoped spelling of the parameterless token is never the root's own capability.
+    let error = run(
+        &mut tx,
+        &ALICE_ID,
+        &Grant::account_permission(
+            Permission::new(
+                "CanReadAllLedgerData".into(),
+                "{\"dataspace\":17}"
+                    .parse::<iroha_primitives::json::Json>()
+                    .unwrap(),
+            ),
+            treasury(),
+        )
+        .into(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("global-control"), "{error}");
+    // The owner revokes what it delegated.
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &Revoke::account_permission(all.clone(), carol()).into(),
+    )
+    .unwrap();
+    assert!(!holds(&tx, &carol()));
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &Revoke::account_role(reader, BOB_ID.clone()).into(),
+    )
+    .unwrap();
+    assert!(!holds(&tx, &BOB_ID));
+    assert!(crate::executor::initial_permission_delegation_allowed(&tx, &ALICE_ID, &all).unwrap());
+    assert!(!crate::executor::initial_permission_delegation_allowed(&tx, &BOB_ID, &all).unwrap());
+}
+
+/// An owner-signed role or permission transaction, as a wallet submits it alone.
+fn owner_control(
+    instructions: impl IntoIterator<Item = InstructionBox>,
+) -> iroha_data_model::transaction::SignedTransaction {
+    let mut builder = iroha_data_model::transaction::TransactionBuilder::new(
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+            b"private root apps child",
+        ))),
+        ALICE_ID.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    );
+    builder.set_creation_time(core::time::Duration::from_millis(1_000));
+    builder
+        .with_instructions(instructions)
+        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key())
+}
+
+#[test]
+fn aliased_role_and_permission_control_routes_and_pays_at_its_private_root() {
+    let (state, ds) = root_state(true);
+    let reader: RoleId = "ledger_reader".parse().unwrap();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"aliased private root control"));
+    bind_scope(&mut tx, ds);
+    // Additional root aliases resolve the ordinary account-scope route of both the holder and
+    // the owner to the universal data space, which this root does not have.
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &ensure(domain_intent("pob", ALICE_ID.clone(), ds)),
+    )
+    .unwrap();
+    for (literal, account) in [
+        ("ops@pob.privapp", carol()),
+        ("admin@pob.privapp", ALICE_ID.clone()),
+    ] {
+        run(
+            &mut tx,
+            &ALICE_ID,
+            &ensure(additional_alias_intent(
+                literal,
+                account,
+                ds,
+                AccountAliasRoleV1::Additional,
+            )),
+        )
+        .unwrap();
+    }
+    run(
+        &mut tx,
+        &ALICE_ID,
+        &Register::role(
+            Role::new(reader.clone(), ALICE_ID.clone()).add_permission(CanReadAllLedgerData),
+        )
+        .into(),
+    )
+    .unwrap();
+    // Torii's quote and queue admission route through the configured router: a catalog without
+    // a universal lane defers role and permission control to the committed root scope, whose
+    // evaluation is below. The fee quote then uses that route's data space.
+    let router = crate::queue::ConfigLaneRouter::new(
+        tx.nexus.routing_policy.clone(),
+        tx.nexus.dataspace_catalog.clone(),
+        tx.nexus.lane_catalog.clone(),
+    );
+    let now = 1_000;
+    let root_route =
+        crate::queue::RoutingDecision::new(iroha_model_base::topology::LaneId::new(0), ds);
+    let read: Permission = CanReadRestrictedDataspace { dataspace: ds }.into();
+    for instruction in [
+        InstructionBox::from(Grant::account_permission(CanReadAllLedgerData, carol())),
+        Revoke::account_permission(CanReadAllLedgerData, carol()).into(),
+        Grant::account_permission(read.clone(), carol()).into(),
+        Grant::account_role(reader.clone(), carol()).into(),
+        Revoke::account_role(reader.clone(), carol()).into(),
+        Register::role(
+            Role::new("auditor".parse().unwrap(), ALICE_ID.clone()).add_permission(read.clone()),
+        )
+        .into(),
+    ] {
+        let signed = owner_control([instruction.clone()]);
+        let payload = signed.payload();
+        assert_eq!(
+            crate::queue::LaneRouter::try_route_plan_without_state(&router, payload).unwrap(),
+            None,
+            "{instruction:?}"
+        );
+        let plan = crate::queue::evaluate_policy_plan_with_nexus_and_world_at(
+            &tx.nexus, payload, &tx.world, now,
+        )
+        .unwrap_or_else(|error| panic!("{instruction:?} routes at its root: {error:?}"));
+        assert_eq!(plan.coordinator_route(), root_route, "{instruction:?}");
+        // The quote charges the root's own fee policy in its restricted fee asset.
+        let quote = crate::executor::quote_nexus_fee_admission_draft(
+            &tx.world,
+            &tx.nexus,
+            &tx.pipeline,
+            &tx.zk.gas,
+            payload,
+            now,
+            None,
+            3,
+            Some(plan.coordinator_route().dataspace_id),
+        )
+        .unwrap_or_else(|error| panic!("{instruction:?} is quoted at its root: {error:?}"));
+        assert!(
+            quote
+                .quote
+                .charges
+                .iter()
+                .any(|charge| charge.asset_definition_id == gas() && !charge.max_bound.is_zero()),
+            "{instruction:?}"
+        );
+    }
+    // Control without a reviewed root scope owner still has no route of its own here.
+    let unreviewed = owner_control([Grant::account_permission(CanManagePeers, carol()).into()]);
+    assert!(
+        crate::queue::evaluate_policy_plan_with_nexus_and_world_at(
+            &tx.nexus,
+            unreviewed.payload(),
+            &tx.world,
+            now
+        )
+        .is_err()
     );
 }

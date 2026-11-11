@@ -32,11 +32,14 @@ use iroha_executor_data_model::permission::{
 /// Root-wide capability tokens owned by a private root.
 ///
 /// Every instruction they authorize is itself scope-checked by the root, so none can reach a
-/// foreign data space, the parent registry or a non-listed parameter. Peer, executor, consensus,
-/// governance, SoraFS, SCCP and FX tokens are deliberately absent.
-const ROOT_WIDE_PERMISSIONS: [&str; 5] = [
+/// foreign data space, the parent registry or a non-listed parameter. `CanReadAllLedgerData`
+/// reads only this World: a private root executes its own data space alone. Peer, executor,
+/// consensus, governance, SoraFS, SCCP and FX tokens are deliberately absent, and so are the
+/// read capabilities rooted in `CanReadAllLedgerData` (certified originals, state rows).
+const ROOT_WIDE_PERMISSIONS: [&str; 6] = [
     "CanManageRoles",
     "CanRegisterDomain",
+    "CanReadAllLedgerData",
     "CanSetParameters",
     "CanManageSmartContractCode",
     "CanGrantSmartContractCodeManagement",
@@ -327,10 +330,36 @@ pub fn private_root_instruction_execution_target<W: WorldReadOnly>(
     }
 }
 
-/// Whether a signed transaction is private-root local control that ordinary universal routing
-/// cannot express: at least one alias lease or allow-listed parameter owned by `root`, with every
-/// other top-level instruction also resolving inside `root`. Raw VM work, proved overlays and
-/// contract calls never take this route.
+/// Role and permission control: role registration and every permission or role grant and
+/// revocation. Outside a private root these keep their ordinary route; inside one they name only
+/// the root's own roles and accounts, which the ordinary account-scope route cannot express (it
+/// resolves an aliased holder or authority to the universal data space a private root lacks).
+fn instruction_is_role_or_permission_control(instruction: &dyn Instruction) -> bool {
+    let any = instruction.as_any();
+    any.is::<GrantBox>()
+        || any.is::<RevokeBox>()
+        || matches!(
+            any.downcast_ref::<RegisterBox>(),
+            Some(RegisterBox::Role(_))
+        )
+}
+
+/// Whether an instruction may be private-root local control: universal control on the Global
+/// root (alias leases, parameters), or role and permission control.
+fn instruction_may_be_private_root_control(instruction: &dyn Instruction) -> bool {
+    instruction_routes_to_universal_dataspace(instruction)
+        || instruction_is_role_or_permission_control(instruction)
+}
+
+/// Whether a signed transaction is private-root local control that ordinary routing cannot
+/// express: at least one alias lease, allow-listed parameter, role registration or permission or
+/// role grant/revocation owned by `root`, with every other top-level instruction also resolving
+/// inside `root`. Raw VM work, proved overlays and contract calls never take this route.
+///
+/// Role and permission control without a reviewed scope owner keeps its previous treatment (it
+/// may accompany local control but is not itself local control); execution refuses it. Every
+/// transaction this classified as local control before role and permission control joined it is
+/// still classified so, which keeps the lane routing of committed history unchanged.
 ///
 /// # Errors
 /// Returns the original local routing-read refusal or a completed scoped-permission error.
@@ -357,27 +386,31 @@ pub(crate) fn private_root_local_control_transaction<W: WorldReadOnly>(
     let mut local_control = false;
     for instruction in instructions {
         let instruction = &**instruction;
-        if instruction_routes_to_universal_dataspace(instruction) {
-            if private_root_instruction_ownership(
-                instruction,
-                root,
-                dataspaces,
-                world,
-                ledger_time_ms,
-            )? != Some(true)
-            {
-                return Ok(false);
-            }
-            local_control = true;
-            continue;
-        }
-        let target = private_root_instruction_execution_target(
+        let ownership = private_root_instruction_ownership(
             instruction,
             root,
             dataspaces,
             world,
             ledger_time_ms,
         )?;
+        if instruction_routes_to_universal_dataspace(instruction) {
+            if ownership != Some(true) {
+                return Ok(false);
+            }
+            local_control = true;
+            continue;
+        }
+        // The same target as `private_root_instruction_execution_target`, from this ownership.
+        let target = match ownership {
+            Some(true) => {
+                local_control |= instruction_is_role_or_permission_control(instruction);
+                continue;
+            }
+            Some(false) => return Ok(false),
+            None => {
+                native_instruction_execution_target(instruction, dataspaces, world, ledger_time_ms)?
+            }
+        };
         if target.global || target.dataspace.is_some_and(|dataspace| dataspace != root) {
             return Ok(false);
         }
@@ -400,7 +433,7 @@ pub(super) fn private_root_local_control_plan<W: WorldReadOnly>(
         return Ok(None);
     };
     if !tx.any_matching_instruction(&mut |instruction| {
-        instruction_routes_to_universal_dataspace(instruction)
+        instruction_may_be_private_root_control(instruction)
     }) {
         return Ok(None);
     }
@@ -417,9 +450,10 @@ pub(super) fn private_root_local_control_plan<W: WorldReadOnly>(
         .map(|route| Some(RoutingPlan::single(route)))
 }
 
-/// A node whose lane catalog has no universal lane cannot route universal control statelessly:
-/// only its committed root scope can say whether that control is a private root's own.
-pub(super) fn universal_control_requires_root_scope(
+/// A node whose lane catalog has no universal lane cannot route universal, role or permission
+/// control statelessly: only its committed root scope can say whether that control is a private
+/// root's own. Nodes with a universal lane keep their stateless routes.
+pub(super) fn control_requires_root_scope(
     tx: &dyn TransactionRoutingView,
     lane_catalog: &LaneCatalog,
 ) -> bool {
@@ -428,7 +462,7 @@ pub(super) fn universal_control_requires_root_scope(
         .iter()
         .any(|lane| is_canonical_dataspace_lane(lane, DataSpaceId::UNIVERSAL))
         && tx.any_matching_instruction(&mut |instruction| {
-            instruction_routes_to_universal_dataspace(instruction)
+            instruction_may_be_private_root_control(instruction)
         })
 }
 

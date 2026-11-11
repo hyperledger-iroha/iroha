@@ -21,7 +21,7 @@ use iroha_data_model::{
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinition, AssetDefinitionId, AssetId},
     block::consensus::RootFeePolicy,
     isi::{
-        Grant, Mint, Register,
+        Grant, Mint, Register, Revoke,
         alias_setup::{EnsureAlias, RenewAliasLease},
     },
     nexus::{LaneCatalog, LaneConfig},
@@ -30,7 +30,9 @@ use iroha_data_model::{
     role::Role,
 };
 use iroha_executor_data_model::permission::{
-    domain::CanRegisterDomain, query::CanReadRestrictedDataspace, role::CanManageRoles,
+    domain::CanRegisterDomain,
+    query::{CanReadAllLedgerData, CanReadRestrictedDataspace},
+    role::CanManageRoles,
 };
 use iroha_model_base::{chain::ChainId, domain::DomainId};
 use iroha_primitives::numeric::{Numeric, Quantity};
@@ -353,4 +355,51 @@ fn signed_private_root_runs_namespace_role_grant_and_fee_policy_work_after_genes
             .domain(&DomainId::try_new("squat", ALIAS).unwrap())
             .is_err()
     );
+}
+
+#[test]
+fn signed_private_root_owner_grants_and_revokes_ledger_wide_reads_on_their_own() {
+    let config = config();
+    let owner_key = config.genesis_key.clone();
+    let owner = account(&owner_key);
+    let mut chain = CertifiedTestChain::start(config).expect("signed private root genesis");
+    let service = account(&fi_admin());
+    let all = Permission::from(CanReadAllLedgerData);
+    let holds = |chain: &CertifiedTestChain, account: &AccountId| {
+        crate::executor::authority_has_permission(chain.state().view().world(), account, &all)
+            .unwrap()
+    };
+    // H2: one standalone grant, paid in the root's own restricted fee asset.
+    let before = balance(&chain, &owner);
+    let h2 = chain.sign(
+        &owner_key,
+        [Grant::account_permission(CanReadAllLedgerData, service.clone()).into()],
+        1_999,
+    );
+    assert_eq!(chain.commit_at(2_000, vec![h2]), vec![true]);
+    assert!(holds(&chain, &service));
+    assert!(balance(&chain, &owner) < before);
+    let committed = chain.committed(2);
+    let (_, output) = committed.block().network_output_at(0).unwrap();
+    let receipt = output
+        .result
+        .nexus_fee_receipt()
+        .expect("paid private H2 receipt");
+    assert_eq!(receipt.dataspace_id, root());
+    // H3: the holder cannot pass it on; the transaction is admitted, charged and refused.
+    let h3 = chain.sign(
+        &fi_admin(),
+        [Grant::account_permission(CanReadAllLedgerData, account(&retail())).into()],
+        2_999,
+    );
+    assert_eq!(chain.commit_at(3_000, vec![h3]), vec![false]);
+    assert!(!holds(&chain, &account(&retail())));
+    // H4: one standalone revocation by the owner.
+    let h4 = chain.sign(
+        &owner_key,
+        [Revoke::account_permission(CanReadAllLedgerData, service.clone()).into()],
+        3_999,
+    );
+    assert_eq!(chain.commit_at(4_000, vec![h4]), vec![true]);
+    assert!(!holds(&chain, &service));
 }

@@ -45,7 +45,8 @@ fn private_role_removal_scope_accepts_only_canonical_boxed_deletion() {
         if cause == "Can't unregister role"),
         "{error}"
     );
-    let broad = iroha_executor_data_model::permission::query::CanReadAllLedgerData;
+    // A capability with no private-root scope owner (ledger-wide reads now have one: the root).
+    let broad = iroha_executor_data_model::permission::peer::CanManagePeers;
     let role = "bank_service_read".parse().unwrap();
     let denied: [InstructionBox; 6] = [
         Register::role(Role::new(role, ALICE_ID.clone()).add_permission(broad)).into(),

@@ -283,13 +283,14 @@ fn native_private_read_role_cannot_be_removed_by_reader_or_foreign_bank_manager(
         }
     }
     drop(view);
-    // Existing genesis-only policy still forbids moving or reissuing the read capability.
+    // Ledger-wide reads are this root's own capability, but only its namespace owner delegates
+    // them: a bank role manager can neither move nor reissue the read capability.
     commit(
         &mut roots.participants[0],
         &payer(),
         Grant::account_role(reader_role(), account(&payer())).into(),
         2_200,
-        Err("instruction has no reviewed private-root scope owner"),
+        Err("authority cannot grant or revoke a role it does not hold"),
     );
     commit(
         &mut roots.participants[0],
@@ -300,7 +301,7 @@ fn native_private_read_role_cannot_be_removed_by_reader_or_foreign_bank_manager(
         )
         .into(),
         2_300,
-        Err("instruction has no reviewed private-root scope owner"),
+        Err("Can't seed role with permission `CanReadAllLedgerData`"),
     );
     assert!(effective(
         &roots.participants[0],

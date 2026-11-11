@@ -999,6 +999,12 @@ fn initial_permission_delegation_allowed(
 /// Root-scoped capabilities of a committed private root are delegated and revoked only by the
 /// root's current namespace owner; holders cannot pass them on. `None` leaves every other case,
 /// including the Global root where these tokens remain genesis-only, unchanged.
+///
+/// `CanReadAllLedgerData` is one of them: a private root executes only its own data space, so
+/// its "all ledger" is the root's own ledger, which the owner already controls. This is what
+/// lets the owner give its service accounts ledger-wide queries (peers, blocks, transactions,
+/// triggers). Capabilities rooted in that token (`CanReadCertifiedOriginals`, `CanReadStateRow`)
+/// gain no private-root scope owner here and stay refused by the private-root scope check.
 fn private_root_capability_delegation(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -1007,7 +1013,10 @@ fn private_root_capability_delegation(
     if is_initial_genesis_context(state_transaction)
         || !matches!(
             permission.name(),
-            "CanManageRoles" | "CanRegisterDomain" | "CanReadRestrictedDataspace"
+            "CanManageRoles"
+                | "CanRegisterDomain"
+                | "CanReadAllLedgerData"
+                | "CanReadRestrictedDataspace"
         )
     {
         return Ok(None);
@@ -1025,6 +1034,11 @@ fn private_root_capability_delegation(
         }
         "CanRegisterDomain" => {
             let _ = executor_permission::domain::CanRegisterDomain::try_from(permission)
+                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            None
+        }
+        "CanReadAllLedgerData" => {
+            let _ = executor_permission::query::CanReadAllLedgerData::try_from(permission)
                 .map_err(|error| invalid_initial_permission_payload(permission, error))?;
             None
         }

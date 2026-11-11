@@ -158,13 +158,18 @@ and wire definitions below describe that candidate, not a claim of release or li
    `private_root`): `EnsureAlias`/`RenewAliasLease` for domains and account aliases resolving
    to H, unlabeled account registration, roles and role/account grants whose every permission
    is a reviewed H-scoped token, and `SetParameter` of its own `RootFeePolicy` (publication
-   keeps its currency and sponsor custody immutable). Data space names, foreign namespaces,
-   peers, consensus metadata and every other parameter stay refused. The active owner of H's
-   own data space name in the root's World, seeded without expiry by its signed genesis,
-   manages roles, sets that fee policy and alone delegates `CanManageRoles`,
-   `CanRegisterDomain` and `CanReadRestrictedDataspace(H)`. A new domain needs that owner or
-   `CanRegisterDomain`; a new account alias needs that owner or exact alias-management
-   authority. Leases are charged locally in the root's fee asset and never touch the parent.
+   keeps its currency and sponsor custody immutable). A role registration or a role or
+   permission grant/revocation owned by H is local control on its own, so it routes, is
+   quoted and pays at H without a batched alias lease or parameter. Data space names, foreign
+   namespaces, peers, consensus metadata and every other parameter stay refused. The active
+   owner of H's own data space name in the root's World, seeded without expiry by its signed
+   genesis, manages roles, sets that fee policy and alone delegates `CanManageRoles`,
+   `CanRegisterDomain`, `CanReadRestrictedDataspace(H)` and `CanReadAllLedgerData` (H's
+   ledger is all a private root executes); holders cannot pass these on, and the read
+   capabilities rooted in `CanReadAllLedgerData` stay refused. On the Global root these
+   tokens remain genesis-only. A new domain needs that owner or `CanRegisterDomain`; a new
+   account alias needs that owner or exact alias-management authority. Leases are charged
+   locally in the root's fee asset and never touch the parent.
 
 Properties (per instance):
 - **Agreement:** no two honest nodes commit different `(block_hash, R)` at the same height.

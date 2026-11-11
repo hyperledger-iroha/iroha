@@ -63,7 +63,8 @@ fn private_contract_permission_scope_requires_exact_local_address_and_payload() 
                 Permission::new(permission.name().into(), Json::try_new(extra).unwrap()),
                 Permission::new(permission.name().into(), "null".parse::<Json>().unwrap()),
                 Permission::new("UnreviewedPermission".into(), permission.payload().clone()),
-                iroha_executor_data_model::permission::query::CanReadAllLedgerData.into(),
+                // A capability without a private-root scope owner.
+                iroha_executor_data_model::permission::peer::CanManagePeers.into(),
             ] {
                 for instruction in wrappers(malformed) {
                     assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());

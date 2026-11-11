@@ -301,8 +301,8 @@ impl Root {
         }
         if let Some(bank) = bank {
             // Explicit privileged full-bank disclosure, isolated from debit consent
-            // and listener credentials. Genesis-only capabilities are revocable by
-            // deleting their dedicated local role, never by reissuing a token.
+            // and listener credentials. It is revoked by deleting its dedicated local
+            // role; only the bank root's namespace owner could reissue the token.
             instructions.extend([
                 // The fee audit's ordinary asset-definition query crosses this
                 // restricted route. Full-ledger disclosure and route access are

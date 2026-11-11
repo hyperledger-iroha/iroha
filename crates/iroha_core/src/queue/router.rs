@@ -10094,7 +10094,7 @@ impl LaneRouter for ConfigLaneRouter {
         // where that parser preserves the predecessor's opaque nonmatch.
         if dataspace_scoped_permission_routing_requires_state(tx)
             || transaction_target_routing_requires_state(tx)
-            || private_root::universal_control_requires_root_scope(tx, &self.lane_catalog)
+            || private_root::control_requires_root_scope(tx, &self.lane_catalog)
         {
             return Ok(None);
         }

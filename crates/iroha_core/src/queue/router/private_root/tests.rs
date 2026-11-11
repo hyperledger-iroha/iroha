@@ -22,7 +22,9 @@ use iroha_data_model::{
     sumeragi_lanes::SumeragiLaneState,
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
-use iroha_executor_data_model::permission::{peer::CanManagePeers, role::CanManageRoles};
+use iroha_executor_data_model::permission::{
+    peer::CanManagePeers, query::CanReadAllLedgerData, role::CanManageRoles,
+};
 use iroha_primitives::json::Json;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use std::borrow::Cow;
@@ -265,6 +267,8 @@ fn accounts_roles_and_grants_are_local_only_with_reviewed_root_scoped_permission
         restricted_read(root()),
         register_account_in(ALIAS),
         Permission::from(CanManageRoles),
+        // A private root's whole ledger is its own World.
+        Permission::from(CanReadAllLedgerData),
         CanManageAccountAlias {
             scope: AccountAliasPermissionScope::Domain(domain("pob", ALIAS)),
         }
@@ -333,6 +337,10 @@ fn accounts_roles_and_grants_are_local_only_with_reviewed_root_scoped_permission
             Json::try_new(extra).unwrap(),
         ),
         Permission::new("CanManageRoles".into(), "{}".parse::<Json>().unwrap()),
+        Permission::new(
+            "CanReadAllLedgerData".into(),
+            "{\"dataspace\":17}".parse::<Json>().unwrap(),
+        ),
         // An account outside this root's World.
         CanReadAccountData {
             account: AccountId::new(
@@ -443,9 +451,52 @@ fn local_control_transactions_route_to_the_root_and_mixed_foreign_work_does_not(
         Grant::account_permission(restricted_read(root()), BOB_ID.clone()).into(),
     ]));
     assert!(local(vec![fee_parameter()]));
+    // Role and permission control owned by the root is local control on its own, without a
+    // batched alias lease or parameter.
+    for control in [
+        InstructionBox::from(Grant::account_permission(
+            CanReadAllLedgerData,
+            BOB_ID.clone(),
+        )),
+        Revoke::account_permission(CanReadAllLedgerData, BOB_ID.clone()).into(),
+        Grant::account_permission(restricted_read(root()), BOB_ID.clone()).into(),
+        Revoke::account_permission(restricted_read(root()), BOB_ID.clone()).into(),
+        Register::role(
+            Role::new("ledger_reader".parse().unwrap(), ALICE_ID.clone())
+                .add_permission(CanReadAllLedgerData)
+                .add_permission(restricted_read(root())),
+        )
+        .into(),
+    ] {
+        assert!(local(vec![control.clone()]), "{control:?}");
+        assert!(
+            local(vec![
+                control,
+                Register::account(Account::new(BOB_ID.clone())).into(),
+            ]),
+            "ordinary root work may accompany local control"
+        );
+    }
     // Ordinary work has its ordinary route; it is not local control.
     assert!(!local(vec![
         Register::account(Account::new(BOB_ID.clone())).into()
+    ]));
+    // Unreviewed control is never local control by itself; foreign control never is.
+    assert!(!local(vec![
+        Grant::account_permission(CanManagePeers, BOB_ID.clone()).into()
+    ]));
+    assert!(!local(vec![
+        Grant::account_permission(restricted_read(foreign()), BOB_ID.clone()).into()
+    ]));
+    assert!(!local(vec![
+        Grant::account_permission(CanReadAllLedgerData, BOB_ID.clone()).into(),
+        Grant::account_permission(restricted_read(foreign()), BOB_ID.clone()).into(),
+    ]));
+    // What was local control before role and permission control joined it still is, including
+    // an unreviewed grant riding along (execution refuses that grant on its own).
+    assert!(local(vec![
+        ensure(domain_intent("pob", ALIAS, root())),
+        Grant::account_permission(CanManagePeers, BOB_ID.clone()).into(),
     ]));
     for mixed in [
         vec![
@@ -553,8 +604,107 @@ fn physical_and_lane_routes_admit_local_control_only_on_its_private_root() {
     };
     assert_eq!(global_inputs.route(&tx, 2).unwrap(), Some(GLOBAL_LANE));
     assert!(
-        !universal_control_requires_root_scope(&tx, &LaneCatalog::default()),
+        !control_requires_root_scope(&tx, &LaneCatalog::default()),
         "a universal lane keeps stateless universal control routing"
     );
-    assert!(universal_control_requires_root_scope(&tx, &lanes()));
+    assert!(control_requires_root_scope(&tx, &lanes()));
+}
+
+#[test]
+fn role_and_permission_control_takes_its_private_root_route_without_a_batched_alias() {
+    let private = state_with(scope());
+    let view = private.view();
+    let stateless = ConfigLaneRouter::new(nexus().routing_policy.clone(), catalog(), lanes());
+    let dataspaces = catalog();
+    let lane_state = SumeragiLaneState::default();
+    let inputs = RoutingInputs {
+        root_scope: Some(scope()),
+        policy: None,
+        lanes: &lane_state,
+        dataspaces: &dataspaces,
+        world: view.world(),
+        ledger_time_ms: 1_000,
+    };
+    let control: [InstructionBox; 4] = [
+        Grant::account_permission(CanReadAllLedgerData, BOB_ID.clone()).into(),
+        Revoke::account_permission(CanReadAllLedgerData, BOB_ID.clone()).into(),
+        Grant::account_permission(restricted_read(root()), BOB_ID.clone()).into(),
+        Register::role(
+            Role::new("ledger_reader".parse().unwrap(), ALICE_ID.clone())
+                .add_permission(CanReadAllLedgerData),
+        )
+        .into(),
+    ];
+    for instruction in control {
+        let tx = accepted(vec![instruction.clone()]);
+        let plan =
+            private_root_local_control_plan(&lanes(), &catalog(), &tx, view.world(), Some(1_000))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{instruction:?} is the root's own control"));
+        assert_eq!(
+            plan.coordinator_route(),
+            RoutingDecision::new(LaneId::new(0), root())
+        );
+        assert_eq!(
+            evaluate_policy_plan_with_nexus_and_world_at(&nexus(), &tx, view.world(), 1_000)
+                .unwrap()
+                .coordinator_route(),
+            RoutingDecision::new(LaneId::new(0), root())
+        );
+        assert_eq!(
+            stateless.try_route_plan_without_state(&tx).unwrap(),
+            None,
+            "a catalog without a universal lane needs the committed root scope"
+        );
+        assert_eq!(
+            stateless
+                .try_route_plan_with_state(&tx, &private)
+                .unwrap()
+                .coordinator_route(),
+            RoutingDecision::new(LaneId::new(0), root())
+        );
+        assert_eq!(inputs.route(&tx, 2).unwrap(), Some(GLOBAL_LANE));
+    }
+    // Unreviewed control keeps its ordinary route: the reviewed projection does not take it.
+    let unreviewed = accepted(vec![
+        Grant::account_permission(CanManagePeers, BOB_ID.clone()).into(),
+    ]);
+    assert!(
+        private_root_local_control_plan(
+            &lanes(),
+            &catalog(),
+            &unreviewed,
+            view.world(),
+            Some(1_000)
+        )
+        .unwrap()
+        .is_none()
+    );
+    // The Global root keeps its ordinary routes for the same transactions.
+    let global = state_with(SumeragiRootScope::Global);
+    let global_view = global.view();
+    let grant = accepted(vec![
+        Grant::account_permission(CanReadAllLedgerData, BOB_ID.clone()).into(),
+    ]);
+    assert!(
+        private_root_local_control_plan(
+            &lanes(),
+            &catalog(),
+            &grant,
+            global_view.world(),
+            Some(1_000)
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Nodes with a universal lane keep stateless routing of role and permission control.
+    assert!(!control_requires_root_scope(
+        &grant,
+        &LaneCatalog::default()
+    ));
+    assert!(control_requires_root_scope(&grant, &lanes()));
+    assert!(!control_requires_root_scope(
+        &accepted(vec![Register::account(Account::new(BOB_ID.clone())).into()]),
+        &lanes()
+    ));
 }

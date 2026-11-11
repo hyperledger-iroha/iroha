@@ -489,8 +489,11 @@ pub mod query {
         /// Permission to read ledger-wide state, including account rosters,
         /// balances, transactions, blocks, and other global records.
         ///
-        /// This is a genesis-issued root capability. Account-scoped data should
-        /// use [`CanReadAccountData`] instead.
+        /// This is a genesis-issued root capability. On a committed private data
+        /// space root, whose ledger is that root's own data space, the root's
+        /// current namespace owner may also grant and revoke it; holders cannot
+        /// pass it on. Account-scoped data should use [`CanReadAccountData`]
+        /// instead.
         #[derive(Copy)]
         pub struct CanReadAllLedgerData;
     }
