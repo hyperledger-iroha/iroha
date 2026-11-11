@@ -274,6 +274,9 @@ fn private_namespace_is_created_bound_renewed_and_paid_inside_the_root() {
     let mut block = state.block(header(2));
     let mut tx = block.transaction();
     bind_scope(&mut tx, ds);
+    // Lease payments are asset movements; direct execution supplies the transcript identity
+    // that a signed transaction carries.
+    tx.tx_call_hash = Some(Hash::new(b"private root namespace lease payments"));
     let before = balance(&tx, &treasury(), ds);
     // The root owner provisions an FI domain owned by the FI administrator (BOB).
     run(
@@ -469,21 +472,27 @@ fn root_owner_governs_roles_and_root_scoped_capabilities_without_holder_redelega
     .unwrap();
     assert!(!crate::executor::authority_has_permission(&tx.world, &carol(), &read).unwrap());
     // Foreign reads and wrapped peer control never reach authorization.
-    for instruction in [
-        InstructionBox::from(Grant::account_permission(
-            CanReadRestrictedDataspace {
-                dataspace: DataSpaceId::new(17),
-            },
-            carol(),
-        )),
-        Register::role(
-            Role::new("peer_admin".parse().unwrap(), ALICE_ID.clone())
-                .add_permission(CanManagePeers),
-        )
-        .into(),
+    for (instruction, refusal) in [
+        (
+            InstructionBox::from(Grant::account_permission(
+                CanReadRestrictedDataspace {
+                    dataspace: DataSpaceId::new(17),
+                },
+                carol(),
+            )),
+            "global-control",
+        ),
+        (
+            Register::role(
+                Role::new("peer_admin".parse().unwrap(), ALICE_ID.clone())
+                    .add_permission(CanManagePeers),
+            )
+            .into(),
+            "reviewed private-root scope owner",
+        ),
     ] {
         let error = run(&mut tx, &ALICE_ID, &instruction).unwrap_err();
-        assert!(error.to_string().contains("global-control"), "{error}");
+        assert!(error.to_string().contains(refusal), "{error}");
     }
     // A key without root authority cannot manage roles at all.
     let error = run(

@@ -193,7 +193,8 @@ fn permission_ownership<W: WorldReadOnly>(
 }
 
 /// A role is local only when every permission it carries is reviewed and local, so a role can
-/// never wrap an unreviewed or foreign capability.
+/// never wrap an unreviewed or foreign capability. A reviewed capability outside the root makes
+/// the role foreign control; an unreviewed one leaves it without a reviewed scope owner.
 #[allow(single_use_lifetimes)]
 fn permissions_ownership<'a, W: WorldReadOnly>(
     permissions: impl IntoIterator<Item = &'a Permission>,
@@ -202,14 +203,15 @@ fn permissions_ownership<'a, W: WorldReadOnly>(
     world: &W,
     ledger_time_ms: u64,
 ) -> Result<Ownership, RoutingResolveError> {
+    let mut ownership = Ownership::Root;
     for permission in permissions {
-        if permission_ownership(permission, root, dataspaces, world, ledger_time_ms)?
-            != Ownership::Root
-        {
-            return Ok(Ownership::Foreign);
+        match permission_ownership(permission, root, dataspaces, world, ledger_time_ms)? {
+            Ownership::Root => {}
+            Ownership::Foreign => return Ok(Ownership::Foreign),
+            Ownership::Unreviewed => ownership = Ownership::Unreviewed,
         }
     }
-    Ok(Ownership::Root)
+    Ok(ownership)
 }
 
 fn existing_role_ownership<W: WorldReadOnly>(
@@ -219,8 +221,9 @@ fn existing_role_ownership<W: WorldReadOnly>(
     world: &W,
     ledger_time_ms: u64,
 ) -> Result<Ownership, RoutingResolveError> {
+    // A missing role has no reviewed scope owner to grant or revoke.
     let Some(role) = world.roles().get(role) else {
-        return Ok(Ownership::Foreign);
+        return Ok(Ownership::Unreviewed);
     };
     permissions_ownership(role.permissions(), root, dataspaces, world, ledger_time_ms)
 }

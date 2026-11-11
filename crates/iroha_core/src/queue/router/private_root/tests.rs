@@ -365,7 +365,8 @@ fn accounts_roles_and_grants_are_local_only_with_reviewed_root_scoped_permission
             );
         }
     }
-    // Roles never wrap an unreviewed capability, and missing roles are not local.
+    // Roles never wrap an unreviewed capability, and missing roles are not local: both keep
+    // the ordinary route, which gives a role no reviewed private-root scope owner.
     let escalation: [InstructionBox; 4] = [
         Register::role(
             Role::new("escalation".parse().unwrap(), ALICE_ID.clone())
@@ -378,11 +379,17 @@ fn accounts_roles_and_grants_are_local_only_with_reviewed_root_scoped_permission
         Grant::account_role("missing".parse().unwrap(), BOB_ID.clone()).into(),
     ];
     for instruction in &escalation {
-        assert_eq!(
-            ownership(&tx.world, instruction),
-            Some(false),
-            "{instruction:?}"
-        );
+        assert_eq!(ownership(&tx.world, instruction), None, "{instruction:?}");
+        let target = private_root_instruction_execution_target(
+            &**instruction,
+            root(),
+            &catalog(),
+            &tx.world,
+            0,
+        )
+        .unwrap();
+        assert_eq!(target.dataspace, None, "{instruction:?}");
+        assert!(!target.global, "{instruction:?}");
     }
     // Unreviewed direct grants keep their ordinary native route (here: no scope owner).
     let unreviewed: InstructionBox =
