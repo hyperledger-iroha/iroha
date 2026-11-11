@@ -330,11 +330,10 @@ fn private_namespace_is_created_bound_renewed_and_paid_inside_the_root() {
         &ensure(domain_intent("squat", carol(), ds)),
     )
     .unwrap_err();
+    // Instruction failures keep their cause in the structured error, not its display.
     assert!(
-        error
-            .to_string()
-            .contains("alias.setup.authority_forbidden"),
-        "{error}"
+        format!("{error:?}").contains("alias.setup.authority_forbidden"),
+        "{error:?}"
     );
     let error = run(
         &mut tx,
@@ -347,11 +346,10 @@ fn private_namespace_is_created_bound_renewed_and_paid_inside_the_root() {
         )),
     )
     .unwrap_err();
+    // Instruction failures keep their cause in the structured error, not its display.
     assert!(
-        error
-            .to_string()
-            .contains("alias.setup.authority_forbidden"),
-        "{error}"
+        format!("{error:?}").contains("alias.setup.authority_forbidden"),
+        "{error:?}"
     );
     assert_eq!(balance(&tx, &carol(), ds), carol_before);
     // The root owner delegates domain creation; the delegate cannot pass it on.
