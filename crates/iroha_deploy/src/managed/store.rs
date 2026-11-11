@@ -493,6 +493,7 @@ impl ManagedStore {
                             startup_deadline_ns,
                         )?,
                     request.startup_timeout,
+                    || self.pending_parent_work(&request.name),
                 )?
             } else {
                 retained
@@ -1193,16 +1194,25 @@ pub(super) fn never_became_ready(
         )
 }
 
-/// Only an unattached standard localnet may move to rebuilt binaries while keeping its ledger.
+/// Only a standard localnet or a private root may move to rebuilt binaries while keeping its
+/// ledger; service-authority networks stay bound to the binaries that provisioned them.
 fn can_adopt_programs(retained: &RetainedLocalnet) -> bool {
-    matches!(retained.root_kind, RootKind::Global)
-        && retained.prepared.service_profile == crate::localnet::LocalnetServiceProfile::Standard
+    retained.prepared.service_profile == crate::localnet::LocalnetServiceProfile::Standard
 }
 
-/// Move a stopped developer network to rebuilt binaries when they can still open it.
+/// Move a stopped network to rebuilt binaries when they can still open and continue it.
 ///
 /// The daemon checks the retained configuration against the signed genesis, which is what a real
-/// start would do. A change in the signed execution policy therefore still asks for a reset.
+/// start would do. A change in the signed execution policy therefore still refuses.
+///
+/// A private root keeps its signed identity, genesis, ledger and parent registration; only the
+/// recorded binaries change. It additionally needs a quiescent parent attachment (no
+/// registration, anchor or administrative AMX operation awaiting its outcome, as reported by
+/// `pending_parent_work`), and every validator's ledger must replay under the new daemon
+/// (`iroha3d --check-replay`), because each validator re-executes its blocks above its newest
+/// snapshot when it starts. Reset is never suggested for a private root: it would discard the
+/// ledger and change the network id its parent registration names.
+#[allow(clippy::too_many_arguments)] // One adoption decision over the exact retained generation.
 pub(super) fn adopt_rebuilt_programs(
     directory: &PrivateDirectory,
     name: &str,
@@ -1211,6 +1221,7 @@ pub(super) fn adopt_rebuilt_programs(
     daemon: BinaryPin,
     deadline: Instant,
     timeout: Duration,
+    pending_parent_work: impl FnOnce() -> Result<Option<&'static str>>,
 ) -> Result<RetainedLocalnet> {
     if runtime_owned(directory)? {
         return Err(Error::RuntimeMismatch(format!(
@@ -1222,6 +1233,20 @@ pub(super) fn adopt_rebuilt_programs(
             "managed environment `{name}` was created by different kagami and iroha3d binaries; start it with that original installation, or run `kagami localnet reset {name}` to recreate it with these binaries (reset discards its ledger)"
         )));
     }
+    let private = matches!(retained.root_kind, RootKind::Private { .. });
+    let keep_original = if private {
+        "Keep running it with its original installation; a reset would discard its ledger and orphan its parent registration."
+            .to_owned()
+    } else {
+        format!(
+            "Rebuild the original code, or run `kagami localnet reset {name}` to recreate it with these binaries (reset discards its ledger)."
+        )
+    };
+    if private && let Some(work) = pending_parent_work()? {
+        return Err(Error::RuntimeMismatch(format!(
+            "private root `{name}` has unfinished parent work that these rebuilt binaries must not take over: {work}; nothing was changed.\nStart it with its original installation and let its parent attachment settle (`kagami dataspace status {name}` shows it attached and anchored, and no new private blocks arrive meanwhile), stop it with `kagami localnet down {name}`, then retry."
+        )));
+    }
     if let Some(reason) = preflight::daemon_refusal(
         &daemon.path,
         &retained.prepared.peers[0].config_path,
@@ -1230,8 +1255,31 @@ pub(super) fn adopt_rebuilt_programs(
         timeout,
     )? {
         return Err(Error::RuntimeMismatch(format!(
-            "managed environment `{name}` was created by different kagami and iroha3d binaries, and these cannot open it: {reason}\nRebuild the original code, or run `kagami localnet reset {name}` to recreate it with these binaries (reset discards its ledger)."
+            "managed environment `{name}` was created by different kagami and iroha3d binaries, and these cannot open it: {reason}\n{keep_original}"
         )));
+    }
+    if private {
+        for (index, peer) in retained.prepared.peers.iter().enumerate() {
+            let refusal = preflight::replay_refusal(
+                &daemon.path,
+                &peer.config_path,
+                &retained.root_kind,
+                deadline,
+                timeout,
+            )
+            .map_err(|error| match error {
+                Error::Timeout(_) => Error::RuntimeMismatch(format!(
+                    "replaying private root `{name}` with these rebuilt binaries did not finish within {}s; nothing was changed. Adopt them once with a larger budget, `kagami localnet up {name} --timeout <seconds>`, which also starts the root.",
+                    timeout.as_secs()
+                )),
+                other => other,
+            })?;
+            if let Some(reason) = refusal {
+                return Err(Error::RuntimeMismatch(format!(
+                    "private root `{name}` was created by different kagami and iroha3d binaries, and these do not reproduce validator {index}'s ledger: {reason}\n{keep_original}"
+                )));
+            }
+        }
     }
     let adopted = RetainedLocalnet {
         launcher,

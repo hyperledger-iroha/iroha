@@ -555,3 +555,67 @@ fn cancelled_attachment_refuses_new_parent_work_but_preserves_pending_reconcilia
     assert!(reopened.progress(None).pending);
     assert!(signal.load(Ordering::Acquire));
 }
+
+#[test]
+fn retained_parent_work_is_quiet_only_after_confirmation_with_nothing_pending() {
+    let mut fixture = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attachment");
+    let work = || retained_parent_work(&PrivateDirectory::open(&path).unwrap()).unwrap();
+    let store = AttachmentStore::open(&path, fixture.identity.clone()).unwrap();
+    assert_eq!(
+        work(),
+        Some("the parent attachment is in use by another owner")
+    );
+    drop(store);
+    assert_eq!(
+        work(),
+        Some("the parent has not yet confirmed the registration")
+    );
+    let anchor = fixture.child_anchor();
+    let (receipt, _) = fixture.parent_receipt();
+    let bootstrap = fixture.bootstrap();
+    let parent = ParentFinalityStore::open(&dir.path().join("parent"), &bootstrap).unwrap();
+    let mut store = AttachmentStore::open(&path, fixture.identity.clone()).unwrap();
+    store.confirm_record(receipt, &parent).unwrap();
+    let confirmed = store.record.clone();
+    // A dispatched anchor awaiting its parent receipt is pending work.
+    let mut record = confirmed.clone();
+    record.pending = Some(PendingOperation {
+        kind: PendingKind::Anchor {
+            previous: Box::new(store.confirmed_child_state().unwrap().clone()),
+            anchor: Box::new(anchor),
+        },
+        checkpoint: fixture.parent.checkpoint().encode_canonical().unwrap(),
+        replay: None,
+    });
+    store.publish(&record, PublishMode::Replace).unwrap();
+    drop(store);
+    assert_eq!(
+        work(),
+        Some("a parent registration or anchor operation awaits its final outcome")
+    );
+    let mut store = AttachmentStore::open(&path, fixture.identity.clone()).unwrap();
+    store.publish(&confirmed, PublishMode::Replace).unwrap();
+    drop(store);
+    assert_eq!(work(), None);
+    // An administrative AMX registration is pending until its carrier is retained.
+    let amx = PrivateDirectory::open(&path)
+        .unwrap()
+        .publish_private_child(
+            super::super::amx_registration::DIRECTORY,
+            &[("original.nrt", b"origin".as_slice())],
+        )
+        .unwrap();
+    assert_eq!(
+        work(),
+        Some("an administrative AMX registration awaits its final outcome")
+    );
+    amx.write_atomic(
+        super::super::amx_registration::CARRIER,
+        b"carrier",
+        PublishMode::CreateNew,
+    )
+    .unwrap();
+    assert_eq!(work(), None);
+}

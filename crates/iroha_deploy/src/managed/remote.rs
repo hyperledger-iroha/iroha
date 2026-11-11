@@ -284,6 +284,34 @@ fn existing_outer(store: &ManagedStore, name: &str) -> Result<Option<PrivateDire
     };
     Ok(attachments.open_child_optional(name)?)
 }
+
+impl ManagedStore {
+    /// Parent work a stopped private root still owes, which other binaries must not take over.
+    ///
+    /// `None` when the context has no parent attachment, its provisioning has not begun, or its
+    /// attachment is quiescent: provisioning completed, the parent confirmed the registration
+    /// and no registration, anchor or administrative AMX operation awaits its final outcome.
+    /// An incomplete original AMX source publication also counts as pending work.
+    ///
+    /// Read-only and offline. The caller holds the context's operation lock and has observed that
+    /// no supervisor owns its runtime, so no relay can advance these journals meanwhile.
+    ///
+    /// # Errors
+    /// Unsafe custody or an unreadable retained record.
+    pub(super) fn pending_parent_work(&self, name: &str) -> Result<Option<&'static str>> {
+        let Some(outer) = existing_outer(self, name)? else {
+            return Ok(None);
+        };
+        if crate::bootstrap::amx_source_publication_incomplete(&outer)? {
+            return Ok(Some("an original AMX source publication is incomplete"));
+        }
+        let Some(provisioning) = outer.open_child_optional("provisioning")? else {
+            return Ok(None);
+        };
+        crate::provisioning::retained_parent_work(&provisioning)
+            .map_err(|error| Error::Invalid(error.to_string()))
+    }
+}
 fn read_binding(directory: &PrivateDirectory) -> Result<Binding> {
     let binding: Binding = decode(&directory.read(BINDING, MAX_METADATA)?)?;
     binding

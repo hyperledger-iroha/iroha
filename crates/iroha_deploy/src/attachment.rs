@@ -499,6 +499,54 @@ impl AttachmentStore {
     }
 }
 
+/// Parent work a stopped attachment still owes, or `None` when it is quiescent: the parent has
+/// confirmed the registration and no registration, anchor or administrative AMX operation is
+/// prepared, signed or dispatched without its final outcome.
+///
+/// Read-only and offline: it opens no parent client and changes no journal. The attachment's
+/// own exclusive lock must be free; another holder means the work is still owned elsewhere.
+/// Software that resumes a pending operation reads that operation's journal, so binaries that
+/// replace the original ones must start from a quiescent attachment.
+///
+/// # Errors
+/// Unsafe custody, an unreadable or noncanonical record.
+pub(crate) fn retained_parent_work(directory: &PrivateDirectory) -> Result<Option<&'static str>> {
+    let lock = directory.open_existing_lock("lock")?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Ok(Some("the parent attachment is in use by another owner"));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let bytes = directory.read("attachment.nrt", MAX_RECORD_BYTES)?;
+    let record: Record =
+        norito::decode_canonical_with_limits(&bytes, norito::canonical_decode_limits(bytes.len()))
+            .map_err(|_| AttachmentError::Invalid("invalid retained attachment"))?;
+    if record.pending.is_some() {
+        return Ok(Some(
+            "a parent registration or anchor operation awaits its final outcome",
+        ));
+    }
+    if record.confirmed.is_none() {
+        return Ok(Some("the parent has not yet confirmed the registration"));
+    }
+    if let Some(amx) = directory.open_child_optional(amx_registration::DIRECTORY)?
+        && amx
+            .read_optional(
+                amx_registration::CARRIER,
+                crate::managed::native_operation::MAX_CHECKPOINT_BYTES,
+            )?
+            .is_none()
+    {
+        return Ok(Some(
+            "an administrative AMX registration awaits its final outcome",
+        ));
+    }
+    directory.revalidate()?;
+    Ok(None)
+}
+
 fn record_bytes(record: &Record) -> Result<Vec<u8>> {
     let bytes = encode_bounded(record, MAX_RECORD_BYTES)?;
     // Use the exact reopen decoder before either initial directory or later record publication.

@@ -166,7 +166,9 @@ Start and manage a persistent localnet without supplying configuration
 
 ## `kagami localnet up`
 
-Generate, start, verify, and select a localnet without supplying configuration
+Generate, start, verify, and select a localnet without supplying configuration.
+
+A stopped environment created by other kagami and iroha3d binaries moves to these binaries, keeping its identity and ledger, once the new iroha3d accepts its retained configuration. A private root (see `kagami dataspace up`) also needs an idle parent attachment and every validator's ledger to replay with the new iroha3d; give that one-time replay a larger --timeout when it needs one.
 
 **Usage:** `kagami localnet up [OPTIONS] [NAME]`
 
@@ -412,7 +414,9 @@ Run an owner-private local dataspace attached to an installed remote network
 
 ## `kagami dataspace up`
 
-Create, fund, register, and select four private validators without supplying configuration
+Create, fund, register, and select four private validators without supplying configuration.
+
+Upgrading an existing context: stop it with `kagami localnet down NAME`, then run this command from the new installation. Its kagami and iroha3d are adopted in place; the signed genesis, network id, ledger and parent registration stay unchanged, and anchoring resumes. Adoption requires an idle parent attachment (registration confirmed, no anchor or AMX registration awaiting its outcome), the new iroha3d accepting the retained configuration, and every validator's ledger replaying with it (`iroha3d --check-replay`); otherwise nothing changes. A replay longer than this budget adopts once through `kagami localnet up NAME --timeout <SECONDS>`.
 
 **Usage:** `kagami dataspace up [OPTIONS] --network <NETWORK> <ALIAS>`
 

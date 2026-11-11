@@ -1350,6 +1350,7 @@ fn rebuilt_binaries_adopt_a_stopped_localnet_only_when_the_daemon_accepts_it() {
         rebuilt_pin(&refusing),
         deadline(),
         budget,
+        || panic!("a global localnet has no parent attachment"),
     )
     .err()
     .unwrap();
@@ -1377,6 +1378,7 @@ fn rebuilt_binaries_adopt_a_stopped_localnet_only_when_the_daemon_accepts_it() {
         rebuilt_pin(&accepting),
         deadline(),
         budget,
+        || panic!("a global localnet has no parent attachment"),
     )
     .unwrap();
     assert_eq!(adopted.daemon.path, accepting);
@@ -1397,13 +1399,14 @@ fn rebuilt_binaries_adopt_a_stopped_localnet_only_when_the_daemon_accepts_it() {
         rebuilt_pin(&accepting),
         deadline(),
         budget,
+        || panic!("a global localnet has no parent attachment"),
     )
     .err()
     .unwrap();
     assert!(running.to_string().contains("kagami localnet down local"));
     drop(runtime);
 
-    // Storage networks and private roots stay bound to their original binaries.
+    // Service-authority networks stay bound to the binaries that provisioned them.
     let mut storage = retained.clone();
     storage.prepared.service_profile =
         crate::localnet::LocalnetServiceProfile::StreamTokenAuthorities;
@@ -1415,10 +1418,179 @@ fn rebuilt_binaries_adopt_a_stopped_localnet_only_when_the_daemon_accepts_it() {
         rebuilt_pin(&accepting),
         deadline(),
         budget,
+        || panic!("a global localnet has no parent attachment"),
     )
     .err()
     .unwrap();
     assert!(bound.to_string().contains("reset discards its ledger"));
+}
+
+/// A scripted daemon for both preflights. Every invocation is logged with its temporary
+/// directory; `--check-replay` leaves a file there and reports the outcome named in `outcome`.
+#[cfg(unix)]
+fn scripted_preflight_daemon(directory: &Path, log: &Path, outcome: &Path) -> PathBuf {
+    scripted_daemon(
+        directory,
+        &format!(
+            r#"echo "$* tmp=$TMPDIR" >> '{log}'
+case " $* " in
+  *" --check-replay "*)
+    touch "$TMPDIR/store-copy"
+    outcome=$(cat '{outcome}')
+    if [ "$outcome" = slow ]; then exec sleep 30; fi
+    echo 'check-replay: copying the store' >&2
+    echo "{{\"outcome\":\"$outcome\"}}"
+    if [ "$outcome" = matched ]; then exit 0; fi
+    echo 'Error: block 7 does not reproduce its certified result: world_state_root is a with this build, the certificate commits to b' >&2
+    exit 1 ;;
+  *) echo '{{"status":"ready"}}' ;;
+esac"#,
+            log = log.display(),
+            outcome = outcome.display(),
+        ),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn rebuilt_binaries_adopt_a_stopped_private_root_only_when_idle_and_its_ledgers_replay() {
+    let _resources = super::native_test_guard();
+    let temporary = tempfile::tempdir().unwrap();
+    let (_, directory, prepared) = fixture(&temporary.path().join("managed"), "local");
+    let mut retained = generation::read(&directory).unwrap();
+    retained.root_kind = RootKind::Private {
+        spec: private_spec(),
+    };
+    let original = encode(&generation::read(&directory).unwrap()).unwrap();
+    let deadline = || std::time::Instant::now() + Duration::from_secs(30);
+    let budget = Duration::from_secs(30);
+    let log = temporary.path().join("invocations");
+    let outcome = temporary.path().join("outcome");
+    let daemon = scripted_preflight_daemon(temporary.path(), &log, &outcome);
+    let invocations = || {
+        std::fs::read_to_string(&log)
+            .map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let assert_scratch_removed = |calls: &[String]| {
+        for call in calls.iter().filter(|call| call.contains("--check-replay")) {
+            let (_, scratch) = call.rsplit_once(" tmp=").unwrap();
+            assert!(!scratch.is_empty(), "{call}");
+            assert!(!Path::new(scratch).exists(), "scratch {scratch} remains");
+        }
+    };
+    let adopt = |deadline: std::time::Instant, parent_work: Option<&'static str>| {
+        store::adopt_rebuilt_programs(
+            &directory,
+            "local",
+            retained.clone(),
+            retained.launcher.clone(),
+            rebuilt_pin(&daemon),
+            deadline,
+            budget,
+            move || Ok(parent_work),
+        )
+    };
+
+    // Unfinished parent work refuses before any daemon runs, and never suggests a reset.
+    std::fs::write(&outcome, "matched").unwrap();
+    let message = adopt(
+        deadline(),
+        Some("the parent has not yet confirmed the registration"),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(message.contains("unfinished parent work"), "{message}");
+    assert!(message.contains("not yet confirmed"), "{message}");
+    assert!(message.contains("kagami localnet down local"), "{message}");
+    assert!(!message.contains("localnet reset"), "{message}");
+    assert!(invocations().is_empty());
+    assert_eq!(
+        encode(&generation::read(&directory).unwrap()).unwrap(),
+        original
+    );
+
+    // A ledger the new daemon does not reproduce keeps the original binaries.
+    std::fs::write(&outcome, "diverged").unwrap();
+    let message = adopt(deadline(), None).err().unwrap().to_string();
+    assert!(
+        message.contains("do not reproduce validator 0's ledger"),
+        "{message}"
+    );
+    assert!(message.contains("block 7 does not reproduce"), "{message}");
+    assert!(message.contains("original installation"), "{message}");
+    assert!(!message.contains("localnet reset"), "{message}");
+    assert_eq!(
+        encode(&generation::read(&directory).unwrap()).unwrap(),
+        original
+    );
+    let calls = invocations();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("--check-config"), "{calls:?}");
+    assert!(calls[1].contains("--check-replay"), "{calls:?}");
+
+    // A replay that outlives the budget changes nothing, names the larger-budget path and
+    // removes the daemon's scratch copy.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::write(&outcome, "slow").unwrap();
+    let message = adopt(std::time::Instant::now() + Duration::from_secs(2), None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        message.contains("kagami localnet up local --timeout"),
+        "{message}"
+    );
+    assert_eq!(
+        encode(&generation::read(&directory).unwrap()).unwrap(),
+        original
+    );
+    assert_scratch_removed(&invocations());
+
+    // Every validator's ledger replays: only the recorded binaries change.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::write(&outcome, "matched").unwrap();
+    let adopted = adopt(deadline(), None).unwrap();
+    assert_eq!(adopted.daemon.path, daemon);
+    assert_eq!(adopted.daemon.blake3, "rebuilt");
+    let reread = generation::read(&directory).unwrap();
+    assert_eq!(reread.daemon.path, daemon);
+    assert_eq!(reread.root_kind, retained.root_kind);
+    assert_eq!(reread.prepared, prepared);
+    let calls = invocations();
+    assert_eq!(calls.len(), 1 + prepared.peers.len(), "{calls:?}");
+    assert!(calls[0].contains("--check-config"), "{calls:?}");
+    for (call, peer) in calls[1..].iter().zip(&prepared.peers) {
+        assert!(call.contains("--sora"), "{call}");
+        assert!(call.contains("--check-replay"), "{call}");
+        assert!(
+            call.contains(&peer.config_path.display().to_string()),
+            "{call}"
+        );
+    }
+    assert_scratch_removed(&calls);
+
+    // A validator that has not committed any block yet has nothing to reproduce.
+    std::fs::write(&outcome, "empty").unwrap();
+    assert!(adopt(deadline(), None).is_ok());
+
+    // A private root still running on its original binaries must be stopped first.
+    let runtime = store::acquire(&directory, "runtime.lock", "local").unwrap();
+    let running = store::adopt_rebuilt_programs(
+        &directory,
+        "local",
+        retained.clone(),
+        retained.launcher.clone(),
+        rebuilt_pin(&daemon),
+        deadline(),
+        budget,
+        || panic!("parent work is never read while the root runs"),
+    )
+    .err()
+    .unwrap();
+    assert!(running.to_string().contains("kagami localnet down local"));
+    drop(runtime);
 }
 
 #[test]

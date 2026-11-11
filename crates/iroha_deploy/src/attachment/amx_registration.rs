@@ -18,8 +18,10 @@ use iroha_wallet::operations::{
 };
 use std::time::Instant;
 
-const DIRECTORY: &str = "amx-registration";
+pub(super) const DIRECTORY: &str = "amx-registration";
 const ORIGIN: &str = "original.nrt";
+/// Retained authenticated carrier of the original transaction: its final outcome.
+pub(super) const CARRIER: &str = "carrier.nrt";
 
 /// Separate wallet observation and independently verified historical AMX registration.
 #[derive(Clone, Copy, Debug)]

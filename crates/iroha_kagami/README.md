@@ -83,8 +83,11 @@ print the `client config` path to pass to `iroha --config`.
 After a rebuild, `up` checks that the new `iroha3d` accepts the stopped network's signed
 genesis. If it does, the network moves to the new binaries and keeps its ledger; if not, `up`
 refuses and names `localnet reset`. A network that never became ready is simply replaced.
-Networks created with `--with-storage` and attached private data spaces stay bound to the
-binaries that created them.
+A stopped private data space moves the same way, from `kagami dataspace up` or
+`kagami localnet up NAME`, once its parent attachment is idle and every validator's ledger
+replays with the new `iroha3d` (`iroha3d --check-replay`). It keeps its signed genesis, network
+id, ledger and parent registration, and a refusal never suggests a reset. Networks created with
+`--with-storage` stay bound to the binaries that created them.
 
 The default network starts four validators and funds a developer account.
 Local storage and package-registry services are explicit:

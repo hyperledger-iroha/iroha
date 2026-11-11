@@ -39,6 +39,18 @@ struct Identity {
     successor_file: LocalFileSnapshot,
 }
 
+/// Whether an original G1/H2 publication was staged but never completed in this attachment.
+///
+/// Such a stage is never repaired or replaced by fetching another pair; it stays pending work.
+///
+/// # Errors
+/// Unsafe custody of the attachment directory.
+pub(crate) fn amx_source_publication_incomplete(
+    attachment: &PrivateDirectory,
+) -> std::io::Result<bool> {
+    Ok(attachment.open_child_optional(STAGING)?.is_some())
+}
+
 /// Borrow the caller's authenticated network and original private attachment directory.
 pub struct AmxSourceSelection<'a> {
     pub(crate) bootstrap: &'a AuthenticatedBootstrap,

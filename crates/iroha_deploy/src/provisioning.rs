@@ -807,6 +807,39 @@ fn unix_ms() -> Result<u64> {
         .ok_or(ProvisioningError::Invalid("local clock"))
 }
 
+/// Parent work a stopped private root's provisioning still owes, or `None` when it is quiescent:
+/// funding and namespace provisioning completed, the parent confirmed the registration, and no
+/// registration, anchor or administrative AMX operation awaits its final outcome
+/// ([`crate::attachment::retained_parent_work`]).
+///
+/// Read-only and offline. The provisioning lock must be free; the wallet journals of funding and
+/// namespace operations are complete once the lease generation is recorded.
+///
+/// # Errors
+/// Unsafe custody, an unreadable or noncanonical record.
+pub(crate) fn retained_parent_work(directory: &PrivateDirectory) -> Result<Option<&'static str>> {
+    let lock = directory.open_existing_lock("lock")?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Ok(Some("parent provisioning is in use by another owner"));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let record = decode_record(&directory.read("provisioning.nrt", MAX_RECORD_BYTES)?)?;
+    if record.lease_generation.is_none() {
+        return Ok(Some(
+            "parent funding or namespace provisioning has not completed",
+        ));
+    }
+    let Some(attachment) = directory.open_child_optional("attachment")? else {
+        return Ok(Some("the parent registration has not started"));
+    };
+    let work = crate::attachment::retained_parent_work(&attachment)?;
+    directory.revalidate()?;
+    Ok(work)
+}
+
 fn decode_record(bytes: &[u8]) -> Result<Record> {
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(ProvisioningError::Invalid(

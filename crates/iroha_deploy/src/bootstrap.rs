@@ -22,7 +22,9 @@ use crate::verify::finality::FinalityVerifier;
 mod runtime;
 pub use runtime::ParentFinalityStore;
 mod amx_sources;
-pub(crate) use amx_sources::{AmxSourceSelection, ParentBootstrapSources};
+pub(crate) use amx_sources::{
+    AmxSourceSelection, ParentBootstrapSources, amx_source_publication_incomplete,
+};
 mod native;
 pub use native::{NativeBootstrap, discover_native_bootstrap};
 mod profile;

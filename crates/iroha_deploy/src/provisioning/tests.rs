@@ -1307,3 +1307,43 @@ fn record_without_paid_namespace_is_valid_only_for_an_existing_owner() {
     record.lease_generation = Some(0);
     assert!(record.validate(ParentOwner::Existing).is_err());
 }
+
+#[test]
+fn retained_parent_work_reports_unfinished_provisioning_and_registration_offline() {
+    let fixture = Fixture::with_lease_remaining(YEAR_MS);
+    let path = fixture.directory.path().join("provisioning");
+    let mut store = fixture.open_as(ParentOwner::Existing).unwrap();
+    let work = || retained_parent_work(&PrivateDirectory::open(&path).unwrap()).unwrap();
+    assert_eq!(
+        work(),
+        Some("parent provisioning is in use by another owner")
+    );
+    let ops = Operations::new(&store, &fixture);
+    *ops.existing.borrow_mut() = active_existing();
+    let source = Source {
+        chain: &fixture.parent,
+        offline: false,
+        reads: Cell::new(0),
+    };
+    drop(store);
+    assert_eq!(
+        work(),
+        Some("parent funding or namespace provisioning has not completed")
+    );
+    store = fixture.open_as(ParentOwner::Existing).unwrap();
+    store
+        .provision_with(
+            &fixture.bootstrap,
+            Instant::now() + Duration::from_secs(30),
+            &source,
+            &ops,
+        )
+        .unwrap();
+    assert_eq!(store.record.lease_generation, Some(7));
+    drop(store);
+    // The lease is recorded, but the parent has not confirmed the registration yet.
+    assert_eq!(
+        work(),
+        Some("the parent has not yet confirmed the registration")
+    );
+}

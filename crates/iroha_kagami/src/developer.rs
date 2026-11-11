@@ -78,6 +78,12 @@ impl StoreArgs {
 #[derive(Subcommand)]
 pub enum LocalnetCommand {
     /// Generate, start, verify, and select a localnet without supplying configuration.
+    ///
+    /// A stopped environment created by other kagami and iroha3d binaries moves to these
+    /// binaries, keeping its identity and ledger, once the new iroha3d accepts its retained
+    /// configuration. A private root (see `kagami dataspace up`) also needs an idle parent
+    /// attachment and every validator's ledger to replay with the new iroha3d; give that
+    /// one-time replay a larger --timeout when it needs one.
     Up(UpArgs),
     /// Observe the live supervisor and its retained environment.
     Status(NamedArgs),
@@ -142,6 +148,15 @@ pub struct ResetArgs {
 #[derive(Debug, Subcommand)]
 pub enum DataspaceCommand {
     /// Create, fund, register, and select four private validators without supplying configuration.
+    ///
+    /// Upgrading an existing context: stop it with `kagami localnet down NAME`, then run this
+    /// command from the new installation. Its kagami and iroha3d are adopted in place; the
+    /// signed genesis, network id, ledger and parent registration stay unchanged, and anchoring
+    /// resumes. Adoption requires an idle parent attachment (registration confirmed, no anchor
+    /// or AMX registration awaiting its outcome), the new iroha3d accepting the retained
+    /// configuration, and every validator's ledger replaying with it (`iroha3d --check-replay`);
+    /// otherwise nothing changes. A replay longer than this budget adopts once through
+    /// `kagami localnet up NAME --timeout <SECONDS>`.
     Up(DataspaceUpArgs),
     /// Register a retained inactive AMX instance; explicitly run localnet down first.
     #[command(
