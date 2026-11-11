@@ -7003,32 +7003,13 @@ fn copy_rans_tables(out_dir: &Path) -> Result<PathBuf> {
             out_dir.display()
         )
     })?;
-    let repo_root = repo_root_path();
-    let src = repo_root.join("codec/rans/tables");
     let dest = out_dir.join("codec/rans/tables");
     custody::ensure_directory(&dest)
         .wrap_err_with(|| format!("failed to create rANS tables directory {}", dest.display()))?;
-    let mut copied_seed = false;
-    if let Ok(entries) = fs::read_dir(&src) {
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let fname = entry.file_name();
-                if fname == "rans_seed0.toml" {
-                    copied_seed = true;
-                }
-                custody::write(
-                    dest.join(fname),
-                    iroha_fs::read_regular(entry.path(), 16 * 1024 * 1024)?.as_slice(),
-                )
-                .wrap_err("copy rANS table file")?;
-            }
-        }
-    }
+    // The only table is compiled in. Never read the build checkout at run time: an installed
+    // bundle must not depend on, or be refused by the custody of, the tree it was built from.
     let seed_path = out_dir.join(LOCALNET_RANS_TABLE_RELATIVE_PATH);
-    if !copied_seed {
-        custody::write(&seed_path, RANS_SEED0_TABLE).wrap_err("write embedded rANS table")?;
-    }
+    custody::write(&seed_path, RANS_SEED0_TABLE).wrap_err("write embedded rANS table")?;
     let canonical_seed_path = fs::canonicalize(&seed_path).wrap_err_with(|| {
         format!(
             "failed to canonicalize generated rANS table {}",
