@@ -280,12 +280,44 @@ impl Execute for EnsureAlias {
                 return Ok(());
             }
             AliasPlanDispositionV1::Create => {
-                crate::alias_setup::validate_alias_intent_authority(
-                    state_transaction.world(),
-                    authority,
-                    &intent,
-                )
-                .map_err(|error| alias_setup_instruction_error(error, state_transaction))?;
+                // A committed private root governs new names in its own namespace; the Global
+                // root and signed genesis keep public owner-or-manager registration.
+                let private_root = if crate::executor::is_initial_genesis_context(state_transaction)
+                {
+                    Ok(None)
+                } else {
+                    crate::executor::root_scope::private_root_alias_creation_authority(
+                        state_transaction.world(),
+                        authority,
+                        &intent,
+                        now_ms,
+                    )
+                };
+                match private_root {
+                    Ok(Some(true)) => {}
+                    Ok(Some(false)) => {
+                        return Err(InstructionExecutionError::InvariantViolation(
+                            "alias.setup.authority_forbidden: a private root namespace requires its owner or exact management authority"
+                                .to_owned()
+                                .into(),
+                        ));
+                    }
+                    Ok(None) => crate::alias_setup::validate_alias_intent_authority(
+                        state_transaction.world(),
+                        authority,
+                        &intent,
+                    )
+                    .map_err(|error| alias_setup_instruction_error(error, state_transaction))?,
+                    Err(error) => {
+                        return Err(state_transaction.attempt_error_to_instruction_error(
+                            error.map_rejection(|fail| {
+                                InstructionExecutionError::InvariantViolation(
+                                    fail.to_string().into(),
+                                )
+                            }),
+                        ));
+                    }
+                }
             }
             AliasPlanDispositionV1::Conflict => {
                 return Err(InstructionExecutionError::InvariantViolation(

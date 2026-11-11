@@ -254,25 +254,35 @@ fn ensure_private_instruction(
         // universal account or aliases do not determine the consent's root.
         return Ok(());
     }
-    let resolve = if bootstrap {
-        crate::queue::private_genesis_instruction_target
+    // Genesis keeps its authenticated bootstrap projection. Committed execution applies the
+    // reviewed private-root ownership rules (own alias leases, unlabeled accounts, roles,
+    // root-scoped grants and the parameter allowlist) before the ordinary native target.
+    let target = if bootstrap {
+        crate::queue::private_genesis_instruction_target(
+            &**instruction,
+            &state.nexus.dataspace_catalog,
+            &state.world,
+            state.block_unix_timestamp_ms(),
+        )
     } else {
-        crate::queue::native_instruction_execution_target
-    };
-    let target = resolve(
-        &**instruction,
-        &state.nexus.dataspace_catalog,
-        &state.world,
-        state.block_unix_timestamp_ms(),
-    )
+        crate::queue::private_root_instruction_execution_target(
+            &**instruction,
+            dataspace,
+            &state.nexus.dataspace_catalog,
+            &state.world,
+            state.block_unix_timestamp_ms(),
+        )
+    }
     .map_err(|error| match error {
         crate::queue::RoutingResolveError::Deferred(reason) => state.defer_execution(reason),
         _ => denied("private instruction has no exact native dataspace target"),
     })?;
-    let parameter = instruction.as_any().is::<SetParameter>();
+    let parameter = instruction.as_any().downcast_ref::<SetParameter>();
+    let local_parameter =
+        parameter.is_some_and(|set| crate::queue::private_root_parameter_is_local(set.inner()));
     if target.dataspace.is_some_and(|target| target != dataspace)
-        || target.global && !parameter
-        || !bootstrap && parameter
+        || target.global && parameter.is_none()
+        || !bootstrap && parameter.is_some() && !local_parameter
     {
         return Err(denied(
             "private root cannot execute foreign or global-control instructions",
@@ -329,8 +339,9 @@ fn ensure_private_instruction(
         return Ok(());
     }
     // TODO: Extend this typed private-root profile only with an explicit scope owner
-    // and execution tests. Opaque Custom/native operations, governance and beacon
-    // controls must not acquire local authority merely because routing returns None.
+    // (`crate::queue::private_root_instruction_execution_target`) and execution tests.
+    // Opaque Custom/native operations, peers, governance and beacon controls must not
+    // acquire local authority merely because routing returns None.
     Err(denied(
         "instruction has no reviewed private-root scope owner",
     ))
@@ -403,6 +414,103 @@ fn is_reviewed_root_local_instruction(instruction: &InstructionBox) -> bool {
 
 fn denied(message: &'static str) -> ValidationFail {
     ValidationFail::NotPermitted(message.into())
+}
+
+/// The signed private data space of committed execution, or `None` on the Global root.
+///
+/// # Errors
+/// Returns the original local decoding refusal; no root authority is inferred from failure.
+pub(crate) fn committed_private_root(
+    world: &impl crate::state::WorldReadOnly,
+) -> Result<
+    Option<iroha_model_base::topology::DataSpaceId>,
+    crate::execution_attempt::ExecutionDeferred,
+> {
+    Ok(match read_routing_root_scope(world)? {
+        Some(SumeragiRootScope::Dataspace { dataspace_id, .. }) => Some(dataspace_id),
+        _ => None,
+    })
+}
+
+fn sns_authority_error(
+    error: crate::sns::SnsError,
+) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    error.into_attempt_error(|error| ValidationFail::NotPermitted(error.to_string()))
+}
+
+/// Whether `authority` is the current namespace owner of a committed private root.
+///
+/// The owner is the active holder of the root's own data space name in the root's World. Signed
+/// genesis seeds that lease without expiry, and it anchors root-wide local control after
+/// genesis: role management, root-scoped capability delegation, the parameter allowlist and
+/// new names in the root namespace. Always `false` on the Global root.
+///
+/// # Errors
+/// Returns the original local read refusal or a malformed name record.
+pub(crate) fn is_private_root_owner(
+    world: &impl crate::state::WorldReadOnly,
+    authority: &iroha_data_model::account::AccountId,
+    now_ms: u64,
+) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    let Some(root) = committed_private_root(world)
+        .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+    else {
+        return Ok(false);
+    };
+    Ok(
+        crate::sns::active_dataspace_owner_by_id(world, world.dataspace_catalog(), root, now_ms)
+            .map_err(sns_authority_error)?
+            .as_ref()
+            == Some(authority),
+    )
+}
+
+/// Authority to create a new alias lease in a committed private root, or `None` on the Global
+/// root, whose public registration rule is unchanged.
+///
+/// A private root governs its own namespace: owning the requested resource is not enough there.
+/// A new domain requires the root's namespace owner or `CanRegisterDomain`. A new account alias
+/// requires the root's namespace owner or exact alias-management authority for that alias (its
+/// domain, the exact alias, or the data space root for a domainless alias). Data space names
+/// belong to the parent registry and are never created locally.
+///
+/// # Errors
+/// Returns the original local read refusal or a malformed name record.
+pub(crate) fn private_root_alias_creation_authority(
+    world: &impl crate::state::WorldReadOnly,
+    authority: &iroha_data_model::account::AccountId,
+    intent: &iroha_data_model::alias_setup::AliasIntentV1,
+    now_ms: u64,
+) -> Result<Option<bool>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    use iroha_data_model::alias_setup::AliasIntentV1;
+    if committed_private_root(world)
+        .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    if matches!(intent, AliasIntentV1::Dataspace(_)) {
+        return Ok(Some(false));
+    }
+    if is_private_root_owner(world, authority, now_ms)? {
+        return Ok(Some(true));
+    }
+    Ok(Some(match intent {
+        AliasIntentV1::Dataspace(_) => false,
+        AliasIntentV1::Domain(_) => super::authority_has_permission(
+            world,
+            authority,
+            &iroha_executor_data_model::permission::domain::CanRegisterDomain.into(),
+        )?,
+        AliasIntentV1::AccountAlias(value) => {
+            crate::alias::authority_can_manage_resolved_account_alias(
+                world,
+                authority,
+                &value.alias,
+            )
+            .map_err(sns_authority_error)?
+        }
+    }))
 }
 
 #[cfg(test)]

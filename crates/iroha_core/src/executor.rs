@@ -9137,7 +9137,8 @@ impl Executor {
                     authority,
                     &can_manage_roles,
                 )?;
-                if !has_manage_roles {
+                if !has_manage_roles && !private_root_owner_authority(state_transaction, authority)?
+                {
                     return Err(ValidationFail::NotPermitted(
                         "Can't register role".to_owned(),
                     ));
@@ -9150,7 +9151,9 @@ impl Executor {
         }
         if extract_unregister_role(instruction).is_some() && !is_genesis {
             let can_manage_roles: Permission = executor_permission::role::CanManageRoles.into();
-            if !authority_has_permission(&state_transaction.world, authority, &can_manage_roles)? {
+            if !authority_has_permission(&state_transaction.world, authority, &can_manage_roles)?
+                && !private_root_owner_authority(state_transaction, authority)?
+            {
                 return Err(ValidationFail::NotPermitted(
                     "Can't unregister role".to_owned(),
                 ));
@@ -10133,6 +10136,16 @@ fn authority_has_direct_permission(
         .account(authority)
         .map_err(|err| ValidationFail::InstructionFailed(InstructionExecutionError::Find(err)))?;
     Ok(world.account_contains_inherent_permission(authority, target))
+}
+/// A committed private root's current namespace owner holds the root's local role and
+/// parameter authority; always `false` on the Global root (see [`root_scope::is_private_root_owner`]).
+fn private_root_owner_authority(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+) -> Result<bool, ValidationFail> {
+    let now_ms = state_transaction.block_unix_timestamp_ms();
+    root_scope::is_private_root_owner(&state_transaction.world, authority, now_ms)
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))
 }
 fn authority_has_role(world: &impl WorldReadOnly, authority: &AccountId, role_id: &RoleId) -> bool {
     world
