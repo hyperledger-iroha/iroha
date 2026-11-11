@@ -342,6 +342,28 @@ fn terminal_operation_error(status: &ManagedAttachmentStatus) -> Option<Error> {
         })
 }
 
+/// Conditions only the operator can resolve on the parent (renewal, ownership, retirement).
+/// They end the foreground wait early but are not terminal: the supervisor keeps retrying and
+/// proceeds once the parent state changes, without any new local choice.
+fn operator_action_error(status: &ManagedAttachmentStatus) -> Option<Error> {
+    status
+        .failure
+        .filter(|failure| {
+            matches!(
+                failure,
+                ManagedAttachmentFailure::NamespaceRenewalRequired
+                    | ManagedAttachmentFailure::NamespaceConflict
+                    | ManagedAttachmentFailure::CatalogNotRetired
+            )
+        })
+        .map(|failure| {
+            Error::Invalid(format!(
+                "parent attachment needs operator action during {}: {failure}; the supervisor keeps retrying, inspect `kagami dataspace status`",
+                status.stage,
+            ))
+        })
+}
+
 // A blocking status observation consumes the same foreground budget. Retain terminal
 // operation failure precedence, then reject an otherwise complete reply received too late.
 fn attachment_complete(status: &ManagedAttachmentStatus, deadline: Instant) -> Result<bool> {
@@ -942,6 +964,9 @@ impl ManagedStore {
                 .ok_or_else(|| Error::Invalid("worker has no bound attachment".into()))?;
             if attachment_complete(&status.attachment, deadline)? {
                 return Ok(status);
+            }
+            if let Some(error) = operator_action_error(&status.attachment) {
+                return Err(error);
             }
             if status.local.phase != ManagedPhase::Ready {
                 return Err(Error::Invalid(

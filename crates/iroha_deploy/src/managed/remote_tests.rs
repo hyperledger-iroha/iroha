@@ -1952,3 +1952,34 @@ fn unprepared_existing_owner_context_needs_its_key_and_corrects_choices_before_p
     assert_eq!(corrected.existing_owner, retained.existing_owner);
     assert!(store.contexts().unwrap().is_empty());
 }
+
+#[test]
+fn operator_action_failures_end_the_foreground_wait_without_becoming_terminal() {
+    let mut status = connecting("fixture".into());
+    status.stage = ManagedAttachmentPhase::Namespace;
+    for failure in [
+        ManagedAttachmentFailure::NamespaceRenewalRequired,
+        ManagedAttachmentFailure::NamespaceConflict,
+        ManagedAttachmentFailure::CatalogNotRetired,
+    ] {
+        status.failure = Some(failure);
+        assert!(!failure.is_terminal_operation());
+        assert!(terminal_operation_error(&status).is_none());
+        let error = operator_action_error(&status).unwrap().to_string();
+        assert!(
+            error.contains("namespace") && error.contains("keeps retrying"),
+            "{error}"
+        );
+        // The worker's retained stage is unchanged and a later success still clears it.
+        record_wallet_status(&mut status, None, true);
+        assert_eq!(status.failure, None);
+    }
+    for failure in [
+        None,
+        Some(ManagedAttachmentFailure::RelayIncomplete),
+        Some(ManagedAttachmentFailure::OperationRejected),
+    ] {
+        status.failure = failure;
+        assert!(operator_action_error(&status).is_none());
+    }
+}
