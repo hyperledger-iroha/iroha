@@ -38,6 +38,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_lease_remaining(600_000)
+    }
+
+    /// A parent whose certified SNS lease for `acme` ends `remaining_ms` from now.
+    fn with_lease_remaining(remaining_ms: u64) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let mut parent = NativeFinalityFixture::start("provisioning-parent");
         let selector = NameSelectorV1::new(DATASPACE_ALIAS_SUFFIX_ID, "acme").unwrap();
@@ -49,9 +54,9 @@ impl Fixture {
             vec![],
             0,
             1,
-            now + 600_000,
-            now + 700_000,
-            now + 800_000,
+            now + remaining_ms,
+            now + remaining_ms + 100_000,
+            now + remaining_ms + 200_000,
             iroha_model_base::metadata::Metadata::default(),
         );
         lease.ownership_generation = 7;
@@ -152,6 +157,10 @@ impl Fixture {
     }
 
     fn open(&self) -> Result<RemoteProvisioning> {
+        self.open_as(ParentOwner::Generated)
+    }
+
+    fn open_as(&self, owner: ParentOwner) -> Result<RemoteProvisioning> {
         RemoteProvisioning::open_trusted(
             &self.directory.path().join("provisioning"),
             &self.bootstrap,
@@ -159,6 +168,7 @@ impl Fixture {
             "acme".into(),
             "admin".into(),
             self.registration.clone(),
+            owner,
         )
     }
 }
@@ -206,6 +216,7 @@ impl FinalitySource for Source<'_> {
 struct Operations {
     binding: Binding,
     calls: RefCell<Vec<&'static str>>,
+    existing: RefCell<iroha_wallet::namespace::ExistingPrivateNamespace>,
     fund_status: Cell<OperationStatus>,
     reserve_status: Cell<OperationStatus>,
     lease_proof: SnsLeaseProofV1,
@@ -218,6 +229,7 @@ impl Operations {
         Self {
             binding: store.record.binding.clone(),
             calls: RefCell::new(vec![]),
+            existing: RefCell::new(iroha_wallet::namespace::ExistingPrivateNamespace::Incomplete),
             fund_status: Cell::new(OperationStatus::Applied),
             reserve_status: Cell::new(OperationStatus::Pending),
             lease_proof: fixture.lease_proof.clone(),
@@ -333,6 +345,20 @@ impl ProvisioningOperations for Operations {
         }
         Ok(self.reserve_status.get())
     }
+    fn existing_namespace(
+        &self,
+        config: &Config,
+        alias: &str,
+        account_alias: &str,
+        deadline: Instant,
+    ) -> Result<iroha_wallet::namespace::ExistingPrivateNamespace> {
+        assert!(deadline > Instant::now());
+        assert!(config.api_token.is_none());
+        assert_eq!(alias, self.binding.alias);
+        assert_eq!(account_alias, self.binding.account_alias);
+        self.record_call("existing");
+        Ok(self.existing.borrow().clone())
+    }
     fn lease(&self, config: &Config, read: &LeaseRead<'_>) -> Result<VerifiedSnsLeaseV1> {
         self.record_call("lease");
         assert!(read.deadline > Instant::now());
@@ -376,15 +402,34 @@ fn genuine_private_genesis_owner_is_imported_into_only_its_bound_parent_wallet()
     .unwrap();
     let path = fixture.directory.path().join("provisioning");
     assert!(
-        RemoteProvisioning::load_parent_config(&path, &fixture.bootstrap, &prepared, "admin")
-            .is_err()
+        RemoteProvisioning::load_parent_config(
+            &path,
+            &fixture.bootstrap,
+            &prepared,
+            "admin",
+            ParentOwner::Generated
+        )
+        .is_err()
     );
     assert!(!path.exists());
-    let service = RemoteProvisioning::open(&path, &fixture.bootstrap, &prepared, "admin").unwrap();
+    let service = RemoteProvisioning::open(
+        &path,
+        &fixture.bootstrap,
+        &prepared,
+        "admin",
+        ParentOwner::Generated,
+    )
+    .unwrap();
     let child = prepared.context.load_client_config().unwrap();
     let parent =
-        RemoteProvisioning::load_parent_config(&path, &fixture.bootstrap, &prepared, "admin")
-            .unwrap();
+        RemoteProvisioning::load_parent_config(
+            &path,
+            &fixture.bootstrap,
+            &prepared,
+            "admin",
+            ParentOwner::Generated,
+        )
+        .unwrap();
     assert_eq!(
         child.http_transport_policy,
         iroha::config::HttpTransportPolicy::DirectLoopback
@@ -425,15 +470,27 @@ fn genuine_private_genesis_owner_is_imported_into_only_its_bound_parent_wallet()
     let mut substituted = prepared.clone();
     substituted.context.dataspace_alias = "foreign".into();
     assert!(
-        RemoteProvisioning::load_parent_config(&path, &fixture.bootstrap, &substituted, "admin")
-            .is_err()
+        RemoteProvisioning::load_parent_config(
+            &path,
+            &fixture.bootstrap,
+            &substituted,
+            "admin",
+            ParentOwner::Generated
+        )
+        .is_err()
     );
     drop(service);
     assert_eq!(
-        RemoteProvisioning::open(&path, &fixture.bootstrap, &prepared, "admin")
-            .unwrap()
-            .parent
-            .key_pair,
+        RemoteProvisioning::open(
+            &path,
+            &fixture.bootstrap,
+            &prepared,
+            "admin",
+            ParentOwner::Generated
+        )
+        .unwrap()
+        .parent
+        .key_pair,
         parent.key_pair
     );
 }
@@ -478,6 +535,7 @@ fn exact_owner_import_and_exclusive_custody_survive_reopen_but_not_child_replace
             "acme",
             "admin",
             &fixture.registration,
+            ParentOwner::Generated,
         )
     };
     let parent = read_parent(&fixture.child).unwrap();
@@ -525,7 +583,8 @@ fn exact_owner_import_and_exclusive_custody_survive_reopen_but_not_child_replace
             changed,
             "acme".into(),
             "admin".into(),
-            fixture.registration.clone()
+            fixture.registration.clone(),
+            ParentOwner::Generated,
         )
         .is_err()
     );
@@ -636,6 +695,7 @@ fn retained_owner_alias_cannot_change_on_reopen_or_parent_wallet_read() {
             "acme",
             "treasury",
             &fixture.registration,
+            ParentOwner::Generated,
         )
         .is_err()
     );
@@ -648,6 +708,7 @@ fn retained_owner_alias_cannot_change_on_reopen_or_parent_wallet_read() {
             "acme".into(),
             "treasury".into(),
             fixture.registration.clone(),
+            ParentOwner::Generated,
         )
         .is_err()
     );
@@ -659,7 +720,7 @@ fn retained_owner_alias_cannot_change_on_reopen_or_parent_wallet_read() {
     assert_eq!(reopened.record.binding.account_alias, "admin");
     let mut missing = reopened.record.clone();
     missing.binding.account_alias.clear();
-    assert!(record_bytes(&missing).is_err());
+    assert!(record_bytes(&missing, ParentOwner::Generated).is_err());
 }
 
 #[test]
@@ -775,7 +836,7 @@ fn namespace_allowance_and_authenticated_lease_bind_exact_identity_and_rent() {
     }
     let mut record = store.record.clone();
     record.namespace = Some(original);
-    assert!(record.validate().is_err());
+    assert!(record.validate(ParentOwner::Generated).is_err());
     let mut config = store.parent.clone();
     config.api_token = fixture.child.api_token.clone();
     assert!(binding.validate_config(&config).is_err());
@@ -1066,4 +1127,184 @@ fn administrative_amx_provisioning_requires_original_attachment_without_signing(
             .join("amx-registration")
             .exists()
     );
+}
+
+const YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+fn active_existing() -> iroha_wallet::namespace::ExistingPrivateNamespace {
+    iroha_wallet::namespace::ExistingPrivateNamespace::Active {
+        dataspace_expires_at_ms: u64::MAX,
+        account_alias_expires_at_ms: u64::MAX,
+        catalog: iroha_wallet::namespace::CatalogAdmission::Independent,
+    }
+}
+
+#[test]
+fn existing_owner_reuses_active_leases_without_faucet_or_paid_namespace() {
+    let fixture = Fixture::with_lease_remaining(YEAR_MS);
+    let mut store = fixture.open_as(ParentOwner::Existing).unwrap();
+    let ops = Operations::new(&store, &fixture);
+    *ops.existing.borrow_mut() = active_existing();
+    let source = Source {
+        chain: &fixture.parent,
+        offline: false,
+        reads: Cell::new(0),
+    };
+    let progress = store
+        .provision_with(
+            &fixture.bootstrap,
+            Instant::now() + Duration::from_secs(30),
+            &source,
+            &ops,
+        )
+        .unwrap();
+    assert_eq!(*ops.calls.borrow(), vec!["existing", "lease"]);
+    assert_eq!(progress.stage, ProvisioningStage::Registering);
+    assert_eq!(progress.wallet_status, None);
+    assert!(store.record.faucet_observed);
+    assert!(store.record.namespace.is_none());
+    assert_eq!(store.record.lease_generation, Some(7));
+    let operations = store.directory.path().join("operations");
+    assert!(!operations.join("faucet").exists());
+    assert!(!operations.join("namespace").exists());
+    // The owner's existing key is the sole parent wallet owner; nothing else was imported.
+    assert_eq!(store.parent.account, fixture.child.account);
+    assert_eq!(store.parent.key_pair, fixture.child.key_pair);
+    drop(store);
+    // Reuse without a paid request is valid only for the existing-owner provenance.
+    assert!(fixture.open().is_err());
+    let reopened = fixture.open_as(ParentOwner::Existing).unwrap();
+    assert_eq!(reopened.progress().stage, ProvisioningStage::Registering);
+}
+
+#[test]
+fn existing_owner_renewal_conflict_and_unretired_catalog_stop_before_any_paid_step() {
+    use iroha_wallet::namespace::{ExistingNamespaceConflict, ExistingPrivateNamespace};
+    let cases = [
+        (
+            ExistingPrivateNamespace::RenewalDue {
+                resource: "dataspace",
+                expires_at_ms: 1,
+            },
+            "renewal",
+        ),
+        (
+            ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::Owner),
+            "conflict",
+        ),
+        (
+            ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::Inactive),
+            "conflict",
+        ),
+        (
+            ExistingPrivateNamespace::Conflict(ExistingNamespaceConflict::PhysicalCatalog),
+            "catalog",
+        ),
+    ];
+    for (state, expected) in cases {
+        let fixture = Fixture::with_lease_remaining(YEAR_MS);
+        let mut store = fixture.open_as(ParentOwner::Existing).unwrap();
+        let ops = Operations::new(&store, &fixture);
+        *ops.existing.borrow_mut() = state;
+        let source = Source {
+            chain: &fixture.parent,
+            offline: false,
+            reads: Cell::new(0),
+        };
+        let error = store
+            .provision_with(
+                &fixture.bootstrap,
+                Instant::now() + Duration::from_secs(30),
+                &source,
+                &ops,
+            )
+            .unwrap_err();
+        assert!(
+            match expected {
+                "renewal" => matches!(error, ProvisioningError::NamespaceRenewalRequired),
+                "conflict" => matches!(error, ProvisioningError::NamespaceConflict),
+                _ => matches!(error, ProvisioningError::CatalogNotRetired),
+            },
+            "{error}"
+        );
+        assert_eq!(*ops.calls.borrow(), vec!["existing"]);
+        assert!(store.record.namespace.is_none());
+        assert_eq!(store.record.lease_generation, None);
+        assert_eq!(store.progress().stage, ProvisioningStage::Namespace);
+        assert!(!store.directory.path().join("operations/namespace").exists());
+    }
+    // A preflight cannot replace the verified lease's own renewal margin.
+    let fixture = Fixture::new();
+    let mut store = fixture.open_as(ParentOwner::Existing).unwrap();
+    let ops = Operations::new(&store, &fixture);
+    *ops.existing.borrow_mut() = active_existing();
+    let source = Source {
+        chain: &fixture.parent,
+        offline: false,
+        reads: Cell::new(0),
+    };
+    assert!(matches!(
+        store.provision_with(
+            &fixture.bootstrap,
+            Instant::now() + Duration::from_secs(30),
+            &source,
+            &ops,
+        ),
+        Err(ProvisioningError::NamespaceRenewalRequired)
+    ));
+    assert_eq!(*ops.calls.borrow(), vec!["existing", "lease"]);
+    assert_eq!(store.record.lease_generation, None);
+}
+
+#[test]
+fn existing_owner_missing_alias_uses_the_ordinary_request_but_never_the_faucet() {
+    let fixture = Fixture::with_lease_remaining(YEAR_MS);
+    let mut store = fixture.open_as(ParentOwner::Existing).unwrap();
+    let ops = Operations::new(&store, &fixture);
+    ops.reserve_status.set(OperationStatus::Applied);
+    let source = Source {
+        chain: &fixture.parent,
+        offline: false,
+        reads: Cell::new(0),
+    };
+    let progress = store
+        .provision_with(
+            &fixture.bootstrap,
+            Instant::now() + Duration::from_secs(30),
+            &source,
+            &ops,
+        )
+        .unwrap();
+    assert_eq!(
+        *ops.calls.borrow(),
+        vec!["existing", "quote", "reserve", "lease"]
+    );
+    assert_eq!(progress.wallet_status, Some(OperationStatus::Applied));
+    assert_eq!(progress.stage, ProvisioningStage::Registering);
+    assert!(store.record.namespace.is_some());
+    assert_eq!(store.record.lease_generation, Some(7));
+    // A retained request is reconciled as such on the next turn, never re-inspected.
+    drop(store);
+    let fixture_store = fixture.open_as(ParentOwner::Existing).unwrap();
+    assert!(fixture_store.record.namespace.is_some());
+}
+
+#[test]
+fn record_without_paid_namespace_is_valid_only_for_an_existing_owner() {
+    let fixture = Fixture::new();
+    let store = fixture.open().unwrap();
+    let mut record = store.record.clone();
+    record.faucet_observed = true;
+    record.lease_generation = Some(7);
+    record.validate(ParentOwner::Existing).unwrap();
+    assert!(record.validate(ParentOwner::Generated).is_err());
+    assert!(record_bytes(&record, ParentOwner::Generated).is_err());
+    assert!(record_bytes(&record, ParentOwner::Existing).is_ok());
+    record.faucet_observed = false;
+    for owner in [ParentOwner::Existing, ParentOwner::Generated] {
+        assert!(record.validate(owner).is_err());
+    }
+    record.faucet_observed = true;
+    record.lease_generation = Some(0);
+    assert!(record.validate(ParentOwner::Existing).is_err());
 }

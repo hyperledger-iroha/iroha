@@ -218,7 +218,9 @@ impl Binding {
 }
 
 impl Record {
-    pub(super) fn validate(&self) -> Result<()> {
+    /// Validate retained progress for its owner provenance. Only an existing owner can record an
+    /// authenticated lease generation without a paid namespace request: it reused active leases.
+    pub(super) fn validate(&self, owner: ParentOwner) -> Result<()> {
         self.binding.owner_alias()?;
         self.binding
             .registration
@@ -229,7 +231,10 @@ impl Record {
         }
         if self.lease_generation == Some(0)
             || (self.namespace.is_some() && !self.faucet_observed)
-            || (self.lease_generation.is_some() && self.namespace.is_none())
+            || (self.lease_generation.is_some() && !self.faucet_observed)
+            || (self.lease_generation.is_some()
+                && self.namespace.is_none()
+                && owner != ParentOwner::Existing)
         {
             return Err(ProvisioningError::Invalid(
                 "inconsistent retained provisioning progress",

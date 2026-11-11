@@ -66,6 +66,150 @@ impl PrivateRootSpec {
     }
 }
 
+/// Creation-time choices for a new private child. Empty options keep every default.
+///
+/// They apply only when a generation is first prepared; a retained generation is reopened from
+/// its signed artifacts and never re-derived from these values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivateChildOptions {
+    /// Existing parent SNS owner reused as child genesis signer, ledger owner and administrator.
+    /// `None` generates a fresh owner key.
+    pub owner: Option<iroha_crypto::KeyPair>,
+    /// Child chain identifier; `None` keeps [`DEFAULT_CHAIN_ID`].
+    pub chain_id: Option<String>,
+    /// Child I105 account-address discriminant; `None` keeps the node default (753).
+    pub account_chain_discriminant: Option<u16>,
+    /// Numeric IPv4 loopback Torii listener of validator 0; validators 1..=3 use the next three
+    /// ports on the same address. `None` keeps operating-system-assigned `127.0.0.1` ports.
+    pub torii_listen: Option<std::net::SocketAddrV4>,
+}
+
+impl PrivateChildOptions {
+    /// Validate creation options without touching custody or the network.
+    ///
+    /// # Errors
+    /// Rejects a malformed or public chain label, a discriminant conflicting with a fixed public
+    /// chain, a non-loopback or unrepresentable Torii listener, and an owner key algorithm that
+    /// the child's signed crypto policy does not admit for accounts.
+    pub fn validate(&self) -> crate::managed::Result<()> {
+        let invalid = |message: String| Error::Invalid(message);
+        let chain = resolve_network_chain_id(self.chain_id.as_deref())
+            .map_err(|error| invalid(format!("invalid child chain id: {error}")))?;
+        crate::sora_network::resolve_localnet_chain_discriminant(
+            &chain,
+            self.account_chain_discriminant,
+        )
+        .map_err(|error| invalid(format!("invalid child address prefix: {error}")))?;
+        if let Some(listen) = self.torii_listen
+            && (!listen.ip().is_loopback() || listen.port() == 0 || listen.port() > u16::MAX - 3)
+        {
+            return Err(Error::Invalid(
+                "child Torii listener must be a numeric IPv4 loopback address with four free consecutive ports; expose it through a same-host reverse proxy".into(),
+            ));
+        }
+        if let Some(owner) = &self.owner
+            && !matches!(
+                owner.public_key().algorithm(),
+                iroha_crypto::Algorithm::Ed25519 | iroha_crypto::Algorithm::Secp256k1
+            )
+        {
+            return Err(Error::Invalid(
+                "existing owner key must be an Ed25519 or secp256k1 account key".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether every option keeps its default.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Effective child chain label.
+    #[must_use]
+    pub fn effective_chain_id(&self) -> &str {
+        self.chain_id.as_deref().unwrap_or(DEFAULT_CHAIN_ID)
+    }
+
+    /// Effective child I105 discriminant.
+    #[must_use]
+    pub fn effective_account_chain_discriminant(&self) -> u16 {
+        self.account_chain_discriminant
+            .unwrap_or_else(iroha_config::parameters::defaults::common::chain_discriminant)
+    }
+
+    /// Refuse a retained generation that differs from any explicitly requested option.
+    ///
+    /// # Errors
+    /// Unreadable retained client custody or a different chain, prefix, owner or listener.
+    pub fn verify_retained(&self, prepared: &PreparedLocalnet) -> crate::managed::Result<()> {
+        if self.is_default() {
+            return Ok(());
+        }
+        let client = prepared.context.load_client_config()?;
+        let differs = self
+            .chain_id
+            .as_ref()
+            .is_some_and(|chain| *chain != prepared.context.chain_id)
+            || self
+                .account_chain_discriminant
+                .is_some_and(|prefix| prefix != client.account_chain_discriminant)
+            || self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.public_key() != client.key_pair.public_key())
+            || self.torii_listen.is_some_and(|listen| {
+                prepared.context.torii_url != format!("http://{listen}/")
+            });
+        if differs {
+            return Err(Error::Invalid(
+                "retained private child differs from the requested chain, address prefix, owner or Torii listener; these are fixed at creation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Read an existing parent owner's private key from an owner-only file without exposing it.
+///
+/// The file holds one multihash private key literal (as in `iroha` client configuration),
+/// optionally followed by a newline. It must be a regular, single-link file owned by the
+/// current user with mode `0600` or `0400` beneath safe ancestors. Errors never include the
+/// file contents.
+///
+/// # Errors
+/// Unsafe custody, oversized or malformed content, or an inadmissible key algorithm.
+pub fn load_owner_key_file(path: &Path) -> crate::managed::Result<iroha_crypto::KeyPair> {
+    const MAX_KEY_FILE_BYTES: usize = 4096;
+    let bytes = iroha_fs::read_private(path, MAX_KEY_FILE_BYTES).map_err(|error| {
+        Error::Invalid(format!(
+            "existing owner key file must be an owner-only (0600 or 0400) regular file: {}",
+            error.kind()
+        ))
+    })?;
+    let malformed = || {
+        Error::Invalid(
+            "existing owner key file must contain exactly one private key literal".into(),
+        )
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| malformed())?;
+    let literal = text.strip_suffix('\n').unwrap_or(text);
+    let literal = literal.strip_suffix('\r').unwrap_or(literal);
+    if literal.is_empty() || literal.chars().any(char::is_whitespace) {
+        return Err(malformed());
+    }
+    let private_key: ExposedPrivateKey = literal.parse().map_err(|_| malformed())?;
+    let key_pair =
+        iroha_crypto::KeyPair::from_private_key(private_key.0).map_err(|_| malformed())?;
+    PrivateChildOptions {
+        owner: Some(key_pair.clone()),
+        ..PrivateChildOptions::default()
+    }
+    .validate()?;
+    Ok(key_pair)
+}
+
 #[derive(JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 struct RetainedPrivateRoot {
@@ -187,7 +331,14 @@ pub fn prepare_private_root(
     ports: &LocalnetPorts,
     spec: &PrivateRootSpec,
 ) -> crate::managed::Result<PreparedLocalnet> {
-    prepare_private_root_at(name, directory, ports, spec, None)
+    prepare_private_root_at(
+        name,
+        directory,
+        ports,
+        spec,
+        None,
+        &PrivateChildOptions::default(),
+    )
 }
 
 pub fn prepare_private_root_at(
@@ -196,8 +347,9 @@ pub fn prepare_private_root_at(
     ports: &LocalnetPorts,
     spec: &PrivateRootSpec,
     publication_root: Option<&Path>,
+    child: &PrivateChildOptions,
 ) -> crate::managed::Result<PreparedLocalnet> {
-    prepare_private_root_selected(name, directory, ports, spec, publication_root, None)
+    prepare_private_root_selected(name, directory, ports, spec, publication_root, None, child)
 }
 
 pub fn prepare_private_root_with_amx_at(
@@ -207,6 +359,7 @@ pub fn prepare_private_root_with_amx_at(
     spec: &PrivateRootSpec,
     publication_root: Option<&Path>,
     sources: &crate::bootstrap::ParentBootstrapSources,
+    child: &PrivateChildOptions,
 ) -> crate::managed::Result<PreparedLocalnet> {
     prepare_private_root_selected(
         name,
@@ -215,6 +368,7 @@ pub fn prepare_private_root_with_amx_at(
         spec,
         publication_root,
         Some(sources),
+        child,
     )
 }
 
@@ -225,10 +379,12 @@ fn prepare_private_root_selected(
     spec: &PrivateRootSpec,
     publication_root: Option<&Path>,
     amx: Option<&crate::bootstrap::ParentBootstrapSources>,
+    child: &PrivateChildOptions,
 ) -> crate::managed::Result<PreparedLocalnet> {
     spec.validate().map_err(|error| {
         Error::Invalid(format!("private-root SNS identity is invalid: {error}"))
     })?;
+    child.validate()?;
     if directory.exists() {
         let root = iroha_fs::PrivateDirectory::open(directory)?;
         if let Some(bytes) = root.read_optional(PREPARED, 1024 * 1024)? {
@@ -245,6 +401,7 @@ fn prepare_private_root_selected(
                 ));
             }
             verify_retained(root.path(), &retained.prepared, spec)?;
+            child.verify_retained(&retained.prepared)?;
             if let Some(sources) = amx {
                 sources
                     .require_signed_generation(&retained.prepared)
@@ -253,7 +410,14 @@ fn prepare_private_root_selected(
             return Ok(retained.prepared);
         }
     }
-    let mut prepared = prepare_fresh(name, directory, ports, spec, publication_root, amx)
+    if let Some(listen) = child.torii_listen
+        && ports.base_api != listen.port()
+    {
+        return Err(Error::Invalid(
+            "reserved Torii ports differ from the requested child listener".into(),
+        ));
+    }
+    let mut prepared = prepare_fresh(name, directory, ports, spec, publication_root, amx, child)
         .map_err(|error| Error::Invalid(format!("private-root preparation failed: {error:#}")))?;
     verify_retained(&directory.canonicalize()?, &prepared, spec)?;
     if let Some(root) = publication_root {
@@ -436,19 +600,33 @@ fn prepare_fresh(
     spec: &PrivateRootSpec,
     publication_root: Option<&Path>,
     amx: Option<&crate::bootstrap::ParentBootstrapSources>,
+    child: &PrivateChildOptions,
 ) -> Result<PreparedLocalnet> {
     init_instruction_registry();
     // Parent SDK work can carry a different address-rendering scope on this thread. A fresh
-    // local child owns its default node profile and must not inherit the parent's I105 prefix.
-    let _discriminant = ChainDiscriminantGuard::enter(
-        iroha_config::parameters::defaults::common::chain_discriminant(),
-    );
+    // local child owns its selected node profile and must not inherit the parent's I105 prefix;
+    // an explicitly selected prefix (even one equal to the parent's) is applied deliberately.
+    let discriminant = child.effective_account_chain_discriminant();
+    let _discriminant = ChainDiscriminantGuard::enter(discriminant);
     let root = custody::prepare_empty_private_directory(directory)?;
-    let chain = resolve_network_chain_id(None)?;
+    let chain = resolve_network_chain_id(child.chain_id.as_deref())?;
+    let discriminant_override = child.account_chain_discriminant;
     let hosts = CanonicalHost::parse("127.0.0.1", "private-root loopback")?;
+    // Torii may use another numeric loopback address; validator P2P always stays on 127.0.0.1.
+    let torii_host = match child.torii_listen {
+        Some(listen) => CanonicalHost::parse(&listen.ip().to_string(), "private-root Torii")?,
+        None => hosts.clone(),
+    };
     let peers = build_peers(4, None, ports.base_api, ports.base_p2p)?;
-    let owner = localnet_ephemeral_identity(None, b"private-root-owner")?;
+    let owner = match &child.owner {
+        Some(key_pair) => existing_owner_identity(key_pair)?,
+        None => localnet_ephemeral_identity(None, b"private-root-owner")?,
+    };
     let operator = localnet_ephemeral_identity(None, b"private-root-http-operator")?;
+    ensure!(
+        operator.public_key != owner.public_key,
+        "private-root HTTP operator must differ from the ledger owner"
+    );
     let mut token_bytes = Zeroizing::new([0_u8; 32]);
     SysRng
         .try_fill_bytes(token_bytes.as_mut())
@@ -505,7 +683,7 @@ fn prepare_fresh(
         .collect::<Vec<_>>();
     let urls = peers
         .iter()
-        .map(|peer| hosts.torii_url(peer.api_port))
+        .map(|peer| torii_host.torii_url(peer.api_port))
         .collect::<Vec<_>>();
     let bls = peers
         .iter()
@@ -530,7 +708,7 @@ fn prepare_fresh(
             &paths,
             Some(&render_root.join(LOCALNET_RANS_TABLE_RELATIVE_PATH)),
             &chain,
-            None,
+            discriminant_override,
             (&hosts, &hosts),
             RenderPeerFeatures {
                 mcp_enabled: false,
@@ -549,7 +727,12 @@ fn prepare_fresh(
             None,
             LOCALNET_QUEUE_CAPACITY,
         );
-        let configured = private_peer_config(&raw, spec, &api_token)?;
+        let configured = private_peer_config(
+            &raw,
+            spec,
+            &api_token,
+            &torii_host.addr_literal(peers[index].api_port),
+        )?;
         managed_peer_config(&configured, &managed_node_dir(render_root, index))
     };
     let bootstrap = render(
@@ -566,7 +749,7 @@ fn prepare_fresh(
         public_key: &genesis_public,
         private_key: genesis_private,
         config: &config,
-        chain_discriminant: None,
+        chain_discriminant: Some(discriminant),
         json_path: &root.join("genesis.json"),
         signed_path: &signed_path,
         policies: GenesisConsensusPolicies {
@@ -605,9 +788,9 @@ fn prepare_fresh(
     write_client_config(
         &root,
         ports.base_api,
-        &hosts,
+        &torii_host,
         &chain,
-        None,
+        discriminant_override,
         &owner,
         HttpTransportPolicy::DirectLoopback,
         None,
@@ -650,6 +833,19 @@ fn prepare_fresh(
     })
 }
 
+/// Reuse an existing parent owner as the child's ledger owner with the generated identity shape.
+fn existing_owner_identity(key_pair: &iroha_crypto::KeyPair) -> Result<LocalnetClientIdentity> {
+    Ok(LocalnetClientIdentity {
+        account_id: AccountId::new(key_pair.public_key().clone()),
+        public_key: key_pair.public_key().clone(),
+        private_key: Zeroizing::new(
+            ExposedPrivateKey(key_pair.private_key().clone())
+                .try_to_multihash_string()
+                .map_err(|_| eyre!("existing owner private key cannot be encoded"))?,
+        ),
+    })
+}
+
 fn parse_private_peer_config(rendered: &str, path: Option<&Path>) -> Result<actual::Root> {
     let mut config = parse_localnet_peer_config(rendered, path)?;
     // Match the native worker's required `--sora` launch profile before deriving any signed
@@ -666,6 +862,7 @@ fn private_peer_config(
     raw: &str,
     spec: &PrivateRootSpec,
     api_token: &str,
+    torii_address: &str,
 ) -> Result<Zeroizing<String>> {
     use toml::{Table, Value};
     let mut root = crate::secret_toml::Table::new(crate::secret_toml::parse_table(
@@ -720,6 +917,8 @@ fn private_peer_config(
         "api_tokens".into(),
         Value::Array(vec![Value::String(api_token.into())]),
     );
+    // The selected numeric loopback listener; the managed handoff refuses any other address.
+    torii.insert("address".into(), Value::String(torii_address.into()));
     Ok(Zeroizing::new(toml::to_string(&*root)?))
 }
 
@@ -1008,7 +1207,10 @@ mod tests {
     fn private_config_has_one_restricted_lane_and_the_canonical_sns_name_hash() {
         let spec = spec();
         let raw = "[pipeline]\n[nexus]\n";
-        let config = private_peer_config(raw, &spec, "private-fixture-token").unwrap();
+        let torii = CanonicalHost::parse("127.0.0.1", "test Torii")
+            .unwrap()
+            .addr_literal(8080);
+        let config = private_peer_config(raw, &spec, "private-fixture-token", &torii).unwrap();
         let parsed: toml::Table = config.parse().unwrap();
         let nexus = parsed["nexus"].as_table().unwrap();
         let policy = private_fee_policy(&spec, &ALICE_ID).unwrap();
@@ -1043,6 +1245,7 @@ mod tests {
             parsed["torii"]["api_tokens"][0].as_str(),
             Some("private-fixture-token")
         );
+        assert_eq!(parsed["torii"]["address"].as_str(), Some(torii.as_str()));
     }
 
     #[test]

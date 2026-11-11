@@ -1,6 +1,7 @@
 //! Native wallet adapters; public orchestration retains the original intent before dispatch.
 
 use super::*;
+use iroha_wallet::namespace::ExistingPrivateNamespace;
 
 pub(super) struct LeaseRead<'a> {
     pub alias: &'a str,
@@ -33,6 +34,14 @@ pub(super) trait ProvisioningOperations {
         journal: &Path,
     ) -> Result<OperationStatus>;
     fn lease(&self, config: &Config, request: &LeaseRead<'_>) -> Result<VerifiedSnsLeaseV1>;
+    /// Read-only classification of an existing owner's leases; never quotes or signs.
+    fn existing_namespace(
+        &self,
+        config: &Config,
+        alias: &str,
+        account_alias: &str,
+        deadline: Instant,
+    ) -> Result<ExistingPrivateNamespace>;
 }
 
 #[derive(Default)]
@@ -139,6 +148,25 @@ impl ProvisioningOperations for NativeOperations {
             .submit_alias_bounded(journal, request, options)
             .map_err(|_| ProvisioningError::NamespaceRecovery)?
             .status)
+    }
+
+    fn existing_namespace(
+        &self,
+        config: &Config,
+        alias: &str,
+        account_alias: &str,
+        deadline: Instant,
+    ) -> Result<ExistingPrivateNamespace> {
+        self.require_active()?;
+        let observed = iroha_wallet::namespace::inspect_existing_private_namespace(
+            config,
+            alias,
+            account_alias,
+            deadline,
+        )
+        .map_err(|_| ProvisioningError::NamespaceInspection)?;
+        self.require_active()?;
+        Ok(observed)
     }
 
     fn lease(&self, config: &Config, request: &LeaseRead<'_>) -> Result<VerifiedSnsLeaseV1> {

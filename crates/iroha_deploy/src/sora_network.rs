@@ -111,7 +111,9 @@ use zeroize::{Zeroize as _, Zeroizing};
 mod managed_puzzle;
 mod private_root;
 pub(crate) use private_root::private_fee_asset;
-pub use private_root::{PrivateRootSpec, prepare_private_root};
+pub use private_root::{
+    PrivateChildOptions, PrivateRootSpec, load_owner_key_file, prepare_private_root,
+};
 pub(crate) use private_root::{
     prepare_private_root_at, prepare_private_root_with_amx_at,
     verify_retained as verify_private_root,

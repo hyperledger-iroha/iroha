@@ -86,6 +86,11 @@ fn prepare_selected(
             "service-authority profiles require a global managed root".into(),
         ));
     }
+    if matches!(root_kind, RootKind::Global) && !request.private_child.is_default() {
+        return Err(Error::Invalid(
+            "private child options require a private managed root".into(),
+        ));
+    }
     let published_path = directory.path().join(DIRECTORY);
     let stage = fresh_stage(directory)?;
     let prepared = match &root_kind {
@@ -105,6 +110,7 @@ fn prepare_selected(
                 spec,
                 Some(&published_path),
                 sources,
+                &request.private_child,
             )?,
             None => crate::sora_network::prepare_private_root_at(
                 &request.name,
@@ -112,6 +118,7 @@ fn prepare_selected(
                 ports,
                 spec,
                 Some(&published_path),
+                &request.private_child,
             )?,
         },
     };

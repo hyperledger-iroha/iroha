@@ -287,6 +287,9 @@ pub struct LocalnetRequest {
     pub daemon: PathBuf,
     /// Total readiness budget, including generation.
     pub startup_timeout: Duration,
+    /// Creation-only private child choices; must stay empty for a global root. A retained
+    /// generation is never re-derived from them, and explicit values must match it.
+    pub private_child: crate::sora_network::PrivateChildOptions,
     // Discovery retains its original files through startup; callers cannot substitute paths
     // beneath that selection. Manual constructors admit their explicit paths on startup.
     installed_programs: Option<Arc<program::RuntimePrograms>>,
@@ -304,6 +307,7 @@ impl LocalnetRequest {
             launcher,
             daemon,
             startup_timeout: Duration::from_secs(30),
+            private_child: crate::sora_network::PrivateChildOptions::default(),
             installed_programs: None,
         }
     }
