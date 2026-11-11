@@ -1699,4 +1699,239 @@ mod tests {
             b"already-created"
         );
     }
+
+    fn reserve_selected_torii() -> (std::net::SocketAddrV4, LocalnetPorts) {
+        for _ in 0..64 {
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            if port > u16::MAX - 3 {
+                continue;
+            }
+            let listen = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+            if let Ok(ports) = LocalnetPorts::reserve_with_torii(listen) {
+                return (listen, ports);
+            }
+        }
+        panic!("no four consecutive loopback ports are free");
+    }
+
+    #[test]
+    fn existing_owner_chain_prefix_and_listener_shape_the_signed_child() {
+        let _parent_profile = ChainDiscriminantGuard::enter(369);
+        let _guard = crate::managed::native_test_guard();
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("private-root");
+        let (listen, ports) = reserve_selected_torii();
+        let owner =
+            iroha_crypto::KeyPair::from_seed(vec![0x5c; 32], iroha_crypto::Algorithm::Ed25519);
+        let child = PrivateChildOptions {
+            owner: Some(owner.clone()),
+            chain_id: Some("cbsi-private-root-test".into()),
+            account_chain_discriminant: Some(369),
+            torii_listen: Some(listen),
+        };
+        let spec = spec();
+        let prepared =
+            prepare_private_root_at("private", &directory, &ports, &spec, None, &child).unwrap();
+        assert_eq!(prepared.context.chain_id, "cbsi-private-root-test");
+        assert_eq!(prepared.context.torii_url, format!("http://{listen}/"));
+        for (index, peer) in prepared.peers.iter().enumerate() {
+            let port = listen.port() + u16::try_from(index).unwrap();
+            assert_eq!(peer.torii_url, format!("http://127.0.0.1:{port}/"));
+            let bytes = iroha_fs::read_private(&peer.config_path, 1024 * 1024).unwrap();
+            let table: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+            assert_eq!(table["chain"].as_str(), Some("cbsi-private-root-test"));
+            assert_eq!(table["chain_discriminant"].as_integer(), Some(369));
+            let config = parse_private_peer_config(
+                std::str::from_utf8(&bytes).unwrap(),
+                Some(&peer.config_path),
+            )
+            .unwrap();
+            assert_eq!(&config.genesis.public_key, owner.public_key());
+            // The chosen chain label keeps the managed loopback admission profile.
+            managed_puzzle::assert_managed_profile(&table, &config.network.soranet_handshake.pow);
+        }
+        let client = prepared.context.load_client_config().unwrap();
+        assert_eq!(client.key_pair, owner);
+        assert_eq!(client.account_chain_discriminant, 369);
+        assert_eq!(client.chain.to_string(), "cbsi-private-root-test");
+        assert_eq!(
+            prepared.context.account_id,
+            AccountId::new(owner.public_key().clone())
+                .to_i105_for_discriminant(369)
+                .unwrap(),
+            "the existing owner's literal matches its parent rendering under the same prefix"
+        );
+        let manifest = RawGenesisTransaction::from_path(directory.join("genesis.json")).unwrap();
+        assert_eq!(manifest.chain_discriminant(), 369);
+        let registration = prepared.load_private_registration().unwrap();
+        assert_eq!(
+            registration.child_chain_id.to_string(),
+            "cbsi-private-root-test"
+        );
+        assert_eq!(registration.scope, spec.scope());
+        // Reopening keeps the signed generation; only identical explicit choices are admitted.
+        let reopened =
+            prepare_private_root_at("private", &directory, &ports, &spec, None, &child).unwrap();
+        assert_eq!(reopened, prepared);
+        child.verify_retained(&prepared).unwrap();
+        PrivateChildOptions::default()
+            .verify_retained(&prepared)
+            .unwrap();
+        for changed in [
+            PrivateChildOptions {
+                chain_id: Some("cbsi-private-root-other".into()),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                account_chain_discriminant: Some(753),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                owner: Some(iroha_crypto::KeyPair::from_seed(
+                    vec![0x5d; 32],
+                    iroha_crypto::Algorithm::Ed25519,
+                )),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                torii_listen: Some(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    listen.port().wrapping_add(10),
+                )),
+                ..PrivateChildOptions::default()
+            },
+        ] {
+            assert!(changed.verify_retained(&prepared).is_err());
+            assert!(
+                prepare_private_root_at("private", &directory, &ports, &spec, None, &changed)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            iroha_data_model::account::address::chain_discriminant(),
+            369
+        );
+    }
+
+    #[test]
+    fn child_options_refuse_public_chains_foreign_listeners_and_mismatched_reservations() {
+        let valid = PrivateChildOptions {
+            chain_id: Some("cbsi-private-root-test".into()),
+            account_chain_discriminant: Some(369),
+            torii_listen: Some("127.0.0.1:18080".parse().unwrap()),
+            ..PrivateChildOptions::default()
+        };
+        valid.validate().unwrap();
+        assert!(PrivateChildOptions::default().is_default());
+        assert_eq!(
+            PrivateChildOptions::default().effective_chain_id(),
+            DEFAULT_CHAIN_ID
+        );
+        assert_eq!(
+            PrivateChildOptions::default().effective_account_chain_discriminant(),
+            iroha_config::parameters::defaults::common::chain_discriminant()
+        );
+        for invalid in [
+            PrivateChildOptions {
+                chain_id: Some(PUBLIC_NEXUS_CHAIN_ID.into()),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                chain_id: Some(String::new()),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                torii_listen: Some("0.0.0.0:18080".parse().unwrap()),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                torii_listen: Some("192.0.2.1:18080".parse().unwrap()),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                torii_listen: Some("127.0.0.1:65533".parse().unwrap()),
+                ..PrivateChildOptions::default()
+            },
+            PrivateChildOptions {
+                owner: Some(iroha_crypto::KeyPair::from_seed(
+                    vec![3; 32],
+                    iroha_crypto::Algorithm::BlsNormal,
+                )),
+                ..PrivateChildOptions::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+        let _guard = crate::managed::native_test_guard();
+        let parent = tempfile::tempdir().unwrap();
+        let ports = LocalnetPorts::reserve().unwrap();
+        let mismatched = PrivateChildOptions {
+            torii_listen: Some(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                ports.base_api.wrapping_add(4),
+            )),
+            ..PrivateChildOptions::default()
+        };
+        assert!(
+            prepare_private_root_at(
+                "private",
+                &parent.path().join("private-root"),
+                &ports,
+                &spec(),
+                None,
+                &mismatched
+            )
+            .is_err()
+        );
+        assert!(!parent.path().join("private-root").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_key_file_requires_owner_only_custody_and_one_admissible_literal() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.key");
+        let key = iroha_crypto::KeyPair::from_seed(vec![9; 32], iroha_crypto::Algorithm::Ed25519);
+        let literal = ExposedPrivateKey(key.private_key().clone()).to_string();
+        let write = |contents: &str, mode: u32| {
+            if path.exists() {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (contents, mode) in [
+            (format!("{literal}\n"), 0o600),
+            (literal.clone(), 0o400),
+            (format!("{literal}\r\n"), 0o600),
+        ] {
+            write(&contents, mode);
+            assert_eq!(load_owner_key_file(&path).unwrap(), key);
+        }
+        let bls = iroha_crypto::KeyPair::from_seed(vec![9; 32], iroha_crypto::Algorithm::BlsNormal);
+        for (contents, mode) in [
+            (format!("{literal}\n"), 0o644),
+            (format!("{literal}\n"), 0o640),
+            (format!("{literal} {literal}\n"), 0o600),
+            (format!("{literal}\n\n"), 0o600),
+            (String::new(), 0o600),
+            ("not-a-private-key".to_owned(), 0o600),
+            (
+                ExposedPrivateKey(bls.private_key().clone()).to_string(),
+                0o600,
+            ),
+        ] {
+            write(&contents, mode);
+            let error = load_owner_key_file(&path).unwrap_err();
+            assert!(!format!("{error} {error:?}").contains(&literal));
+        }
+        let link = directory.path().join("linked.key");
+        write(&format!("{literal}\n"), 0o600);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(load_owner_key_file(&link).is_err());
+        assert!(load_owner_key_file(&directory.path().join("missing.key")).is_err());
+    }
 }
