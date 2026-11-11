@@ -33,7 +33,7 @@ use iroha_executor_data_model::permission::{
     query::{CanReadAccountData, CanReadRestrictedDataspace},
     role::CanManageRoles,
 };
-use iroha_model_base::{domain::DomainId, metadata::Metadata};
+use iroha_model_base::domain::DomainId;
 use iroha_primitives::numeric::Quantity;
 use iroha_test_samples::BOB_ID;
 use mv::storage::StorageReadOnly as _;
@@ -178,6 +178,16 @@ fn root_state(private: bool) -> (State, DataSpaceId) {
         ..Default::default()
     };
     nexus.configured_dataspace_catalog = nexus.dataspace_catalog.clone();
+    nexus.lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
+        1_u32.try_into().unwrap(),
+        vec![iroha_data_model::nexus::LaneConfig {
+            dataspace_id: ds,
+            alias: ALIAS.into(),
+            ..iroha_data_model::nexus::LaneConfig::default()
+        }],
+    )
+    .unwrap();
+    nexus.configured_lane_catalog = nexus.lane_catalog.clone();
     (
         State::new_with_nexus_for_testing(world, nexus, LiveQueryStore::start_test()),
         ds,
@@ -201,12 +211,29 @@ fn domain_intent(name: &str, owner: AccountId, ds: DataSpaceId) -> AliasIntentV1
 }
 
 fn account_alias_intent(literal: &str, target: AccountId, ds: DataSpaceId) -> AliasIntentV1 {
+    additional_alias_intent(literal, target, ds, AccountAliasRoleV1::Primary)
+}
+
+fn additional_alias_intent(
+    literal: &str,
+    target: AccountId,
+    ds: DataSpaceId,
+    role: AccountAliasRoleV1,
+) -> AliasIntentV1 {
     AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
         alias: ResolvedAccountAliasV1::new(literal.parse().unwrap(), ds),
         target_account: target,
         provision: AccountProvisionV1::Existing,
-        role: AccountAliasRoleV1::Primary,
+        role,
     })
+}
+
+fn creation(
+    world: &impl crate::state::WorldReadOnly,
+    account: &AccountId,
+    intent: &AliasIntentV1,
+) -> Option<bool> {
+    private_root_alias_creation_authority(world, account, intent, 0).unwrap()
 }
 
 fn ensure(intent: AliasIntentV1) -> InstructionBox {
@@ -312,7 +339,12 @@ fn private_namespace_is_created_bound_renewed_and_paid_inside_the_root() {
     let error = run(
         &mut tx,
         &carol(),
-        &ensure(account_alias_intent("me@pob.privapp", carol(), ds)),
+        &ensure(additional_alias_intent(
+            "me@pob.privapp",
+            carol(),
+            ds,
+            AccountAliasRoleV1::Additional,
+        )),
     )
     .unwrap_err();
     assert!(
@@ -524,11 +556,6 @@ fn private_alias_creation_authority_is_the_root_owner_or_exact_namespace_authori
     let (state, ds) = root_state(true);
     let mut block = state.block(header(2));
     let mut tx = block.transaction();
-    let authority = |world: &crate::state::WorldTransaction<'_, '_>,
-                     account: &AccountId,
-                     intent: &AliasIntentV1| {
-        private_root_alias_creation_authority(world, account, intent, 0).unwrap()
-    };
     assert!(is_private_root_owner(&tx.world, &ALICE_ID, 0).unwrap());
     assert!(!is_private_root_owner(&tx.world, &BOB_ID, 0).unwrap());
     let domain = domain_intent("pob", BOB_ID.clone(), ds);
@@ -537,12 +564,12 @@ fn private_alias_creation_authority_is_the_root_owner_or_exact_namespace_authori
         dataspace: ResolvedDataSpaceV1::new(ALIAS.parse().unwrap(), ds),
         owner: ALICE_ID.clone(),
     });
-    assert_eq!(authority(&tx.world, &ALICE_ID, &domain), Some(true));
-    assert_eq!(authority(&tx.world, &ALICE_ID, &alias), Some(true));
-    assert_eq!(authority(&tx.world, &ALICE_ID, &own_name), Some(false));
+    assert_eq!(creation(&tx.world, &ALICE_ID, &domain), Some(true));
+    assert_eq!(creation(&tx.world, &ALICE_ID, &alias), Some(true));
+    assert_eq!(creation(&tx.world, &ALICE_ID, &own_name), Some(false));
     // Owning the requested resource is not enough.
-    assert_eq!(authority(&tx.world, &BOB_ID, &domain), Some(false));
-    assert_eq!(authority(&tx.world, &BOB_ID, &alias), Some(false));
+    assert_eq!(creation(&tx.world, &BOB_ID, &domain), Some(false));
+    assert_eq!(creation(&tx.world, &BOB_ID, &alias), Some(false));
     let mut grant = |permission: Permission| {
         let mut permissions = tx
             .world
@@ -562,11 +589,11 @@ fn private_alias_creation_authority_is_the_root_owner_or_exact_namespace_authori
         }
         .into(),
     );
-    assert_eq!(authority(&tx.world, &BOB_ID, &domain), Some(true));
-    assert_eq!(authority(&tx.world, &BOB_ID, &alias), Some(true));
+    assert_eq!(creation(&tx.world, &BOB_ID, &domain), Some(true));
+    assert_eq!(creation(&tx.world, &BOB_ID, &alias), Some(true));
     // Domain authority does not reach another domain's aliases.
     assert_eq!(
-        authority(
+        creation(
             &tx.world,
             &BOB_ID,
             &account_alias_intent("api@other.privapp", BOB_ID.clone(), ds)

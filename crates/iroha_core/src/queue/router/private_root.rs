@@ -194,6 +194,7 @@ fn permission_ownership<W: WorldReadOnly>(
 
 /// A role is local only when every permission it carries is reviewed and local, so a role can
 /// never wrap an unreviewed or foreign capability.
+#[allow(single_use_lifetimes)]
 fn permissions_ownership<'a, W: WorldReadOnly>(
     permissions: impl IntoIterator<Item = &'a Permission>,
     root: DataSpaceId,

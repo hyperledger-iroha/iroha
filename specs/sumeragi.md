@@ -154,6 +154,17 @@ and wire definitions below describe that candidate, not a claim of release or li
    those original checks remain mandatory. Confined balances use `Dataspace(H)` only;
    a bare asset identifier canonicalizes to H and does not create a Global bucket. Global
    definitions and general restricted homes on a Global root remain refused.
+   After genesis such a root also owns reviewed local control (`iroha_core::queue::router`
+   `private_root`): `EnsureAlias`/`RenewAliasLease` for domains and account aliases resolving
+   to H, unlabeled account registration, roles and role/account grants whose every permission
+   is a reviewed H-scoped token, and `SetParameter` of its own `RootFeePolicy` (publication
+   keeps its currency and sponsor custody immutable). Data space names, foreign namespaces,
+   peers, consensus metadata and every other parameter stay refused. The active owner of H's
+   own data space name in the root's World, seeded without expiry by its signed genesis,
+   manages roles, sets that fee policy and alone delegates `CanManageRoles`,
+   `CanRegisterDomain` and `CanReadRestrictedDataspace(H)`. A new domain needs that owner or
+   `CanRegisterDomain`; a new account alias needs that owner or exact alias-management
+   authority. Leases are charged locally in the root's fee asset and never touch the parent.
 
 Properties (per instance):
 - **Agreement:** no two honest nodes commit different `(block_hash, R)` at the same height.
