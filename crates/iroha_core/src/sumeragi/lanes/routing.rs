@@ -167,7 +167,7 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
                     .as_any()
                     .is::<iroha_data_model::isi::SetParameter>()
             });
-            if target.is_some_and(|target| {
+            if target.as_ref().is_some_and(|target| {
                 !target.global
                     && !changes_parameters
                     && target.dataspace.is_none_or(|target| target == dataspace_id)
