@@ -24,6 +24,16 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+`Client::resolve_account_alias_rekey_authenticated(alias, anchor)` resolves an
+alias only when its current controller is the pinned account or a native rekey
+descendant. Ordinary alias reassignment breaks continuity. The signed request
+and successful response bind the exact canonical `rekey_from_account_id`; a
+server that omits or changes that echo is rejected. This is an authenticated
+read from the configured ledger reader, not an independently verified finality
+proof. The `_with_readers` variant uses explicitly selected readers with one
+finite deadline and retries only unavailable transports; refusals, malformed
+responses and exact absence stop immediately.
+
 `Client::get_explorer_transaction_proof(entrypoint_hash)` reads selective Explorer
 evidence with the configured native account signature. Every response status has a 16 MiB body ceiling. Typed native decoding checks the network,
 selected input/output and header bindings. The returned `ExplorerTransactionProof`

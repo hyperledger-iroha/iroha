@@ -1578,6 +1578,10 @@ pub struct RecordSoranetPrivacyShareDto {
 #[cfg(any(feature = "app_api", test))]
 pub struct AliasResolveRequestDto {
     pub alias: String,
+    /// Require controller continuity from this canonical account through native rekeys.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub rekey_from_account_id: Option<String>,
 }
 (crate::json_macros::JsonDeserialize, norito::derive::NoritoDeserialize, norito::derive::NoritoSerialize)
 #[derive(norito::NoritoSchema)]
@@ -2790,6 +2794,10 @@ pub struct RetailRecipientRouteResponseDto {
 pub struct AliasResolveResponseDto {
     pub alias: String,
     pub account_id: String,
+    /// Exact requested predecessor whose native controller continuity was checked.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub rekey_from_account_id: Option<String>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub index: Option<u64>,
     #[norito(skip_serializing_if = "Option::is_none")]

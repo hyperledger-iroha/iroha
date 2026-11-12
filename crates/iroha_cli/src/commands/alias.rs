@@ -511,19 +511,40 @@ pub struct ResolveArgs {
     /// Alias name to resolve.
     #[arg(long)]
     pub alias: String,
+    /// Require native controller continuity from this canonical account id.
+    #[arg(long)]
+    pub rekey_from_account_id: Option<String>,
     /// Print only validation result (skip future network call).
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
 }
 impl Run for ResolveArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let anchor = self
+            .rekey_from_account_id
+            .as_deref()
+            .map(parse_rekey_account_anchor)
+            .transpose()?;
         alias_resolve_with(
             context,
             &self.alias,
             self.dry_run,
-            Client::resolve_account_alias_authenticated,
+            |client, alias| match anchor.as_ref() {
+                Some(anchor) => client.resolve_account_alias_rekey_authenticated(alias, anchor),
+                None => client.resolve_account_alias_authenticated(alias),
+            },
         )
     }
+}
+fn parse_rekey_account_anchor(value: &str) -> Result<iroha::data_model::account::AccountId> {
+    let parsed = iroha::data_model::account::AccountId::parse_encoded(value)
+        .map_err(|error| eyre!("invalid rekey_from_account_id: {error}"))?;
+    if parsed.to_string() != value {
+        return Err(eyre!(
+            "rekey_from_account_id must use canonical domainless I105"
+        ));
+    }
+    Ok(parsed)
 }
 #[derive(clap::Args, Debug)]
 pub struct ResolveIndexArgs {
@@ -957,6 +978,36 @@ mod tests {
     }
     fn sample_account_id() -> AccountId {
         AccountId::parse_encoded(SAMPLE_ACCOUNT_ID).expect("canonical sample account")
+    }
+    #[test]
+    fn resolve_rekey_anchor_is_explicit_and_canonical() {
+        let wrapper = Wrapper::parse_from([
+            "iroha",
+            "resolve",
+            "--alias",
+            "alice@centralbank",
+            "--rekey-from-account-id",
+            SAMPLE_ACCOUNT_ID,
+            "--dry-run",
+        ]);
+        let Command::Resolve(args) = wrapper.command else {
+            panic!("resolve")
+        };
+        assert_eq!(
+            args.rekey_from_account_id.as_deref(),
+            Some(SAMPLE_ACCOUNT_ID)
+        );
+        let mut ctx = TestContext::new(CliOutputFormat::Json);
+        args.run(&mut ctx)
+            .expect("validated dry run without network");
+        assert_eq!(
+            parse_rekey_account_anchor(SAMPLE_ACCOUNT_ID).unwrap(),
+            sample_account_id()
+        );
+        for value in ["", "not-an-account", " alice@centralbank "] {
+            assert!(parse_rekey_account_anchor(value).is_err());
+        }
+        assert!(parse_rekey_account_anchor(&format!(" {SAMPLE_ACCOUNT_ID}")).is_err());
     }
     #[test]
     fn resolve_helper_prints_result() {

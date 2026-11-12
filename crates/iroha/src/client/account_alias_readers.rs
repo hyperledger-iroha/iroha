@@ -34,6 +34,66 @@ fn unavailable_reader(error: &eyre::Report) -> bool {
 }
 
 impl Client {
+    /// Resolve an alias only within the native controller-rekey lineage of `anchor`.
+    ///
+    /// An ordinary alias reassignment is not controller continuity. The successful
+    /// response must echo the exact canonical anchor; a server that ignores the
+    /// constraint is rejected. Exact typed alias absence returns `None`.
+    ///
+    /// # Errors
+    /// Returns canonical-selector, signing, transport, HTTP or response-binding errors.
+    pub fn resolve_account_alias_rekey_authenticated(
+        &self,
+        alias: &AccountAliasName,
+        anchor: &AccountId,
+    ) -> Result<Option<AccountAliasResolutionV1>> {
+        ensure_typed_account_alias_is_canonical(alias, "alias")?;
+        ensure_typed_account_id_is_canonical(anchor, "rekey_from_account_id")?;
+        let url = join_torii_url(&self.torii_url, "v1/aliases/resolve");
+        let body = norito::json::to_vec(&AccountAliasResolveRequestWireV1 {
+            alias: alias.to_string(),
+            rekey_from_account_id: Some(anchor.to_string()),
+        })?;
+        let request = self
+            .account_signed_request(HttpMethod::POST, url, body)?
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Accept", APPLICATION_JSON)
+            .build()?;
+        let response = self
+            .send_prepared_request(request)
+            .map_err(|error| dispatch::transport_error("account.alias.rekey.resolve", error))?;
+        if response.status() == StatusCode::OK {
+            let wire: AccountAliasResolutionWireV1 = norito::json::from_slice(response.body())
+                .wrap_err("decode anchored account-alias resolution response")?;
+            eyre::ensure!(
+                wire.rekey_from_account_id.as_deref() == Some(anchor.to_string().as_str())
+                    && wire.source.as_deref() == Some("active_sns")
+                    && wire.index.is_none(),
+                "account-alias response omitted or substituted the native rekey anchor"
+            );
+        }
+        decode_account_alias_resolution(&response, alias)
+    }
+
+    /// Resolve pinned native controller continuity across explicitly selected readers.
+    ///
+    /// Uses the finite deadline and strict transport-only retry policy of
+    /// [`Self::resolve_account_alias_authenticated_with_readers`]. Missing or
+    /// substituted anchor echoes stop the lookup without trying another reader.
+    ///
+    /// # Errors
+    /// Returns reader-context, deadline, transport, HTTP or continuity-binding errors.
+    pub fn resolve_account_alias_rekey_authenticated_with_readers(
+        &self,
+        alias: &AccountAliasName,
+        anchor: &AccountId,
+        alternatives: &[&Client],
+    ) -> Result<Option<AccountAliasResolutionV1>> {
+        self.with_available_identity_reader(alternatives, |reader| {
+            reader.resolve_account_alias_rekey_authenticated(alias, anchor)
+        })
+    }
+
     /// Resolve an alias through this reader and explicitly selected alternative readers.
     ///
     /// At most 16 readers, including this reader, may be selected. Every reader
@@ -209,6 +269,73 @@ mod tests {
                 .build()
                 .unwrap()
         })
+    }
+
+    #[test]
+    fn native_rekey_resolution_binds_signed_anchor_and_rejects_ignored_constraints() {
+        for variant in 0..7 {
+            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let captured = snapshots.clone();
+            let answer = Arc::new(Mutex::new(None::<Response<Vec<u8>>>));
+            let shared_answer = answer.clone();
+            let result = with_mock_http(
+                move |request| {
+                    captured.lock().unwrap().push(request);
+                    Ok(shared_answer.lock().unwrap().as_ref().unwrap().clone())
+                },
+                |transport| {
+                    let readers = readers(transport);
+                    let anchor = readers[0].account.clone();
+                    let _profile =
+                        iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                            readers[0].account_chain_discriminant,
+                        );
+                    let mut wire = AccountAliasResolutionWireV1 {
+                        alias: alias().to_string(),
+                        account_id: anchor.to_string(),
+                        rekey_from_account_id: Some(anchor.to_string()),
+                        index: None,
+                        source: Some("active_sns".into()),
+                    };
+                    match variant {
+                        // A server ignoring the new constraint must not turn an alias
+                        // reassignment into treasury authority.
+                        1 => wire.rekey_from_account_id = None,
+                        2 => wire.rekey_from_account_id = Some("substituted".into()),
+                        3 => wire.alias = "other@bank.paynet".into(),
+                        4 => wire.source = Some("alias_service".into()),
+                        5 => wire.index = Some(1),
+                        _ => {}
+                    }
+                    *answer.lock().unwrap() = Some(if variant == 6 {
+                        json_response(StatusCode::NOT_FOUND, &exact_absence())
+                    } else {
+                        json_response(StatusCode::OK, &norito::json::to_json(&wire).unwrap())
+                    });
+                    let result = readers[0].resolve_account_alias_rekey_authenticated_with_readers(
+                        &alias(),
+                        &anchor,
+                        &[&readers[1]],
+                    );
+                    let requests = snapshots.lock().unwrap();
+                    assert_eq!(requests.len(), 1, "binding refusals must not retry");
+                    crate::client::tests::assert_canonical_account_signed_json_request(
+                        &readers[0],
+                        &requests[0],
+                    );
+                    let body: AccountAliasResolveRequestWireV1 =
+                        norito::json::from_slice(&requests[0].body).unwrap();
+                    assert_eq!(body.alias, alias().to_string());
+                    assert_eq!(body.rekey_from_account_id, Some(anchor.to_string()));
+                    result
+                },
+            );
+            match variant {
+                0 => assert!(result.unwrap().is_some()),
+                6 => assert!(result.unwrap().is_none()),
+                _ => assert!(result.is_err()),
+            }
+        }
     }
 
     fn exercise(

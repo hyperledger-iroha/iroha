@@ -522,6 +522,7 @@ async fn alias_resolve_rejects_account_label_without_authoritative_binding() {
             .expect("commit rekey record removal");
     }
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: alias.to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -586,6 +587,7 @@ async fn alias_resolve_rejects_rekey_record_without_authoritative_binding() {
             .expect("commit rekey record");
     }
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: alias.to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");

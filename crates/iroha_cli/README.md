@@ -39,6 +39,14 @@ on each native host to exercise these custody contracts.
 See [Install Iroha 3](https://docs.iroha.tech/get-started/install-iroha.html) for
 the current installation instructions.
 
+## Pinned account aliases
+
+For an alias pinned to a governed account, use
+`iroha -c /path/to/client.toml -o json app alias resolve --alias treasury@bank.paynet --rekey-from-account-id '<canonical-I105>'`.
+The signed read accepts only the unchanged account or a proven native rekey
+descendant. Alias reassignment and a response omitting the requested anchor
+fail closed. `--dry-run` validates inputs without contacting the ledger.
+
 ## Selective transaction evidence
 
 `iroha -c /path/to/client.toml -o json explorer transaction-proof --hash 'hash:UPPERCASE_HEX#CHECKSUM'`

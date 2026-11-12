@@ -2217,6 +2217,7 @@ impl AccountAliasResolutionV1 {
 impl norito::json::JsonSerialize for AccountAliasResolutionV1 {
     fn json_serialize(&self, out: &mut String) {
         let wire = AccountAliasResolutionWireV1 {
+            rekey_from_account_id: None,
             alias: self.alias.to_string(),
             account_id: self.account_id.to_string(),
             index: self.index.map(|index| index.0),
@@ -2476,6 +2477,9 @@ impl norito::json::JsonSerialize for AccountAliasesByAccountV1 {
 #[norito(deny_unknown_fields)]
 struct AccountAliasResolveRequestWireV1 {
     alias: String,
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    rekey_from_account_id: Option<String>,
 }
 #[derive(Clone, Copy, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -2487,6 +2491,9 @@ struct AccountAliasResolveIndexRequestWireV1 {
 struct AccountAliasResolutionWireV1 {
     alias: String,
     account_id: String,
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    rekey_from_account_id: Option<String>,
     #[norito(default)]
     #[norito(skip_serializing_if = "Option::is_none")]
     index: Option<u64>,
@@ -17868,6 +17875,7 @@ impl Client {
         ensure_typed_account_alias_is_canonical(alias, "alias")?;
         let url = join_torii_url(&self.torii_url, "v1/aliases/resolve");
         let body = norito::json::to_vec(&AccountAliasResolveRequestWireV1 {
+            rekey_from_account_id: None,
             alias: alias.to_string(),
         })?;
         let response = self.send_builder(
@@ -17897,6 +17905,7 @@ impl Client {
         ensure_typed_account_alias_is_canonical(alias, "alias")?;
         let url = join_torii_url(&self.torii_url, "v1/aliases/resolve");
         let body = norito::json::to_vec(&AccountAliasResolveRequestWireV1 {
+            rekey_from_account_id: None,
             alias: alias.to_string(),
         })?;
         let request = self
@@ -25733,6 +25742,7 @@ mod tests {
                 .expect("canonical by-account request");
         let response_body = match fixture {
             AliasReadFixture::Alias => norito::json::to_json(&AccountAliasResolutionWireV1 {
+                rekey_from_account_id: None,
                 alias: alias.to_string(),
                 account_id: TEST_WORKER_I105.to_owned(),
                 index: (!authenticated).then_some(7),
@@ -26027,6 +26037,7 @@ mod tests {
         let substituted_alias = json_response(
             StatusCode::OK,
             &norito::json::to_json(&AccountAliasResolutionWireV1 {
+                rekey_from_account_id: None,
                 alias: "other@banka.paynet".to_owned(),
                 account_id: TEST_WORKER_I105.to_owned(),
                 index: None,

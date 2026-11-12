@@ -200,6 +200,16 @@ flag:
 - an authorized missing alias returns `404`.
 
 Optional account-alias reads require the complete typed error envelope.
+`POST /v1/aliases/resolve` accepts optional canonical `rekey_from_account_id`.
+When supplied, the active alias must have native controller continuity from
+that exact account. The core validates the live lease, binding indexes, and
+the consecutive `AccountIdRekey` suffix; alias reassignment, live or repeated
+predecessors, cycles and malformed provenance do not authorize continuity.
+Successful responses echo `rekey_from_account_id` exactly. Clients requesting
+continuity must reject a missing or different echo. Route-local reads and
+routed-response validation enforce the same constraint without changing alias
+read permissions. This read does not publish an independent finality proof.
+
 `POST /v1/aliases/resolve` returns absence only for HTTP `404`, code
 `account_alias_not_found`, and `details.account_alias_not_found.alias` equal
 to the exact canonical requested alias. `POST /v1/aliases/by-account` uses

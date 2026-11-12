@@ -757,6 +757,7 @@ async fn alias_resolve_endpoint_accepts_exact_domain_without_dataspace_permissio
     .expect("HBL alias should parse");
     grant_alias_resolve_permissions(&app, &authority, &alias);
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "payee@hbl.sbp".to_owned(),
     };
     let body = norito::json::to_vec(&request).expect("encode alias resolve request");
@@ -824,6 +825,7 @@ async fn alias_reads_resolve_dynamic_only_dataspace_and_preserve_auth_ordering()
     assert_eq!(indexed.0, "merchant@paynet");
     assert_eq!(indexed.1, authority);
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@paynet".to_owned(),
     };
     let body = norito::json::to_vec(&request).expect("encode dynamic alias request");
@@ -1209,6 +1211,7 @@ async fn retail_recipient_route_is_corridor_scoped_without_granting_general_alia
     );
     assert_eq!(object.get("fi_id").and_then(Value::as_str), Some("hbl.sbp"));
     let generic_body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "payee@hbl.sbp".to_owned(),
     })
     .expect("encode generic alias request");
@@ -2327,6 +2330,7 @@ async fn alias_resolve_rejects_unsigned_request() {
     );
     bind_account_alias_for_test(&app, &authority, "public@universal");
     let public_body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "public@universal".to_owned(),
     })
     .unwrap();
@@ -2350,6 +2354,7 @@ async fn alias_resolve_rejects_unsigned_request() {
     assert_eq!(public_dto.alias, "public@universal");
     assert_eq!(public_dto.account_id, authority.to_string());
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "banking@centralbank.restricted".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -2414,6 +2419,7 @@ async fn public_exact_alias_reads_reject_bad_supplied_signatures() {
     let authority = AccountId::new(authority_keypair.public_key().clone());
     let app = mk_app_state_for_tests_with_world(world_with_account(&authority));
     let resolve_body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "missing@universal".to_owned(),
     })
     .expect("encode resolve request");
@@ -2486,6 +2492,7 @@ async fn public_exact_alias_reads_use_independent_route_rate_limits() {
         .rate_limiter = limits::RateLimiter::new(Some(1), Some(1));
     let connect_info = crate::loopback_connect_info();
     let resolve_body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "banking@universal".to_owned(),
     })
     .expect("encode resolve request");
@@ -2598,6 +2605,7 @@ async fn alias_resolve_returns_not_found_for_unknown_alias() {
     let alias_label =
         AccountAlias::domainless("missing".parse().expect("label"), DataSpaceId::UNIVERSAL);
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: alias_label
             .to_literal(&app.state.nexus_snapshot().dataspace_catalog)
             .expect("alias literal"),
@@ -2713,6 +2721,7 @@ async fn alias_resolve_rejects_signed_request_without_exact_permission() {
         "banking@centralbank.restricted"
     );
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "banking@centralbank.restricted".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -2757,6 +2766,7 @@ async fn alias_resolve_routes_to_matching_dataspace_instead_of_local_default_mis
         DataSpaceId::new(1),
     );
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@secondary".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -2832,6 +2842,7 @@ async fn alias_resolve_allows_signed_exact_permission_for_restricted_target_data
         DataSpaceId::new(10),
     );
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@restricted".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -2919,6 +2930,7 @@ async fn alias_resolve_reads_local_binding_when_dataspace_has_no_lane() {
         DataSpaceId::new(10),
     );
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "banking@paynet".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -2975,6 +2987,7 @@ async fn alias_resolve_returns_route_unavailable_when_authoritative_route_is_off
     );
     grant_alias_resolve_permissions(&app, &authority, &alias_label);
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@foreign-restricted".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
@@ -3017,6 +3030,7 @@ async fn alias_resolve_rejects_empty_alias() {
         ),
     ] {
         let request = routing::AliasResolveRequestDto {
+            rekey_from_account_id: None,
             alias: alias.to_owned(),
         };
         let body = norito::json::to_vec(&request).expect("encode request");
@@ -3048,6 +3062,7 @@ async fn alias_resolve_rejects_noncanonical_exact_literal() {
     let authority = AccountId::new(authority_keypair.public_key().clone());
     let app = mk_app_state_for_tests_with_world(world_with_account(&authority));
     let body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: " banking@universal".to_owned(),
     })
     .expect("encode request");
@@ -3080,6 +3095,7 @@ async fn alias_resolve_rejects_malformed_alias_literal() {
     let authority = AccountId::new(authority_keypair.public_key().clone());
     let app = mk_app_state_for_tests_with_world(world_with_account(&authority));
     let request = routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@missing-dataspace".to_string(),
     };
     let body = norito::json::to_vec(&request).expect("encode request");
