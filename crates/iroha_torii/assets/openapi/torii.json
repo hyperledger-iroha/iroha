@@ -3511,6 +3511,10 @@
           "alias": {
             "description": "Alias string to resolve.",
             "type": "string"
+          },
+          "rekey_from_account_id": {
+            "description": "Optional canonical account id. When present, the alias resolves only if its active account is this account or a native account-id rekey descendant of it; an ordinary alias reassignment reads as not found.",
+            "type": "string"
           }
         },
         "required": [
@@ -3533,6 +3537,10 @@
             "description": "Deterministic alias index if available.",
             "format": "uint64",
             "type": "integer"
+          },
+          "rekey_from_account_id": {
+            "description": "Exact requested rekey anchor, echoed only when the request carried one. Clients that sent an anchor must reject a missing or different echo.",
+            "type": "string"
           },
           "source": {
             "description": "Backend source for the alias mapping.",
@@ -66801,7 +66809,7 @@
     },
     "/v1/aliases/resolve": {
       "post": {
-        "description": "Accepts one exact canonical fully-qualified alias, routes it through the Nexus read proxy using the encoded dataspace, and returns its account binding. Public dataspaces may be read unsigned. A known restricted dataspace requires canonical request signing plus exact Alias or applicable Domain/Dataspace resolve permission. Authorization is checked before alias lookup so restricted existence is not leaked. The route is independently rate limited.",
+        "description": "Accepts one exact canonical fully-qualified alias, routes it through the Nexus read proxy using the encoded dataspace, and returns its account binding. Public dataspaces may be read unsigned. A known restricted dataspace requires canonical request signing plus exact Alias or applicable Domain/Dataspace resolve permission. Authorization is checked before alias lookup so restricted existence is not leaked. The route is independently rate limited. An optional `rekey_from_account_id` pins native controller continuity from that exact account; the response then echoes it.",
         "operationId": "aliasResolve",
         "parameters": [
           {
