@@ -374,6 +374,8 @@ pub(crate) mod network_policy_routes;
 mod output_capacity;
 pub use output_capacity::{
     SorafsRepairRehearsalReport, SorafsRepairWorldChange, TairaActivationRehearsalReport,
+    TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
+    TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
 mod output_publication;
 pub(crate) use output_capacity::{

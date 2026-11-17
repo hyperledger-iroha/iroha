@@ -926,6 +926,13 @@ pub struct StartupArgs {
     /// Exercise an unsigned native sponsor Stage input before and after the discarded activation.
     #[arg(long, value_name = "PUBLIC_STAGE_JSON", requires_all = ["check_replay", "rehearse_taira_activation"], conflicts_with_all = ["rehearse_sorafs_repair", "runtime_addition_review_request", "world_payout_export_request"])]
     pub rehearse_taira_sponsor_stage: Option<PathBuf>,
+    /// After successful `--check-replay`, schedule and activate Taira's two keyed State change
+    /// sets on the temporary State, capture the complete keyed State twice, and discard the
+    /// overlay. Reports each step's outcome or lapse reason, the keyed root, the schema digest,
+    /// both capture times and the peak bytes charged to this node's pools. Uses throwaway keys;
+    /// never reads a validator key for it, signs or publishes a block.
+    #[arg(long, requires = "check_replay", conflicts_with_all = ["rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
+    pub rehearse_taira_keyed_state: bool,
     /// After matched `--check-replay`, inspect SoraFS authority upgrade inputs at the exact
     /// historical cut asserted by this closed JSON request. Inspect only: no draft or signing.
     #[arg(long, value_name = "REQUEST_JSON", requires_all = ["check_replay", "runtime_addition_review_output"], conflicts_with = "rehearse_sorafs_repair")]
@@ -8464,6 +8471,9 @@ fn run_main_with_config_guard(
                 args.startup.rehearse_taira_sponsor_stage.as_deref(),
             );
         }
+        if args.startup.rehearse_taira_keyed_state {
+            return replay_check::run_check_keyed_state_rehearsal(&config);
+        }
         return replay_check::run_check_replay(&config);
     }
     if args.startup.check_config {
@@ -12856,6 +12866,7 @@ mod tests {
                     rehearse_sorafs_repair: None,
                     rehearse_taira_activation: None,
                     rehearse_taira_sponsor_stage: None,
+                    rehearse_taira_keyed_state: false,
                     repair_execution_time_ms: None,
                     runtime_addition_review_request: None,
                     runtime_addition_review_output: None,
@@ -12950,6 +12961,7 @@ mod tests {
                     rehearse_sorafs_repair: None,
                     rehearse_taira_activation: None,
                     rehearse_taira_sponsor_stage: None,
+                    rehearse_taira_keyed_state: false,
                     repair_execution_time_ms: None,
                     runtime_addition_review_request: None,
                     runtime_addition_review_output: None,

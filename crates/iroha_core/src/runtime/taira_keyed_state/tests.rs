@@ -36,6 +36,9 @@ use crate::{
     sumeragi::test_chain::fixture_keys,
 };
 
+#[path = "tests/rehearsal.rs"]
+mod rehearsal;
+
 /// Taira's selection since H12794, as read from its authenticated runtime route.
 const LIVE_TIME_IRONWOOD_SELECTION: &str =
     "fa2c12731914ae7b6de6f7cd8440aa174db2daf8eb2bb3336af2feeffae729d3";

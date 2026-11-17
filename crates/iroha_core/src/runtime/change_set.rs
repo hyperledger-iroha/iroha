@@ -590,6 +590,87 @@ pub fn activate_due(
     Ok(())
 }
 
+/// Why the scheduled change set `id` would lapse at the start of `height`, for an operator's
+/// rehearsal report; `None` when it would activate.
+///
+/// This decides nothing. It repeats the checks of [`activate_due`], in its order and through
+/// the same functions, on the same World, so a rehearsal can name the rule that
+/// [`activate_due`] only logs. [`activate_due`] alone records an outcome.
+pub fn lapse_reason(
+    wtx: &crate::state::WorldTransaction<'_, '_>,
+    id: ChangeSetId,
+    height: u64,
+    now_ms: u64,
+    committee: &[PublicKey],
+) -> Option<String> {
+    let Some(record) = wtx.runtime_change_sets.get(&id) else {
+        return Some("the change set is not recorded".into());
+    };
+    if record.status != ChangeSetStatusV1::Scheduled {
+        return Some("the change set is not scheduled".into());
+    }
+    if record.change_set.effective_height != height {
+        return Some(format!(
+            "its effective height {} is not {height}",
+            record.change_set.effective_height
+        ));
+    }
+    if !record.notice_elapsed(now_ms) {
+        return Some("its notice has not elapsed in committed time".into());
+    }
+    if !committee_supports(committee, &record.attestations, id, height) {
+        return Some("not every committee member attested for this committee".into());
+    }
+    let current = wtx.runtime_selection.get().clone();
+    let published = PublishedDefinitions(&wtx.runtime_definitions);
+    let applied = match record.change_set.apply(&current, &published) {
+        Ok(applied) => applied,
+        Err(error) => return Some(format!("it no longer applies: {error}")),
+    };
+    if let Err(reason) =
+        check_transition_support(&record.change_set, &current, &current, &applied, &published)
+    {
+        return Some(reason.to_string());
+    }
+    let staged = Staged {
+        published: &published,
+        added: &applied.published,
+    };
+    if let Some(reason) = super::migration::blocked(wtx, &record.change_set, &current, &staged) {
+        return Some(reason);
+    }
+    let live = super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms);
+    if let Some(reason) =
+        super::obligations::stranded(&current, &applied.selection, &published, &live)
+    {
+        return Some(reason);
+    }
+    // A fully attested selection this release cannot execute activates; the node then stops.
+    if super::release_catalog()
+        .is_ok_and(|catalog| catalog.unsupported(&applied.selection).is_some())
+    {
+        return None;
+    }
+    if !super::state_row_permission::selected(&current)
+        && super::state_row_permission::selected(&applied.selection)
+        && let Err(reason) = super::state_row_permission::validate_activation_inventory(wtx)
+    {
+        return Some(reason);
+    }
+    if matches!(
+        (
+            super::sorafs_authority_enabled(&current),
+            super::sorafs_authority_enabled(&applied.selection),
+        ),
+        (Ok(false), Ok(true))
+    ) && let Err(reason) =
+        crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(wtx)
+    {
+        return Some(reason);
+    }
+    super::ironwood::validate_cutover(&current, &applied.selection, &staged).err()
+}
+
 #[cfg(test)]
 pub mod test_support;
 #[cfg(test)]

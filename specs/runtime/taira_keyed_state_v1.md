@@ -116,16 +116,29 @@ two captures peak at 335,783,719 charged bytes and take about 3.2 s each with 25
 at about 704 MB with 1 KiB values, and at 1,195,943,719 bytes with 2 KiB values, which the default
 pool refuses. Taira's World averages about 1.17 KB an entry, so the default leaves little margin.
 Raise `pipeline.ivm_execution_max_bytes` to 2 GiB on all four seats in the restart that installs
-this release, and confirm each seat's own peak on a copy of its store before the cutover is
+this release, and confirm each seat's own peak with the rehearsal below before the cutover is
 scheduled. The release does not change the default.
+
+`iroha3d --check-replay --rehearse-taira-keyed-state` takes both steps on a copy of a seat's store
+in a discarded overlay, with throwaway keys, through the certified handler and
+`change_set::activate_due`. For each step it reports whether it activated or the rule that made it
+lapse, and the lane policy's verdict on the schedule and on an attestation before and after the
+certificate is retained. Once the keyed profile is selected it captures the complete State twice,
+the first image retained through the second as in the cutover block, and reports the keyed root,
+the schema digest, a digest of every State-level cell, both capture times, and for each pool the
+captures charge its limit, the bytes held with both images and the peak charged. A capture the
+pool refuses is reported: that cutover block could not execute. Run it on every seat's copy with
+that seat's configuration; seats whose reports differ in the root would not agree on the cutover
+block, and the cell digests name the cell. The rehearsal skips transaction admission and the real
+signatures and roster.
 
 After the cutover the root's State commitments are keyed roots, and World-profile readers need the
 keyed path.
 
 ## Qualification before each step
 
-- All-four native replay of retained histories on the release that will activate.
-- TODO: the copied-State rehearsal of both steps and the four-peer campaign are not in this
-  change; no step is qualified without them.
+- All-four native replay of retained histories on the release that will activate, and the
+  copied-State rehearsal above on each seat's copy, with equal roots.
+- TODO: the four-peer campaign is not in this change; no step is qualified without it.
 - The decoder gate: every block and snapshot consumer decodes the new wire ID, the adoption kernel
   and the keyed selection before the certificate is submitted.

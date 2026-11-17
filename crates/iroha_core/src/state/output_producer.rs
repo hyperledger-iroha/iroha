@@ -472,6 +472,13 @@ pub use repair_rehearsal::{SorafsRepairRehearsalReport, SorafsRepairWorldChange}
 mod taira_activation_rehearsal;
 pub use taira_activation_rehearsal::TairaActivationRehearsalReport;
 
+#[path = "taira_keyed_state_rehearsal.rs"]
+mod taira_keyed_state_rehearsal;
+pub use taira_keyed_state_rehearsal::{
+    TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
+    TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(test)]
 enum NetworkSuccessDisposition {
