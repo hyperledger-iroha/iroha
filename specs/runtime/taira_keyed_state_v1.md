@@ -139,6 +139,17 @@ keyed path.
 
 - All-four native replay of retained histories on the release that will activate, and the
   copied-State rehearsal above on each seat's copy, with equal roots.
-- TODO: the four-peer campaign is not in this change; no step is qualified without it.
+- The four-peer campaign `integration_tests/tests/taira_keyed_state_campaign.rs`, against a daemon
+  that differs from the release only in the deployment identity check, as for Time and Ironwood.
+  Four peers, each with the 2 GiB pool, take the real repair and the certified activation. A
+  stopped seat's store rehearses both steps, and the certified steps must select what the rehearsal
+  selected. Both keyed State steps then go through the signing tool and the validators' own
+  attestations, with one peer restarted across the cutover. The committed parameters stay what
+  they were, and neither `pipeline_validity_policy_v1` nor `zk_validity_policy_v1` is written. A
+  core test covers the seat whose pool cannot hold the captures: it defers the cutover block and
+  commits the same proposal once the pool is raised. The stopped store then restores a keyed
+  snapshot below its tip and reproduces the certified blocks above it with `--check-replay`, with
+  this release and, when `TAIRA_KEYED_STATE_CAMPAIGN_SUCCESSOR_IROHAD` names it, with the release
+  that follows.
 - The decoder gate: every block and snapshot consumer decodes the new wire ID, the adoption kernel
   and the keyed selection before the certificate is submitted.
