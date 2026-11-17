@@ -14495,6 +14495,10 @@ pub struct StateTransaction<'block, 'state> {
     /// Exact signed activation plan admitted by the owner-authorized Taira boundary.
     /// Ephemeral transaction custody; never serialized or inherited by contract callbacks.
     pub(crate) taira_activation_entrypoint: Option<[u8; 32]>,
+    /// Step and exact signed plan admitted by the owner-authorized Taira keyed State boundary.
+    /// Ephemeral transaction custody; never serialized or inherited by contract callbacks.
+    pub(crate) taira_keyed_state_entrypoint:
+        Option<(crate::runtime::keyed_state::KeyedStateStep, [u8; 32])>,
     /// Whether the instruction being executed is a committed terminal effect of a registered
     /// obligation (`specs/live_runtime_upgrades.md` §7.2): while it is set, the instruction and
     /// what it invokes complete that obligation, so admission closure and completion-only do
@@ -39818,6 +39822,7 @@ impl<'state> StateBlock<'state> {
             native_execution_tip: *fields.native_execution_tip.get(),
             sorafs_repair_entrypoint: None,
             taira_activation_entrypoint: None,
+            taira_keyed_state_entrypoint: None,
             completing_obligation: false,
             committed_fragments: &mut fields.committed_fragments,
             touched_lanes: &mut fields.touched_lanes,
@@ -43938,6 +43943,7 @@ impl StateTransaction<'_, '_> {
             native_execution_tip: _,
             sorafs_repair_entrypoint: _,
             taira_activation_entrypoint: _,
+            taira_keyed_state_entrypoint: _,
             completing_obligation: _,
             committed_fragments,
             touched_lanes,

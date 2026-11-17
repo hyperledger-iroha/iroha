@@ -3377,8 +3377,14 @@ impl StateBlock<'_> {
                 .map_err(|error| {
                     ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
                 })?;
+            crate::runtime::taira_keyed_state::prepare_signed_boundary(state_transaction, signed)
+                .map_err(|error| {
+                ExecutionAttemptError::from(TransactionRejectionReason::Validation(error))
+            })?;
         }
-        if state_transaction.taira_activation_entrypoint.is_none() {
+        if state_transaction.taira_activation_entrypoint.is_none()
+            && state_transaction.taira_keyed_state_entrypoint.is_none()
+        {
             crate::runtime::envelope::admit_envelopes(
                 state_transaction.world.runtime_selection.get(),
                 state_transaction.block_height(),
@@ -4649,6 +4655,7 @@ fn enforce_lane_policies(
     }
     if runtime_upgrade_present
         && !crate::runtime::taira_activation::attests_certified_change_set(state_transaction, tx)
+        && !crate::runtime::taira_keyed_state::attests_certified_change_set(state_transaction, tx)
     {
         let module_name = manifest_status
             .as_ref()

@@ -193,6 +193,8 @@ pub enum Command {
     RetireValidatorConfig(crate::taira_public_reset::RetireValidatorConfig),
     /// Prepare, sign or assemble the local one-time Time and Ironwood activation certificate.
     TimeIronwood(crate::taira_time_ironwood::TimeIronwood),
+    /// Prepare, sign or assemble the local certificate of one keyed State step.
+    KeyedState(crate::taira_keyed_state::KeyedState),
     /// Prepare, submit, or recover exactly one authorized public-reset child.
     WriteCanary(WriteCanary),
     /// Generate the canonical deploy-mode Inrou canary workspace from `AArch64` guest assets.
@@ -224,6 +226,9 @@ impl Run for Command {
             ),
             Self::TimeIronwood(_) => {
                 eyre::bail!("`taira time-ironwood` must run before client configuration is loaded")
+            }
+            Self::KeyedState(_) => {
+                eyre::bail!("`taira keyed-state` must run before client configuration is loaded")
             }
             Self::WriteCanary(cmd) => cmd.run(context),
             Self::InrouWorkspace(cmd) => cmd.run(context),

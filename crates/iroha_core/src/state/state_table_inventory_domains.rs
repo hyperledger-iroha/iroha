@@ -122,6 +122,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha.runtime.taira_time_ironwood.schedule.v1"],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "Wire identity of the certified Taira keyed State schedule; no selection binds it and it hashes no State content.",
+        literals: &[r"iroha.runtime.taira_keyed_state.schedule.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Content identity of one Taira keyed State plan and the domain of its signatures: both cover that supplied plan, not a State table.",
+        literals: &[
+            r"iroha:runtime:taira-keyed-state:plan:v1\0",
+            r"iroha:runtime:taira-keyed-state:signature:v1\0",
+        ],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Content identity of one Taira activation plan and the domain of its signatures: both cover that supplied plan, not a State table.",
         literals: &[

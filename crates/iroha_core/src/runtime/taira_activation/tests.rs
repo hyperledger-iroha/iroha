@@ -301,8 +301,23 @@ fn sign(plan: TairaActivationPlanV1) -> TairaActivationCertificateV1 {
     TairaActivationCertificateV1 { plan, signatures }
 }
 
+/// A certified chain standing where Taira stands after its certified activation: repaired, then
+/// the Time and Ironwood change set scheduled by its certificate, attested and activated.
+pub(in crate::runtime) fn time_ironwood_chain() -> Fixture {
+    let mut fixture = repaired_chain();
+    let certificate = sign(plan(&fixture));
+    let change = certificate.plan.change_set.clone();
+    schedule(&mut fixture, certificate).expect("scheduled");
+    attest_all(&mut fixture, &change);
+    while fixture.chain.height() < change.effective_height {
+        let time = fixture.next_time_ms();
+        fixture.chain.commit_at(time, Vec::new());
+    }
+    fixture
+}
+
 /// Open the next block's transaction, as far as this fixture needs one.
-fn with_transaction<T>(
+pub(in crate::runtime) fn with_transaction<T>(
     fixture: &mut Fixture,
     body: impl FnOnce(&mut StateTransaction<'_, '_>) -> T,
 ) -> T {
@@ -363,7 +378,7 @@ fn schedule(
     })
 }
 
-fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
+pub(in crate::runtime) fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
     let id = change.id().unwrap();
     let committee: Vec<_> = fixture
         .chain

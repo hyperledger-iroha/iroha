@@ -1,0 +1,967 @@
+//! Each certified keyed State step stays exact, bounded and exclusive to its one predecessor.
+
+use std::collections::BTreeMap;
+
+use iroha_crypto::{Hash, HashOf, Signature};
+use iroha_data_model::{
+    isi::runtime_upgrade::AttestRuntimeSupportV1,
+    runtime::{
+        definition::{DefinitionDescriptorV1, DefinitionId, RootSelectionV1},
+        keyed_state::{adoption_kernel, profile_id},
+        lifecycle::{
+            ChangeSetId, ChangeSetV1, RuntimeNoticeV1, RuntimeRejectionV1, SelectionTransitionV1,
+            SupportAttestationV1, committee_digest,
+        },
+        taira_keyed_state::{
+            TAIRA_KEYED_STATE_SIGNATURE_DOMAIN_V1, TAIRA_KEYED_STATE_VERSION_V1,
+            TairaKeyedStatePlanV1,
+        },
+    },
+};
+
+use super::*;
+use crate::{
+    runtime::{
+        attestation::sign_support,
+        ironwood, keyed_state, lifecycle_activation,
+        taira_activation::{
+            fixture_deployment,
+            tests::{attest_all, time_ironwood_chain, with_transaction},
+        },
+    },
+    smartcontracts::isi::{
+        sorafs_bootstrap::tests::{Fixture, account},
+        sorafs_provider_admission::test_fixture::key,
+    },
+    sumeragi::test_chain::fixture_keys,
+};
+
+/// Taira's selection since H12794, as read from its authenticated runtime route.
+const LIVE_TIME_IRONWOOD_SELECTION: &str =
+    "fa2c12731914ae7b6de6f7cd8440aa174db2daf8eb2bb3336af2feeffae729d3";
+
+fn network() -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x25; 32])))
+}
+
+/// Taira's selection and everything its chain has published.
+fn taira() -> (
+    RootSelectionV1,
+    BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    let (repaired, mut published) = ironwood::taira_repaired_chain(network()).expect("repaired");
+    let applied =
+        ironwood::taira_time_ironwood_change_set(network(), 100, [0x27; 32], &repaired, &published)
+            .expect("exact composition")
+            .apply(&repaired, &published)
+            .expect("change applies");
+    published.extend(applied.published);
+    (applied.selection, published)
+}
+
+fn adoption_kernel_id() -> DefinitionId {
+    let catalog = crate::runtime::release_catalog().expect("catalog");
+    adoption_kernel(&catalog.keyed_storage)
+        .id()
+        .expect("adoption kernel")
+}
+
+#[test]
+fn this_release_reconstructs_the_selection_taira_runs() {
+    let (selection, _) = taira();
+    assert_eq!(
+        hex::encode(selection.id().expect("selection id").0),
+        LIVE_TIME_IRONWOOD_SELECTION,
+    );
+    assert_eq!(
+        ironwood::taira_time_ironwood_selection(network()).expect("selection"),
+        selection,
+        "the selection does not depend on the activation's height or qualification",
+    );
+}
+
+#[test]
+fn the_two_steps_are_the_exact_kernel_adoption_then_the_exact_profile_cutover() {
+    let catalog = crate::runtime::release_catalog().expect("catalog");
+    let (selection, mut published) = taira();
+    assert_ne!(selection.kernel, catalog.baseline.kernel);
+    assert!(
+        catalog
+            .keyed_storage
+            .iter()
+            .all(|id| selection.installed_storage.binary_search(id).is_err()),
+        "Taira installs no State-level owner yet",
+    );
+
+    let (step, adoption) =
+        keyed_state::taira_next_change_set(network(), &selection, &published, 100, [0x61; 32])
+            .expect("kernel adoption");
+    assert_eq!(step, KeyedStateStep::KernelAdoption);
+    assert_eq!(
+        adoption.transitions,
+        [SelectionTransitionV1::SetKernel(adoption_kernel_id())],
+    );
+    assert_eq!(
+        adoption.publish,
+        [adoption_kernel(&catalog.keyed_storage)],
+        "the adoption publishes the catalog's kernel and nothing else",
+    );
+    assert_eq!(adoption.predecessor, selection.id().unwrap());
+    let applied = adoption.apply(&selection, &published).expect("applies");
+    keyed_state::validate_transition(&selection, &applied.selection).expect("supported");
+    let adopted = applied.selection;
+    let mut expected = selection.clone();
+    expected.kernel = adoption_kernel_id();
+    assert_eq!(adopted, expected, "the adoption changes the kernel alone");
+    assert_eq!(catalog.unsupported(&adopted), None);
+    published.extend(applied.published);
+
+    let (step, cutover) =
+        keyed_state::taira_next_change_set(network(), &adopted, &published, 200, [0x62; 32])
+            .expect("profile cutover");
+    assert_eq!(step, KeyedStateStep::ProfileCutover);
+    let permission = crate::runtime::state_row_permission::descriptor()
+        .id()
+        .unwrap();
+    let mut transitions: Vec<_> = catalog
+        .keyed_storage
+        .iter()
+        .copied()
+        .map(SelectionTransitionV1::InstallStorage)
+        .collect();
+    transitions.push(SelectionTransitionV1::SetCommitmentProfile(profile_id()));
+    transitions.push(SelectionTransitionV1::Activate(permission));
+    assert_eq!(cutover.transitions, transitions);
+    assert_eq!(cutover.predecessor, adoption.successor);
+    let applied = cutover.apply(&adopted, &published).expect("applies");
+    keyed_state::validate_transition(&adopted, &applied.selection).expect("supported");
+    let keyed = applied.selection;
+    assert!(keyed_state::selected(&keyed));
+    assert_eq!(keyed.kernel, adopted.kernel);
+    assert_eq!(keyed.services_profile, selection.services_profile);
+    assert_eq!(keyed.bindings, selection.bindings);
+    assert_eq!(catalog.unsupported(&keyed), None);
+    keyed_state::schema_digest(&keyed).expect("this release resolves the keyed schema");
+    published.extend(applied.published);
+    keyed.check_closure(&published).expect("closed successor");
+
+    // The lineage ends here: nothing is drafted from the keyed selection.
+    assert!(
+        keyed_state::taira_next_change_set(network(), &keyed, &published, 300, [0x63; 32]).is_err()
+    );
+    assert!(keyed_state::next_change_set(network(), &keyed, &published, 300, [0x63; 32]).is_err());
+}
+
+#[test]
+fn only_the_two_exact_selections_are_predecessors() {
+    let catalog = crate::runtime::release_catalog().expect("catalog");
+    let (selection, published) = taira();
+    let (repaired, _) = ironwood::taira_repaired_chain(network()).expect("repaired");
+    let extension = catalog.ironwood.as_ref().expect("Ironwood");
+    // Every other selection this release compiles, the repair kernel before the activation
+    // included, is refused by the Taira rule.
+    for other in [
+        &catalog.baseline,
+        &extension.selection,
+        &catalog.lifecycle,
+        &repaired,
+    ] {
+        assert!(
+            keyed_state::taira_next_change_set(network(), other, &published, 100, [0x61; 32])
+                .is_err()
+        );
+    }
+    // The general drafter still refuses a kernel it does not know as an adoption predecessor.
+    assert!(
+        keyed_state::next_change_set(network(), &repaired, &published, 100, [0x61; 32])
+            .expect_err("the repaired selection is not Taira's")
+            .contains("cannot import the keyed State owners"),
+    );
+    // One changed definition is another selection.
+    let mut restricted = selection.clone();
+    restricted
+        .restrictions
+        .push(iroha_data_model::runtime::definition::RestrictionEntryV1 {
+            definition: selection.active[0],
+            restriction: iroha_data_model::runtime::definition::RestrictionV1::AdmissionClosed(2),
+        });
+    assert!(
+        keyed_state::taira_next_change_set(network(), &restricted, &published, 100, [0x61; 32])
+            .is_err()
+    );
+    assert!(
+        keyed_state::next_change_set(network(), &restricted, &published, 100, [0x61; 32]).is_err()
+    );
+    // The baseline route is unchanged.
+    let baseline: BTreeMap<_, _> = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    let first = keyed_state::next_change_set(network(), &catalog.baseline, &baseline, 10, [1; 32])
+        .expect("baseline adoption");
+    assert_eq!(
+        first.transitions,
+        [SelectionTransitionV1::SetKernel(adoption_kernel_id())],
+    );
+}
+
+fn plan(fixture: &Fixture, ahead: u64) -> TairaKeyedStatePlanV1 {
+    let height = fixture.chain.height() + ahead;
+    let view = fixture.chain.state().view();
+    let (_, change_set) = keyed_state::taira_next_change_set(
+        fixture.chain.network_id(),
+        view.world().runtime_selection(),
+        &PublishedDefinitions(view.world().runtime_definitions()),
+        height,
+        [0x42; 32],
+    )
+    .expect("exact step");
+    TairaKeyedStatePlanV1 {
+        version: TAIRA_KEYED_STATE_VERSION_V1,
+        chain_id: view.chain_id.clone(),
+        network_id: fixture.chain.network_id(),
+        operation_id: [0x43; 32],
+        change_set,
+        notice: RuntimeNoticeV1 {
+            blocks: 1,
+            ms: 0,
+            approval_cushion_ms: 0,
+        },
+        committee: crate::state::threshold_key_lifecycle_roster_v1(
+            view.world(),
+            fixture.chain.height() + 1,
+        )
+        .expect("roster")
+        .iter()
+        .map(|peer| peer.public_key().clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("four validators"),
+        expires_at_unix_ms: u64::MAX,
+        authorization_digest: [0x46; 32],
+        release_digest: [0x44; 32],
+        source_closure_digest: [0x45; 32],
+    }
+}
+
+fn sign(plan: TairaKeyedStatePlanV1) -> TairaKeyedStateCertificateV1 {
+    let frame = norito::encode_canonical(&plan).expect("plan frame");
+    let bytes = [TAIRA_KEYED_STATE_SIGNATURE_DOMAIN_V1, frame.as_slice()].concat();
+    let signatures = std::array::from_fn(|index| {
+        let signer = fixture_keys()
+            .into_iter()
+            .find(|key| key.public_key() == &plan.committee[index])
+            .expect("fixture validator");
+        Signature::new(signer.private_key(), &bytes)
+    });
+    TairaKeyedStateCertificateV1 { plan, signatures }
+}
+
+fn validate(
+    fixture: &Fixture,
+    certificate: &TairaKeyedStateCertificateV1,
+) -> Result<(KeyedStateStep, [u8; 32]), ValidationFail> {
+    let view = fixture.chain.state().view();
+    let height = fixture.chain.height() + 1;
+    let committee: Vec<_> = crate::state::threshold_key_lifecycle_roster_v1(view.world(), height)
+        .expect("roster")
+        .iter()
+        .map(|peer| peer.public_key().clone())
+        .collect();
+    validate_fixture_boundary(
+        certificate,
+        view.world(),
+        &view.chain_id,
+        fixture.chain.network_id(),
+        height,
+        1,
+        &committee,
+    )
+}
+
+/// Execute the handler the way the signed boundary does after it validated the certificate.
+fn schedule(
+    fixture: &mut Fixture,
+    certificate: TairaKeyedStateCertificateV1,
+) -> Result<(), InstructionExecutionError> {
+    let admitted = validate(fixture, &certificate).expect("valid boundary");
+    with_transaction(fixture, |tx| {
+        tx.taira_keyed_state_entrypoint = Some(admitted);
+        (ScheduleTairaKeyedStateV1 { certificate }).execute(&account(6), tx)
+    })
+}
+
+fn advance_to(fixture: &mut Fixture, height: u64) {
+    while fixture.chain.height() < height {
+        let time = fixture.next_time_ms();
+        fixture.chain.commit_at(time, Vec::new());
+    }
+}
+
+fn status(fixture: &Fixture, change: &ChangeSetV1) -> ChangeSetStatusV1 {
+    fixture
+        .chain
+        .state()
+        .view()
+        .world()
+        .runtime_change_sets()
+        .get(&change.id().unwrap())
+        .expect("recorded")
+        .status
+}
+
+fn selected(fixture: &Fixture) -> RootSelectionV1 {
+    fixture
+        .chain
+        .state()
+        .view()
+        .world()
+        .runtime_selection()
+        .clone()
+}
+
+/// Schedule the step the chain stands at, attest it with all four validators and reach its height.
+fn take_step(fixture: &mut Fixture) -> TairaKeyedStateCertificateV1 {
+    let certificate = sign(plan(fixture, 5));
+    schedule(fixture, certificate.clone()).expect("scheduled");
+    attest_all(fixture, &certificate.plan.change_set);
+    advance_to(fixture, certificate.plan.change_set.effective_height);
+    certificate
+}
+
+#[test]
+fn the_fixture_stands_where_taira_stands() {
+    let fixture = time_ironwood_chain();
+    assert_eq!(
+        selected(&fixture).id().unwrap().to_string(),
+        LIVE_TIME_IRONWOOD_SELECTION,
+    );
+}
+
+#[test]
+fn the_boundary_refuses_every_changed_context() {
+    let fixture = time_ironwood_chain();
+    let good = plan(&fixture, 5);
+    assert_eq!(
+        validate(&fixture, &sign(good.clone()))
+            .expect("the exact plan is valid")
+            .0,
+        KeyedStateStep::KernelAdoption,
+    );
+    let refused = |plan: TairaKeyedStatePlanV1| {
+        assert!(validate(&fixture, &sign(plan)).is_err());
+    };
+    refused(TairaKeyedStatePlanV1 {
+        chain_id: ChainId::from("another-chain"),
+        ..good.clone()
+    });
+    refused(TairaKeyedStatePlanV1 {
+        network_id: network(),
+        ..good.clone()
+    });
+    refused(TairaKeyedStatePlanV1 {
+        expires_at_unix_ms: 0,
+        ..good.clone()
+    });
+    let mut reordered = good.clone();
+    reordered.committee.swap(0, 1);
+    refused(reordered);
+    let mut late = good.clone();
+    late.notice.blocks = 100;
+    refused(late);
+    let mut smaller = good.clone();
+    smaller.change_set.publish.pop();
+    refused(smaller);
+    // Another predecessor, successor, kernel or an additional transition is another change set.
+    let mut predecessor = good.clone();
+    predecessor.change_set.predecessor.0[0] ^= 1;
+    refused(predecessor);
+    let mut successor = good.clone();
+    successor.change_set.successor.0[0] ^= 1;
+    refused(successor);
+    let mut kernel = good.clone();
+    kernel.change_set.transitions = vec![SelectionTransitionV1::SetKernel(
+        crate::runtime::release_catalog().unwrap().baseline.kernel,
+    )];
+    refused(kernel);
+    let mut wider = good.clone();
+    wider
+        .change_set
+        .transitions
+        .push(SelectionTransitionV1::SetCommitmentProfile(profile_id()));
+    refused(wider);
+    let mut qualified = good.clone();
+    qualified.change_set.qualification = [0x99; 32];
+    assert!(
+        validate(&fixture, &sign(qualified)).is_ok(),
+        "qualification is the plan's own evidence commitment",
+    );
+    // A signature by anyone but the roster seat is no certificate.
+    let mut forged = sign(good);
+    forged.signatures.swap(0, 1);
+    assert!(validate(&fixture, &forged).is_err());
+}
+
+#[test]
+fn the_deployment_check_refuses_every_other_network() {
+    use crate::runtime::sorafs_repair::{TAIRA_CHAIN, TAIRA_NETWORK};
+    let fixture = time_ironwood_chain();
+    let certificate = sign(plan(&fixture, 5));
+    let view = fixture.chain.state().view();
+    let height = fixture.chain.height() + 1;
+    let committee = certificate.plan.committee.to_vec();
+    let synthetic = ChainId::from("a-synthetic-chain");
+    let taira_chain = ChainId::from(TAIRA_CHAIN);
+    let taira_network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+        Hash::prehashed(TAIRA_NETWORK),
+    ));
+    assert_eq!(taira_network.as_bytes(), &TAIRA_NETWORK);
+    // Taira is the pair: its chain label on another genesis, or its genesis under another label,
+    // is another network.
+    for (chain_id, network) in [
+        (&synthetic, fixture.chain.network_id()),
+        (&taira_chain, fixture.chain.network_id()),
+        (&synthetic, taira_network),
+    ] {
+        let error = validate_boundary(
+            &certificate,
+            view.world(),
+            chain_id,
+            network,
+            height,
+            1,
+            &committee,
+        )
+        .expect_err("not Taira");
+        assert!(format!("{error:?}").contains("exact Taira network"));
+    }
+}
+
+#[test]
+fn the_handler_refuses_without_the_certified_boundary() {
+    let mut fixture = time_ironwood_chain();
+    let certificate = sign(plan(&fixture, 5));
+    let other = sign(TairaKeyedStatePlanV1 {
+        operation_id: [0x99; 32],
+        ..certificate.plan.clone()
+    });
+    let admitted = validate(&fixture, &other).expect("another valid plan");
+    for marker in [None, Some(admitted)] {
+        let certificate = certificate.clone();
+        let result = with_transaction(&mut fixture, |tx| {
+            tx.taira_keyed_state_entrypoint = marker;
+            (ScheduleTairaKeyedStateV1 { certificate }).execute(&account(6), tx)
+        });
+        assert!(result.is_err());
+    }
+    let view = fixture.chain.state().view();
+    assert!(
+        view.world()
+            .runtime_change_sets()
+            .iter()
+            .all(|(_, record)| record.change_set != certificate.plan.change_set),
+    );
+    for step in STEPS {
+        assert!(retained_certificate(view.world(), step).unwrap().is_none());
+    }
+}
+
+#[test]
+fn the_two_certified_steps_activate_in_order_and_a_spent_certificate_is_refused() {
+    let mut fixture = time_ironwood_chain();
+    let network = fixture.chain.network_id();
+    let predecessor = selected(&fixture);
+
+    // The kernel adoption: scheduling selects nothing, and the step cannot be scheduled twice.
+    let adoption = sign(plan(&fixture, 5));
+    let adoption_change = adoption.plan.change_set.clone();
+    schedule(&mut fixture, adoption.clone()).expect("scheduled");
+    assert_eq!(selected(&fixture), predecessor);
+    assert_eq!(
+        status(&fixture, &adoption_change),
+        ChangeSetStatusV1::Scheduled
+    );
+    let replayed = validate(&fixture, &adoption).expect_err("a scheduled step");
+    assert!(format!("{replayed:?}").contains("already scheduled"));
+    let competing = validate(&fixture, &sign(plan(&fixture, 9))).expect_err("a scheduled step");
+    assert!(format!("{competing:?}").contains("already scheduled"));
+
+    attest_all(&mut fixture, &adoption_change);
+    advance_to(&mut fixture, adoption_change.effective_height);
+    assert_eq!(
+        status(&fixture, &adoption_change),
+        ChangeSetStatusV1::Activated(adoption_change.effective_height),
+    );
+    let adopted = selected(&fixture);
+    assert_eq!(adopted.id().unwrap(), adoption_change.successor);
+    assert_eq!(adopted.kernel, adoption_kernel_id());
+    assert!(!keyed_state::selected(&adopted));
+    fixture
+        .chain
+        .state()
+        .verify_world_state_accumulator()
+        .expect("the adoption keeps the World commitment");
+
+    // Its spent certificate, with any height, is no longer the step the selection takes.
+    assert!(validate(&fixture, &adoption).is_err());
+    let mut again = adoption.plan.clone();
+    again.change_set.effective_height = fixture.chain.height() + 5;
+    assert!(validate(&fixture, &sign(again)).is_err());
+
+    // The profile cutover, from exactly the adoption's successor.
+    let cutover = sign(plan(&fixture, 5));
+    let cutover_change = cutover.plan.change_set.clone();
+    assert_eq!(cutover_change.predecessor, adoption_change.successor);
+    assert_eq!(
+        validate(&fixture, &cutover).expect("the next step").0,
+        KeyedStateStep::ProfileCutover,
+    );
+    schedule(&mut fixture, cutover.clone()).expect("scheduled");
+    assert_eq!(selected(&fixture), adopted);
+    assert!(validate(&fixture, &cutover).is_err());
+    attest_all(&mut fixture, &cutover_change);
+    advance_to(&mut fixture, cutover_change.effective_height);
+    assert_eq!(
+        status(&fixture, &cutover_change),
+        ChangeSetStatusV1::Activated(cutover_change.effective_height),
+    );
+    let keyed = selected(&fixture);
+    assert_eq!(keyed.id().unwrap(), cutover_change.successor);
+    assert!(keyed_state::selected(&keyed));
+    assert!(crate::runtime::state_row_permission::active(&keyed));
+
+    // Both receipts stay, and the lineage reads back through both steps and the repair.
+    {
+        let view = fixture.chain.state().view();
+        assert_eq!(
+            retained_certificate(view.world(), KeyedStateStep::KernelAdoption)
+                .unwrap()
+                .as_ref(),
+            Some(&adoption),
+        );
+        assert_eq!(
+            retained_certificate(view.world(), KeyedStateStep::ProfileCutover)
+                .unwrap()
+                .as_ref(),
+            Some(&cutover),
+        );
+        let policy =
+            lifecycle_activation::committed_policy(view.world(), network, fixture.chain.height())
+                .expect("complete lineage through both steps");
+        assert!(policy.active);
+        assert_eq!(policy.selection, cutover_change.successor);
+    }
+
+    // The keyed chain keeps executing, and its published State reproduces from a cold capture.
+    let applied = fixture
+        .chain
+        .state()
+        .verify_replayed_state_commitment()
+        .expect("keyed State reproduces");
+    let time = fixture.next_time_ms();
+    fixture.chain.commit_at(time, Vec::new());
+    assert_eq!(
+        fixture
+            .chain
+            .committed(fixture.chain.height())
+            .commitment()
+            .execution
+            .parent_world_state_root,
+        applied,
+    );
+
+    // Nothing follows the cutover: neither spent certificate nor a third change set.
+    for spent in [&adoption, &cutover] {
+        assert!(validate(&fixture, spent).is_err());
+        let mut later = spent.plan.clone();
+        later.change_set.effective_height = fixture.chain.height() + 5;
+        assert!(validate(&fixture, &sign(later)).is_err());
+    }
+    let view = fixture.chain.state().view();
+    assert!(
+        keyed_state::taira_next_change_set(
+            network,
+            view.world().runtime_selection(),
+            &PublishedDefinitions(view.world().runtime_definitions()),
+            fixture.chain.height() + 5,
+            [0x42; 32],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn only_a_lapsed_step_accepts_a_new_certificate() {
+    let mut fixture = time_ironwood_chain();
+    let predecessor = selected(&fixture);
+
+    // Without attestations the adoption's height passes and it lapses, selecting nothing.
+    let first = sign(plan(&fixture, 5));
+    schedule(&mut fixture, first.clone()).expect("scheduled");
+    advance_to(&mut fixture, first.plan.change_set.effective_height);
+    assert_eq!(
+        status(&fixture, &first.plan.change_set),
+        ChangeSetStatusV1::Lapsed(first.plan.change_set.effective_height),
+    );
+    assert_eq!(selected(&fixture), predecessor);
+    assert!(validate(&fixture, &first).is_err(), "its height has passed");
+
+    // A new certificate replaces the step's receipt and activates through the same checks.
+    let second = take_step(&mut fixture);
+    assert_ne!(
+        second.plan.change_set.id().unwrap(),
+        first.plan.change_set.id().unwrap()
+    );
+    assert_eq!(
+        status(&fixture, &second.plan.change_set),
+        ChangeSetStatusV1::Activated(second.plan.change_set.effective_height),
+    );
+    {
+        let view = fixture.chain.state().view();
+        assert_eq!(
+            retained_certificate(view.world(), KeyedStateStep::KernelAdoption)
+                .unwrap()
+                .as_ref(),
+            Some(&second),
+        );
+    }
+    let adopted = selected(&fixture);
+
+    // The cutover lapses the same way and leaves the adoption selected. A direct grant of the
+    // name the cutover activates makes it lapse even when every validator attested.
+    let holder = account(6);
+    let permission: iroha_data_model::permission::Permission =
+        iroha_executor_data_model::permission::query::CanReadStateRow {
+            table: "world.assets".into(),
+            key_hex: "00af".into(),
+        }
+        .into();
+    let time = fixture.next_time_ms();
+    fixture.chain.setup_world_at(time, {
+        let holder = holder.clone();
+        move |tx| {
+            tx.world
+                .account_permissions
+                .insert(holder, std::collections::BTreeSet::from([permission]));
+        }
+    });
+    let blocked = take_step(&mut fixture);
+    assert_eq!(
+        status(&fixture, &blocked.plan.change_set),
+        ChangeSetStatusV1::Lapsed(blocked.plan.change_set.effective_height),
+    );
+    assert_eq!(selected(&fixture), adopted);
+    let time = fixture.next_time_ms();
+    fixture.chain.setup_world_at(time, move |tx| {
+        tx.world.account_permissions.remove(holder);
+    });
+    let cutover = take_step(&mut fixture);
+    assert_eq!(
+        status(&fixture, &cutover.plan.change_set),
+        ChangeSetStatusV1::Activated(cutover.plan.change_set.effective_height),
+    );
+    assert!(keyed_state::selected(&selected(&fixture)));
+    let view = fixture.chain.state().view();
+    assert_eq!(
+        retained_certificate(view.world(), KeyedStateStep::ProfileCutover)
+            .unwrap()
+            .as_ref(),
+        Some(&cutover),
+    );
+    lifecycle_activation::committed_policy(
+        view.world(),
+        fixture.chain.network_id(),
+        fixture.chain.height(),
+    )
+    .expect("lapsed attempts leave no mark on the lineage");
+}
+
+fn schedule_transaction(
+    fixture: &mut Fixture,
+    certificate: TairaKeyedStateCertificateV1,
+) -> (u64, SignedTransaction) {
+    let time = fixture.next_time_ms();
+    let signed = fixture.chain.sign(
+        &key(6),
+        [ScheduleTairaKeyedStateV1 { certificate }.into()],
+        time - 1,
+    );
+    (time, signed)
+}
+
+fn committee(fixture: &Fixture) -> Vec<PublicKey> {
+    fixture
+        .chain
+        .validators()
+        .iter()
+        .map(|(peer, _)| peer.public_key().clone())
+        .collect()
+}
+
+fn attestation_transaction(
+    fixture: &mut Fixture,
+    attestation: iroha_data_model::runtime::lifecycle::SignedSupportAttestationV1,
+    time: u64,
+) -> SignedTransaction {
+    fixture.chain.sign(
+        &key(6),
+        [AttestRuntimeSupportV1 { attestation }.into()],
+        time - 1,
+    )
+}
+
+/// An attestation naming `id`, signed by the first validator.
+fn forged_attestation(
+    fixture: &Fixture,
+    change: &ChangeSetV1,
+    id: ChangeSetId,
+) -> iroha_data_model::runtime::lifecycle::SignedSupportAttestationV1 {
+    let committee = committee(fixture);
+    SupportAttestationV1 {
+        network: change.network,
+        root: change.root,
+        change_set: id,
+        predecessor: change.predecessor,
+        successor: change.successor,
+        committee: committee_digest(&committee).unwrap(),
+        tested_checkpoint: fixture.chain.height(),
+        valid_from: change.effective_height,
+        valid_until: change.effective_height + 1,
+        release: [0x46; 32],
+        validator: committee[0].clone(),
+    }
+    .sign(fixture_keys()[0].private_key())
+    .unwrap()
+}
+
+/// Commit every validator's own attestation of `change` as ordinary transactions.
+fn attest_by_transactions(fixture: &mut Fixture, change: &ChangeSetV1) -> Vec<bool> {
+    let id = change.id().unwrap();
+    let committee = committee(fixture);
+    let height = fixture.chain.height();
+    let time = fixture.next_time_ms();
+    let mut attestations = Vec::new();
+    for validator in fixture_keys() {
+        let signed = {
+            let view = fixture.chain.state().view();
+            sign_support(view.world(), &committee, height, id, &validator, [0x46; 32])
+                .expect("the validator supports the scheduled change set")
+        };
+        attestations.push(attestation_transaction(fixture, signed, time));
+    }
+    fixture.chain.commit_at(time, attestations)
+}
+
+/// The universal root's lane policy refuses runtime-upgrade instructions without a Parliament
+/// module, and no such module is configured here, as on Taira. Only attestations of the two change
+/// sets the retained certificates scheduled are admitted, through ordinary signed transactions.
+#[test]
+fn validators_attest_only_the_two_certified_change_sets_by_ordinary_transactions() {
+    let mut fixture = time_ironwood_chain();
+    let chain_id = fixture.chain.state().view().chain_id.clone();
+    fixture_deployment::allow(&chain_id, fixture.chain.network_id());
+
+    let adoption = sign(plan(&fixture, 6));
+    let adoption_change = adoption.plan.change_set.clone();
+    let adoption_id = adoption_change.id().unwrap();
+
+    // Before a certificate is retained the policy refuses, as every older release does.
+    let time = fixture.next_time_ms();
+    let forged = forged_attestation(&fixture, &adoption_change, adoption_id);
+    let early = attestation_transaction(&mut fixture, forged, time);
+    assert_eq!(fixture.chain.commit_at(time, vec![early]), [false]);
+
+    let (time, signed) = schedule_transaction(&mut fixture, adoption.clone());
+    assert_eq!(fixture.chain.commit_at(time, vec![signed]), [true]);
+
+    // An attestation of any other change set is still refused: a third one, and the cutover
+    // before its own certificate is retained.
+    let (cutover_id, cutover_shape) = {
+        let (taira, mut published) = taira();
+        let first = keyed_state::taira_next_change_set(
+            fixture.chain.network_id(),
+            &taira,
+            &published,
+            adoption_change.effective_height,
+            adoption_change.qualification,
+        )
+        .unwrap()
+        .1;
+        assert_eq!(first, adoption_change);
+        let applied = first.apply(&taira, &published).unwrap();
+        published.extend(applied.published);
+        let second = keyed_state::taira_next_change_set(
+            fixture.chain.network_id(),
+            &applied.selection,
+            &published,
+            adoption_change.effective_height + 6,
+            [0x42; 32],
+        )
+        .unwrap()
+        .1;
+        (second.id().unwrap(), second)
+    };
+    for other in [ChangeSetId([0x77; 32]), cutover_id] {
+        let time = fixture.next_time_ms();
+        let forged = forged_attestation(&fixture, &cutover_shape, other);
+        let unrelated = attestation_transaction(&mut fixture, forged, time);
+        assert_eq!(fixture.chain.commit_at(time, vec![unrelated]), [false]);
+    }
+
+    // All four validators' own attestations commit as ordinary transactions and it activates.
+    assert_eq!(
+        attest_by_transactions(&mut fixture, &adoption_change),
+        [true, true, true, true],
+    );
+    advance_to(&mut fixture, adoption_change.effective_height);
+    assert_eq!(
+        status(&fixture, &adoption_change),
+        ChangeSetStatusV1::Activated(adoption_change.effective_height),
+    );
+
+    // The cutover's attestations are admitted only once its own certificate is retained.
+    let cutover = sign(plan(&fixture, 6));
+    let cutover_change = cutover.plan.change_set.clone();
+    let time = fixture.next_time_ms();
+    let forged = forged_attestation(&fixture, &cutover_change, cutover_change.id().unwrap());
+    let early = attestation_transaction(&mut fixture, forged, time);
+    assert_eq!(fixture.chain.commit_at(time, vec![early]), [false]);
+    let (time, signed) = schedule_transaction(&mut fixture, cutover.clone());
+    assert_eq!(fixture.chain.commit_at(time, vec![signed]), [true]);
+    assert_eq!(
+        attest_by_transactions(&mut fixture, &cutover_change),
+        [true, true, true, true],
+    );
+    advance_to(&mut fixture, cutover_change.effective_height);
+    assert_eq!(
+        status(&fixture, &cutover_change),
+        ChangeSetStatusV1::Activated(cutover_change.effective_height),
+    );
+    assert!(keyed_state::selected(&selected(&fixture)));
+
+    // The exemption ends with the two change sets: a later attestation of anything is refused.
+    let time = fixture.next_time_ms();
+    let forged = forged_attestation(&fixture, &cutover_change, ChangeSetId([0x78; 32]));
+    let late = attestation_transaction(&mut fixture, forged, time);
+    assert_eq!(fixture.chain.commit_at(time, vec![late]), [false]);
+    fixture
+        .chain
+        .state()
+        .verify_replayed_state_commitment()
+        .expect("keyed State reproduces");
+}
+
+#[test]
+fn a_signed_schedule_passes_ordinary_admission_once_and_a_bad_one_stays_unbound() {
+    let mut fixture = time_ironwood_chain();
+    let chain_id = fixture.chain.state().view().chain_id.clone();
+    fixture_deployment::allow(&chain_id, fixture.chain.network_id());
+
+    // A signed but changed plan is the ordinary unbound envelope, on every release: the queue
+    // refuses it with the same rejection a release that kept the payload opaque commits.
+    let certificate = sign(plan(&fixture, 6));
+    let mut tampered = certificate.clone();
+    tampered.plan.operation_id = [0x99; 32];
+    let (time, bad) = schedule_transaction(&mut fixture, tampered);
+    {
+        let view = fixture.chain.state().view();
+        assert!(!queue_admits(&view, &bad));
+        assert_eq!(
+            crate::runtime::envelope::first_unadmitted_envelope(
+                view.world().runtime_selection(),
+                bad.instructions(),
+            ),
+            Some(RuntimeRejectionV1::DefinitionInactive {
+                wire_id: ScheduleTairaKeyedStateV1::WIRE_ID.to_owned(),
+            }),
+        );
+    }
+    assert_eq!(fixture.chain.commit_at(time, vec![bad]), [false]);
+
+    // A batch carrying the exact certificate is not the direct sole instruction.
+    let certificate = sign(plan(&fixture, 6));
+    let time = fixture.next_time_ms();
+    let padded = fixture.chain.sign(
+        &key(6),
+        [
+            ScheduleTairaKeyedStateV1 {
+                certificate: certificate.clone(),
+            }
+            .into(),
+            iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, "padding".to_owned())
+                .into(),
+        ],
+        time - 1,
+    );
+    {
+        let view = fixture.chain.state().view();
+        assert!(!queue_admits(&view, &padded));
+    }
+    assert_eq!(fixture.chain.commit_at(time, vec![padded]), [false]);
+
+    let certificate = sign(plan(&fixture, 6));
+    let (time, good) = schedule_transaction(&mut fixture, certificate.clone());
+    {
+        let view = fixture.chain.state().view();
+        assert!(queue_admits(&view, &good));
+    }
+    assert_eq!(fixture.chain.commit_at(time, vec![good]), [true]);
+    assert_eq!(
+        status(&fixture, &certificate.plan.change_set),
+        ChangeSetStatusV1::Scheduled,
+    );
+    {
+        let view = fixture.chain.state().view();
+        assert_eq!(
+            retained_certificate(view.world(), KeyedStateStep::KernelAdoption)
+                .unwrap()
+                .as_ref(),
+            Some(&certificate),
+        );
+        assert!(
+            retained_certificate(view.world(), KeyedStateStep::ProfileCutover)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // The same plan cannot be scheduled again: it is an unbound envelope from now on.
+    let (time, again) = schedule_transaction(&mut fixture, certificate.clone());
+    {
+        let view = fixture.chain.state().view();
+        assert!(!queue_admits(&view, &again));
+    }
+    assert_eq!(fixture.chain.commit_at(time, vec![again]), [false]);
+
+    // An ordinary transaction after it finds no leftover boundary.
+    let time = fixture.next_time_ms();
+    let ordinary = fixture.chain.sign(
+        &key(6),
+        [
+            iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, "after".to_owned())
+                .into(),
+        ],
+        time - 1,
+    );
+    assert_eq!(fixture.chain.commit_at(time, vec![ordinary]), [true]);
+}
+
+/// The keyed `state.nexus` cell commits four configured quota ceilings, and the pipeline cell the
+/// quarantine cycle cap. Taira's seats leave all five at their defaults. The release that restores
+/// this State after the transition writes these exact values as frozen constants, so a changed
+/// default here would give a keyed root that release cannot reproduce.
+#[test]
+fn the_quota_ceilings_the_keyed_root_commits_default_to_the_values_the_successor_freezes() {
+    use iroha_config::parameters::{actual, defaults};
+    let uploaded = actual::NexusUploadedModels::default();
+    assert_eq!(uploaded.max_plaintext_bytes_per_model, 68_719_476_736_u64);
+    assert_eq!(uploaded.max_chunk_count_per_model, 16_384_u32);
+    let da = actual::Da::default();
+    assert_eq!(da.ingest_quota_max_count_per_account.get(), 1_024_u64);
+    assert_eq!(
+        da.ingest_quota_max_bytes_per_account.get(),
+        68_719_476_736_u64
+    );
+    assert_eq!(defaults::pipeline::QUARANTINE_TX_MAX_CYCLES, 0_u64);
+}

@@ -25,6 +25,7 @@ pub(crate) mod sorafs_authority;
 pub mod sorafs_repair;
 pub mod state_row_permission;
 pub mod taira_activation;
+pub mod taira_keyed_state;
 
 use iroha_data_model::runtime::{
     definition::{DefinitionDescriptorV1, DefinitionId, RestrictionV1, RootSelectionV1},

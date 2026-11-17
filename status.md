@@ -245,6 +245,10 @@ discarded overlay, and a four-peer campaign on a daemon patched only in its depl
 passed end to end. Its validator roll and final signing, and consumer decoder releases, remain
 open.
 
+The [certified keyed State transition](specs/runtime/taira_keyed_state_v1.md) is implemented
+and has not run on Taira. Its owner authorization, validator roll, the signing of both steps,
+keyed readers and the qualification of the keyed profile remain open.
+
 Current-source release qualification remains open. Private DPN, paid `dpn`/`admin@dpn`,
 clean-client completion and newer wallet ordinary-Load finality commissioning remain open.
 Retained incident records describe the

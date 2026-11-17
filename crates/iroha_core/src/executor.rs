@@ -7674,6 +7674,7 @@ impl Executor {
         // A local refusal has no completed execution, fee, gas, or effect result.
         state_transaction.sorafs_repair_entrypoint = None;
         state_transaction.taira_activation_entrypoint = None;
+        state_transaction.taira_keyed_state_entrypoint = None;
         // The transaction overlay remains poisoned until its owner drops it.
         state_transaction
             .ensure_execution_ready()
@@ -7703,7 +7704,10 @@ impl Executor {
         // guarantee for every caller of the executor.
         crate::runtime::sorafs_repair::prepare_signed_boundary(state_transaction, transaction)?;
         crate::runtime::taira_activation::prepare_signed_boundary(state_transaction, transaction)?;
-        if state_transaction.taira_activation_entrypoint.is_none() {
+        crate::runtime::taira_keyed_state::prepare_signed_boundary(state_transaction, transaction)?;
+        if state_transaction.taira_activation_entrypoint.is_none()
+            && state_transaction.taira_keyed_state_entrypoint.is_none()
+        {
             crate::runtime::envelope::admit_envelopes(
                 state_transaction.world.runtime_selection.get(),
                 state_transaction.block_height(),
@@ -8922,7 +8926,12 @@ impl Executor {
         // and a restriction or containment holds on every path below, including the controlled
         // lock, linked-FI and multisig paths that bypass the native dispatch table
         // (`specs/live_runtime_upgrades.md` §5.2, §7.1).
-        if !crate::runtime::taira_activation::admitted_by_boundary(state_transaction, instruction) {
+        if !crate::runtime::taira_activation::admitted_by_boundary(state_transaction, instruction)
+            && !crate::runtime::taira_keyed_state::admitted_by_boundary(
+                state_transaction,
+                instruction,
+            )
+        {
             crate::runtime::resolve_executing(state_transaction, instruction)
                 .map_err(ValidationFail::InstructionFailed)?;
         }

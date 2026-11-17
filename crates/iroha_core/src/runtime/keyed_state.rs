@@ -71,11 +71,74 @@ pub fn schema_digest(selection: &RootSelectionV1) -> Result<[u8; 32], String> {
     crate::state::keyed_state::schema_for(selection).map(|schema| schema.digest)
 }
 
+/// One of the two governed keyed State steps, in the order a root takes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeyedStateStep {
+    /// Select the kernel whose descriptor names the complete set of State storage owners.
+    KernelAdoption,
+    /// Install those owners and select the keyed commitment profile.
+    ProfileCutover,
+}
+
+/// Whether `selection` is exactly what the certified Time and Ironwood activation left on Taira:
+/// the compiled composition on the SoraFS repair kernel. No other selection carries that kernel
+/// past the repair, and only Taira's certified boundaries reach it.
+fn is_taira_time_ironwood(network: NetworkId, selection: &RootSelectionV1) -> bool {
+    super::ironwood::taira_time_ironwood_selection(network).is_ok_and(|taira| &taira == selection)
+}
+
+/// The only keyed State step Taira's owner authorization covers from `previous`: the kernel
+/// adoption from the exact certified Time and Ironwood selection, or the profile cutover from
+/// exactly that adoption's successor (`specs/runtime/taira_keyed_state_v1.md`). The change set is
+/// the one [`next_change_set`] drafts; this adds the exact-predecessor rule and names the step.
+///
+/// # Errors
+/// `previous` is neither of the two exact predecessors, or the step cannot be drafted.
+pub fn taira_next_change_set(
+    network: NetworkId,
+    previous: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<(KeyedStateStep, ChangeSetV1), String> {
+    let catalog = super::release_catalog().map_err(|e| e.to_string())?;
+    let mut adopted =
+        super::ironwood::taira_time_ironwood_selection(network).map_err(|e| e.to_string())?;
+    let step = if previous == &adopted {
+        KeyedStateStep::KernelAdoption
+    } else {
+        adopted.kernel = adoption_kernel(&catalog.keyed_storage)
+            .id()
+            .map_err(|e| e.to_string())?;
+        if previous != &adopted {
+            return Err(
+                "Taira keyed State requires the exact Time and Ironwood selection or its kernel \
+                 adoption"
+                    .into(),
+            );
+        }
+        KeyedStateStep::ProfileCutover
+    };
+    next_change_set(
+        network,
+        previous,
+        published,
+        effective_height,
+        qualification,
+    )
+    .map(|change| (step, change))
+}
+
 /// Draft one of the two governed transitions using the caller's authenticated
 /// selection and published definitions. The first installs the adoption kernel.
 /// The second imports the complete original State during the commitment switch.
 /// Neither transition changes a running network until its ordinary governance
 /// and validator attestations have authorized the exact proposal.
+///
+/// The adoption starts from the baseline kernel, or from the exact selection the certified
+/// Time and Ironwood activation left on Taira, whose repair kernel executes as the baseline
+/// kernel does. A second repair stays refused under the adoption kernel: the repair requires
+/// the baseline kernel and an unconsumed bootstrap record.
 /// # Errors
 /// The predecessor is unsupported, qualification or height is missing, or the
 /// resulting selection would strand or drop a definition.
@@ -101,7 +164,9 @@ pub fn next_change_set(
     let mut successor = previous.clone();
     let mut needed = Vec::new();
     let mut transitions = Vec::new();
-    if previous.kernel == catalog.baseline.kernel {
+    if previous.kernel == catalog.baseline.kernel
+        || (previous.kernel != kernel && is_taira_time_ironwood(network, previous))
+    {
         needed.push(kernel);
         transitions.push(SelectionTransitionV1::SetKernel(kernel));
         successor.kernel = kernel;

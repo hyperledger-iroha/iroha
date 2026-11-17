@@ -219,7 +219,9 @@ running release does not implement yet is rejected; there is no interim path.
   `iroha ops runtime upgrade draft --addition iroha.keyed-state.radix-blake3.v1`.
   The draft call takes the effective height and qualification digest as for other
   upgrades. A draft changes no live State. Retire LtHash after the checkpoint
-  startup floor passes its last use (§7.4).
+  startup floor passes its last use (§7.4). The adoption starts from the baseline
+  kernel, or from exactly the selection Taira's certified Time and Ironwood activation
+  left on its repair kernel (section 13).
 - The commitment covers the storage installed in the selection: every canonical field is a storage
   definition, cells stay explicit at their initial value, and storage not installed leaves every
   root unchanged.
@@ -720,6 +722,12 @@ What persists is the checkpoint:
    coverage with a schema digest over every compiled field) are deleted. No later release carries
    pre-foundation code.
 
+Taira takes the keyed State transition of section 5.1 from the selection its certified Time and
+Ironwood activation left. No account there can propose a change set, so each of the two change sets
+is scheduled by its own four-validator certificate under the owner's authorization, in place of
+Parliament's approval and nothing else. Attestation by every validator and activation at a block
+start are the ordinary ones (`specs/runtime/taira_keyed_state_v1.md`).
+
 ## 14. Implementation order
 
 Each step is permanent and closes with its gate (section 15). Taira's adoption is a readiness gate,
@@ -811,8 +819,9 @@ not a date: it happens once everything its first selection needs is implemented 
    rest of this step.
 7. **Taira** adopted the foundation at its upgrade checkpoint with a660d601da (section 13) before
    the gates of steps 2 to 6 passed. What those steps still lack reaches Taira through later
-   releases and, where it changes execution, governed change sets. Then the acceptance journey
-   (1.3).
+   releases and, where it changes execution, governed change sets. The keyed commitment reaches
+   it through the two certified change sets of `specs/runtime/taira_keyed_state_v1.md`. Then the
+   acceptance journey (1.3).
 8. **Later governed upgrades** on the running network, each using only extension contracts that
    already exist: the keyed commitment profile of `sumeragi.md` §16 (G.3), new rebinding
    implementations, specific migrations, the IVM instruction adapter (section 10), and independently

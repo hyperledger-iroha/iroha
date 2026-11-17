@@ -495,14 +495,14 @@ mod tests {
     }
     #[test]
     fn source_has_one_bounded_typed_codec_registration_inventory() {
-        // The 410 baseline instructions and nineteen additions: six game partition,
+        // The 410 baseline instructions and twenty additions: six game partition,
         // three Ironwood, the endorsed runtime-upgrade proposal, account signing keys,
-        // the Taira repair and activation, two SoraFS authority instructions, and the
-        // four of the kernel's lifecycle State: the registration and completion of an
-        // obligation, the ratification of the adoption anchor and the raising of the
-        // startup floor.
-        const EXPECTED_SOURCE_TYPED_CODEC_REGISTRARS: usize = 429;
-        const EXPECTED_ENABLED_TYPED_CODEC_REGISTRARS: usize = 429;
+        // the Taira repair, activation and keyed State schedule, two SoraFS authority
+        // instructions, and the four of the kernel's lifecycle State: the registration and
+        // completion of an obligation, the ratification of the adoption anchor and the
+        // raising of the startup floor.
+        const EXPECTED_SOURCE_TYPED_CODEC_REGISTRARS: usize = 430;
+        const EXPECTED_ENABLED_TYPED_CODEC_REGISTRARS: usize = 430;
         let registry_source = include_str!("registry.rs");
         let production = registry_source
             .split("\n#[cfg(test)]\nmod tests")
@@ -654,6 +654,7 @@ mod tests {
                 crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1::WIRE_ID,
                 crate::isi::runtime_obligation::CompleteRuntimeObligationV1::WIRE_ID,
                 crate::isi::runtime_obligation::RegisterRuntimeObligationV1::WIRE_ID,
+                "iroha.runtime.taira_keyed_state.schedule.v1",
                 "iroha.runtime.taira_time_ironwood.schedule.v1",
                 "iroha.sorafs.authority.attempt.create.v1",
                 "iroha.sorafs.authority.propose.v1",

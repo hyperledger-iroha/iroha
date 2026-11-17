@@ -1027,6 +1027,22 @@ pub fn taira_time_ironwood_change_set(
     selection_change_set(network, height, qualification, previous, &next, publish)
 }
 
+/// The selection the certified Time and Ironwood activation left on Taira: the compiled
+/// composition on the repair kernel. The change set leaves no restriction behind, so the
+/// selection does not depend on the height or qualification it was scheduled with.
+///
+/// # Errors
+/// The compiled repair or composition cannot be constructed.
+pub fn taira_time_ironwood_selection(network: NetworkId) -> Result<RootSelectionV1, CatalogError> {
+    let (repaired, published) = taira_repaired_chain(network)?;
+    Ok(
+        taira_time_ironwood_change_set(network, 2, [1; 32], &repaired, &published)?
+            .apply(&repaired, &published)
+            .map_err(|error| CatalogError::Parameters(error.to_string()))?
+            .selection,
+    )
+}
+
 /// Derive a compiled service-only release (including Time) from the CURRENT selection.
 /// `reference` is the complete baseline-derived selection, whose extra services
 /// are retained alongside Ironwood's grammar. The merged catalog must already implement it.

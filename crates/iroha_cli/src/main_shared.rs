@@ -51,6 +51,7 @@ pub use taira_dataspace_deploy::{
 };
 #[cfg(test)]
 mod deployment_genesis_fixture;
+mod taira_keyed_state;
 #[cfg(unix)]
 mod taira_public_reset;
 mod taira_time_ironwood;
@@ -1633,6 +1634,11 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     }
     if let Command::Taira(taira::Command::TimeIronwood(command)) = &args.command {
         reject_irrelevant_local_tool_globals(&args, "taira time-ironwood")?;
+        return map_command_result(command.run_without_client_config(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::KeyedState(command)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira keyed-state")?;
         return map_command_result(command.run_without_client_config(&mut io::stdout()))
             .map(|()| std::process::ExitCode::SUCCESS);
     }

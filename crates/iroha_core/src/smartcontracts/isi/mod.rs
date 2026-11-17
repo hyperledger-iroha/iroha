@@ -390,6 +390,7 @@ define_instruction_handlers! {
     dispatch_instruction::<runtime_upgrade::ContainRuntimeV1>,
     dispatch_instruction::<iroha_data_model::isi::sorafs_repair::ApplySorafsRepairV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::taira_activation::ScheduleTairaTimeIronwoodV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::taira_keyed_state::ScheduleTairaKeyedStateV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<Mint<Quantity, Asset>>,
     dispatch_instruction::<Burn<Quantity, Asset>>,
     dispatch_instruction::<Transfer<Asset, Quantity, Account>>,
@@ -990,7 +991,12 @@ pub(crate) fn execute_borrowed_instruction(
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<(), Error> {
     let implementation =
-        if crate::runtime::taira_activation::admitted_by_boundary(state_transaction, instruction) {
+        if crate::runtime::taira_activation::admitted_by_boundary(state_transaction, instruction)
+            || crate::runtime::taira_keyed_state::admitted_by_boundary(
+                state_transaction,
+                instruction,
+            )
+        {
             None
         } else {
             crate::runtime::resolve_executing(state_transaction, instruction)?
