@@ -147,6 +147,7 @@ fn private_settlement_availability_public_code_v1(
     const CODES: &[&str] = &[
         "request_payload_too_large",
         "request_body_read_failed",
+        "request_json_invalid",
         "request_timeout",
         "rate_limited",
         "request_rate_limited",
@@ -168,6 +169,7 @@ fn private_settlement_availability_public_code_v1(
         "forbidden",
         "private_settlement_unavailable",
         "private_settlement_invalid_request",
+        "private_settlement_phase_rejected",
         "private_settlement_conflict",
         "private_settlement_invalid_transition",
         "private_settlement_capacity_exceeded",
@@ -187,8 +189,8 @@ fn private_settlement_availability_public_code_v1(
     {
         return Some(code);
     }
-    // The route's error envelope exposes only a public `code`. A small parse
-    // bound avoids parsing arbitrary large rejection bodies for diagnostics.
+    // Extract only a recognized public code. Discard all messages and details,
+    // and avoid parsing arbitrary large rejection bodies for diagnostics.
     if response.body().len() > 4096
         || !Client::is_json_content_type(Client::response_content_type(response))
     {
@@ -5777,6 +5779,18 @@ mod tests {
         const CANARY: &str = "private-proof-capsule-auth-response-canary";
         for (status, header, body, expected) in [
             (413, None, CANARY.to_owned(), None),
+            (
+                400,
+                None,
+                format!(r#"{{"code":"private_settlement_phase_rejected","message":"{CANARY}"}}"#),
+                Some("private_settlement_phase_rejected"),
+            ),
+            (
+                400,
+                None,
+                format!(r#"{{"code":"request_json_invalid","message":"{CANARY}"}}"#),
+                Some("request_json_invalid"),
+            ),
             (
                 429,
                 Some("request_rate_limited"),
