@@ -639,8 +639,8 @@ class GitEnvironmentRegistryTests(unittest.TestCase):
             library.assert_not_called()
 
 
-class NativeRunTests(unittest.TestCase):
-    """End to end with a real native child whose lifetime the test controls."""
+class NativeRunFixture(unittest.TestCase):
+    """Shared setup, real-child controls and assertions for native harness tests."""
 
     publication_fixture = None
 
@@ -921,7 +921,7 @@ class NativeRunTests(unittest.TestCase):
         run = Path(line["run_directory"])
         return run, json.loads((run / "report.json").read_text())
 
-    def test_accepted_run_merges_the_record_with_kernel_process_observations(self):
+    def assert_accepted_run_merges_the_record_with_kernel_process_observations(self):
         status, line, _ = self.run_window_tee()
         self.assertEqual((status, line["verdict"], line["reasons"]), (0, "accepted", []))
         run, report = self.report(line)
@@ -993,6 +993,16 @@ class NativeRunTests(unittest.TestCase):
         self.assertEqual({path for path in listed if path.endswith(".log")}, set())
         for path, row in listed.items():
             self.assertEqual(harness.sha256_file(run / path), (row["sha256"], row["bytes"]))
+
+    def salvage_scope(self):
+        return ["salvage", "--repository", str(self.repository), *SCOPE, "--executable", str(TEE)]
+
+
+class NativeRunTests(NativeRunFixture):
+    """End to end with a real native child whose lifetime the test controls."""
+
+    def test_accepted_run_merges_the_record_with_kernel_process_observations(self):
+        self.assert_accepted_run_merges_the_record_with_kernel_process_observations()
 
     def test_unattributed_share_above_one_percent_is_rejected_and_retained(self):
         def over(record):
@@ -1679,9 +1689,6 @@ class NativeRunTests(unittest.TestCase):
         else:
             self.assertEqual(harness.main(["run", *SCOPE, "--output-root", str(REPOSITORY / "scripts"), "--",
                                            str(CAT)]), 2)
-
-    def salvage_scope(self):
-        return ["salvage", "--repository", str(self.repository), *SCOPE, "--executable", str(TEE)]
 
     def test_salvage_accepts_only_unchanged_accepted_evidence_in_the_same_scope(self):
         status, line, _ = self.run_tee()

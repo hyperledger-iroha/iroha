@@ -17,18 +17,20 @@ import threading
 import unittest
 from unittest import mock
 
-from zk_resource_harness_test import NativeRunTests, harness, SCOPE, TEE
+from zk_resource_harness_test import NativeRunFixture, harness, SCOPE, TEE
 import linux_observer_delivery as delivery
 import linux_owned_process_observer as owned
 
 
-class PublicDeliveryFiniteTests(NativeRunTests):
+class PublicDeliveryFiniteTests(NativeRunFixture):
     """Actual normal native owners and public acknowledgement, with retained evidence."""
     retention_root = None
 
     def setUp(self):
         """Require explicit custody inputs before creating any measurement fixture."""
-        if not sys.platform.startswith('linux') or self.retention_root is None:
+        if not sys.platform.startswith('linux'):
+            self.skipTest('finite public delivery requires Linux')
+        if self.retention_root is None:
             raise RuntimeError('finite public delivery requires Linux and explicit retention root')
         super().setUp()
         self.owner = None
@@ -105,7 +107,7 @@ class PublicDeliveryFiniteTests(NativeRunTests):
 
     def test_public_normal_positive_and_independent_replay(self):
         """Exercise the actual ordinary publisher-backed public positive and pin intake."""
-        self.test_accepted_run_merges_the_record_with_kernel_process_observations()
+        self.assert_accepted_run_merges_the_record_with_kernel_process_observations()
         self._closed_original(success=True)
         self.assertTrue(self.initial_fixture_sample)
         acknowledgement = json.loads(self.public_stdout)
