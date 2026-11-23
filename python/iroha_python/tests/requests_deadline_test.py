@@ -1,6 +1,7 @@
 """Real Requests worker deadlines, immutable configuration and exact cleanup."""
 import base64
 import errno
+import io
 import os
 import selectors
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -513,6 +515,30 @@ def alias_logger(stream=None):
     logger.propagate = False
     logger.addHandler(logging.NullHandler() if stream is None else logging.StreamHandler(stream))
     return logger
+
+
+@pytest.mark.parametrize(("status", "headers"), [
+    (200, {}), (200, {"sora-proof": ""}),
+    (302, {"Sora-Proof": "unused"}), (503, {"Sora-Proof": "unused"}),
+])
+def test_worker_returns_body_without_importing_inapplicable_alias_policy(status, headers, monkeypatch):
+    from iroha_python.sorafs import SorafsAliasPolicy
+
+    alias = owner._alias_snapshot(SorafsAliasPolicy.defaults(), None, alias_logger())
+    with observation_server(b"original body", status=status, headers=headers) as server, requests.Session() as session:
+        session.trust_env = False
+        frame, _ = owner._snapshot(session, "POST", server["url"], {}, b"request", 3,
+                                   time.monotonic_ns() + 3_000_000_000, 64, "application/x-norito", alias)
+        output = io.BytesIO()
+        with monkeypatch.context() as worker:
+            worker.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(frame)))
+            worker.setattr(sys, "stdout", SimpleNamespace(buffer=output))
+            worker.setitem(sys.modules, "iroha_python.sorafs", None)
+            owner._worker()
+        result = owner._unframe(output.getvalue(), owner._RESPONSE, owner._RESPONSE_SCHEMA)
+        assert (result["error"], result["status"], result["body"]) == (0, status, b"original body")
+        assert result["alias_evaluation"] == []
+        assert len(server["calls"]) == 1
 
 
 def test_bounded_staking_genuine_refresh_proof_updates_exact_metrics_and_logs_once_per_response(children):
