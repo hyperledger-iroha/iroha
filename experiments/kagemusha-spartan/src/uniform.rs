@@ -470,6 +470,10 @@ pub struct UniformCircuit<F> {
     row_base: Vec<Vec<usize>>,
     blocks: Vec<Vec<Block>>,
     bounds: Vec<usize>,
+    /// The public placement of the witness half, a bit per cell (row major):
+    /// set at every present cell `build_rows` places, the only cells the build
+    /// and the prover's writers address. Empty for an imported program.
+    presence: Vec<u64>,
     /// Trailing fixed rows and their values (row major).
     fixed_rows: usize,
     fixed_values: FixedValues<F>,
@@ -2730,7 +2734,7 @@ impl<F: Scalar> UniformCircuit<F> {
                 release(&mut arr.values);
             }
         }
-        drop(taken);
+        // `taken` stays with the circuit as its public placement (`presence`).
         if std::env::var("ZKS_PLACE").is_ok() {
             // Per row: present cells and the row's bound.
             let mut per_row = vec![0usize; shape.rows()];
@@ -2783,6 +2787,9 @@ impl<F: Scalar> UniformCircuit<F> {
                 "{label}: a padding fixed row holds no constant"
             );
             w[r * cols_n] = F::ONE;
+            // Placed like a cell, so a dense-account caller's padding row
+            // keeps its 1 when the prover indexes its witness by layout.
+            taken[(r * cols_n) >> 6] |= 1;
         }
         // The fixed tail as its nonzero runs (padding rows hold one entry,
         // read without touching their zero pages).
@@ -2814,6 +2821,7 @@ impl<F: Scalar> UniformCircuit<F> {
             row_base,
             blocks,
             bounds,
+            presence: taken,
             fixed_rows,
             fixed_values,
             wallet_rows,
@@ -7126,6 +7134,10 @@ impl<F: Scalar> Circuit<F> for UniformCircuit<F> {
     }
     fn row_bounds(&self, _shape: &Shape) -> Option<Vec<usize>> {
         Some(self.bounds.clone())
+    }
+    fn row_presence(&self) -> Option<&[u64]> {
+        (self.verifier_only.is_none() && !self.presence.is_empty())
+            .then_some(self.presence.as_slice())
     }
     fn phase1_rows(&self, _shape: &Shape) -> usize {
         self.p1_rows

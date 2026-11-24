@@ -335,6 +335,9 @@ impl<F: Copy> Cells<F> for [F] {
 pub struct Rows<'a, F> {
     shift: usize,
     rows: Vec<Row<'a, F>>,
+    /// The public placement of each never-written row a layout-indexed
+    /// witness may still receive writes in (empty for dense witnesses).
+    presence: Vec<Option<&'a crate::layout_rows::Presence>>,
     /// A zero row and a padding row (1, 0, ...) for a reader that needs a
     /// never-written row as a slice; allocated on such a read only.
     zero: std::sync::OnceLock<Vec<F>>,
@@ -345,10 +348,23 @@ enum Row<'a, F> {
     Shared(&'a [F]),
     Exclusive(&'a mut [F]),
     Own(Vec<F>),
+    /// A layout-indexed written row, lent exclusively by its owning guard.
+    Packed(&'a mut crate::layout_rows::PackedRow<F>),
+    /// A layout-indexed row the prover created for its own placed writes.
+    PackedOwn(crate::layout_rows::PackedRow<F>),
     /// All zero.
     Zero,
     /// A padding fixed row: 1 in column 0, zero elsewhere.
     Unit,
+}
+
+/// A row as the commitments and the opening read it: never written (zero,
+/// or a padding row whose commitment is the key's), dense, or layout-indexed.
+#[derive(Clone, Copy)]
+pub enum RowView<'r, F> {
+    Empty,
+    Dense(&'r [F]),
+    Packed(&'r crate::layout_rows::PackedRow<F>),
 }
 
 impl<'a, F: Field> Rows<'a, F> {
@@ -373,6 +389,39 @@ impl<'a, F: Field> Rows<'a, F> {
         Self::from_rows(w.len(), cols, fill, w.chunks_exact_mut(cols).map(Row::Exclusive))
     }
 
+    /// A layout-indexed witness's rows ([`crate::r1cs::PackedWitness`]): its
+    /// written rows lent exclusively, and the public placement of the rows
+    /// the prover may write.
+    pub(crate) fn with_packed(
+        cols: usize,
+        fill: &[crate::r1cs::RowFill],
+        rows: &'a mut [Option<crate::layout_rows::PackedRow<F>>],
+        presence: &'a [Option<crate::layout_rows::Presence>],
+    ) -> Self {
+        use crate::r1cs::RowFill;
+        assert!(cols.is_power_of_two(), "whole rows");
+        assert!(
+            fill.len() == rows.len() && fill.len() == presence.len(),
+            "a fill, row and placement per row"
+        );
+        Rows {
+            shift: cols.trailing_zeros() as usize,
+            rows: rows
+                .iter_mut()
+                .zip(fill)
+                .map(|(row, f)| match (f, row) {
+                    (RowFill::Values, Some(row)) => Row::Packed(row),
+                    (RowFill::Values, None) => panic!("a written row is layout-indexed"),
+                    (RowFill::Zero, _) => Row::Zero,
+                    (RowFill::Unit, _) => Row::Unit,
+                })
+                .collect(),
+            presence: presence.iter().map(Option::as_ref).collect(),
+            zero: std::sync::OnceLock::new(),
+            unit: std::sync::OnceLock::new(),
+        }
+    }
+
     fn from_rows(
         len: usize,
         cols: usize,
@@ -391,6 +440,7 @@ impl<'a, F: Field> Rows<'a, F> {
                     RowFill::Unit => Row::Unit,
                 })
                 .collect(),
+            presence: Vec::new(),
             zero: std::sync::OnceLock::new(),
             unit: std::sync::OnceLock::new(),
         }
@@ -411,11 +461,16 @@ impl<'a, F: Field> Rows<'a, F> {
     pub fn is_unit_row(&self, r: usize) -> bool {
         matches!(self.rows[r], Row::Unit)
     }
+    /// Row `r` as a dense slice. A layout-indexed row has none: read it
+    /// through [`Self::views`] or [`Cells::cell`].
     pub fn row(&self, r: usize) -> &[F] {
         match &self.rows[r] {
             Row::Shared(row) => row,
             Row::Exclusive(row) => row,
             Row::Own(row) => row,
+            Row::Packed(_) | Row::PackedOwn(_) => {
+                panic!("a layout-indexed row is read through its view")
+            }
             Row::Zero => self.zero.get_or_init(|| vec![F::ZERO; self.cols()]),
             Row::Unit => self.unit.get_or_init(|| {
                 let mut row = vec![F::ZERO; self.cols()];
@@ -437,6 +492,9 @@ impl<'a, F: Field> Rows<'a, F> {
                 self.rows[r] = Row::Own(row);
             }
             Row::Exclusive(_) | Row::Own(_) => {}
+            Row::Packed(_) | Row::PackedOwn(_) => {
+                panic!("a layout-indexed row is written cell by cell")
+            }
         }
         match &mut self.rows[r] {
             Row::Exclusive(row) => row,
@@ -444,16 +502,44 @@ impl<'a, F: Field> Rows<'a, F> {
             _ => unreachable!("an owned row"),
         }
     }
+    /// Row `r` when it is layout-indexed, after first giving a never-written
+    /// row with a public placement its own layout-indexed zeros.
+    fn packed_mut(&mut self, r: usize) -> Option<&mut crate::layout_rows::PackedRow<F>> {
+        if matches!(self.rows[r], Row::Zero)
+            && let Some(placed) = self.presence.get(r).copied().flatten()
+        {
+            self.rows[r] = Row::PackedOwn(crate::layout_rows::PackedRow::zeros(placed.clone()));
+        }
+        match &mut self.rows[r] {
+            Row::Packed(row) => Some(&mut **row),
+            Row::PackedOwn(row) => Some(row),
+            _ => None,
+        }
+    }
     /// The rows as slices for the commitments: a never-written row is empty
-    /// (zero, or a padding fixed row, whose commitment is the key's).
+    /// (zero, or a padding fixed row, whose commitment is the key's). Dense
+    /// witnesses only; a layout-indexed one is read through [`Self::views`].
     pub fn slices(&self) -> Vec<&[F]> {
+        self.views()
+            .into_iter()
+            .map(|view| match view {
+                RowView::Empty => &[][..],
+                RowView::Dense(row) => row,
+                RowView::Packed(_) => panic!("a layout-indexed row is read through its view"),
+            })
+            .collect()
+    }
+    /// The rows as the commitments and the opening read them.
+    pub fn views(&self) -> Vec<RowView<'_, F>> {
         self.rows
             .iter()
             .map(|row| match row {
-                Row::Shared(row) => *row,
-                Row::Exclusive(row) => &**row,
-                Row::Own(row) => row.as_slice(),
-                Row::Zero | Row::Unit => &[],
+                Row::Shared(row) => RowView::Dense(*row),
+                Row::Exclusive(row) => RowView::Dense(&**row),
+                Row::Own(row) => RowView::Dense(row.as_slice()),
+                Row::Packed(row) => RowView::Packed(&**row),
+                Row::PackedOwn(row) => RowView::Packed(row),
+                Row::Zero | Row::Unit => RowView::Empty,
             })
             .collect()
     }
@@ -461,24 +547,36 @@ impl<'a, F: Field> Rows<'a, F> {
     pub fn owned(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| matches!(r, Row::Own(_)))
+            .filter(|r| matches!(r, Row::Own(_) | Row::PackedOwn(_)))
             .count()
     }
-    /// Erases the rows the prover copied (its masked and filled values).
+    /// Erases the rows the prover copied or created (its masked and filled
+    /// values). Lent layout-indexed rows are wiped by their owning guard.
     pub fn zeroize_owned(&mut self)
     where
         F: zeroize::Zeroize,
     {
         for row in &mut self.rows {
-            if let Row::Own(values) = row {
-                zeroize::Zeroize::zeroize(values);
+            match row {
+                Row::Own(values) => zeroize::Zeroize::zeroize(values),
+                Row::PackedOwn(packed) => packed
+                    .values_mut()
+                    .iter_mut()
+                    .for_each(zeroize::Zeroize::zeroize),
+                _ => {}
             }
         }
     }
     /// The whole witness, copied (fallbacks of circuits without row access).
     pub fn to_vec(&self) -> Vec<F> {
+        let cols = self.cols();
         (0..self.rows.len())
-            .flat_map(|r| self.row(r).to_vec())
+            .flat_map(|r| match &self.rows[r] {
+                Row::Packed(_) | Row::PackedOwn(_) => (0..cols)
+                    .map(|c| self.cell((r << self.shift) | c))
+                    .collect::<Vec<F>>(),
+                _ => self.row(r).to_vec(),
+            })
             .collect()
     }
     /// Takes `full`'s values for every row where they differ.
@@ -501,6 +599,8 @@ impl<F: Field> Cells<F> for Rows<'_, F> {
             Row::Shared(row) => row[c],
             Row::Exclusive(row) => row[c],
             Row::Own(row) => row[c],
+            Row::Packed(row) => row.get(c),
+            Row::PackedOwn(row) => row.get(c),
             Row::Zero => F::ZERO,
             Row::Unit if c == 0 => F::ONE,
             Row::Unit => F::ZERO,
@@ -509,7 +609,14 @@ impl<F: Field> Cells<F> for Rows<'_, F> {
     #[inline]
     fn set_cell(&mut self, i: usize, value: F) {
         let mask = (1 << self.shift) - 1;
-        self.row_mut(i >> self.shift)[i & mask] = value;
+        let (r, c) = (i >> self.shift, i & mask);
+        if let Some(row) = self.packed_mut(r) {
+            // Every writer addresses a cell the public layout placed.
+            row.set(c, value)
+                .expect("a write lands on a placed cell of the public layout");
+            return;
+        }
+        self.row_mut(r)[c] = value;
     }
 }
 
@@ -555,7 +662,13 @@ impl<F: Field> Table<F> for ZView<'_, '_, F> {
             // The row's public account only: a row of values may hold
             // anything, whatever it holds, and is not read here.
             let zero = match &self.rows.rows[r] {
-                Row::Shared(_) | Row::Exclusive(_) | Row::Own(_) => false,
+                // A layout-indexed row keeps the dense row's account: live
+                // as a whole (its unplaced columns are not reported here).
+                Row::Shared(_)
+                | Row::Exclusive(_)
+                | Row::Own(_)
+                | Row::Packed(_)
+                | Row::PackedOwn(_) => false,
                 Row::Zero => true,
                 Row::Unit => c != 0,
             };

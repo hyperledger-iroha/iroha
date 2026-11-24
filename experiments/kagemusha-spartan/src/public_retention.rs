@@ -114,6 +114,7 @@ impl<F: Scalar> UniformCircuit<F> {
             rfield: vec![],
             moved: vec![],
             split_of: vec![],
+            presence: vec![],
             gather: OnceLock::new(),
             symbolic: OnceLock::new(),
             readers: OnceLock::new(),

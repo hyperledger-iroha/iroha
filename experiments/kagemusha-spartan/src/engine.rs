@@ -2766,8 +2766,9 @@ impl Engine for NativeEngine {
         // Take the primary prefix before allocating the secondary wiring and
         // witness. Its first-phase row commitments are kept for the primary
         // proof below, which regenerates the masks and blinds from the same
-        // stream and does not commit those rows again.
-        self.require_stage_memory(cp.first_phase_memory_bytes())?;
+        // stream and does not commit those rows again. The witness is then
+        // kept as its layout-indexed rows, taken while the dense rows exist.
+        self.require_stage_memory(cp.first_phase_memory_bytes().max(cp.packed_witness_bytes()))?;
         let primary = spartan::retain_linked_witness(
             &cp.shape,
             &p.generators.p,

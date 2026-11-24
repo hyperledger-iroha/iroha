@@ -175,6 +175,116 @@ impl<S: zeroize::Zeroize> Drop for WrittenWitness<S> {
     }
 }
 
+/// A built witness held as layout-indexed rows ([`crate::layout_rows`]): the
+/// written rows keep only their placed cells, and every row the prover may
+/// later write keeps its public presence. Its public row account is the
+/// written witness's. Dropping it wipes every row's values.
+pub(crate) struct PackedWitness<S: Scalar + zeroize::Zeroize> {
+    cols: usize,
+    fill: Vec<RowFill>,
+    rows: Vec<Option<crate::layout_rows::PackedRow<S>>>,
+    presence: Vec<Option<crate::layout_rows::Presence>>,
+}
+
+impl<S: Scalar + zeroize::Zeroize> PackedWitness<S> {
+    /// Takes a written witness's placed cells under its public layout
+    /// (`presence`: a bit per witness cell, row major). A value at an unplaced
+    /// cell, or a placed cell at or beyond `active` committed columns, is
+    /// refused; the dense rows are wiped by their own guard either way.
+    pub(crate) fn from_written(
+        written: WrittenWitness<S>,
+        presence: &[u64],
+        active: usize,
+    ) -> Result<Self, crate::layout_rows::LayoutError> {
+        use crate::layout_rows::{LayoutError, PackedRow, Presence};
+        let rows_n = written.rows.len();
+        let cols = written.witness.w.len() / rows_n.max(1);
+        if rows_n == 0 || cols % 64 != 0 || presence.len() != rows_n * cols / 64 {
+            return Err(LayoutError::Shape);
+        }
+        // Built in place, so an early refusal still wipes the rows already taken.
+        let mut out = PackedWitness {
+            cols,
+            fill: written.rows.clone(),
+            rows: Vec::with_capacity(rows_n),
+            presence: Vec::with_capacity(rows_n),
+        };
+        for (r, fill) in written.rows.iter().enumerate() {
+            let words = &presence[r * (cols / 64)..(r + 1) * (cols / 64)];
+            let placed = Presence::from_words(cols, words)?;
+            if placed.end() > active {
+                return Err(LayoutError::Shape);
+            }
+            match fill {
+                RowFill::Values => {
+                    let dense = &written.witness.w[r * cols..(r + 1) * cols];
+                    out.rows.push(Some(PackedRow::from_dense(dense, placed)?));
+                    out.presence.push(None);
+                }
+                RowFill::Zero if !placed.is_empty() => {
+                    out.rows.push(None);
+                    out.presence.push(Some(placed));
+                }
+                RowFill::Zero | RowFill::Unit => {
+                    out.rows.push(None);
+                    out.presence.push(None);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn fill(&self) -> &[RowFill] {
+        &self.fill
+    }
+
+    /// Cells of the witness half (`rows * cols`).
+    pub(crate) fn cells(&self) -> usize {
+        self.fill.len() * self.cols
+    }
+
+    /// The prover's row view parts: columns, the row account, the written
+    /// rows and the presence of the unwritten rows the prover may write.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn parts_mut(
+        &mut self,
+    ) -> (
+        usize,
+        &[RowFill],
+        &mut [Option<crate::layout_rows::PackedRow<S>>],
+        &[Option<crate::layout_rows::Presence>],
+    ) {
+        (self.cols, &self.fill, &mut self.rows, &self.presence)
+    }
+
+    pub(crate) fn allocation_bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .flatten()
+            .map(crate::layout_rows::PackedRow::heap_bytes)
+            .sum::<usize>()
+            + self
+                .presence
+                .iter()
+                .flatten()
+                .map(|p| p.heap_bytes())
+                .sum::<usize>()
+            + self.fill.capacity() * std::mem::size_of::<RowFill>()
+            + self.rows.capacity() * std::mem::size_of::<Option<crate::layout_rows::PackedRow<S>>>()
+            + self.presence.capacity() * std::mem::size_of::<Option<crate::layout_rows::Presence>>()
+    }
+}
+
+impl<S: Scalar + zeroize::Zeroize> Drop for PackedWitness<S> {
+    fn drop(&mut self) {
+        for row in self.rows.iter_mut().flatten() {
+            row.values_mut()
+                .iter_mut()
+                .for_each(zeroize::Zeroize::zeroize);
+        }
+    }
+}
+
 #[cfg(test)]
 mod written_witness_tests {
     use super::{RowFill, Witness, WrittenWitness};
@@ -323,6 +433,12 @@ pub trait Circuit<F: Scalar>: Sync {
     ) -> Box<dyn Rel<F> + 'a>;
     /// Per-row bit bounds for lane commits; None keeps the toy's row classes.
     fn row_bounds(&self, _shape: &Shape) -> Option<Vec<usize>> {
+        None
+    }
+    /// The public placement of the witness half: a bit per cell, row major,
+    /// set where the build places a present cell (every cell the build or the
+    /// prover writes). None keeps the prover's dense rows.
+    fn row_presence(&self) -> Option<&[u64]> {
         None
     }
     /// Trailing Hyrax rows that hold public constant columns. Their
