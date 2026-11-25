@@ -2,7 +2,7 @@
   "versions": [
     "current"
   ],
-  "generatedAt": "2026-11-23T17:09:49.000Z",
+  "generatedAt": "2026-11-25T06:57:18.000Z",
   "entries": [
     {
       "label": "latest",
@@ -10,12 +10,12 @@
       "bytes": 4553353,
       "sha256": "f7267f98fd5d0b99aec9272f742c7c64580ffba1db8362eea808c2721f91367a",
       "blake3": "d217e63e033916312d9921ec44d03e1f8ff098cafbbb5f50461b8e4eb352e96f",
-      "signed": false,
+      "signed": true,
       "manifestPath": "manifest.json",
-      "signatureAlgorithm": null,
-      "signaturePublicKeyHex": null,
-      "signatureHex": null,
-      "updatedAt": "2026-11-23T17:09:49.000Z"
+      "signatureAlgorithm": "ed25519",
+      "signaturePublicKeyHex": "fd196e09df82f430f03b43c844b252bc14ce374c26d47505c72417a67aedd6b3",
+      "signatureHex": "e926a133598af29e2a1fbddb91db1c5f59ae5e7b9f66fef7be9f60bc2ac8ea1e8447d8229e7df0211c14f2e2dd8c6c54c2d718eac0fe1321d113b7674c30bd03",
+      "updatedAt": "2026-11-25T06:57:18.000Z"
     },
     {
       "label": "current",
@@ -23,12 +23,12 @@
       "bytes": 4553353,
       "sha256": "f7267f98fd5d0b99aec9272f742c7c64580ffba1db8362eea808c2721f91367a",
       "blake3": "d217e63e033916312d9921ec44d03e1f8ff098cafbbb5f50461b8e4eb352e96f",
-      "signed": false,
+      "signed": true,
       "manifestPath": "versions/current/manifest.json",
-      "signatureAlgorithm": null,
-      "signaturePublicKeyHex": null,
-      "signatureHex": null,
-      "updatedAt": "2026-11-23T17:09:49.000Z"
+      "signatureAlgorithm": "ed25519",
+      "signaturePublicKeyHex": "fd196e09df82f430f03b43c844b252bc14ce374c26d47505c72417a67aedd6b3",
+      "signatureHex": "e926a133598af29e2a1fbddb91db1c5f59ae5e7b9f66fef7be9f60bc2ac8ea1e8447d8229e7df0211c14f2e2dd8c6c54c2d718eac0fe1321d113b7674c30bd03",
+      "updatedAt": "2026-11-25T06:57:18.000Z"
     }
   ]
 }
