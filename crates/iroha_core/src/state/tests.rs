@@ -18158,7 +18158,7 @@ state_test! { sync da_pin_intents_drop_missing_owner_accounts
         Some("kept-alias".to_owned()),
     );
     let bundle = DaPinIntentBundle::new(vec![missing_owner.clone(), valid.clone()]);
-    commit_pin_intent_world_projection_for_test(&state, 1, bundle.intents);
+    commit_pin_intent_world_projection_for_test(&state, 1, bundle.into_untrusted_intents());
 
     let view = state.view();
     let world = view.world();
@@ -18201,7 +18201,7 @@ state_test! { sync da_pin_intents_persist_into_world_indexes
         Some("persist-alias".to_owned()),
     );
     let bundle = DaPinIntentBundle::new(vec![intent.clone()]);
-    commit_pin_intent_world_projection_for_test(&state, 1, bundle.intents);
+    commit_pin_intent_world_projection_for_test(&state, 1, bundle.into_untrusted_intents());
 
     {
         let view = state.view();

@@ -4619,6 +4619,7 @@ const PAYLOAD_MODEL: &str = "crates/iroha_data_model/src/block/payload.rs";
 const DA_COMMITMENT_MODEL: &str = "crates/iroha_data_model/src/da/commitment.rs";
 const DA_BUNDLE_MODEL: &str = "crates/iroha_data_model/src/da/commitment/commitment_bundle.rs";
 const DA_POLICY_MODEL: &str = "crates/iroha_data_model/src/da/commitment/proof_policy.rs";
+const DA_PIN_BUNDLE_MODEL: &str = "crates/iroha_data_model/src/da/pin_intent/bundle.rs";
 const DA_PIN_MODEL: &str = "crates/iroha_data_model/src/da/pin_intent.rs";
 const CONTEXT_MODEL: &str = "crates/iroha_data_model/src/block/execution_context.rs";
 const LANE_MODEL: &str = "crates/iroha_data_model/src/sumeragi_lanes.rs";
@@ -4739,8 +4740,6 @@ const CARRIERS: &[Carrier] = &[
             (DA_POLICY_MODEL, "enum Storage {"),
             (DA_POLICY_MODEL, "struct CanonicalParts {"),
             (DA_COMMITMENT_MODEL, "pub struct DaProofPolicy {"),
-            (DA_PIN_MODEL, "pub struct DaPinIntentBundle {"),
-            (DA_PIN_MODEL, "pub struct DaPinIntent {"),
             (BEACON_MODEL, "pub struct NposConsensusEffects {"),
             (CONTEXT_MODEL, "pub struct BlockExecutionContextBundle {"),
             (CONTEXT_MODEL, "pub struct ExternalExecutionContext {"),
@@ -4834,10 +4833,6 @@ const CARRIERS: &[Carrier] = &[
             (
                 "CanonicalParts.policy_hash",
                 HashUse::State("da_proof_policy_bundle_hash"),
-            ),
-            (
-                "DaPinIntent.manifest_hash",
-                HashUse::Block("digest of the DA manifest that the pin intent registers"),
             ),
             (
                 "ExternalExecutionContext.entrypoint_hash",
@@ -4998,6 +4993,10 @@ const CARRIERS: &[Carrier] = &[
                 "the immutable DA commitment bundle: its exact custody wrapper, canonical contents and record hashes are walked under the da_commitment_bundle carrier",
             ),
             (
+                "DaPinIntentBundle",
+                "the ordered DA pin intents and their local allocation custody are walked under da_pin_intent_bundle",
+            ),
+            (
                 "BlockSignatures",
                 "validator signatures over the block header",
             ),
@@ -5024,18 +5023,6 @@ const CARRIERS: &[Carrier] = &[
             ("LaneId", "lane identifier"),
             ("DataSpaceId", "dataspace identifier"),
             ("DaProofScheme", "enumeration without a hash payload"),
-            (
-                "StorageTicketId",
-                "identifier of the storage ticket of the blob",
-            ),
-            (
-                "DaIngestAuthorizationV1",
-                "account authorization and quota charge identity of the DA ingest, signed by the account: proposal input",
-            ),
-            (
-                "DaPinScopeAuthorizationV1",
-                "producer signatures over the ticket, manifest, complete commitment digest and alias of the pin intent: proposal input",
-            ),
             (
                 "Evidence",
                 "consensus evidence as admitted: the signed messages of the offence. Proposal input",
@@ -6262,6 +6249,111 @@ const CARRIERS: &[Carrier] = &[
             ("RetentionClass", "retention policy without a hash payload"),
             ("StorageTicketId", "storage ticket identifier"),
             ("Signature", "signature"),
+        ],
+    },
+    Carrier {
+        id: "da_pin_intent_bundle",
+        object: "the ordered DA pin intents in BlockPayload.da_pin_intents, committed by BlockHeader.da_pin_intents_hash",
+        types: &[
+            (DA_PIN_BUNDLE_MODEL, "pub struct DaPinIntentBundle {"),
+            (DA_PIN_BUNDLE_MODEL, "enum Storage {"),
+            (DA_PIN_BUNDLE_MODEL, "struct CanonicalParts {"),
+            (DA_PIN_BUNDLE_MODEL, "struct Funded {"),
+            (DA_PIN_MODEL, "pub struct DaPinIntent {"),
+        ],
+        hashes: &[(
+            "DaPinIntent.manifest_hash",
+            HashUse::Block("digest of the DA manifest that the pin intent registers"),
+        )],
+        embeds: &[],
+        reviewed: &[],
+        content: &[
+            (
+                "DaPinIntentBundle.storage",
+                "the transport or admitted owner of the same ordered pin intents",
+            ),
+            (
+                "Storage.Untrusted",
+                "canonical fields held by the untrusted transport",
+            ),
+            (
+                "Storage.Admitted",
+                "immutable pin intents retained with their original allocation charges",
+            ),
+            (
+                "CanonicalParts.version",
+                "advertised pin-intent bundle version",
+            ),
+            (
+                "CanonicalParts.intents",
+                "ordered signed pin intents carried by the block",
+            ),
+            (
+                "Funded.parts",
+                "the original canonical version and intent sequence",
+            ),
+            (
+                "Funded.entries_charge",
+                "the allocation charge for the original intent entries",
+            ),
+            (
+                "Funded.owners",
+                "allocation custody for each intent's alias and authorization data",
+            ),
+            ("DaPinIntent.lane_id", "lane of the DA blob"),
+            ("DaPinIntent.epoch", "epoch of the DA blob"),
+            (
+                "DaPinIntent.sequence",
+                "sequence of the DA blob within its lane and epoch",
+            ),
+            (
+                "DaPinIntent.storage_ticket",
+                "storage ticket of the DA blob",
+            ),
+            ("DaPinIntent.alias", "optional SoraFS registry alias"),
+            (
+                "DaPinIntent.authorization",
+                "signed account authorization for the DA ingest",
+            ),
+            (
+                "DaPinIntent.pin_scope_authorization",
+                "producer authorization for the pinned scope",
+            ),
+        ],
+        exhaustive: &[
+            "DaPinIntentBundle",
+            "Storage",
+            "CanonicalParts",
+            "Funded",
+            "DaPinIntent",
+        ],
+        opaque: &[
+            (
+                "ChargedShared",
+                "shared control block retaining the original admitted intent graph",
+            ),
+            (
+                "ChargedBuffer",
+                "typed buffer retaining per-intent allocation custody",
+            ),
+            (
+                "AllocationCharge",
+                "reservation from the original allocation pool",
+            ),
+            (
+                "IntentCustody",
+                "local reservations for aliases, account controllers and signature witnesses",
+            ),
+            ("LaneId", "lane identifier"),
+            ("StorageTicketId", "storage ticket identifier"),
+            (
+                "DaIngestAuthorizationV1",
+                "account authorization and quota charge identity of the DA ingest, signed by the account: proposal input",
+            ),
+            (
+                "DaPinScopeAuthorizationV1",
+                "producer signatures over the ticket, manifest, complete commitment digest and alias of the pin intent: proposal input",
+            ),
         ],
     },
     Carrier {
@@ -12192,7 +12284,13 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let envelope = carrier("node_network_envelope");
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
-    assert_eq!(network[0].1.len(), 11);
+    assert_eq!(network[0].1.len(), 12);
+    assert!(
+        network[0]
+            .1
+            .iter()
+            .any(|(name, kind)| name == "DaProposal" && kind == "Arc<Vec<u8>>")
+    );
     assert!(state_fields("node_network_envelope").is_empty());
     network[0]
         .1
@@ -12464,6 +12562,22 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
         ["unclassified field BlockPayload.shadow_epoch: u64"]
     );
     body_types[payload_at].1.pop();
+    // Pin-intent custody has its own Funded owner; new digest fields must be classified.
+    let pins = carrier("da_pin_intent_bundle");
+    let mut pin_types = carrier_types(pins);
+    let funded = position(&pin_types, "Funded");
+    pin_types[funded]
+        .1
+        .push(("shadow_root".to_owned(), "Hash".to_owned()));
+    assert_eq!(
+        unclassified_value_fields(&pin_types, pins.hashes, pins.opaque),
+        ["unclassified hash field Funded.shadow_root: Hash"]
+    );
+    assert_eq!(
+        unlisted_carrier_fields(pins, &pin_types),
+        ["unclassified field Funded.shadow_root: Hash"]
+    );
+
     // The commitment bundle has its own carrier so its private Storage/CanonicalParts
     // declarations cannot alias the proof-policy wrapper's identically named types.
     let da = carrier("da_commitment_bundle");
@@ -13289,6 +13403,16 @@ fn contract_section_states_every_publication_and_binding_rule_once() {
                     "Storage",
                     "CanonicalParts",
                     "DaCommitmentRecord"
+                ][..]
+            ),
+            (
+                "da_pin_intent_bundle",
+                &[
+                    "DaPinIntentBundle",
+                    "Storage",
+                    "CanonicalParts",
+                    "Funded",
+                    "DaPinIntent"
                 ][..]
             ),
             (

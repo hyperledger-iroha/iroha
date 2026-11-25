@@ -79,7 +79,7 @@ pub(super) fn prepare(
         .da_pin_intents()
         .and_then(|bundle| {
             bundle
-                .intents
+                .intents()
                 .iter()
                 .find(|intent| intent.storage_ticket == ticket_id)
         })

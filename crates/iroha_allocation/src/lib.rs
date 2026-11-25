@@ -45,7 +45,8 @@ mod refund_batch;
 mod retained_payload;
 
 pub use buffer::{
-    ChargedBuffer, ChargedBufferError, ChargedBufferFromChargeError, PrepaidBufferError,
+    ChargedBuffer, ChargedBufferError, ChargedBufferFromChargeError, PendingBufferCharge,
+    PrepaidBufferError, RetainedBufferError,
 };
 pub use charged_shared::{
     ChargedShared, PrepaidSharedError, ReservedChargedShared, SharedFromChargeError,

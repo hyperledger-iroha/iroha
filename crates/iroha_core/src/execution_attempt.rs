@@ -362,6 +362,7 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     use iroha_data_model::block::{BlockSignatureCustodyError, PreparedSignatureBlockError};
     use iroha_data_model::consensus::{NposPenaltyActionsCustodyError, ParentServiceCustodyError};
     use iroha_data_model::da::commitment::{DaCommitmentCustodyError, DaProofPolicyCustodyError};
+    use iroha_data_model::da::pin_intent::DaPinIntentCustodyError;
     use norito::core::{PreparedDecodeError, PreparedDecodeScopeError};
     fn buffer(error: ChargedBufferError) -> ExecutionDeferred {
         match error {
@@ -395,6 +396,9 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         return ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into());
     }
     match error {
+        PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Buffer(original)) => {
+            ExecutionAttemptError::Deferred(buffer(original))
+        }
         PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Buffer(
             original,
         ))
@@ -405,6 +409,7 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         | PreparedSignatureBlockError::Frame(original)
         | PreparedSignatureBlockError::Certificate(CertificateCustodyError::Decode(original))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Decode(original))
+        | PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Decode(original))
         | PreparedSignatureBlockError::Commitments(DaCommitmentCustodyError::Decode(original))
         | PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Decode(
             original,
@@ -421,6 +426,7 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         ))
         | PreparedSignatureBlockError::Certificate(CertificateCustodyError::Admission(original))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Admission(original))
+        | PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Admission(original))
         | PreparedSignatureBlockError::Commitments(DaCommitmentCustodyError::Admission(original)) => {
             ExecutionAttemptError::Deferred(original.into())
         }
@@ -450,6 +456,9 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             original @ SharedFromChargeError::Allocator { .. },
         ))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Control(
+            original @ SharedFromChargeError::Allocator { .. },
+        ))
+        | PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Control(
             original @ SharedFromChargeError::Allocator { .. },
         ))
         | PreparedSignatureBlockError::Commitments(DaCommitmentCustodyError::Control(

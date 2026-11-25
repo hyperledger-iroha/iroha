@@ -908,7 +908,7 @@ fn sanitize_pin_intents_with_lane_check(
             }),
         }
     }
-    for intent in canonical.intents {
+    for intent in canonical.into_untrusted_intents() {
         let key = (intent.lane_id, intent.epoch, intent.sequence);
         if !lane_is_active(intent.lane_id) {
             rejected.push(DaPinIntentValidationError::UnknownLane {
@@ -1092,7 +1092,7 @@ pub fn validate_pin_intent_authorizations(
     expected_network_id: NetworkId,
     account_controller: impl Fn(&AccountId) -> Option<AccountController>,
 ) -> Result<(), DaPinIntentValidationError> {
-    for intent in &bundle.intents {
+    for intent in bundle.intents() {
         let authorization = &intent.authorization;
         if authorization.lane_id != intent.lane_id
             || authorization.epoch != intent.epoch
@@ -1182,7 +1182,7 @@ pub fn validate_pin_intent_admission_policy(
     policy: Option<&iroha_data_model::da::ingest::DaIngestAdmissionPolicyV1>,
     lane_incarnation: impl Fn(LaneId) -> Option<Hash>,
 ) -> Result<(), DaPinIntentValidationError> {
-    if bundle.intents.is_empty() {
+    if bundle.is_empty() {
         return Ok(());
     }
     let Some(policy) = policy else {
@@ -1193,7 +1193,7 @@ pub fn validate_pin_intent_admission_policy(
         .map_err(|error| DaPinIntentValidationError::InvalidAdmissionPolicy {
             reason: error.to_string(),
         })?;
-    for intent in &bundle.intents {
+    for intent in bundle.intents() {
         let Some(incarnation) = lane_incarnation(intent.lane_id) else {
             return Err(DaPinIntentValidationError::InactiveAdmissionLane {
                 lane: intent.lane_id,
@@ -1324,20 +1324,21 @@ pub fn validate_pin_intent_bundle(
     lane_config: &LaneConfig,
     account_exists: impl Fn(&AccountId) -> bool,
 ) -> Result<(), DaPinIntentValidationError> {
-    if bundle.version != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
+    if bundle.version() != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
         return Err(DaPinIntentValidationError::UnsupportedVersion {
-            version: bundle.version,
+            version: bundle.version(),
         });
     }
-    validate_pin_intent_bundle_len(bundle.intents.len())?;
-    let (_kept, rejected) =
-        sanitize_pin_intents(bundle.intents.clone(), lane_config, account_exists);
+    validate_pin_intent_bundle_len(bundle.intents().len())?;
+    let (canonical, rejected) = sanitize_pin_intents(
+        bundle.intents().iter().cloned(),
+        lane_config,
+        account_exists,
+    );
     if let Some(error) = rejected.into_iter().next() {
         return Err(error);
     }
-    let canonical =
-        iroha_data_model::da::pin_intent::DaPinIntentBundle::new(bundle.intents.clone());
-    if let Some(index) = first_pin_intent_order_mismatch(&bundle.intents, &canonical.intents) {
+    if let Some(index) = first_pin_intent_order_mismatch(bundle.intents(), &canonical) {
         return Err(DaPinIntentValidationError::NonCanonicalOrder { index });
     }
     Ok(())
@@ -1353,20 +1354,18 @@ pub fn validate_pin_intent_bundle_against_nexus(
     nexus: &Nexus,
     account_exists: impl Fn(&AccountId) -> bool,
 ) -> Result<(), DaPinIntentValidationError> {
-    if bundle.version != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
+    if bundle.version() != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
         return Err(DaPinIntentValidationError::UnsupportedVersion {
-            version: bundle.version,
+            version: bundle.version(),
         });
     }
-    validate_pin_intent_bundle_len(bundle.intents.len())?;
-    let (_kept, rejected) =
-        sanitize_pin_intents_against_nexus(bundle.intents.clone(), nexus, account_exists);
+    validate_pin_intent_bundle_len(bundle.intents().len())?;
+    let (canonical, rejected) =
+        sanitize_pin_intents_against_nexus(bundle.intents().iter().cloned(), nexus, account_exists);
     if let Some(error) = rejected.into_iter().next() {
         return Err(error);
     }
-    let canonical =
-        iroha_data_model::da::pin_intent::DaPinIntentBundle::new(bundle.intents.clone());
-    if let Some(index) = first_pin_intent_order_mismatch(&bundle.intents, &canonical.intents) {
+    if let Some(index) = first_pin_intent_order_mismatch(bundle.intents(), &canonical) {
         return Err(DaPinIntentValidationError::NonCanonicalOrder { index });
     }
     Ok(())
@@ -1382,14 +1381,14 @@ pub fn validate_pin_intent_bundle_against_nexus_at_height(
     block_height: u64,
     account_exists: impl Fn(&AccountId) -> bool,
 ) -> Result<(), DaPinIntentValidationError> {
-    if bundle.version != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
+    if bundle.version() != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
         return Err(DaPinIntentValidationError::UnsupportedVersion {
-            version: bundle.version,
+            version: bundle.version(),
         });
     }
-    validate_pin_intent_bundle_len(bundle.intents.len())?;
-    let (_kept, rejected) = sanitize_pin_intents_against_nexus_at_height(
-        bundle.intents.clone(),
+    validate_pin_intent_bundle_len(bundle.intents().len())?;
+    let (canonical, rejected) = sanitize_pin_intents_against_nexus_at_height(
+        bundle.intents().iter().cloned(),
         nexus,
         block_height,
         account_exists,
@@ -1397,9 +1396,7 @@ pub fn validate_pin_intent_bundle_against_nexus_at_height(
     if let Some(error) = rejected.into_iter().next() {
         return Err(error);
     }
-    let canonical =
-        iroha_data_model::da::pin_intent::DaPinIntentBundle::new(bundle.intents.clone());
-    if let Some(index) = first_pin_intent_order_mismatch(&bundle.intents, &canonical.intents) {
+    if let Some(index) = first_pin_intent_order_mismatch(bundle.intents(), &canonical) {
         return Err(DaPinIntentValidationError::NonCanonicalOrder { index });
     }
     Ok(())
@@ -1707,8 +1704,10 @@ mod proof_policy_tests {
     fn validate_pin_intent_bundle_rejects_unsupported_version() {
         let lane_config = LaneConfig::default();
         let lane = lane_config.primary().lane_id;
-        let mut bundle = DaPinIntentBundle::new(vec![intent(lane, 1, 1, [1; 32], [2; 32])]);
-        bundle.version = DaPinIntentBundle::VERSION_V1 + 1;
+        let bundle = DaPinIntentBundle::from_untrusted_parts(
+            DaPinIntentBundle::VERSION_V1 + 1,
+            vec![intent(lane, 1, 1, [1; 32], [2; 32])],
+        );
         let err = validate_pin_intent_bundle(&bundle, &lane_config, |_| true)
             .expect_err("unsupported pin intent bundle version must fail");
         assert!(matches!(
@@ -1723,9 +1722,10 @@ mod proof_policy_tests {
         let lane = lane_config.primary().lane_id;
         let first = intent(lane, 1, 1, [0x21; 32], [0x31; 32]);
         let second = intent(lane, 1, 2, [0x22; 32], [0x32; 32]);
-        let mut bundle = DaPinIntentBundle::new(vec![first.clone(), second.clone()]);
-        assert_eq!(bundle.intents, vec![first.clone(), second.clone()]);
-        bundle.intents.swap(0, 1);
+        let canonical = DaPinIntentBundle::new(vec![first.clone(), second.clone()]);
+        assert_eq!(canonical.intents(), &[first.clone(), second.clone()]);
+        let bundle =
+            DaPinIntentBundle::from_untrusted_parts(canonical.version(), vec![second, first]);
         let err = validate_pin_intent_bundle(&bundle, &lane_config, |_| true)
             .expect_err("non-canonical pin intent order must fail");
         assert!(matches!(

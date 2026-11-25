@@ -1154,3 +1154,35 @@ fn borrowed_key_validation_keeps_native_relation_and_original_limits_without_all
         }
     }
 }
+
+#[test]
+fn one_pass_retained_key_reuses_exact_prepaid_charge_after_physical_refusal() {
+    let _flags = DecodeFlagsGuard::enter(0);
+    let pair = KeyPair::from_seed(vec![71; 32], Algorithm::Ed25519);
+    let original = pair.public_key();
+    let bytes = encode(original);
+    let layout = original.retained_allocation_layout();
+    let pool = AllocationBudget::new(layout.size());
+    let mut pending = iroha_allocation::PendingBufferCharge::default();
+    let refused = with_allocation_failure(layout.size(), || {
+        PreparedPublicKeyDecode::try_decode_payload_retained(&bytes, &pool, &mut pending)
+    });
+    assert!(
+        matches!(refused, Err(RetainedPublicKeyDecodeError::Decode(PublicKeyDecodeAdmissionError::Allocation(ChargedBufferError::Allocator {requested_bytes}))) if requested_bytes == layout.size())
+    );
+    assert_eq!(pending.layout(), Some(layout));
+    assert_eq!(pool.reserved_bytes(), layout.size());
+    let other = AllocationBudget::new(layout.size());
+    assert!(matches!(
+        PreparedPublicKeyDecode::try_decode_payload_retained(&bytes, &other, &mut pending),
+        Err(RetainedPublicKeyDecodeError::Destination)
+    ));
+    pool.set_limit_bytes(0);
+    let key =
+        PreparedPublicKeyDecode::try_decode_payload_retained(&bytes, &pool, &mut pending).unwrap();
+    assert_eq!(key.get(), original);
+    assert!(key.belongs_to(&pool));
+    assert_eq!(pending.layout(), None);
+    drop(key);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

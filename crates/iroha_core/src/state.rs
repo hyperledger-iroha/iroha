@@ -28311,7 +28311,7 @@ impl State {
         intents: &[iroha_data_model::da::pin_intent::DaPinIntent],
     ) -> BTreeMap<iroha_data_model::da::pin_intent::DaPinIntent, usize> {
         iroha_data_model::da::pin_intent::DaPinIntentBundle::new(intents.to_vec())
-            .intents
+            .into_untrusted_intents()
             .into_iter()
             .enumerate()
             .map(|(idx, intent)| (intent, idx))

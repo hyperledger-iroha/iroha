@@ -8,7 +8,6 @@ use crate::{
     },
     sorafs::pin_registry::ManifestDigest,
 };
-use core::cmp::Ordering;
 use iroha_crypto::{Hash, HashOf};
 use iroha_model_base::topology::LaneId;
 use iroha_schema::IntoSchema;
@@ -34,7 +33,7 @@ pub const MAX_DA_PIN_INTENT_ALIAS_BYTES: usize = 256;
     DeriveJsonSerialize,
     DeriveJsonDeserialize,
 )]
-#[norito(deny_unknown_fields)]
+#[norito(deny_unknown_fields, decode_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::da::pin_intent::DaPinIntent")]
 pub struct DaPinIntent {
@@ -79,112 +78,8 @@ impl DaPinIntent {
         }
     }
 }
-/// Bundle of pin intents embedded into a block payload.
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    Eq,
-    Encode,
-    Decode,
-    IntoSchema,
-    DeriveJsonSerialize,
-    DeriveJsonDeserialize,
-)]
-#[norito(deny_unknown_fields)]
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_data_model::da::pin_intent::DaPinIntentBundle")]
-pub struct DaPinIntentBundle {
-    /// Bundle layout version.
-    pub version: u16,
-    /// Ordered pin intent entries.
-    pub intents: Vec<DaPinIntent>,
-}
-impl DaPinIntentBundle {
-    /// Initial version identifier for on-chain pin intent bundles.
-    pub const VERSION_V1: u16 = 1;
-    /// Construct a bundle using the latest supported version.
-    #[must_use]
-    pub fn new(intents: Vec<DaPinIntent>) -> Self {
-        let mut intents = intents;
-        intents.sort_by_cached_key(|intent| {
-            (
-                intent.lane_id.as_u32(),
-                intent.epoch,
-                intent.sequence,
-                *intent.storage_ticket.as_bytes(),
-                *intent.manifest_hash.as_bytes(),
-                intent.alias.clone(),
-                encode_canonical(&intent.authorization)
-                    .expect("DA ingest authorization must have a canonical Norito encoding"),
-                encode_canonical(&intent.pin_scope_authorization)
-                    .expect("DA pin-scope authorization must have a canonical Norito encoding"),
-            )
-        });
-        Self {
-            version: Self::VERSION_V1,
-            intents,
-        }
-    }
-    /// Returns `true` if there are no pin intents in the bundle.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.intents.is_empty()
-    }
-    /// Canonical Merkle root over the bundled pin intents.
-    ///
-    /// Leaves and internal nodes use distinct, versioned hash domains. Odd leaves are promoted
-    /// unchanged to the next layer instead of being duplicated.
-    #[must_use]
-    pub fn merkle_root(&self) -> Option<Hash> {
-        if self.intents.is_empty() {
-            return None;
-        }
-        let mut layer: Vec<Hash> = self.intents.iter().map(pin_intent_leaf_hash).collect();
-        while layer.len() > 1 {
-            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-            let mut iter = layer.chunks(2);
-            for pair in iter.by_ref() {
-                let combined = if pair.len() == 1 {
-                    pair[0]
-                } else {
-                    pin_intent_internal_hash(&pair[0], &pair[1])
-                };
-                next.push(combined);
-            }
-            layer = next;
-        }
-        layer.pop()
-    }
-    /// Header commitment to the V1 tree shape, leaf count, and Merkle root.
-    #[must_use]
-    pub fn merkle_commitment(&self) -> Option<HashOf<Self>> {
-        let leaf_count = u32::try_from(self.intents.len()).ok()?;
-        let root = self.merkle_root()?;
-        Some(pin_intent_merkle_commitment(
-            self.version,
-            leaf_count,
-            &root,
-        ))
-    }
-}
-impl Default for DaPinIntentBundle {
-    fn default() -> Self {
-        Self::new(Vec::new())
-    }
-}
-impl PartialOrd for DaPinIntentBundle {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for DaPinIntentBundle {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.version
-            .cmp(&other.version)
-            .then_with(|| self.intents.cmp(&other.intents))
-    }
-}
+mod bundle;
+pub use bundle::{DaPinIntentBundle, DaPinIntentCustodyError, PreparedDaPinIntentBundle};
 /// Pin intent annotated with its position inside a block payload.
 #[derive(
     Clone,
@@ -321,7 +216,7 @@ mod tests {
         });
         authorization
     }
-    fn test_intent(
+    pub(super) fn test_intent(
         lane: LaneId,
         epoch: u64,
         sequence: u64,
@@ -414,7 +309,7 @@ mod tests {
         );
         let bundle = DaPinIntentBundle::new(vec![first.clone(), second.clone(), third.clone()]);
         let ordered: Vec<(u32, u64, u64, StorageTicketId)> = bundle
-            .intents
+            .intents()
             .iter()
             .map(|intent| {
                 (

@@ -92,6 +92,38 @@ impl std::error::Error for PublicKeyDecodeAdmissionError {
     }
 }
 
+/// Original one-pass public-key decode failure or a changed prepaid destination.
+#[derive(Debug)]
+pub enum RetainedPublicKeyDecodeError {
+    /// The same codec, admission or physical allocation error as the one-shot decoder.
+    Decode(PublicKeyDecodeAdmissionError),
+    /// A pending charge belongs to a different original pool or backing layout.
+    Destination,
+}
+impl From<Error> for RetainedPublicKeyDecodeError {
+    fn from(error: Error) -> Self {
+        Self::Decode(error.into())
+    }
+}
+impl std::fmt::Display for RetainedPublicKeyDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(error) => error.fmt(f),
+            Self::Destination => {
+                f.write_str("public key pending backing has another pool or layout")
+            }
+        }
+    }
+}
+impl std::error::Error for RetainedPublicKeyDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            Self::Destination => None,
+        }
+    }
+}
+
 /// Original JSON syntax/resource failure or a distinct original-pool key refusal.
 #[derive(Debug)]
 pub enum PublicKeyJsonAdmissionError {
@@ -428,15 +460,46 @@ impl PreparedPublicKeyDecode {
         bytes: &[u8],
         budget: &AllocationBudget,
     ) -> Result<ChargedPublicKey, PublicKeyDecodeAdmissionError> {
+        match Self::try_decode_payload_retained(bytes, budget, &mut Default::default()) {
+            Ok(key) => Ok(key),
+            Err(RetainedPublicKeyDecodeError::Decode(error)) => Err(error),
+            Err(RetainedPublicKeyDecodeError::Destination) => {
+                unreachable!("one-shot slot starts empty")
+            }
+        }
+    }
+
+    /// Decode and allocate a compact public key in a single pass, retaining its exact
+    /// original backing charge in `pending` on physical refusal. The caller owns the
+    /// immutable source binding. Logical checks run in the active scope on every call.
+    ///
+    /// # Errors
+    /// Returns the unchanged codec/admission/allocator cause, or a local destination mismatch.
+    pub fn try_decode_payload_retained(
+        bytes: &[u8],
+        budget: &AllocationBudget,
+        pending: &mut iroha_allocation::PendingBufferCharge,
+    ) -> Result<ChargedPublicKey, RetainedPublicKeyDecodeError> {
         public_key_decode::with_decoded_compact(bytes, true, |algorithm, payload| {
             let exact_bytes = public_key_decode::reserve_compact_decode_backing(payload.len())?;
-            let mut backing = ChargedBuffer::new(exact_bytes, budget)
-                .map_err(PublicKeyDecodeAdmissionError::Allocation)?;
+            let mut backing =
+                pending
+                    .allocate(exact_bytes, budget)
+                    .map_err(|error| match error {
+                        iroha_allocation::RetainedBufferError::Allocation(error) => {
+                            RetainedPublicKeyDecodeError::Decode(
+                                PublicKeyDecodeAdmissionError::Allocation(error),
+                            )
+                        }
+                        iroha_allocation::RetainedBufferError::Destination => {
+                            RetainedPublicKeyDecodeError::Destination
+                        }
+                    })?;
             backing.push_reserved(PublicKeyCompact::algorithm_tag(algorithm));
             for &byte in payload {
                 backing.push_reserved(byte);
             }
-            Ok::<_, PublicKeyDecodeAdmissionError>(PublicKey::bind_compact_allocation(backing))
+            Ok::<_, RetainedPublicKeyDecodeError>(PublicKey::bind_compact_allocation(backing))
         })
         .map(|(owner, _)| owner)
     }

@@ -272,7 +272,7 @@ fn build_active_proof_from_state(
     Ok((|| {
         let bundle = block.as_ref().da_pin_intents()?;
         let index = usize::try_from(target.location.index_in_bundle).ok()?;
-        if bundle.intents.get(index) != Some(&target.intent) {
+        if bundle.intents().get(index) != Some(&target.intent) {
             return None;
         }
         build_da_pin_intent_proof(bundle, target.location.block_height, index)
@@ -624,7 +624,7 @@ mod tests {
         block_hashes.commit_for_tests();
         app.state.update_latest_block_header_cache_for_tests(header);
         let entries = bundle_for_store
-            .intents
+            .intents()
             .iter()
             .cloned()
             .enumerate()

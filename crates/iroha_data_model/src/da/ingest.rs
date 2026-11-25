@@ -501,7 +501,7 @@ pub enum DaIngestAdmissionPolicyError {
     DeriveJsonSerialize,
     DeriveJsonDeserialize,
 )]
-#[norito(deny_unknown_fields)]
+#[norito(deny_unknown_fields, decode_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::da::ingest::DaIngestSignatureV1")]
 pub struct DaIngestSignatureV1 {
@@ -525,7 +525,7 @@ pub struct DaIngestSignatureV1 {
     DeriveJsonSerialize,
     DeriveJsonDeserialize,
 )]
-#[norito(deny_unknown_fields)]
+#[norito(deny_unknown_fields, decode_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::da::ingest::DaPinScopeSignatureV1")]
 pub struct DaPinScopeSignatureV1 {
@@ -552,7 +552,7 @@ pub struct DaPinScopeSignatureV1 {
     DeriveJsonSerialize,
     DeriveJsonDeserialize,
 )]
-#[norito(deny_unknown_fields)]
+#[norito(deny_unknown_fields, decode_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::da::ingest::DaIngestAuthorizationV1")]
 pub struct DaIngestAuthorizationV1 {
@@ -633,7 +633,7 @@ impl DaIngestAuthorizationV1 {
     DeriveJsonSerialize,
     DeriveJsonDeserialize,
 )]
-#[norito(deny_unknown_fields)]
+#[norito(deny_unknown_fields, decode_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::da::ingest::DaPinScopeV1")]
 pub struct DaPinScopeV1 {
@@ -741,7 +741,7 @@ impl DaPinScopeV1 {
     DeriveJsonSerialize,
     DeriveJsonDeserialize,
 )]
-#[norito(deny_unknown_fields)]
+#[norito(deny_unknown_fields, decode_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::da::ingest::DaPinScopeAuthorizationV1")]
 pub struct DaPinScopeAuthorizationV1 {
