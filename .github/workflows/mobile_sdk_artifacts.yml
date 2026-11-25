@@ -225,6 +225,10 @@ jobs:
       contents: read
     env:
       IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
+      # Release owner selection of the wallet runtime authority embedded in every
+      # native slice (see docs/norito_bridge_release.md). Unset fails closed.
+      MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}
+      MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -417,6 +421,10 @@ jobs:
     env:
       IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/debug
       IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
+      # Release owner selection of the wallet runtime authority embedded in every
+      # native slice (see docs/norito_bridge_release.md). Unset fails closed.
+      MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}
+      MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -537,12 +545,22 @@ jobs:
           echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$fixture_generator" >> "$GITHUB_ENV"
       - name: Make reviewed Iroha source read-only
         run: chmod -R a-w "$GITHUB_WORKSPACE"
+      - name: Reopen only the Gradle project directories
+        run: |
+          # Gradle 9 refuses to configure a project directory it cannot write to.
+          # Every reviewed file stays read-only; only the Gradle project directories
+          # reopen, and build, cache and report outputs stay in the external roots.
+          cd "$GITHUB_WORKSPACE"
+          chmod u+w kotlin kotlin/core-jvm kotlin/tools kotlin/client-android \
+            kotlin/kagemusha-wallet-android java/iroha_android java/iroha_android/jvm \
+            java/iroha_android/android java/iroha_android/core java/iroha_android/samples-android
       - name: Build Android native bridge libraries
         working-directory: kotlin
         run: >-
           ./gradlew
           --no-daemon
           --no-configuration-cache
+          --no-problems-report
           --project-cache-dir "$MOBILE_SDK_ANDROID_PROJECT_CACHE_DIR"
           -Djava.io.tmpdir="$MOBILE_SDK_ANDROID_GRADLE_TMP_DIR"
           -Dkotlin.daemon.runFilesPath="$MOBILE_SDK_ANDROID_GRADLE_TMP_DIR/kotlin-daemon"
@@ -552,6 +570,7 @@ jobs:
         run: |
           ./gradlew --no-daemon --no-build-cache --rerun-tasks \
             --no-configuration-cache \
+            --no-problems-report \
             --project-cache-dir "$MOBILE_SDK_ANDROID_PROJECT_CACHE_DIR" \
             -Djava.io.tmpdir="$MOBILE_SDK_ANDROID_GRADLE_TMP_DIR" \
             -Dkotlin.daemon.runFilesPath="$MOBILE_SDK_ANDROID_GRADLE_TMP_DIR/kotlin-daemon" \
@@ -595,6 +614,7 @@ jobs:
           ./gradlew \
             --no-daemon \
             --no-configuration-cache \
+            --no-problems-report \
             --project-cache-dir "$MOBILE_SDK_ANDROID_PROJECT_CACHE_DIR/java-sorafs" \
             -Djava.io.tmpdir="$MOBILE_SDK_ANDROID_GRADLE_TMP_DIR/java-sorafs" \
             -Dkotlin.daemon.runFilesPath="$MOBILE_SDK_ANDROID_GRADLE_TMP_DIR/kotlin-daemon-java-sorafs" \
@@ -607,6 +627,8 @@ jobs:
         env:
           ANDROID_TRANSPORT_GUARD_AAR: ${{ runner.temp }}/iroha-mobile-android-artifacts/gradle-build/iroha-android/android/outputs/aar/android-release.aar
         run: bash ci/check_android_transport_guard.sh
+      - name: Verify the reviewed source stayed unchanged
+        run: test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - name: Validate Android mobile SDK artifact
         run: bash scripts/check_mobile_sdk_artifacts.sh --android-only --require-built-android
       - name: Package Android mobile SDK artifact
