@@ -651,71 +651,53 @@ check_source_contract() {
   fi
 }
 
-check_binary_symbols() {
-  local binary="$1"
-  local label="$2"
-  local nm_mode="$3"
-  local symbols
-  if ! command -v nm >/dev/null 2>&1; then
-    fail "nm is required to inspect $label"
+check_android_binary_symbols() {
+  local binary="$1" label="$2" symbols
+  if ! symbols="$(nm -D --defined-only "$binary" | awk '{print $NF}')"; then
+    fail "could not read the native symbol table for $label"
     return
   fi
-  if [[ "$nm_mode" == "apple" ]]; then
-    symbols="$(nm -gUj "$binary" 2>/dev/null || true)"
-  else
-    symbols="$(nm -D --defined-only "$binary" 2>/dev/null | awk '{print $NF}' || true)"
-  fi
   [[ -n "$symbols" ]] || { fail "$label has no inspectable exported symbols"; return; }
-  local symbol
-  if [[ "$nm_mode" == "elf" ]]; then
-    for symbol in "${REQUIRED_WALLET_JNI_SYMBOLS[@]}" "${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[@]}" "${REQUIRED_PRIVACY_JNI_SYMBOLS[@]}" "${REQUIRED_LAYOUT_JNI_SYMBOLS[@]}"; do
-      if ! grep -Fxq "$symbol" <<<"$symbols"; then
-        fail "$label is missing $symbol"
-      fi
-    done
-    for symbol in "${RETIRED_AUTH_JNI_SYMBOLS[@]}"; do
-      if grep -Fxq "$symbol" <<<"$symbols"; then
-        fail "$label exposes retired first-device JNI symbol $symbol"
-      fi
-    done
-    local retired_jni_prefix
-    for retired_jni_prefix in \
-      Java_org_hyperledger_iroha_sdk_offline_Kagemusha \
-      Java_org_hyperledger_iroha_sdk_offline_probe_Kagemusha \
-      Java_org_hyperledger_iroha_sdk_offline_wallet_Kagemusha \
-      Java_org_hyperledger_iroha_sdk_offline_probe_Pixel6TestnetDiagnosticSelectionJniV1_; do
-      while IFS= read -r symbol; do
-        [[ -n "$symbol" ]] || continue
-        case " ${REQUIRED_WALLET_JNI_SYMBOLS[*]} ${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[*]} " in
-          *" ${symbol} "*) ;;
-          *) fail "$label exposes a retired KAGEMUSHA JNI namespace: $symbol" ;;
-        esac
-      done < <(grep -E "^${retired_jni_prefix}" <<<"$symbols" || true)
-    done
+  # Walk the exported table once, then check membership for each required name.
+  if ! /usr/bin/awk -v label="$label" \
+      -v required_c="${REQUIRED_PROTOCOL_C_SYMBOLS[*]}" -v retired_c="${RETIRED_PROTOCOL_C_SYMBOLS[*]}" \
+      -v retired_prefix="$RETIRED_KAGEMUSHA_C_PREFIX" -v retired_jni="${RETIRED_AUTH_JNI_SYMBOLS[*]}" \
+      -v wallet_jni="${REQUIRED_WALLET_JNI_SYMBOLS[*]} ${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[*]}" \
+      -v other_jni="${REQUIRED_PRIVACY_JNI_SYMBOLS[*]} ${REQUIRED_LAYOUT_JNI_SYMBOLS[*]}" '
+    function report(message) { print label " " message > "/dev/stderr"; failed = 1 }
+    BEGIN {
+      count_c = split(required_c, ordered_c)
+      for (i = 1; i <= count_c; i++) current_c[ordered_c[i]] = 1
+      n = split(retired_c, names)
+      for (i = 1; i <= n; i++) forbidden_c[names[i]] = 1
+      count_jni = split(wallet_jni " " other_jni, ordered_jni)
+      n = split(wallet_jni, names)
+      for (i = 1; i <= n; i++) current_wallet[names[i]] = 1
+      n = split(retired_jni, names)
+      for (i = 1; i <= n; i++) forbidden_jni[names[i]] = 1
+    }
+    NF {
+      symbol = $0
+      if (symbol ~ /^Java_/) {
+        exported_jni[symbol] = 1
+        if (symbol in forbidden_jni) report("exposes retired first-device JNI symbol " symbol)
+        if (symbol ~ /^Java_org_hyperledger_iroha_sdk_offline_((probe_|wallet_)?Kagemusha|probe_Pixel6TestnetDiagnosticSelectionJniV1_)/ && !(symbol in current_wallet))
+          report("exposes a retired KAGEMUSHA JNI namespace: " symbol)
+      }
+      sub(/^_/, "", symbol)
+      if (symbol in current_c) found_c[symbol] = 1
+      if (symbol in forbidden_c) report("exposes retired protocol symbol " symbol)
+      if (index(symbol, retired_prefix) == 1 || (index(symbol, "connect_norito_kagemusha_") == 1 && !(symbol in current_c)))
+        report("exposes a retired KAGEMUSHA C namespace: " symbol)
+    }
+    END {
+      for (i = 1; i <= count_c; i++) if (!(ordered_c[i] in found_c)) report("is missing " ordered_c[i])
+      for (i = 1; i <= count_jni; i++) if (!(ordered_jni[i] in exported_jni)) report("is missing " ordered_jni[i])
+      exit failed
+    }
+  ' <<<"$symbols"; then
+    fail "$label failed native export validation"
   fi
-  for symbol in "${REQUIRED_PROTOCOL_C_SYMBOLS[@]}"; do
-    if ! grep -Eq "^_?${symbol}$" <<<"$symbols"; then
-      fail "$label is missing $symbol"
-    fi
-  done
-  for symbol in "${RETIRED_PROTOCOL_C_SYMBOLS[@]}"; do
-    if grep -Eq "^_?${symbol}$" <<<"$symbols"; then
-      fail "$label exposes retired protocol symbol $symbol"
-    fi
-  done
-  if grep -Eq "^_?${RETIRED_KAGEMUSHA_C_PREFIX}" <<<"$symbols"; then
-    fail "$label exposes a retired KAGEMUSHA C namespace"
-  fi
-  # Only the exact current wallet entries above are admitted. Prefix matching
-  # identifies candidates for rejection; it never approves an unknown export.
-  while IFS= read -r symbol; do
-    [[ -n "$symbol" ]] || continue
-    symbol="${symbol#_}"
-    case " ${REQUIRED_PROTOCOL_C_SYMBOLS[*]} " in
-      *" ${symbol} "*) ;;
-      *) fail "$label exposes a retired KAGEMUSHA C namespace: $symbol" ;;
-    esac
-  done < <(grep -E '^_?connect_norito_kagemusha_' <<<"$symbols" || true)
 }
 
 check_apple() {
@@ -747,6 +729,9 @@ check_apple() {
       --swift-loader "$loader"
       --verify-repository-provenance
     )
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      validation+=(--inspect-native-exports)
+    fi
     if [[ "$LOCAL_INTEGRATION" == "1" ]]; then
       validation+=(--local-integration)
     fi
@@ -758,14 +743,6 @@ check_apple() {
     fi
   fi
 
-  if [[ "$(uname -s)" == "Darwin" && -d "$xcframework" ]]; then
-    local slice
-    for slice in ios-arm64 ios-arm64_x86_64-simulator macos-arm64_x86_64; do
-      local binary="$xcframework/$slice/libNoritoBridge.a"
-      require_file "$binary" "NoritoBridge $slice library"
-      [[ -f "$binary" ]] && check_binary_symbols "$binary" "NoritoBridge $slice" apple
-    done
-  fi
 }
 
 check_android() {
@@ -831,7 +808,7 @@ check_android() {
   for abi in arm64-v8a armeabi-v7a x86_64; do
     local archive_entry="jni/$abi/libconnect_norito_bridge.so"
     if unzip -p "$aar" "$archive_entry" >"$tmp/$abi.so"; then
-      check_binary_symbols "$tmp/$abi.so" "client-android $abi bridge" elf
+      check_android_binary_symbols "$tmp/$abi.so" "client-android $abi bridge"
     else
       fail "unable to extract client-android $abi bridge"
     fi
