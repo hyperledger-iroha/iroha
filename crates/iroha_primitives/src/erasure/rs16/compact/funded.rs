@@ -234,8 +234,8 @@ mod tests {
     #[test]
     fn funded_jobs_charge_exact_backing_and_match_reference() {
         for (k, m, row, len, scratch_bytes) in [
-            (4, 2, 256 * 1024, 1_048_579, 88),
-            (3, 3, 64, 1000, 60),
+            (4, 2, 256 * 1024, 1_048_579, 40),
+            (3, 3, 64, 1000, 36),
             (1, 1, 2, 1, 8),
         ] {
             let payload = reference::bytes(0xF00D ^ len as u64, len);

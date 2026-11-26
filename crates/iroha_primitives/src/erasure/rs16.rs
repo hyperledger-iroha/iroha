@@ -9,11 +9,13 @@
 pub mod compact;
 #[path = "rs16/kernel.rs"]
 mod kernel;
+#[path = "rs16/product.rs"]
+pub mod product;
 #[cfg(test)]
 #[path = "rs16/reference.rs"]
 mod reference;
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -129,75 +131,120 @@ fn invert(k: usize, matrix: &mut [u16], inverse: &mut [u16]) -> Result<(), Rs16E
     }
     Ok(())
 }
-/// The sole generator construction: row-major `m x k` systematic parity coefficients in
-/// `parity`, using `matrix` and `inverse` (`k x k` each) as scratch.
-fn prepare(
-    k: usize,
-    m: usize,
-    matrix: &mut [u16],
-    inverse: &mut [u16],
-    parity: &mut [u16],
-) -> Result<(), Rs16Error> {
-    for row in 0..k {
-        for column in 0..k {
-            matrix[row * k + column] = if row == 0 || column == 0 {
-                1
-            } else {
-                gf_pow(row * column)
-            };
-        }
+/// Inverse products of node differences for consecutive evaluation points x_i = 2^i.
+/// With D_i = product_{j != i}(x_i + x_j), the ratio D_i / D_{i-1} is
+/// 2^(k-1-i) * (1 + 2^i) / (1 + 2^(k-i)). Distinct field nodes make each divisor nonzero.
+fn systematic_weights(weights: &mut [u16]) -> Result<(), Rs16Error> {
+    let k = weights.len();
+    if k == 0 || k > ORDER_MINUS_ONE {
+        return Err(Rs16Error);
     }
-    invert(k, matrix, inverse)?;
-    for row in 0..m {
-        for column in 0..k {
-            let mut value = 0;
-            for source in 0..k {
-                let coefficient = if source == 0 {
-                    1
-                } else {
-                    gf_pow((k + row) * source)
-                };
-                value ^= gf_mul(coefficient, inverse[source * k + column]);
-            }
-            parity[row * k + column] = value;
-        }
+    let first = (1..k).fold(1, |product, j| gf_mul(product, 1 ^ gf_pow(j)));
+    weights[0] = gf_inv(first).ok_or(Rs16Error)?;
+    for i in 1..k {
+        let divisor = gf_mul(gf_pow(k - 1 - i), 1 ^ gf_pow(i));
+        let ratio = gf_mul(1 ^ gf_pow(k - i), gf_inv(divisor).ok_or(Rs16Error)?);
+        weights[i] = gf_mul(weights[i - 1], ratio);
     }
     Ok(())
 }
-type ParityCache = OnceLock<Mutex<HashMap<(usize, usize), Arc<[u16]>>>>;
-/// Memoized [`prepare`] output for the owned-row API, whose Torii column stripes can have
-/// thousands of data rows; the compact codec prepares into its caller-owned workspace.
-fn parity_coefficients(data_shards: usize, parity_shards: usize) -> Result<Arc<[u16]>, Rs16Error> {
-    static CACHE: ParityCache = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(data_shards, parity_shards))
-        .cloned();
-    if let Some(entry) = cached {
-        return Ok(entry);
+
+/// Evaluate the Lagrange basis of distinct nodes at a point outside that set.
+/// In characteristic two, subtraction and addition are both XOR.
+fn interpolation_row(
+    at: u16,
+    nodes: impl Iterator<Item = u16> + Clone,
+    weights: &[u16],
+    coefficients: &mut [u16],
+) -> Result<(), Rs16Error> {
+    let numerator = nodes
+        .clone()
+        .fold(1, |product, node| gf_mul(product, at ^ node));
+    for ((out, weight), node) in coefficients.iter_mut().zip(weights).zip(nodes) {
+        let reciprocal = gf_inv(at ^ node).ok_or(Rs16Error)?;
+        *out = gf_mul(gf_mul(numerator, reciprocal), *weight);
     }
-    data_shards
-        .checked_add(parity_shards)
-        .filter(|total| data_shards != 0 && parity_shards != 0 && *total <= ORDER_MINUS_ONE)
+    Ok(())
+}
+
+/// Generate the canonical systematic parity coefficients in O(k + k*m) field operations.
+fn prepare(weights: &mut [u16], parity: &mut [u16]) -> Result<(), Rs16Error> {
+    let k = weights.len();
+    systematic_weights(weights)?;
+    for (row, coefficients) in parity.chunks_exact_mut(k).enumerate() {
+        interpolation_row(gf_pow(k + row), (0..k).map(gf_pow), weights, coefficients)?;
+    }
+    Ok(())
+}
+
+// A stream of distinct legal geometries must not retain every generator for the life of a node.
+const CACHE_WORDS: usize = (1 << 20) / size_of::<u16>();
+const CACHE_ENTRIES: usize = 32;
+type Generator = Arc<Vec<u16>>;
+
+#[derive(Default)]
+struct ParityCache {
+    entries: VecDeque<((usize, usize), Generator)>,
+    words: usize,
+}
+
+impl ParityCache {
+    fn get(&self, key: (usize, usize)) -> Option<Generator> {
+        self.entries
+            .iter()
+            .find(|(shape, _)| *shape == key)
+            .map(|(_, value)| Arc::clone(value))
+    }
+
+    fn retain(&mut self, key: (usize, usize), value: Generator) -> Generator {
+        if let Some(cached) = self.get(key) {
+            return cached;
+        }
+        if value.len() <= CACHE_WORDS {
+            while self.entries.len() == CACHE_ENTRIES || self.words + value.len() > CACHE_WORDS {
+                let Some((_, oldest)) = self.entries.pop_front() else {
+                    break;
+                };
+                self.words -= oldest.len();
+            }
+            // The generator is already valid. A cache metadata allocation refusal
+            // must not discard the caller's usable coefficients.
+            if self.entries.try_reserve(1).is_err() {
+                return value;
+            }
+            self.words += value.len();
+            self.entries.push_back((key, Arc::clone(&value)));
+        }
+        value
+    }
+}
+
+fn coefficient_storage(words: usize) -> Result<Vec<u16>, Rs16Error> {
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(words).map_err(|_| Rs16Error)?;
+    storage.resize(words, 0);
+    Ok(storage)
+}
+
+/// Bounded reuse for the owned-row API. Construct outside the lock. Active callers retain
+/// their generator through eviction; the compact codec uses only caller-owned workspace.
+fn parity_coefficients(k: usize, m: usize) -> Result<Generator, Rs16Error> {
+    static CACHE: OnceLock<Mutex<ParityCache>> = OnceLock::new();
+    k.checked_add(m)
+        .filter(|total| k != 0 && m != 0 && *total <= ORDER_MINUS_ONE)
         .ok_or(Rs16Error)?;
-    let mut matrix = vec![0u16; data_shards * data_shards];
-    let mut inverse = vec![0u16; data_shards * data_shards];
-    let mut parity = vec![0u16; data_shards * parity_shards];
-    prepare(
-        data_shards,
-        parity_shards,
-        &mut matrix,
-        &mut inverse,
-        &mut parity,
-    )?;
-    let parity: Arc<[u16]> = parity.into();
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((data_shards, parity_shards), parity.clone());
-    Ok(parity)
+    let cache = CACHE.get_or_init(|| Mutex::new(ParityCache::default()));
+    let lock = || {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(cached) = lock().get((k, m)) {
+        return Ok(cached);
+    }
+    let mut parity = coefficient_storage(k.checked_mul(m).ok_or(Rs16Error)?)?;
+    prepare(&mut coefficient_storage(k)?, &mut parity)?;
+    Ok(lock().retain((k, m), Arc::new(parity)))
 }
 /// Every backend this host can run, scalar first, regardless of the global SIMD toggle.
 #[cfg(test)]
@@ -433,16 +480,71 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>();
-            assert_eq!(&*coefficients, expected.as_slice(), "{k}+{m}");
-            assert!(Arc::ptr_eq(
-                &coefficients,
-                &parity_coefficients(k, m).expect("cached")
-            ));
+            assert_eq!(coefficients.as_slice(), expected.as_slice(), "{k}+{m}");
         }
         let mut singular = vec![1, 1, 1, 1];
         let mut inverse = vec![0; 4];
         assert_eq!(invert(2, &mut singular, &mut inverse), Err(Rs16Error));
     }
+    #[test]
+    fn barycentric_weights_match_direct_products_and_reject_coincident_points() {
+        for k in [1, 2, 3, 5, 17, 65] {
+            let nodes: Vec<_> = (0..k).map(|i| reference::pow(2, i as u64)).collect();
+            let mut weights = vec![0; k];
+            systematic_weights(&mut weights).unwrap();
+            for (&node, &weight) in nodes.iter().zip(&weights) {
+                let denominator = nodes
+                    .iter()
+                    .copied()
+                    .filter(|&other| other != node)
+                    .fold(1, |acc, other| reference::mul(acc, node ^ other));
+                assert_eq!(reference::mul(denominator, weight), 1);
+            }
+            assert_eq!(
+                interpolation_row(nodes[0], nodes.iter().copied(), &weights, &mut vec![0; k]),
+                Err(Rs16Error)
+            );
+        }
+        assert_eq!(systematic_weights(&mut []), Err(Rs16Error));
+    }
+
+    #[test]
+    fn final_field_point_interpolates_a_known_quadratic() {
+        let k = ORDER_MINUS_ONE - 1;
+        let row = parity_coefficients(k, 1).unwrap();
+        let polynomial = |x| 0x19 ^ reference::mul(x, 0xa6b9 ^ reference::mul(0x37, x));
+        let mut x = 1;
+        let mut result = 0;
+        for &coefficient in row.iter() {
+            result ^= reference::mul(coefficient, polynomial(x));
+            x = reference::mul(x, 2);
+        }
+        assert_eq!(result, polynomial(x));
+    }
+
+    #[test]
+    fn generator_cache_limits_retention_without_invalidating_live_readers() {
+        let mut cache = ParityCache::default();
+        let stored = cache.retain((2, 1), Arc::new(vec![2, 3]));
+        assert!(Arc::ptr_eq(
+            &stored,
+            &cache.retain((2, 1), Arc::new(vec![2, 3]))
+        ));
+        for width in 1..=CACHE_ENTRIES {
+            cache.retain((width, 2), Arc::new(vec![0; width * 2]));
+        }
+        assert!(cache.get((2, 1)).is_none());
+        assert_eq!(stored.as_slice(), &[2, 3]);
+        assert_eq!(cache.entries.len(), CACHE_ENTRIES);
+        cache.retain((512, 1024), Arc::new(vec![1; CACHE_WORDS]));
+        assert_eq!((cache.entries.len(), cache.words), (1, CACHE_WORDS));
+        let oversized = cache.retain((513, 1024), Arc::new(vec![7; 513 * 1024]));
+        assert_eq!(oversized.last(), Some(&7));
+        assert!(cache.get((513, 1024)).is_none());
+        assert_eq!(cache.words, CACHE_WORDS);
+        assert!(coefficient_storage(usize::MAX).is_err());
+    }
+
     /// `(data rows, parity rows, symbols per row, BLAKE3 of the little-endian parity rows)`
     /// pinned from the original kernels for the owned-row API used by Torii and `SoraFS`.
     #[rustfmt::skip]

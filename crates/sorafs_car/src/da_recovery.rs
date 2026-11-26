@@ -3,7 +3,10 @@
 
 use crate::{PlanFromManifestError, build_plan_from_da_manifest};
 use iroha_data_model::da::manifest::{ChunkCommitment, ChunkRole, DaManifestV1};
-use iroha_primitives::erasure::rs16::compact::CompactShape;
+use iroha_primitives::erasure::rs16::{
+    compact::CompactShape,
+    product::{ProductError, ProductShape},
+};
 use std::io;
 use thiserror::Error;
 
@@ -27,7 +30,7 @@ pub enum RecoveryError {
     /// Bounded working storage could not be reserved.
     #[error("could not reserve memory for DA reconstruction")]
     Allocation,
-    /// Neither direction of the product code could supply the remaining missing data.
+    /// The verified shards did not determine the remaining data within the recovery work bounds.
     #[error("insufficient verified RS16 shards to recover the original DA payload")]
     InsufficientShards,
     /// The committed shards did not form a consistent RS16 codeword.
@@ -41,8 +44,19 @@ pub enum RecoveryError {
     Payload,
 }
 
-// These bounds cover every synchronous V1 Torii blob. Physical storage comprises at most the
-// input inventory, one bounded RS16 line and its result, and the final 64 MiB payload.
+impl From<ProductError> for RecoveryError {
+    fn from(reason: ProductError) -> Self {
+        match reason {
+            ProductError::Shape => Self::Geometry,
+            ProductError::Limit | ProductError::Insufficient => Self::InsufficientShards,
+            ProductError::Allocation => Self::Allocation,
+            ProductError::Inconsistent => Self::Codeword,
+        }
+    }
+}
+
+// These bounds cover every synchronous V1 Torii blob. Line repair and the bounded product
+// solve run sequentially; the final payload is assembled after their workspaces are released.
 const MAX_PAYLOAD: u64 = 64 << 20;
 const MAX_PARITY: u64 = 128 << 20;
 const MAX_CHUNK: u32 = 2 << 20;
@@ -109,7 +123,8 @@ impl Cell<'_> {
 /// Load a canonical blob by manifest index. The caller authenticates the manifest and supplies
 /// length-bounded shard bodies. Missing, wrong-length and digest-invalid bodies are erasures.
 /// Data is requested first. When necessary, verified global and cross-stripe parity are used
-/// iteratively until the original payload can be checked against its BLAKE3 commitment.
+/// iteratively. A bounded joint solve may complete a stalled product code. The final payload
+/// must agree with its BLAKE3 commitment and PoR chunk root.
 ///
 /// # Errors
 /// Returns a typed error on invalid geometry, source I/O, allocation refusal, inconsistent
@@ -221,7 +236,44 @@ pub fn recover_payload(
                 }
             }
             if !progressed {
-                return Err(RecoveryError::InsufficientShards);
+                if extra == 0 {
+                    return Err(RecoveryError::InsufficientShards);
+                }
+                let shape = ProductShape {
+                    data_rows: stripes,
+                    data_columns: k,
+                    parity_rows: extra,
+                    parity_columns: m,
+                    shard_bytes: size,
+                };
+                let mut missing = 0;
+                let mut observations = 0;
+                for (position, cell) in cells.iter().enumerate() {
+                    if position / width < stripes && position % width < k {
+                        missing += usize::from(!cell.present());
+                    } else {
+                        observations += usize::from(cell.present());
+                    }
+                }
+                shape.check_recovery_budget(missing, observations)?;
+                // Implicit terminal padding is a known source, even without a manifest index.
+                let mut received = Vec::new();
+                received
+                    .try_reserve_exact(cells.len())
+                    .map_err(|_| RecoveryError::Allocation)?;
+                received.extend(cells.iter().map(|cell| {
+                    if cell.commitment.is_none() {
+                        Some(zero.as_slice())
+                    } else {
+                        cell.bytes.as_deref()
+                    }
+                }));
+                let restored =
+                    shape.recover(&received, |position, bytes| cells[position].matches(bytes))?;
+                for (position, bytes) in restored {
+                    cells[position].bytes = Some(bytes);
+                }
+                break;
             }
         }
     }

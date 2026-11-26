@@ -255,7 +255,7 @@ and checking any supplied manifest.
    at most 1,024 source chunks.
 4. Require 1–64 data shards, 2–64 parity shards, and at most 64 row-parity
    stripes. Cross-stripe parity is additionally limited to 64 source stripes,
-   bounding the cubic RS16 matrix step. `rs16::validate_erasure_work_budget`
+   bounding the number of source rows in each column repair. `rs16::validate_erasure_work_budget`
    also caps generated parity bytes and transient RS16 workspace at 128 MiB
    each, closing multiplicative layouts that pass the dimension caps.
    Signature verification, normalization, chunking, RS16 generation, manifest
@@ -926,7 +926,16 @@ is absent or has the wrong length or digest, the reader fetches parity for the a
 stripe until it has enough verified rows to reconstruct the missing chunks. If a stripe
 still lacks enough rows, the reader can use cross-stripe parity to recover by column
 and iterate when one repair supplies another. Each repaired line must match its
-original commitments and padding. When too few rows survive in both directions, recovery fails.
+original commitments and padding.
+
+If both directions stall, a bounded solver can combine surviving coordinates across
+rows and columns. The coefficient for a source shard is the product of its two
+systematic RS16 generator coefficients. Recovery requires full rank on the missing
+data shards. The solver accepts at most 32 missing shards, reserves at most 32 MiB
+for dynamic shard buffers, and limits field and byte work before allocating them.
+It re-encodes every coordinate, compares supplied bytes and verifies all committed
+hashes and implicit zero padding before returning the recovered data. Insufficient
+rank or an exceeded work limit leaves the payload unpublished.
 
 The command atomically publishes the verified payload after checking its length, BLAKE3 digest and PoR
 chunk root. The optional JSON summary records the manifest chunk counts, final blob digest,
