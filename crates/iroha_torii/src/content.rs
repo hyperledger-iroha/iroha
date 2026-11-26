@@ -36,6 +36,17 @@ pub enum ContentError {
 
 const CONTENT_RECEIPT_HEADER: &str = "sora-content-receipt";
 
+/// Content-Security-Policy applied to every served bundle payload.
+///
+/// Bundle bytes and their MIME type are chosen by whoever published the bundle,
+/// and every bundle is served from the single Torii origin, so an `.html` entry
+/// (or a `mime_overrides` entry naming `text/html`) would otherwise run script
+/// with full access to that origin. `sandbox` without `allow-same-origin` keeps
+/// documents in a unique opaque origin while still letting their own scripts,
+/// forms and downloads work.
+const CONTENT_RESPONSE_CSP: &str =
+    "sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors 'none'";
+
 impl IntoResponse for ContentError {
     fn into_response(self) -> Response {
         match self {
@@ -219,6 +230,7 @@ pub async fn handle_get_content(
         if let Some(receipt_header) = receipt_header {
             headers_mut.insert(CONTENT_RECEIPT_HEADER, receipt_header);
         }
+        apply_payload_isolation_headers(headers_mut);
 
         info!(
             bundle = %bundle_id,
@@ -600,6 +612,18 @@ fn encode_receipt_header(
         .map_err(|_| ContentError::Internal("failed to encode content receipt header".to_string()))
 }
 
+/// Deny MIME sniffing and script-origin access for a served bundle payload.
+fn apply_payload_isolation_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_RESPONSE_CSP),
+    );
+}
+
 fn mime_for_path(
     manifest: &ContentBundleManifest,
     entry: &iroha_data_model::content::ContentFileEntry,
@@ -830,6 +854,30 @@ mod tests {
             mime_for_path(&manifest, &css_entry),
             "text/css; charset=utf-8"
         );
+    }
+
+    #[test]
+    fn payload_isolation_headers_block_sniffing_and_origin_access() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        apply_payload_isolation_headers(&mut headers);
+
+        assert_eq!(
+            headers
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .expect("content security policy header");
+        assert!(csp.starts_with("sandbox "), "{csp}");
+        assert!(!csp.contains("allow-same-origin"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
     }
 
     #[test]
