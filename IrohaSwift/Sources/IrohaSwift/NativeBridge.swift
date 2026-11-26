@@ -108,9 +108,9 @@ enum NoritoBridgeLoader {
         expectedBridgeAbiVersion(for: currentIdentifier())
     }
     private static let expectedHashes: [String: String] = [
-        "macos-arm64_x86_64": "5eb17e6590f1d8a095d57057934f1cf3982128bc03ce4271e56d4dbf7d582a6c",
-        "ios-arm64": "222ff1811cba08aef8751f432e5f4153bdea407454a6c377dc47c564d5e2a924",
-        "ios-arm64_x86_64-simulator": "c698dc664f66e0eca2f44975b00dc8c29cb5bcfccd73aa0cbc65c64a5505ee37"
+        "macos-arm64_x86_64": "5e43d8501f1061e7ae04cbef909152dc31cfa2fa58dd39395bb0a18a551b836e",
+        "ios-arm64": "f751207eb4ea58f0ce2f8a241f3eaad1d3c54d89bbeafd1db7cd26faf7e4edbf",
+        "ios-arm64_x86_64-simulator": "6241eb03ea8b6553d034f6d12a59c206b9bd77f77c9a6b22b213a3346512ec04"
     ]
     static let accelerationRequiredSymbols = [
         "connect_norito_acceleration_config_set_v1",
