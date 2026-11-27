@@ -109,3 +109,20 @@ with ThreadPoolExecutor(max_workers=1) as pool:
         resume.set()
     assert first.result(timeout=30) is second is sdk.client.ToriiClient
 """)
+
+
+def test_native_alias_check_loads_typed_torii_exports_only_on_access() -> None:
+    _run_fresh("""
+import importlib
+import iroha_python as sdk
+from iroha_python.sorafs import SorafsAliasPolicy, alias_proof_fixture, evaluate_alias_proof
+
+proof = alias_proof_fixture(generated_at_unix=1000, expires_at_unix=2000)
+assert evaluate_alias_proof(proof["proof_b64"], policy=SorafsAliasPolicy.defaults(), now_secs=1001).servable
+assert not any(m == "iroha_torii_client" or m.startswith("iroha_torii_client.") for m in sys.modules)
+assert {"F", "AccountsCollection", "ToriiConflictError"} <= set(dir(sdk))
+for name, owner in (("F", "list_query"), ("AccountsCollection", "collection"), ("ToriiConflictError", "errors")):
+    actual = getattr(sdk, name)
+    assert actual is getattr(importlib.import_module("iroha_torii_client." + owner), name)
+    assert vars(sdk)[name] is actual
+""")

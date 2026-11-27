@@ -351,59 +351,61 @@ if _TYPE_CHECKING:
     )
     from .norito_rpc import NoritoRpcClient, NoritoRpcConfig, NoritoRpcError
 
-from iroha_torii_client.list_query import (
-    F,
-    AggregateFn,
-    AggregateMetric,
-    AggregateSpec,
-    And,
-    Comparison,
-    Exists,
-    Field,
-    Filter,
-    FilterError,
-    FilterSyntaxError,
-    IsNull,
-    ListQuery,
-    ListQueryError,
-    Membership,
-    Not,
-    Or,
-    Page,
-    SortKey,
-    field,
-    filter_text,
-    parse_filter,
-    parse_sort,
-)
-from iroha_torii_client.collection import (
-    Account,
-    AccountAsset,
-    AccountsCollection,
-    AliasBinding,
-    AssetDefinition,
-    AssetDefinitionsCollection,
-    AssetHolder,
-    Collection,
-    CommittedTransaction,
-    Domain,
-    HistoryCollection,
-    Nft,
-    RwaLot,
-)
-from iroha_torii_client.errors import (
-    ToriiBadRequestError,
-    ToriiConflictError,
-    ToriiError,
-    ToriiForbiddenError,
-    ToriiNotFoundError,
-    ToriiPayloadTooLargeError,
-    ToriiQueryError,
-    ToriiRateLimitedError,
-    ToriiServerError,
-    ToriiUnauthorizedError,
-    ToriiUnavailableError,
-)
+if _TYPE_CHECKING:
+    from iroha_torii_client.list_query import (
+        F,
+        AggregateFn,
+        AggregateMetric,
+        AggregateSpec,
+        And,
+        Comparison,
+        Exists,
+        Field,
+        Filter,
+        FilterError,
+        FilterSyntaxError,
+        IsNull,
+        ListQuery,
+        ListQueryError,
+        Membership,
+        Not,
+        Or,
+        Page,
+        SortKey,
+        field,
+        filter_text,
+        parse_filter,
+        parse_sort,
+    )
+    from iroha_torii_client.collection import (
+        Account,
+        AccountAsset,
+        AccountsCollection,
+        AliasBinding,
+        AssetDefinition,
+        AssetDefinitionsCollection,
+        AssetHolder,
+        Collection,
+        CommittedTransaction,
+        Domain,
+        HistoryCollection,
+        Nft,
+        RwaLot,
+    )
+    from iroha_torii_client.errors import (
+        ToriiBadRequestError,
+        ToriiConflictError,
+        ToriiError,
+        ToriiForbiddenError,
+        ToriiNotFoundError,
+        ToriiPayloadTooLargeError,
+        ToriiQueryError,
+        ToriiRateLimitedError,
+        ToriiServerError,
+        ToriiUnauthorizedError,
+        ToriiUnavailableError,
+    )
+
 from .stream_events import (
     BlockEvent,
     GenericEvent,
@@ -1526,9 +1528,26 @@ __all__ += ["StakingPrepareRegistrationV1", "StakingPrepareBondV1", "StakingPrep
     "StakingPreparationBalanceV1", "StakingPreparationV1", "encode_staking_preparation_frame_v1",
     "decode_staking_preparation_frame_v1", "validate_staking_preparation_v1"]
 
-# Client types are available to type checkers above. At runtime only the
-# client and RPC exports are deferred. Keep the public star-import list in
-# its original order, including its distinction from direct named imports.
+# Keep named and star imports compatible while loading each Torii owner on first use.
+_TYPED_TORII_OWNERS = {
+    **dict.fromkeys((
+        "F", "AggregateFn", "AggregateMetric", "AggregateSpec", "And", "Comparison", "Exists",
+        "Field", "Filter", "FilterError", "FilterSyntaxError", "IsNull", "ListQuery",
+        "ListQueryError", "Membership", "Not", "Or", "Page", "SortKey", "field", "filter_text",
+        "parse_filter", "parse_sort",
+    ), "iroha_torii_client.list_query"),
+    **dict.fromkeys((
+        "Account", "AccountAsset", "AccountsCollection", "AliasBinding", "AssetDefinition",
+        "AssetDefinitionsCollection", "AssetHolder", "Collection", "CommittedTransaction",
+        "Domain", "HistoryCollection", "Nft", "RwaLot",
+    ), "iroha_torii_client.collection"),
+    **dict.fromkeys((
+        "ToriiBadRequestError", "ToriiConflictError", "ToriiError", "ToriiForbiddenError",
+        "ToriiNotFoundError", "ToriiPayloadTooLargeError", "ToriiQueryError",
+        "ToriiRateLimitedError", "ToriiServerError", "ToriiUnauthorizedError",
+        "ToriiUnavailableError",
+    ), "iroha_torii_client.errors"),
+}
 _NAMED_CLIENT_EXPORTS = {
     "IsoMessageTimeoutError", "IsoStatusHistoryRecord", "IsoSubmissionRecord",
     "KaigiRelayDetail", "KaigiRelayDomainMetrics", "KaigiRelayHealthSnapshot",
@@ -1538,11 +1557,12 @@ _NAMED_CLIENT_EXPORTS = {
 _RPC_EXPORTS = {"NoritoRpcClient", "NoritoRpcConfig", "NoritoRpcError"}
 # reload() reuses the module dictionary, including any previously bound or
 # patched aliases. Rebind these through their original owners on the next read.
-for _previous_name in globals().get("_CLIENT_EXPORTS", set()) | _RPC_EXPORTS:
+for _previous_name in globals().get("_CLIENT_EXPORTS", set()) | _RPC_EXPORTS | _TYPED_TORII_OWNERS.keys():
     globals().pop(_previous_name, None)
-_CLIENT_EXPORTS = (set(__all__) - globals().keys() - _RPC_EXPORTS) | _NAMED_CLIENT_EXPORTS
-_LAZY_OWNERS = dict.fromkeys(_CLIENT_EXPORTS, "client")
-_LAZY_OWNERS.update(dict.fromkeys(_RPC_EXPORTS, "norito_rpc"))
+_CLIENT_EXPORTS = (set(__all__) - globals().keys() - _RPC_EXPORTS - _TYPED_TORII_OWNERS.keys()) | _NAMED_CLIENT_EXPORTS
+_LAZY_OWNERS = dict.fromkeys(_CLIENT_EXPORTS, ".client")
+_LAZY_OWNERS.update(dict.fromkeys(_RPC_EXPORTS, ".norito_rpc"))
+_LAZY_OWNERS.update(_TYPED_TORII_OWNERS)
 # Direct attribute access to the modules imported by the original facade
 # returns the same package members as an explicit submodule import.
 _CLIENT_MODULES = (
@@ -1557,7 +1577,7 @@ if not _TYPE_CHECKING:
     def __getattr__(name: str) -> Any:
         owner = _LAZY_OWNERS.get(name)
         if owner is not None:
-            module = _import_module(f".{owner}", __name__)
+            module = _import_module(owner, __name__)
             bound = globals().setdefault(name, getattr(module, name))
             _LAZY_OWNERS.pop(name, None)
             return bound
