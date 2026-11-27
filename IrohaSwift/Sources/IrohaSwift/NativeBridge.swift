@@ -108,7 +108,7 @@ enum NoritoBridgeLoader {
         expectedBridgeAbiVersion(for: currentIdentifier())
     }
     private static let expectedHashes: [String: String] = [
-        "macos-arm64_x86_64": "5e43d8501f1061e7ae04cbef909152dc31cfa2fa58dd39395bb0a18a551b836e",
+        "macos-arm64_x86_64": "fd62f6ddbe1d1cd687a5173002b5240e75b9f613b04dcb32b04b77b68c652601",
         "ios-arm64": "f751207eb4ea58f0ce2f8a241f3eaad1d3c54d89bbeafd1db7cd26faf7e4edbf",
         "ios-arm64_x86_64-simulator": "6241eb03ea8b6553d034f6d12a59c206b9bd77f77c9a6b22b213a3346512ec04"
     ]
