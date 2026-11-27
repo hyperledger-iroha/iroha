@@ -17,6 +17,9 @@ Python tooling and tests can produce deterministic, interoperable payloads.
 - Columnar (NCB) helpers and adaptive AoS/NCB selection for string, optional
   string/u32, raw byte, and enum row layouts
 
+Importing the core codec initializes only the modules needed for framing and serialization.
+Accessing a columnar, streaming, or telemetry export loads its implementation on first use.
+
 ## Rust trait parity
 The Python adapters track the Rust core traits `NoritoSerialize` and
 `NoritoDeserialize` that back all data model types. When the Rust crate adds
