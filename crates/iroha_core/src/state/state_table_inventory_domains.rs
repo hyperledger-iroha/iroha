@@ -1766,6 +1766,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.events.ivm_c10.v1",
             r"iroha.game_partition.v1",
             r"iroha.governance.parliament.anonymous.v1",
+            r"iroha.governance.parliament.anonymous.v1:RuntimeEnactmentReceiptV1:RuntimeEnactmentResultsV1:per-block-16:receipt-max-1024:admit-before-apply-v1",
             r"iroha.ironwood.identity-cutover.v1",
             r"iroha.ironwood.v1",
             r"iroha.kernel.v1",
@@ -1831,6 +1832,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Test,
         reason: "Wire identity of the instruction a test change set adds to the baseline selection (cfg(test) change-set fixtures); never bound by a release, a consensus input or a State commitment",
         literals: &[r"iroha.test.added.v1"],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "The G3 receipt custody test checks the prefix and suffix of the compiled service descriptor",
+        literals: &[
+            r":admit-before-apply-v1",
+            r"iroha.governance.parliament.anonymous.v1:",
+        ],
     },
     OtherDomains {
         usage: Use::Test,
