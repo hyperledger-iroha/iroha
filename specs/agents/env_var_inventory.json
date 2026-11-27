@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1291,
-  "unique_vars": 349,
+  "total_refs": 1298,
+  "unique_vars": 354,
   "variables": {
     "ADVICE_SCHEDULE": {
       "counts": {
@@ -5681,6 +5681,18 @@
         }
       ]
     },
+    "IROHA_RS16_QUALIFICATION_COMMITTEE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let n = std::env::var(\"IROHA_RS16_QUALIFICATION_COMMITTEE\")",
+          "path": "integration_tests/tests/support/rs16_validator_loss.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "IROHA_RUNTIME_SIGNING_KEY": {
       "counts": {
         "test": 1
@@ -5878,6 +5890,18 @@
         {
           "context": "let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\");",
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "IROHA_TEST_DA_PUBLICATION_EXPORT": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let evidence = std::env::var_os(\"IROHA_TEST_DA_PUBLICATION_EXPORT\").map(PathBuf::from);",
+          "path": "integration_tests/tests/sorafs_publication_da.rs",
           "scope": "test"
         }
       ]
@@ -6604,6 +6628,28 @@
         }
       ]
     },
+    "KAGEMUSHA_CORE30_UNFOLDED_OUTPUT": {
+      "counts": {
+        "test": 3
+      },
+      "paths": [
+        {
+          "context": "if let Some(dir) = std::env::var_os(\"KAGEMUSHA_CORE30_UNFOLDED_OUTPUT\") {",
+          "path": "crates/iroha_kagemusha_proof/src/core30_incoming_omega_test.rs",
+          "scope": "test"
+        },
+        {
+          "context": "if let Some(dir) = std::env::var_os(\"KAGEMUSHA_CORE30_UNFOLDED_OUTPUT\") {",
+          "path": "crates/iroha_kagemusha_proof/src/core30_unfolded_credit_test.rs",
+          "scope": "test"
+        },
+        {
+          "context": "if let Some(dir) = std::env::var_os(\"KAGEMUSHA_CORE30_UNFOLDED_OUTPUT\") {",
+          "path": "crates/iroha_kagemusha_proof/src/core30_unfolded_credit_test.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "KAGEMUSHA_DIAGNOSTIC_INPUT": {
       "counts": {
         "prod": 1
@@ -7225,6 +7271,30 @@
         }
       ]
     },
+    "KAGEMUSHA_SPARTAN_FIVE_CARRIER_FIXTURE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"KAGEMUSHA_SPARTAN_FIVE_CARRIER_FIXTURE\").unwrap(),",
+          "path": "crates/iroha_core_zk/src/kagemusha_wallet_artifacts_v1/producer_inventory/encoded/spartan.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "KAGEMUSHA_SPARTAN_FIVE_CARRIER_OUTPUT": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let destination = std::env::var_os(\"KAGEMUSHA_SPARTAN_FIVE_CARRIER_OUTPUT\")",
+          "path": "crates/iroha_core_zk/src/kagemusha_wallet_artifacts_v1/producer_inventory/encoded/spartan.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "KAGEMUSHA_SPARTAN_UNLOAD_CLAIM": {
       "counts": {
         "test": 1
@@ -7798,7 +7868,7 @@
         },
         {
           "context": "env!(\"OUT_DIR\"),",
-          "path": "crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs",
+          "path": "crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/runtime_trust.rs",
           "scope": "prod"
         },
         {
