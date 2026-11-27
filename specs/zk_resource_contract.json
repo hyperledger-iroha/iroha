@@ -12140,6 +12140,84 @@
       "test_note": "The original authorized global-root creator signs one complete initial request at 1 MiB and another one byte longer. Each carries distinct valid bounded cell definitions. Retry carries one fixed-width predecessor identity and retains the original operator and terminal proposal metadata."
     },
     {
+      "id": "work_budget.runtime_enactment_results_per_block",
+      "group": "work_budget",
+      "what": "Maximum runtime enactment receipts the selected G3 result service admits in one block. When all slots are occupied, a live enactment remains due for a later block and incurs no pass charge.",
+      "unit": "receipts",
+      "value": 16,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+        "symbol": "RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1",
+        "kind": "const",
+        "expr": "16"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "contains": "< u64::from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
+          "contains": "&& !results.fits()"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "name": "result_custody_admits_its_bound_in_pass_order_then_refuses_unchanged"
+        },
+        {
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
+          "name": "a_full_result_custody_defers_live_g3_uncharged"
+        }
+      ]
+    },
+    {
+      "id": "storage.runtime_enactment_receipt_bytes",
+      "group": "storage",
+      "what": "Largest canonical receipt frame the selected G3 result service admits before applying the enactment's effect transaction. The receipt lives in committed World State.",
+      "unit": "bytes",
+      "value": 1024,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+        "symbol": "RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1",
+        "kind": "const",
+        "expr": "1_024"
+      },
+      "inclusive": true,
+      "framing": "Complete canonical Norito frame of one RuntimeEnactmentReceiptV1.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "contains": "if !u64::try_from(bytes).is_ok_and(|bytes| bytes <= RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
+          "contains": "results.admit(receipt).map_err(PassError::Results)?;"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "name": "every_terminal_receipt_frame_fits_its_cap"
+        },
+        {
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "name": "result_closure_names_the_exact_bounds_of_this_custody"
+        }
+      ],
+      "test_note": "The size test measures each terminal variant with maximal anchor fields. The receipt has only fixed-width digests and bounded scalar fields, so each representable variant fits the selected ceiling."
+    },
+    {
       "id": "transaction.generic_carrier_artifact_bytes",
       "group": "transaction",
       "what": "Maximum complete raw C10 executable image, including header and all code sections, accepted by the separately selected generic artifact staging service and by validation or snapshot restore of retained artifact State. Presence in the review catalog does not enable this dormant service.",
@@ -16531,6 +16609,16 @@
         ]
       },
       {
+        "path": "crates/iroha_p2p/src/peer/receive_credit.rs",
+        "reason": "The largest nonce-and-tag overhead that the receive-credit envelope funds for one authenticated record (64 bytes, a term of the per-message ENVELOPE_BYTES allowance). The transport cipher adds 28 (transport.aead_frame_overhead_bytes); a record reader built for a cipher with more overhead is refused with Error::Format before any read. It sizes the local credit of one peer's receive ledger, not a frame, transaction, block or proof.",
+        "symbols": [
+          "MAX_CRYPTO_OVERHEAD"
+        ],
+        "exprs": {
+          "MAX_CRYPTO_OVERHEAD": "64"
+        }
+      },
+      {
         "reason": "Not resource bounds: the length a decode-failure placeholder message is truncated to, and the output ceilings of the native wire-ID maintenance tool.",
         "files": [
           {
@@ -20792,7 +20880,7 @@
         ]
       },
       {
-        "reason": "Data-availability bookkeeping of the node: bundle locations, the encoded quota-usage record, the replay cache capacities and the shard cursor journal with its decode limits. They bound local caches and durable journals; the payload geometry is the listed rs16.* bounds.",
+        "reason": "Data-availability bookkeeping of the node: bundle locations, the encoded quota-usage record, the replay cache capacities, the shard cursor journal with its decode limits, and the proposal handoff of producer-authorized DA records: the pending candidates and the encoded bytes of its durable journal, and the frame in which the originating node relays one candidate to the validators of its route (at most 1 MiB, with 1 KiB of framing in the inbound decode limit of NetworkMessage::DaProposal). They bound local caches, durable journals and one local relay: a refused or dropped candidate is only not proposed by that node, and a block that carries DA records is validated on its own. The payload geometry is the listed rs16.* bounds.",
         "files": [
           {
             "path": "crates/iroha_core/src/da/mod.rs",
@@ -20836,6 +20924,21 @@
               "SHARD_CURSOR_JOURNAL_MAX_BYTES": "512 * 1024",
               "SHARD_CURSOR_JOURNAL_MAX_DECODE_ALLOCATED_BYTES": "1024 * 1024",
               "SHARD_CURSOR_JOURNAL_MAX_DECODE_DEPTH": "32"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/da/proposal_queue.rs",
+            "symbols": [
+              "MAX_PENDING",
+              "MAX_BYTES",
+              "MAX_RELAY_BYTES",
+              "MAX_RELAY_FRAME"
+            ],
+            "exprs": {
+              "MAX_PENDING": "128",
+              "MAX_BYTES": "1024 * 1024",
+              "MAX_RELAY_BYTES": "MAX_BYTES",
+              "MAX_RELAY_FRAME": "MAX_RELAY_BYTES + 1024"
             }
           }
         ]
@@ -21514,7 +21617,7 @@
         ]
       },
       {
-        "reason": "Torii's data-availability ingest: cursor journal and snapshot records, receipt, manifest and pin artifacts, the RS16 chunk, shard, stripe and workspace geometry of the blob ingest and the Taikai anchor batches and frames. They bound the DA blob service, which stores application data outside the block payload; the payload geometry of a block is the listed rs16.* bounds. The rent quote of a blob rounds its size up to whole GiB and its retention up to whole 30-day months. The two units are found by use, because each quotient is raised to at least 1, and bound nothing.",
+        "reason": "Torii's data-availability ingest: cursor journal and snapshot records, receipt, manifest and pin artifacts, the RS16 chunk, shard, stripe and workspace geometry of the blob ingest and the Taikai anchor batches and frames; the resumable upload transport (1 MiB parts, the transmitted total, the JSON body of one part or of the final signed metadata, the sessions one node stores and the parts of one session); and the custody of retained source files (the rows and bytes of its reservation journal and the 4 KiB filesystem block its charges are rounded to). The source geometry (payload length, chunk width and chunk count) and the encoded-manifest ceiling are defined once in sorafs_manifest::da and DaManifestV1, and the SDK client checks the same geometry before an upload; the payload length is excluded with the SoraFS manifest terms, as a term of the transmitted upload total. They bound the DA blob service, which stores application data outside the block payload; the payload geometry of a block is the listed rs16.* bounds. The rent quote of a blob rounds its size up to whole GiB and its retention up to whole 30-day months. The two units are found by use, because each quotient is raised to at least 1, and bound nothing.",
         "files": [
           {
             "path": "crates/iroha_torii/src/da/persistence.rs",
@@ -21524,7 +21627,6 @@
               "CURSOR_SNAPSHOT_FIXED_OVERHEAD_BYTES",
               "DA_RECEIPT_ARTIFACT_MAX_BYTES_V1",
               "DA_RECEIPT_SIGNATURE_MAX_BYTES_V1",
-              "DA_MANIFEST_ARTIFACT_MAX_BYTES_V1",
               "DA_PIN_INTENT_ARTIFACT_MAX_BYTES_V1",
               "DA_PIN_SCOPE_ARTIFACT_MAX_BYTES_V1",
               "DA_INGEST_SERVER_ASSIGNMENT_MAX_BYTES_V1",
@@ -21536,7 +21638,6 @@
               "CURSOR_SNAPSHOT_FIXED_OVERHEAD_BYTES": "128",
               "DA_RECEIPT_ARTIFACT_MAX_BYTES_V1": "64 * 1024",
               "DA_RECEIPT_SIGNATURE_MAX_BYTES_V1": "4 * 1024",
-              "DA_MANIFEST_ARTIFACT_MAX_BYTES_V1": "2 * 1024 * 1024",
               "DA_PIN_INTENT_ARTIFACT_MAX_BYTES_V1": "2 * 1024 * 1024",
               "DA_PIN_SCOPE_ARTIFACT_MAX_BYTES_V1": "64 * 1024",
               "DA_INGEST_SERVER_ASSIGNMENT_MAX_BYTES_V1": "4 * 1024 * 1024",
@@ -21546,25 +21647,19 @@
           {
             "path": "crates/iroha_torii/src/da/rs16.rs",
             "symbols": [
-              "MAX_CHUNK_SIZE_BYTES",
-              "MAX_DATA_CHUNKS",
               "MAX_DATA_SHARDS",
               "MAX_PARITY_SHARDS",
               "MAX_ROW_PARITY_STRIPES",
               "MAX_ROW_PARITY_SOURCE_STRIPES",
-              "MAX_CANONICAL_PAYLOAD_BYTES",
               "MAX_ERASURE_GENERATED_BYTES",
               "MAX_ERASURE_WORKSPACE_BYTES",
               "MAX_MANIFEST_CHUNK_COMMITMENTS"
             ],
             "exprs": {
-              "MAX_CHUNK_SIZE_BYTES": "2 * 1024 * 1024",
-              "MAX_DATA_CHUNKS": "1024",
               "MAX_DATA_SHARDS": "64",
               "MAX_PARITY_SHARDS": "64",
               "MAX_ROW_PARITY_STRIPES": "64",
               "MAX_ROW_PARITY_SOURCE_STRIPES": "64",
-              "MAX_CANONICAL_PAYLOAD_BYTES": "64 * 1024 * 1024",
               "MAX_ERASURE_GENERATED_BYTES": "128 * 1024 * 1024",
               "MAX_ERASURE_WORKSPACE_BYTES": "128 * 1024 * 1024",
               "MAX_MANIFEST_CHUNK_COMMITMENTS": "16 * 1024"
@@ -21606,6 +21701,63 @@
             "exprs": {
               "BYTES_PER_GIB": "1024 * 1024 * 1024",
               "SECS_PER_MONTH": "30 * 24 * 60 * 60"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/da/manifest.rs",
+            "symbols": [
+              "MAX_ENCODED_BYTES"
+            ],
+            "exprs": {
+              "MAX_ENCODED_BYTES": "2 << 20"
+            }
+          },
+          {
+            "path": "crates/sorafs_manifest/src/da.rs",
+            "symbols": [
+              "MAX_CHUNK_SIZE_BYTES",
+              "MAX_DATA_CHUNKS"
+            ],
+            "exprs": {
+              "MAX_CHUNK_SIZE_BYTES": "2 * 1024 * 1024",
+              "MAX_DATA_CHUNKS": "1024"
+            }
+          },
+          {
+            "path": "crates/iroha_torii_shared/src/da/upload.rs",
+            "symbols": [
+              "DA_UPLOAD_PART_BYTES",
+              "DA_UPLOAD_MAX_BYTES",
+              "DA_UPLOAD_REQUEST_MAX_BYTES"
+            ],
+            "exprs": {
+              "DA_UPLOAD_PART_BYTES": "1024 * 1024",
+              "DA_UPLOAD_MAX_BYTES": "iroha_data_model::da::MAX_PAYLOAD_BYTES as usize",
+              "DA_UPLOAD_REQUEST_MAX_BYTES": "4 * DA_UPLOAD_PART_BYTES"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/upload.rs",
+            "symbols": [
+              "MAX_SESSIONS",
+              "MAX_PARTS"
+            ],
+            "exprs": {
+              "MAX_SESSIONS": "16",
+              "MAX_PARTS": "DA_UPLOAD_MAX_BYTES / DA_UPLOAD_PART_BYTES"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/source_quota.rs",
+            "symbols": [
+              "MAX_TICKETS",
+              "INDEX_BYTES",
+              "BLOCK"
+            ],
+            "exprs": {
+              "MAX_TICKETS": "4096",
+              "INDEX_BYTES": "2 << 20",
+              "BLOCK": "4096"
             }
           }
         ]
@@ -22525,7 +22677,7 @@
             }
           },
           {
-            "path": "crates/iroha_torii/src/da/rs16.rs",
+            "path": "crates/sorafs_manifest/src/da.rs",
             "symbols": [
               "MIN_CHUNK_SIZE_BYTES"
             ],
@@ -22700,15 +22852,6 @@
             }
           },
           {
-            "path": "crates/iroha_data_model/src/governance/types.rs",
-            "symbols": [
-              "LENGTH"
-            ],
-            "exprs": {
-              "LENGTH": "32"
-            }
-          },
-          {
             "path": "crates/iroha_data_model/src/soranet/vpn.rs",
             "symbols": [
               "max_payload_len"
@@ -22760,15 +22903,6 @@
             ],
             "exprs": {
               "ZK_ACE_PACKED_LIMB_BYTES": "7"
-            }
-          },
-          {
-            "path": "crates/iroha_data_model/src/governance/anonymous_ballot/bytes.rs",
-            "symbols": [
-              "LENGTH"
-            ],
-            "exprs": {
-              "LENGTH": "$len | $len"
             }
           },
           {
@@ -24443,7 +24577,7 @@
         ]
       },
       {
-        "reason": "Terms of excluded limits, defined in the SoraFS manifest, node and CAR crates and the configuration defaults: integer constants found only because the defining expressions of request, response and record ceilings of Torii's SoraFS endpoints (excluded above) name them: the source payload ceiling of the governance DAG with the signed reputation snapshot ceiling it equals, the proof-of-retrievability proof, audit-verdict and status-page record ceilings, the wire and header ceilings of a stream token, the signed billing statement ceiling, the encrypted enrollment envelope ceiling, the publisher-source header ceiling and the runtime-state entry ceiling of the proof-of-retrievability projections. Each shares the reason of the limits `term_of` lists for it: a local serving limit.",
+        "reason": "Terms of excluded limits, defined in the SoraFS manifest, node and CAR crates and the configuration defaults: integer constants found only because the defining expressions of request, response and record ceilings of Torii's SoraFS and data-availability endpoints (excluded above) name them: the source payload ceiling of the governance DAG with the signed reputation snapshot ceiling it equals, the proof-of-retrievability proof, audit-verdict and status-page record ceilings, the wire and header ceilings of a stream token, the signed billing statement ceiling, the encrypted enrollment envelope ceiling, the publisher-source header ceiling, the runtime-state entry ceiling of the proof-of-retrievability projections and the DA source payload ceiling of sorafs_manifest::da, which the transmitted total of Torii's resumable DA upload equals. Each shares the reason of the limits `term_of` lists for it: a local serving limit.",
         "files": [
           {
             "path": "crates/sorafs_manifest/src/governance.rs",
@@ -24569,6 +24703,20 @@
             "term_of": {
               "RUNTIME_STATE_ENTRY_LIMIT_MAX": [
                 "crates/iroha_torii/src/sorafs/por.rs: MAX_POR_COORDINATOR_RECORDS"
+              ]
+            }
+          },
+          {
+            "path": "crates/sorafs_manifest/src/da.rs",
+            "symbols": [
+              "MAX_PAYLOAD_BYTES"
+            ],
+            "exprs": {
+              "MAX_PAYLOAD_BYTES": "64 * 1024 * 1024"
+            },
+            "term_of": {
+              "MAX_PAYLOAD_BYTES": [
+                "crates/iroha_torii_shared/src/da/upload.rs: DA_UPLOAD_MAX_BYTES"
               ]
             }
           }
@@ -28820,24 +28968,6 @@
               "sites": {
                 "bytes > u32::MAX as usize / 9": 1
               }
-            },
-            {
-              "path": "crates/iroha_data_model/src/runtime/carrier/codec.rs",
-              "sites": {
-                "input .take(4)": 2
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/sumeragi_finality/keyed_schema/carrier.rs",
-              "sites": {
-                "(0x20..=0x7e).contains(&byte)": 2
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/sumeragi_finality/keyed_state/range.rs",
-              "sites": {
-                "table.len() >= u32::MAX as usize / 9": 1
-              }
             }
           ]
         },
@@ -29025,12 +29155,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/da/ingest.rs",
-              "sites": {
-                "expected_len.min(16 * 1024)": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/game.rs",
               "sites": {
                 ".take(129)": 1
@@ -29200,12 +29324,6 @@
               "path": "crates/iroha_core_zk/src/kagemusha_wallet_state_v1/native_owner/suffix/prepare.rs",
               "sites": {
                 "(done + 8).min(total)": 1
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/runtime/carrier/codec.rs",
-              "sites": {
-                ".saturating_mul(2) .max(64)": 1
               }
             }
           ]
@@ -30427,12 +30545,6 @@
               "sites": {
                 "count >= 2 * MAX_PENDING": 1
               }
-            },
-            {
-              "path": "crates/iroha_core/src/state/snapshot_storage/carrier.rs",
-              "sites": {
-                "hex.len() / 2 > maximum": 1
-              }
             }
           ]
         },
@@ -31322,7 +31434,7 @@
           ]
         },
         {
-          "reason": "Carrier output-buffer growth geometry: minimum64-byte initial capacity with geometric doubling is clamped to the already listed payload/key limit before original allocation reservation. This is not an additional validity bound.",
+          "reason": "The carrier output buffer starts at a minimum of 64 bytes and doubles as needed. The existing payload or key limit caps the requested allocation.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/runtime/carrier/codec.rs",
@@ -31394,6 +31506,18 @@
               "path": "crates/iroha_core/src/query/native_musubi_storage.rs",
               "sites": {
                 "length > 256 * 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Disk accounting of Torii's retained DA source custody: a reservation charges at least two filesystem blocks (its directory and completion marker), so a journal row below `2 * BLOCK` is corrupt; and one submission reclaims at most four expired tickets before it reports a full quota, so no submission removes an unbounded number of shard files. They account for the node's own disk use by application DA sources outside the block payload; no transaction, block or proof is judged.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/da/source_quota.rs",
+              "sites": {
+                "row.charge < 2 * BLOCK": 1,
+                "attempted.len() < 4": 1
               }
             }
           ]
