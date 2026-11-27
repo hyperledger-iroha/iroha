@@ -136,7 +136,7 @@ struct Lane {
     selected: usize,
 }
 
-/// Watch all three networks independently; one slow endpoint never delays another duty.
+/// Watch the configured networks independently; one slow endpoint never delays another duty.
 pub(super) async fn run(
     host: Arc<NodeHost>,
     config: SccpLightClientKeeper,
@@ -235,8 +235,8 @@ impl Lane {
                         .with_budget(budget.clone()),
                 ))
             }
-            SccpNetworkV1::TonMainnet => Source::Ton(Box::new(
-                LiteClient::from_keeper_config(config, seed)?.with_budget(budget.clone()),
+            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Source::Ton(Box::new(
+                LiteClient::from_keeper_config(network, config, seed)?.with_budget(budget.clone()),
             )),
             SccpNetworkV1::SoraTaira => eyre::bail!("Taira is not a destination"),
         };
@@ -414,7 +414,7 @@ impl Lane {
         };
         let at = client.get_masterchain_info()?.last;
         let state = client.get_account_state(at, id)?;
-        let latest = ton_watch::account_cursor(&state.proof, &account)
+        let latest = ton_watch::account_cursor(self.network, &state.proof, &account)
             .ok_or_else(|| eyre::eyre!("TON watch account cursor unavailable"))?;
         if row.ton.catchup.is_none() && row.ton.newest != Some(latest) {
             row.ton.tip = Some(latest);
@@ -574,9 +574,11 @@ mod tests {
             HttpTransport::from_keeper_config(&config, HttpEndpointKind::Bsc, 0).unwrap(),
         ));
         let key = "n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=";
-        let servers =
-            LiteServerSet::parse(&[&format!("127.0.0.1:1:{key}"), &format!("127.0.0.1:2:{key}")])
-                .unwrap();
+        let servers = LiteServerSet::parse(
+            SccpNetworkV1::TonMainnet,
+            &[&format!("127.0.0.1:1:{key}"), &format!("127.0.0.1:2:{key}")],
+        )
+        .unwrap();
         let ton = Source::Ton(Box::new(LiteClient::new(
             servers,
             LiteClientConfig::default(),

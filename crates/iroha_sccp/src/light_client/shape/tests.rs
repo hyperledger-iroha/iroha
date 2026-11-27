@@ -91,6 +91,7 @@ fn fixtures() -> Vec<SccpLcAdvanceV1> {
         SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 { updates: vec![] }),
         SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps: vec![] }),
         SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops: vec![] }),
+        SccpLcAdvanceV1::TonTestnet(TonLcAdvanceV1 { hops: vec![] }),
         SccpLcAdvanceV1::Backfill {
             segment: SccpLcSegmentV1::Ethereum(EthereumHeaderSegmentV1 {
                 headers: vec![vec![1, 2, 3], vec![]],

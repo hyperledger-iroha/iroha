@@ -222,7 +222,8 @@ fn recovery_row(
     })
 }
 
-fn label(bits: &mut TonBitReader<'_>, maximum: usize) -> Option<(u64, usize)> {
+/// Read one `HmLabel` of at most `maximum` bits: its key bits (right-aligned) and length.
+pub(super) fn label(bits: &mut TonBitReader<'_>, maximum: usize) -> Option<(u64, usize)> {
     let long_or_same = bits.read_bit()?;
     let same = if long_or_same {
         bits.read_bit()?
@@ -309,7 +310,7 @@ fn recovery_dictionary(
     Some(())
 }
 
-fn parse(cells: &TonAccountCells) -> Option<TonMinterStateV1> {
+fn parse(ton_network: SccpNetworkV1, cells: &TonAccountCells) -> Option<TonMinterStateV1> {
     let locked = locked_code_refs();
     if code_ref(cells, cells.code)? != locked[0] {
         return None;
@@ -333,6 +334,9 @@ fn parse(cells: &TonAccountCells) -> Option<TonMinterStateV1> {
         return None;
     }
     let mut config = reader(&cells.boc, config)?;
+    if config.read_i32(32)? != ton_network.ton_global_id()? {
+        return None;
+    }
     let network = config.read_h256()?;
     let instance = config.read_h256()?;
     let revision = u32::try_from(config.read_u64(32)?).ok()?;
@@ -412,6 +416,7 @@ fn parse(cells: &TonAccountCells) -> Option<TonMinterStateV1> {
 /// # Errors
 /// Refuses substituted code/depth, malformed or partial data and over-capacity recovery books.
 pub fn parse_minter_state(
+    ton_network: SccpNetworkV1,
     account_state: &[u8],
     expected_account_hash: &H256,
     account: &H256,
@@ -419,7 +424,7 @@ pub fn parse_minter_state(
 ) -> Result<TonMinterStateV1, TonNativeSourceError> {
     let cells =
         wallet_state::open_account_state(account_state, expected_account_hash, account, memory)?;
-    parse(&cells).ok_or(TonNativeSourceError::InvalidBoc)
+    parse(ton_network, &cells).ok_or(TonNativeSourceError::InvalidBoc)
 }
 
 #[cfg(test)]

@@ -15,11 +15,7 @@ use norito::{
     json::{self, JsonSerialize},
 };
 
-const NETWORKS: [SccpNetworkV1; 3] = [
-    SccpNetworkV1::EthereumMainnet,
-    SccpNetworkV1::BscMainnet,
-    SccpNetworkV1::TonMainnet,
-];
+use iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1 as NETWORKS;
 
 #[derive(norito::SerializePayload, norito::json::JsonSerialize)]
 struct PanelRound {
@@ -171,9 +167,9 @@ fn pause_page(
     deadline_check(control)?;
     let charge = budget.try_reserve_bytes(
         size_of::<RetainedFastPauseView>()
-            + 6 * size_of::<PanelRound>()
-            + 3 * size_of::<Active>()
-            + 3 * size_of::<SccpFastPauseSuspendedViewV1>(),
+            + 2 * NETWORKS.len() * size_of::<PanelRound>()
+            + NETWORKS.len() * size_of::<Active>()
+            + NETWORKS.len() * size_of::<SccpFastPauseSuspendedViewV1>(),
     )?;
     let mut response = RetainedFastPauseView {
         panel: store::pause_panel::get(world).clone(),
@@ -184,15 +180,15 @@ fn pause_page(
     };
     response
         .rounds
-        .try_reserve_exact(6)
+        .try_reserve_exact(2 * NETWORKS.len())
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     response
         .active
-        .try_reserve_exact(3)
+        .try_reserve_exact(NETWORKS.len())
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     response
         .suspended
-        .try_reserve_exact(3)
+        .try_reserve_exact(NETWORKS.len())
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     // The external Parliament owns eligibility. An unavailable observation retains raw
     // original records, with None seats; it never invents an eligible empty committee.
@@ -347,9 +343,9 @@ mod tests {
         let wire: SccpFastPauseViewV1 =
             norito::json::from_json(&norito::json::to_json(response.data()).unwrap()).unwrap();
         assert_eq!(wire.panel, Some(sample_pause_panel(1)));
-        assert_eq!(wire.rounds.len(), 6);
-        assert_eq!(wire.active.len(), 3);
-        assert_eq!(wire.suspended.len(), 3);
+        assert_eq!(wire.rounds.len(), 8);
+        assert_eq!(wire.active.len(), 4);
+        assert_eq!(wire.suspended.len(), 4);
         assert_eq!(wire.rounds[0].round, sample_fast_pause_round(1));
         assert_eq!(wire.active[0].pause, sample_fast_pause(1));
         assert!(wire.seats.is_none() && !wire.eligibility_available);

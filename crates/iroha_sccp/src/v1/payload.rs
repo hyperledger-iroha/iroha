@@ -623,7 +623,7 @@ mod tests {
     fn external_account(network: SccpNetworkV1) -> Vec<u8> {
         match network {
             SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => vec![0x22; 20],
-            SccpNetworkV1::TonMainnet => {
+            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
                 let mut bytes = vec![0; 4];
                 bytes.extend_from_slice(&[0x44; 32]);
                 bytes

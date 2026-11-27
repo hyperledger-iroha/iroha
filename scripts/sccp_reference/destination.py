@@ -12,9 +12,9 @@ committee and `signerYs` in calldata, unlimited checkpoints). `flavor = "ton"`
 reads the keys from storage, keeps three checkpoint slots and needs
 `next_keys` for a key-changing rotation. The flavor is bound to the profile: an
 EVM destination is deployed on `ethereum-mainnet` or `bsc-mainnet` and a TON
-destination on `ton-mainnet` (`Destination` refuses any other pair), because a
-real contract computes its lane, payload domain and recipient codec from its
-own chain.
+destination on `ton-mainnet` or `ton-testnet` (`Destination` refuses any other
+pair), because a real contract computes its lane, payload domain and recipient
+codec from its own chain.
 
 TON's asynchronous bucket and wallet messages are not modelled: a TON finalize
 or void is shown with the outcome its minter-side checks give; the TON contract
@@ -133,7 +133,7 @@ from .finality import (
 )
 from .hash_to_curve import hash_to_g2
 from .merkle import check_block_ref, check_control_constraints, check_leaf, control_leaf, transfer_leaf
-from .payload import BSC, ETHEREUM, TAIRA, TON, Profile, decode_payload, message_id
+from .payload import BSC, ETHEREUM, TAIRA, TON, TON_GLOBAL_IDS, TON_TESTNET, Profile, decode_payload, message_id
 
 # The compressed identity of G2 (TON and Taira wire form of `σ = O`); the EVM form is `0^192`.
 IDENTITY_SIGNATURE_COMPRESSED = bytes([0xC0]) + bytes(95)
@@ -407,8 +407,9 @@ class Destination:
             # §5.2.1 and §5.3.1 deploy only `initialStartHeight ≥ 1`; `high = start − 1` has no `u64` value below it.
             raise ValueError("pin.start_height must be at least 1")
         # The flavor is bound to the profile (the model's `BadConfig`): the EVM constructor takes networkTag
-        # 0x41 or 0x42 only (§5.2.1), and a TON minter requires GLOBALID = −239 (§5.3.1).
-        allowed = {"evm": (ETHEREUM, BSC), "ton": (TON,)}.get(deployment.flavor)
+        # 0x41 or 0x42 only (§5.2.1), and a TON minter requires the GLOBALID its configuration binds, −239 or −3
+        # (§5.3.1).
+        allowed = {"evm": (ETHEREUM, BSC), "ton": (TON, TON_TESTNET)}.get(deployment.flavor)
         if allowed is None:
             raise ValueError(f"unknown destination flavor {deployment.flavor!r}")
         if deployment.network not in allowed:
@@ -776,7 +777,7 @@ class Destination:
         ):
             raise SccpError("BadPayload", "not addressed to this revision")
         recipient = payload.recipient
-        if self.d.network is TON:
+        if self.d.network in TON_GLOBAL_IDS:
             # addr_std in workchain 0 with a nonzero account id that is not the minter.
             if recipient[:4] != bytes(4) or not any(recipient[4:]) or recipient[4:] == self.d.destination_word:
                 raise SccpError("BadRecipient")

@@ -14,7 +14,7 @@ from iroha_torii_client import ToriiClient
 from iroha_torii_client.governance_proposals import GovernanceProposalKind
 from sumeragi_exact_json_test_support import RecordingSession
 
-NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet")
+NETWORKS = ("ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet")
 SAFE_MAX = (1 << 53) - 1
 # Expected subjects follow the Rust SccpGovernanceActionV1::subject inventory.
 SUBJECTS = {
@@ -79,7 +79,7 @@ def action_payload(action, name="bsc_mainnet"):
                 "runtime_code_hash": [0] * 32,
             },
         }
-        if name == "ton_mainnet":
+        if name in ("ton_mainnet", "ton_testnet"):
             deployment = {
                 "family": "ton",
                 "deployment": {
@@ -108,8 +108,8 @@ def action_payload(action, name="bsc_mainnet"):
             "expected": {"expected": "absent", "detail": None},
             "params": {
                 **key,
-                "ws_bound_ms": 0 if name == "ton_mainnet" else 1,
-                "checkpoint_stride": 0 if name == "ton_mainnet" else 1,
+                "ws_bound_ms": 0 if name in ("ton_mainnet", "ton_testnet") else 1,
+                "checkpoint_stride": 0 if name in ("ton_mainnet", "ton_testnet") else 1,
                 "set_retention_ms": 1,
                 "checkpoint_prune_after_ms": 1,
                 **{
@@ -340,7 +340,7 @@ def test_sixteen_distinct_subjects_follow_rust_declaration_order():
         "quarantine_revision",
         "set_fast_pause_suspended",
     ):
-        for name in ("bsc_mainnet",) if action == "set_parameters" else NETWORKS:
+        for name in ("bsc_mainnet",) if action == "set_parameters" else ("ethereum_mainnet", "bsc_mainnet", "ton_testnet"):
             proposal["actions"].append({"action": action, "payload": action_payload(action, name)})
             proposal["base_revisions"].append(
                 {"subject": subject(SUBJECTS[action], name), "revision": 0}
@@ -448,7 +448,7 @@ def test_rejects_invalid_static_action_values(action, path, invalid):
 def test_registration_and_light_client_network_boundaries(name):
     value = fixture("register_route", name)
     body = value["payload"]["proposal"]["actions"][0]["payload"]
-    cap = (1 << (96 if name == "ton_mainnet" else 128)) - 1
+    cap = (1 << (96 if name in ("ton_mainnet", "ton_testnet") else 128)) - 1
     body["max_wrapped_supply"] = str(cap)
     body["revision"] = (1 << 32) - 1
     for field in ("generation", "start_height", "until_ms"):

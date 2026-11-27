@@ -44,6 +44,7 @@ fn minter_account(attempt: u64) -> Cell {
         .collect();
     let locked = locked_code_refs();
     let data = minter_initial_data(&TonMinterInitV1 {
+        network: SccpNetworkV1::TonMainnet,
         taira_network_id: [1; 32],
         consensus_instance: [2; 32],
         route_revision: 3,

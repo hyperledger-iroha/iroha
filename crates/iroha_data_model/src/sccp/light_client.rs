@@ -147,7 +147,7 @@ impl SccpLightClientParamsV1 {
                     SCCP_LC_EVM_MAX_SEGMENT_HEADERS_V1,
                     SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1,
                 ),
-                SccpNetworkV1::TonMainnet => (
+                SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => (
                     0,
                     0,
                     SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1,
@@ -185,7 +185,7 @@ impl SccpLightClientParamsV1 {
         if let Some(field) = self.first_json_u64_field(SCCP_JSON_SAFE_U64_MAX_V1) {
             return Err(SccpLightClientParamsError::ExceedsJsonSafeInteger { field });
         }
-        let is_ton = matches!(self.network, SccpNetworkV1::TonMainnet);
+        let is_ton = self.network.is_ton();
         for (field, value) in [
             ("ws_bound_ms", self.ws_bound_ms),
             ("checkpoint_stride", self.checkpoint_stride),
@@ -787,10 +787,11 @@ mod tests {
 
     const JSON_MAX: u64 = (1_u64 << 53) - 1;
     const DAY_MS: u64 = 86_400_000;
-    const EXTERNAL: [SccpNetworkV1; 3] = [
+    const EXTERNAL: [SccpNetworkV1; 4] = [
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
     ];
 
     fn params(network: SccpNetworkV1) -> SccpLightClientParamsV1 {
@@ -863,9 +864,7 @@ mod tests {
                 let mut candidate = params(network);
                 set(&mut candidate);
                 let result = candidate.validate();
-                if network == SccpNetworkV1::TonMainnet
-                    && matches!(field, "ws_bound_ms" | "checkpoint_stride")
-                {
+                if network.is_ton() && matches!(field, "ws_bound_ms" | "checkpoint_stride") {
                     assert_eq!(result, Ok(()), "{network:?} {field}");
                 } else {
                     assert_eq!(

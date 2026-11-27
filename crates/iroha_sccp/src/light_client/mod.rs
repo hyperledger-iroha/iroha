@@ -354,9 +354,10 @@ impl SccpVerifierWorkV1 {
 /// Fail unless this release has a light client for `network`.
 fn ensure_supported(network: SccpNetworkV1) -> Result<(), SccpLcError> {
     match network {
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet | SccpNetworkV1::TonMainnet => {
-            Ok(())
-        }
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::TonMainnet
+        | SccpNetworkV1::TonTestnet => Ok(()),
         SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network)),
     }
 }
@@ -626,9 +627,15 @@ pub fn apply_advance_with_profiles<V: SccpLcStateView + ?Sized>(
         SccpLcAdvanceV1::Bsc(advance) => {
             bsc::apply_advance(&profiles.bsc, view, &light_client, &advance, taira_now_ms)
         }
-        SccpLcAdvanceV1::Ton(advance) => {
-            ton::apply_advance(&profiles.ton, view, &light_client, &advance, taira_now_ms)
-        }
+        SccpLcAdvanceV1::Ton(advance) | SccpLcAdvanceV1::TonTestnet(advance) => ton::apply_advance(
+            profiles
+                .ton_for(network)
+                .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+            view,
+            &light_client,
+            &advance,
+            taira_now_ms,
+        ),
         SccpLcAdvanceV1::Backfill {
             segment: SccpLcSegmentV1::Ethereum(segment),
         } => ethereum::apply_backfill(view, &light_client, &segment, taira_now_ms),
@@ -696,9 +703,14 @@ pub fn verify_proof_with_profiles<V: SccpLcStateView + ?Sized>(
         SccpSourceProofV1::Bsc(proof) => {
             bsc::verify_proof(&profiles.bsc, view, &light_client, &proof, taira_now_ms)
         }
-        SccpSourceProofV1::Ton(proof) => {
-            ton::verify_proof(&profiles.ton, view, &proof, taira_now_ms)
-        }
+        SccpSourceProofV1::Ton(proof) | SccpSourceProofV1::TonTestnet(proof) => ton::verify_proof(
+            profiles
+                .ton_for(network)
+                .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+            view,
+            &proof,
+            taira_now_ms,
+        ),
     }
 }
 
@@ -771,13 +783,18 @@ pub fn verify_equivocation_with_profiles<V: SccpLcStateView + ?Sized>(
             (&second, b.as_bytes()),
             taira_now_ms,
         ),
-        (SccpLcEvidenceV1::Ton(first), SccpLcEvidenceV1::Ton(second)) => ton::verify_equivocation(
-            &profiles.ton,
-            view,
-            (&first, a.as_bytes()),
-            (&second, b.as_bytes()),
-            taira_now_ms,
-        ),
+        (SccpLcEvidenceV1::Ton(first), SccpLcEvidenceV1::Ton(second))
+        | (SccpLcEvidenceV1::TonTestnet(first), SccpLcEvidenceV1::TonTestnet(second)) => {
+            ton::verify_equivocation(
+                profiles
+                    .ton_for(network)
+                    .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                view,
+                (&first, a.as_bytes()),
+                (&second, b.as_bytes()),
+                taira_now_ms,
+            )
+        }
         (first, second) => Err(SccpLcError::NetworkMismatch {
             expected: first.network(),
             found: second.network(),
@@ -834,8 +851,10 @@ fn is_installed_aged<V: SccpLcStateView + ?Sized>(
             taira_now_ms,
         )),
         SccpNetworkV1::BscMainnet => Ok(bsc::is_aged(light_client, taira_now_ms)),
-        SccpNetworkV1::TonMainnet => Ok(ton::is_aged(
-            &profiles.ton,
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Ok(ton::is_aged(
+            profiles
+                .ton_for(network)
+                .ok_or(SccpLcError::UnsupportedNetwork(network))?,
             view,
             light_client,
             taira_now_ms,
@@ -875,8 +894,14 @@ pub fn weak_subjectivity_deadline_ms_with_profiles<V: SccpLcStateView + ?Sized>(
     ensure_supported(network)?;
     Ok(match network {
         SccpNetworkV1::BscMainnet => bsc::weak_subjectivity_deadline_ms(&light_client),
-        SccpNetworkV1::TonMainnet => {
-            ton::weak_subjectivity_deadline_ms(&profiles.ton, view, &light_client)
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+            ton::weak_subjectivity_deadline_ms(
+                profiles
+                    .ton_for(network)
+                    .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                view,
+                &light_client,
+            )
         }
         _ => ethereum::weak_subjectivity_deadline_ms(&profiles.ethereum, &light_client),
     })
@@ -905,7 +930,7 @@ pub fn verify_trusted_checkpoint<V: SccpLcStateView + ?Sized>(
     if !network.is_external() {
         return Err(SccpLcError::UnsupportedNetwork(network));
     }
-    if network == SccpNetworkV1::TonMainnet {
+    if network.is_ton() {
         return Err(SccpLcError::CheckpointsUnused(network));
     }
     view.light_client(network)
@@ -944,7 +969,9 @@ pub fn advance_work(
     Ok(match &decoded {
         SccpLcAdvanceV1::Ethereum(advance) => ethereum::advance_work(advance),
         SccpLcAdvanceV1::Bsc(advance) => bsc::advance_work(advance),
-        SccpLcAdvanceV1::Ton(advance) => ton::advance_work(advance),
+        SccpLcAdvanceV1::Ton(advance) | SccpLcAdvanceV1::TonTestnet(advance) => {
+            ton::advance_work(advance)
+        }
         SccpLcAdvanceV1::Backfill {
             segment: SccpLcSegmentV1::Ethereum(segment),
         } => ethereum::segment_work(segment),
@@ -970,7 +997,9 @@ pub fn proof_work(
     Ok(match &decoded {
         SccpSourceProofV1::Ethereum(proof) => ethereum::proof_work(proof),
         SccpSourceProofV1::Bsc(proof) => bsc::proof_work(proof),
-        SccpSourceProofV1::Ton(proof) => ton::proof_work(proof),
+        SccpSourceProofV1::Ton(proof) | SccpSourceProofV1::TonTestnet(proof) => {
+            ton::proof_work(proof)
+        }
     }
     .with_frame_bytes(proof.len()))
 }
@@ -993,7 +1022,9 @@ pub fn evidence_work(
         let work = match &decoded {
             SccpLcEvidenceV1::Ethereum(record) => ethereum::evidence_work(record),
             SccpLcEvidenceV1::Bsc(record) => bsc::evidence_work(record),
-            SccpLcEvidenceV1::Ton(record) => ton::evidence_work(record),
+            SccpLcEvidenceV1::Ton(record) | SccpLcEvidenceV1::TonTestnet(record) => {
+                ton::evidence_work(record)
+            }
         }
         .with_frame_bytes(evidence.len());
         total = total.checked_add(&work).unwrap_or(total);

@@ -49,6 +49,42 @@ fn assert_hex(schema: &Value, value: &Value, bytes: usize) {
 }
 
 #[test]
+fn sccp_external_network_contract_matches_the_registered_profiles() {
+    use iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1;
+
+    let document = canonical_document();
+    let schemas = &document["components"]["schemas"];
+    let keys = SCCP_ROUTE_NETWORKS_V1.map(|network| network.profile_key());
+    let names = SCCP_ROUTE_NETWORKS_V1
+        .map(|network| norito::json::to_value(&network).unwrap()["network"].clone());
+    assert_eq!(
+        schemas["SccpExternalNetworkV1"]["properties"]["network"]["enum"]
+            .as_array()
+            .unwrap()
+            .as_slice(),
+        &names[..]
+    );
+    for field in ["profiles", "light_client_profiles"] {
+        assert_eq!(
+            schemas["SccpCapabilitiesV1"]["properties"][field]["maxItems"].as_u64(),
+            Some(keys.len() as u64)
+        );
+    }
+    let parameters =
+        document["paths"]["/v1/sccp/outbound/{network}/{revision}"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+    let selector = parameters
+        .iter()
+        .find(|parameter| parameter["name"].as_str() == Some("network"))
+        .unwrap();
+    assert_eq!(
+        selector["schema"]["enum"],
+        norito::json::to_value(&keys).unwrap()
+    );
+}
+
+#[test]
 fn sccp_native_routes_match_catalog_and_exact_selectors() {
     use iroha_torii_shared::route_catalog::sccp;
     let document = canonical_document();
@@ -719,7 +755,12 @@ fn sccp_fast_pause_and_anchor_schemas_match_original_named_records() {
         );
         assert_eq!(variant["properties"]["role"]["const"], value["role"]);
     }
-    for (field, bound) in [("rounds", 6), ("active", 3), ("suspended", 3)] {
+    let networks = iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1.len() as u64;
+    for (field, bound) in [
+        ("rounds", 2 * networks),
+        ("active", networks),
+        ("suspended", networks),
+    ] {
         assert_eq!(
             schemas["SccpFastPauseViewV1"]["properties"][field]["maxItems"].as_u64(),
             Some(bound)

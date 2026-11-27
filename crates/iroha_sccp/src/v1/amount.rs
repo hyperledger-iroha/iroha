@@ -64,8 +64,7 @@ pub fn check_lane_amount(
     if units == 0 {
         return Err(AmountError::Zero);
     }
-    let ton =
-        matches!(source, SccpNetworkV1::TonMainnet) || matches!(target, SccpNetworkV1::TonMainnet);
+    let ton = source.is_ton() || target.is_ton();
     if ton && units >= TON_AMOUNT_BOUND {
         return Err(AmountError::TonBoundExceeded);
     }

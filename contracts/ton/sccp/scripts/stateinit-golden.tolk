@@ -7,12 +7,14 @@
 //
 // The pinned committees are `n4` and `n31` of `fixtures/sccp/finality_v1.json`,
 // read from the generated test vectors; the Taira `NetworkId` and the
-// consensus instance are the fixture's verification context.
+// consensus instance are the fixture's verification context. `n4` and `n31`
+// are bound to `ton-mainnet`; `n4_testnet` is `n4` bound to `ton-testnet`.
 
 import "@acton/build"
 import "@acton/io"
 import "@contracts/sccp-addresses"
 import "@contracts/sccp-cells"
+import "@contracts/sccp-constants"
 import "@contracts/sccp-finality"
 import "@contracts/sccp-recovery"
 import "@contracts/sccp-storage"
@@ -39,6 +41,7 @@ fun printCode(name: string, key: string) {
 
 fun emitVector(
     label: string,
+    globalId: int,
     revision: int,
     maxSupply: int,
     generation: int,
@@ -59,6 +62,7 @@ fun emitVector(
         untilMs,
     };
     val config: MinterConfig = {
+        globalId,
         tairaNetworkId: VEC_NETWORK_ID,
         consensusInstance: VEC_CONSENSUS_INSTANCE,
         routeRevision: revision,
@@ -107,6 +111,7 @@ fun emitVector(
     val stateInitHash = StateInit.calcHashCodeData(code, data);
     val deployment: AutoDeployAddress = { workchain: BASECHAIN, stateInit: { code, data } };
     val (workchain, accountId) = deployment.calculateAddress().getWorkchainAndHash();
+    println("sccp-stateinit {} global_id={}", label, globalId);
     println("sccp-stateinit {} committee_root={:064x}", label, root);
     println("sccp-stateinit {} pin_hash={:064x}", label, pin.toCell().hash());
     println("sccp-stateinit {} config_hash={:064x}", label, config.toCell().hash());
@@ -152,6 +157,7 @@ fun main() {
     printCode("SccpConsumedBucket", "bucket");
     emitVector(
         "n4",
+        SCCP_TON_MAINNET_GLOBAL_ID,
         1,
         1000000000000000000,
         7,
@@ -161,11 +167,23 @@ fun main() {
     );
     emitVector(
         "n31",
+        SCCP_TON_MAINNET_GLOBAL_ID,
         2,
         0xffffffffffffffffffffffff,
         12,
         86400,
         1801209600000,
         committeeKeys(vecCommitteeN31()),
+    );
+    // the same deployment as `n4` on the other TON profile
+    emitVector(
+        "n4_testnet",
+        SCCP_TON_TESTNET_GLOBAL_ID,
+        1,
+        1000000000000000000,
+        7,
+        7000,
+        1791209600000,
+        committeeKeys(vecCommitteeN4()),
     );
 }

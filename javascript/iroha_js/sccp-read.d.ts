@@ -2,9 +2,9 @@
 export type SccpUnsignedIntegerV1 = number | bigint;
 /** Fixed-size native byte arrays are uppercase hex text without a prefix. */
 export type SccpHexV1 = string;
-export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet";
+export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet" | "ton-testnet";
 export interface SccpExternalNetworkV1 {
-  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet";
+  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet" | "ton_testnet";
   profile: null;
 }
 export interface SccpPublicReadOptionsV1 { signal?: AbortSignal }

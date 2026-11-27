@@ -18,10 +18,12 @@ use alloc::vec::Vec;
 use alloc::{collections::BTreeSet, vec};
 use core::fmt;
 pub mod minter_state;
+pub mod storage_prices;
 pub mod wallet_state;
 pub mod watch;
 use crate::native_memory::{Buffer, Memory};
-/// TON mainnet global identifier.
+use iroha_data_model::bridge::SccpNetworkV1;
+#[cfg(test)]
 const TON_MAINNET_GLOBAL_ID: i32 = -239;
 /// TON masterchain workchain.
 const TON_MASTERCHAIN_WORKCHAIN: i32 = -1;
@@ -3055,10 +3057,11 @@ impl TonMcHeaderV1 {
 /// # Errors
 /// Returns the existing typed header/resource/network refusal without replacing it by a clock.
 pub fn ton_masterchain_generation_time_seconds(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header_proof: &[u8],
 ) -> Result<u32, TonNativeSourceError> {
-    ton_open_masterchain_block(block_id, header_proof, None)
+    ton_open_masterchain_block(network, block_id, header_proof, None)
         .map(|(header, _)| header.generation_time_seconds())
 }
 
@@ -3179,14 +3182,22 @@ fn ton_open_canonical_with(
 /// given, also select the shard block registered for that basechain account (the proof must
 /// include the `ShardHashes` path).
 pub fn ton_open_masterchain_block(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header_proof: &[u8],
     account: Option<H256>,
 ) -> Result<(TonMcHeaderV1, Option<TonBlockIdExtV1>), TonNativeSourceError> {
-    ton_open_masterchain_block_with(block_id, header_proof, account, &Memory::detached())
+    ton_open_masterchain_block_with(
+        network,
+        block_id,
+        header_proof,
+        account,
+        &Memory::detached(),
+    )
 }
 
 pub fn ton_open_masterchain_block_with(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header_proof: &[u8],
     account: Option<H256>,
@@ -3200,7 +3211,7 @@ pub fn ton_open_masterchain_block_with(
     }
     let (boc, computed, root) = ton_open_canonical_with(header_proof, &block_id.root_hash, memory)?;
     let block = ton_parse_block(&boc, &computed, root).ok_or(TonNativeSourceError::InvalidBoc)?;
-    if block.global_id != TON_MAINNET_GLOBAL_ID {
+    if Some(block.global_id) != network.ton_global_id() {
         return Err(TonNativeSourceError::WrongNetwork);
     }
     let info = block.info;
@@ -3280,12 +3291,12 @@ pub fn ton_verify_masterchain_signatures_with(
 }
 
 /// Walk `ShardStateUnsplit` of the masterchain to its `McStateExtra` cell.
-fn ton_mc_state_extra(boc: &TonBoc, root: usize) -> Option<usize> {
+fn ton_mc_state_extra(network: SccpNetworkV1, boc: &TonBoc, root: usize) -> Option<usize> {
     let index = ton_virtual_root_index(boc, root)?;
     let cell = boc.cells.get(index)?;
     let mut reader = TonBitReader::new(cell)?;
     if u32::try_from(reader.read_u64(32)?).ok()? != TON_SHARD_STATE_CONSTRUCTOR
-        || reader.read_i32(32)? != TON_MAINNET_GLOBAL_ID
+        || reader.read_i32(32)? != network.ton_global_id()?
     {
         return None;
     }
@@ -3310,10 +3321,12 @@ fn ton_mc_state_extra(boc: &TonBoc, root: usize) -> Option<usize> {
 /// `state_hash`.
 #[cfg(test)]
 pub fn ton_open_state_config(
+    network: SccpNetworkV1,
     state_hash: &H256,
     config_proof: &[u8],
 ) -> Result<TonEpochConfigV1, TonNativeSourceError> {
-    let result = ton_open_state_config_with(state_hash, config_proof, &Memory::detached())?;
+    let result =
+        ton_open_state_config_with(network, state_hash, config_proof, &Memory::detached())?;
     Ok(TonEpochConfigV1 {
         validators: result
             .validators
@@ -3329,13 +3342,14 @@ pub struct TonEpochConfigOwner {
 }
 
 pub fn ton_open_state_config_with(
+    network: SccpNetworkV1,
     state_hash: &H256,
     config_proof: &[u8],
     memory: &Memory<'_>,
 ) -> Result<TonEpochConfigOwner, TonNativeSourceError> {
     let invalid = TonNativeSourceError::InvalidValidatorTransition;
     let (boc, _computed, root) = ton_open_canonical_with(config_proof, state_hash, memory)?;
-    let extra = ton_mc_state_extra(&boc, root).ok_or(invalid)?;
+    let extra = ton_mc_state_extra(network, &boc, root).ok_or(invalid)?;
     let cell = boc.cells.get(extra).ok_or(invalid)?;
     let mut reader = TonBitReader::new(cell).ok_or(invalid)?;
     if u16::try_from(reader.read_u64(16).ok_or(invalid)?).ok()
@@ -3372,6 +3386,7 @@ pub fn ton_open_state_config_with(
 /// Look up masterchain block `seqno` in `OldMcBlocksInfo` of a masterchain state proof rooted
 /// at `state_hash` (the back-link from a fresh block to an older one).
 pub fn ton_open_previous_masterchain_block_with(
+    network: SccpNetworkV1,
     state_hash: &H256,
     state_proof: &[u8],
     seqno: u32,
@@ -3382,7 +3397,7 @@ pub fn ton_open_previous_masterchain_block_with(
     }
     let broken = TonNativeSourceError::BrokenMasterchainLink;
     let (boc, _computed, root) = ton_open_canonical_with(state_proof, state_hash, memory)?;
-    let extra = ton_mc_state_extra(&boc, root).ok_or(broken)?;
+    let extra = ton_mc_state_extra(network, &boc, root).ok_or(broken)?;
     let mut reader = TonBitReader::new(boc.cells.get(extra).ok_or(broken)?).ok_or(broken)?;
     reader.skip_bits(16).ok_or(broken)?;
     if reader.read_bit().ok_or(broken)? {
@@ -3422,13 +3437,15 @@ pub fn ton_open_previous_masterchain_block_with(
 /// Open a basechain shard block header proof rooted at `block_id.root_hash`.
 #[cfg(test)]
 pub fn ton_open_shard_block(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header_proof: &[u8],
 ) -> Result<TonShardHeaderV1, TonNativeSourceError> {
-    ton_open_shard_block_with(block_id, header_proof, &Memory::detached())
+    ton_open_shard_block_with(network, block_id, header_proof, &Memory::detached())
 }
 
 pub fn ton_open_shard_block_with(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header_proof: &[u8],
     memory: &Memory<'_>,
@@ -3439,7 +3456,7 @@ pub fn ton_open_shard_block_with(
     let (boc, computed, root) = ton_open_canonical_with(header_proof, &block_id.root_hash, memory)?;
     let block = ton_parse_block(&boc, &computed, root).ok_or(TonNativeSourceError::InvalidBoc)?;
     let info = block.info;
-    if block.global_id != TON_MAINNET_GLOBAL_ID
+    if Some(block.global_id) != network.ton_global_id()
         || !info.not_master
         || info.workchain != block_id.workchain
         || info.shard != block_id.shard

@@ -139,7 +139,9 @@ pub fn epoch_stale_from_ms(
     seqno: u32,
 ) -> Option<u64> {
     let set = sets.iter().find(|set| set.set_id == u64::from(seqno))?;
-    let SccpLcSetDataV1::Ton(epoch) = SccpLcSetDataV1::from_frame(&set.set_bytes).ok()? else {
+    let frame = SccpLcSetDataV1::from_frame(&set.set_bytes).ok()?;
+    frame.expect_network(profile.network()).ok()?;
+    let (SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch)) = frame else {
         return None;
     };
     Some(
@@ -318,6 +320,11 @@ pub fn build_evidence<S: TonSource + ?Sized>(
     now_ms: u64,
 ) -> Result<SourceEvidenceV1, BuildError> {
     let light_client = taira.light_client()?;
+    if light_client.params.network != profile.network() {
+        return Err(BuildError::Inconsistent(
+            "TON proof and light client select different networks".into(),
+        ));
+    }
     let sets = taira.sets()?;
     let burn = source.burn(minter, lt, hash)?;
     let header = source.header_proof(burn.masterchain)?;
@@ -330,7 +337,7 @@ pub fn build_evidence<S: TonSource + ?Sized>(
         &sets,
         now_ms,
     )?;
-    let proof = SccpSourceProofV1::Ton(TonSourceProofV1 {
+    let proof = TonSourceProofV1 {
         masterchain,
         shard_blocks: burn.shard_blocks,
         event_block_proof: burn.event_block_proof,
@@ -338,7 +345,12 @@ pub fn build_evidence<S: TonSource + ?Sized>(
         transaction_lt: lt,
         message_index,
         minter,
-    })
+    };
+    let proof = match profile.network() {
+        SccpNetworkV1::TonMainnet => SccpSourceProofV1::Ton(proof),
+        SccpNetworkV1::TonTestnet => SccpSourceProofV1::TonTestnet(proof),
+        _ => return Err(BuildError::Inconsistent("expected TON profile".into())),
+    }
     .to_bytes()
     .map_err(|error| BuildError::Inconsistent(format!("proof frame: {error}")))?;
     Ok(SourceEvidenceV1 {
@@ -441,11 +453,16 @@ impl TonBuilder {
     /// Any liteserver failure or malformed answer.
     pub fn bootstrap_at(&self, key_seqno: u32) -> Result<SccpLcBootstrapV1, BuildError> {
         let key = self.lookup(key_seqno)?;
-        SccpLcBootstrapDataV1::Ton(TonLcBootstrapV1 {
+        let bootstrap = TonLcBootstrapV1 {
             block_id: block_id(&key),
             header_proof: self.header(key)?,
             config_proof: self.config_proof(key)?,
-        })
+        };
+        match self.network() {
+            SccpNetworkV1::TonMainnet => SccpLcBootstrapDataV1::Ton(bootstrap),
+            SccpNetworkV1::TonTestnet => SccpLcBootstrapDataV1::TonTestnet(bootstrap),
+            _ => return Err(BuildError::Inconsistent("expected TON profile".into())),
+        }
         .to_bootstrap()
         .map_err(|error| BuildError::Inconsistent(format!("bootstrap frame: {error}")))
     }
@@ -634,7 +651,7 @@ impl SourceChainBuilder for TonBuilder {
     }
 
     fn network(&self) -> SccpNetworkV1 {
-        SccpNetworkV1::TonMainnet
+        self.lite.network()
     }
 
     /// The bootstrap of the newest key block.
@@ -690,7 +707,11 @@ impl SourceChainBuilder for TonBuilder {
             ));
         }
         fit_advance(hops, budget, |hops| {
-            SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops })
+            let advance = TonLcAdvanceV1 { hops };
+            match self.network() {
+                SccpNetworkV1::TonTestnet => SccpLcAdvanceV1::TonTestnet(advance),
+                _ => SccpLcAdvanceV1::Ton(advance),
+            }
         })
     }
 
@@ -735,9 +756,11 @@ mod tests {
     #[test]
     fn rotating_moves_the_liteclient_to_its_next_liteserver() {
         const KEY: &str = "n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=";
-        let servers =
-            LiteServerSet::parse(&[&format!("127.0.0.1:1:{KEY}"), &format!("127.0.0.1:2:{KEY}")])
-                .expect("loopback liteservers");
+        let servers = LiteServerSet::parse(
+            SccpNetworkV1::TonMainnet,
+            &[&format!("127.0.0.1:1:{KEY}"), &format!("127.0.0.1:2:{KEY}")],
+        )
+        .expect("loopback liteservers");
         let mut builder = TonBuilder::new(
             iroha_sccp::light_client::profile::SccpChainProfilesV1::latest().ton,
             LiteClient::new(

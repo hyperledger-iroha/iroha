@@ -10,7 +10,7 @@ struct SccpGovernanceProposalValidator {
         "route", "route_control", "light_client", "parameters", "forgery_hold",
         "fast_hold", "fast_pause_control",
     ]
-    private static let networks = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet"]
+    private static let networks = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]
     private static let actions: [String: (subject: String, fields: Set<String>)] = [
         "register_route": ("route", ["revision", "deployment", "initial_committee", "max_wrapped_supply"]),
         "activate_revision": ("route", ["revision"]),
@@ -79,9 +79,14 @@ struct SccpGovernanceProposalValidator {
         }
         if tag == "parameters" {
             guard item["key"] == .null else { throw invalid("\(label).key must be null") }
-            return index * 3
+            return index * Self.networks.count
         }
-        return index * 3 + (try network(item["key"], "\(label).key"))
+        return index * Self.networks.count + (try network(item["key"], "\(label).key"))
+    }
+
+    private func isTon(_ index: Int) -> Bool {
+        let profile = Self.networks[index]
+        return profile == "ton_mainnet" || profile == "ton_testnet"
     }
 
     private func network(_ value: ToriiJSONValue?, _ label: String) throws -> Int {
@@ -114,7 +119,7 @@ struct SccpGovernanceProposalValidator {
             try committeePin(body["initial_committee"], "\(label).initial_committee")
             try amount(
                 body["max_wrapped_supply"], "\(label).max_wrapped_supply",
-                maximum: net == 2 ? "79228162514264337593543950335" : SccpUInt128.maximumDecimal)
+                maximum: isTon(net) ? "79228162514264337593543950335" : SccpUInt128.maximumDecimal)
             guard destinations.insert(word).inserted else {
                 throw invalid("\(label).deployment repeats a registered destination word")
             }
@@ -143,7 +148,7 @@ struct SccpGovernanceProposalValidator {
             try lightClient(body["params"], net, "\(label).params")
             try bootstrap(body["bootstrap"], net, "\(label).bootstrap")
         case "install_trusted_checkpoint":
-            guard net != 2 else { throw invalid("\(label).network cannot be TON for a trusted checkpoint") }
+            guard !isTon(net) else { throw invalid("\(label).network cannot be TON for a trusted checkpoint") }
             try checkpoint(body["checkpoint"], "\(label).checkpoint")
         case "set_parameters":
             try parameters(body["next"], "\(label).next")
@@ -159,18 +164,18 @@ struct SccpGovernanceProposalValidator {
         default:
             break  // Revision-only actions and freeze_light_client are fully checked above.
         }
-        return Self.subjects.firstIndex(of: shape.subject)! * 3 + net
+        return Self.subjects.firstIndex(of: shape.subject)! * Self.networks.count + net
     }
 
     private func deployment(_ value: ToriiJSONValue?, _ net: Int, _ label: String) throws -> Data {
         let item = try object(value, ["family", "deployment"], label)
-        if net != 2, item["family"] == .string("evm") {
+        if !isTon(net), item["family"] == .string("evm") {
             let body = try object(item["deployment"], ["address", "runtime_code_hash"], label)
             let address = try bytes(body["address"], "\(label).address", count: 20, nonzero: true)
             try bytes(body["runtime_code_hash"], "\(label).runtime_code_hash")
             return Data(repeating: 0, count: 12) + address
         }
-        guard net == 2, item["family"] == .string("ton") else {
+        guard isTon(net), item["family"] == .string("ton") else {
             throw invalid("\(label).family must match the external network")
         }
         let body = try object(
@@ -203,7 +208,7 @@ struct SccpGovernanceProposalValidator {
             throw invalid("\(label).network must match the action network")
         }
         for field in times {
-            let derived = net == 2 && ["ws_bound_ms", "checkpoint_stride"].contains(field)
+            let derived = isTon(net) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
             try uint(params[field], "\(label).\(field)", derived ? 0...0 : 1...Self.safeMaximum)
         }
         for field in counts {

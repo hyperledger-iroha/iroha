@@ -4,7 +4,7 @@ declare const node: ToriiClient;
 declare const browser: ToriiBrowserClient;
 const capabilities: Promise<SccpCapabilitiesV1>[] = [node.getSccpCapabilitiesV1(), browser.getSccpCapabilitiesV1()];
 const routes: Promise<SccpRouteV1[]>[] = [node.getSccpRegistryV1()];
-const pages: Promise<SccpRecentMessagesV1>[] = [node.listSccpRecentMessagesV1({ limit: 50 }), node.listSccpRecentMessagesV1({ direction: "inbound", network: "ton-mainnet" })];
+const pages: Promise<SccpRecentMessagesV1>[] = [node.listSccpRecentMessagesV1({ limit: 50 }), node.listSccpRecentMessagesV1({ direction: "inbound", network: "ton-testnet" })];
 void [capabilities, routes, pages];
 // @ts-expect-error The removed network has no current profile.
 node.listSccpRecentMessagesV1({ network: "tron-mainnet" });

@@ -93,6 +93,8 @@ pub enum SccpSourceProofV1 {
     Bsc(BscSourceProofV1),
     /// TON masterchain anchor, shard walk, transaction and external-out message.
     Ton(TonSourceProofV1),
+    /// TON testnet frame.
+    TonTestnet(TonSourceProofV1),
 }
 
 /// Light-client advance (`AdvanceSccpLightClientV1.advance`).
@@ -123,6 +125,8 @@ pub enum SccpLcAdvanceV1 {
         /// Parent-linked header segment.
         segment: SccpLcSegmentV1,
     },
+    /// TON testnet key-block hops.
+    TonTestnet(TonLcAdvanceV1),
 }
 
 /// Parent-linked header segment of a `Backfill` advance.
@@ -169,6 +173,8 @@ pub enum SccpLcEvidenceV1 {
     Bsc(BscLcEvidenceV1),
     /// A TON signed masterchain block.
     Ton(TonLcEvidenceV1),
+    /// TON testnet frame.
+    TonTestnet(TonLcEvidenceV1),
 }
 
 /// Weak-subjectivity bootstrap (`SccpLcBootstrapV1.bytes`).
@@ -196,6 +202,8 @@ pub enum SccpLcBootstrapDataV1 {
     Bsc(BscLcBootstrapV1),
     /// A TON key block with its config proof.
     Ton(TonLcBootstrapV1),
+    /// TON testnet frame.
+    TonTestnet(TonLcBootstrapV1),
 }
 
 /// Stored consensus set (`SccpLcConsensusSetV1.set_bytes`).
@@ -219,6 +227,8 @@ pub enum SccpLcSetDataV1 {
     Bsc(BscValidatorSetV1),
     /// TON validator epoch of one key block.
     Ton(TonEpochV1),
+    /// TON testnet frame.
+    TonTestnet(TonEpochV1),
 }
 
 macro_rules! impl_frame {
@@ -265,21 +275,25 @@ impl_frame!(SccpSourceProofV1, "source proof", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
+    TonTestnet => TonTestnet,
 });
 impl_frame!(SccpLcEvidenceV1, "evidence", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
+    TonTestnet => TonTestnet,
 });
 impl_frame!(SccpLcBootstrapDataV1, "bootstrap", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
+    TonTestnet => TonTestnet,
 });
 impl_frame!(SccpLcSetDataV1, "consensus set", {
     Ethereum => EthereumMainnet,
     Bsc => BscMainnet,
     Ton => TonMainnet,
+    TonTestnet => TonTestnet,
 });
 impl_frame!(SccpLcSegmentV1, "segment", {
     Ethereum => EthereumMainnet,
@@ -311,6 +325,7 @@ impl SccpLcAdvanceV1 {
             Self::Ethereum(_) => SccpNetworkV1::EthereumMainnet,
             Self::Bsc(_) => SccpNetworkV1::BscMainnet,
             Self::Ton(_) => SccpNetworkV1::TonMainnet,
+            Self::TonTestnet(_) => SccpNetworkV1::TonTestnet,
             Self::Backfill { segment } => segment.network(),
         }
     }

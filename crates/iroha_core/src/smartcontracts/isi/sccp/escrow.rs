@@ -60,7 +60,7 @@ pub fn xor_quantity(amount: u128) -> Result<Quantity, Error> {
         })
 }
 
-/// Create the three route escrow accounts and empty routes (genesis, §4.1).
+/// Create the route escrow accounts and empty routes (genesis, §4.1).
 ///
 /// Each escrow is registered as its own authority with the effects and events of an ordinary
 /// `Register<Account>`, before its route exists, so the escrow guards cannot refuse it; once
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn genesis_creates_three_registered_escrows_once() {
+    fn genesis_creates_four_registered_escrows_once() {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
@@ -335,7 +335,8 @@ mod tests {
             [
                 SccpNetworkV1::EthereumMainnet,
                 SccpNetworkV1::BscMainnet,
-                SccpNetworkV1::TonMainnet
+                SccpNetworkV1::TonMainnet,
+                SccpNetworkV1::TonTestnet
             ],
             "one escrow per route network"
         );
@@ -363,12 +364,20 @@ mod tests {
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
         create_route_escrows(&mut stx).expect("escrows");
-        let escrow = escrow_account(stx.network_id(), SccpNetworkV1::BscMainnet).expect("route");
-        let error = Unregister::account(escrow.clone())
-            .execute(&authority(1), &mut stx)
-            .expect_err("unregister escrow");
-        assert!(error.to_string().contains("SCCP route escrow"), "{error}");
-        assert!(stx.world.account(&escrow).is_ok());
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            let escrow = escrow_account(stx.network_id(), network).expect("route");
+            assert!(
+                Register::account(Account::new(escrow.clone()))
+                    .execute(&authority(1), &mut stx)
+                    .is_err(),
+                "{network:?} escrow is already registered"
+            );
+            let error = Unregister::account(escrow.clone())
+                .execute(&authority(1), &mut stx)
+                .expect_err("unregister escrow");
+            assert!(error.to_string().contains("SCCP route escrow"), "{error}");
+            assert!(stx.world.account(&escrow).is_ok());
+        }
     }
 
     #[test]

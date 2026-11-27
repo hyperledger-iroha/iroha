@@ -93,19 +93,24 @@ fn weak_subjectivity_bound(
     client: &SccpLightClientV1,
     newest: &SccpLcConsensusSetV1,
 ) -> Result<u64> {
-    if client.params.network != SccpNetworkV1::TonMainnet {
+    if !client.params.network.is_ton() {
         return Ok(client.params.ws_bound_ms);
     }
-    let SccpLcSetDataV1::Ton(epoch) = SccpLcSetDataV1::from_frame(&newest.set_bytes)? else {
+    let set = SccpLcSetDataV1::from_frame(&newest.set_bytes)?;
+    set.expect_network(client.params.network)?;
+    let (SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch)) = set else {
         return Err(eyre!("TON light client retains another signing-set family"));
     };
     ensure!(
         u64::from(epoch.key_block_seqno) == newest.set_id,
         "TON signing set identity mismatch"
     );
+    let profile = profiles
+        .ton_for(client.params.network)
+        .ok_or_else(|| eyre!("missing TON profile"))?;
     u64::from(epoch.stake_held_for)
         .checked_mul(1000)
-        .and_then(|held| held.checked_sub(profiles.ton.freshness_margin_ms))
+        .and_then(|held| held.checked_sub(profile.freshness_margin_ms))
         .filter(|bound| *bound > 0)
         .ok_or_else(|| eyre!("TON retained stake does not cover its freshness margin"))
 }

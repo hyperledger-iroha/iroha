@@ -46,9 +46,10 @@ CLI terminal proofs and concurrent journal-step recovery have passing component
 results. The merged clock/admission changes require fresh combined-candidate
 qualification; the full Core mutation gate and combined node/CLI/SDK/workspace
 validation remain open.
-SCCP implements atomic staged route installation behind both launch predicates and
-consumes only authenticated certificate-id/effect-hash scalars and the Policy Jury's
-casting-open anchor. The legacy Parliament adapter refuses SCCP enactment because
+Parliament route installation requires both launch predicates and consumes the authenticated
+certificate ID, effect hash and Policy Jury casting-open anchor. A test network can select an
+operator in its original Global genesis. Only this account’s immediate `RegisterRoute`
+enactment skips the launch predicates (§4.14.8 of `specs/sccp.md`). The legacy Parliament adapter refuses SCCP enactment because
 it cannot supply that anchor. SCCP's rank-three and pause-enactment items run in
 the one positioned pass with Parliament's. The actual Parliament eligibility,
 draw and qualified ballot remain unavailable, so both launch gates stay closed.

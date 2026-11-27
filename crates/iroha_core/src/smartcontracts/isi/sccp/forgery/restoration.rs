@@ -425,6 +425,7 @@ impl SccpRestore {
         let parameters = self
             .facts
             .parameters
+            .as_ref()
             .ok_or_else(|| invalid("SCCP absent at recorded parent"))?;
         let lc = next_liability_clock_v1(
             self.facts.lc,

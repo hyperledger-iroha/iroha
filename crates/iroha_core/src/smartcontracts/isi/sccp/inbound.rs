@@ -360,7 +360,7 @@ mod tests {
         let recipient = authority(1);
         let network_id = [0x5a; 32];
         for network in iroha_sccp::v1::network::EXTERNAL_NETWORKS {
-            let sender = if network == SccpNetworkV1::TonMainnet {
+            let sender = if network.is_ton() {
                 let mut bytes = vec![0; 4];
                 bytes.extend_from_slice(&[0x44; 32]);
                 bytes

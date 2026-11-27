@@ -38706,6 +38706,7 @@ pub(crate) fn consensus_owned_custom_parameter_ids()
         AccountAdmissionPolicy::parameter_id(),
         RootFeePolicy::parameter_id(),
         PublicLaneStakingPolicy::parameter_id(),
+        iroha_data_model::parameter::sccp_operator::parameter_id().clone(),
         iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1::parameter_id()
             .clone(),
         ReputationFinalizedArchiveRetentionRequestV1::parameter_id(),
@@ -38757,6 +38758,7 @@ pub(crate) fn is_consensus_owned_custom_parameter(
             AccountAdmissionPolicy::PARAMETER_ID_STR,
             RootFeePolicy::PARAMETER_ID_STR,
             PublicLaneStakingPolicy::PARAMETER_ID_STR,
+            iroha_data_model::parameter::sccp_operator::PARAMETER_ID_STR,
             "parliament_candidate_testing_v1",
             "private_settlement_policy_v1",
             iroha_data_model::sorafs::reputation::REPUTATION_FINALIZED_ARCHIVE_RETENTION_REQUEST_PARAMETER_ID_V1,

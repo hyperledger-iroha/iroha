@@ -180,8 +180,28 @@ fn endpoint_override_replaces_only_that_default_list() {
         "127.0.0.1:4924:n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk="
     );
     let compiled = actual::SccpLightClientKeeperEndpoints::compiled_defaults();
+    assert_eq!(
+        endpoints.ton_testnet_liteservers,
+        compiled.ton_testnet_liteservers
+    );
     assert_eq!(endpoints.ethereum_beacon, compiled.ethereum_beacon);
     assert_eq!(endpoints.bsc, compiled.bsc);
+}
+
+#[test]
+fn testnet_liteserver_override_preserves_mainnet_defaults() {
+    let peer = "127.0.0.1:4924:sU7QavX2F964iI9oToP9gffQpCQIoOLppeqL/pdPvpM=";
+    let config = load(&format!(
+        "[sccp.light_client_keeper.endpoints]\nton_testnet_liteservers = [\"{peer}\"]\n"
+    ))
+    .expect("valid testnet peer");
+    let endpoints = &config.sccp.light_client_keeper.endpoints;
+    assert_eq!(endpoints.ton_testnet_liteservers.len(), 1);
+    assert_eq!(endpoints.ton_testnet_liteservers[0].to_string(), peer);
+    assert_eq!(
+        endpoints.ton_liteservers,
+        actual::SccpLightClientKeeperEndpoints::compiled_defaults().ton_liteservers
+    );
 }
 
 #[test]
