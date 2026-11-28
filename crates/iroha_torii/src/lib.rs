@@ -42930,136 +42930,147 @@ ingress,
             )
         })?;
         let route_index = mounted_manifest.route_index();
-        let router = router
-            .fallback(handler_route_not_found_or_sorafs_site)
-            .layer(axum::middleware::from_fn(enforce_route_timeout));
-        // App admission stays inside authentication but outside body extractors.
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            enforce_app_routed_read_http_admission,
-        ));
-        // Strict media negotiation belongs inside pre-auth and API-token
-        // admission. An unauthenticated or over-capacity caller must receive
-        // that primary rejection without first exercising header grammar or
-        // representation parsing.
-        let mut router = router
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(coalesce_accept_headers));
+        // Every global middleware below wraps each mounted route and the fallback
+        // exactly as a chain of `Router::layer` calls would, in the same order
+        // (the first `ServiceBuilder` layer is the outermost). Composing them into
+        // one stack and applying it with a single `Router::layer` boxes each route
+        // once instead of once per middleware. Axum's `Route` deep-clones its boxed
+        // service on every call and `from_fn` clones its inner service per request,
+        // so one box per middleware made every request re-clone and re-allocate the
+        // remainder of the stack at each of the ~22 levels.
+        //
+        // The onboarding gate sits outside media parsing but inside the listener-wide
+        // API-token gate: exact onboarding authentication wins over malformed
+        // Accept/Content-Type and body input without changing the precedence of the
+        // deployment-wide credential.
         #[cfg(feature = "app_api")]
-        {
-            // Added outside media parsing but inside the listener-wide API
-            // token gate. Exact onboarding authentication therefore wins over
-            // malformed Accept/Content-Type and body input without changing
-            // the precedence of the deployment-wide credential.
-            router = router.layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_onboarding_api_token,
-            ));
-        }
-        let mut router = router
+        let onboarding_api_token =
+            axum::middleware::from_fn_with_state(app_state.clone(), enforce_onboarding_api_token);
+        #[cfg(not(feature = "app_api"))]
+        let onboarding_api_token = tower::layer::util::Identity::new();
+        let cors_layer = cors_layer.map_or_else(
+            || tower::util::Either::Right(tower::layer::util::Identity::new()),
+            tower::util::Either::Left,
+        );
+        let global_layers = tower::ServiceBuilder::new()
+            // The deployment-wide API-token policy is runtime configuration rather
+            // than catalog metadata, so this outer boundary must overwrite cache
+            // directives on every protected response, including failures returned
+            // before the authentication middleware runs. The exact public SoraFS
+            // local-gateway allowlist remains anonymously cacheable.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
-                enforce_api_token,
+                enforce_required_api_token_private_no_store,
             ))
-            // Added after authentication so Tower executes this gate first:
-            // unauthenticated handshakes must consume the same bounded
-            // admission capacity as authenticated connections.
+            // Correlation IDs wrap every response, including CORS, pre-authentication,
+            // request-size, rate-limit, timeout, and panic failures.
+            .layer(axum::middleware::from_fn(attach_request_id))
+            // Catalog-derived cache enforcement wraps matched-route attachment so it can
+            // overwrite every inner response, including early middleware failures and
+            // every catalog-marked credential response.
+            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
+            // Host-selected SoraFS sites are virtual routes rather than broad
+            // path-catalog wildcards. Install their bounded marker outside route
+            // metadata attachment so authentication and observability see the
+            // selected public operation before the fallback handler runs.
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                mark_host_selected_sorafs_route,
+            ))
+            // Matched-route metadata must wrap metrics and tracing so neither ever
+            // needs to use a raw URL as a fallback label.
+            .layer(axum::middleware::from_fn_with_state(
+                route_index,
+                attach_matched_route_metadata,
+            ))
+            // Fast restores no derived World indexes and has no mutable runtime.
+            // Keep its HTTP surface diagnostic-only before authentication, body
+            // extraction, query execution, or optional service code can run.
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                enforce_emergency_fast_surface,
+            ))
+            // The trace span wraps every inner middleware and carries the request ID
+            // and route metadata installed by the outer layers above.
+            .layer(TraceLayer::new_for_http().make_span_with(
+                |request: &axum::http::Request<Body>| {
+                    let request_id = request
+                        .extensions()
+                        .get::<RequestCorrelationId>()
+                        .map_or("missing", |request_id| request_id.0.as_str());
+                    let route = request
+                        .extensions()
+                        .get::<MatchedRouteMetadata>();
+                    iroha_logger::debug_span!(
+                        "http_request",
+                        request_id,
+                        method = %request.method(),
+                        route_id = route.map_or("http.route_not_found", MatchedRouteMetadata::stable_route_id),
+                        route_template = route.map_or("unmatched", MatchedRouteMetadata::path_template),
+                        surface = route.map_or("unmatched", route_surface_label),
+                        listener = route.and_then(MatchedRouteMetadata::listener).map_or("unmatched", |_| "torii"),
+                        expose_in_openapi = route.is_some_and(|route| route.projections().openapi()),
+                        expose_in_sdk = route.is_some_and(|route| route.projections().sdk()),
+                        expose_in_mcp = route.is_some_and(|route| route.projections().mcp()),
+                    )
+                },
+            ))
+            // Metrics wrap every response-producing layer, including CORS,
+            // malformed headers, authentication, request-size, rate-limit,
+            // timeout, and panic paths.
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                record_http_metrics,
+            ))
+            // Normalize every JSON response, including errors returned before
+            // handler selection, to the required UTF-8 media type.
+            .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
+            // Enforce the finite ErrorEnvelope contract after every ordinary
+            // response-producing layer, including strict-target and Accept-header
+            // failures. A handler cannot leak a bare status or ad-hoc error body.
+            .layer(axum::middleware::from_fn(enforce_typed_error_contract))
+            // Reject paths whose interpretation could change across proxies or
+            // routers before any selected handler is invoked.
+            .layer(axum::middleware::from_fn(enforce_strict_request_target))
+            // This boundary catches failures from CORS, route-local command guards,
+            // authentication, rate/size limits, timeout, and handlers.
+            .layer(axum::middleware::from_fn(catch_handler_panics))
+            // A global CORS layer must not manufacture OPTIONS routes which the
+            // descriptor explicitly excluded from the mounted projection.
+            .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+            .layer(cors_layer)
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                inject_remote_addr_header,
+            ))
+            // Inside the remote-address normalization and outside authentication,
+            // so Tower executes this gate first: unauthenticated handshakes must
+            // consume the same bounded admission capacity as authenticated
+            // connections.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
                 enforce_preauth,
             ))
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
-                inject_remote_addr_header,
-            ));
-        if let Some(cors_layer) = cors_layer {
-            router = router.layer(cors_layer);
-        }
-        // A global CORS layer must not manufacture OPTIONS routes which the
-        // descriptor explicitly excluded from the mounted projection.
-        let router = router.layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight));
-        // This boundary catches failures from CORS, route-local command guards,
-        // authentication, rate/size limits, timeout, and handlers.
-        let router = router.layer(axum::middleware::from_fn(catch_handler_panics));
-        // Reject paths whose interpretation could change across proxies or
-        // routers before any selected handler is invoked.
-        let router = router.layer(axum::middleware::from_fn(enforce_strict_request_target));
-        // Enforce the finite ErrorEnvelope contract after every ordinary
-        // response-producing layer, including strict-target and Accept-header
-        // failures. A handler cannot leak a bare status or ad-hoc error body.
-        let router = router.layer(axum::middleware::from_fn(enforce_typed_error_contract));
-        // Normalize every JSON response, including errors returned before
-        // handler selection, to the required UTF-8 media type.
-        let router = router.layer(axum::middleware::from_fn(enforce_json_utf8_charset));
-        // Metrics wrap every response-producing layer, including CORS,
-        // malformed headers, authentication, request-size, rate-limit,
-        // timeout, and panic paths.
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            record_http_metrics,
-        ));
-        // The trace span wraps every inner middleware and carries the request ID
-        // and route metadata installed by the outer layers below.
-        let router = router.layer(TraceLayer::new_for_http().make_span_with(
-            |request: &axum::http::Request<Body>| {
-                let request_id = request
-                    .extensions()
-                    .get::<RequestCorrelationId>()
-                    .map_or("missing", |request_id| request_id.0.as_str());
-                let route = request
-                    .extensions()
-                    .get::<MatchedRouteMetadata>();
-                iroha_logger::debug_span!(
-                    "http_request",
-                    request_id,
-                    method = %request.method(),
-                    route_id = route.map_or("http.route_not_found", MatchedRouteMetadata::stable_route_id),
-                    route_template = route.map_or("unmatched", MatchedRouteMetadata::path_template),
-                    surface = route.map_or("unmatched", route_surface_label),
-                    listener = route.and_then(MatchedRouteMetadata::listener).map_or("unmatched", |_| "torii"),
-                    expose_in_openapi = route.is_some_and(|route| route.projections().openapi()),
-                    expose_in_sdk = route.is_some_and(|route| route.projections().sdk()),
-                    expose_in_mcp = route.is_some_and(|route| route.projections().mcp()),
-                )
-            },
-        ));
-        // Fast restores no derived World indexes and has no mutable runtime.
-        // Keep its HTTP surface diagnostic-only before authentication, body
-        // extraction, query execution, or optional service code can run.
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            enforce_emergency_fast_surface,
-        ));
-        // Matched-route metadata must wrap metrics and tracing so neither ever
-        // needs to use a raw URL as a fallback label.
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            route_index,
-            attach_matched_route_metadata,
-        ));
-        // Host-selected SoraFS sites are virtual routes rather than broad
-        // path-catalog wildcards. Install their bounded marker outside route
-        // metadata attachment so authentication and observability see the
-        // selected public operation before the fallback handler runs.
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            mark_host_selected_sorafs_route,
-        ));
-        // Catalog-derived cache enforcement wraps matched-route attachment so it can overwrite
-        // every inner response, including early middleware failures and every catalog-marked
-        // credential response.
-        let router = router.layer(axum::middleware::from_fn(enforce_catalog_private_no_store));
-        // Correlation IDs wrap every response, including CORS, pre-authentication,
-        // request-size, rate-limit, timeout, and panic failures.
-        let router = router.layer(axum::middleware::from_fn(attach_request_id));
-        // The deployment-wide API-token policy is runtime configuration rather
-        // than catalog metadata, so this outer boundary must overwrite cache
-        // directives on every protected response, including failures returned
-        // before the authentication middleware runs. The exact public SoraFS
-        // local-gateway allowlist remains anonymously cacheable.
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            enforce_required_api_token_private_no_store,
-        ));
+                enforce_api_token,
+            ))
+            .layer(onboarding_api_token)
+            // Strict media negotiation belongs inside pre-auth and API-token
+            // admission. An unauthenticated or over-capacity caller must receive
+            // that primary rejection without first exercising header grammar or
+            // representation parsing.
+            .layer(axum::middleware::from_fn(coalesce_accept_headers))
+            .layer(axum::middleware::from_fn(capture_response_format))
+            // App admission stays inside authentication but outside body extractors.
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                enforce_app_routed_read_http_admission,
+            ))
+            .layer(axum::middleware::from_fn(enforce_route_timeout));
+        let router = router
+            .fallback(handler_route_not_found_or_sorafs_site)
+            .layer(global_layers);
         let router = router.with_state(app_state.clone());
         let mcp_dispatch_router_owner = app_state.mcp_dispatch_router.install(router.clone());
         Ok(router.layer(Extension(mcp_dispatch_router_owner)))
@@ -45567,5 +45578,247 @@ mod runtime_fault_tests {
         let envelope = public_validation_fail_envelope(&native, Error::query_status_code(&native));
         assert_eq!(envelope.code, "query_validation_failed");
         assert!(envelope.details.is_none());
+    }
+}
+
+#[cfg(test)]
+mod global_layer_stack_tests {
+    //! The global middleware applied as one `ServiceBuilder` stack must answer every
+    //! request exactly like the equivalent chain of `Router::layer` calls.
+    use super::*;
+    use axum::{
+        Router,
+        http::{Method, Request},
+        routing::get,
+    };
+    use http_body_util::BodyExt as _;
+
+    fn routes() -> Router {
+        Router::new()
+            .route(
+                "/v1/probe/json",
+                get(|| async {
+                    utils::respond_with_status_and_format(
+                        StatusCode::OK,
+                        &ErrorEnvelope::new("probe_ok", "Probe response."),
+                        utils::current_response_format(),
+                    )
+                })
+                .post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route("/v1/probe/text", get(|| async { "ok" }))
+            .route(
+                "/v1/probe/failure",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/v1/probe/panic",
+                get(|| async {
+                    assert!(
+                        !std::hint::black_box(true),
+                        "probe handler panics inside the panic boundary"
+                    );
+                    StatusCode::OK
+                }),
+            )
+            .fallback(handler_route_not_found)
+    }
+
+    fn cors() -> CorsLayer {
+        CorsLayer::new()
+            .allow_origin(axum::http::HeaderValue::from_static(
+                "https://allowed.example",
+            ))
+            .allow_methods([Method::GET, Method::POST])
+            .max_age(std::time::Duration::from_secs(60))
+    }
+
+    /// The former composition: one `Router::layer`, and so one boxed route, per middleware.
+    fn chained(cors_layer: Option<CorsLayer>) -> Router {
+        let mut router = routes()
+            .layer(axum::middleware::from_fn(enforce_route_timeout))
+            .layer(axum::middleware::from_fn(capture_response_format))
+            .layer(axum::middleware::from_fn(coalesce_accept_headers));
+        if let Some(cors_layer) = cors_layer {
+            router = router.layer(cors_layer);
+        }
+        router
+            .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+            .layer(axum::middleware::from_fn(catch_handler_panics))
+            .layer(axum::middleware::from_fn(enforce_strict_request_target))
+            .layer(axum::middleware::from_fn(enforce_typed_error_contract))
+            .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(|_: &Request<Body>| iroha_logger::debug_span!("http_request")),
+            )
+            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
+            .layer(axum::middleware::from_fn(attach_request_id))
+    }
+
+    /// The composition `compose_api_router` uses: the same middleware, outermost first,
+    /// in one `ServiceBuilder` applied by a single `Router::layer`.
+    fn stacked(cors_layer: Option<CorsLayer>) -> Router {
+        let cors_layer = cors_layer.map_or_else(
+            || tower::util::Either::Right(tower::layer::util::Identity::new()),
+            tower::util::Either::Left,
+        );
+        routes().layer(
+            tower::ServiceBuilder::new()
+                .layer(axum::middleware::from_fn(attach_request_id))
+                .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
+                .layer(
+                    TraceLayer::new_for_http().make_span_with(|_: &Request<Body>| {
+                        iroha_logger::debug_span!("http_request")
+                    }),
+                )
+                .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
+                .layer(axum::middleware::from_fn(enforce_typed_error_contract))
+                .layer(axum::middleware::from_fn(enforce_strict_request_target))
+                .layer(axum::middleware::from_fn(catch_handler_panics))
+                .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+                .layer(cors_layer)
+                .layer(axum::middleware::from_fn(coalesce_accept_headers))
+                .layer(axum::middleware::from_fn(capture_response_format))
+                .layer(axum::middleware::from_fn(enforce_route_timeout)),
+        )
+    }
+
+    fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).expect("probe method"))
+            .uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).expect("probe request")
+    }
+
+    /// Status, every header (a generated request ID only by its length) and the body bytes.
+    /// A supplied ID that the server echoes is compared exactly; an invalid supplied ID is
+    /// replaced by a generated one.
+    async fn observed(
+        router: Router,
+        request: Request<Body>,
+    ) -> (u16, Vec<(String, Vec<u8>)>, Vec<u8>) {
+        let supplied_request_id = request.headers().get(REQUEST_ID_HEADER).cloned();
+        let response = router.oneshot(request).await.expect("infallible router");
+        let (parts, body) = response.into_parts();
+        let headers = parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if name.as_str() == REQUEST_ID_HEADER
+                    && supplied_request_id.as_ref() != Some(value)
+                {
+                    value.as_bytes().len().to_string().into_bytes()
+                } else {
+                    value.as_bytes().to_vec()
+                };
+                (name.as_str().to_owned(), value)
+            })
+            .collect();
+        let body = body
+            .collect()
+            .await
+            .expect("probe body")
+            .to_bytes()
+            .to_vec();
+        (parts.status.as_u16(), headers, body)
+    }
+
+    #[tokio::test]
+    async fn single_stack_matches_layer_chain_byte_for_byte() {
+        let probes: &[(&str, &str, &[(&str, &str)])] = &[
+            ("GET", "/v1/probe/json", &[]),
+            ("GET", "/v1/probe/json", &[("accept", "application/json")]),
+            (
+                "GET",
+                "/v1/probe/json",
+                &[("accept", "application/x-norito")],
+            ),
+            ("GET", "/v1/probe/json", &[("accept", "*/*")]),
+            ("GET", "/v1/probe/json", &[("accept", "text/csv")]),
+            (
+                "GET",
+                "/v1/probe/json",
+                &[("accept", "text/csv"), ("accept", "application/json")],
+            ),
+            ("GET", "/v1/probe/json", &[("x-request-id", "probe-1")]),
+            ("GET", "/v1/probe/json", &[("x-request-id", "not valid!")]),
+            (
+                "GET",
+                "/v1/probe/json",
+                &[("content-type", "a/b"), ("content-type", "c/d")],
+            ),
+            ("HEAD", "/v1/probe/json", &[]),
+            ("HEAD", "/v1/probe/json", &[("accept", "text/csv")]),
+            ("HEAD", "/v1/probe/failure", &[]),
+            ("HEAD", "/v1/probe/panic", &[]),
+            ("HEAD", "/v1/probe/missing", &[]),
+            ("HEAD", "//v1/probe/json", &[]),
+            (
+                "POST",
+                "/v1/probe/json",
+                &[("accept", "application/x-norito")],
+            ),
+            ("DELETE", "/v1/probe/json", &[]),
+            ("CONNECT", "/v1/probe/json", &[]),
+            ("GET", "/v1/probe/text", &[]),
+            ("GET", "/v1/probe/text", &[("accept", "application/json")]),
+            ("GET", "/v1/probe/failure", &[]),
+            (
+                "GET",
+                "/v1/probe/failure",
+                &[("accept", "application/x-norito")],
+            ),
+            ("GET", "/v1/probe/panic", &[]),
+            ("GET", "/v1/probe/missing", &[]),
+            ("GET", "/v1/probe/json/", &[]),
+            ("GET", "//v1/probe/json", &[]),
+            ("GET", "/v1/probe/%2Fjson", &[]),
+            ("GET", "/v1/../probe/json", &[]),
+            (
+                "OPTIONS",
+                "/v1/probe/json",
+                &[
+                    ("origin", "https://allowed.example"),
+                    ("access-control-request-method", "POST"),
+                ],
+            ),
+            (
+                "OPTIONS",
+                "/v1/probe/missing",
+                &[
+                    ("origin", "https://allowed.example"),
+                    ("access-control-request-method", "GET"),
+                ],
+            ),
+            ("OPTIONS", "/v1/probe/json", &[]),
+            (
+                "GET",
+                "/v1/probe/json",
+                &[("origin", "https://allowed.example")],
+            ),
+            (
+                "GET",
+                "/v1/probe/json",
+                &[("origin", "https://other.example")],
+            ),
+        ];
+        for cors_layer in [None, Some(cors())] {
+            let chained = chained(cors_layer.clone());
+            let stacked = stacked(cors_layer.clone());
+            for (method, path, headers) in probes {
+                let expected = observed(chained.clone(), request(method, path, headers)).await;
+                let actual = observed(stacked.clone(), request(method, path, headers)).await;
+                assert_eq!(
+                    actual,
+                    expected,
+                    "{method} {path} {headers:?} (cors: {})",
+                    cors_layer.is_some()
+                );
+            }
+        }
     }
 }

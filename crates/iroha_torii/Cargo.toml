@@ -218,6 +218,11 @@ name = "status_tail"
 harness = false
 
 [[bench]]
+name = "torii_http_stack"
+harness = false
+required-features = ["app_api", "telemetry", "test-fixtures"]
+
+[[bench]]
 name = "torii_hot_paths"
 harness = false
 required-features = ["app_api", "bench"]
