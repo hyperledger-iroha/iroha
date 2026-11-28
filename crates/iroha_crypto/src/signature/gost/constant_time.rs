@@ -408,6 +408,8 @@ impl<const LIMBS: usize> CurveParameters<LIMBS> {
             y: self.generator_y(),
         }
     }
+    // Keep construction temporaries out of the joint multiplication stack frame.
+    #[inline(never)]
     fn generator(&self) -> JacobianPoint<LIMBS> {
         JacobianPoint::from_affine(&self.affine_generator(), self.field_params())
     }
