@@ -71,8 +71,15 @@ const GATE_OPERANDS: usize = 3;
 
 /// Scalar offset of gate `g`: each earlier gate `i` has three rows of
 /// `BASE + i` coefficients. The class bounds `g` to at most 319.
-const fn gate_operand_offset(g: usize) -> usize {
+pub(super) const fn gate_operand_offset(g: usize) -> usize {
     GATE_OPERANDS * g * (2 * RAM_LFE_V1_NORMAL_BASE_COLUMNS + g - 1) / 2
+}
+
+/// Range of one operand in the class's triangular gate buffer.
+pub(super) const fn gate_operand_range(gate: usize, operand: usize) -> Range<usize> {
+    let width = RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate;
+    let start = gate_operand_offset(gate) + operand * width;
+    start..start + width
 }
 
 /// A tape has at least one output, so at most 255 instructions are gates.
@@ -456,9 +463,7 @@ impl RamLfeNormalFormV1 {
         if operand >= self.gate_kind(gate)?.operand_count() {
             return None;
         }
-        let width = RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate;
-        let start = gate_operand_offset(gate) + operand * width;
-        self.operands.0.get(start..start + width)
+        self.operands.0.get(gate_operand_range(gate, operand))
     }
 
     /// One ordered output: an affine form over every column.
@@ -504,12 +509,8 @@ impl RamLfeNormalFormV1 {
         values.extend(memory.lanes());
         for gate in 0..self.gates {
             let kind = RamLfeNormalGateKindV1::from_code(self.kinds.0[gate]);
-            let base = gate_operand_offset(gate);
-            let width = values.0.len();
-            let operand = |index: usize| {
-                let start = base + index * width;
-                dot(&self.operands.0[start..start + width], &values.0)
-            };
+            let operand =
+                |index: usize| dot(&self.operands.0[gate_operand_range(gate, index)], &values.0);
             let result = match kind {
                 RamLfeNormalGateKindV1::Mul => multiply(operand(0), operand(1)),
                 RamLfeNormalGateKindV1::SelectEqZero => {

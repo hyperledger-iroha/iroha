@@ -1,10 +1,10 @@
-//! Owner-side normalization of maximum RAM-LFE tapes and F257 scalar slot masks.
+//! Owner-side normalization, nonlinear compiler preparation, and F257 scalar slot masks.
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use iroha_crypto::{
-    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeClassV1,
-    ram_lfe_reference_normalize_v1,
+    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeBgvNonlinearCompilerV1,
+    RamLfeClassV1, ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{BgvParameters, BgvProfile, SlotEncoding};
 
@@ -30,6 +30,15 @@ fn normalization(c: &mut Criterion) {
         let tape = builder.finish().unwrap();
         c.bench_function(&format!("ram_lfe/normalize_and_clear/{class}"), |b| {
             b.iter(|| black_box(ram_lfe_reference_normalize_v1(class, black_box(&tape)).unwrap()));
+        });
+        let normal = ram_lfe_reference_normalize_v1(class, &tape).unwrap();
+        c.bench_function(&format!("ram_lfe/compile_and_clear/{class}"), |b| {
+            b.iter(|| {
+                black_box(
+                    RamLfeBgvNonlinearCompilerV1::from_normal_form(black_box(&normal), usize::MAX)
+                        .unwrap(),
+                )
+            });
         });
     }
 }

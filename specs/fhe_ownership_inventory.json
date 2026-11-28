@@ -2424,7 +2424,10 @@
      "symbol": "NegacyclicPlan::pointwise_mul_add_assign",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"]}
+     "callers": {
+      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"],
+      "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_evaluation_product"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
@@ -6370,6 +6373,7 @@
      "allocation_error",
      "dot",
      "gate_operand_offset",
+     "gate_operand_range",
      "ram_lfe_reference_normalize_v1",
      "ram_lfe_v1_centered_scalar",
      "reserve"
@@ -6985,6 +6989,7 @@
    "production": {
     "rns_bgv.polynomial_owner": [
      "RnsPoly::add_assign",
+     "RnsPoly::add_evaluation_product",
      "RnsPoly::automorphism",
      "RnsPoly::check_same_shape",
      "RnsPoly::drop",
@@ -7132,10 +7137,9 @@
    "path": "crates/iroha_fhe/src/bgv/routing.rs",
    "production": {
     "rns_bgv.slot_encoding": [
-     "NttCiphertext::add_assign",
+     "NttCiphertext::accumulate_plain_product",
      "NttCiphertext::from_ciphertext",
      "NttCiphertext::into_ciphertext",
-     "NttCiphertext::multiply_plain",
      "PreparationRow::drop",
      "SlotLinearMap::coefficient",
      "SlotLinearMap::drop",

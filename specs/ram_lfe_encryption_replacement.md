@@ -623,8 +623,11 @@ each. The last column adds one projected noise flood to the output (below).
   steps without changing canonical rank ten, gate membership or descriptor hash.
   The 957 unique maps plus projection retain 1,962,112 coefficient bytes and
   5,098,896 layout bytes on a 64-bit target. Saved lanes, aliases, dead gates and
-  early outputs retain their original canonical forms. The compiler payload is
-  850,110 bytes and its clearing row is 2,052 bytes. Handles, layout construction,
+  early outputs retain their original canonical forms. Gate `g` stores three
+  operand rows of width `97 + g`, covering the base and all predecessor gates.
+  Each class reserves its full triangular operand buffer, including dead gates
+  and private zeros. The Refresh compiler payload is 543,870 bytes and its
+  clearing row is 2,052 bytes. Handles, layout construction,
   allocator overhead and ciphertext resources remain separate. Scalar tests
   cover every boundary and unchanged bank; arbitrary encrypted state cannot
   enter the closed runtime. Preparation supplies no committed lowering proof.

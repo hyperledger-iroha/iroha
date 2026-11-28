@@ -845,7 +845,7 @@ establishes these invariants. Canonical rank ten, class admission and descriptor
 hash remain unchanged. Saved lanes, aliases, dead boundaries, multiple logical
 refreshes and early output snapshots retain their original canonical forms.
 
-The Refresh compiler retains 850,110 private bytes and uses a 2,052-byte clearing
+The Refresh compiler retains 543,870 private bytes and uses a 2,052-byte clearing
 row. Its 957 unique stage maps plus projection retain 1,962,112 coefficient bytes;
 their public layout graphs occupy 5,098,896 bytes on a 64-bit target. The plan
 owns 319 public Square maps; the private program owns 638 Initial/Final maps and
@@ -962,7 +962,7 @@ under the actual odd-unit slot action modulo256; they are shared layout data,
 never derived from private coefficient values. All sixteen
 layer plans and maps share one layout allocation. Per-object handles, other public plan/shape metadata and allocator headers are
 excluded. One clearing 10,756-byte row scratch is budgeted
-separately during preparation; the compiler's 589,246-byte private source and
+separately during preparation; the compiler's 393,406-byte private source and
 borrowed normal form are separate from those individual payload figures.
 The aggregate nonlinear plan additionally admits compiler-plus-row preparation
 alongside all retained class maps/layouts and the one shared bootstrap
@@ -990,7 +990,9 @@ products instead of 161,280; projection uses 2,632 instead of 2,688. The full
 schedule without the redundant input/output masks uses 1,100,920 plaintext products,
 1,101,240 ciphertext additions, 11,844 Galois applications, 320 ciphertext
 products and 1,425 single-prime switches. The full baby cache remains and is
-charged; only nonempty giant leaves receive inverse transforms. All counts and
+charged; only nonempty giant leaves receive inverse transforms. After the first
+diagonal initializes a leaf, each further diagonal accumulates its product
+directly into the two evaluation-domain components. All counts and
 per-output shapes are derived before private preparation from public layout,
 profile, levels and selected split. The seven keys are still preflighted even
 when a public layout uses fewer of them. Other public layouts/splits have their
