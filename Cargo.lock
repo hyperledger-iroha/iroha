@@ -4636,6 +4636,7 @@ dependencies = [
  "sm4-neon",
  "soranet_pq",
  "streebog",
+ "strobe-rs",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",

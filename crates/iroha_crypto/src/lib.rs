@@ -1085,8 +1085,10 @@ pub fn ed25519_verify_batch_preparsed_deterministic(
 }
 /// Deterministic Ed25519 batch verification wrapper using pre-parsed public keys and caller scratch.
 ///
-/// Only uncached tuples need verification. A valid singleton uses the strict single
-/// equation. Two or more misses share scratch across chunks and bisection probes.
+/// Only uncached tuples need verification. A singleton uses one unweighted curve
+/// equation. With `ecc-batch`, a mismatch also checks the deterministic weight
+/// to preserve the weighted verifier's verdict. Two or more misses share scratch
+/// across chunks and bisection probes.
 ///
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
