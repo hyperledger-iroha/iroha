@@ -5,29 +5,21 @@ use std::{
     string::{String, ToString as _},
 };
 use zeroize::Zeroizing;
-pub fn encode_private_key_string(algorithm: Algorithm, payload: &[u8]) -> String {
-    format_multihash_hex(digest_function_private::encode(algorithm), payload)
-}
-fn format_multihash_hex(digest_function: DigestFunction, payload: &[u8]) -> String {
-    let mut output = String::with_capacity(multihash_hex_len(digest_function, payload.len()));
-    push_lower_varint_hex(digest_function, &mut output);
-    push_lower_varint_hex(payload.len() as u64, &mut output);
-    push_hex_bytes(payload, b"0123456789ABCDEF", &mut output);
-    output
-}
-
-fn multihash_hex_len(mut digest_function: DigestFunction, payload_len: usize) -> usize {
-    let mut header_bytes = 2_usize;
+fn multihash_hex_len(mut digest_function: u64, payload_len: usize) -> Option<usize> {
+    let mut header_bytes = 1_usize;
     while digest_function >= 0x80 {
         digest_function >>= 7;
-        header_bytes += 1;
+        header_bytes = header_bytes.checked_add(1)?;
     }
-    let mut encoded_len = payload_len as u64;
+    let mut encoded_len = u64::try_from(payload_len).ok()?;
+    header_bytes = header_bytes.checked_add(1)?;
     while encoded_len >= 0x80 {
         encoded_len >>= 7;
-        header_bytes += 1;
+        header_bytes = header_bytes.checked_add(1)?;
     }
-    (header_bytes + payload_len) * 2
+    header_bytes
+        .checked_add(payload_len)
+        .and_then(|bytes| bytes.checked_mul(2))
 }
 
 fn push_lower_varint_hex(mut value: u64, output: &mut String) {
@@ -44,64 +36,91 @@ fn push_lower_varint_hex(mut value: u64, output: &mut String) {
     }
 }
 
-fn push_hex_bytes(bytes: &[u8], alphabet: &[u8; 16], output: &mut String) {
-    for &byte in bytes {
-        push_hex_byte(byte, alphabet, output);
-    }
-}
-
 fn push_hex_byte(byte: u8, alphabet: &[u8; 16], output: &mut String) {
     output.push(char::from(alphabet[usize::from(byte >> 4)]));
     output.push(char::from(alphabet[usize::from(byte & 0x0f)]));
 }
 
-/// Encode a public key into an algorithm-prefixed multihash hex string, e.g. "ed25519:...".
-pub fn encode_public_key_prefixed(algorithm: Algorithm, payload: &[u8]) -> String {
-    encode_public_key_prefixed_parts(algorithm, [payload])
-}
-pub(crate) fn encode_public_key_prefixed_parts<const N: usize>(
+pub(super) fn encode_public_key_parts<const N: usize>(
     algorithm: Algorithm,
+    prefixed: bool,
     parts: [&[u8]; N],
-) -> String {
-    encode_key_prefixed(algorithm, digest_function_public::encode(algorithm), parts)
-}
-/// Encode a private key into an algorithm-prefixed multihash hex string, e.g. "ml-dsa:...".
-pub fn encode_private_key_prefixed(algorithm: Algorithm, payload: &[u8]) -> String {
-    encode_key_prefixed(
+) -> Result<String, ParseError> {
+    encode_key_parts(
         algorithm,
-        digest_function_private::encode(algorithm),
-        [payload],
+        digest_function_public::encode(algorithm),
+        prefixed,
+        parts,
     )
 }
 
-fn encode_key_prefixed<const N: usize>(
+pub(super) fn encode_private_key_parts<const N: usize>(
     algorithm: Algorithm,
-    digest_function: DigestFunction,
+    prefixed: bool,
     parts: [&[u8]; N],
-) -> String {
-    let payload_len = parts.iter().map(|part| part.len()).sum();
-    let prefix = algorithm.as_static_str();
-    let mut output =
-        String::with_capacity(prefix.len() + 1 + multihash_hex_len(digest_function, payload_len));
-    output.push_str(prefix);
-    output.push(':');
-    push_lower_varint_hex(digest_function, &mut output);
-    push_lower_varint_hex(payload_len as u64, &mut output);
-    // Fill pairs in the reserved allocation so each slice can be encoded in bulk.
-    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+) -> Result<String, ParseError> {
+    encode_key_parts(
+        algorithm,
+        digest_function_private::encode(algorithm),
+        prefixed,
+        parts,
+    )
+}
+
+fn encode_key_parts<const N: usize>(
+    algorithm: Algorithm,
+    digest: DigestFunction,
+    prefixed: bool,
+    parts: [&[u8]; N],
+) -> Result<String, ParseError> {
+    let prefix = prefixed.then(|| algorithm.as_static_str());
+    let payload_len = parts
+        .iter()
+        .try_fold(0_usize, |len, part| len.checked_add(part.len()));
+    let length_overflow = || ParseError::Invalid("key multihash length overflow".into());
+    let len = payload_len.ok_or_else(length_overflow)?;
+    let capacity = multihash_hex_len(digest, len)
+        .and_then(|hex| hex.checked_add(prefix.map_or(0, |p| p.len() + 1)))
+        .ok_or_else(length_overflow)?;
+    let mut output = String::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|_| ParseError::Invalid("failed to allocate key multihash".into()))?;
+    if let Some(prefix) = prefix {
+        output.push_str(prefix);
+        output.push(':');
+    }
+    push_lower_varint_hex(digest, &mut output);
+    push_lower_varint_hex(len as u64, &mut output);
     let mut bytes = output.into_bytes();
     for part in parts {
         let start = bytes.len();
         bytes.resize(start + 2 * part.len(), 0);
-        for (pair, &byte) in bytes[start..].as_chunks_mut::<2>().0.iter_mut().zip(part) {
-            *pair = [
-                UPPER[usize::from(byte >> 4)],
-                UPPER[usize::from(byte & 0x0f)],
-            ];
-        }
+        upper_hex_into(part, &mut bytes[start..]);
     }
-    String::from_utf8(bytes).expect("algorithm name and hexadecimal bytes are ASCII")
+    Ok(String::from_utf8(bytes).expect("algorithm name and hexadecimal bytes are ASCII"))
 }
+
+// Decimal digits are contiguous in ASCII. The gap from '9' to 'A' costs
+// seven extra code points; the independent nibbles can be encoded in parallel.
+fn upper_hex_into(input: &[u8], output: &mut [u8]) {
+    debug_assert_eq!(output.len(), 2 * input.len());
+    let digit = |nibble: u8| b'0' + nibble + 7 * u8::from(nibble > 9);
+    for (pair, &byte) in output.as_chunks_mut::<2>().0.iter_mut().zip(input) {
+        *pair = [digit(byte >> 4), digit(byte & 15)];
+    }
+}
+
+pub(super) fn fmt_upper_hex(input: &[u8], f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut buffer = [0; 128];
+    for chunk in input.chunks(buffer.len() / 2) {
+        let text = &mut buffer[..2 * chunk.len()];
+        upper_hex_into(chunk, text);
+        f.write_str(core::str::from_utf8(text).expect("hexadecimal digits are ASCII"))?;
+    }
+    Ok(())
+}
+
 /// Decode a public key from either a bare multihash hex string or an
 /// algorithm-prefixed form like "ed25519:<multihash-hex>".
 /// Input must be canonical multihash hex (varint bytes lowercase, payload uppercase);
@@ -239,12 +258,7 @@ fn with_key_str<T, B: AsMut<[u8]>>(
         checked_hex_pairs(digits.as_bytes()).map_err(|err| ParseError::Invalid(err.to_string()))?;
     let mut storage = allocate(pairs.len());
     let bytes = storage.as_mut();
-    // ASCII letters set bit 6, decimal digits clear it. After validation,
-    // adding nine for a letter maps its low four bits into the range 10..=15.
-    let nibble = |byte: u8| (byte & 15) + 9 * (byte >> 6);
-    for (&[hi, lo], byte) in pairs.iter().zip(bytes.iter_mut()) {
-        *byte = (nibble(hi) << 4) | nibble(lo);
-    }
+    decode_hex_pairs(pairs, bytes);
     let (digest_function, payload) = decode_multihash(bytes)?;
     // Hex decoding already checked every digit, and the varints are minimal.
     // Only an optional 0x marker and the letter case can differ from the writer.
@@ -267,9 +281,19 @@ fn with_key_str<T, B: AsMut<[u8]>>(
     use_payload(algorithm, payload)
 }
 
+pub(super) fn decode_hex_pairs(pairs: &[[u8; 2]], out: &mut [u8]) {
+    debug_assert_eq!(pairs.len(), out.len());
+    // ASCII letters set bit 6, decimal digits clear it. After validation,
+    // adding nine for a letter maps its low four bits into the range 10..=15.
+    let nibble = |byte: u8| (byte & 15) + 9 * (byte >> 6);
+    for (&[hi, lo], byte) in pairs.iter().zip(out.iter_mut()) {
+        *byte = (nibble(hi) << 4) | nibble(lo);
+    }
+}
+
 /// Validate small groups before reserving the decoded buffer. The common
 /// case vectorizes, while malformed input still identifies its first bad digit.
-fn checked_hex_pairs(digits: &[u8]) -> Result<&[[u8; 2]], hex::FromHexError> {
+pub(super) fn checked_hex_pairs(digits: &[u8]) -> Result<&[[u8; 2]], hex::FromHexError> {
     let (pairs, remainder) = digits.as_chunks::<2>();
     if !remainder.is_empty() {
         return Err(hex::FromHexError::OddLength);
@@ -433,7 +457,51 @@ fn decode_multihash(bytes: &[u8]) -> Result<(DigestFunction, &[u8]), ParseError>
     Ok((digest_function, payload))
 }
 #[cfg(test)]
+pub(super) fn encode_public_key_prefixed(algorithm: Algorithm, payload: &[u8]) -> String {
+    encode_public_key_parts(algorithm, true, [payload]).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn encode_private_key_prefixed(algorithm: Algorithm, payload: &[u8]) -> String {
+    encode_private_key_parts(algorithm, true, [payload]).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
+    fn encode_private_key_string(algorithm: Algorithm, payload: &[u8]) -> String {
+        encode_private_key_parts(algorithm, false, [payload]).unwrap()
+    }
+
+    #[test]
+    fn hexadecimal_writers_match_all_octets_across_chunk_boundaries() {
+        struct Hex<'a>(&'a [u8]);
+        impl core::fmt::Display for Hex<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                fmt_upper_hex(self.0, f)
+            }
+        }
+        struct Fail;
+        impl core::fmt::Write for Fail {
+            fn write_str(&mut self, _: &str) -> core::fmt::Result {
+                Err(core::fmt::Error)
+            }
+        }
+        use core::fmt::Write as _;
+        let bytes: Vec<u8> = (0..=255).collect();
+        for len in [0, 1, 63, 64, 65, 127, 128, 129, 255, 256] {
+            let expected = hex::encode_upper(&bytes[..len]);
+            assert_eq!(Hex(&bytes[..len]).to_string(), expected);
+            let mut out = vec![0; 2 * len];
+            upper_hex_into(&bytes[..len], &mut out);
+            assert_eq!(out, expected.as_bytes());
+            let mut decoded = vec![0; len];
+            decode_hex_pairs(checked_hex_pairs(&out).unwrap(), &mut decoded);
+            assert_eq!(decoded, bytes[..len]);
+        }
+        assert!(write!(Fail, "{}", Hex(&bytes)).is_err());
+        assert_eq!(multihash_hex_len(0, usize::MAX), None);
+    }
+
     fn copy_payload(
         algorithm: Algorithm,
         payload: &[u8],
@@ -566,8 +634,8 @@ mod tests {
             let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
             let (left, right) = payload.split_at(len / 2);
             let algorithm = Algorithm::Sm2;
-            let prefixed = encode_public_key_prefixed_parts(algorithm, [left, &[], right]);
-            let bare = format_multihash_hex(digest_function_public::encode(algorithm), &payload);
+            let prefixed = encode_public_key_parts(algorithm, true, [left, &[], right]).unwrap();
+            let bare = encode_public_key_parts(algorithm, false, [&payload]).unwrap();
             assert_eq!(prefixed, format!("sm2:{bare}"));
             assert_eq!(prefixed.capacity(), prefixed.len());
             assert_eq!(
@@ -582,7 +650,7 @@ mod tests {
         let payload =
             hex_decode("1509A611AD6D97B01D871E58ED00C8FD7C3917B6CA61A8C2833A19E000AAC2E4").unwrap();
         assert_eq!(
-            format_multihash_hex(digest_function_public::encode(algorithm), &payload),
+            encode_public_key_parts(algorithm, false, [&payload]).unwrap(),
             "ed01201509A611AD6D97B01D871E58ED00C8FD7C3917B6CA61A8C2833A19E000AAC2E4"
         );
     }
@@ -615,7 +683,7 @@ mod tests {
         let sec1 = hex_decode("040AE4C7798AA0F119471BEE11825BE46202BB79E2A5844495E97C04FF4DF2548A7C0240F88F1CD4E16352A73C17B7F16F07353E53A176D684A9FE0C6BB798E857").unwrap();
         let payload = encode_sm2_public_key_payload(distid, &sec1).expect("sm2 payload");
         assert_eq!(
-            format_multihash_hex(digest_function_public::encode(algorithm), &payload),
+            encode_public_key_parts(algorithm, false, [&payload]).unwrap(),
             "8626550012414C494345313233405941484F4F2E434F4D040AE4C7798AA0F119471BEE11825BE46202BB79E2A5844495E97C04FF4DF2548A7C0240F88F1CD4E16352A73C17B7F16F07353E53A176D684A9FE0C6BB798E857"
         );
     }

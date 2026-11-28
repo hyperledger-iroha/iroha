@@ -91,7 +91,27 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
     export.bench_function("public_pem", |b| {
         b.iter(|| black_box(&sm2_public).to_public_key_pem().unwrap())
     });
+    for (label, key) in [("default_id", &sm2_public), ("max_id", &long_id_key)] {
+        let raw = iroha_crypto::sm::encode_sm2_private_key_payload(
+            key.distid(),
+            &sm2_private.secret_bytes(),
+        )
+        .unwrap();
+        let exposed =
+            iroha_crypto::ExposedPrivateKey(PrivateKey::from_bytes(Algorithm::Sm2, &raw).unwrap());
+        export.bench_function(BenchmarkId::new("private_bare", label), |b| {
+            b.iter(|| black_box(&exposed).try_to_multihash_string().unwrap())
+        });
+        export.bench_function(BenchmarkId::new("private_prefixed", label), |b| {
+            b.iter(|| black_box(&exposed).try_to_prefixed_string().unwrap())
+        });
+    }
     export.finish();
+
+    let literal = hex::encode(sm2_signature.as_bytes());
+    c.bench_function("sm2_signature_from_hex", |b| {
+        b.iter(|| iroha_crypto::Sm2Signature::from_hex(black_box(&literal)).unwrap())
+    });
 
     let mut import = c.benchmark_group("sm2_key_import");
     for (label, key) in [("default_id", &sm2_public), ("max_id", &long_id_key)] {
@@ -238,7 +258,7 @@ fn bench_sm4_gcm_sizes(c: &mut Criterion) {
     let key = Sm4Key::new([0x11; 16]);
     let nonce = [0x22; 12];
     let aad = [0x33; 16];
-    for len in [63, 64, 128, 1024, 4097, 65536] {
+    for len in [1, 16, 31, 32, 33, 63, 64, 128, 1024, 4097, 65536] {
         let message = vec![0x44; len];
         let (ciphertext, tag) = key.encrypt_gcm(&nonce, &aad, &message).unwrap();
         group.throughput(Throughput::Bytes(len as u64));

@@ -62,7 +62,7 @@ const SM4_SBOX: [u8; 256] = [
 #[cfg(target_arch = "aarch64")]
 mod neon {
     mod ctr32;
-    pub use ctr32::xor_ctr32_groups;
+    pub use ctr32::{gcm_initial_blocks, xor_ctr32_groups};
 
     use super::SM4_SBOX;
     use core::arch::aarch64::*;
@@ -220,7 +220,12 @@ mod neon {
     }
 }
 #[cfg(target_arch = "aarch64")]
-pub use neon::{decrypt_block, encrypt_block, is_supported, xor_ctr32_groups};
+pub use neon::{decrypt_block, encrypt_block, gcm_initial_blocks, is_supported, xor_ctr32_groups};
+#[cfg(not(target_arch = "aarch64"))]
+/// Initial GCM blocks are unavailable on this architecture.
+pub fn gcm_initial_blocks(_: &[u8; 16], _: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
+    None
+}
 #[cfg(not(target_arch = "aarch64"))]
 /// Return `None` when ARM NEON is unavailable.
 pub fn xor_ctr32_groups(_: &[u8; 16], _: &[u8; 12], _: u32, _: &mut [[u8; 64]]) -> Option<u32> {
@@ -349,6 +354,27 @@ mod tests {
         round_keys.reverse();
         scalar_apply_rounds(block, &round_keys)
     }
+    #[test]
+    fn initial_gcm_lanes_match_scalar_blocks() {
+        if !is_supported() {
+            return;
+        }
+        for seed in 0..64u8 {
+            let key = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(seed));
+            let nonce = core::array::from_fn(|i| (i as u8).wrapping_mul(51).wrapping_sub(seed));
+            let rk = scalar_round_keys(&key);
+            let initial = super::gcm_initial_blocks(&key, &nonce).unwrap();
+            for (i, block) in initial.iter().enumerate() {
+                let mut counter = [0; 16];
+                if i != 0 {
+                    counter[..12].copy_from_slice(&nonce);
+                    counter[15] = i as u8;
+                }
+                assert_eq!(*block, scalar_apply_rounds(&counter, &rk));
+            }
+        }
+    }
+
     pub(super) fn scalar_round_keys(key: &[u8; 16]) -> [u32; 32] {
         const FK: [u32; 4] = [0xA3B1_BAC6, 0x56AA_3350, 0x677D_9197, 0xB270_22DC];
         let mut k = [0u32; 4];

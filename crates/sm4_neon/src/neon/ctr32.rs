@@ -5,6 +5,29 @@ use zeroize::Zeroizing;
 
 use super::{is_supported, round_keys, round_transform, sbox_tables};
 
+/// Encrypt the zero block and the first three GCM counters in four parallel lanes.
+/// Returns H, the tag mask and the first two payload keystream blocks in order.
+pub fn gcm_initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
+    if !is_supported() {
+        return None;
+    }
+    // SAFETY: the runtime check above establishes NEON support.
+    Some(unsafe { initial_blocks(key, nonce) })
+}
+
+#[target_feature(enable = "neon")]
+fn initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> [[u8; 16]; 4] {
+    let (words, _) = nonce.as_chunks::<4>();
+    let prefix = |word| vsetq_lane_u32::<0>(0, vdupq_n_u32(word));
+    let [a, b, c] = core::array::from_fn(|i| prefix(u32::from_be_bytes(words[i])));
+    // SAFETY: the array contains four consecutive u32 values.
+    let d = unsafe { vld1q_u32([0, 1, 2, 3].as_ptr()) };
+    let mask = encrypt_group(key, [a, b, c, d]);
+    let mut result = [[0; 16]; 4];
+    xor_transposed(&mut result, mask);
+    result
+}
+
 /// XOR 64-byte groups with consecutive counters under the supplied 96-bit prefix.
 /// Returns the number of blocks consumed. Counter wrap or unavailable NEON
 /// returns `None` before any byte is modified.
@@ -64,22 +87,28 @@ fn xor_groups(key: &[u8; 16], prefix: &[u8; 12], first: u32, groups: &mut [[u8; 
             }
             left.reverse();
             right.reverse();
-            xor_transposed(first, left);
-            xor_transposed(second, right);
+            xor_transposed(first.as_chunks_mut::<16>().0, left);
+            xor_transposed(second.as_chunks_mut::<16>().0, right);
             counters = vaddq_u32(counters, vdupq_n_u32(8));
         }
     }
     if let [last] = tail {
         // Generate the keys in step with this final group of four counters.
-        let tables = sbox_tables();
-        let mut mask = [prefix[0], prefix[1], prefix[2], counters];
-        for key in round_keys(key) {
-            mask = round_words(mask, vdupq_n_u32(key), &tables);
-        }
-        mask.reverse();
-        xor_transposed(last, mask);
+        let mask = encrypt_group(key, [prefix[0], prefix[1], prefix[2], counters]);
+        xor_transposed(last.as_chunks_mut::<16>().0, mask);
     }
 }
+#[inline]
+#[target_feature(enable = "neon")]
+fn encrypt_group(key: &[u8; 16], mut words: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
+    let tables = sbox_tables();
+    for key in round_keys(key) {
+        words = round_words(words, vdupq_n_u32(key), &tables);
+    }
+    words.reverse();
+    words
+}
+
 #[inline]
 #[target_feature(enable = "neon")]
 fn round_words(
@@ -93,12 +122,12 @@ fn round_words(
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn xor_transposed(group: &mut [u8; 64], [a, b, c, d]: [uint32x4_t; 4]) {
+fn xor_transposed(group: &mut [[u8; 16]], [a, b, c, d]: [uint32x4_t; 4]) {
     // ST4 interleaves the four word vectors back into block order.
     let mut stream = [[0u32; 4]; 4];
     // SAFETY: the aligned output contains sixteen contiguous u32 words.
     unsafe { vst4q_u32(stream.as_mut_ptr().cast(), uint32x4x4_t(a, b, c, d)) };
-    for (block, mask) in group.as_chunks_mut::<16>().0.iter_mut().zip(stream) {
+    for (block, mask) in group.iter_mut().zip(stream) {
         for (word, value) in block.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
             *word = (u32::from_be_bytes(*word) ^ value).to_be_bytes();
         }
