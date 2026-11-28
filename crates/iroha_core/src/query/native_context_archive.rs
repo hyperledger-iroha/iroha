@@ -1151,8 +1151,8 @@ fn published_record_matches(
     );
     stage_absent
         && open_named_record(directory, target)
-            .and_then(|file| {
-                packed::verify_original(directory, file, original, target.is_context())
+            .and_then(|mut file| {
+                packed::verify_original(directory, &mut file, original, target.is_context())
             })
             .is_ok()
 }

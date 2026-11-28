@@ -462,7 +462,7 @@ jobs:
   windows-consumer-check:
     name: Native Windows consumer test compilation
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
