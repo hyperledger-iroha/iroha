@@ -359,7 +359,7 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
-      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_lazy"],
       "crates/iroha_fhe/src/modular.rs": ["add_mod_u64", "mul_mod_u64"],
       "crates/iroha_fhe/src/natural.rs": ["Natural::div_rem_u64", "Natural::from_u128", "Natural::mul", "Natural::mul_u64"],
       "crates/iroha_fhe/src/rns.rs": ["modulus_product_bit_len"]
@@ -1461,6 +1461,7 @@
      "FixedModulus::derive",
      "FixedModulus::is_consistent",
      "FixedModulus::modulus",
+     "FixedModulus::montgomery_reduce_lazy",
      "FixedModulus::montgomery_reduce_u128",
      "FixedModulus::mul",
      "FixedModulus::multiply",
@@ -1535,7 +1536,10 @@
      "symbol": "reduce_once_u64",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::reduce_once"]}
+     "callers": {
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::reduce_once"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"]
+     }
     },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
@@ -1594,7 +1598,8 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["multiply_negacyclic_crt_ntt_v1"],
-      "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::montgomery_reduce_u128", "FixedModulus::reduce_u64"]
+      "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::montgomery_reduce_u128", "FixedModulus::reduce_u64"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward"]
      }
     },
     {
@@ -1631,7 +1636,7 @@
       "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_assign"],
       "crates/iroha_fhe/src/bgv/threshold.rs": ["DealerKeyShares::take_share"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::add"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse", "NegacyclicPlan::pointwise_mul_add_assign"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::pointwise_mul_add_assign"],
       "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::add"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
      }
@@ -1647,9 +1652,18 @@
       "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::negate", "RnsPoly::sub_assign"],
       "crates/iroha_fhe/src/bgv/threshold.rs": ["ThresholdSelection::coefficient"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::canonicalize_i64", "FixedModulus::sub"],
-      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"],
       "crates/iroha_fhe/src/prime_power.rs": ["PreparationArithmetic::sub"],
       "crates/iroha_fhe/src/rns_chain.rs": ["CongruentScaleDown::apply", "RnsBasis::digits_to_target"]
+     }
+    },
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "FixedModulus::montgomery_reduce_lazy",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_u128"],
+      "crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"]
      }
     },
     {
@@ -2432,7 +2446,7 @@
      "symbol": "mul_by_montgomery_constant",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::forward", "NegacyclicPlan::inverse"]}
+     "callers": {"crates/iroha_fhe/src/ntt_plan.rs": ["NegacyclicPlan::inverse"]}
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
@@ -3742,7 +3756,7 @@
    "component": "Encrypted evaluation of affine normal forms through one padded shared packed-routing schedule",
    "tasks": ["R.3", "R.7", "C.3"],
    "executes": ["evaluation"],
-   "note": "Owner-side preparation copies canonical affine forms into the shared clearing SlotLinearMap<1,1>. Each request masks original input slots, inserts its current initialized lanes and constant one, runs the publicly planned BSGS/Horner routing and applies the fixed output mask. Tested profiles use 22 Galois applications and 130 plaintext products. The prepared map supports different associated data without stale lane values; private coefficients do not select the request schedule. This unqualified arithmetic has no normalization proof, malicious-input proof, circuit-privacy sanitizer, complete resource qualification or refresh evaluator. Existing runtime backend refusals remain. Affine/bounded plans take explicit same-master effective F257 precision and require128 slots; fresh inputs, masks, initialized lanes and trivial zeros use that context while all physical errors retain master p^E. This foundation adds no bounded refresh loop or packed-input authority.",
+   "note": "The affine evaluator routes the 64 encrypted inputs into 64 padded outputs through one shared BSGS/Horner map. Per-request constant and lane contributions use all 32 initialized lanes in one packed plaintext addition. The public profile fixes the level and routing support. The implementation covers arithmetic and exact noise admission. Committed normalization, key and input proofs, circuit privacy and production qualification remain open.",
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "symbols": []
   },
@@ -3824,6 +3838,16 @@
    "executes": ["key_generation", "encryption", "evaluation"],
    "note": "Setup uses existing honest KeySet generation and canonical encryption of the same secret polynomial at master p^E, then returns SecretKey custody separately; runtime key contains no SecretKey. A move-only ciphertext wrapper borrows its exact immutable key owner and permits local encryption, trivial construction, ciphertext/plaintext sums, plaintext multiplication, canonical level lowering, multiplication/square, packed linear routing and complete refresh, with pointer-origin checks and no frame/vector/raw-ciphertext import or remint. BootstrapPlan checks strict dense-secret carry 2*a*V+(N+1)*Q<a*Q, a=p^(E-r), and every ordinary transfer before private input work. Runtime scales original canonical components, uses exact centered RNS conversion modulo master T, evaluates w1*Enc(s)+w0, and consumes every coefficient leaf through the same immutable upper-digit and inverse/monomial owners, retaining only pending DFS siblings, the current stage and one output accumulator; no secret decryption or measured-noise relabel occurs. Combined stream residue and newly introduced metadata ceilings explicitly cover these lifetimes. Checked aggregate canonical-arithmetic and scalar-word budgets add input, both full transforms and all logical banks exactly once, after separately bounded public preparation and before private source execution. No complete bank array is retained by refresh and no alternate arithmetic evaluator is added. Scope-specific setup/preparation/input and nested arithmetic budgets remain explicit and exclude identified backend/public metadata/allocator/RSS costs. This local construction can preserve fresh messages without decreasing their public bound; repeated square-refresh gain is checked separately. It establishes no external key/input authentication, malicious well-formedness proof, circuit privacy, original proof-resource authority, selected production parameters or application activation. The consuming route wrapper checks every input local origin, admits all input plus planned output and canonical ciphertext-scratch residues, and delegates exact layout/shape/key checks to the sole SlotLinearMap evaluator; the exact original input owners and actual canonical output owners return together by moves with unchanged input allocations. No raw-ciphertext remint or additional arithmetic kernel is introduced. Validation-only preflight checks exact source shape/origin and requested complete Galois/relinearization union before caller private reads. Trivial construction hides no plaintext. Local construction origin does not establish packed scalar membership or external authentication. Canonical new owns one immutable shared stage core and an exact source descriptor. admit_source repeats exact source/context/component/carry, selected-stage and all per-call ceilings before sharing the same allocation; no split or schedule is replaced. Split typed metadata counts the actual core once and every descriptor separately, while original supplied matrix/layout/upper preparation payload remains separately charged and cannot shrink through smaller later ceilings. Runtime exact-source and same-key checks and every arithmetic call remain unchanged; nonlinear plans share the same actual core and retain every exact source descriptor. The canonical constructor now requires explicit Ring or ScalarSlots message space. The closed non-Clone scalar owner admits scalar membership only through checked encoding/encryption or trivial construction; existing arithmetic preserves that capability, and general LocalBootstrapCiphertext cannot be promoted. ScalarSlots executes only coefficient bank0 under the same parity/map/digit engine; geometric banks remain N/S, full dense homomorphic input and strict carry/source checks are unchanged. Ordinary refresh refuses scalar plans and typed scalar refresh checks matching encoding; exact descriptors share one actual immutable stage core. Full-ring callers remain explicit. No selected production parameters or security/resource qualification follows from this specialization.",
    "path": "crates/iroha_fhe/src/bgv/bootstrap.rs",
+   "symbols": []
+  },
+  {
+   "id": "ram_lfe.bgv_output_decoding",
+   "scheme": "ram_lfe",
+   "component": "Canonical decoding of the 64 padded F257 output slots",
+   "tasks": ["R.8"],
+   "executes": [],
+   "note": "Checks a locally decrypted plaintext against the effective profile, scalar subalgebra and upper padding. Authenticated opening still requires the decryption and PRF relation.",
+   "path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs",
    "symbols": []
   },
   {
@@ -6025,12 +6049,16 @@
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "production": {
     "ram_lfe.bgv_affine_evaluation": [
+     "RamLfeBgvAffineFunctionV1::evaluate",
+     "RamLfeBgvAffineFunctionV1::prepare",
+     "RamLfeBgvAffinePlanV1::at_level",
      "RamLfeBgvAffinePlanV1::check_inputs",
      "RamLfeBgvAffinePlanV1::galois_applications",
      "RamLfeBgvAffinePlanV1::galois_elements",
      "RamLfeBgvAffinePlanV1::new",
      "RamLfeBgvAffinePlanV1::output_shape",
      "RamLfeBgvAffineProgramV1::evaluate",
+     "RamLfeBgvAffineProgramV1::evaluate_preflighted",
      "RamLfeBgvAffineProgramV1::fmt",
      "RamLfeBgvAffineProgramV1::from_normal_form"
     ]
@@ -6180,6 +6208,11 @@
     ]
    },
    "test_gated": {}
+  },
+  {
+   "path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs",
+   "production": {"ram_lfe.bgv_output_decoding": ["RamLfeOrderedOutputV1::from_bgv_plaintext"]},
+   "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
   },
   {
    "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
@@ -12671,6 +12704,12 @@
    "evidence": {"path": "crates/iroha_data_model/src/isi/registry.rs", "literal": "fn baseline_instruction_layouts_stay_frozen()"}
   },
   {
+   "path": "specs/runtime_baseline_storage_layouts.tsv",
+   "registered": false,
+   "purpose": "Core's frozen baseline storage layouts include the key and value types of the RAM-LFE program-policy State table. The authority-registry test checks the descriptors against this fixture.",
+   "evidence": {"path": "crates/iroha_core/src/state/authority_registry/storage_layout.rs", "literal": "fn baseline_storage_layouts_stay_frozen()"}
+  },
+  {
    "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
    "kind": "registered_regions_only",
    "registered": true,
@@ -13036,7 +13075,8 @@
    "files": [
     {"path": "crates/ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"], "test_only": true},
     {"path": "specs/runtime_baseline_catalog.json", "patterns": ["fhe", "ram_lfe"]},
-    {"path": "specs/runtime_baseline_instruction_layouts.tsv", "patterns": ["fhe", "ram_lfe"]}
+    {"path": "specs/runtime_baseline_instruction_layouts.tsv", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "specs/runtime_baseline_storage_layouts.tsv", "patterns": ["ram_lfe"]}
    ]
   },
   {
@@ -13374,6 +13414,7 @@
      "test_only": true
     },
     {"path": "crates/iroha_crypto/src/ram_lfe/bgv_nonlinear_tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/canonical.rs", "patterns": ["fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {

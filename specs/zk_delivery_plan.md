@@ -584,6 +584,12 @@ Deliverable: Implement and cost the genuine exact modular RNS-BGV starting candi
 
 Acceptance: Compare F257 sparse-slot representation with a measured alternative/batching modulus, including equality exponentiation, broadcasts/key switching, scalar-subalgebra input proof, masking and unused-output zeroing. Use independent arithmetic/decryption vectors. No depth-16/+10 heuristic, exact-lift BFV, plaintext fallback or unmeasured flooding constants establish security. Verify secret erasure on success, error and unwind. Derive and measure physical noise/work bounds for the proved normalizing lowering under one fixed public schedule per class profile padded to the class maximum; logical rank bounds ciphertext multiplication depth, not physical noise, and instruction-by-instruction evaluation of the existing candidates does not hold the maximum shape.
 
+The C.3 production parameter screen requires 128 classical bits under both
+BDGL16 and ADPS16 across the ciphertext and switching-key exposures. Review
+the exact parameters against MATZOV as well. The q4 affine proposal, coverage
+limits and construction assumptions are recorded in the
+[parameter decision](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
+
 ### C.4 Threshold key and share protocol
 
 Deliverable: Implement explicit participant threshold, key generation, epoch custody and verifiable decryption shares.

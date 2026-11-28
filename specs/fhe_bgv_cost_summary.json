@@ -15230,8 +15230,39 @@
      "unit": "bits",
      "value": 128
     },
-    "cost_model": "BDGL16",
-    "source": "the task C.3 design memo: at least 128 classical bits under BDGL16 reduction costs, quantum costs reported separately; the verdict under ADPS16 (core-SVP) is reported beside it"
+    "draft_source": "https://eprint.iacr.org/2024/463",
+    "outcomes": {
+     "inconclusive": "No completed classical attack falls below the floor and required costs are missing.",
+     "meets_floor": "Every required classical attack completed and all costs reach the floor.",
+     "rejected": "At least one completed classical attack falls below the floor."
+    },
+    "rationale": "Iroha retains the BDGL16 model used in the March 2024 Security Guidelines for Implementing Homomorphic Encryption draft, sections 3.2\u20133.4, and additionally requires classical ADPS16 as a conservative margin. Quantum costs are reported separately.",
+    "required_cost_models": [
+     "BDGL16",
+     "ADPS16"
+    ],
+    "required_instances": [
+     "Q:n",
+     "QP:n",
+     "QP:oo"
+    ],
+    "required_lattice_attacks": [
+     "usvp",
+     "bdd",
+     "bdd_hybrid",
+     "bdd_mitm_hybrid",
+     "dual",
+     "dual_hybrid"
+    ],
+    "required_model_free_attacks": [
+     "arora-gb",
+     "bkw"
+    ],
+    "review_cross_check": {
+     "cost_model": "MATZOV",
+     "source": "https://doi.org/10.62056/anxra69p1",
+     "status": "The published guidelines use MATZOV in section 4.3. The pinned record lacks that model. External review must cross-check the actual candidate."
+    }
    },
    "estimator_commit": "53da5982597709ba0fdf94ea37a84d822310fd84",
    "host": {
@@ -15631,6 +15662,7 @@
    "output_record_sha256": "0e3ec2c119c91e47c793b75d13f97b77b465b495efcb2bf23d6b49c278d38af7",
    "profiles": {
     "bgv.derive.n14.t257.q13x50.p2x60.d2": {
+     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -16738,6 +16770,7 @@
      }
     },
     "bgv.derive.n16.t786433.q25x60.p3x60.d2": {
+     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -17845,6 +17878,7 @@
      }
     },
     "bgv.f257.n14.q6x50.p2x60": {
+     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -19124,6 +19158,7 @@
      }
     },
     "bgv.f257.n16.q22x50.p2x60": {
+     "classical_screen": "inconclusive",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -20378,6 +20413,7 @@
      }
     },
     "bgv.f257.n16.q32x50.p2x60": {
+     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -21635,6 +21671,7 @@
    "proposals": {
     "shapes": {
      "bgv.derive.n14.t257.q4x50.p2x60": {
+      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -22687,6 +22724,7 @@
       }
      },
      "bgv.derive.n14.t257.q5x50.p2x60": {
+      "classical_screen": "rejected",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -23671,6 +23709,7 @@
       }
      },
      "bgv.derive.n15.t257.q6x50.p2x60": {
+      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -24655,6 +24694,7 @@
       }
      },
      "bgv.derive.n16.t257.q26x50.p2x60": {
+      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -25639,6 +25679,7 @@
       }
      },
      "bgv.derive.n16.t257.q27x50.p2x60": {
+      "classical_screen": "rejected",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -26623,6 +26664,7 @@
       }
      },
      "bgv.derive.n17.t257.q32x50.p2x60": {
+      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -27540,7 +27582,8 @@
     "shortfalls_and_smallest_changes": {
      "bgv.f257.n14.q6x50.p2x60": {
       "ADPS16": {
-       "longest_chain_meeting_the_target_at_the_same_ring_degree": {
+       "larger_degree_clearing_this_model_on_completed_attacks": "bgv.derive.n15.t257.q6x50.p2x60",
+       "longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree": {
         "main_primes": {
          "class": "estimator",
          "unit": "count",
@@ -27549,7 +27592,6 @@
         "shape": "bgv.derive.n14.t257.q4x50.p2x60",
         "the_next_longer_chain_is_recorded_and_fails": true
        },
-       "same_chain_at_a_larger_ring_degree_meeting_the_target": "bgv.derive.n15.t257.q6x50.p2x60",
        "shortfall_bits": {
         "class": "estimator",
         "unit": "bits",
@@ -27560,7 +27602,8 @@
      "bgv.f257.n16.q22x50.p2x60": {},
      "bgv.f257.n16.q32x50.p2x60": {
       "ADPS16": {
-       "longest_chain_meeting_the_target_at_the_same_ring_degree": {
+       "larger_degree_clearing_this_model_on_completed_attacks": "bgv.derive.n17.t257.q32x50.p2x60",
+       "longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree": {
         "main_primes": {
          "class": "estimator",
          "unit": "count",
@@ -27569,7 +27612,6 @@
         "shape": "bgv.derive.n16.t257.q26x50.p2x60",
         "the_next_longer_chain_is_recorded_and_fails": true
        },
-       "same_chain_at_a_larger_ring_degree_meeting_the_target": "bgv.derive.n17.t257.q32x50.p2x60",
        "shortfall_bits": {
         "class": "estimator",
         "unit": "bits",

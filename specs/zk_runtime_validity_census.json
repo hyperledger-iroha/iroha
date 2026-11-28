@@ -6612,19 +6612,19 @@
    "anchors": [
     {
      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
-     "function": "new",
+     "function": "at_level",
      "contains": "precision.modulus() != u64::from(RAM_LFE_V1_PLAINTEXT_MODULUS)",
      "count": 1
     },
     {
      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
-     "function": "new",
+     "function": "at_level",
      "contains": "encoding.slots() != SLOTS",
      "count": 1
     },
     {
      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
-     "function": "new",
+     "function": "at_level",
      "contains": ".broadcast_elements()",
      "count": 1
     }

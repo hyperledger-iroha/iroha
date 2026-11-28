@@ -1,11 +1,10 @@
 //! Exact encrypted evaluation of an affine normal form under one padded schedule.
 //!
-//! Owner-side preparation copies the canonical normalizer's reduced forms into
-//! one padded packed matrix. Each request masks the original 64 input slots,
-//! adds its 32 initialized lanes and a constant-one slot, then uses the shared
-//! BGV routing owner at the input's top level. No ciphertext operation is selected by the tape,
-//! coefficient values or output count. The same public BGV transfer rules plan
-//! and admit the complete schedule before private coefficients are used.
+//! Owner-side preparation separates each output form into its encrypted input
+//! columns and its known initial-memory/constant columns. Each request routes
+//! the former through one fixed 64-by-64 map and adds the latter as one packed
+//! plaintext. Only the public layout selects work. All output rows and all
+//! memory lanes are processed even when their private coefficients are zero.
 //!
 //! This supplies an algorithm, not a qualified RAM-LFE backend. It does not
 //! authenticate keys or inputs, prove normalization, sanitize ciphertext noise,
@@ -15,23 +14,27 @@
 //! an observable request; fixed operation shapes do not prove constant time.
 
 use super::{
-    RAM_LFE_V1_INPUT_SLOTS, RAM_LFE_V1_MAX_OUTPUTS, RAM_LFE_V1_NORMAL_INPUT_COLUMN,
-    RAM_LFE_V1_NORMAL_LANE_COLUMN, RAM_LFE_V1_PLAINTEXT_MODULUS, RAM_LFE_V1_STATE_LANES,
-    RamLfeClassV1, RamLfeInitialMemoryV1, RamLfeNormalFormV1, clearing::ClearingArray,
+    HiddenRamFheProgram, RAM_LFE_V1_INPUT_SLOTS, RAM_LFE_V1_MAX_OUTPUTS,
+    RAM_LFE_V1_NORMAL_INPUT_COLUMN, RAM_LFE_V1_NORMAL_LANE_COLUMN, RAM_LFE_V1_PLAINTEXT_MODULUS,
+    RAM_LFE_V1_STATE_LANES, RamLfeAssociatedDataHashV1, RamLfeClassV1, RamLfeError,
+    RamLfeExecutionContextIdV1, RamLfeFunctionIdV1, RamLfeFunctionIdentityV1,
+    RamLfeInitialMemoryV1, RamLfeInitializedMemoryCommitmentV1, RamLfeNormalFormV1,
+    RamLfeProgramKeyV1, clearing::ClearingArray, ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{
     BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys, PlaintextPrecision,
     SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout, SlotLinearMap,
-    SlotLinearPlan, SwitchingKeyKind, cost::CostModel,
+    SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
 };
 use std::fmt;
 use thiserror::Error;
 
 const SLOTS: usize = 128;
 const TRACE_STEPS: usize = 7;
-const LANE_SLOT: usize = RAM_LFE_V1_INPUT_SLOTS;
-const CONSTANT_SLOT: usize = LANE_SLOT + RAM_LFE_V1_STATE_LANES;
-const WORDS: usize = SLOTS * SLOTS + SLOTS;
+const INPUT_COEFFICIENTS: usize = RAM_LFE_V1_MAX_OUTPUTS * RAM_LFE_V1_INPUT_SLOTS;
+// Each output has one constant coefficient followed by the initial lane coefficients.
+const MEMORY_COLUMNS: usize = 1 + RAM_LFE_V1_STATE_LANES;
+const MEMORY_COEFFICIENTS: usize = RAM_LFE_V1_MAX_OUTPUTS * MEMORY_COLUMNS;
 // The optimal 1-input/1-output 8-baby/16-giant routing split has 8 cached images,
 // four giant ancestors and three immutable-add temporaries. Tighter noise can
 // select a smaller split inside this same public residue bound.
@@ -46,8 +49,8 @@ pub enum RamLfeBgvAffineErrorV1 {
     /// The algorithm requires F257 with 128 scalar slots.
     #[error("BGV affine evaluation requires 128 F257 slots")]
     UnsupportedProfile,
-    /// The input must have the public shape of a fresh top-level encryption.
-    #[error("BGV affine input does not have the required fresh encryption shape")]
+    /// The input must have the exact planned shape of a fresh encryption switched to the source level.
+    #[error("BGV affine input does not have the required encryption shape")]
     InputShape,
     /// A shared routing allocation, geometry or arithmetic check failed.
     #[error(transparent)]
@@ -73,22 +76,45 @@ pub struct RamLfeBgvAffinePlanV1 {
 }
 
 impl RamLfeBgvAffinePlanV1 {
-    /// Plan all 64 rows and the final mask at explicit effective F257 precision.
-    ///
-    /// The supplied context must belong to this master profile. Encryption and
-    /// key-switch error still use the master p^E scale, including when E > 1.
-    ///
-    /// Mask the 64 input slots and add the current initialized lanes/one. Route
-    /// the complete padded affine matrix through the shared BGV owner, then
-    /// apply the fixed 64-output prefix mask. No private data selects a split,
-    /// level, buffer budget or operation.
+    /// Accept a fresh input and select the lowest level that holds the complete
+    /// padded evaluation. Selection sees only the public profile. Each request
+    /// performs the admitted modulus switches before routing.
     ///
     /// # Errors
-    /// Rejects an incompatible encoding or a profile that cannot hold the
-    /// complete schedule's existing worst-case BGV noise transfers.
+    /// Returns the profile, layout or noise refusals of [`Self::at_level`].
     pub fn new(
         profile: &BgvProfile,
         precision: PlaintextPrecision,
+    ) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        for level in 0..profile.top_level() {
+            match Self::at_level(profile, precision, level) {
+                Ok(mut plan) => {
+                    plan.input = profile.plan_fresh(precision)?;
+                    return Ok(plan);
+                }
+                Err(
+                    RamLfeBgvAffineErrorV1::Bgv(BgvError::NoiseBudgetExceeded { .. })
+                    | RamLfeBgvAffineErrorV1::Routing(SlotLinearError::Bgv(
+                        BgvError::NoiseBudgetExceeded { .. },
+                    )),
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Self::at_level(profile, precision, profile.top_level())
+    }
+
+    /// Plan evaluation at a public source level, including the complete transfer
+    /// from fresh encryption through modulus switching, routing and the memory sum.
+    /// All tapes at this level share the same layout, bounds and key set.
+    ///
+    /// # Errors
+    /// Rejects an incompatible encoding, an invalid source level or an
+    /// intermediate noise bound that exceeds the available modulus.
+    pub fn at_level(
+        profile: &BgvProfile,
+        precision: PlaintextPrecision,
+        source_level: usize,
     ) -> Result<Self, RamLfeBgvAffineErrorV1> {
         if precision.modulus() != u64::from(RAM_LFE_V1_PLAINTEXT_MODULUS) {
             return Err(RamLfeBgvAffineErrorV1::UnsupportedProfile);
@@ -101,20 +127,27 @@ impl RamLfeBgvAffinePlanV1 {
             .broadcast_elements()
             .try_into()
             .map_err(|_| RamLfeBgvAffineErrorV1::UnsupportedProfile)?;
-        let input = profile.plan_fresh(precision)?;
-        let mask_bound = encoding.public_prefix_mask_bound(RAM_LFE_V1_INPUT_SLOTS)?;
-        let masked = profile.plan_mul_plain(&input, mask_bound)?;
-        let augmented = profile.plan_add_plain(&masked, encoding.vector_bound())?;
-        let residue_bytes = usize::try_from(
-            CostModel::new(profile).ciphertext_residue_bytes(profile.top_level(), 2)?,
-        )
-        .map_err(|_| SlotLinearError::GeometryOverflow)?;
-        let routing = SlotLinearPlan::new(
+        let input = profile.plan_switch_to_level(&profile.plan_fresh(precision)?, source_level)?;
+        let residue_bytes =
+            usize::try_from(CostModel::new(profile).ciphertext_residue_bytes(source_level, 2)?)
+                .map_err(|_| SlotLinearError::GeometryOverflow)?;
+        let layout_bytes =
+            SlotLinearLayout::<1, 1>::metadata_bytes_for(SLOTS, RAM_LFE_V1_MAX_OUTPUTS)?;
+        let layout = SlotLinearLayout::new(
+            SLOTS,
+            (0..=SLOTS)
+                .map(|row| row.min(RAM_LFE_V1_MAX_OUTPUTS))
+                .collect(),
+            vec![SlotLinearSegment::new(0, RAM_LFE_V1_INPUT_SLOTS, 1); RAM_LFE_V1_MAX_OUTPUTS],
+            layout_bytes,
+        )?;
+        let routing = SlotLinearPlan::with_layout(
             profile,
-            &[augmented],
+            std::array::from_ref(&input),
+            layout,
             SlotLinearBudget {
-                coefficient_bytes: WORDS * std::mem::size_of::<u32>(),
-                layout_metadata_bytes: SlotLinearLayout::<1, 1>::metadata_bytes_for(SLOTS, SLOTS)?,
+                coefficient_bytes: INPUT_COEFFICIENTS * std::mem::size_of::<u32>(),
+                layout_metadata_bytes: layout_bytes,
                 preparation_scratch_bytes: (SLOTS + 1) * std::mem::size_of::<u32>(),
                 output_residue_bytes: residue_bytes,
                 scratch_residue_bytes: residue_bytes
@@ -122,10 +155,8 @@ impl RamLfeBgvAffinePlanV1 {
                     .ok_or(SlotLinearError::GeometryOverflow)?,
             },
         )?;
-        let output = profile.plan_mul_plain(
-            &routing.output_shapes()[0],
-            encoding.public_prefix_mask_bound(RAM_LFE_V1_MAX_OUTPUTS)?,
-        )?;
+        let output =
+            profile.plan_add_plain(&routing.output_shapes()[0], encoding.vector_bound())?;
         Ok(Self {
             identity: *profile.identity(),
             input,
@@ -181,14 +212,12 @@ impl RamLfeBgvAffinePlanV1 {
 
 /// Private padded coefficients prepared from the canonical affine normalizer.
 ///
-/// The shared clearing owner contains 128 rows of 128 coefficients plus fixed
-/// zero biases. The first 64 rows map canonical inputs, initialized lanes and
-/// the constant; every other row is zero. Initial lanes are supplied anew on
-/// each request, so preparation is independent of associated data. The owner
-/// has no wire encoding or public function commitment: the tape remains the
-/// committed function, and preparation proves nothing to a remote verifier.
+/// The routing map retains every input coefficient in the 64-by-64 public
+/// support. A second clearing allocation retains each output's constant and
+/// 32 memory coefficients. Neither owner has a wire encoding.
 pub struct RamLfeBgvAffineProgramV1 {
     identity: [u8; 32],
+    memory_coefficients: ClearingArray<u16, MEMORY_COEFFICIENTS>,
     routing: SlotLinearMap<1, 1>,
 }
 
@@ -212,26 +241,26 @@ impl RamLfeBgvAffineProgramV1 {
         if normal.class() != RamLfeClassV1::Affine {
             return Err(RamLfeBgvAffineErrorV1::ClassNotAffine);
         }
-        // This temporary is cleared after transfer to the shared matrix owner;
-        // there is no second persistent affine coefficient implementation.
-        let mut coefficients = ClearingArray::<u32, WORDS>::zeroed();
-        for row in 0..RAM_LFE_V1_MAX_OUTPUTS {
+        let mut memory_coefficients = ClearingArray::zeroed();
+        let routing = SlotLinearMap::prepare_rows(&plan.routing, |row, input| {
             if let Some(form) = normal.output_form(row) {
-                let start = row * SLOTS;
-                for slot in 0..RAM_LFE_V1_INPUT_SLOTS {
-                    coefficients[start + slot] =
-                        u32::from(form[RAM_LFE_V1_NORMAL_INPUT_COLUMN + slot]);
+                for (to, &from) in input[..RAM_LFE_V1_INPUT_SLOTS]
+                    .iter_mut()
+                    .zip(&form[RAM_LFE_V1_NORMAL_INPUT_COLUMN..RAM_LFE_V1_NORMAL_LANE_COLUMN])
+                {
+                    *to = u32::from(from);
                 }
-                for lane in 0..RAM_LFE_V1_STATE_LANES {
-                    coefficients[start + LANE_SLOT + lane] =
-                        u32::from(form[RAM_LFE_V1_NORMAL_LANE_COLUMN + lane]);
-                }
-                coefficients[start + CONSTANT_SLOT] = u32::from(form[0]);
+                let start = row * MEMORY_COLUMNS;
+                memory_coefficients[start] = form[0];
+                memory_coefficients[start + 1..start + MEMORY_COLUMNS]
+                    .copy_from_slice(&form[RAM_LFE_V1_NORMAL_LANE_COLUMN..]);
             }
-        }
+            Ok(())
+        })?;
         Ok(Self {
             identity: plan.identity,
-            routing: SlotLinearMap::new(&plan.routing, &coefficients[..])?,
+            routing,
+            memory_coefficients,
         })
     }
 
@@ -259,36 +288,123 @@ impl RamLfeBgvAffineProgramV1 {
             return Err(BgvError::ProfileMismatch.into());
         }
         plan.check_inputs(profile, input, keys)?;
+        self.evaluate_preflighted(profile, plan, memory, input, keys)
+    }
+
+    fn evaluate_preflighted(
+        &self,
+        profile: &BgvProfile,
+        plan: &RamLfeBgvAffinePlanV1,
+        memory: &RamLfeInitialMemoryV1,
+        input: &Ciphertext,
+        keys: &EvaluationKeys,
+    ) -> Result<Ciphertext, RamLfeBgvAffineErrorV1> {
         let encoding = SlotEncoding::new(profile, plan.input.plaintext_precision())?;
-        // Upper input slots are ignored even before an input proof exists.
-        let masked = profile.mul_plain(
-            input,
-            &encoding.public_prefix_mask(profile, RAM_LFE_V1_INPUT_SLOTS)?,
-        )?;
-        let mut initialization = ClearingArray::<u64, SLOTS>::zeroed();
-        for (slot, &lane) in initialization[LANE_SLOT..CONSTANT_SLOT]
-            .iter_mut()
-            .zip(memory.lanes())
-        {
-            *slot = u64::from(lane);
-        }
-        initialization[CONSTANT_SLOT] = 1;
-        let packed = encoding.encode(profile, &initialization[..])?;
-        let augmented = profile.add_plain(&masked, &packed)?;
-        drop(masked);
-        drop(packed);
-        drop(initialization);
-        let mut routed = self
+        let lowered;
+        let input = if input.level() == plan.output.level() {
+            input
+        } else {
+            lowered = profile.switch_to_level(input, plan.output.level())?;
+            &lowered
+        };
+        let [routed]: [Ciphertext; 1] = self
             .routing
-            .evaluate(profile, &plan.routing, &[augmented], keys)?;
-        let value = routed.pop().ok_or(BgvError::Kernel)?;
-        debug_assert!(routed.is_empty());
-        let output = profile.mul_plain(
-            &value,
-            &encoding.public_prefix_mask(profile, RAM_LFE_V1_MAX_OUTPUTS)?,
-        )?;
+            .evaluate(profile, &plan.routing, std::array::from_ref(input), keys)?
+            .try_into()
+            .map_err(|_| BgvError::Kernel)?;
+        let mut slots = ClearingArray::<u64, SLOTS>::zeroed();
+        for (slot, coefficients) in slots
+            .iter_mut()
+            .zip(self.memory_coefficients.chunks_exact(MEMORY_COLUMNS))
+        {
+            let lanes = super::normal_form::dot(&coefficients[1..], memory.lanes());
+            *slot = u64::from(super::reference::add(coefficients[0], lanes));
+        }
+        let offset = encoding.encode(profile, &*slots)?;
+        let output = profile.add_plain(&routed, &offset)?;
         debug_assert_eq!(output.shape(), plan.output);
         Ok(output)
+    }
+}
+
+/// A committed affine tape prepared for repeated local encrypted evaluation.
+///
+/// Preparation verifies the program-key opening and releases the normalized
+/// tape. Each request derives fresh initial memory for its associated data.
+/// The evaluator borrows the program key and its fixed arithmetic plan.
+/// Receipt authorization, external input/key authentication and execution
+/// proofs belong to the protocol that consumes the result.
+pub struct RamLfeBgvAffineFunctionV1<'a> {
+    function: RamLfeFunctionIdV1,
+    key: &'a RamLfeProgramKeyV1,
+    plan: &'a RamLfeBgvAffinePlanV1,
+    program: RamLfeBgvAffineProgramV1,
+}
+
+/// A refused commitment opening, initializer or encrypted affine operation.
+#[derive(Debug, Error)]
+pub enum RamLfeBgvAffineFunctionErrorV1 {
+    /// A canonical identity, tape, initialization or commitment check failed.
+    #[error(transparent)]
+    Canonical(#[from] RamLfeError),
+    /// The supplied class, profile, input or evaluation keys failed arithmetic admission.
+    #[error(transparent)]
+    Affine(#[from] RamLfeBgvAffineErrorV1),
+}
+
+impl<'a> RamLfeBgvAffineFunctionV1<'a> {
+    /// Open the committed identity and prepare its exact affine forms once.
+    ///
+    /// # Errors
+    /// Refuses a different class, key, tape or invalid function identity.
+    pub fn prepare(
+        identity: &RamLfeFunctionIdentityV1,
+        key: &'a RamLfeProgramKeyV1,
+        tape: &HiddenRamFheProgram,
+        plan: &'a RamLfeBgvAffinePlanV1,
+    ) -> Result<Self, RamLfeBgvAffineFunctionErrorV1> {
+        if identity.class != RamLfeClassV1::Affine {
+            return Err(RamLfeBgvAffineErrorV1::ClassNotAffine.into());
+        }
+        identity.verify_opening(key, tape)?;
+        let normal = ram_lfe_reference_normalize_v1(identity.class, tape)?;
+        Ok(Self {
+            function: identity.id()?,
+            key,
+            plan,
+            program: RamLfeBgvAffineProgramV1::from_normal_form(&normal, plan)?,
+        })
+    }
+
+    /// Evaluate encrypted input with the canonical per-request initializer.
+    /// Returns the ciphertext and the commitment to the lanes actually used.
+    ///
+    /// # Errors
+    /// Refuses an incompatible profile, input shape or key set before deriving
+    /// the lanes. Also propagates canonical encoding and arithmetic failures.
+    pub fn evaluate(
+        &self,
+        profile: &BgvProfile,
+        input: &Ciphertext,
+        keys: &EvaluationKeys,
+        associated_data: &[u8],
+        context: RamLfeExecutionContextIdV1,
+    ) -> Result<(Ciphertext, RamLfeInitializedMemoryCommitmentV1), RamLfeBgvAffineFunctionErrorV1>
+    {
+        self.plan.check_inputs(profile, input, keys)?;
+        let ad = RamLfeAssociatedDataHashV1::commit(associated_data)?;
+        let memory = RamLfeInitialMemoryV1::derive(self.key, self.function, ad)?;
+        let commitment = RamLfeInitializedMemoryCommitmentV1::commit(
+            self.key,
+            self.function,
+            ad,
+            context,
+            &memory,
+        )?;
+        let output = self
+            .program
+            .evaluate_preflighted(profile, self.plan, &memory, input, keys)?;
+        Ok((output, commitment))
     }
 }
 

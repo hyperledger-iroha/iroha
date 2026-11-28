@@ -136,11 +136,10 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   dimension `N` on the largest modulus `Q * P`, the cheapest attack that
   returned a cost is, in bits under BDGL16 classical / ADPS16 classical /
   ADPS16 quantum: affine 136.9 / 102.5 / 93.0, bounded 197.9 / 161.5 / 146.8,
-  refresh 135.3 / 99.0 / 89.8. The design target of 128 classical bits under
-  BDGL16 is met by all three on the attacks that returned a cost, with 8.9 and
-  7.3 bits of margin for the affine and refresh candidates; some attacks
-  returned none (the summary lists them). Under the core-SVP count of ADPS16
-  only the bounded candidate meets it. The estimate does not cover the ring structure,
+  refresh 135.3 / 99.0 / 89.8. RAM-LFE screens production proposals at a minimum
+  of 128 classical bits under both BDGL16 and ADPS16. Affine q6 and refresh
+  q32 fall below the floor. The returned bounded q22 costs meet it with attack
+  coverage incomplete. The estimate does not cover the ring structure,
   the circular-security assumption of the published switching keys, keys
   that were not sampled honestly or side channels, and it leaves the class
   fit as it is. No candidate is qualified; the parameters await review.

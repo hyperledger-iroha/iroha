@@ -344,9 +344,9 @@ impl Drop for Scalars {
 }
 
 /// Dot product of an affine form with the values of its columns, modulo 257.
-fn dot(form: &[u16], values: &[u16]) -> u16 {
+pub(super) fn dot(form: &[u16], values: &[u16]) -> u16 {
     debug_assert!(form.len() <= values.len());
-    // At most 416 terms below 2^16 each.
+    // At most 416 terms of at most 2^16 each.
     let mut sum = Zeroizing::new(0_u32);
     for (&coefficient, &value) in form.iter().zip(values) {
         *sum += u32::from(coefficient) * u32::from(value);

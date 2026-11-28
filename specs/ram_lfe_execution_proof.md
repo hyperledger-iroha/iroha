@@ -711,42 +711,49 @@ or an evaluator chooses none of it.
 No class profile is qualified or selected
 ([open question 2](#open-construction-questions)). The `bgv_affine` module of
 `iroha_crypto::ram_lfe` supplies the affine arithmetic candidate: owner-side
-preparation maps the canonical forms into one clearing 128-slot matrix owned by
-`iroha_fhe::bgv::SlotLinearMap`. Rows 0..63 are the padded outputs; columns 0..63
-carry inputs, 64..95 initial lanes and 96 the constant one. All other rows and
-columns are zero. Each request first masks the original input to 64 slots and
-adds that request's initialized lanes/one, so preparation is independent of
-associated data and no unused encrypted slot can alter a lane. The shared
-BSGS/Horner routing algorithm evaluates the entire dense matrix, including
-zero diagonals; the existing fixed 64-output mask remains.
+preparation splits each of the 64 padded affine output forms into encrypted
+input coefficients and a plaintext offset. Only the first 64 input slots
+contribute to the shared BSGS/Horner map. The evaluator knows the 32 initial
+lanes and computes each output's offset as its constant plus its lane dot
+product modulo 257. It adds all 64 offsets in one packed plaintext operation.
+The public map and the offset both have zero upper rows. Unused encrypted input
+slots cannot affect memory or output. Every request reads all 64 offset rows
+and all 32 lanes, including private zero coefficients.
 
-The tested profiles choose 8 baby images and 16 giant partials under the public
-plan: 22 Galois applications, 130 plaintext products, 128 ciphertext additions
-and one plaintext addition including preprocessing and final masking. Other
-public noise shapes may select a smaller baby split under the same derived
-scratch ceiling; no private value selects it. With fresh bound V, key-switch
-bound K, vector l1 bound L and exact public prefix-mask norm M = 4494,
-the tested split's exact output bound is
-`(128 + L * (128 * (V * M + 128) + 192 * K) + 15 * K) * M`.
-The fixed 64-slot masks use the explicit public-count encoding API. The
-possibly hidden-count prefix-mask API retains its count-independent bound.
-The persistent matrix/bias payload is 66,048 bytes of u32 scalars. Routing has a
-conservative bound of 15 temporary/cached ciphertext residue buffers beyond its
-one output; keys, profile, preprocessing, plaintext buffers and backend scratch
-are separate, so this is not a complete working-set or resource qualification.
-The plan admits every intermediate transfer before private coefficients are
-read. It never chooses a level from the tape. Existing shared SIMD arithmetic
-and its scalar fallback implement the same operations. The wrapper accepts
-only fresh-shape two-component ciphertexts and the fixed seven matching keys;
-these checks do not authenticate the claimed noise or scalar-subalgebra input.
+The shared map retains 4,096 u32 coefficients. The offset owner retains
+2,112 u16 coefficients. Together they use 20,608 bytes. Preparation fills
+the map through its 129-word clearing row. The public 64-by-64 support
+excludes group diagonals 129 and 255. The tested 8-baby/16-giant split uses
+22 Galois applications and 126 plaintext products. For routing input bound V,
+key-switch bound K at the routing level, and vector l1 bound L, the output
+bound is `L * (126 * V + 192 * K) + 15 * K + 256`. The last 256 covers the
+routing bias and the per-request offset. The plan derives all intermediate
+bounds from the public layout.
+
+The local `RamLfeBgvAffineFunctionV1` preparation verifies the committed
+identity against its program key and tape once. For each request it checks
+the input and evaluation keys against the plan, derives the initial memory
+from the function identity and associated data, and returns the ciphertext
+and the execution-context-bound commitment to those lanes. The locally
+computed commitment still requires an execution proof for a remote verifier.
+
+The default plan accepts the original fresh top-level input. At plan creation
+it selects the lowest level that admits the complete padded arithmetic, and at
+execution it switches the actual ciphertext before routing. An explicit
+source-level plan accepts the precise shape derived by switching a fresh
+ciphertext to that level. This is a public arithmetic choice for the profile.
+All tapes share it. The input checks cover the planned shape and required
+Galois key kinds and profiles. Imported key provenance and input
+well-formedness still require proof. Routing retains its public scratch budget
+of up to 15 cached/temporary ciphertext residue buffers beyond its output.
 No circuit-privacy sanitizer, complete execution/input proof, security approval
 or complete resource qualification is supplied. The explicit
-`bgv_affine_maximum_tests` check exercises two 256-instruction tapes at the
-current N16384/q6 profile: dense input routing and all 64 ordered outputs.
-It compares actual decrypted slots with independent scalar expectations and
-checks the measured centered inner-product norm through an independent CRT
-oracle. Its unoptimized elapsed times are functional diagnostics, not a resource
-ceiling or proof for every tape. Owner-side preparation is outside a request;
+`bgv_affine_maximum_tests` exercise two 256-instruction tapes on N16384/q6
+and on the proposed N16384/q4 profile. The dense-input and 64-output tapes
+each run once at the top level and once at the automatically selected level.
+The tests compare all 128 decrypted slots with independent scalar expectations
+and check the centered inner-product norm through an independent CRT oracle.
+Elapsed times describe only those runs. Owner-side preparation is outside a request;
 the fixed shape does not establish time/access privacy.
 The `bgv_nonlinear_compiler` module owns one compiler bound to the original
 admitted `bounded.v1` or `refresh.v1` normal form. It copies canonical gate
@@ -757,7 +764,7 @@ before private coefficient reads. The `bgv_nonlinear` module consumes its bounde
 maps through the existing generic arithmetic schedule. Each of 255 canonical boundaries retains ten
 physical positions, with result `10*g+9`; sixteen layers route 21 input banks
 to 60 operand banks and evaluate all 2560 `A*B+C` positions. The extra input
-bank holds the same request-specific 64-input/32-lane/one embedding as affine.
+bank holds the request-specific 64-input/32-lane/one embedding.
 Output snapshots project to 64 ordered slots followed by 64 zeros. Every state
 and base-bank level transfer is public. Dummy/carry rows obey the same fixed
 support schedule as every private program, with exact per-bank transfers. A supplied profile/schedule must
@@ -1271,7 +1278,10 @@ These are not decided by this contract. Each names its owner in the
    full-size encrypted execution, execution proofs and circuit privacy.
 6. **Opening and PRF (R.8).** The public opening material, the PRF, the carrier
    of the derived identifier and any expiry of the opening itself are not chosen.
-   What an opening commits is decided: the 64 padded output slots
+   Local single-key or threshold decryption can pass its plaintext to
+   `RamLfeOrderedOutputV1::from_bgv_plaintext`. It checks the effective F257
+   precision, scalar embedding and zero upper half and returns exactly 64 slots.
+   Authentication still requires the opening relation. What an opening commits is decided: the 64 padded output slots
    ([Commitments](#commitments)), which the decryption proof, the output
    commitment and the output component of the PRF derivation all bind.
 7. **Query-limit enforcement (R.8, R.11, R.12).** The limit, its scope and its

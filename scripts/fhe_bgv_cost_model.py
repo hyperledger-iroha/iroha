@@ -1215,9 +1215,8 @@ ESTIMATOR_ATTACK_NAMES = {
     "arora-gb": "Arora-GB with guessing",
     "bkw": "coded BKW",
 }
-# The design target of task C.3: classical bits under the reduction cost model its design memo names.
+# C.3 requires this floor under every model in ESTIMATOR_CLASSICAL_MODELS.
 DESIGN_TARGET_BITS = 128
-DESIGN_TARGET_MODEL = "BDGL16"
 _PROPOSAL_NAME = re.compile(r"^bgv\.derive\.n(\d+)\.t(\d+)\.q(\d+)x(\d+)\.p(\d+)x(\d+)$")
 
 
@@ -1301,12 +1300,17 @@ def read_estimator_record(text: str) -> dict:
 
 
 def estimator_results(record: dict) -> dict:
-    """(profile, instance, model, attack) -> the RESULT to report: the last finished one, else the last."""
+    """Keep the cheapest completed attempt per attack or its last failure if none completed."""
     chosen: dict = {}
     for result in record["RESULT"]:
         key = (result["profile"], result["instance"], result["model"], result["attack"])
-        if result["status"] == "ok" or chosen.get(key, {}).get("status") != "ok":
-            chosen[key] = result
+        previous = chosen.get(key)
+        if previous and previous["status"] == "ok":
+            if result["status"] != "ok" or result["log2_rop"] == "oo":
+                continue
+            if previous["log2_rop"] != "oo" and previous["log2_rop"] <= result["log2_rop"]:
+                continue
+        chosen[key] = result
     return chosen
 
 
@@ -1484,6 +1488,17 @@ def _verdict_block(instances: dict) -> dict:
     return out
 
 
+def _classical_screen(verdicts: dict) -> str:
+    """Decide the estimator screen across all required classical attacks and exposures."""
+    classical = [verdicts[model] for model in ESTIMATOR_CLASSICAL_MODELS]
+    if any(v.get("meets_design_target_on_the_attacks_with_a_cost") is False for v in classical):
+        return "rejected"
+    if any(v["attacks_without_a_cost"] for v in classical):
+        return "inconclusive"
+    # All required attacks completed. An infinite cost also clears the floor.
+    return "meets_floor"
+
+
 def _sanity_comparison(p: Profile, instances: dict) -> dict:
     """The core-SVP sanity numbers of this script beside the estimator's primal uSVP on Q*P with m = n."""
     sanity = security_sanity(p)
@@ -1519,6 +1534,7 @@ def _estimated_profile_block(results: dict, name: str, shape: tuple) -> dict:
     p = profile(name, shape)
     instances = {instance: _instance_block(results, name, instance, p) for instance in ESTIMATOR_INSTANCES}
     keys = p.digit_count() * (1 + p.broadcast_steps())
+    verdicts = _verdict_block(instances)
     return {
         "lwe_dimension": number(p.degree, "count", "parameter"),
         "published_samples": {
@@ -1527,7 +1543,8 @@ def _estimated_profile_block(results: dict, name: str, shape: tuple) -> dict:
             "relinearization_and_broadcast_galois_keys_modulo_QP": projection(keys * p.degree, "count"),
         },
         "instances": instances,
-        "verdict": _verdict_block(instances),
+        "verdict": verdicts,
+        "classical_screen": _classical_screen(verdicts),
         "core_svp_sanity_comparison": _sanity_comparison(p, instances),
     }
 
@@ -1592,7 +1609,7 @@ def _proposals_block(results: dict, profiles: dict) -> dict:
             passing = [count for count, verdict_ in meets.items() if verdict_ is True]
             if passing:
                 best = max(passing)
-                entry["longest_chain_meeting_the_target_at_the_same_ring_degree"] = {
+                entry["longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree"] = {
                     "main_primes": estimated(best, "count"),
                     "shape": next(
                         other
@@ -1609,7 +1626,7 @@ def _proposals_block(results: dict, profiles: dict) -> dict:
                 and block["verdict"][model].get("meets_design_target_on_the_attacks_with_a_cost") is True
             ]
             if larger:
-                entry["same_chain_at_a_larger_ring_degree_meeting_the_target"] = sorted(
+                entry["larger_degree_clearing_this_model_on_completed_attacks"] = sorted(
                     larger, key=lambda other: proposal_shape(other)[0]
                 )[0]
             shortfalls[model] = entry
@@ -1696,11 +1713,27 @@ def estimator_block(root: Path) -> dict:
         },
         "design_target": {
             "classical_bits": number(DESIGN_TARGET_BITS, "bits", "parameter"),
-            "cost_model": DESIGN_TARGET_MODEL,
-            "source": (
-                "the task C.3 design memo: at least 128 classical bits under BDGL16 reduction costs, quantum"
-                " costs reported separately; the verdict under ADPS16 (core-SVP) is reported beside it"
+            "required_cost_models": list(ESTIMATOR_CLASSICAL_MODELS),
+            "required_instances": list(ESTIMATOR_INSTANCES),
+            "required_lattice_attacks": list(ESTIMATOR_LATTICE_ATTACKS),
+            "required_model_free_attacks": list(ESTIMATOR_MODEL_FREE_ATTACKS),
+            "outcomes": {
+                "rejected": "At least one completed classical attack falls below the floor.",
+                "inconclusive": "No completed classical attack falls below the floor and required costs are missing.",
+                "meets_floor": "Every required classical attack completed and all costs reach the floor.",
+            },
+            "rationale": (
+                "Iroha retains the BDGL16 model used in the March 2024 Security Guidelines for Implementing"
+                " Homomorphic Encryption draft, sections 3.2–3.4, and additionally requires classical ADPS16"
+                " as a conservative margin. Quantum costs are reported separately."
             ),
+            "draft_source": "https://eprint.iacr.org/2024/463",
+            "review_cross_check": {
+                "cost_model": "MATZOV",
+                "source": "https://doi.org/10.62056/anxra69p1",
+                "status": "The published guidelines use MATZOV in section 4.3. The pinned record lacks"
+                " that model. External review must cross-check the actual candidate.",
+            },
         },
         "not_covered": [
             "the ring structure: the estimate is for plain LWE of the same dimension",
@@ -3062,22 +3095,13 @@ def _minimum_cell(verdict: dict) -> str:
     )
 
 
-def _target_cell(verdict: dict) -> str:
-    if "margin_bits" not in verdict:
-        return "unknown"
-    met = "met" if verdict["meets_design_target_on_the_attacks_with_a_cost"] else "**not met**"
-    return f"{met} ({verdict['margin_bits']['value']:+.1f})"
-
-
-def _attacks_with_a_cost(block: dict, of_attempted: bool = False) -> str:
-    """How many attacks have a result, of all of them or of those the record attempted."""
+def _attacks_with_a_cost(block: dict) -> str:
+    """How many attacks have a result, including every omitted attack in the denominator."""
     entries = []
     for instance in block["instances"].values():
         for model in instance["models"].values():
             entries.extend(model["attacks"].values())
         entries.extend(instance["attacks_without_a_cost_model"].values())
-    if of_attempted:
-        entries = [entry for entry in entries if entry["status"] != "not_attempted"]
     finished = sum(1 for entry in entries if entry["status"] == "ok")
     return f"{finished} of {len(entries)}"
 
@@ -3093,9 +3117,9 @@ def estimator_verdict_table(summary: dict) -> str:
     estimator = summary["security_estimate"]["lattice_estimator"]
     lines = [
         "| Profile | Role | BDGL16 classical | ADPS16 classical | ADPS16 quantum"
-        f" | {DESIGN_TARGET_BITS} bits under BDGL16 | {DESIGN_TARGET_BITS} bits under ADPS16"
+        f" | Joint {DESIGN_TARGET_BITS}-bit classical screen"
         " | Sanity: core-SVP classical / BDGL16-style | Attacks with a result |",
-        "| --- | --- | ---: | ---: | ---: | --- | --- | ---: | ---: |",
+        "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |",
     ]
     for name, block in _profiles_in_listed_order(estimator):
         verdict = block["verdict"]
@@ -3105,14 +3129,13 @@ def estimator_verdict_table(summary: dict) -> str:
             for key in ("core_svp_classical", "bdgl16_style_classical")
         )
         lines.append(
-            "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            "| `{}` | {} | {} | {} | {} | {} | {} | {} |".format(
                 name,
                 block["role"],
                 _minimum_cell(verdict["BDGL16"]),
                 _minimum_cell(verdict["ADPS16"]),
                 _minimum_cell(verdict["ADPS16-quantum"]),
-                _target_cell(verdict["BDGL16"]),
-                _target_cell(verdict["ADPS16"]),
+                block["classical_screen"].replace("_", " "),
                 sanity,
                 _attacks_with_a_cost(block),
             )
@@ -3151,9 +3174,9 @@ def estimator_proposal_table(summary: dict) -> str:
     proposals = summary["security_estimate"]["lattice_estimator"].get("proposals", {})
     lines = [
         "| Shape (not pinned) | Differs from | BDGL16 classical | ADPS16 classical | ADPS16 quantum"
-        f" | {DESIGN_TARGET_BITS} bits under BDGL16 | {DESIGN_TARGET_BITS} bits under ADPS16"
-        " | Attacks with a result, of those run |",
-        "| --- | --- | ---: | ---: | ---: | --- | --- | ---: |",
+        f" | Joint {DESIGN_TARGET_BITS}-bit classical screen"
+        " | Attacks with a result |",
+        "| --- | --- | ---: | ---: | ---: | --- | ---: |",
     ]
     for name, block in proposals.get("shapes", {}).items():
         varies = block.get("varies")
@@ -3166,15 +3189,14 @@ def estimator_proposal_table(summary: dict) -> str:
             differs = "`{}`: N = 2^{}".format(varies["candidate"], shape["log_degree"]["value"])
         verdict = block["verdict"]
         lines.append(
-            "| `{}` | {} | {} | {} | {} | {} | {} | {} |".format(
+            "| `{}` | {} | {} | {} | {} | {} | {} |".format(
                 name,
                 differs,
                 _minimum_cell(verdict["BDGL16"]),
                 _minimum_cell(verdict["ADPS16"]),
                 _minimum_cell(verdict["ADPS16-quantum"]),
-                _target_cell(verdict["BDGL16"]),
-                _target_cell(verdict["ADPS16"]),
-                _attacks_with_a_cost(block, of_attempted=True),
+                block["classical_screen"].replace("_", " "),
+                _attacks_with_a_cost(block),
             )
         )
     return "\n".join(lines)
@@ -3668,6 +3690,7 @@ def write_outputs(summary: dict, root: Path = ROOT) -> None:
 
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="validate the tracked summary and generated tables (default)")
     parser.add_argument("--build", nargs="+", metavar="RUN_DIR", help="accepted harness run directories")
     parser.add_argument("--manifest-sha256", nargs="+", metavar="SHA256",
                         help="with --build: one externally retained manifest pin per directory")
@@ -3686,6 +3709,8 @@ def main(argv: list) -> int:
     parser.add_argument("--summary", default=str(ROOT / SUMMARY_PATH), help="summary file to check")
     HARNESS.observation_contract.add_consumer_arguments(parser,required=False)
     arguments = parser.parse_args(argv)
+    if arguments.check and any((arguments.build, arguments.rederive, arguments.tables, arguments.plan, arguments.write)):
+        parser.error("--check is a read-only mode and cannot be combined with another operation")
     if bool(arguments.build) != bool(arguments.manifest_sha256):
         parser.error("--build requires --manifest-sha256; pins are only valid with --build")
     if arguments.plan:

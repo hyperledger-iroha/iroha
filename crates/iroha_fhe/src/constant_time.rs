@@ -158,10 +158,18 @@ impl FixedModulus {
     /// Montgomery reduction `product * 2^-64 mod modulus` for `product < modulus * 2^64`.
     #[must_use]
     pub fn montgomery_reduce_u128(self, product: u128) -> u64 {
+        self.reduce_once(self.montgomery_reduce_lazy(product))
+    }
+
+    /// Montgomery reduction into `[0, 2q)` for `product < q * 2^64`.
+    ///
+    /// The correction is below `q * 2^64`. The corrected sum fits in a
+    /// `u128` because `q < 2^63`.
+    #[inline]
+    pub(crate) fn montgomery_reduce_lazy(self, product: u128) -> u64 {
         let correction = low_u64_from_u128(product).wrapping_mul(self.montgomery_negative_inverse);
         let corrected_product = product + u128::from(correction) * u128::from(self.modulus);
-        let quotient = low_u64_from_u128(corrected_product >> 64);
-        self.reduce_once(quotient)
+        low_u64_from_u128(corrected_product >> 64)
     }
 
     /// `(lhs * rhs) mod modulus` for `lhs, rhs < modulus`, in the ordinary domain.
@@ -413,6 +421,23 @@ mod tests {
         }
         for rejected in [0_u64, 1, 2, 4, 1 << 63, u64::MAX] {
             assert_eq!(FixedModulus::derive(rejected), None, "modulus {rejected}");
+        }
+    }
+
+    #[test]
+    fn lazy_montgomery_reduction_preserves_the_residue_and_double_modulus_bound() {
+        for modulus in MODULI {
+            let fixed = FixedModulus::derive(modulus).unwrap();
+            let radix = 1_u128 << 64;
+            let limit = u128::from(modulus) * radix;
+            for product in [0, 1, radix - 1, radix, limit - radix, limit - 1] {
+                let reduced = fixed.montgomery_reduce_lazy(product);
+                assert!(reduced < 2 * modulus);
+                assert_eq!(
+                    u128::from(reduced) * radix % u128::from(modulus),
+                    product % u128::from(modulus)
+                );
+            }
         }
     }
 

@@ -56,6 +56,7 @@ mod bgv_input;
 mod bgv_nonlinear;
 mod bgv_nonlinear_compiler;
 mod bgv_nonlinear_refresh;
+mod bgv_output;
 mod canonical;
 mod class;
 mod clearing;
@@ -66,7 +67,10 @@ mod reference;
 #[cfg(test)]
 mod specification_tests;
 mod trace;
-pub use bgv_affine::{RamLfeBgvAffineErrorV1, RamLfeBgvAffinePlanV1, RamLfeBgvAffineProgramV1};
+pub use bgv_affine::{
+    RamLfeBgvAffineErrorV1, RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1,
+    RamLfeBgvAffinePlanV1, RamLfeBgvAffineProgramV1,
+};
 pub use bgv_input::{RamLfeBgvInputErrorV1, RamLfeBgvPackedInputV1};
 pub use bgv_nonlinear::{
     RamLfeBgvNonlinearBudgetV1, RamLfeBgvNonlinearErrorV1, RamLfeBgvNonlinearLayerChoiceV1,

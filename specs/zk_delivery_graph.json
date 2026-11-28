@@ -1810,7 +1810,7 @@
           {
             "clause": "One fixed public schedule per class profile padded to the class maximum conceals the committed program within the specified leakage bound.",
             "state": "partial",
-            "proof": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs uses public BSGS/Horner routing independent of private coefficients and output count, including padded zero rows. Tested profiles perform 22 Galois applications and 130 plaintext products. Per-request original inputs are masked before adding current initialized lanes and one. This establishes neither circuit privacy nor the full timing/access leakage bound; sanitizer and proofs remain open."
+            "proof": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs uses public BSGS/Horner routing independent of private coefficients and output count, including padded zero rows. The 64-by-64 public input support uses 126 plaintext products and 22 Galois applications at the tested split. A fixed dot product over all 32 initialized lanes and the constant gives each padded output its request-specific plaintext offset. This establishes neither circuit privacy nor the full timing/access leakage bound; sanitizer and proofs remain open."
           },
           {
             "clause": "Test class/policy/key/context substitutions, private-witness mutations and actual equality-free affine workloads; a binding-only receipt is not execution.",
@@ -1820,7 +1820,7 @@
           {
             "clause": "Verify maximum-shape normalization, semantic equivalence and physical noise bounds independently of logical rank.",
             "state": "partial",
-            "proof": "crates/iroha_crypto/src/ram_lfe/bgv_affine_tests.rs independently checks the complete public recurrence including exact public mask norms. crates/iroha_crypto/src/ram_lfe/bgv_affine_maximum_tests.rs passes both 256-instruction N16384/q6 fixtures, all 128 decoded slots and independent centered-CRT physical noise. Hidden-program normalization proof, sanitizer, selected security profile and complete resources remain unqualified."
+            "proof": "crates/iroha_crypto/src/ram_lfe/bgv_affine_tests.rs independently checks the complete public recurrence including the public input support and final memory offset. crates/iroha_crypto/src/ram_lfe/bgv_affine_maximum_tests.rs passes both 256-instruction N16384/q6 fixtures, all 128 decoded slots and independent centered-CRT physical noise. Hidden-program normalization proof, sanitizer, selected security profile and complete resources remain unqualified."
           }
         ]
       }

@@ -15,16 +15,19 @@
 //! - Point-wise products of two forward transforms are the transform of the
 //!   negacyclic product, whatever the evaluation order.
 //!
-//! Every butterfly is one Montgomery product by a pinned twiddle plus one
-//! branch-free addition and subtraction ([`FixedModulus`]), and the index
-//! schedule depends only on the length. The transform is therefore
-//! constant-time in the coefficient values and serves secret polynomials. All
-//! outputs are canonical residues. This is the deterministic scalar path; no
-//! accelerated kernel exists for moduli above `2^32` yet.
+//! Each butterfly uses a lazy Montgomery product by a pinned twiddle. Stored
+//! values stay below four times the modulus between forward stages and below
+//! twice the modulus between inverse stages. Reduction and indexing follow a
+//! fixed schedule independent of the coefficient values. The transform returns
+//! canonical residues for every modulus. This scalar kernel also serves
+//! secret polynomials.
 // TODO: add NEON/AVX2/Metal/CUDA butterflies for 50 to 60-bit moduli once a
 // profile is fixed (plan decision a2.1); each must return the words of this
 // scalar path, which stays the fallback.
-use crate::{constant_time::FixedModulus, modular};
+use crate::{
+    constant_time::{FixedModulus, reduce_once_u64},
+    modular,
+};
 use thiserror::Error;
 
 /// Exclusive upper bound of a plan modulus.
@@ -173,6 +176,7 @@ impl NegacyclicPlan {
     pub fn forward(&self, values: &mut [u64]) -> Result<(), NttPlanError> {
         self.check_len(values)?;
         let fixed: FixedModulus = self.fixed;
+        let twice_prime = 2 * fixed.modulus;
         let mut span = self.degree;
         let mut groups = 1_usize;
         while groups < self.degree {
@@ -181,13 +185,19 @@ impl NegacyclicPlan {
                 let twiddle = self.forward_twiddles[groups + group];
                 let (low, high) = chunk.split_at_mut(span);
                 for (left, right) in low.iter_mut().zip(high.iter_mut()) {
-                    let product = mul_by_montgomery_constant(fixed, *right, twiddle);
-                    let left_value = *left;
-                    *left = fixed.add_canonical(left_value, product);
-                    *right = fixed.sub_canonical(left_value, product);
+                    // q < 2^62, so a value below 4q fits in a word. The
+                    // twiddle is below q and the lazy product is below 2q.
+                    let product =
+                        fixed.montgomery_reduce_lazy(u128::from(*right) * u128::from(twiddle));
+                    let left_value = reduce_once_u64(*left, twice_prime);
+                    *left = left_value + product;
+                    *right = left_value + twice_prime - product;
                 }
             }
             groups *= 2;
+        }
+        for value in values {
+            *value = fixed.reduce_once(reduce_once_u64(*value, twice_prime));
         }
         Ok(())
     }
@@ -201,6 +211,7 @@ impl NegacyclicPlan {
     pub fn inverse(&self, values: &mut [u64]) -> Result<(), NttPlanError> {
         self.check_len(values)?;
         let fixed: FixedModulus = self.fixed;
+        let twice_prime = 2 * fixed.modulus;
         let mut span = 1_usize;
         let mut groups = self.degree / 2;
         while groups >= 1 {
@@ -210,12 +221,12 @@ impl NegacyclicPlan {
                 for (left, right) in low.iter_mut().zip(high.iter_mut()) {
                     let left_value = *left;
                     let right_value = *right;
-                    *left = fixed.add_canonical(left_value, right_value);
-                    *right = mul_by_montgomery_constant(
-                        fixed,
-                        fixed.sub_canonical(left_value, right_value),
-                        twiddle,
-                    );
+                    // Both inputs are below 2q. Both the sum and the
+                    // biased difference are below 4q.
+                    *left = reduce_once_u64(left_value + right_value, twice_prime);
+                    let difference = left_value + twice_prime - right_value;
+                    *right =
+                        fixed.montgomery_reduce_lazy(u128::from(difference) * u128::from(twiddle));
                 }
             }
             span *= 2;
@@ -349,6 +360,8 @@ mod tests {
             (8, PRIME_50),
             (64, PRIME_60),
             (128, 257),
+            // 2^62 - 8703 exercises the full lazy word range.
+            (128, 4_611_686_018_427_379_201),
         ] {
             let plan = plan(degree, modulus);
             let coefficients = sample(degree, modulus, 0x51 + degree as u64);
