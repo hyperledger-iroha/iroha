@@ -39,3 +39,86 @@ where
         decode_from_bytes_inner(bytes)
     })
 }
+
+/// Read exactly one dense storage frame under physical, expanded-frame and zstd window limits.
+/// The input-derived allocation budget and enclosing decode scopes also apply. The window ceiling
+/// is rounded down to a power of two and never raised above zstd's usual 128 MiB decoder limit.
+///
+/// # Errors
+/// Returns an error for a frame larger than `max_frame_bytes` on disk or when expanded, a
+/// window ceiling smaller than 1 KiB, an excessive zstd window, or an invalid frame or value.
+pub fn decode_storage_bytes_bounded<T>(
+    bytes: &[u8],
+    max_frame_bytes: usize,
+    max_window_bytes: usize,
+) -> Result<T, Error>
+where
+    T: NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    let limit = u64::try_from(max_frame_bytes).unwrap_or(u64::MAX);
+    if bytes.len() > max_frame_bytes {
+        return Err(Error::ArchiveLengthExceeded {
+            length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            limit,
+        });
+    }
+    let header = core::Header::read(bytes)?;
+    if header.layout() != core::WireLayout::Dense {
+        return Err(Error::NonCanonicalEncoding);
+    }
+    if header.schema != schema::identity::frame_hash::<T>() {
+        return Err(Error::SchemaMismatch);
+    }
+    if header.length > limit.saturating_sub(core::Header::SIZE as u64) {
+        return Err(Error::ArchiveLengthExceeded {
+            length: header.length.saturating_add(core::Header::SIZE as u64),
+            limit,
+        });
+    }
+    let payload_len = core::payload_len_to_usize(header.length)?;
+    let window_log = max_window_bytes
+        .checked_ilog2()
+        .filter(|&log| log >= 10)
+        .ok_or_else(|| Error::Message("zstd window ceiling is below 1 KiB".into()))?;
+    with_decode_limits(
+        framed_decode_limits(bytes.len(), payload_len),
+        || match header.compression {
+            Compression::None => decode_from_uncompressed_bytes::<T>(bytes, header),
+            Compression::Zstd => deserialize_stream_with_window(bytes, Some(window_log.min(27))),
+        },
+    )
+}
+
+#[cfg(all(test, feature = "compression"))]
+mod storage_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn storage_reader_caps_the_zstd_window_separately_from_the_expanded_frame() {
+        let small = vec![0_u8; 128];
+        let frame = to_storage_bytes(&small).unwrap();
+        assert_eq!(
+            core::Header::read(frame.as_slice()).unwrap().compression,
+            Compression::Zstd
+        );
+        assert_eq!(
+            decode_storage_bytes_bounded::<Vec<u8>>(&frame, 1024, 1024).unwrap(),
+            small
+        );
+        let value: Vec<_> = (0_u32..4096).flat_map(u32::to_le_bytes).collect();
+        let frame = to_storage_bytes(&value).unwrap();
+        let header = core::Header::read(frame.as_slice()).unwrap();
+        assert_eq!(header.compression, Compression::Zstd);
+        let expanded = core::Header::SIZE + usize::try_from(header.length).unwrap();
+        assert_eq!(
+            decode_storage_bytes_bounded::<Vec<u8>>(&frame, expanded, 32768).unwrap(),
+            value
+        );
+        assert!(decode_storage_bytes_bounded::<Vec<u8>>(&frame, expanded, 1024).is_err());
+        assert!(matches!(
+            decode_storage_bytes_bounded::<Vec<u8>>(&frame, expanded - 1, 32768),
+            Err(Error::ArchiveLengthExceeded { .. })
+        ));
+    }
+}

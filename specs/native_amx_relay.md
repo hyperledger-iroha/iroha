@@ -119,6 +119,11 @@ with fixed zero-length locks. The maximum payload reservation is therefore
 defers fresh carriers before signing, while admitted updates remain possible.
 The dedicated handoff carrier and effect scan are admitted together, so a cold
 route with full ordinary custody can still verify the authority needed to resume it.
+The relay signs the canonical custody body, including the original checkpoint bytes.
+For larger records it can store that body and its signature in a compressed Norito
+envelope when the envelope saves bytes and fits the reader's limits. Compare-and-swap
+uses the digest of the exact stored envelope. Recovery bounds decompression before
+verifying the local signature and importing the checkpoint.
 Publication precedes installing progress;
 restart reauthenticates the signed record and imports its native checkpoint under
 the original independently selected genesis. A corrected locator can restart only

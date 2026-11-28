@@ -773,6 +773,41 @@ fn sumeragi_amx_tracker_verifies_records_under_the_tracked_committee_only() {
 }
 
 #[test]
+fn amx_block_reuses_only_the_exact_epoch_outside_an_enclosing_decode_budget() {
+    use crate::sumeragi::epoch::validation_counts::calls;
+    use crate::sumeragi_finality::CertifiedResultScope;
+
+    let context = fixture(4);
+    let tracker = AmxForeignInstanceV1::new(
+        instance(DS1),
+        context.clone(),
+        CertifiedResultScope::NonGlobal,
+    )
+    .unwrap();
+    let block = certify(instance(DS1), &context, 3, &[], None, 3);
+    let before = calls();
+    let verified = tracker.verify_block(&block).unwrap();
+    let ordinary_calls = calls() - before;
+    let before = calls();
+    let bounded = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || tracker.verify_block(&block),
+    )
+    .unwrap();
+    assert_eq!(verified, bounded);
+    assert_eq!(calls() - before, ordinary_calls + 1);
+
+    let mut other = tracker.clone();
+    other.instance = instance(DS2);
+    let before = calls();
+    assert!(
+        matches!(other.verify_block(&block), Err(AmxError::Proof(reason))
+        if reason == "the block belongs to another instance")
+    );
+    assert_eq!(calls(), before);
+}
+
+#[test]
 fn sumeragi_amx_tracker_hands_off_epoch_by_epoch() {
     let first = fixture(4);
     let second = rotated(&first, [5, 6, 7, 8]);

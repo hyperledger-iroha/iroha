@@ -9534,7 +9534,18 @@ where
 }
 /// Deserialize an object from a stream, validating header and checksum without
 /// buffering the entire input.
-pub fn deserialize_stream<R: Read, T>(mut reader: R) -> Result<T, Error>
+pub fn deserialize_stream<R: Read, T>(reader: R) -> Result<T, Error>
+where
+    T: NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    deserialize_stream_with_window(reader, None)
+}
+
+fn deserialize_stream_with_window<R: Read, T>(
+    mut reader: R,
+    window_log_max: Option<u32>,
+) -> Result<T, Error>
 where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
@@ -9580,6 +9591,9 @@ where
             #[cfg(feature = "compression")]
             {
                 let mut decoder = zstd::Decoder::new(reader)?.single_frame();
+                if let Some(log) = window_log_max {
+                    decoder.window_log_max(log)?;
+                }
                 let mut buf = [0u8; 64 * 1024];
                 let mut remaining = payload_len;
                 while remaining > 0 {
@@ -9601,7 +9615,7 @@ where
             }
             #[cfg(not(feature = "compression"))]
             {
-                let _ = reader;
+                let _ = (reader, window_log_max);
                 return Err(std::io::Error::other("compression support disabled").into());
             }
         }

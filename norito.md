@@ -1917,8 +1917,11 @@ level 6 on payloads of at least 32 bytes and keeps the smaller representation,
 with plain bytes winning ties. Inputs through 128 KiB use a known-size
 compressor. Larger inputs stream. Each record carries its own complete Norito
 header and can be decoded with `norito::decode_from_bytes` from that record's
-bytes alone. The normal schema, checksum and decode limits apply. Trusted
-high-expansion records can use `decode_from_bytes_with_limits` with a
+bytes alone. The normal schema, checksum and decode limits apply.
+`decode_storage_bytes_bounded` reads one dense storage record with an explicit
+ceiling on the stored and expanded frame sizes and a separate zstd window
+ceiling. The stored size still bounds the cumulative allocation allowance.
+Trusted high-expansion records can use `decode_from_bytes_with_limits` with a
 finite budget supplied by their owner. To reproduce
 the signed wire, encode the restored value with its canonical model encoder.
 Kura uses the canonical `SignedBlockWire` for block persistence and distribution.

@@ -119,6 +119,11 @@ harness = false
 name = "amx_write_proof"
 harness = false
 
+[[bench]]
+name = "amx_certified_block"
+harness = false
+required-features = ["test-fixtures", "transparent_api"]
+
 [[bin]]
 name = "axt_fixtures"
 path = "src/bin/axt_fixtures.rs"

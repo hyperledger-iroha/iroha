@@ -64,6 +64,28 @@ fn proof_crypto_uses_consensus_suite_and_preserves_pop_admission() {
 }
 
 #[test]
+fn borrowed_committee_keys_require_original_order_and_proofs() {
+    let fixture = Fixture::new();
+    let pairs = || {
+        fixture
+            .validators
+            .iter()
+            .map(|v| (&v.public_key, v.proof_of_possession.as_slice()))
+    };
+    let (_, expected) = ProofCrypto::new(&fixture.validators).unwrap();
+    let (_, actual) = ProofCrypto::from_keys(pairs()).unwrap();
+    assert_eq!(actual, expected);
+    assert!(ProofCrypto::from_keys(pairs().rev()).is_err());
+
+    let mut repeated = pairs().collect::<Vec<_>>();
+    repeated[1] = repeated[0];
+    assert!(ProofCrypto::from_keys(repeated.into_iter()).is_err());
+    let mut rebound = pairs().collect::<Vec<_>>();
+    rebound[1].1 = rebound[0].1;
+    assert!(ProofCrypto::from_keys(rebound.into_iter()).is_err());
+}
+
+#[test]
 fn proof_crypto_multi_message_aggregate_binds_each_allowlisted_digest() {
     let fixture = Fixture::new();
     let (crypto, committee) = ProofCrypto::new(&fixture.validators).unwrap();

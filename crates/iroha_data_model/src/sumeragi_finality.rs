@@ -1690,33 +1690,42 @@ impl ProofCrypto {
     pub(crate) fn new(
         validators: &[FinalityValidator],
     ) -> Result<(Self, Committee), FinalityError> {
+        Self::from_keys(
+            validators
+                .iter()
+                .map(|member| (&member.public_key, member.proof_of_possession.as_slice())),
+        )
+    }
+
+    /// Verify the original key/PoP pairs in their supplied consensus order.
+    pub(crate) fn from_keys<'a>(
+        validators: impl ExactSizeIterator<Item = (&'a PublicKey, &'a [u8])>,
+    ) -> Result<(Self, Committee), FinalityError> {
         need(
             iroha_model_base::topology::is_valid_committee_size(validators.len()),
             "committee must have exact first-release global voting geometry",
         )?;
         let mut keys = BTreeMap::new();
-        let mut ordered = Vec::new();
-        for validator in validators {
-            let (algorithm, bytes) = validator.public_key.try_to_bytes().map_err(malformed)?;
+        let mut ordered = Vec::with_capacity(validators.len());
+        for (public_key, proof) in validators {
+            let (algorithm, bytes) = public_key.try_to_bytes().map_err(malformed)?;
             need(
                 algorithm == Algorithm::BlsNormal,
                 "committee key is not BLS-normal",
             )?;
             let key = CoreKey::new(bytes.to_vec()).map_err(malformed)?;
-            let verified =
-                BlsNormalPopVerifiedKey::new(&validator.public_key, &validator.proof_of_possession)
-                    .map_err(malformed)?;
+            let verified = BlsNormalPopVerifiedKey::new(public_key, proof).map_err(malformed)?;
             need(
                 keys.insert(key.clone(), verified).is_none(),
                 "duplicate committee key",
             )?;
             ordered.push(key);
         }
-        let committee = Committee::new(ordered.clone()).map_err(malformed)?;
         need(
-            ordered == committee.members(),
+            ordered.is_sorted(),
             "committee is not in canonical consensus key order",
         )?;
+        let committee = Committee::new(ordered).map_err(malformed)?;
         Ok((Self { keys }, committee))
     }
 }
