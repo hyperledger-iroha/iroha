@@ -12140,6 +12140,84 @@
       "test_note": "The original authorized global-root creator signs one complete initial request at 1 MiB and another one byte longer. Each carries distinct valid bounded cell definitions. Retry carries one fixed-width predecessor identity and retains the original operator and terminal proposal metadata."
     },
     {
+      "id": "work_budget.runtime_enactment_results_per_block",
+      "group": "work_budget",
+      "what": "Maximum runtime enactment receipts the selected G3 result service admits in one block. When all slots are occupied, a live enactment remains due for a later block and incurs no pass charge.",
+      "unit": "receipts",
+      "value": 16,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+        "symbol": "RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1",
+        "kind": "const",
+        "expr": "16"
+      },
+      "inclusive": true,
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "contains": "< u64::from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
+          "contains": "&& !results.fits()"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "name": "result_custody_admits_its_bound_in_pass_order_then_refuses_unchanged"
+        },
+        {
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
+          "name": "a_full_result_custody_defers_live_g3_uncharged"
+        }
+      ]
+    },
+    {
+      "id": "storage.runtime_enactment_receipt_bytes",
+      "group": "storage",
+      "what": "Largest canonical receipt frame the selected G3 result service admits before applying the enactment's effect transaction. The receipt lives in committed World State.",
+      "unit": "bytes",
+      "value": 1024,
+      "source": "constant",
+      "class": "consensus",
+      "owner": {
+        "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+        "symbol": "RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1",
+        "kind": "const",
+        "expr": "1_024"
+      },
+      "inclusive": true,
+      "framing": "Complete canonical Norito frame of one RuntimeEnactmentReceiptV1.",
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "contains": "if !u64::try_from(bytes).is_ok_and(|bytes| bytes <= RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
+          "contains": "results.admit(receipt).map_err(PassError::Results)?;"
+        }
+      ],
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "name": "every_terminal_receipt_frame_fits_its_cap"
+        },
+        {
+          "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
+          "name": "result_closure_names_the_exact_bounds_of_this_custody"
+        }
+      ],
+      "test_note": "The size test measures each terminal variant with maximal anchor fields. The receipt has only fixed-width digests and bounded scalar fields, so each representable variant fits the selected ceiling."
+    },
+    {
       "id": "transaction.generic_carrier_artifact_bytes",
       "group": "transaction",
       "what": "Maximum complete raw C10 executable image, including header and all code sections, accepted by the separately selected generic artifact staging service and by validation or snapshot restore of retained artifact State. Presence in the review catalog does not enable this dormant service.",
@@ -19795,18 +19873,6 @@
             }
           }
         ]
-      },
-      {
-        "path": "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs",
-        "reason": "The selected Parliament runtime enactment service admits up to sixteen result receipts per block, each with a canonical frame of at most 1,024 bytes. An enactment that exceeds the remaining count stays due for a later block. These bounds govern the service's result records.",
-        "symbols": [
-          "RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1",
-          "RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1"
-        ],
-        "exprs": {
-          "RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1": "16",
-          "RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1": "1_024"
-        }
       },
       {
         "reason": "The Hijiri risk and fee-policy product: fee multiplier bands, encoded parameter and account-risk sizes and the redaction path shape of its evidence. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
@@ -31372,7 +31438,7 @@
           ]
         },
         {
-          "reason": "Carrier output-buffer growth geometry: minimum64-byte initial capacity with geometric doubling is clamped to the already listed payload/key limit before original allocation reservation. This is not an additional validity bound.",
+          "reason": "The carrier output buffer starts at a minimum of 64 bytes and doubles as needed. The existing payload or key limit caps the requested allocation.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/runtime/carrier/codec.rs",
