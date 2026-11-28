@@ -153,10 +153,9 @@ fn borrowed_key_boundaries_preserve_diagnostics_and_key_before_signature_order()
         let expected = params.scalar_len * 2;
         for actual in [0, 1, expected - 1, expected + 1, 65_536] {
             let bytes = vec![0; actual];
-            let rejection = KeyRejection::Length {
-                name: params.name,
-                expected,
-                actual,
+            let rejection = KeyRejection {
+                algorithm,
+                reason: KeyRejectionReason::Length { expected, actual },
             };
             assert_eq!(validate_public_key(algorithm, &bytes), Err(rejection));
             let exact = format!(
@@ -175,7 +174,10 @@ fn borrowed_key_boundaries_preserve_diagnostics_and_key_before_signature_order()
             }
         }
         let zero = vec![0; expected];
-        let error = KeyRejection::AllZero(params.name);
+        let error = KeyRejection {
+            algorithm,
+            reason: KeyRejectionReason::AllZero,
+        };
         assert_eq!(validate_public_key(algorithm, &zero), Err(error));
         assert_eq!(
             error.into_parse_error().to_string(),
@@ -191,7 +193,10 @@ fn borrowed_key_boundaries_preserve_diagnostics_and_key_before_signature_order()
                 let invalid = gost::scalar_to_le_bytes(value, params.scalar_len);
                 let original = generator[coordinate..coordinate + params.scalar_len].to_vec();
                 generator[coordinate..coordinate + params.scalar_len].copy_from_slice(&invalid);
-                let error = KeyRejection::NotOnCurve(params.name);
+                let error = KeyRejection {
+                    algorithm,
+                    reason: KeyRejectionReason::NotOnCurve,
+                };
                 assert_eq!(validate_public_key(algorithm, &generator), Err(error));
                 assert_eq!(
                     error.into_parse_error().to_string(),
@@ -203,12 +208,18 @@ fn borrowed_key_boundaries_preserve_diagnostics_and_key_before_signature_order()
     }
     assert_eq!(
         validate_public_key(Algorithm::Ed25519, &[]),
-        Err(KeyRejection::Unsupported(Algorithm::Ed25519))
+        Err(KeyRejection {
+            algorithm: Algorithm::Ed25519,
+            reason: KeyRejectionReason::Unsupported
+        })
     );
     assert_eq!(
-        KeyRejection::Unsupported(Algorithm::Ed25519)
-            .into_parse_error()
-            .to_string(),
+        KeyRejection {
+            algorithm: Algorithm::Ed25519,
+            reason: KeyRejectionReason::Unsupported
+        }
+        .into_parse_error()
+        .to_string(),
         "algorithm Ed25519 is not a supported GOST parameter set"
     );
 }
