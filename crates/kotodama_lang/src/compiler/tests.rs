@@ -1059,7 +1059,8 @@ fn ordinary_control_relaxation_is_byte_identical() {
     push_word(&mut code, encoding::wide::encode_halt());
     let expected = code.clone();
     let (relaxed, offsets) =
-        relax_control_transfers_with_trampolines(Isa::C10, code, &[], 32).expect("relax near code");
+        relax_control_transfers_with_trampolines(Isa::C10, code, &[], vec![], 32)
+            .expect("relax near code");
     assert_eq!(relaxed, expected);
     assert!(offsets.islands.is_empty());
     assert_eq!(offsets.entry(8), 8);
@@ -1078,6 +1079,7 @@ fn trampoline_relaxation_rejects_duplicate_or_out_of_image_fixups() {
             Isa::C10,
             code.clone(),
             &[duplicate, duplicate],
+            vec![],
             32,
         )
         .expect_err("duplicate fixup sources must fail")
@@ -1092,6 +1094,7 @@ fn trampoline_relaxation_rejects_duplicate_or_out_of_image_fixups() {
                 target: 4,
                 kind: TransferKind::Jump,
             }],
+            vec![],
             32,
         )
         .expect_err("out-of-image target must fail")
@@ -1113,7 +1116,7 @@ fn deferred_far_jump_uses_sparse_direct_trampoline_chain() {
         kind: TransferKind::Jump,
     }];
     let (relaxed, offsets) =
-        relax_control_transfers_with_trampolines(Isa::C10, code, &deferred, 32)
+        relax_control_transfers_with_trampolines(Isa::C10, code, &deferred, vec![], 32)
             .expect("relax deferred jump");
     assert!(offsets.islands.len() >= 3);
     assert_eq!(
@@ -1160,7 +1163,7 @@ fn deferred_far_call_links_once_and_trampolines_without_relinking() {
         kind: TransferKind::Call,
     }];
     let (relaxed, offsets) =
-        relax_control_transfers_with_trampolines(Isa::C10, code, &deferred, 24)
+        relax_control_transfers_with_trampolines(Isa::C10, code, &deferred, vec![], 24)
             .expect("relax deferred call");
     let source = offsets.instruction(source);
     let source_word =
@@ -1206,6 +1209,17 @@ fn literal_and_call_heavy_minimal_program_has_no_stub_padding() {
         report.artifact_hash,
         crate::metadata::contract_code_hash(&bytes)
     );
+    let literals = parsed.literal_section.expect("Name literal section");
+    let descriptor = u64::from_le_bytes(
+        bytes[literals.entries_start..literals.entries_start + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let (_, relative) = crate::metadata::decode_literal_descriptor(descriptor).unwrap();
+    assert_eq!(literals.start + relative as usize, literals.data_start);
+    assert_eq!((parsed.code_offset - parsed.header_len) % 4, 0);
+    let padding = &bytes[literals.data_end..parsed.code_offset];
+    assert!(padding.len() < 4 && padding.iter().all(|&byte| byte == 0));
     let code = &bytes[parsed.code_offset..];
     let words = code
         .as_chunks::<4>()

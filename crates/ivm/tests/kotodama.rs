@@ -1355,7 +1355,7 @@ fn removed_in_memory_map_indexing_is_rejected() {
     assert!(error.contains("Map"), "unexpected error: {error}");
 }
 #[test]
-fn branch_lowering_uses_compact_conditional_and_one_relaxed_transfer() {
+fn branch_lowering_reaches_both_return_blocks_directly() {
     let src = include_str!("../fixtures/koto_v1/kotodama/058.ko");
     let (code, _manifest, report) = Compiler::new_c10()
         .compile_source_with_manifest_and_report(src)
@@ -1382,33 +1382,36 @@ fn branch_lowering_uses_compact_conditional_and_one_relaxed_transfer() {
             )
         })
         .expect("expected compact conditional branch");
-    let branch_word = words[branch_index];
-    let imm = instruction::wide::imm14(branch_word);
-    assert_eq!(
-        imm, 2,
-        "BNE should skip the one-word else transfer and land on the one-word then transfer"
-    );
-    let relaxed_else_transfer = words[branch_index + 1];
-    let then_block_index =
-        branch_index + usize::try_from(imm).expect("positive branch displacement");
-    assert!(
-        words.len() > then_block_index,
-        "BNE target should land directly in the then block"
-    );
-    assert!(
-        matches!(
-            instruction::wide::opcode(relaxed_else_transfer),
+    let target = branch_index
+        .checked_add_signed(instruction::wide::imm14(words[branch_index]) as isize)
+        .expect("branch lands inside its body");
+    assert!(target > branch_index + 1 && target < words.len());
+    for successor in [branch_index + 1, target] {
+        assert!(!matches!(
+            instruction::wide::opcode(words[successor]),
             instruction::wide::control::JAL | instruction::wide::control::JMP
-        ),
-        "fallthrough path must transfer to the non-adjacent block"
-    );
-    assert!(
-        !matches!(
-            instruction::wide::opcode(words[then_block_index]),
-            instruction::wide::control::JAL | instruction::wide::control::JMP
-        ),
-        "taken path must fall through into the adjacent block without a second jump"
-    );
+        ));
+    }
+
+    let interface = metadata.contract_interface.unwrap();
+    let schema = interface.entrypoints[0].argument_schema.as_ref().unwrap();
+    for (b, expected) in [(true, 1), (false, 2)] {
+        let input = iroha_primitives::json::Json::from(norito::json!({ "b": b }));
+        let payload = ivm_abi::arguments::encode_argument_record_from_json(schema, &input).unwrap();
+        let envelope =
+            ivm_abi::pointer_abi::encode_tlv(ivm::PointerType::NoritoBytes, &payload).unwrap();
+        let key = ivm_abi::arguments::ENTRYPOINT_ARGUMENT_RECORD_PUBLIC_INPUT_KEY
+            .parse()
+            .unwrap();
+        let host = ivm::host::DefaultHost::new().with_public_inputs([(key, envelope)].into());
+        let mut vm = ivm::IVM::new(u64::MAX);
+        vm.set_host(host);
+        vm.load_program(&code)
+            .expect("admit compact branch artifact");
+        common::select_kotodama_entrypoint(&mut vm, &code, "branch");
+        vm.run().expect("execute compact branch");
+        assert_eq!(common::decode_i64_return_word(&vm, 0), expected);
+    }
 }
 #[test]
 fn truncated_poseidon2_is_not_a_source_api() {

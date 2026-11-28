@@ -2647,7 +2647,7 @@
       "include_path": "compiler/fixtures/v1/c191.ko",
       "newline_count": 16,
       "ordinal": 204,
-      "owner_function": "structured_branches_use_two_words_and_fuse_signed_comparisons",
+      "owner_function": "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2660,7 +2660,7 @@
       "include_path": "compiler/fixtures/v1/c192.ko",
       "newline_count": 4,
       "ordinal": 205,
-      "owner_function": "valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words",
+      "owner_function": "many_diamonds_and_bounded_backedges_use_direct_conditionals",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -2673,7 +2673,7 @@
       "include_path": "compiler/fixtures/v1/c193.ko",
       "newline_count": 14,
       "ordinal": 206,
-      "owner_function": "valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words",
+      "owner_function": "many_diamonds_and_bounded_backedges_use_direct_conditionals",
       "owner_is_test": true,
       "owner_source": "crates/kotodama_lang/src/compiler.rs",
       "starts_with_lf": true
@@ -4109,7 +4109,7 @@
       "starts_with_lf": true
     }
   ],
-  "fixtures_sha256": "66270e9e267fddac2b1dabb202e3776567c0f2069c9257c2fbd1c881a049758e",
+  "fixtures_sha256": "9e52bf3992728bf042aaeeb245f5445c828e837e8c4ba3f04172ef8767c88a1e",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
@@ -4500,14 +4500,14 @@
         "whole_program_dce_removes_unused_private_code_and_extra_dispatch_wrappers",
         "whole_program_dce_preserves_lifecycle_trigger_helpers_and_cntr_targets",
         "split_spill_cluster_reloads_once_and_reuses_a_real_register",
-        "structured_branches_use_two_words_and_fuse_signed_comparisons",
+        "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
         "compact_branch_layout_splits_merge_heavy_and_backward_edges",
-        "valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words",
+        "many_diamonds_and_bounded_backedges_use_direct_conditionals",
         "compile_report_excludes_dead_and_unreachable_instructions",
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "561e99b05c85e1aba1c0a7f975b020282b1635eafd13c9ace834181220a15a81"
+      "test_names_sha256": "0e5d465f4692944a1b6666542bb5a8c9163e1687acf2a5fcf6338372bc33fea0"
     },
     {
       "external_fixtures": [],
@@ -4922,5 +4922,5 @@
       "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
     }
   ],
-  "test_inventory_sha256": "a6ae68dc3a37c1853ef9a424189a59f23a9726992caecf8be7b08d4dc6330d52"
+  "test_inventory_sha256": "26b2db363d9085f7efbd5b2780703cb4fe64e05b4214fe443af8140e840ec6b1"
 }

@@ -2,7 +2,7 @@
 
 use super::super::{
     ALLOC_POOL, Allocation, BasicBlock, CALLER_CLOBBERED_REGS, Function, Instr, Interval, Label,
-    Temp, Terminator, allocate, build_split_segments,
+    Temp, Terminator, allocate, build_split_segments, collect_allocation_inputs,
 };
 use super::{operands_staged_before_clobber, with_conservative_host_operands};
 use crate::{
@@ -167,7 +167,8 @@ fn staged_numeric_split_segments_reload_after_the_original_clobber() {
         start: 0,
         end: 4,
     }];
-    let mut segments = build_split_segments(&function, &intervals, &home);
+    let (_, clobbers) = collect_allocation_inputs(&function);
+    let mut segments = build_split_segments(&function, &intervals, &home, &clobbers);
     segments.sort_unstable_by_key(|segment| segment.start);
     assert_eq!(segments.len(), 2, "{segments:#?}");
     assert_eq!((segments[0].start, segments[0].end), (0, 2));

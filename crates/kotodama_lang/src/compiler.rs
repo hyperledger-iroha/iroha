@@ -26,6 +26,7 @@ mod local_structural_controls;
 #[cfg(test)]
 mod numeric_operands;
 mod numeric_zero;
+mod short_branches;
 #[cfg(test)]
 mod single_use_fixtures;
 #[cfg(test)]
@@ -1052,8 +1053,13 @@ struct TrampolineIsland {
 #[derive(Clone, Debug)]
 struct CodeOffsetMap {
     islands: Vec<TrampolineIsland>,
+    /// Original PCs of removed jump words, ordered by emission.
+    removed_jumps: Vec<usize>,
 }
 impl CodeOffsetMap {
+    fn compacted(&self, offset: usize) -> usize {
+        offset - 4 * self.removed_jumps.partition_point(|&at| at < offset)
+    }
     fn islands_before(&self, offset: usize) -> usize {
         self.islands
             .partition_point(|island| island.boundary < offset)
@@ -1065,14 +1071,14 @@ impl CodeOffsetMap {
     /// Map a control-flow entry boundary. Islands at the boundary execute
     /// their skip words before reaching the original instruction.
     fn entry(&self, offset: usize) -> usize {
-        offset.saturating_add(
+        self.compacted(offset).saturating_add(
             self.islands_before(offset)
                 .saturating_mul(TRAMPOLINE_ISLAND_BYTES),
         )
     }
     /// Map the original instruction at a boundary, after any inserted islands.
     fn instruction(&self, offset: usize) -> usize {
-        offset.saturating_add(
+        self.compacted(offset).saturating_add(
             self.islands_through(offset)
                 .saturating_mul(TRAMPOLINE_ISLAND_BYTES),
         )
@@ -1263,12 +1269,29 @@ fn relax_control_transfers_with_trampolines(
     isa: Isa,
     code: Vec<u8>,
     deferred: &[DeferredTransfer],
+    short_jumps: Vec<usize>,
     hop_bytes: usize,
 ) -> Result<(Vec<u8>, CodeOffsetMap), String> {
     if hop_bytes < 8 || !hop_bytes.is_multiple_of(4) {
         return Err("trampoline hop size must be a word-aligned value of at least 8".to_owned());
     }
     let relocations = scan_control_relocations(isa, &code, deferred)?;
+    if deferred.is_empty() {
+        // Every ordinary transfer already has its shortest legal encoding. With no islands
+        // and no removable words, both the instruction and entry maps are the identity.
+        if short_jumps.is_empty() {
+            return Ok((
+                code,
+                CodeOffsetMap {
+                    islands: Vec::new(),
+                    removed_jumps: short_jumps,
+                },
+            ));
+        }
+        return short_branches::compact(code, relocations, short_jumps);
+    }
+    // Adding islands can lengthen a branch. Keep the original branch + jump pairs on
+    // this path so the island planner can always route their long transfers.
     let mut routed = relocations
         .iter()
         .enumerate()
@@ -1294,7 +1317,10 @@ fn relax_control_transfers_with_trampolines(
             }
         }
         islands.sort_unstable();
-        let offset_map = CodeOffsetMap { islands };
+        let offset_map = CodeOffsetMap {
+            islands,
+            removed_jumps: Vec::new(),
+        };
         let mut newly_routed = Vec::new();
         for (index, relocation) in relocations.iter().enumerate() {
             if routed.contains(&index)
@@ -1359,21 +1385,7 @@ fn relax_control_transfers_with_trampolines(
         match relocation.kind {
             ControlRelocationKind::Conditional(word) => {
                 let target = offset_map.entry(relocation.target);
-                let byte_offset = transfer_offset(source, target, "conditional branch")?;
-                let word_offset = isa.fit_imm(byte_offset / 4).ok_or_else(|| match isa {
-                    Isa::C10 => format!(
-                        "conditional branch at {source} exceeds signed 14-bit word range after trampoline relaxation"
-                    ),
-                    Isa::Baseline => format!(
-                        "conditional branch at {source} exceeds signed 8-bit word range after trampoline relaxation"
-                    ),
-                })?;
-                let (lhs, rhs) = isa.branch_registers(word);
-                write_word(
-                    &mut relaxed,
-                    source,
-                    isa.encode_branch(instruction::wide::opcode(word), lhs, rhs, word_offset),
-                );
+                patch_conditional(isa, &mut relaxed, source, target, word, false)?;
             }
             ControlRelocationKind::Transfer(kind) => {
                 let target = island_positions[index]
@@ -1395,6 +1407,34 @@ fn relax_control_transfers_with_trampolines(
         }
     }
     Ok((relaxed, offset_map))
+}
+fn patch_conditional(
+    isa: Isa,
+    code: &mut [u8],
+    source: usize,
+    target: usize,
+    word: u32,
+    invert: bool,
+) -> Result<(), String> {
+    let byte_offset = transfer_offset(source, target, "conditional branch")?;
+    let word_offset = isa.fit_imm(byte_offset / 4).ok_or_else(|| {
+        let bits = match isa {
+            Isa::C10 => 14,
+            Isa::Baseline => 8,
+        };
+        format!(
+            "conditional branch at {source} exceeds signed {bits}-bit word range after relaxation"
+        )
+    })?;
+    let (lhs, rhs) = isa.branch_registers(word);
+    // The low opcode bit pairs BEQ/BNE, BLT/BGE and BLTU/BGEU.
+    let opcode = instruction::wide::opcode(word) ^ u8::from(invert);
+    write_word(
+        code,
+        source,
+        isa.encode_branch(opcode, lhs, rhs, word_offset),
+    );
+    Ok(())
 }
 fn patch_indexed_literal_load(
     isa: Isa,
@@ -2660,7 +2700,7 @@ mod test_mode_tests {
         super::local_structural_controls::split_spill(include_str!("compiler/fixtures/v1/c190.ko"));
     }
     #[test]
-    fn structured_branches_use_two_words_and_fuse_signed_comparisons() {
+    fn structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons() {
         let source = include_str!("compiler/fixtures/v1/c191.ko");
         let (artifact, _manifest, report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
@@ -2691,12 +2731,8 @@ mod test_mode_tests {
                 )
             })
             .unwrap_or_else(|| panic!("boolean branch; words={choose:08x?}"));
-        assert_eq!(
-            instruction::wide::imm14(choose[branch_index]),
-            2,
-            "the conditional must skip exactly one relaxed transfer"
-        );
-        assert!(matches!(
+        assert!(instruction::wide::imm14(choose[branch_index]) > 1);
+        assert!(!matches!(
             instruction::wide::opcode(choose[branch_index + 1]),
             instruction::wide::control::JAL | instruction::wide::control::JMP
         ));
@@ -2733,12 +2769,9 @@ mod test_mode_tests {
             "the compiler-owned bounded List loop must branch directly on its scalar transport comparison: {copied_length:08x?}"
         );
         for (index, word) in fused_branches {
-            assert_eq!(
-                instruction::wide::imm14(*word),
-                2,
-                "the fused conditional must skip exactly one relaxed transfer"
-            );
-            assert!(matches!(
+            let target = index.checked_add_signed(instruction::wide::imm14(*word) as isize);
+            assert!(target.is_some_and(|target| target < copied_length.len()));
+            assert!(!matches!(
                 copied_length
                     .get(index + 1)
                     .map(|word| instruction::wide::opcode(*word)),
@@ -2832,7 +2865,7 @@ mod test_mode_tests {
         );
     }
     #[test]
-    fn valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words() {
+    fn many_diamonds_and_bounded_backedges_use_direct_conditionals() {
         let mut source = String::from(include_str!("compiler/fixtures/v1/c192.ko"));
         for value in 1..=64 {
             source.push_str(&format!(
@@ -2872,17 +2905,19 @@ mod test_mode_tests {
                     continue;
                 }
                 conditional_count += 1;
-                assert_eq!(
-                    instruction::wide::imm14(*word),
-                    2,
-                    "{name} conditional must skip exactly one transfer: {words:08x?}"
+                let displacement = instruction::wide::imm14(*word);
+                let target = index.checked_add_signed(displacement as isize);
+                assert!(target.is_some_and(|target| target < words.len()), "{name}");
+                assert!(
+                    displacement != 2
+                        || !matches!(
+                            words
+                                .get(index + 1)
+                                .map(|next| instruction::wide::opcode(*next)),
+                            Some(instruction::wide::control::JAL | instruction::wide::control::JMP)
+                        ),
+                    "{name} still has a conditional skip over a jump"
                 );
-                assert!(matches!(
-                    words
-                        .get(index + 1)
-                        .map(|next| instruction::wide::opcode(*next)),
-                    Some(instruction::wide::control::JAL | instruction::wide::control::JMP)
-                ));
             }
             assert!(conditional_count > 0, "{name} must retain conditional CFGs");
         }
@@ -3955,10 +3990,6 @@ impl Compiler {
                 skipped_reasons,
             });
         }
-        // Data section builder and fixups.
-        // Norito blobs for AccountId/AssetDefinitionId placed in data section
-        let mut data_bytes: Vec<u8> = Vec::new();
-        let mut data_offsets: HashMap<DataKey, u64> = HashMap::new();
         // Literal table fixups: each becomes one indexed pointer or scalar load.
         // Code-generation callbacks share this explicit compilation-local
         // recorder; there is no thread-local or process-global registry.
@@ -3973,6 +4004,7 @@ impl Compiler {
         let mut uses_zk_global = false;
         let mut call_fixups: Vec<(usize, String, String)> = Vec::new();
         let mut deferred_transfers: Vec<DeferredTransfer> = Vec::new();
+        let mut short_jumps = Vec::new();
         // Each branch evaluates and stages its original descriptor/code first.
         // The terminal body belongs to the first emitting function's complete
         // byte range, and every other site reaches it with a normal relaxed jump.
@@ -8240,10 +8272,8 @@ impl Compiler {
                             (0x1, src_reg(cond, scratch1, &mut code)?, 0)
                         };
                         if next_label == Some(*then_bb) {
-                            // True falls through by skipping the one-word false
-                            // transfer. This is the common structured-CFG layout
-                            // and keeps the complete conditional transfer to two
-                            // words even when the false target needs JMP.
+                            // Stage the false edge as a jump. C10 shortens the pair once
+                            // the destination block has a known PC.
                             push_word(&mut code, isa.encode_branch_rv(funct3, rs1, rs2, 8)?);
                             let transfer_at = reserve_word(&mut code);
                             branch_fixups.push(BranchFixup::One {
@@ -8326,11 +8356,15 @@ impl Compiler {
                                 target_label, func.name
                             )
                         })?;
+                        let target_pc = func_base + target;
+                        if isa == Isa::C10 && short_branches::fits(transfer_at, target_pc) {
+                            short_jumps.push(transfer_at);
+                        }
                         patch_or_defer_transfer(
                             isa,
                             &mut code,
                             transfer_at,
-                            func_base + target,
+                            target_pc,
                             TransferKind::Jump,
                             &mut deferred_transfers,
                         )?;
@@ -8382,6 +8416,7 @@ impl Compiler {
             isa,
             code,
             &deferred_transfers,
+            short_jumps,
             TRAMPOLINE_HOP_BYTES,
         )?;
         code = relaxed_code;
@@ -8461,42 +8496,39 @@ impl Compiler {
             key_order.insert(k.clone());
         }
         // Extend with datarefs not already present
-        for (k, v) in &datarefs {
-            let dk = match k {
-                DRK::Account => DataKey(DataKind::Account, v.clone()),
-                DRK::AssetDef => DataKey(DataKind::AssetDef, v.clone()),
-                DRK::Name => DataKey(DataKind::Name, v.clone()),
-                DRK::Json => DataKey(DataKind::Json, v.clone()),
-                DRK::NftId => DataKey(DataKind::NftId, v.clone()),
-                DRK::AssetId => DataKey(DataKind::AssetId, v.clone()),
-                DRK::Domain => DataKey(DataKind::Domain, v.clone()),
-                DRK::Blob => DataKey(DataKind::Blob, v.clone()),
-                DRK::NoritoBytes => DataKey(DataKind::NoritoBytes, v.clone()),
-                DRK::DataSpaceId => DataKey(DataKind::DataSpaceId, v.clone()),
-                DRK::AxtDescriptor => DataKey(DataKind::AxtDescriptor, v.clone()),
-                DRK::AxtAnchoredSpendV1 => DataKey(DataKind::AxtAnchoredSpendV1, v.clone()),
-                DRK::ProofBlob => DataKey(DataKind::ProofBlob, v.clone()),
-                DRK::SoracloudRequest => DataKey(DataKind::SoracloudRequest, v.clone()),
-                DRK::SoracloudResponse => DataKey(DataKind::SoracloudResponse, v.clone()),
-                DRK::Int => DataKey(DataKind::Int, v.clone()),
-                DRK::Decimal => DataKey(DataKind::Decimal, v.clone()),
-                DRK::Quantity => DataKey(DataKind::Quantity, v.clone()),
+        for (k, v) in datarefs {
+            let kind = match k {
+                DRK::Account => DataKind::Account,
+                DRK::AssetDef => DataKind::AssetDef,
+                DRK::Name => DataKind::Name,
+                DRK::Json => DataKind::Json,
+                DRK::NftId => DataKind::NftId,
+                DRK::AssetId => DataKind::AssetId,
+                DRK::Domain => DataKind::Domain,
+                DRK::Blob => DataKind::Blob,
+                DRK::NoritoBytes => DataKind::NoritoBytes,
+                DRK::DataSpaceId => DataKind::DataSpaceId,
+                DRK::AxtDescriptor => DataKind::AxtDescriptor,
+                DRK::AxtAnchoredSpendV1 => DataKind::AxtAnchoredSpendV1,
+                DRK::ProofBlob => DataKind::ProofBlob,
+                DRK::SoracloudRequest => DataKind::SoracloudRequest,
+                DRK::SoracloudResponse => DataKind::SoracloudResponse,
+                DRK::Int => DataKind::Int,
+                DRK::Decimal => DataKind::Decimal,
+                DRK::Quantity => DataKind::Quantity,
             };
-            key_order.insert(dk);
+            key_order.insert(DataKey(kind, v));
         }
         validate_literal_count(key_order.len())?;
-        let mut get_or_insert_data = |key: &DataKey| -> Result<u64, String> {
-            if let Some(off) = data_offsets.get(key) {
-                return Ok(*off);
-            }
+        // key_order already interns each distinct literal. Append its wire bytes directly
+        // to the artifact and fill its one directory entry at the current relative offset.
+        let append_literal = |out: &mut Vec<u8>, key: &DataKey| -> Result<(), String> {
             if let DataKey(DataKind::I64, raw) = key {
                 let value = raw.parse::<i64>().map_err(|error| {
                     format!("invalid compiler-owned int literal `{raw}`: {error}")
                 })?;
-                let off = data_bytes.len() as u64;
-                data_bytes.extend_from_slice(&value.to_le_bytes());
-                data_offsets.insert(key.clone(), off);
-                return Ok(off);
+                out.extend_from_slice(&value.to_le_bytes());
+                return Ok(());
             }
             let numeric_kind = match key.0 {
                 DataKind::Int => Some(DRK::Int),
@@ -8518,12 +8550,10 @@ impl Compiler {
                     );
                     i18n::translate(self.lang, Message::SemanticError(&error))
                 })?;
-                let off = data_bytes.len() as u64;
-                data_bytes.extend_from_slice(&bytes);
-                data_offsets.insert(key.clone(), off);
-                return Ok(off);
+                out.extend_from_slice(&bytes);
+                return Ok(());
             }
-            let (type_id, mut payload) = match key {
+            let (type_id, payload) = match key {
                 DataKey(DataKind::I64, _) => unreachable!("int literals return above"),
                 DataKey(DataKind::Int | DataKind::Decimal | DataKind::Quantity, _) => {
                     unreachable!("numeric literals return above")
@@ -8796,27 +8826,19 @@ impl Compiler {
                     )
                 }
             };
-            // TLV envelope: type_id (be), version=1, len (be u32), payload, hash (32 bytes blake2b-32)
-            let mut v = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
-            v.extend_from_slice(&type_id.to_be_bytes());
-            v.push(1u8);
-            v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            v.append(&mut payload);
-            let h = IrohaHash::new(&v[2 + 1 + 4..]);
-            v.extend_from_slice(h.as_ref());
-            let bytes = v;
-            let off = data_bytes.len() as u64;
-            data_bytes.extend_from_slice(&bytes);
-            data_offsets.insert(key.clone(), off);
-            Ok(off)
+            out.extend_from_slice(&type_id.to_be_bytes());
+            out.push(1);
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(IrohaHash::new(&payload).as_ref());
+            Ok(())
         };
-        let entrypoint_start_offsets = func_start_offsets.clone();
         let entrypoint_descriptors = build_entrypoint_descriptors(
             &typed,
             &access_sets,
             &ir_prog.functions,
             &hint_reports,
-            &entrypoint_start_offsets,
+            &func_start_offsets,
         )?;
         if self.opts.mode == CompilerMode::Production
             && let Some(entrypoint) = entrypoint_descriptors.iter().find(|entrypoint| {
@@ -8840,6 +8862,8 @@ impl Compiler {
             &state_descriptors,
             include_hints,
         )?;
+        // Release the IR before assembling the interface and literal table.
+        drop(ir_prog);
         let message_entries = build_message_entries(&typed.message_entries);
         let mut feature_bits = if meta.mode & metadata::mode::ZK != 0 {
             CONTRACT_FEATURE_BIT_ZK
@@ -8855,11 +8879,11 @@ impl Compiler {
             compiler_fingerprint: COMPILER_FINGERPRINT.to_owned(),
             abi_hash: profile.abi_hash(),
             features_bitmap: feature_bits,
-            access_set_hints: access_set_hints.clone(),
+            access_set_hints,
             permissions: typed.permissions.clone(),
             events: typed.events.clone(),
-            kotoba: message_entries.clone(),
-            entrypoints: entrypoint_descriptors.clone(),
+            kotoba: message_entries,
+            entrypoints: entrypoint_descriptors,
             error_types: typed.error_types.clone(),
             enum_types: typed.enum_types.clone(),
             error_messages: typed.error_messages.clone(),
@@ -8873,73 +8897,57 @@ impl Compiler {
             // A Kotodama artifact leaves the logical vector length at the runtime default.
             Isa::Baseline => ivm_abi::baseline::encode_header(&meta, 0),
         };
-        let contract_section = match self.opts.mode {
-            CompilerMode::Production => contract_interface.encode_section(),
-            CompilerMode::Test => Vec::new(),
-        };
-        let need_literals = !key_order.is_empty();
-        // Literal table length and offsets
-        let lit_count = key_order.len() as u64;
-        let lit_size = lit_count * 8;
-        let lit_header_size: u64 = if need_literals { 16 } else { 0 };
-        let data_base_rel = lit_header_size + lit_size;
-        let mut lit_bytes: Vec<u8> = Vec::with_capacity(lit_size as usize);
-        for k in key_order.iter() {
-            let data_off = get_or_insert_data(k)?;
-            let relative_offset = data_base_rel
-                .checked_add(data_off)
-                .ok_or_else(|| "literal table offset overflow".to_owned())?;
-            let descriptor = encode_literal_descriptor(k.0.literal_kind(), relative_offset)
-                .ok_or_else(|| {
-                    format!(
-                        "literal table offset {relative_offset} exceeds the ABI-v1 56-bit domain"
-                    )
-                })?;
-            lit_bytes.extend_from_slice(&descriptor.to_le_bytes());
-        }
         // Sora Nexus contracts still have legitimate dynamic ledger operations
         // whose exact account/asset keys are only known from the call payload.
         // Keep emitting compiler-owned fallback hints for those paths and let
         // the scheduler's dynamic prepass/conservative fallback serialize them.
         // Patch each one-word load with the stable table index assigned above.
-        for (at, rd, key) in &fixups {
+        for (at, rd, key) in fixups {
             let index = key_order
-                .get_index_of(key)
+                .get_index_of(&key)
                 .expect("literal fixup key must have a stable table index");
             patch_indexed_literal_load(
                 isa,
                 &mut code,
-                *at,
-                *rd,
+                at,
+                rd,
                 u16::try_from(index).expect("literal count validated against u16 index range"),
                 key.0.literal_kind(),
             );
         }
         // Final layout assembly
         let mut out = meta_bytes;
-        out.extend_from_slice(&contract_section);
-        let mut post_pad: usize = 0;
-        if need_literals {
-            let total_prefix = contract_section.len()
-                + lit_header_size as usize
-                + lit_size as usize
-                + data_bytes.len();
-            let rem = total_prefix % 4;
-            if rem != 0 {
-                post_pad = 4 - rem;
-            }
+        let header_len = out.len();
+        if self.opts.mode == CompilerMode::Production {
+            out.extend_from_slice(&contract_interface.encode_section());
         }
-        if need_literals {
-            let data_len = data_bytes.len() as u32;
+        if !key_order.is_empty() {
+            let section_start = out.len();
             out.extend_from_slice(&LITERAL_SECTION_MAGIC);
-            out.extend_from_slice(&(lit_count as u32).to_le_bytes());
-            out.extend_from_slice(&(post_pad as u32).to_le_bytes());
-            out.extend_from_slice(&data_len.to_le_bytes());
-            out.extend_from_slice(&lit_bytes);
-            out.extend_from_slice(&data_bytes);
-            if post_pad != 0 {
-                out.resize(out.len() + post_pad, 0u8);
+            out.extend_from_slice(&(key_order.len() as u32).to_le_bytes());
+            // Reserve the padding length, data length and fixed-width directory.
+            let entries_start = section_start + 16;
+            let data_start = entries_start + 8 * key_order.len();
+            out.resize(data_start, 0);
+            for (index, key) in key_order.into_iter().enumerate() {
+                let relative = (out.len() - section_start) as u64;
+                let descriptor = encode_literal_descriptor(key.0.literal_kind(), relative)
+                    .ok_or_else(|| {
+                        format!("literal table offset {relative} exceeds the ABI-v1 56-bit domain")
+                    })?;
+                let at = entries_start + index * 8;
+                out[at..at + 8].copy_from_slice(&descriptor.to_le_bytes());
+                append_literal(&mut out, &key)?;
             }
+            let data_len = u32::try_from(out.len() - data_start)
+                .map_err(|_| "literal data exceeds the ABI-v1 32-bit section length")?;
+            // Alignment is relative to the end of the engine-specific header.
+            let prefix = out.len() - header_len;
+            let padding = (4 - prefix % 4) % 4;
+            out[section_start + 8..section_start + 12]
+                .copy_from_slice(&(padding as u32).to_le_bytes());
+            out[section_start + 12..entries_start].copy_from_slice(&data_len.to_le_bytes());
+            out.resize(out.len() + padding, 0);
         }
         let code_start = out.len();
         out.extend_from_slice(&code);

@@ -160,14 +160,32 @@ fn instruction_preserves_argument_registers(instruction: &Instr) -> bool {
             | Instr::MapSet { .. }
     )
 }
-#[derive(Debug)]
-struct ArgumentRegisterClobber {
-    position: usize,
-    operands_staged_before_clobber: bool,
-    uses: HashSet<Temp>,
-    /// Temps whose current values are needed after this instruction on a
-    /// control-flow path, including fields carried by virtual tuples.
-    live_across: HashSet<Temp>,
+/// Caller-saved register exclusions shared by the home and split allocation passes.
+#[derive(Debug, Default)]
+struct ArgumentRegisterClobbers {
+    /// Union of all live-across values (including virtual tuple members) and
+    /// operands that a clobber might overwrite before consuming them.
+    forbidden_homes: HashSet<Temp>,
+    /// Sorted instruction positions; a reload cannot span one of these.
+    positions: Vec<usize>,
+    /// At its final use a split may reach a clobber, provided the source was staged.
+    unstaged_uses: HashSet<(usize, Temp)>,
+}
+impl ArgumentRegisterClobbers {
+    /// Test the half-open range: the reload is consumed before any clobber at `end`.
+    fn crosses(&self, start: usize, end: usize) -> bool {
+        let next = self.positions.partition_point(|&position| position < start);
+        self.positions
+            .get(next)
+            .is_some_and(|&position| position < end)
+    }
+
+    fn allows_split(&self, candidate: SplitCandidate) -> bool {
+        !self.crosses(candidate.start, candidate.end)
+            && !self
+                .unstaged_uses
+                .contains(&(candidate.end, candidate.temp))
+    }
 }
 fn update_tuple_definitions(tuple_defs: &mut HashMap<Temp, Vec<Temp>>, instruction: &Instr) {
     match instruction {
@@ -197,6 +215,9 @@ fn update_tuple_definitions(tuple_defs: &mut HashMap<Temp, Vec<Temp>>, instructi
     }
 }
 fn extend_virtual_tuple_liveness(live: &mut HashSet<Temp>, tuple_defs: &HashMap<Temp, Vec<Temp>>) {
+    if tuple_defs.is_empty() {
+        return;
+    }
     let mut pending = live.iter().copied().collect::<Vec<_>>();
     while let Some(tuple) = pending.pop() {
         if let Some(items) = tuple_defs.get(&tuple) {
@@ -208,97 +229,56 @@ fn extend_virtual_tuple_liveness(live: &mut HashSet<Temp>, tuple_defs: &HashMap<
         }
     }
 }
-fn collect_argument_register_clobbers(function: &Function) -> Vec<ArgumentRegisterClobber> {
-    let mut label_to_idx = HashMap::with_capacity(function.blocks.len());
-    for (idx, block) in function.blocks.iter().enumerate() {
-        label_to_idx.insert(block.label, idx);
-    }
-    let mut tuple_defs = HashMap::new();
-    let mut block_uses = Vec::with_capacity(function.blocks.len());
-    let mut block_defs = Vec::with_capacity(function.blocks.len());
-    let mut block_succs = Vec::with_capacity(function.blocks.len());
-    for block in &function.blocks {
-        for instruction in &block.instrs {
-            update_tuple_definitions(&mut tuple_defs, instruction);
-        }
-        let (uses, defs) = block_uses_defs(block);
-        block_uses.push(uses);
-        block_defs.push(defs);
-        block_succs.push(block_successors(block, &label_to_idx));
-    }
-    let (_, live_out) = compute_liveness(&block_uses, &block_defs, &block_succs);
-    let mut clobbers = Vec::new();
-    let mut position = 0usize;
-    let mut block_starts = Vec::with_capacity(function.blocks.len());
-    for block in &function.blocks {
-        block_starts.push(position);
-        position = position.saturating_add(block.instrs.len().saturating_add(1));
-    }
-    for (block_idx, block) in function.blocks.iter().enumerate() {
-        let mut live = live_out[block_idx].clone();
+fn collect_argument_register_clobbers(
+    function: &Function,
+    block_ends: &[usize],
+    live_out: Vec<HashSet<Temp>>,
+    tuple_defs: &HashMap<Temp, Vec<Temp>>,
+) -> ArgumentRegisterClobbers {
+    let mut clobbers = ArgumentRegisterClobbers::default();
+    for ((block, &end), mut pending) in function.blocks.iter().zip(block_ends).zip(live_out).rev() {
+        let Some(first_clobber) = block
+            .instrs
+            .iter()
+            .position(|instr| !instruction_preserves_argument_registers(instr))
+        else {
+            continue;
+        };
+        let start = end - block.instrs.len();
         visit_terminator_uses(&block.terminator, |temp| {
-            live.insert(temp);
+            pending.insert(temp);
         });
-        for (instruction_idx, instruction) in block.instrs.iter().enumerate().rev() {
-            let position = block_starts[block_idx].saturating_add(instruction_idx);
-            let mut uses = HashSet::new();
-            visit_instr_uses(instruction, |temp| {
-                uses.insert(temp);
-            });
-            let mut defs = HashSet::new();
+        // After recording a live range at its first encountered clobber, its
+        // membership in the union is permanent. Drain it rather than snapshot
+        // the same range at every earlier clobber. New uses seed fresh ranges.
+        for (idx, instruction) in block.instrs.iter().enumerate().skip(first_clobber).rev() {
             visit_instr_defs(instruction, |temp| {
-                defs.insert(temp);
+                pending.remove(&temp);
             });
-            if !instruction_preserves_argument_registers(instruction) {
-                let mut live_across = live.difference(&defs).copied().collect();
-                extend_virtual_tuple_liveness(&mut live_across, &tuple_defs);
-                clobbers.push(ArgumentRegisterClobber {
-                    position,
-                    operands_staged_before_clobber: dead_operands::operands_staged_before_clobber(
-                        instruction,
-                    ),
-                    uses: uses.clone(),
-                    live_across,
-                });
+            let is_clobber = !instruction_preserves_argument_registers(instruction);
+            let position = start + idx;
+            if is_clobber {
+                clobbers.forbidden_homes.extend(pending.drain());
+                clobbers.positions.push(position);
             }
-            for temp in defs {
-                live.remove(&temp);
-            }
-            live.extend(uses);
+            let unstaged =
+                is_clobber && !dead_operands::operands_staged_before_clobber(instruction);
+            visit_instr_uses(instruction, |temp| {
+                pending.insert(temp);
+                if unstaged {
+                    clobbers.unstaged_uses.insert((position, temp));
+                }
+            });
         }
     }
-    clobbers.sort_unstable_by_key(|clobber| clobber.position);
+    clobbers.positions.reverse();
+    // Tuple reachability distributes over union. Only live-across values
+    // imply live fields; an unstaged operand alone excludes its own home.
+    extend_virtual_tuple_liveness(&mut clobbers.forbidden_homes, tuple_defs);
     clobbers
-}
-fn interval_can_use_argument_registers(
-    interval: Interval,
-    clobbers: &[ArgumentRegisterClobber],
-) -> bool {
-    clobbers.iter().all(|clobber| {
-        !clobber.live_across.contains(&interval.temp)
-            && (clobber.operands_staged_before_clobber || !clobber.uses.contains(&interval.temp))
-    })
-}
-fn reload_range_survives_clobber(
-    start: usize,
-    end: usize,
-    clobbers: &[ArgumentRegisterClobber],
-) -> bool {
+        .forbidden_homes
+        .extend(clobbers.unstaged_uses.iter().map(|&(_, temp)| temp));
     clobbers
-        .iter()
-        .any(|clobber| start <= clobber.position && clobber.position < end)
-}
-fn split_candidate_can_use_argument_registers(
-    candidate: SplitCandidate,
-    clobbers: &[ArgumentRegisterClobber],
-) -> bool {
-    !reload_range_survives_clobber(candidate.start, candidate.end, clobbers)
-        && clobbers.iter().all(|clobber| {
-            clobber.operands_staged_before_clobber
-                || !clobber.uses.contains(&candidate.temp)
-                || clobber.position < candidate.start
-                || candidate.end < clobber.position
-        })
 }
 /// Whether a direct function call can overwrite the return-address register.
 pub(crate) fn has_internal_calls(function: &Function) -> bool {
@@ -311,15 +291,15 @@ pub(crate) fn has_internal_calls(function: &Function) -> bool {
 }
 /// Allocate registers for a function using a single-pass linear scan.
 pub fn allocate(func: &Function) -> Allocation {
-    let intervals = collect_live_intervals(func);
-    allocate_intervals(func, &intervals)
+    let (intervals, clobbers) = collect_allocation_inputs(func);
+    allocate_intervals(func, &intervals, &clobbers)
 }
 /// Allocate canonical homes, then fill post-pressure register holes with
 /// read-only slices of frequently reused spills.
 pub(crate) fn allocate_with_splitting(func: &Function) -> AllocationPlan {
-    let intervals = collect_live_intervals(func);
-    let home = allocate_intervals(func, &intervals);
-    let split_segments = build_split_segments(func, &intervals, &home);
+    let (intervals, clobbers) = collect_allocation_inputs(func);
+    let home = allocate_intervals(func, &intervals, &clobbers);
+    let split_segments = build_split_segments(func, &intervals, &home, &clobbers);
     let mut segments: HashMap<Temp, Vec<SplitSegment>> = HashMap::new();
     let mut reloads: BTreeMap<usize, Vec<SplitReload>> = BTreeMap::new();
     for segment in split_segments {
@@ -351,7 +331,7 @@ pub(crate) fn allocate_with_splitting(func: &Function) -> AllocationPlan {
         reloads,
     }
 }
-fn collect_live_intervals(func: &Function) -> Vec<Interval> {
+fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegisterClobbers) {
     let mut intervals: HashMap<Temp, Interval> = HashMap::new();
     let mut tuple_defs: HashMap<Temp, Vec<Temp>> = HashMap::new();
     let mut position: usize = 0;
@@ -369,7 +349,7 @@ fn collect_live_intervals(func: &Function) -> Vec<Interval> {
         block_defs.push(defs);
         block_succs.push(block_successors(block, &label_to_idx));
     }
-    let (live_in, _live_out) = compute_liveness(&block_uses, &block_defs, &block_succs);
+    let (live_in, live_out) = compute_liveness(&block_uses, &block_defs, &block_succs);
     let mut block_end_pos: Vec<usize> = Vec::with_capacity(block_count);
     for block in &func.blocks {
         for instr in &block.instrs {
@@ -406,11 +386,12 @@ fn collect_live_intervals(func: &Function) -> Vec<Interval> {
         }
     }
     extend_tuple_intervals(&mut intervals, &tuple_defs);
-    let mut interval_list: Vec<Interval> = intervals.values().copied().collect();
+    let clobbers = collect_argument_register_clobbers(func, &block_end_pos, live_out, &tuple_defs);
+    let mut interval_list: Vec<Interval> = intervals.into_values().collect();
     let rematerialized = rematerialized::numeric_literal_homes(func);
     interval_list.retain(|interval| !rematerialized.contains(&interval.temp));
     interval_list.sort_by_key(|iv| (iv.start, iv.temp.0));
-    interval_list
+    (interval_list, clobbers)
 }
 fn register_allowed_for_interval(register: usize, can_use_argument_register: bool) -> bool {
     ALLOC_POOL.contains(&register)
@@ -435,19 +416,16 @@ fn take_preferred_free_register(
     }
     None
 }
-fn allocate_intervals(func: &Function, interval_list: &[Interval]) -> Allocation {
+fn allocate_intervals(
+    func: &Function,
+    interval_list: &[Interval],
+    clobbers: &ArgumentRegisterClobbers,
+) -> Allocation {
     let mut allocation = Allocation {
         regs: HashMap::new(),
         stack: HashMap::new(),
         frame_size: 0,
     };
-    let clobbers = collect_argument_register_clobbers(func);
-    let argument_register_temps = interval_list
-        .iter()
-        .copied()
-        .filter(|interval| interval_can_use_argument_registers(*interval, &clobbers))
-        .map(|interval| interval.temp)
-        .collect::<HashSet<_>>();
     let mut active: Vec<(usize, Temp, usize)> = Vec::new();
     let mut free_regs = ALLOC_POOL
         .iter()
@@ -457,7 +435,7 @@ fn allocate_intervals(func: &Function, interval_list: &[Interval]) -> Allocation
     let mut spilled = HashSet::new();
     for interval in interval_list.iter().copied() {
         expire_old_intervals(interval.start, &mut active, &mut free_regs);
-        let can_use_argument_register = argument_register_temps.contains(&interval.temp);
+        let can_use_argument_register = !clobbers.forbidden_homes.contains(&interval.temp);
         if let Some(reg) = take_preferred_free_register(&mut free_regs, can_use_argument_register) {
             allocation.regs.insert(interval.temp, reg);
             active.push((interval.end, interval.temp, reg));
@@ -678,7 +656,7 @@ fn push_split_clusters(
     candidates: &mut Vec<SplitCandidate>,
     temp: Temp,
     positions: &[usize],
-    clobbers: &[ArgumentRegisterClobber],
+    clobbers: &ArgumentRegisterClobbers,
 ) {
     let mut cluster_start = 0usize;
     while cluster_start < positions.len() {
@@ -686,11 +664,7 @@ fn push_split_clusters(
         while cluster_end < positions.len()
             && positions[cluster_end].saturating_sub(positions[cluster_end - 1])
                 <= MAX_SPLIT_USE_GAP
-            && !reload_range_survives_clobber(
-                positions[cluster_start],
-                positions[cluster_end],
-                clobbers,
-            )
+            && !clobbers.crosses(positions[cluster_start], positions[cluster_end])
         {
             cluster_end += 1;
         }
@@ -706,10 +680,13 @@ fn push_split_clusters(
         cluster_start = cluster_end;
     }
 }
-fn collect_split_candidates(func: &Function, home: &Allocation) -> Vec<SplitCandidate> {
+fn collect_split_candidates(
+    func: &Function,
+    home: &Allocation,
+    clobbers: &ArgumentRegisterClobbers,
+) -> Vec<SplitCandidate> {
     let mut candidates = Vec::new();
     let mut position = 0usize;
-    let clobbers = collect_argument_register_clobbers(func);
     // Literal-like values may be materialized directly by code generation, so
     // their nominal IR use count is not proof of repeated spill traffic. Leave
     // them to the rematerialization paths instead of scheduling speculative
@@ -788,7 +765,7 @@ fn collect_split_candidates(func: &Function, home: &Allocation) -> Vec<SplitCand
         let mut block_uses = uses.into_iter().collect::<Vec<_>>();
         block_uses.sort_unstable_by_key(|((temp, epoch), _)| (temp.0, *epoch));
         for ((temp, _), positions) in block_uses {
-            push_split_clusters(&mut candidates, temp, &positions, &clobbers);
+            push_split_clusters(&mut candidates, temp, &positions, clobbers);
         }
     }
     candidates
@@ -797,11 +774,11 @@ fn build_split_segments(
     func: &Function,
     intervals: &[Interval],
     home: &Allocation,
+    clobbers: &ArgumentRegisterClobbers,
 ) -> Vec<SplitSegment> {
     if home.stack.is_empty() {
         return Vec::new();
     }
-    let clobbers = collect_argument_register_clobbers(func);
     let home_registers = home.regs.values().copied().collect::<BTreeSet<_>>();
     // Reusing a preserved register that already has a home interval avoids
     // adding prologue/epilogue traffic merely to save reloads. Caller-saved
@@ -821,7 +798,7 @@ fn build_split_segments(
                 .push((interval.start, interval.end));
         }
     }
-    let mut candidates = collect_split_candidates(func, home);
+    let mut candidates = collect_split_candidates(func, home, clobbers);
     candidates.sort_unstable_by(|left, right| {
         right
             .use_count
@@ -836,8 +813,7 @@ fn build_split_segments(
     });
     let mut segments = Vec::new();
     for candidate in candidates {
-        let can_use_argument_register =
-            split_candidate_can_use_argument_registers(candidate, &clobbers);
+        let can_use_argument_register = clobbers.allows_split(candidate);
         let register_pool = CALLER_CLOBBERED_REGS
             .iter()
             .rev()
@@ -1927,6 +1903,88 @@ mod tests {
     use super::*;
     use crate::ir::{self, BasicBlock, Instr, Terminator};
     #[test]
+    fn clobber_summary_distinguishes_live_tuple_fields_from_unstaged_operands() {
+        let field = Temp(0);
+        let live_tuple = Temp(1);
+        let dead_field = Temp(2);
+        let unstaged_tuple = Temp(3);
+        let result = Temp(4);
+        let function = Function {
+            name: "clobber_summary".into(),
+            params: vec![],
+            blocks: vec![
+                BasicBlock {
+                    label: Label(0),
+                    instrs: vec![
+                        Instr::TuplePack {
+                            dest: unstaged_tuple,
+                            items: vec![dead_field],
+                        },
+                        Instr::DirectHelperSyscall {
+                            dest: result,
+                            syscall: 0,
+                            args: vec![unstaged_tuple, unstaged_tuple],
+                        },
+                        Instr::TuplePack {
+                            dest: live_tuple,
+                            items: vec![field],
+                        },
+                    ],
+                    terminator: Terminator::Jump(Label(1)),
+                },
+                BasicBlock {
+                    label: Label(1),
+                    instrs: vec![
+                        Instr::Call {
+                            dest: None,
+                            callee: "callee".into(),
+                            args: vec![result],
+                        },
+                        Instr::Call {
+                            dest: Some(result),
+                            callee: "callee".into(),
+                            args: vec![],
+                        },
+                    ],
+                    terminator: Terminator::Return2(live_tuple, result),
+                },
+            ],
+            entry: Label(0),
+            location: crate::ast::SourceLocation { line: 1, column: 1 },
+        };
+        let (_, clobbers) = collect_allocation_inputs(&function);
+        assert_eq!(clobbers.positions, [1, 4, 5]);
+        assert_eq!(
+            clobbers.unstaged_uses,
+            [(1, unstaged_tuple)].into_iter().collect()
+        );
+        assert_eq!(
+            clobbers.forbidden_homes,
+            [field, live_tuple, unstaged_tuple].into_iter().collect()
+        );
+        // Exhaustively check half-open spans and the inclusive final use, even
+        // for a candidate whose only uses occupy the same instruction.
+        for start in 0..=6 {
+            for end in start..=6 {
+                let crosses = [1, 4, 5].into_iter().any(|pc| start <= pc && pc < end);
+                assert_eq!(clobbers.crosses(start, end), crosses);
+                for temp in [result, unstaged_tuple] {
+                    let candidate = SplitCandidate {
+                        temp,
+                        start,
+                        end,
+                        use_count: 2,
+                    };
+                    assert_eq!(
+                        clobbers.allows_split(candidate),
+                        !(crosses || temp == unstaged_tuple && start <= 1 && 1 <= end)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn private_numeric_commitment_reports_each_pointer_operand_once() {
         let value = Temp(1);
         let blind = Temp(2);
@@ -2039,7 +2097,7 @@ mod tests {
             entry: Label(0),
             location: crate::ast::SourceLocation { line: 1, column: 1 },
         };
-        let intervals = collect_live_intervals(&function);
+        let (intervals, _) = collect_allocation_inputs(&function);
         let status_interval = intervals
             .iter()
             .find(|interval| interval.temp == status)
@@ -2448,7 +2506,7 @@ mod tests {
             location: crate::ast::SourceLocation { line: 1, column: 1 },
         };
         let call_position = 6;
-        let intervals = collect_live_intervals(&function);
+        let (intervals, _) = collect_allocation_inputs(&function);
         for temp in [branch_local, merged] {
             let interval = intervals
                 .iter()
@@ -2703,7 +2761,8 @@ mod tests {
             stack: [(value, 0)].into_iter().collect(),
             frame_size: 16,
         };
-        let mut candidates = collect_split_candidates(&function, &home);
+        let (_, clobbers) = collect_allocation_inputs(&function);
+        let mut candidates = collect_split_candidates(&function, &home, &clobbers);
         candidates.sort_unstable_by_key(|candidate| candidate.start);
         assert_eq!(
             candidates,
@@ -2778,7 +2837,8 @@ mod tests {
             start: 0,
             end: 4,
         }];
-        let mut segments = build_split_segments(&function, &intervals, &home);
+        let (_, clobbers) = collect_allocation_inputs(&function);
+        let mut segments = build_split_segments(&function, &intervals, &home, &clobbers);
         segments.sort_unstable_by_key(|segment| segment.start);
         assert_eq!(segments.len(), 2, "{segments:#?}");
         assert_eq!((segments[0].start, segments[0].end), (0, 2));
@@ -2842,8 +2902,9 @@ mod tests {
                 .collect(),
             frame_size: 16,
         };
+        let (_, clobbers) = collect_allocation_inputs(&function);
         assert!(
-            collect_split_candidates(&function, &home).is_empty(),
+            collect_split_candidates(&function, &home, &clobbers).is_empty(),
             "literal copies and metadata-only tuples must never trigger stack reloads"
         );
     }
