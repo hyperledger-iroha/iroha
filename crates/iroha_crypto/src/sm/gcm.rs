@@ -68,11 +68,11 @@ fn apply_keystream(
         use sm4::cipher::StreamCipherSeekCore;
         let (groups, tail) = buffer.as_chunks_mut::<64>();
         if !groups.is_empty()
-            && let Some(tail_offset) = super::sm_accel::xor_gcm_groups(key, nonce, groups)
+            && let Some(blocks) = super::sm_accel::xor_ctr32_groups(key, nonce, 2, groups)
         {
             // CtrCore starts at J0. The tag mask consumes its first block.
             let mut counter = counter;
-            counter.set_block_pos(tail_offset);
+            counter.set_block_pos(1 + blocks);
             counter.apply_keystream_partial(tail.into());
             return;
         }

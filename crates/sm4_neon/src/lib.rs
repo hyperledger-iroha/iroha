@@ -61,8 +61,8 @@ const SM4_SBOX: [u8; 256] = [
 ];
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    mod gcm;
-    pub use gcm::xor_gcm_groups;
+    mod ctr32;
+    pub use ctr32::xor_ctr32_groups;
 
     use super::{CK, SM4_SBOX};
     use core::arch::aarch64::*;
@@ -210,10 +210,10 @@ mod neon {
     }
 }
 #[cfg(target_arch = "aarch64")]
-pub use neon::{decrypt_block, encrypt_block, is_supported, xor_gcm_groups};
+pub use neon::{decrypt_block, encrypt_block, is_supported, xor_ctr32_groups};
 #[cfg(not(target_arch = "aarch64"))]
 /// Return `None` when ARM NEON is unavailable.
-pub fn xor_gcm_groups(_: &[u8; 16], _: &[u8; 12], _: &mut [[u8; 64]]) -> Option<u32> {
+pub fn xor_ctr32_groups(_: &[u8; 16], _: &[u8; 12], _: u32, _: &mut [[u8; 64]]) -> Option<u32> {
     None
 }
 #[cfg(not(target_arch = "aarch64"))]
@@ -262,32 +262,44 @@ mod tests {
         }
     }
     #[test]
-    fn gcm_groups_match_scalar_through_counter_byte_carry() {
+    fn ctr32_groups_match_scalar_at_carries_and_the_final_counter() {
         if !is_supported() {
             return;
         }
         let (key, seed) = render_case(0xc7);
-        let nonce: [u8; 12] = seed[..12].try_into().unwrap();
-        let mut groups: [[u8; 64]; 66] = core::array::from_fn(|i| {
+        let prefix: [u8; 12] = seed[..12].try_into().unwrap();
+        let input: [[u8; 64]; 66] = core::array::from_fn(|i| {
             core::array::from_fn(|j| (i as u8).wrapping_mul(37).wrapping_add(j as u8))
         });
-        let mut expected = groups;
-        for (index, block) in expected
-            .as_flattened_mut()
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let mut counter = [0; 16];
-            counter[..12].copy_from_slice(&nonce);
-            counter[12..].copy_from_slice(&(2 + index as u32).to_be_bytes());
-            for (byte, mask) in block.iter_mut().zip(sm4_scalar_encrypt(&key, &counter)) {
-                *byte ^= mask;
+        for first in [1, 2, 0xbac0_0001, u32::MAX - 263] {
+            let mut groups = input;
+            let mut expected = input;
+            for (index, block) in expected
+                .as_flattened_mut()
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let mut counter = [0; 16];
+                counter[..12].copy_from_slice(&prefix);
+                counter[12..].copy_from_slice(&(first + index as u32).to_be_bytes());
+                for (byte, mask) in block.iter_mut().zip(sm4_scalar_encrypt(&key, &counter)) {
+                    *byte ^= mask;
+                }
             }
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &prefix, first, &mut groups),
+                Some(264)
+            );
+            assert_eq!(groups, expected);
         }
-        assert_eq!(super::xor_gcm_groups(&key, &nonce, &mut groups), Some(265));
-        assert_eq!(groups, expected);
+        let mut groups = input;
+        assert_eq!(
+            super::xor_ctr32_groups(&key, &prefix, u32::MAX - 262, &mut groups),
+            None
+        );
+        assert_eq!(groups, input);
     }
     #[test]
     fn standard_single_block_vector() {

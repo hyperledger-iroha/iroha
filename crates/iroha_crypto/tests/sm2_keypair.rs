@@ -14,6 +14,16 @@ fn sm2_keypair_fixture_uses_checked_random_generation() {
     assert_eq!(keypair.public_key().algorithm(), Algorithm::Sm2);
 }
 #[test]
+fn sm2_derived_pairs_match_and_caller_supplied_pairs_reject_mismatch() {
+    let first = KeyPair::try_from_seed(vec![1; 32], Algorithm::Sm2).unwrap();
+    let second = KeyPair::try_from_seed(vec![2; 32], Algorithm::Sm2).unwrap();
+    let derived = KeyPair::from_private_key(first.private_key().clone()).unwrap();
+    assert_eq!(first.public_key(), derived.public_key());
+    assert!(KeyPair::new(first.public_key().clone(), first.private_key().clone()).is_ok());
+    assert!(KeyPair::new(first.public_key().clone(), second.private_key().clone()).is_err());
+}
+
+#[test]
 fn sm2_keypair_sign_and_verify() {
     let keypair = checked_sm2_keypair();
     let msg = b"iroha sm2 keypair smoke test";

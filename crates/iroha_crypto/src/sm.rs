@@ -111,7 +111,8 @@ fn distid_lock() -> &'static RwLock<String> {
 /// SM2 private key wrapper retaining the distinguishing ID (`distid`) used during signing.
 #[derive(Clone)]
 pub struct Sm2PrivateKey {
-    distid: String,
+    // None denotes the fixed standard identifier, independent of the configurable generation default.
+    custom_distid: Option<Box<str>>,
     secret: Secret<Zeroizing<[u8; 32]>>,
 }
 /// Wrapper around an SM2 verifying key (public key).
@@ -153,9 +154,6 @@ impl Sm2PublicKey {
         validate_distid(&distid)?;
         Self::write_default_distid(distid);
         Ok(())
-    }
-    pub(crate) fn from_verifying_key(key: VerifyingKey) -> Self {
-        Self(key)
     }
     /// Construct a public key from SEC1-encoded bytes.
     ///
@@ -263,14 +261,6 @@ impl Sm2PublicKey {
         )
     }
 
-    pub(crate) fn into_compact(self) -> Result<crate::PublicKey, ParseError> {
-        let encoded = self.0.to_sec1_point(false);
-        let payload = encode_sm2_public_key_payload(self.distid(), encoded.as_bytes())?;
-        Ok(crate::PublicKey(crate::PublicKeyCompact::new(
-            Algorithm::Sm2,
-            &payload,
-        )))
-    }
     /// Borrow the inner SM2 verifying key.
     pub fn as_inner(&self) -> &VerifyingKey {
         &self.0
@@ -325,10 +315,14 @@ impl Sm2PrivateKey {
         buf.copy_from_slice(secret);
         SecretKey::from_slice(buf.as_ref())
             .map_err(|_| ParseError::Invalid("invalid SM2 private key".into()))?;
-        Ok(Self {
-            distid,
-            secret: Secret::new(buf),
-        })
+        Ok(Self::from_validated_scalar(distid, buf))
+    }
+    fn from_validated_scalar(distid: String, secret: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            custom_distid: (distid != Sm2PublicKey::DEFAULT_DISTID)
+                .then(|| distid.into_boxed_str()),
+            secret: Secret::new(secret),
+        }
     }
     /// Parse an SM2 private key from a PKCS#8 PEM document.
     ///
@@ -362,8 +356,8 @@ impl Sm2PrivateKey {
                     "SM2 RNG returned all-zero seed material".to_owned(),
                 ));
             }
-            if let Ok(private) = Self::from_bytes(distid.clone(), secret.as_ref()) {
-                return Ok(private);
+            if SecretKey::from_slice(secret.as_ref()).is_ok() {
+                return Ok(Self::from_validated_scalar(distid, secret));
             }
         }
         Err(ParseError::Invalid(
@@ -396,10 +390,9 @@ impl Sm2PrivateKey {
             let mut digest = hasher.finalize();
             let mut candidate = Zeroizing::new([0u8; 32]);
             candidate.copy_from_slice(&digest[..32]);
-            let key = Self::from_bytes(distid.clone(), candidate.as_ref());
             digest.zeroize();
-            if let Ok(key) = key {
-                return Ok(key);
+            if SecretKey::from_slice(candidate.as_ref()).is_ok() {
+                return Ok(Self::from_validated_scalar(distid, candidate));
             }
             counter = counter
                 .checked_add(1)
@@ -419,7 +412,9 @@ impl Sm2PrivateKey {
     }
     /// Borrow the distinguishing identifier used for signing operations.
     pub fn distid(&self) -> &str {
-        &self.distid
+        self.custom_distid
+            .as_deref()
+            .unwrap_or(Sm2PublicKey::DEFAULT_DISTID)
     }
     /// Derive the SM2 public key corresponding to this private key.
     pub fn public_key(&self) -> Sm2PublicKey {
@@ -430,10 +425,23 @@ impl Sm2PrivateKey {
     ///
     /// # Errors
     /// Returns [`ParseError`] if the stored secret or distinguishing identifier
-    /// can no longer be rebuilt into an SM2 signing key.
+    /// can no longer be used to derive an SM2 public key.
     pub fn try_public_key(&self) -> Result<Sm2PublicKey, ParseError> {
-        Ok(Sm2PublicKey::from_verifying_key(
-            self.try_signing_key()?.verifying_key().clone(),
+        VerifyingKey::new(self.distid(), self.secret_key()?.public_key())
+            .map(Sm2PublicKey)
+            .map_err(|_| {
+                ParseError::Invalid("invalid SM2 private key or distinguishing identifier".into())
+            })
+    }
+    pub(crate) fn try_compact_public_key(&self) -> Result<crate::PublicKey, ParseError> {
+        let point = self.secret_key()?.public_key().to_sec1_point(false);
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        Ok(crate::PublicKey(
+            crate::PublicKeyCompact::from_payload_parts(
+                Algorithm::Sm2,
+                [&prefix, distid.as_bytes(), point.as_bytes()],
+            ),
         ))
     }
     /// Sign a message with this private key using SM2 DSA.
@@ -481,7 +489,7 @@ impl Sm2PrivateKey {
     }
     fn try_signing_key(&self) -> Result<SigningKey, ParseError> {
         let secret = self.secret_key()?;
-        SigningKey::new(&self.distid, &secret).map_err(|_| {
+        SigningKey::new(self.distid(), &secret).map_err(|_| {
             ParseError::Invalid("invalid SM2 private key or distinguishing identifier".into())
         })
     }
@@ -575,7 +583,7 @@ pub fn decode_sm2_private_key_payload(payload: &[u8]) -> Result<Sm2PrivateKey, P
 }
 impl PartialEq for Sm2PrivateKey {
     fn eq(&self, other: &Self) -> bool {
-        self.distid == other.distid
+        self.custom_distid == other.custom_distid
             && self.secret.expose_secret().as_ref() == other.secret.expose_secret().as_ref()
     }
 }
@@ -1076,15 +1084,16 @@ mod sm_accel {
         Unsupported,
     }
     #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
-    pub(super) fn xor_gcm_groups(
+    pub(super) fn xor_ctr32_groups(
         key: &[u8; 16],
-        nonce: &[u8; 12],
+        prefix: &[u8; 12],
+        first: u32,
         groups: &mut [[u8; 64]],
     ) -> Option<u32> {
         if !neon::is_enabled() {
             return None;
         }
-        sm4_neon::xor_gcm_groups(key, nonce, groups)
+        sm4_neon::xor_ctr32_groups(key, prefix, first, groups)
     }
     pub fn neon_enabled() -> bool {
         #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
@@ -1233,10 +1242,16 @@ mod sm_accel {
                 "runtime disable must bypass NEON acceleration"
             );
             let mut groups = [[0x5a; 64]; 1];
-            assert_eq!(super::xor_gcm_groups(&key, &[0; 12], &mut groups), None);
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &[0; 12], 2, &mut groups),
+                None
+            );
             assert_eq!(groups, [[0x5a; 64]]);
             drop(guard);
-            assert_eq!(super::xor_gcm_groups(&key, &[0; 12], &mut groups), Some(5));
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &[0; 12], 2, &mut groups),
+                Some(4)
+            );
             let resumed = super::neon::encrypt_block(&key, &block)
                 .expect("acceleration should resume after guard drop");
             assert_eq!(

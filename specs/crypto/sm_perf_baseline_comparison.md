@@ -118,6 +118,61 @@ allocations totaling 264 bytes. For two full-width integers needing no sign
 padding, the 70-byte result went from 68 to 33 ns and from three allocations
 to one. The public Criterion case is `sm2_signature_der`.
 
+### SM2 key generation and signing on Apple M3 Max
+
+The baseline is `ec2a8a5048`. The two macOS arm64 release binaries used rustc
+1.99.1, 16 codegen units, LTO off, and `iroha_crypto` with features `sm,rand`
+and defaults disabled. Each of 25 pairs ran the binaries in alternating order.
+The first row times the first seeded key pair in each fresh process. Warm
+rows time 48 calls per sample. Times are separate thread CPU medians and
+speedups are medians of the paired ratios. The same synthetic seeds and
+messages produced identical public-key and deterministic signature bytes.
+
+| Public API operation | Before | After | Paired speedup | Heap allocations per call, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| First seeded pair | 401 µs | 307 µs | 1.30× | 15 → 5 |
+| Warm seeded pair | 400 µs | 79.7 µs | 4.69× | 14 → 4 |
+| Derive compact public key | 185 µs | 77.4 µs | 2.38× | 4 → 1 |
+| Derive owned verifying key | 184 µs | 78.2 µs | 2.35× | 2 → 1 |
+| Deterministic sign, 48 bytes | 372 µs | 180 µs | 2.16× | 1 → 1 |
+
+For the standard 16-byte identifier, warm seeded generation requested 364
+heap bytes per call, down from 942. Compact derivation requested only the
+84 bytes retained by the public key, down from 199. The typed private key
+shrank from 56 to 48 inline bytes and shares the standard identifier. A
+custom identifier retains its exact UTF-8 bytes in an owned slice.
+
+The constant-time fixed-generator table adds 25,352 bytes of writable static
+data to the measured arm64 executable. The first fixed-base operation
+initializes it, accounting for the difference between the cold and warm
+operations. Iroha's verification-only path continues to use its public
+two-scalar multiplication. The Criterion group `sm2_key_derivation` covers
+seeded generation and compact derivation, and `sm2_vs_ed25519_sign/sm2_sign`
+covers signing.
+
+Fixed-base precomputation also appears in Huang, Zhong and Xiao's 2026
+SM2 hardware study. The software figures above measure RustCrypto's
+signed radix-16 table on this host.
+[Hardware study](https://doi.org/10.3390/electronics15173866),
+[RustCrypto SM2 feature](https://docs.rs/crate/sm2/0.14.0/features#precomputed-tables).
+
+### SM4-CCM counter groups on Apple M3 Max
+
+On AArch64 the SM4-CCM counter phase uses the four-lane NEON kernel shared
+with GCM. Each block keeps CCM's A1 origin and nonce bits, including the
+nonce bytes in the low word for 12- and 13-byte nonces. CBC-MAC consumes
+the original plaintext in order. The per-message header shrank from 48 to
+16 bytes on this target by retaining only B0, which also encodes the tag
+width and all information needed to derive A0.
+[NIST SP 800-38C](https://csrc.nist.gov/pubs/sp/800/38/c/upd1/final)
+
+Against `ec2a8a5048`, the median paired speedups for 1 KiB with a 12-byte
+nonce were 1.60× for both seal and open. At 64 KiB with an 8-byte nonce,
+both operations were 1.65× faster. The 32-byte case with a 13-byte nonce
+stayed within 1% of parity. The harness used 31 alternating thread-CPU-time
+pairs with rustc 1.99.1 at `opt-level=3`, a 16-byte tag and 16 bytes of AAD.
+The public Criterion group `sm4_ccm` covers 63 bytes through 64 KiB.
+
 ### SM Performance Snapshot (Apple Silicon)
 
 Benchmarks compare scalar, runtime auto-detection, and forced NEON runs (medians, µs).
