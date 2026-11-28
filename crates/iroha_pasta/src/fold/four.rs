@@ -26,8 +26,9 @@ fn weights<F: PastaField>(challenges: &[F; 4]) -> [F; 16] {
 fn schedule<C: PastaCurve>(weights: &[C::ScalarExt; 16]) -> Option<Vec<Vec<Addition>>> {
     let mut columns = Vec::new();
     for (j, weight) in weights[1..].iter().enumerate() {
-        let challenge = FoldChallenge::new::<C>(weight)?;
-        for (endomorphism, digits) in [(false, &challenge.d1), (true, &challenge.d2)] {
+        // The simultaneous kernel builds all eight rows for every base.
+        let (d1, d2) = signed_digits(&C::glv_decompose(weight)?, WIDTH);
+        for (endomorphism, digits) in [(false, &d1), (true, &d2)] {
             add_digits::<15>(&mut columns, j, endomorphism, digits, false);
         }
     }

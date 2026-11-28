@@ -7,7 +7,8 @@
 //! Fiat-Shamir value, so variable time is acceptable, and the same scalar
 //! multiplies every point:
 //!
-//! - the challenge is split once with GLV and recoded into width-5 wNAF;
+//! - the challenge is split once with GLV and recoded into width-5 wNAF, or
+//!   width 4 when the public wallet schedule saves at least 2% of modeled work;
 //! - points are processed in blocks of up to 2048 lanes that run the same
 //!   doubling/addition sequence in lockstep, so each step costs one shared
 //!   field inversion for the whole block (batch-affine arithmetic);
@@ -29,7 +30,7 @@ use group::CurveAffine;
 use rayon::prelude::*;
 
 use crate::curve::endo::wnaf_u128;
-use crate::curve::{PastaAffine, PastaCurve};
+use crate::curve::{GlvDecomposition, PastaAffine, PastaCurve};
 use crate::field::PastaField;
 
 mod fixed;
@@ -68,15 +69,49 @@ fn block_lanes(half: usize, threads: usize) -> usize {
         .max(SHARED_BLOCK_MIN)
         .min(whole)
 }
-/// wNAF window width of the challenge recoding.
+/// Default width of the wNAF recoding.
 const WIDTH: u32 = 5;
 /// Odd multiples `1, 3, ..., 15` held per lane.
 const TABLE: usize = 1 << (WIDTH - 2);
+const NARROW_WIDTH: u32 = 4;
+const NARROW_TABLE: usize = 1 << (NARROW_WIDTH - 2);
+
+/// Cost per lane of the actual lockstep schedule, including its full odd table.
+/// A batch reciprocal costs 3 multiplications per lane. With multiplication
+/// weighted at 10 and squaring at 9, a double costs 5M+2S, an add costs 5M+S
+/// and a fused double/add costs 9M+2S. Each endomorphism x row adds 1M.
+fn window_cost(d1: &[i8], d2: &[i8], rows: usize) -> usize {
+    let len = d1.len().max(d2.len());
+    // Both wallet components are nonzero. The initial column copies its first
+    // term; every later occupied column fuses its first term with the double.
+    let terms = d1.iter().chain(d2).filter(|&&d| d != 0).count();
+    let overlap = d1
+        .iter()
+        .zip(d2)
+        .filter(|(a, b)| **a != 0 && **b != 0)
+        .count();
+    let fused = terms - overlap - 1;
+    let doubles = len - fused; // len - 1 in the loop, plus the table double
+    let adds = overlap + rows; // rows - 1 table adds and the final low generator
+    68 * doubles + 59 * adds + 108 * fused + 10 * rows
+}
+
+fn signed_digits(d: &GlvDecomposition, width: u32) -> (Vec<i8>, Vec<i8>) {
+    let recode = |value, negative| {
+        let mut digits = wnaf_u128(value, width);
+        if negative {
+            digits.iter_mut().for_each(|digit| *digit = -*digit);
+        }
+        digits
+    };
+    (recode(d.k1, d.k1_neg), recode(d.k2, d.k2_neg))
+}
 
 /// A fold challenge recoded once for all blocks.
 #[derive(Clone, Debug)]
 pub struct FoldChallenge<F> {
     scalar: F,
+    narrow_table: bool,
     /// wNAF digits of the first GLV half, sign folded in, least significant first.
     d1: Vec<i8>,
     /// wNAF digits of the second GLV half (applied through the endomorphism).
@@ -89,17 +124,23 @@ impl<F: PastaField> FoldChallenge<F> {
     /// path).
     pub fn new<C: PastaCurve<ScalarExt = F>>(scalar: &F) -> Option<Self> {
         let d = C::glv_decompose(scalar)?;
-        let signed = |digits: Vec<i8>, neg: bool| -> Vec<i8> {
-            if neg {
-                digits.into_iter().map(|x| -x).collect()
-            } else {
-                digits
-            }
+        // A wallet half starts at 2 and consumes 63 signed binary steps.
+        // Only that public magnitude range is eligible for the smaller table.
+        let wallet_half = (1u128 << 63)..(1u128 << 65);
+        let narrow_table = if wallet_half.contains(&d.k1) && wallet_half.contains(&d.k2) {
+            // Each candidate schedule is dropped before allocating the next.
+            let cost =
+                |width, rows| window_cost(&wnaf_u128(d.k1, width), &wnaf_u128(d.k2, width), rows);
+            100 * cost(NARROW_WIDTH, NARROW_TABLE) <= 98 * cost(WIDTH, TABLE)
+        } else {
+            false
         };
+        let (d1, d2) = signed_digits(&d, if narrow_table { NARROW_WIDTH } else { WIDTH });
         Some(Self {
             scalar: *scalar,
-            d1: signed(wnaf_u128(d.k1, WIDTH), d.k1_neg),
-            d2: signed(wnaf_u128(d.k2, WIDTH), d.k2_neg),
+            narrow_table,
+            d1,
+            d2,
         })
     }
 
@@ -211,7 +252,7 @@ fn ba_double_add<F: PastaField>(
 
 /// Folds one block in lockstep: `lo[i] <- lo[i] + u * hi[i]`. Returns false
 /// (leaving `lo` untouched) on any exceptional case.
-fn fold_block<C: PastaCurve>(
+fn fold_block<C: PastaCurve, const ROWS: usize>(
     lo: &mut [C::AffineExt],
     hi: &[C::AffineExt],
     ch: &FoldChallenge<C::ScalarExt>,
@@ -228,9 +269,9 @@ fn fold_block<C: PastaCurve>(
         den: vec![C::Base::ZERO; m],
         prefix: vec![C::Base::ZERO; m],
     };
-    // Odd multiples P, 3P, ..., 15P of every hi lane.
-    let mut tx = vec![vec![C::Base::ZERO; m]; TABLE];
-    let mut ty = vec![vec![C::Base::ZERO; m]; TABLE];
+    // Odd multiples of every high generator, up to 7P or 15P.
+    let mut tx = vec![vec![C::Base::ZERO; m]; ROWS];
+    let mut ty = vec![vec![C::Base::ZERO; m]; ROWS];
     for (k, p) in hi.iter().enumerate() {
         tx[0][k] = p.x();
         ty[0][k] = p.y();
@@ -240,7 +281,7 @@ fn fold_block<C: PastaCurve>(
     if !ba_double(&mut dx, &mut dy, &mut s) {
         return false;
     }
-    for j in 1..TABLE {
+    for j in 1..ROWS {
         let (done_x, rest_x) = tx.split_at_mut(j);
         let (done_y, rest_y) = ty.split_at_mut(j);
         rest_x[0].copy_from_slice(&done_x[j - 1]);
@@ -432,7 +473,13 @@ fn fold_halves<C: PastaCurve>(
             if CancellationToken::checkpoint(cancellation).is_err() {
                 return;
             }
-            let done = challenge.is_some_and(|ch| fold_block::<C>(l, h, ch));
+            let done = challenge.is_some_and(|ch| {
+                if ch.narrow_table {
+                    fold_block::<C, NARROW_TABLE>(l, h, ch)
+                } else {
+                    fold_block::<C, TABLE>(l, h, ch)
+                }
+            });
             if !done {
                 fold_block_reference::<C>(l, h, u);
             }
@@ -440,6 +487,10 @@ fn fold_halves<C: PastaCurve>(
     CancellationToken::checkpoint(cancellation)?;
     Ok(half)
 }
+
+#[cfg(test)]
+#[path = "fold/window_tests.rs"]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {
