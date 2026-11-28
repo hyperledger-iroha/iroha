@@ -75,6 +75,52 @@ fn borrowed_identity_and_payload_retain_original_bytes_at_every_boundary() {
 }
 
 #[test]
+fn canonical_parser_accepts_only_valid_uncompressed_coordinates() {
+    let (_, payload) = envelope("id");
+    let start = payload.len() - 65;
+    for tag in 0..=u8::MAX {
+        let mut encoded = payload.clone();
+        encoded[start] = tag;
+        assert_eq!(
+            parse_public_payload(&encoded).is_ok(),
+            tag == 4,
+            "tag {tag}"
+        );
+    }
+    // Test the field modulus in either coordinate and the maximum 256-bit value.
+    // SEC1 decoding must reject values outside the canonical field.
+    let modulus =
+        hex_literal::hex!("FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF");
+    // x=0 has y²=B. Encoding that same residue as x=p is noncanonical
+    // even though a decoder that reduced x modulo p would find a valid point.
+    let mut zero_x = payload.clone();
+    zero_x[start + 1..start + 33].fill(0);
+    zero_x[start + 33..].copy_from_slice(&hex_literal::hex!(
+        "FD4511E81736A60F07E88A83D6CF5A167FAE6D1A9C9330E76E232E00F5CDC154"
+    ));
+    assert!(parse_public_payload(&zero_x).is_ok());
+    zero_x[start + 1..start + 33].copy_from_slice(&modulus);
+    assert_eq!(
+        parse_public_payload(&zero_x).unwrap_err(),
+        KeyRejection::InvalidPoint
+    );
+    for coordinate in [start + 1, start + 33] {
+        for outside in [modulus, [0xff; 32]] {
+            let mut encoded = payload.clone();
+            encoded[coordinate..coordinate + 32].copy_from_slice(&outside);
+            assert_eq!(
+                parse_public_payload(&encoded).unwrap_err(),
+                KeyRejection::InvalidPoint
+            );
+        }
+    }
+    assert_eq!(
+        core::mem::size_of::<BorrowedKey>(),
+        core::mem::size_of::<&[u8]>() + core::mem::size_of::<PublicKey>()
+    );
+}
+
+#[test]
 fn fixed_parser_preserves_exact_rejection_priority_and_diagnostics() {
     let (_, good) = envelope("id");
     let mut bad_utf8 = good.clone();

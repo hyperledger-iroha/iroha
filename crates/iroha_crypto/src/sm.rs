@@ -26,7 +26,7 @@ use sm2::{
     PublicKey as Sm2EcPublicKey, SecretKey,
     dsa::{Signature as Sm2RawSignature, SigningKey, VerifyingKey},
     elliptic_curve::sec1::ToSec1Point,
-    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey},
+    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use sm4::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as Sm4BlockKeyInit};
 use std::sync::{OnceLock, RwLock};
@@ -58,51 +58,6 @@ fn distid_len_prefix(distid: &str) -> Result<[u8; SM2_DISTID_LEN_BYTES], ParseEr
 }
 fn split_sm2_payload(payload: &[u8]) -> Result<(&str, &[u8]), ParseError> {
     verification::split_payload(payload).map_err(verification::KeyRejection::into_parse_error)
-}
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    const PEM_WRAP: usize = 64;
-    let encoded = base64_encode(der);
-    let mut pem = String::new();
-    pem.push_str("-----BEGIN ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    for start in (0..encoded.len()).step_by(PEM_WRAP) {
-        let end = start.saturating_add(PEM_WRAP).min(encoded.len());
-        pem.push_str(&encoded[start..end]);
-        pem.push('\n');
-    }
-    pem.push_str("-----END ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    pem
-}
-const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    let (chunks, rem) = data.as_chunks::<3>();
-    for chunk in chunks {
-        let n = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
-        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[(n & 0x3F) as usize] as char);
-    }
-    if !rem.is_empty() {
-        let mut n = u32::from(rem[0]) << 16;
-        if rem.len() == 2 {
-            n |= u32::from(rem[1]) << 8;
-        }
-        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if rem.len() == 2 {
-            out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        } else {
-            out.push('=');
-            out.push('=');
-        }
-    }
-    out
 }
 fn distid_lock() -> &'static RwLock<String> {
     static LOCK: OnceLock<RwLock<String>> = OnceLock::new();
@@ -163,6 +118,9 @@ impl Sm2PublicKey {
         let distid = distid.as_ref();
         let point = verification::parse_point(distid, bytes)
             .map_err(verification::KeyRejection::into_parse_error)?;
+        Self::from_point(distid, point)
+    }
+    fn from_point(distid: &str, point: Sm2EcPublicKey) -> Result<Self, ParseError> {
         VerifyingKey::new(distid, point)
             .map(Self)
             .map_err(|_| ParseError::Invalid("invalid SM2 public key".to_owned()))
@@ -190,24 +148,21 @@ impl Sm2PublicKey {
     /// Returns [`ParseError`] when the PEM cannot be decoded or contains an invalid SM2 key.
     pub fn from_public_key_pem(distid: impl AsRef<str>, pem: &str) -> Result<Self, ParseError> {
         use sm2::pkcs8::DecodePublicKey;
-        let encoded_point = Sm2EcPublicKey::from_public_key_pem(pem)
-            .map_err(|err| {
-                ParseError::Invalid(format!("failed to decode SM2 public key PEM: {err}"))
-            })?
-            .to_sec1_point(false);
-        Self::from_sec1_bytes(distid, encoded_point.as_bytes())
+        let point = Sm2EcPublicKey::from_public_key_pem(pem).map_err(|err| {
+            ParseError::Invalid(format!("failed to decode SM2 public key PEM: {err}"))
+        })?;
+        let distid = distid.as_ref();
+        validate_distid(distid)?;
+        Self::from_point(distid, point)
     }
     /// Export the public key as a `SubjectPublicKeyInfo` DER document.
     ///
     /// # Errors
     /// Returns [`ParseError`] when the key cannot be encoded.
     pub fn to_public_key_der(&self) -> Result<Vec<u8>, ParseError> {
-        let public = Sm2EcPublicKey::from_affine(*self.0.as_affine()).map_err(|_| {
-            ParseError::Invalid("failed to project SM2 public key into affine coordinates".into())
-        })?;
-        public
+        self.0
             .to_public_key_der()
-            .map(|doc| doc.as_bytes().to_vec())
+            .map(|doc| doc.into_vec())
             .map_err(|err| {
                 ParseError::Invalid(format!("failed to encode SM2 public key to DER: {err}"))
             })
@@ -217,8 +172,9 @@ impl Sm2PublicKey {
     /// # Errors
     /// Returns [`ParseError`] when the key cannot be encoded.
     pub fn to_public_key_pem(&self) -> Result<String, ParseError> {
-        self.to_public_key_der()
-            .map(|der| encode_pem("PUBLIC KEY", &der))
+        self.0.to_public_key_pem(LineEnding::LF).map_err(|err| {
+            ParseError::Invalid(format!("failed to encode SM2 public key to PEM: {err}"))
+        })
     }
     /// Fallibly format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
     /// embedding the distinguishing identifier alongside the SEC1 payload.
@@ -227,11 +183,12 @@ impl Sm2PublicKey {
     /// Returns [`ParseError`] when the public key payload cannot be encoded into
     /// the canonical SM2 multihash form.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
-        let sec1 = self.to_sec1_bytes(false);
-        let payload = encode_sm2_public_key_payload(self.distid(), &sec1)?;
-        Ok(crate::multihash::encode_public_key_prefixed(
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        let sec1 = self.0.to_sec1_point(false);
+        Ok(crate::multihash::encode_public_key_prefixed_parts(
             Algorithm::Sm2,
-            &payload,
+            [&prefix, distid.as_bytes(), sec1.as_bytes()],
         ))
     }
     /// Format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
@@ -279,8 +236,7 @@ impl Sm2PublicKey {
 }
 impl PartialEq for Sm2PublicKey {
     fn eq(&self, other: &Self) -> bool {
-        self.distid() == other.distid()
-            && self.0.to_sec1_point(false) == other.0.to_sec1_point(false)
+        self.distid() == other.distid() && self.0.as_affine() == other.0.as_affine()
     }
 }
 impl Eq for Sm2PublicKey {}
@@ -480,8 +436,14 @@ impl Sm2PrivateKey {
     /// # Errors
     /// Returns [`ParseError`] when encoding fails.
     pub fn to_pkcs8_pem(&self) -> Result<String, ParseError> {
-        self.to_pkcs8_der()
-            .map(|der| encode_pem("PRIVATE KEY", &der))
+        self.secret_key()?
+            .to_pkcs8_pem(LineEnding::LF)
+            .map(|mut pem| core::mem::take(&mut *pem))
+            .map_err(|err| {
+                ParseError::Invalid(format!(
+                    "failed to encode SM2 private key to PKCS#8 PEM: {err}"
+                ))
+            })
     }
     fn secret_key(&self) -> Result<SecretKey, ParseError> {
         SecretKey::from_slice(self.secret.expose_secret().as_ref())
@@ -554,19 +516,9 @@ pub fn encode_sm2_private_key_payload(distid: &str, secret: &[u8]) -> Result<Vec
 /// Returns [`ParseError`] when the payload is malformed, the key bytes are invalid,
 /// or the encoding is not canonical.
 pub fn decode_sm2_public_key_payload(payload: &[u8]) -> Result<Sm2PublicKey, ParseError> {
-    let (distid, rest) = split_sm2_payload(payload)?;
-    if rest.len() != SM2_PUBLIC_KEY_UNCOMPRESSED_LEN {
-        return Err(ParseError::Invalid(format!(
-            "SM2 public key payload must be {SM2_PUBLIC_KEY_UNCOMPRESSED_LEN} bytes"
-        )));
-    }
-    let key = Sm2PublicKey::from_sec1_bytes(distid, rest)?;
-    if key.0.to_sec1_point(false).as_bytes() != rest {
-        return Err(ParseError::Invalid(
-            "non-canonical SM2 public key encoding".into(),
-        ));
-    }
-    Ok(key)
+    let (distid, point) = verification::parse_public_payload(payload)
+        .map_err(verification::KeyRejection::into_parse_error)?;
+    Sm2PublicKey::from_point(distid, point)
 }
 /// Decode an SM2 private key payload that embeds the distinguishing identifier.
 ///
@@ -2634,22 +2586,33 @@ mod tests {
         assert_eq!(decoded.to_sec1_bytes(false), public.to_sec1_bytes(false));
     }
     #[test]
-    fn sm2_pem_wrapping_uses_ascii_base64_string_slices() {
-        let der = [0x42_u8; 49];
-        let pem = encode_pem("TEST OBJECT", &der);
-        let lines = pem.lines().collect::<Vec<_>>();
-        assert_eq!(lines.first().copied(), Some("-----BEGIN TEST OBJECT-----"));
-        assert_eq!(lines.last().copied(), Some("-----END TEST OBJECT-----"));
-        assert_eq!(
-            lines.get(1).map(|line| line.len()),
-            Some(64),
-            "first base64 PEM line must be wrapped at 64 characters"
-        );
-        assert_eq!(
-            lines.get(2).map(|line| line.len()),
-            Some(4),
-            "remaining base64 PEM line must preserve the tail"
-        );
+    fn sm2_pem_labels_wrapping_and_line_endings_match_der() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let private = Sm2PrivateKey::from_seed("export", b"SM2 PEM wrapping").unwrap();
+        let public = private.public_key();
+        for (label, pem, der) in [
+            (
+                "PUBLIC KEY",
+                public.to_public_key_pem().unwrap(),
+                public.to_public_key_der().unwrap(),
+            ),
+            (
+                "PRIVATE KEY",
+                private.to_pkcs8_pem().unwrap(),
+                private.to_pkcs8_der().unwrap(),
+            ),
+        ] {
+            let mut body = vec![0; der.len().div_ceil(3) * 4];
+            let written = STANDARD.encode_slice(&der, &mut body).unwrap();
+            assert_eq!(written, body.len());
+            let mut expected = format!("-----BEGIN {label}-----\n");
+            for line in body.chunks(64) {
+                expected.push_str(std::str::from_utf8(line).unwrap());
+                expected.push('\n');
+            }
+            expected.push_str(&format!("-----END {label}-----\n"));
+            assert_eq!(pem, expected);
+        }
     }
     #[test]
     fn sm2_compute_z_matches_annex_example() {

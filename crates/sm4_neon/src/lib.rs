@@ -4,7 +4,7 @@
 //! The functions exposed here are safe wrappers around unsafe NEON intrinsics.
 //! They return `None` when NEON is unavailable so upstream callers can fall
 //! back to the scalar RustCrypto implementation without panicking.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 const CK: [u32; 32] = [
     0x0007_0E15,
     0x1C23_2A31,
@@ -64,7 +64,7 @@ mod neon {
     mod ctr32;
     pub use ctr32::xor_ctr32_groups;
 
-    use super::{CK, SM4_SBOX};
+    use super::SM4_SBOX;
     use core::arch::aarch64::*;
     #[inline]
     pub fn is_supported() -> bool {
@@ -132,16 +132,13 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     fn sub_bytes(indices: uint8x16_t, tables: &[uint8x16x4_t; 4]) -> uint8x16_t {
-        // TBL yields zero for out-of-range indices. TBX retains the previous
-        // lane when the index lies outside its 64-byte quarter of the S-box.
-        let mut values = vqtbl4q_u8(tables[0], indices);
-        let step = vdupq_n_u8(64);
-        let mut offset = indices;
-        for &table in &tables[1..] {
-            offset = vsubq_u8(offset, step);
-            values = vqtbx4q_u8(values, table, offset);
-        }
-        values
+        // TBL returns zero outside a 64-byte table. Exactly one lookup contributes
+        // to each byte, so the four independent results combine with XOR.
+        let q0 = vqtbl4q_u8(tables[0], indices);
+        let q1 = vqtbl4q_u8(tables[1], vsubq_u8(indices, vdupq_n_u8(64)));
+        let q2 = vqtbl4q_u8(tables[2], veorq_u8(indices, vdupq_n_u8(128)));
+        let q3 = vqtbl4q_u8(tables[3], vaddq_u8(indices, vdupq_n_u8(64)));
+        veorq_u8(veorq_u8(q0, q1), veorq_u8(q2, q3))
     }
     #[inline]
     fn round_keys(key: &[u8; 16]) -> impl Iterator<Item = u32> {
@@ -153,9 +150,13 @@ mod neon {
         for (slot, fk) in k.iter_mut().zip(FK) {
             *slot ^= fk;
         }
-        CK.iter().map(move |&constant| {
+        // CK[i][j] = 7 * (4*i + j) mod 256. Each byte advances by 28.
+        let mut constant = 0x0007_0e15;
+        (0..32).map(move |_| {
             let temp = k[1] ^ k[2] ^ k[3] ^ constant;
             let round_key = k[0] ^ key_schedule_transform(temp);
+            // Removing bit 7 before the addition prevents carries between bytes.
+            constant = ((constant & 0x7f7f_7f7f) + 0x1c1c_1c1c) ^ (constant & 0x8080_8080);
             k = [k[1], k[2], k[3], round_key];
             round_key
         })
@@ -173,7 +174,8 @@ mod neon {
         let b3 = u32::from(SM4_SBOX[(value & 0xFF) as usize]);
         (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
     }
-    #[inline]
+    // Load one copy of the S-box for the forward, reverse and bulk kernels.
+    #[inline(never)]
     #[target_feature(enable = "neon")]
     fn sbox_tables() -> [uint8x16x4_t; 4] {
         let (quarters, _) = SM4_SBOX.as_chunks::<64>();
@@ -186,6 +188,14 @@ mod neon {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn generated_keys_match_the_literal_round_constants() {
+            for seed in 0..=u8::MAX {
+                let (key, _) = crate::tests::render_case(seed);
+                assert!(round_keys(&key).eq(crate::tests::scalar_round_keys(&key)));
+            }
+        }
 
         #[test]
         fn register_lookup_matches_all_sbox_entries() {
@@ -288,11 +298,15 @@ mod tests {
                     *byte ^= mask;
                 }
             }
-            assert_eq!(
-                super::xor_ctr32_groups(&key, &prefix, first, &mut groups),
-                Some(264)
-            );
-            assert_eq!(groups, expected);
+            for count in [0, 1, 2, 3, 65, 66] {
+                groups.copy_from_slice(&input);
+                assert_eq!(
+                    super::xor_ctr32_groups(&key, &prefix, first, &mut groups[..count]),
+                    Some(4 * count as u32)
+                );
+                assert_eq!(groups[..count], expected[..count]);
+                assert_eq!(groups[count..], input[count..]);
+            }
         }
         let mut groups = input;
         assert_eq!(
@@ -311,7 +325,7 @@ mod tests {
         assert_eq!(encrypt_block(&key, &key), Some(expected));
         assert_eq!(decrypt_block(&key, &expected), Some(key));
     }
-    fn render_case(seed: u8) -> ([u8; 16], [u8; 16]) {
+    pub(super) fn render_case(seed: u8) -> ([u8; 16], [u8; 16]) {
         let mut key = [0u8; 16];
         let mut block = [0u8; 16];
         for (idx, slot) in key.iter_mut().enumerate() {
@@ -335,7 +349,7 @@ mod tests {
         round_keys.reverse();
         scalar_apply_rounds(block, &round_keys)
     }
-    fn scalar_round_keys(key: &[u8; 16]) -> [u32; 32] {
+    pub(super) fn scalar_round_keys(key: &[u8; 16]) -> [u32; 32] {
         const FK: [u32; 4] = [0xA3B1_BAC6, 0x56AA_3350, 0x677D_9197, 0xB270_22DC];
         let mut k = [0u32; 4];
         for (slot, chunk) in k.iter_mut().zip(key.as_chunks::<4>().0) {

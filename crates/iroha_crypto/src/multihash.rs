@@ -68,35 +68,50 @@ fn push_hex_byte(byte: u8, alphabet: &[u8; 16], output: &mut String) {
 
 /// Encode a public key into an algorithm-prefixed multihash hex string, e.g. "ed25519:...".
 pub fn encode_public_key_prefixed(algorithm: Algorithm, payload: &[u8]) -> String {
-    encode_key_prefixed(
-        algorithm,
-        digest_function_public::encode(algorithm),
-        payload,
-    )
+    encode_public_key_prefixed_parts(algorithm, [payload])
+}
+pub(crate) fn encode_public_key_prefixed_parts<const N: usize>(
+    algorithm: Algorithm,
+    parts: [&[u8]; N],
+) -> String {
+    encode_key_prefixed(algorithm, digest_function_public::encode(algorithm), parts)
 }
 /// Encode a private key into an algorithm-prefixed multihash hex string, e.g. "ml-dsa:...".
 pub fn encode_private_key_prefixed(algorithm: Algorithm, payload: &[u8]) -> String {
     encode_key_prefixed(
         algorithm,
         digest_function_private::encode(algorithm),
-        payload,
+        [payload],
     )
 }
 
-fn encode_key_prefixed(
+fn encode_key_prefixed<const N: usize>(
     algorithm: Algorithm,
     digest_function: DigestFunction,
-    payload: &[u8],
+    parts: [&[u8]; N],
 ) -> String {
+    let payload_len = parts.iter().map(|part| part.len()).sum();
     let prefix = algorithm.as_static_str();
     let mut output =
-        String::with_capacity(prefix.len() + 1 + multihash_hex_len(digest_function, payload.len()));
+        String::with_capacity(prefix.len() + 1 + multihash_hex_len(digest_function, payload_len));
     output.push_str(prefix);
     output.push(':');
     push_lower_varint_hex(digest_function, &mut output);
-    push_lower_varint_hex(payload.len() as u64, &mut output);
-    push_hex_bytes(payload, b"0123456789ABCDEF", &mut output);
-    output
+    push_lower_varint_hex(payload_len as u64, &mut output);
+    // Fill pairs in the reserved allocation so each slice can be encoded in bulk.
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut bytes = output.into_bytes();
+    for part in parts {
+        let start = bytes.len();
+        bytes.resize(start + 2 * part.len(), 0);
+        for (pair, &byte) in bytes[start..].as_chunks_mut::<2>().0.iter_mut().zip(part) {
+            *pair = [
+                UPPER[usize::from(byte >> 4)],
+                UPPER[usize::from(byte & 0x0f)],
+            ];
+        }
+    }
+    String::from_utf8(bytes).expect("algorithm name and hexadecimal bytes are ASCII")
 }
 /// Decode a public key from either a bare multihash hex string or an
 /// algorithm-prefixed form like "ed25519:<multihash-hex>".
@@ -412,6 +427,22 @@ mod tests {
     use crate::hex_decode;
     #[cfg(feature = "sm")]
     use crate::sm::encode_sm2_public_key_payload;
+    #[test]
+    fn segmented_prefixed_hex_matches_contiguous_bytes_at_varint_boundaries() {
+        for len in [0, 1, 127, 128, 16_383, 16_384] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let (left, right) = payload.split_at(len / 2);
+            let algorithm = Algorithm::Sm2;
+            let prefixed = encode_public_key_prefixed_parts(algorithm, [left, &[], right]);
+            let bare = format_multihash_hex(digest_function_public::encode(algorithm), &payload);
+            assert_eq!(prefixed, format!("sm2:{bare}"));
+            assert_eq!(prefixed.capacity(), prefixed.len());
+            assert_eq!(
+                encode_private_key_prefixed(algorithm, &payload),
+                format!("sm2:{}", encode_private_key_string(algorithm, &payload))
+            );
+        }
+    }
     #[test]
     fn public_key_string_encoding_is_canonical() {
         let algorithm = Algorithm::Ed25519;

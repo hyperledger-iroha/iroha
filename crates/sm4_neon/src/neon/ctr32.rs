@@ -42,34 +42,38 @@ fn xor_groups(key: &[u8; 16], prefix: &[u8; 12], first: u32, groups: &mut [[u8; 
     let mut counters = vaddq_u32(vdupq_n_u32(first), unsafe {
         vld1q_u32([0, 1, 2, 3].as_ptr())
     });
-    let tables = sbox_tables();
-    let mut expanded = Zeroizing::new([0u32; 32]);
-    for (word, round_key) in expanded.iter_mut().zip(round_keys(key)) {
-        *word = round_key;
-    }
     let (pairs, tail) = groups.as_chunks_mut::<2>();
-    for [first, second] in pairs {
-        let mut left = [prefix[0], prefix[1], prefix[2], counters];
-        let mut right = [
-            prefix[0],
-            prefix[1],
-            prefix[2],
-            vaddq_u32(counters, vdupq_n_u32(4)),
-        ];
-        for &key in expanded.iter() {
-            let key = vdupq_n_u32(key);
-            left = round_words(left, key, &tables);
-            right = round_words(right, key, &tables);
+    if !pairs.is_empty() {
+        let tables = sbox_tables();
+        let mut expanded = Zeroizing::new([0u32; 32]);
+        for (word, round_key) in expanded.iter_mut().zip(round_keys(key)) {
+            *word = round_key;
         }
-        left.reverse();
-        right.reverse();
-        xor_transposed(first, left);
-        xor_transposed(second, right);
-        counters = vaddq_u32(counters, vdupq_n_u32(8));
+        for [first, second] in pairs {
+            let mut left = [prefix[0], prefix[1], prefix[2], counters];
+            let mut right = [
+                prefix[0],
+                prefix[1],
+                prefix[2],
+                vaddq_u32(counters, vdupq_n_u32(4)),
+            ];
+            for &key in expanded.iter() {
+                let key = vdupq_n_u32(key);
+                left = round_words(left, key, &tables);
+                right = round_words(right, key, &tables);
+            }
+            left.reverse();
+            right.reverse();
+            xor_transposed(first, left);
+            xor_transposed(second, right);
+            counters = vaddq_u32(counters, vdupq_n_u32(8));
+        }
     }
     if let [last] = tail {
+        // Generate the keys in step with this final group of four counters.
+        let tables = sbox_tables();
         let mut mask = [prefix[0], prefix[1], prefix[2], counters];
-        for &key in expanded.iter() {
+        for key in round_keys(key) {
             mask = round_words(mask, vdupq_n_u32(key), &tables);
         }
         mask.reverse();

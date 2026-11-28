@@ -87,6 +87,21 @@ pub fn parse_point(distid: &str, bytes: &[u8]) -> Result<PublicKey, KeyRejection
     PublicKey::from_sec1_bytes(bytes).map_err(|_| KeyRejection::InvalidPoint)
 }
 
+/// Decode the canonical compact point once for both borrowed and owned keys.
+pub(super) fn parse_public_payload(payload: &[u8]) -> Result<(&str, PublicKey), KeyRejection> {
+    let (distid, bytes) = split_payload(payload)?;
+    if bytes.len() != SM2_PUBLIC_KEY_UNCOMPRESSED_LEN {
+        return Err(KeyRejection::PublicKeyLength);
+    }
+    let point = parse_point(distid, bytes)?;
+    // The SEC1 decoder checks that each uncompressed coordinate is a
+    // canonical field element and that the point satisfies the curve equation.
+    if bytes[0] != 4 {
+        return Err(KeyRejection::NonCanonical);
+    }
+    Ok((distid, point))
+}
+
 pub fn identity_hash(distid: &str, point: &AffinePoint) -> Result<[u8; 32], KeyRejection> {
     let bits = identity_bits(distid)?;
     let encoded = point.to_sec1_point(false);
@@ -94,13 +109,17 @@ pub fn identity_hash(distid: &str, point: &AffinePoint) -> Result<[u8; 32], KeyR
         .as_bytes()
         .last_chunk::<64>()
         .ok_or(KeyRejection::InvalidPoint)?;
-    Ok(identity_hash_coordinates(distid, bits, coordinates))
+    Ok(identity_hash_coordinates(
+        distid.as_bytes(),
+        bits,
+        coordinates,
+    ))
 }
 
-fn identity_prefix(distid: &str, bits: u16) -> Sm3 {
+fn identity_prefix(distid: &[u8], bits: u16) -> Sm3 {
     let mut hash = Sm3::new();
     hash.update(bits.to_be_bytes());
-    hash.update(distid.as_bytes());
+    hash.update(distid);
     hash.update(SM2_EQUATION_A_BYTES);
     hash.update(SM2_EQUATION_B_BYTES);
     hash.update(SM2_GENERATOR_X_BYTES);
@@ -108,11 +127,11 @@ fn identity_prefix(distid: &str, bits: u16) -> Sm3 {
     hash
 }
 
-fn identity_hash_coordinates(distid: &str, bits: u16, coordinates: &[u8; 64]) -> [u8; 32] {
+fn identity_hash_coordinates(distid: &[u8], bits: u16, coordinates: &[u8; 64]) -> [u8; 32] {
     // The 146-byte prefix for this exact identifier includes two complete SM3
     // blocks. Only its public, key-independent state is shared across callers.
     static STANDARD_PREFIX: std::sync::OnceLock<Sm3> = std::sync::OnceLock::new();
-    let mut hash = if distid == SM2_DISTID_INITIAL {
+    let mut hash = if distid == SM2_DISTID_INITIAL.as_bytes() {
         STANDARD_PREFIX
             .get_or_init(|| identity_prefix(distid, bits))
             .clone()
@@ -123,30 +142,17 @@ fn identity_hash_coordinates(distid: &str, bits: u16, coordinates: &[u8; 64]) ->
     hash.finalize().into()
 }
 
-/// Parsed fixed point plus original borrowed canonical payload and identity.
+/// Parsed point and its canonical envelope. The fixed SEC1 suffix locates the identifier.
 #[derive(Clone, Copy)]
 pub struct BorrowedKey<'a> {
     payload: &'a [u8],
-    distid: &'a str,
     point: PublicKey,
 }
 
 impl<'a> BorrowedKey<'a> {
     pub(crate) fn parse(payload: &'a [u8]) -> Result<Self, KeyRejection> {
-        let (distid, bytes) = split_payload(payload)?;
-        if bytes.len() != SM2_PUBLIC_KEY_UNCOMPRESSED_LEN {
-            return Err(KeyRejection::PublicKeyLength);
-        }
-        let point = parse_point(distid, bytes)?;
-        let encoded = point.to_sec1_point(false);
-        if encoded.as_bytes() != bytes {
-            return Err(KeyRejection::NonCanonical);
-        }
-        Ok(Self {
-            payload,
-            distid,
-            point,
-        })
+        let (_, point) = parse_public_payload(payload)?;
+        Ok(Self { payload, point })
     }
 
     pub(crate) fn payload(&self) -> &'a [u8] {
@@ -154,14 +160,12 @@ impl<'a> BorrowedKey<'a> {
     }
 
     fn identity_hash(&self) -> [u8; 32] {
-        // parse validated ENTL and the canonical 65-byte uncompressed point
-        // at the end of this immutable envelope.
-        let coordinates = self
-            .payload
-            .last_chunk::<64>()
+        // The point occupies the final 65 bytes. Both the UTF-8 identifier and
+        // its bit length were checked on this immutable envelope during parse.
+        let (distid, [_, coordinates @ ..]) = self.payload[super::SM2_DISTID_LEN_BYTES..]
+            .split_last_chunk::<SM2_PUBLIC_KEY_UNCOMPRESSED_LEN>()
             .expect("validated SM2 point");
-        let bits = (self.distid.len() * 8) as u16;
-        identity_hash_coordinates(self.distid, bits, coordinates)
+        identity_hash_coordinates(distid, (distid.len() * 8) as u16, coordinates)
     }
 
     pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
