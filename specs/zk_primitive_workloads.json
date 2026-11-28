@@ -5664,6 +5664,8 @@
    "crates/iroha_crypto/src/signature/borrowed_payload/tests.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/signature/ed25519.rs": ["blake2b", "sha2-256", "sha2-512"],
    "crates/iroha_crypto/src/signature/ed25519/candidate_tests.rs": ["iroha-hash", "sha2-512"],
+   "crates/iroha_crypto/src/signature/ed25519/differential_tests.rs": ["sha2-512"],
+   "crates/iroha_crypto/src/signature/ed25519/strict_point.rs": ["sha2-512"],
    "crates/iroha_crypto/src/signature/encoding.rs": ["sha2-512"],
    "crates/iroha_crypto/src/signature/gost.rs": ["hmac", "streebog"],
    "crates/iroha_crypto/src/signature/gost/constant_time/verification.rs": ["streebog"],

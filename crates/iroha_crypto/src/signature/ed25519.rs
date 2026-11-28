@@ -3,7 +3,7 @@
 use crate::{Error, KeyGenOption, ParseError};
 use blake2::{Blake2b, digest::consts::U32};
 use core::convert::TryFrom;
-use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::edwards::EdwardsPoint;
 use ed25519_dalek::Signature;
 #[cfg(feature = "rand")]
 use rand::rngs::SysRng;
@@ -22,7 +22,16 @@ use std::{
     vec::Vec,
 };
 mod public_key;
+mod strict_point;
 pub(crate) use public_key::KeyRejection;
+/// Rejection from [`Ed25519Sha512::verify_uncached_with_strict_key`], in check order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UncachedRejection {
+    /// The key failed the strict key relation.
+    Key(KeyRejection),
+    /// The signature failed the strict signature relation.
+    Signature,
+}
 #[cfg(test)]
 #[path = "ed25519/candidate_tests.rs"]
 mod candidate_tests;
@@ -509,42 +518,87 @@ impl Ed25519Sha512 {
             }
             let s =
                 Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
-            validate_signature_r_for_strict_batch(signature)?;
-            pk.verify_strict(message, &s)
-                .map_err(|_| Error::BadSignature)?;
+            let r_point = strict_r_point(signature)?;
+            Self::verify_parsed_strict(message, &s, &r_point, pk)?;
             remember_verify_ok(pk, message, signature);
             return Ok(());
         }
         let s = Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
-        validate_signature_r_for_strict_batch(signature)?;
-        pk.verify_strict(message, &s)
-            .map_err(|_| Error::BadSignature)
+        let r_point = strict_r_point(signature)?;
+        Self::verify_parsed_strict(message, &s, &r_point, pk)
     }
 
     /// Verify one admission-bound signature without consulting or populating
     /// the thread-local success cache.
+    ///
+    /// Admission uses [`Self::verify_uncached_with_strict_key`]; this composed
+    /// relation remains the reference its verdicts are tested against.
+    #[cfg(test)]
     pub(crate) fn verify_uncached(
         message: &[u8],
         signature: &[u8],
         pk: &PublicKey,
     ) -> Result<(), Error> {
-        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+        let (parsed, r_point) = Self::parse_signature_with_r(signature)?;
+        Self::verify_parsed_strict(message, &parsed, &r_point, pk)
+    }
+    /// Parse a key with the strict key relation, then verify one admission-bound
+    /// signature without consulting or populating any cache.
+    ///
+    /// The verdict equals parsing the key with `parse_public_key_uncached_for_decode`
+    /// and then verifying with the complete strict `R` relation and
+    /// `verify_parsed_strict`. The strict key relation places `A` in the
+    /// prime-order subgroup, and `B` generates it, so `[s]B - [k]A` lies in that
+    /// subgroup: whenever the relation accepts, `R` equals that point and is
+    /// torsion-free. The explicit subgroup check of `R` therefore cannot change
+    /// this verdict and is not repeated here. Every other `R` check (encoding,
+    /// canonical form, small order), the canonical `s` check and the relation
+    /// itself are unchanged. Batch verification keeps the `R` subgroup check,
+    /// which its random linear combination needs.
+    pub(crate) fn verify_uncached_with_strict_key(
+        message: &[u8],
+        signature: &[u8],
+        key_payload: &[u8],
+    ) -> Result<(), UncachedRejection> {
+        let key = public_key::parse(key_payload).map_err(UncachedRejection::Key)?;
+        let parsed = Signature::try_from(signature).map_err(|_| UncachedRejection::Signature)?;
+        let r_bytes: &[u8; 32] = signature
+            .get(..32)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(UncachedRejection::Signature)?;
+        let r_point = strict_point::decompress_canonical_r_for_subgroup_key(r_bytes)
+            .ok_or(UncachedRejection::Signature)?;
+        Self::verify_parsed_strict(message, &parsed, &r_point, &key)
+            .map_err(|_| UncachedRejection::Signature)
+    }
+    /// Evaluate dalek's `verify_strict` relation for a signature whose `R`
+    /// already passed Iroha's strict canonical, prime-order `R` relation.
+    ///
+    /// The strict dalek relation is `R = [s]B - [H(R || A || M)]A` with a
+    /// canonical `s` and non-small-order `R` and `A`. Its std error adapter
+    /// boxes a diagnostic on rejection, so this evaluates the same public-input
+    /// relation with fixed owners and returns only `BadSignature`.
+    ///
+    /// `r_point` is the decompression of the canonical `R` bytes, and canonical
+    /// encodings are unique, so comparing the computed point with it projectively
+    /// is exactly dalek's comparison of the compressed computed point with `R`,
+    /// without its field inversion. `A` is the key's own decompressed point,
+    /// which is the point dalek and the former code decompressed from its bytes.
+    fn verify_parsed_strict(
+        message: &[u8],
+        parsed: &Signature,
+        r_point: &EdwardsPoint,
+        pk: &PublicKey,
+    ) -> Result<(), Error> {
+        use curve25519_dalek::scalar::Scalar;
         use sha2::Sha512;
 
-        let parsed = Self::parse_signature(signature)?;
         let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(*parsed.s_bytes()))
             .ok_or(Error::BadSignature)?;
-        let public = CompressedEdwardsY(pk.to_bytes())
-            .decompress()
-            .ok_or(Error::BadSignature)?;
+        let public = pk.to_edwards();
         if public.is_small_order() {
             return Err(Error::BadSignature);
         }
-        // The strict dalek relation is R = [s]B - [H(R || A || M)]A.
-        // Its std error adapter boxes a diagnostic on rejection. Evaluate the
-        // same public-input relation with fixed owners so admission can retain
-        // BadSignature without an uncharged allocation. parse_signature above
-        // also enforces Iroha's canonical, prime-order R requirement.
         let digest = Sha512::new()
             .chain_update(parsed.r_bytes())
             .chain_update(pk.as_bytes())
@@ -553,7 +607,7 @@ impl Ed25519Sha512 {
         let challenge = Scalar::from_bytes_mod_order_wide(&digest.into());
         let expected =
             EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-public, &scalar);
-        if expected.compress().as_bytes() == parsed.r_bytes() {
+        if expected == *r_point {
             Ok(())
         } else {
             Err(Error::BadSignature)
@@ -618,9 +672,13 @@ impl Ed25519Sha512 {
             let mut calls = calls.borrow_mut();
             *calls = (*calls).saturating_add(1);
         });
+        Self::parse_signature_with_r(signature).map(|(parsed, _)| parsed)
+    }
+    /// Parse a signature and return its strictly validated decompressed `R`.
+    fn parse_signature_with_r(signature: &[u8]) -> Result<(Signature, EdwardsPoint), Error> {
         let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
-        validate_signature_r_for_strict_batch(signature)?;
-        Ok(parsed)
+        let r_point = strict_r_point(signature)?;
+        Ok((parsed, r_point))
     }
     pub(crate) fn verify_batch_preparsed_signatures_uncached(
         messages: &[&[u8]],
@@ -678,21 +736,15 @@ impl Ed25519Sha512 {
         Self::verify_batch_preparsed_deterministic(messages, signatures, &parsed_public_keys)
     }
 }
-fn validate_signature_r_for_strict_batch(signature: &[u8]) -> Result<(), Error> {
-    let r_bytes: [u8; 32] = signature
+/// Decompress the signature `R` under Iroha's strict relation: canonical
+/// encoding, not of small order, and inside the prime-order subgroup.
+fn strict_r_point(signature: &[u8]) -> Result<EdwardsPoint, Error> {
+    let r_bytes: &[u8; 32] = signature
         .get(..32)
         .ok_or(Error::BadSignature)?
         .try_into()
         .map_err(|_| Error::BadSignature)?;
-    let r_compressed = CompressedEdwardsY(r_bytes);
-    let r_point = r_compressed.decompress().ok_or(Error::BadSignature)?;
-    if r_point.is_small_order()
-        || !r_point.is_torsion_free()
-        || r_point.compress().as_bytes() != &r_bytes
-    {
-        return Err(Error::BadSignature);
-    }
-    Ok(())
+    strict_point::decompress_strict_r(r_bytes).ok_or(Error::BadSignature)
 }
 #[cfg(test)]
 mod test {
@@ -703,7 +755,7 @@ mod test {
         PublicKey as CryptoPublicKey, secrecy::Secret, signature::ed25519,
     };
     use curve25519_dalek::{
-        edwards::EdwardsPoint,
+        edwards::{CompressedEdwardsY, EdwardsPoint},
         scalar::Scalar,
         traits::{Identity, IsIdentity},
     };
@@ -743,6 +795,133 @@ mod test {
                         Ed25519Sha512::verify_uncached(input, candidate, &public)
                     });
                     assert_eq!(observed.is_ok(), expected);
+                }
+            }
+        }
+    }
+    /// The strict relation previously spelled with dalek's constant-time torsion
+    /// ladder and a compress round trip for `R`, followed by dalek's `verify_strict`.
+    fn reference_strict_r(signature: &[u8]) -> bool {
+        let Some(r_bytes) = signature
+            .get(..32)
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            return false;
+        };
+        let Some(r_point) = CompressedEdwardsY(r_bytes).decompress() else {
+            return false;
+        };
+        !(r_point.is_small_order()
+            || !r_point.is_torsion_free()
+            || r_point.compress().as_bytes() != &r_bytes)
+    }
+    fn reference_strict_verify(message: &[u8], signature: &[u8], public: &PublicKey) -> bool {
+        let Ok(parsed) = Signature::try_from(signature) else {
+            return false;
+        };
+        reference_strict_r(signature) && public.verify_strict(message, &parsed).is_ok()
+    }
+    /// A key with a torsion component and a signature whose `R` carries torsion but
+    /// satisfies the plain verification equation, which only the strict `R` relation rejects.
+    fn torsion_key_and_equation_satisfying_signature() -> (PublicKey, Vec<u8>, [u8; 64]) {
+        use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+        let secret = Scalar::from(0x1234_5678_u64);
+        let public_point = ED25519_BASEPOINT_POINT * secret + EIGHT_TORSION[1];
+        let public = PublicKey::from(public_point);
+        for nonce in 1_u64..4096 {
+            if nonce % 8 == 0 {
+                continue;
+            }
+            let torsion = EIGHT_TORSION[usize::try_from(nonce % 8).expect("index fits")];
+            let r_point = ED25519_BASEPOINT_POINT * Scalar::from(nonce) + torsion;
+            let message = nonce.to_le_bytes().to_vec();
+            let challenge = Scalar::from_hash(
+                Sha512::new()
+                    .chain_update(r_point.compress().as_bytes())
+                    .chain_update(public.as_bytes())
+                    .chain_update(&message),
+            );
+            let s = Scalar::from(nonce) + challenge * secret;
+            // [s]B - [k]A = [nonce]B - [k]T must equal R, so the torsion parts must match.
+            if ED25519_BASEPOINT_POINT * s - public_point * challenge == r_point {
+                let mut signature = [0_u8; 64];
+                signature[..32].copy_from_slice(r_point.compress().as_bytes());
+                signature[32..].copy_from_slice(s.as_bytes());
+                return (public, message, signature);
+            }
+        }
+        panic!("no equation-satisfying torsion signature found");
+    }
+    #[test]
+    fn strict_verification_matches_reference_on_torsion_and_encoding_mutations() {
+        use curve25519_dalek::constants::EIGHT_TORSION;
+        let mut fixtures = Vec::new();
+        for seed in 1..=3_u8 {
+            let signer = PrivateKey::from_bytes(&[seed; 32]);
+            let message = vec![seed; 32];
+            let signature = signer.sign(&message).to_bytes();
+            fixtures.push((signer.verifying_key(), message, signature));
+        }
+        let (torsion_public, torsion_message, torsion_signature) =
+            torsion_key_and_equation_satisfying_signature();
+        assert!(
+            torsion_public
+                .verify_strict(&torsion_message, &Signature::from_bytes(&torsion_signature))
+                .is_ok(),
+            "dalek's strict relation alone accepts the torsion R"
+        );
+        fixtures.push((torsion_public, torsion_message, torsion_signature));
+        for (public, message, signature) in &fixtures {
+            let r_point = CompressedEdwardsY(signature[..32].try_into().expect("R bytes"))
+                .decompress()
+                .expect("fixture R decompresses");
+            let mut cases = vec![*signature];
+            let mut with_r = |r_bytes: [u8; 32]| {
+                let mut candidate = *signature;
+                candidate[..32].copy_from_slice(&r_bytes);
+                cases.push(candidate);
+                candidate[31] ^= 0x80;
+                cases.push(candidate);
+            };
+            for torsion in EIGHT_TORSION {
+                with_r((r_point + torsion).compress().to_bytes());
+                with_r(torsion.compress().to_bytes());
+            }
+            for low in 0xed..=0xff_u8 {
+                let mut noncanonical = [0xff; 32];
+                noncanonical[0] = low;
+                noncanonical[31] = 0x7f;
+                with_r(noncanonical);
+            }
+            let mut y_one = [0_u8; 32];
+            y_one[0] = 1;
+            with_r(y_one);
+            for index in (0..64).step_by(3) {
+                let mut candidate = *signature;
+                candidate[index] ^= 1 << (index % 8);
+                cases.push(candidate);
+            }
+            let mut high_s = *signature;
+            high_s[63] |= 0x10;
+            cases.push(high_s);
+            for candidate in &cases {
+                assert_eq!(
+                    Ed25519Sha512::parse_signature(candidate).is_ok(),
+                    reference_strict_r(candidate),
+                    "strict R parse differs for {candidate:02x?}"
+                );
+                for input in [message.as_slice(), b"another message".as_slice()] {
+                    let expected = reference_strict_verify(input, candidate, public);
+                    assert_eq!(
+                        Ed25519Sha512::verify_uncached(input, candidate, public).is_ok(),
+                        expected,
+                        "uncached verdict differs for {candidate:02x?}"
+                    );
+                    assert_eq!(
+                        Ed25519Sha512::verify(input, candidate, public).is_ok(),
+                        expected,
+                        "cached verdict differs for {candidate:02x?}"
+                    );
                 }
             }
         }

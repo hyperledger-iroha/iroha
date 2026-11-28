@@ -49,13 +49,15 @@ pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<PublicKey, KeyRejection> {
         .decompress()
         .ok_or(KeyRejection::Encoding)?;
     // ZIP-215 accepts encodings excluded by Iroha's canonical key relation.
-    if point.compress().as_bytes() != bytes {
+    // Exactly `point.compress() != bytes`, without the field inversion.
+    if !super::strict_point::is_canonical_encoding(bytes) {
         return Err(KeyRejection::NonCanonical);
     }
     if point.is_small_order() {
         return Err(KeyRejection::SmallOrder);
     }
-    if !point.is_torsion_free() {
+    // Exactly `!point.is_torsion_free()`; the key is public, so no ladder is needed.
+    if !super::strict_point::is_torsion_free_vartime(&point) {
         return Err(KeyRejection::Torsion);
     }
     Ok(PublicKey::from(point))
