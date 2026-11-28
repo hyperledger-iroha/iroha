@@ -1113,6 +1113,42 @@ bytes, next transcript challenge and next blinding scalar.
 | Pallas, cold | 1.625 / 1.348 | 4.297 / 3.980 |
 | Pallas, warm | 1.860 / 1.389 | 3.898 / 3.501 |
 
+**Ordinary generator folds and mounted wallet rows.** Signed `e8091736b6` (baseline) and `b6acd6f763`
+(candidate) ran the unmasked 968f bundle on an Apple M4 Max. Each fresh process installed two independent
+wallets, bootstrapped both, loaded 100, sent 10 out and back, and verified both previously unseen 10,231-byte
+Payments.
+
+On `406118e61f`, the seven proofs, five predecessor traces and two incoming traces rebuilt 28 curve-specific
+constant-row commitment vectors. Eight six-worker sweeps of that work averaged 0.685 s elapsed and 0.800 s
+CPU. All ten curve/kind vectors matched both independent mounts. The new prover reuses the mounted constants
+and decodes each instance’s wallet rows. An exploratory test of three GLV window widths and trimmed tables
+saved 3.00–4.21% CPU in four signed second-round Vesta cases. The shipped ordinary fold keeps width 5 unless
+both public GLV magnitudes lie in [2⁶³, 2⁶⁵) and a full width-4 table saves at least 2% of modeled field work.
+
+Each comparison retained four pairs in AB, BA, BA, AB order. Sequential arms used six workers. Simultaneous
+arms overlapped with three workers each. Times are baseline / candidate in seconds. Positive savings indicate
+a faster candidate.
+
+| Full wallet | Mean elapsed | Elapsed saved (wins) | Mean process CPU | CPU saved (wins) |
+|---|---:|---:|---:|---:|
+| Sequential | 117.2088 / 109.2345 | +6.80% (4/4) | 250.6614 / 232.4106 | +7.28% (4/4) |
+| Simultaneous | 146.7732 / 139.0557 | +5.26% (4/4) | 256.3309 / 240.2686 | +6.27% (4/4) |
+
+| Pair | Sequential elapsed | Sequential CPU | Simultaneous elapsed | Simultaneous CPU |
+|---:|---:|---:|---:|---:|
+| 1 | 118.422 / 114.379 | 245.560 / 220.547 | 142.868 / 139.056 | 247.956 / 233.300 |
+| 2 | 122.397 / 110.595 | 250.902 / 234.002 | 145.289 / 137.077 | 255.826 / 239.892 |
+| 3 | 111.351 / 106.210 | 248.953 / 237.276 | 145.641 / 137.388 | 259.263 / 244.013 |
+| 4 | 116.665 / 105.754 | 257.231 / 237.817 | 153.295 / 142.702 | 262.278 / 243.869 |
+
+Sequential execution saved 7.97 s end to end, including 3.99 s between the first Send and the final Receive.
+Simultaneous execution saved 7.72 s end to end, including 4.79 s during that exchange. These wallet savings
+cover all changes between the two signed revisions.
+
+204 Pasta tests, 382 wallet tests and four signed-original checks passed. The compiler fixture preserved its
+encoded contract bytes and passed 2 JavaScript and 16 Rust admission tests. Release executable SHA-256
+prefixes were `5b6df2901d72532e` and `33ed425cd888b39a`.
+
 Run the benchmark from this experiment with `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` set to the signed bundle directory.
 
 ```sh
