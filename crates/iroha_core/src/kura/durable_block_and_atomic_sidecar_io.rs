@@ -210,6 +210,20 @@ impl Kura {
         let start_height = height.saturating_sub(1);
         self.ensure_no_retired_rollback_intents()?;
         let mut block_store = self.block_store.lock();
+        // Summaries derived from earlier heights stay reusable across this write only when
+        // the journals still hold the image recorded at the last observation or tail append
+        // (no foreign change slipped in) and the write only extends the store. Any other
+        // outcome, including every early return below, leaves no recorded image, so the
+        // next observation advances the summary-source epoch.
+        let recorded_summary_image = block_store.take_summary_source_image();
+        let summary_source_before = recorded_summary_image.and_then(|recorded| {
+            let journals = self
+                .native_frame_journal_binding_inner(&mut block_store)
+                .ok()?;
+            (Self::summary_source_image(&journals) == Some(recorded)
+                && block_store.is_pure_tail_append(start_height, &journals))
+            .then_some(journals)
+        });
         let block_store_before = match Self::block_store_tracked_bytes(&mut block_store) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -278,6 +292,25 @@ impl Kura {
                 height, "canonical inline rewrite is durable but stale DA-sidecar cleanup failed"
             );
             self.record_writer_fault("stale DA-sidecar cleanup", &error);
+        }
+        // Re-arm only when the journals grew by exactly this block: a write that was not
+        // this append (even one racing it through another descriptor) changes some length
+        // or object and leaves no image, so the next observation starts a new epoch.
+        if let Some(before) = summary_source_before {
+            let appended_image = self
+                .native_frame_journal_binding_inner(&mut block_store)
+                .ok()
+                .filter(|after| {
+                    Self::summary_source_extends_exactly(
+                        &before,
+                        after,
+                        &rewritten_index,
+                        start_height,
+                    )
+                })
+                .as_ref()
+                .and_then(Self::summary_source_image);
+            block_store.rearm_summary_source(appended_image);
         }
         if let Some(block_store_before) = block_store_before {
             match Self::block_store_tracked_bytes(&mut block_store) {

@@ -614,7 +614,11 @@ accept shared `filter`, `select`, `limit` and `cursor`. Collections are
 `accounts`, `domains`, `asset-definitions`, `assets`, `nfts`, `rwas`, `blocks`,
 `transactions`, `transactions/latest`, `instructions` and `instructions/latest`.
 All return `Page` with `items` and `next_cursor`; there is no nested pagination
-object or sampling timestamp. The default limit is 25 and maximum 100.
+object or sampling timestamp. The default limit is 25 and the maximum is 100,
+except `blocks`: its rows are fixed-size block summaries, so one blocks page may
+hold up to 1,000 rows. A full 1,000-row blocks page outgrows the smallest
+routed-read owner; adaptive admission serves it with the next owner in the
+configured ladder, which the default query working set includes.
 `sort`, `aggregate` and `include_total` are rejected because these feeds retain
 bounded scans in their existing canonical index or newest-history order.
 
@@ -654,9 +658,19 @@ error instead of an empty advancing page.
 
 The blocks feed retains at most 16,384 fixed-size summaries across all readers.
 Entries bind the exact allowed data space set and read-all permission, committed
-height/hash, and the original inline journal metadata image. An append or source
-change invalidates reuse; unavailable or evicted sidecars always use the canonical
-reader. Warm summaries skip body decoding without bypassing journal identity,
+height/hash, and a canonical source token: the slot's start and length, the
+journals' object identities, and the open store's summary-source nonce and epoch.
+Kura records the journal image (object identity, length and modification and
+change times of each journal) after each of its own tail appends, and re-arms it
+only when the journals grew by exactly the appended block, so committing newer
+blocks keeps every earlier summary reusable. Any of Kura's own non-append writes
+(in-place rewrites, truncation, eviction or recovery), a replaced journal, a
+reopened store, or a foreign write that changes a journal's metadata changes the
+epoch or nonce and invalidates reuse; unavailable or evicted sidecars always use
+the canonical reader. Metadata cannot reveal a same-length foreign overwrite that
+lands inside one append's critical section or within one timestamp tick; such a
+change leaves previously authenticated summaries in place, and summaries are only
+ever built from authenticated bodies. Warm summaries skip body decoding without bypassing journal identity,
 poison or recovery checks. This cache changes neither the wire DTO nor visibility.
 
 | Feed | Filterable/projectable DTO fields |

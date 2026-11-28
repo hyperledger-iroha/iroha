@@ -112,10 +112,17 @@ fn account_filter_error(error: Error) -> Error {
     }
 }
 
-fn limits() -> Limits {
+/// Page bounds of one Explorer collection. Block summaries are fixed-size rows,
+/// so the block feed admits the larger page its native history walk serves.
+fn limits(spec: &CollectionSpec) -> Limits {
+    let max_limit = if spec.id == BLOCKS.id {
+        explorer::ExplorerHistoryCollection::Blocks.max_limit()
+    } else {
+        explorer::EXPLORER_CURSOR_MAX_LIMIT
+    };
     Limits::from_page_limits(
         u64::from(explorer::EXPLORER_CURSOR_DEFAULT_LIMIT),
-        u64::from(explorer::EXPLORER_CURSOR_MAX_LIMIT),
+        u64::from(max_limit),
     )
 }
 
@@ -578,7 +585,7 @@ async fn execute(
             .map_err(account_filter_error)?;
         }
     }
-    let mut query_limits = limits();
+    let mut query_limits = limits(spec);
     query_limits.bytes = collections::memory::BytePolicy::for_admitted_read(
         current_routed_read_memory_envelope(app)
             .map_err(|_| collections::memory::capacity("working set"))?,
@@ -807,7 +814,7 @@ mod tests {
         query: ListQuery,
         visibility: [u8; 32],
     ) -> Result<ScanQuery, Error> {
-        ScanQuery::new(spec, query, visibility, limits())
+        ScanQuery::new(spec, query, visibility, limits(spec))
     }
 
     #[tokio::test]
@@ -827,7 +834,7 @@ mod tests {
             .unwrap();
             HistoryProducerOwner::from_reservation(&reservation).unwrap()
         };
-        let mut limits = limits();
+        let mut limits = limits(&BLOCKS);
         limits.bytes =
             collections::memory::BytePolicy::for_admitted_read(envelope, envelope.route_body_bytes);
         let mut chain =
@@ -953,6 +960,7 @@ mod tests {
     }
 
     /// What one block-feed read observed: the public page and its owner's refusal signal.
+    #[derive(Debug)]
     struct ServedBlockFeed {
         heights: Vec<u64>,
         next_cursor: Option<String>,
@@ -982,7 +990,7 @@ mod tests {
         )
         .unwrap();
         let request = HistoryProducerOwner::from_reservation(&reservation).unwrap();
-        let mut limits = limits();
+        let mut limits = limits(&BLOCKS);
         limits.bytes =
             collections::memory::BytePolicy::for_admitted_read(envelope, envelope.route_body_bytes);
         let visibility = routing::DataspaceReadVisibility::all_for_tests();
@@ -1654,7 +1662,7 @@ mod tests {
 
     #[test]
     fn explorer_projection_enforces_admitted_retained_graph() {
-        let mut bounds = limits();
+        let mut bounds = limits(&ACCOUNTS);
         bounds.bytes.retained_bytes = 1;
         let query = ScanQuery::new(&ACCOUNTS, ListQuery::new(), [1; 32], bounds).unwrap();
         assert!(
@@ -1677,7 +1685,7 @@ mod tests {
                     + crate::query_fanout_fixed_overhead_bytes().expect("fixed overhead"),
             )
             .expect("routed-read owner");
-            let mut bounds = limits();
+            let mut bounds = limits(&ACCOUNTS);
             bounds.bytes = collections::memory::BytePolicy::for_admitted_read(envelope, usize::MAX);
             ScanQuery::new(&ACCOUNTS, ListQuery::new(), [1; 32], bounds).unwrap()
         };
@@ -1715,6 +1723,426 @@ mod tests {
             other => panic!("expected the owner's capacity refusal, got {other:?}"),
         }
         assert!(scan(larger).decode_scan(page.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn only_the_block_feed_accepts_one_thousand_row_pages() {
+        let scan = |spec: &'static CollectionSpec, limit: u32| {
+            ScanQuery::new(spec, ListQuery::new().limit(limit), [1; 32], limits(spec))
+        };
+        assert_eq!(
+            limits(&BLOCKS).max_limit,
+            explorer::ExplorerHistoryCollection::Blocks.max_limit()
+        );
+        assert_eq!(
+            scan(&BLOCKS, 1_000)
+                .expect("maximum block page")
+                .native
+                .limit,
+            1_000
+        );
+        assert!(scan(&BLOCKS, 1_001).is_err());
+        for spec in [
+            &ACCOUNTS,
+            &TRANSACTIONS,
+            &LATEST_TRANSACTIONS,
+            &INSTRUCTIONS,
+        ] {
+            assert_eq!(limits(spec).max_limit, explorer::EXPLORER_CURSOR_MAX_LIMIT);
+            assert_eq!(scan(spec, 100).expect("maximum page").native.limit, 100);
+            assert!(scan(spec, 101).is_err(), "{}", spec.id);
+        }
+    }
+
+    /// One `/v1/explorer/blocks/query` page served exactly as `execute` serves it under
+    /// `envelope`: the native source page, then the complete public adapter, sharing one
+    /// summary cache across requests the way the app state does. The flag is the
+    /// routed-read admission's retry signal for this attempt: the owner was marked as
+    /// refused by its own limit, or the read failed with `query_capacity_exceeded`.
+    async fn serve_block_query(
+        state: &Arc<iroha_core::state::State>,
+        input: &ListQuery,
+        envelope: QueryFanoutMemoryEnvelope,
+        visibility: &routing::DataspaceReadVisibility,
+        summaries: &crate::explorer_history::ExplorerBlockSummaryCache,
+    ) -> (Result<(ServedBlockFeed, Vec<Value>), Error>, bool) {
+        use crate::history_producer::HistoryProducerOwner;
+
+        let reservation = QueryFanoutMemoryReservation::from_admitted_fanout(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+            envelope,
+            7,
+        )
+        .unwrap();
+        let outcome = async {
+            let request = HistoryProducerOwner::from_reservation(&reservation).unwrap();
+            let mut limits = limits(&BLOCKS);
+            limits.bytes = collections::memory::BytePolicy::for_admitted_read(
+                envelope,
+                envelope.route_body_bytes,
+            );
+            let query = ScanQuery::new(
+                &BLOCKS,
+                input.clone(),
+                visibility.visible_route_set_digest(),
+                limits,
+            )?;
+            let policy = query.limits.bytes;
+            let native = request.physical_scope(|| {
+                routing::handle_v1_explorer_blocks_sync(
+                    state,
+                    &routing::MaybeTelemetry::disabled(),
+                    visibility,
+                    &query.native,
+                    (block_feed_heights(&query), summaries),
+                )
+            })?;
+            let bytes = axum::body::to_bytes(native.into_body(), policy.source_frame_bytes)
+                .await
+                .unwrap();
+            let response = request.scope(|| {
+                let scan = query.decode_scan(&bytes)?;
+                routing::collection_sources::row_page_response(query.page(scan)?, policy)
+            })?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let retried_with_a_larger_owner =
+                crate::app_routed_read_owner_refused(&response, &reservation);
+            let bytes = axum::body::to_bytes(response.into_body(), policy.response_bytes)
+                .await
+                .unwrap();
+            let payload: Value = norito::json::from_slice(&bytes).unwrap();
+            Ok::<_, Error>((payload, retried_with_a_larger_owner))
+        }
+        .await;
+        let owner_refused = reservation.owner_limit_refused();
+        match outcome {
+            Err(error) => {
+                let capacity = matches!(
+                    &error,
+                    Error::CollectionQuery(refusal) if refusal.code == "query_capacity_exceeded"
+                );
+                (Err(error), owner_refused || capacity)
+            }
+            Ok((payload, retried_with_a_larger_owner)) => {
+                let items = payload["items"].as_array().unwrap().clone();
+                (
+                    Ok(served_page(
+                        &payload,
+                        items,
+                        owner_refused,
+                        retried_with_a_larger_owner,
+                    )),
+                    retried_with_a_larger_owner,
+                )
+            }
+        }
+    }
+
+    /// The public page of one served block query.
+    fn served_page(
+        payload: &Value,
+        items: Vec<Value>,
+        owner_refused: bool,
+        retried_with_a_larger_owner: bool,
+    ) -> (ServedBlockFeed, Vec<Value>) {
+        (
+            ServedBlockFeed {
+                heights: items
+                    .iter()
+                    .map(|row| row["height"].as_u64().unwrap())
+                    .collect(),
+                next_cursor: payload["next_cursor"].as_str().map(str::to_owned),
+                owner_refused,
+                retried_with_a_larger_owner,
+            },
+            items,
+        )
+    }
+
+    /// Serve one page as routed-read admission does: start with the smallest owner of
+    /// the default ladder and move to the next one only when the served page reports a
+    /// refusal by its own owner. Returns the page and the ladder step that served it.
+    async fn serve_block_query_on_the_ladder(
+        state: &Arc<iroha_core::state::State>,
+        input: &ListQuery,
+        visibility: &routing::DataspaceReadVisibility,
+        summaries: &crate::explorer_history::ExplorerBlockSummaryCache,
+    ) -> (ServedBlockFeed, Vec<Value>, usize) {
+        let ladder = default_owner_ladder();
+        for (step, envelope) in ladder.iter().enumerate() {
+            let (served, retry) =
+                serve_block_query(state, input, *envelope, visibility, summaries).await;
+            let last = step + 1 == ladder.len();
+            match served {
+                _ if retry && !last => {}
+                Ok((page, rows)) => return (page, rows, step),
+                Err(error) => panic!("owner {step} failed the block query: {error:?}"),
+            }
+        }
+        unreachable!("the last owner always answers")
+    }
+
+    /// The default routed-read owner ladder: every phase-unit owner below the default
+    /// 48 MB working set, then that working set itself.
+    fn default_owner_ladder() -> Vec<QueryFanoutMemoryEnvelope> {
+        let configured = usize::try_from(
+            iroha_config::parameters::defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES.0,
+        )
+        .unwrap();
+        let fixed = crate::query_fanout_fixed_overhead_bytes().expect("fixed overhead");
+        crate::ROUTED_READ_OWNER_PHASE_UNITS
+            .into_iter()
+            .map(|unit| unit * crate::QUERY_FANOUT_PREBODY_UNITS + fixed)
+            .filter(|working_set| *working_set < configured)
+            .chain(std::iter::once(configured))
+            .map(|working_set| QueryFanoutMemoryEnvelope::for_body_admission(working_set).unwrap())
+            .collect()
+    }
+
+    /// Read the whole feed with the dashboard's query, following every continuation.
+    async fn read_dashboard_feed(
+        state: &Arc<iroha_core::state::State>,
+        visibility: &routing::DataspaceReadVisibility,
+        summaries: &crate::explorer_history::ExplorerBlockSummaryCache,
+    ) -> Vec<(ServedBlockFeed, usize)> {
+        let mut input = dashboard_block_query();
+        let mut pages = Vec::new();
+        loop {
+            let (page, rows, step) =
+                serve_block_query_on_the_ladder(state, &input, visibility, summaries).await;
+            for row in &rows {
+                let row = row.as_object().unwrap();
+                assert_eq!(
+                    row.len(),
+                    DASHBOARD_BLOCK_FIELDS.len(),
+                    "the projection is applied"
+                );
+                for field in DASHBOARD_BLOCK_FIELDS {
+                    assert!(row.contains_key(field), "{field}");
+                }
+            }
+            let next = page.next_cursor.clone();
+            pages.push((page, step));
+            match next {
+                Some(cursor) => input = dashboard_block_query().cursor(cursor),
+                None => return pages,
+            }
+        }
+    }
+
+    /// The fields the Network and Activity dashboards select from the block feed.
+    const DASHBOARD_BLOCK_FIELDS: [&str; 5] = [
+        "height",
+        "hash",
+        "created_at",
+        "transactions_total",
+        "transactions_rejected",
+    ];
+
+    /// The dashboard's real block-feed request: its projection at the 1,000-row ceiling.
+    fn dashboard_block_query() -> ListQuery {
+        ListQuery::new()
+            .limit(explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT)
+            .select(DASHBOARD_BLOCK_FIELDS.map(FieldPath::from))
+    }
+
+    #[tokio::test]
+    async fn dashboard_block_pages_cross_the_1001_block_boundary_cold_warm_and_after_appends() {
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(iroha_core::state::World::new(), 1_000))
+                .unwrap();
+        for _ in 1..1_001 {
+            chain.commit(Vec::new());
+        }
+        let state = Arc::clone(chain.state());
+        assert_eq!(state.committed_height(), 1_001);
+        let all = routing::DataspaceReadVisibility::all_for_tests();
+        let summaries = crate::explorer_history::ExplorerBlockSummaryCache::new(
+            crate::explorer_history::EXPLORER_BLOCK_SUMMARY_CACHE_CAPACITY,
+        );
+        let kura = Arc::clone(chain.kura());
+        let body_reads = || kura.canonical_query_reads_for_test().0;
+        let covered = |pages: &[(ServedBlockFeed, usize)]| {
+            pages
+                .iter()
+                .flat_map(|(page, _)| page.heights.iter().copied())
+                .collect::<Vec<u64>>()
+        };
+
+        // Cold: every body is read once. A page may end early when its owner's source
+        // budget is spent, and its continuation resumes at the unread height.
+        kura.reset_canonical_query_reads_for_test();
+        let cold = read_dashboard_feed(&state, &all, &summaries).await;
+        assert_eq!(covered(&cold), (1..=1_001).rev().collect::<Vec<u64>>());
+        assert_eq!(
+            summaries.inserted(),
+            1_001,
+            "every block was summarized once"
+        );
+        assert!(body_reads() >= 1_001, "a cold feed reads every body");
+
+        // Warm: the 1,001-block boundary is one full 1,000-row page and one single-row
+        // page, served by the default ladder's middle owner without any body read.
+        kura.reset_canonical_query_reads_for_test();
+        let warm = read_dashboard_feed(&state, &all, &summaries).await;
+        let sizes: Vec<usize> = warm.iter().map(|(page, _)| page.heights.len()).collect();
+        assert_eq!(sizes, [1_000, 1]);
+        assert_eq!(warm[0].0.heights[0], 1_001);
+        assert_eq!(warm[1].0.heights, [1]);
+        assert!(warm[1].0.next_cursor.is_none());
+        assert!(warm.iter().all(|(_, step)| *step <= 1), "steps: {warm:?}");
+        assert_eq!(summaries.inserted(), 1_001);
+        assert_eq!(body_reads(), 0, "a warm feed reads no block body");
+
+        // The smallest owner refuses the full warm page, so admission moves it up once.
+        let smallest = default_owner_ladder()[0];
+        let (_, retry) =
+            serve_block_query(&state, &dashboard_block_query(), smallest, &all, &summaries).await;
+        assert!(
+            retry,
+            "the smallest owner must refuse or flag a full 1,000-row page"
+        );
+
+        // Appending keeps every earlier summary: only the new block is read.
+        chain.commit(Vec::new());
+        kura.reset_canonical_query_reads_for_test();
+        let appended = read_dashboard_feed(&state, &all, &summaries).await;
+        let sizes: Vec<usize> = appended
+            .iter()
+            .map(|(page, _)| page.heights.len())
+            .collect();
+        assert_eq!(sizes, [1_000, 2]);
+        assert_eq!(covered(&appended), (1..=1_002).rev().collect::<Vec<u64>>());
+        assert_eq!(
+            summaries.inserted(),
+            1_002,
+            "only the appended block was summarized"
+        );
+        let appended_reads = body_reads();
+        assert!(
+            (1..=default_owner_ladder().len()).contains(&appended_reads),
+            "only the new head's body is read, once per owner attempt at most: {appended_reads}"
+        );
+
+        // Another reader's visibility never reuses these summaries.
+        let restricted = routing::DataspaceReadVisibility::default();
+        let other = read_dashboard_feed(&state, &restricted, &summaries).await;
+        assert_eq!(covered(&other), (1..=1_002).rev().collect::<Vec<u64>>());
+        assert_eq!(
+            summaries.inserted(),
+            2_004,
+            "the restricted reader read its own rows"
+        );
+
+        // The block feed's ceiling is 1,000 rows.
+        assert!(
+            ScanQuery::new(
+                &BLOCKS,
+                dashboard_block_query().limit(1_001),
+                all.visible_route_set_digest(),
+                limits(&BLOCKS),
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_maximum_block_page_outgrows_the_smallest_owner_and_fits_the_next() {
+        use crate::explorer_history::{HistoryBlockRow, HistoryBlockTime, HistoryPage};
+        use crate::history_producer::HistoryProducerOwner;
+        use iroha_crypto::{Hash, HashOf};
+
+        // The largest native page the block feed produces: 1,000 summaries with every
+        // hash present, the longest timestamp text, the largest counters and the
+        // longest continuation.
+        let hash = |byte| Hash::prehashed([byte; Hash::LENGTH]);
+        let items = (0..1_000_u64)
+            .map(|index| HistoryBlockRow {
+                hash: HashOf::from_untyped_unchecked(hash(0xA1)),
+                height: u64::MAX - index,
+                created_at: HistoryBlockTime(Some(std::time::Duration::new(
+                    1_795_000_000,
+                    123_456_789,
+                ))),
+                prev_block_hash: Some(HashOf::from_untyped_unchecked(hash(0xB2))),
+                transactions_hash: Some(HashOf::from_untyped_unchecked(hash(0xC3))),
+                transactions_rejected: u32::MAX,
+                transactions_total: u32::MAX,
+            })
+            .collect();
+        let native = norito::json::to_json(&HistoryPage {
+            pagination: explorer::ExplorerHistoryCursorMeta {
+                limit: explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT,
+                snapshot_height: u64::MAX,
+                snapshot_hash: Some(
+                    HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(hash(
+                        0xD4,
+                    ))
+                    .to_string(),
+                ),
+                next_cursor: Some("A".repeat(explorer::EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES)),
+                has_more: true,
+            },
+            items,
+        })
+        .unwrap();
+        let owner = |unit: usize| {
+            crate::QueryFanoutMemoryEnvelope::for_body_admission(
+                unit * crate::QUERY_FANOUT_PREBODY_UNITS
+                    + crate::query_fanout_fixed_overhead_bytes().expect("fixed overhead"),
+            )
+            .expect("routed-read owner")
+        };
+        let scan = |envelope| {
+            let mut bounds = limits(&BLOCKS);
+            bounds.bytes = collections::memory::BytePolicy::for_admitted_read(envelope, usize::MAX);
+            ScanQuery::new(&BLOCKS, ListQuery::new().limit(1_000), [1; 32], bounds).unwrap()
+        };
+
+        // The block handler encodes its native page within the owner's source phase, so the
+        // smallest owner refuses a maximum page as its own limit and the routed read moves to
+        // the next owner; the public adapter refuses that frame the same way.
+        let smallest = owner(crate::ROUTED_READ_OWNER_PHASE_UNITS[0]);
+        assert!(native.len() > smallest.route_body_bytes);
+        match scan(smallest).decode_scan(native.as_bytes()) {
+            Err(Error::CollectionQuery(error)) => {
+                assert_eq!(error.code, "query_capacity_exceeded");
+            }
+            other => panic!("expected the owner's capacity refusal, got {other:?}"),
+        }
+
+        // The next owner holds the native frame, its decoded scan, the projection and the
+        // public JSON of all 1,000 rows without refusing any phase.
+        let larger = owner(crate::ROUTED_READ_OWNER_PHASE_UNITS[1]);
+        assert!(native.len() <= larger.route_body_bytes);
+        let reservation = QueryFanoutMemoryReservation::from_admitted_fanout(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+            larger,
+            7,
+        )
+        .unwrap();
+        let request = HistoryProducerOwner::from_reservation(&reservation).unwrap();
+        let query = scan(larger);
+        let policy = query.limits.bytes;
+        let response = request
+            .scope(|| {
+                let scan = query.decode_scan(native.as_bytes())?;
+                routing::collection_sources::row_page_response(query.page(scan)?, policy)
+            })
+            .expect("the second owner serves a maximum block page");
+        assert!(!reservation.owner_limit_refused());
+        let bytes = axum::body::to_bytes(response.into_body(), policy.response_bytes)
+            .await
+            .unwrap();
+        let payload: Value = norito::json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["items"].as_array().unwrap().len(), 1_000);
+        assert!(payload["next_cursor"].as_str().is_some());
     }
 
     #[test]
@@ -1761,7 +2189,7 @@ mod tests {
             &BLOCKS,
             ListQuery::new().filter(range).limit(100),
             [7; 32],
-            limits(),
+            limits(&BLOCKS),
         )
         .expect("blocks query");
         assert_eq!(

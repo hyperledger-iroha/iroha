@@ -133,6 +133,7 @@ const MAX_EVICTION_COMPACTION_ENTRIES: usize = 4096;
 const EVICTION_FILE_DIGEST_DOMAIN: &[u8] = b"iroha:kura:eviction-file:v1\0";
 
 include!("kura/storage_identity.rs");
+include!("kura/summary_source_identity.rs");
 include!("kura/read_only_evidence.rs");
 include!("kura/bound_progress_and_retained_support.rs");
 #[cfg(windows)]
@@ -7487,6 +7488,7 @@ impl BlockStore {
             commit_marker_count: 0,
             commit_marker_pending: None,
             deferred_da_recovery_fault: None,
+            summary_source: SummarySourceIdentity::new(),
             #[cfg(test)]
             fail_next_da_rewrite_before_marker: AtomicBool::new(false),
             #[cfg(test)]
@@ -9041,6 +9043,7 @@ impl BlockStore {
         self.write_commit_marker_value(&marker)
     }
     fn write_commit_marker_value(&mut self, marker: &BlockStoreCommitMarker) -> Result<()> {
+        self.invalidate_summary_source();
         let path = self.commit_marker_path();
         if path.as_os_str().is_empty() {
             return Ok(());
@@ -9215,6 +9218,7 @@ impl BlockStore {
         ))
     }
     fn align_hashes_len(&mut self) -> Result<u64> {
+        self.invalidate_summary_source();
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(0);
         }
@@ -9479,6 +9483,7 @@ impl BlockStore {
         self.create_files_if_they_do_not_exist()
     }
     fn init_commit_marker(&mut self) -> Result<()> {
+        self.invalidate_summary_source();
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
@@ -9565,6 +9570,7 @@ impl BlockStore {
         Ok(())
     }
     fn drop_cached_handles(&mut self) {
+        self.invalidate_summary_source();
         self.data_file = None;
         self.index_file = None;
         self.hashes_file = None;
@@ -10135,6 +10141,7 @@ impl BlockStore {
         Ok(len / SIZE_OF_BLOCK_HASH)
     }
     fn truncate_hashes_to_count(&mut self, count: u64) -> Result<()> {
+        self.invalidate_summary_source();
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
@@ -10164,6 +10171,7 @@ impl BlockStore {
         Ok(data_end)
     }
     fn truncate_data_to_index(&mut self, count: u64) -> Result<()> {
+        self.invalidate_summary_source();
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
@@ -10255,6 +10263,7 @@ impl BlockStore {
         start: u64,
         length: u64,
     ) -> Result<()> {
+        self.invalidate_summary_source();
         let index_file = self.ensure_index_file()?;
         let start_location = block_height * BlockIndex::SIZE;
         let new_len = start_location + BlockIndex::SIZE;
@@ -10283,6 +10292,7 @@ impl BlockStore {
     /// read and write operations will also fail.
     #[cfg(test)]
     pub(crate) fn write_index_count(&mut self, new_count: u64) -> Result<()> {
+        self.invalidate_summary_source();
         let index_file = self.ensure_index_file()?;
         let new_byte_size = new_count * BlockIndex::SIZE;
         index_file.try_io(|file| file.set_len(new_byte_size))?;
@@ -10300,6 +10310,7 @@ impl BlockStore {
         start_location_in_data_file: u64,
         block_data: &[u8],
     ) -> Result<()> {
+        self.invalidate_summary_source();
         self.invalidate_data_mmap();
         let data_file = self.ensure_data_file()?;
         let end = start_location_in_data_file + block_data.len() as u64;
@@ -10326,6 +10337,7 @@ impl BlockStore {
         block_height: u64,
         hash: HashOf<BlockHeader>,
     ) -> Result<()> {
+        self.invalidate_summary_source();
         let hashes_file = self.ensure_hashes_file()?;
         let start_location = block_height * SIZE_OF_BLOCK_HASH;
         let end = start_location + SIZE_OF_BLOCK_HASH;
@@ -10346,6 +10358,7 @@ impl BlockStore {
     /// IO Error.
     #[cfg(test)]
     pub(crate) fn overwrite_block_hashes(&mut self, hashes: &[HashOf<BlockHeader>]) -> Result<()> {
+        self.invalidate_summary_source();
         let hashes_file = self.ensure_hashes_file()?;
         hashes_file.try_io(|file| {
             file.set_len(0)?;
@@ -10549,6 +10562,7 @@ impl BlockStore {
         blocks: &[B],
         max_disk_usage_bytes: u64,
     ) -> Result<()> {
+        self.invalidate_summary_source();
         if blocks.is_empty() {
             return Ok(());
         }

@@ -840,8 +840,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::LocalArtifact,
-        reason: "Fingerprint of an inline canonical block's original file and journal metadata, height and header hash. It invalidates derived summary caches after source changes; it grants no body authority and commits no canonical State entry",
-        literals: &[r"iroha-canonical-summary-source-v1"],
+        reason: "Identity of an inline canonical block's source for derived summary caches: its height, header hash and slot, the journals' object identities, and the open block store's summary-source nonce and epoch, plus the digest of the journals' metadata image that the epoch is advanced against. Kura's own tail appends keep the token; any other journal change invalidates it. It grants no body authority and commits no canonical State entry",
+        literals: &[
+            r"iroha-canonical-summary-image-v1",
+            r"iroha-canonical-summary-source-v2",
+        ],
     },
     OtherDomains {
         usage: Use::LocalArtifact,

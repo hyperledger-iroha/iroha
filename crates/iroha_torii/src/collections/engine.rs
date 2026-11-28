@@ -1534,6 +1534,26 @@ fn field_value<'r>(row: &'r Map, name: &str) -> Option<&'r Value> {
     Some(current)
 }
 
+/// Heap a projected copy of `row` allocates: the shared container shape plus each
+/// selected value, or the per-path charge when the shape is not a plain trie.
+fn projected_row_bytes(
+    row: &Map,
+    select: &[FieldPath],
+    shape: Option<usize>,
+) -> Result<usize, CollectionError> {
+    select.iter().try_fold(shape.unwrap_or(0), |bytes, field| {
+        let value = field_value(row, &field.0);
+        let charge = match shape {
+            Some(_) => value
+                .map(memory::value_heap_bytes)
+                .transpose()?
+                .unwrap_or(0),
+            None => memory::path_copy_bytes(&field.0, value)?,
+        };
+        memory::add(bytes, charge)
+    })
+}
+
 fn insert_path(target: &mut Map, name: &str, value: Value) {
     let mut segments = name.split('.').peekable();
     let mut current = target;
@@ -1542,9 +1562,14 @@ fn insert_path(target: &mut Map, name: &str, value: Value) {
             current.insert(segment.to_owned(), value);
             return;
         }
+        // Look the segment up borrowed: an existing container keeps its key, so a
+        // shared prefix never allocates a second copy of it.
+        if !current.contains_key(segment) {
+            current.insert(segment.to_owned(), Value::Object(Map::new()));
+        }
         let slot = current
-            .entry(segment.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
+            .get_mut(segment)
+            .expect("the container was just ensured");
         if !slot.is_object() {
             *slot = Value::Object(Map::new());
         }
@@ -2261,14 +2286,12 @@ impl Prepared<'_> {
             let mut projected_rows =
                 memory::vector(page.items.len(), scratch_bytes, "projection slots")?;
             let mut retained = memory::slots::<Map>(projected_rows.capacity())?;
+            // Every projected row has the same containers and keys; charge that shape once
+            // per row, not one whole B-tree node per selected field.
+            let shape =
+                memory::projection_shape_bytes(select.len(), |index| select[index].0.as_str())?;
             for row in page.items {
-                let mut row_charge = 0;
-                for field in select {
-                    row_charge = memory::add(
-                        row_charge,
-                        memory::path_copy_bytes(&field.0, field_value(&row, &field.0))?,
-                    )?;
-                }
+                let row_charge = projected_row_bytes(&row, select, shape)?;
                 retained = memory::add(retained, row_charge)?;
                 memory::ensure(retained, scratch_bytes, "projected page")?;
                 let mut projected = Map::new();
@@ -2865,6 +2888,91 @@ mod tests {
                 .code,
             "query_capacity_exceeded"
         );
+    }
+
+    #[test]
+    fn projection_charges_each_row_shape_once_and_bounds_its_actual_heap() {
+        let query = ListQuery::new().select(["id", "owned_by", "logo", "metadata.tier"]);
+        let mut prepared = prepare(&DOMAINS, "", &query, &LIMITS).unwrap();
+        let row = domain("alpha", "alice", 1);
+        let select = query.select.clone().unwrap();
+        let shape = memory::projection_shape_bytes(select.len(), |i| select[i].0.as_str()).unwrap();
+        assert!(shape.is_some(), "a plain trie of paths has one shape");
+        let charge = projected_row_bytes(&row, &select, shape).unwrap();
+        let per_path = select
+            .iter()
+            .map(|field| memory::path_copy_bytes(&field.0, field_value(&row, &field.0)).unwrap())
+            .sum::<usize>();
+        assert!(charge < per_path, "{charge} >= {per_path}");
+
+        // The exact charge is admitted and one byte less is refused.
+        prepared.bytes.scratch_bytes = memory::slots::<Map>(1).unwrap() + charge;
+        let page = || RowPage {
+            items: vec![row.clone()],
+            next_cursor: None,
+            total: None,
+        };
+        let projected = prepared.project(page()).unwrap();
+        let actual = memory::map_heap_bytes(&projected.items[0]).unwrap();
+        assert!(
+            actual <= charge,
+            "the charge bounds the projected graph: {actual} > {charge}"
+        );
+        assert_eq!(projected.items[0]["metadata"]["tier"], Value::from(1_u64));
+        assert_eq!(projected.items[0].len(), 4);
+        prepared.bytes.scratch_bytes -= 1;
+        assert_eq!(
+            prepared.project(page()).unwrap_err().code,
+            "query_capacity_exceeded"
+        );
+    }
+
+    #[test]
+    fn projected_block_pages_fit_a_scratch_phase_the_per_path_charge_refused() {
+        // A full-width block row and the dashboard's five-field projection of it.
+        let block = |height: u64| {
+            let mut row = Map::new();
+            let hash = format!("hash:{}#ABCD", "A".repeat(64));
+            row.insert("hash".into(), Value::from(hash.as_str()));
+            row.insert("height".into(), Value::from(height));
+            row.insert("created_at".into(), Value::from("2026-11-26T23:21:06.284Z"));
+            row.insert("prev_block_hash".into(), Value::from(hash.as_str()));
+            row.insert("transactions_hash".into(), Value::from(hash.as_str()));
+            row.insert("transactions_rejected".into(), Value::from(0_u64));
+            row.insert("transactions_total".into(), Value::from(3_u64));
+            row
+        };
+        let fields = [
+            "height",
+            "hash",
+            "created_at",
+            "transactions_total",
+            "transactions_rejected",
+        ];
+        let select: Vec<FieldPath> = fields
+            .iter()
+            .map(|name| FieldPath((*name).to_owned()))
+            .collect();
+        let shape = memory::projection_shape_bytes(fields.len(), |i| fields[i]).unwrap();
+        let row = block(1);
+        let charge = projected_row_bytes(&row, &select, shape).unwrap();
+        let per_path = projected_row_bytes(&row, &select, None).unwrap();
+        // A thousand projected rows: the shape charge stays far below the per-path one.
+        let page = 1_000 * charge + memory::slots::<Map>(1_000).unwrap();
+        let old_page = 1_000 * per_path + memory::slots::<Map>(1_000).unwrap();
+        assert!(
+            old_page > 2 * page,
+            "{old_page} vs {page} bytes for 1,000 projected rows"
+        );
+        let mut projected = Map::new();
+        for field in &select {
+            insert_path(
+                &mut projected,
+                &field.0,
+                field_value(&row, &field.0).cloned().unwrap(),
+            );
+        }
+        assert!(memory::map_heap_bytes(&projected).unwrap() <= charge);
     }
 
     #[test]

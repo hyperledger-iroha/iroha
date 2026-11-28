@@ -327,15 +327,31 @@ fn canonical_summary_source_token_tracks_exact_journals_and_refuses_poison() {
             .unwrap(),
         Some(first)
     );
-    chain.commit(Vec::new());
-    let appended = chain
+    for _ in 0..3 {
+        chain.commit(Vec::new());
+        assert_eq!(
+            chain
+                .state()
+                .canonical_history_summary_source_token(height)
+                .unwrap(),
+            Some(first),
+            "the store's own tail appends keep earlier heights' sources"
+        );
+    }
+    let newest = std::num::NonZeroUsize::new(chain.state().committed_height()).unwrap();
+    let newest_token = chain
         .state()
-        .canonical_history_summary_source_token(height)
+        .canonical_history_summary_source_token(newest)
         .unwrap()
         .unwrap();
-    assert_ne!(
-        first, appended,
-        "an append invalidates the exact journal image"
+    assert_ne!(newest_token, first, "every height has its own source");
+    chain.commit(Vec::new());
+    assert_eq!(
+        chain
+            .state()
+            .canonical_history_summary_source_token(newest)
+            .unwrap(),
+        Some(newest_token)
     );
     let kura = chain.kura();
     kura.poison_canonical_storage("summary test", &Error::CanonicalStoragePoisoned);
@@ -344,6 +360,221 @@ fn canonical_summary_source_token_tracks_exact_journals_and_refuses_poison() {
             .state()
             .canonical_history_summary_source_token(height)
             .is_err()
+    );
+}
+
+/// Rewrite one byte of a canonical journal in place with its current value, outside the
+/// block store, so only the file's metadata records the write.
+fn rewrite_journal_byte_outside_the_store(kura: &Kura, name: &str, offset: u64) {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let path = kura.block_store.lock().path_to_blockchain.join(name);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut byte = [0_u8; 1];
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    let stamp = |file: &std::fs::File| {
+        let metadata = file.metadata().unwrap();
+        (metadata.modified().unwrap(), metadata.len())
+    };
+    let before = stamp(&file);
+    // Rewrite until the filesystem records the write: same-length writes inside one
+    // timestamp tick are indistinguishable by metadata, which this store relies on.
+    for _ in 0..500 {
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&byte).unwrap();
+        file.sync_all().unwrap();
+        if stamp(&file) != before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the filesystem never recorded a new modification time");
+}
+
+#[test]
+fn canonical_summary_source_token_refuses_writes_the_store_did_not_make() {
+    for name in [DATA_FILE_NAME, INDEX_FILE_NAME, HASHES_FILE_NAME] {
+        let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        let height = std::num::NonZeroUsize::MIN;
+        let first = chain
+            .state()
+            .canonical_history_summary_source_token(height)
+            .unwrap()
+            .unwrap();
+        rewrite_journal_byte_outside_the_store(chain.kura(), name, 0);
+        let after = chain
+            .state()
+            .canonical_history_summary_source_token(height)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            after, first,
+            "a foreign write to {name} changes every source"
+        );
+        assert_eq!(
+            chain
+                .state()
+                .canonical_history_summary_source_token(height)
+                .unwrap(),
+            Some(after),
+            "the changed journals become the new baseline"
+        );
+    }
+}
+
+#[test]
+fn canonical_summary_source_token_does_not_launder_a_foreign_write_through_an_append() {
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let height = std::num::NonZeroUsize::MIN;
+    let first = chain
+        .state()
+        .canonical_history_summary_source_token(height)
+        .unwrap()
+        .unwrap();
+    chain.commit(Vec::new());
+    assert_eq!(
+        chain
+            .state()
+            .canonical_history_summary_source_token(height)
+            .unwrap(),
+        Some(first)
+    );
+    // A write the store did not make, then an ordinary append before any observation:
+    // the append must not record the foreign image as its own.
+    rewrite_journal_byte_outside_the_store(chain.kura(), DATA_FILE_NAME, 0);
+    chain.commit(Vec::new());
+    assert_ne!(
+        chain
+            .state()
+            .canonical_history_summary_source_token(height)
+            .unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+fn canonical_summary_source_token_changes_for_the_stores_own_non_append_writes() {
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    chain.commit(Vec::new());
+    let height = std::num::NonZeroUsize::MIN;
+    let token = |chain: &CertifiedTestChain| {
+        chain
+            .state()
+            .canonical_history_summary_source_token(height)
+            .unwrap()
+            .unwrap()
+    };
+    let first = token(&chain);
+    // Rewriting an existing hash entry with its own value changes no byte, but it is
+    // still not a tail append, so the store forgets its image before writing.
+    let hash = chain.committed(2).block_hash();
+    chain
+        .kura()
+        .block_store
+        .lock()
+        .write_block_hash(1, hash)
+        .unwrap();
+    let rewritten = token(&chain);
+    assert_ne!(rewritten, first);
+    assert_eq!(token(&chain), rewritten, "observing again changes nothing");
+    // Forgetting the image, as every non-append writer does first, starts a new epoch
+    // at the next observation even when no file metadata changed.
+    let epoch = {
+        let mut store = chain.kura().block_store.lock();
+        store.invalidate_summary_source();
+        store.summary_source_for_tests().epoch
+    };
+    assert_ne!(token(&chain), rewritten);
+    assert_eq!(
+        chain
+            .kura()
+            .block_store
+            .lock()
+            .summary_source_for_tests()
+            .epoch,
+        epoch + 1
+    );
+}
+
+#[test]
+fn summary_source_rearms_only_for_exactly_one_appended_block() {
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let kura = Arc::clone(chain.kura());
+    let capture = |kura: &Kura| {
+        let mut store = kura.block_store.lock();
+        kura.native_frame_journal_binding_inner(&mut store).unwrap()
+    };
+    let before = capture(&kura);
+    assert!(kura.block_store.lock().is_pure_tail_append(1, &before));
+    assert!(!kura.block_store.lock().is_pure_tail_append(0, &before));
+    chain.commit(Vec::new());
+    let after = capture(&kura);
+    let slot = kura.block_store.lock().read_block_index(1).unwrap();
+    assert!(Kura::summary_source_extends_exactly(
+        &before, &after, &slot, 1
+    ));
+    assert!(!Kura::summary_source_extends_exactly(
+        &before, &after, &slot, 0
+    ));
+    assert!(
+        !Kura::summary_source_extends_exactly(&after, &after, &slot, 1),
+        "no growth"
+    );
+    // Bytes this append did not write make the growth inexact.
+    let path = kura
+        .block_store
+        .lock()
+        .path_to_blockchain
+        .join(DATA_FILE_NAME);
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[0]).unwrap();
+        file.sync_all().unwrap();
+    }
+    let grown = capture(&kura);
+    assert!(!Kura::summary_source_extends_exactly(
+        &before, &grown, &slot, 1
+    ));
+}
+
+#[test]
+fn canonical_summary_source_token_belongs_to_one_open_store() {
+    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    let height = std::num::NonZeroUsize::MIN;
+    let first = chain
+        .state()
+        .canonical_history_summary_source_token(height)
+        .unwrap()
+        .unwrap();
+    let kura = chain.kura();
+    let (path, nonce) = {
+        let store = kura.block_store.lock();
+        (
+            store.path_to_blockchain.clone(),
+            store.summary_source_for_tests().nonce,
+        )
+    };
+    // Reopen the same files as a new store, as a restarted node does.
+    let mut reopened = BlockStore::new(&path);
+    reopened.create_files_if_they_do_not_exist().unwrap();
+    assert_ne!(reopened.summary_source_for_tests().nonce, nonce);
+    *kura.block_store.lock() = reopened;
+    let after = chain
+        .state()
+        .canonical_history_summary_source_token(height)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        after, first,
+        "nothing derived from an earlier store survives a reopen"
     );
 }
 

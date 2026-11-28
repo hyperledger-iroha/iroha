@@ -36,6 +36,7 @@ impl BlockStore {
         self.prune_durable(height, fail_stage)
     }
     fn prune_durable(&mut self, height: u64, fail_stage: usize) -> Result<()> {
+        self.invalidate_summary_source();
         if self
             .checkpoint_prefix
             .as_ref()

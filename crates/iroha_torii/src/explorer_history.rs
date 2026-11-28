@@ -566,10 +566,14 @@ type ExplorerBlockSummaryEntries = BTreeMap<(u64, [u8; 32]), Arc<ExplorerBlockSu
 
 /// Bounded summaries of committed blocks the Explorer feed has read. Committed
 /// rows are reused only when their height, hash, exact reader scope and current
-/// canonical source token all agree. Source mutation and appends invalidate reuse.
+/// canonical source token all agree. Kura's own tail appends keep earlier tokens;
+/// any other journal change, a replaced journal or a reopened store invalidates reuse.
 pub struct ExplorerBlockSummaryCache {
     entries: Mutex<ExplorerBlockSummaryEntries>,
     capacity: usize,
+    /// Summaries inserted so far: each one is a cold canonical body read.
+    #[cfg(test)]
+    inserted: std::sync::atomic::AtomicUsize,
 }
 
 impl ExplorerBlockSummaryCache {
@@ -577,6 +581,8 @@ impl ExplorerBlockSummaryCache {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             capacity: capacity.max(1),
+            #[cfg(test)]
+            inserted: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -597,6 +603,9 @@ impl ExplorerBlockSummaryCache {
 
     /// Keep `summary`, dropping the lowest heights past the capacity.
     pub(crate) fn insert(&self, summary: ExplorerBlockSummary) -> Arc<ExplorerBlockSummary> {
+        #[cfg(test)]
+        self.inserted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let summary = Arc::new(summary);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.insert(
@@ -607,6 +616,12 @@ impl ExplorerBlockSummaryCache {
             entries.pop_first();
         }
         summary
+    }
+
+    /// Summaries inserted since construction: one per cold canonical body read.
+    #[cfg(test)]
+    pub(crate) fn inserted(&self) -> usize {
+        self.inserted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -660,6 +675,7 @@ mod tests {
             cache.insert(summary(height));
         }
         assert_eq!(cache.len(), 2);
+        assert_eq!(cache.inserted(), 3, "every insert counts, kept or evicted");
         assert!(
             cache.get(1, summary(1).hash, [0; 32], [9; 32]).is_none(),
             "the lowest height leaves first"

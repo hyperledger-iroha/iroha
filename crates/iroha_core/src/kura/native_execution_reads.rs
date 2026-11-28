@@ -148,6 +148,8 @@ struct NativeFrameBinding {
     wire_len: u64,
     start: u64,
     journals: StableCanonicalBlockStoreMetadata,
+    /// Summary-source identity observed with `journals`, under the same store lock.
+    summary_source: Option<SummarySourceStamp>,
 }
 impl NativeFrameRead<'_> {
     /// Exact occupied slot length to admit before any body allocation or I/O.
@@ -257,6 +259,7 @@ impl NativeFrameBinding {
                 wire_len,
                 start,
                 journals,
+                summary_source: _,
             } = self;
             let (height, hash, wire_len, start) = (*height, *hash, *wire_len, *start);
             if admitted_wire_len != wire_len {
@@ -613,6 +616,7 @@ impl Kura {
             return Ok(None);
         }
         let journals = self.native_frame_journal_binding(&mut store)?;
+        let summary_source = store.observe_summary_source(&journals);
         if height > store.read_exact_durable_index_count()? {
             return Ok(None);
         }
@@ -640,14 +644,19 @@ impl Kura {
                 wire_len,
                 start: slot.start,
                 journals,
+                summary_source,
             },
         }))
     }
 
     /// Fingerprint an inline canonical source without reading its body. Reuse of
-    /// derived summaries requires this exact metadata image before and after the
-    /// original read. Appends deliberately invalidate the fingerprint as well.
-    /// Evicted sidecars have separate custody and are never summary-cache inputs.
+    /// derived summaries requires this exact token before and after the original read.
+    /// The token binds the slot (height, hash, start and length), the journals' object
+    /// identities, and the store's summary-source nonce and epoch. This store's own tail
+    /// appends keep the epoch, so earlier heights keep their tokens; any other journal
+    /// change (a foreign write, an in-place rewrite, truncation, replacement, recovery or a
+    /// reopened store) yields a different token. Evicted sidecars have separate custody
+    /// and are never summary-cache inputs.
     pub(crate) fn canonical_summary_source_token(
         &self,
         height: u64,
@@ -659,54 +668,23 @@ impl Kura {
         if source.binding.start == EVICTED_BLOCK_START {
             return Ok(None);
         }
+        let Some(stamp) = source.binding.summary_source else {
+            return Ok(None);
+        };
         let mut fingerprint = blake3::Hasher::new();
-        fingerprint.update(b"iroha-canonical-summary-source-v1");
+        fingerprint.update(b"iroha-canonical-summary-source-v2");
+        fingerprint.update(&stamp.nonce.to_le_bytes());
+        fingerprint.update(&stamp.epoch.to_le_bytes());
         fingerprint.update(&height.to_le_bytes());
         fingerprint.update(hash.as_ref());
         fingerprint.update(&source.binding.start.to_le_bytes());
         fingerprint.update(&source.binding.wire_len.to_le_bytes());
         let journals = &source.binding.journals;
-        for journal in [
-            &journals.data,
-            &journals.index,
-            &journals.hashes,
-            &journals.commit_marker,
-        ] {
-            for metadata in [&journal.file, &journal.directory] {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    for value in [
-                        metadata.dev(),
-                        metadata.ino(),
-                        metadata.nlink(),
-                        metadata.len(),
-                    ] {
-                        fingerprint.update(&value.to_le_bytes());
-                    }
-                    for value in [
-                        metadata.mtime(),
-                        metadata.mtime_nsec(),
-                        metadata.ctime(),
-                        metadata.ctime_nsec(),
-                    ] {
-                        fingerprint.update(&value.to_le_bytes());
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    for value in [
-                        u64::from(metadata.volume_serial_number().unwrap_or_default()),
-                        metadata.file_index().unwrap_or_default(),
-                        u64::from(metadata.number_of_links().unwrap_or_default()),
-                        metadata.file_size(),
-                        metadata.creation_time(),
-                        metadata.last_write_time(),
-                    ] {
-                        fingerprint.update(&value.to_le_bytes());
-                    }
-                }
-                #[cfg(all(not(unix), not(windows)))]
+        for journal in [&journals.data, &journals.index, &journals.hashes] {
+            Self::summary_source_path(&mut fingerprint, &journal.canonical_path);
+            if Self::summary_source_object(&mut fingerprint, &journal.file).is_none()
+                || Self::summary_source_object(&mut fingerprint, &journal.directory).is_none()
+            {
                 return Ok(None);
             }
         }

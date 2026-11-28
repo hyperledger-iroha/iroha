@@ -52,6 +52,10 @@ const ACCOUNT_QR_ERROR_CORRECTION_LABEL: &str = "M";
 pub(crate) const EXPLORER_CURSOR_DEFAULT_LIMIT: u32 = 25;
 /// Hard ceiling for matching world records returned by one Explorer cursor page.
 pub(crate) const EXPLORER_CURSOR_MAX_LIMIT: u32 = 100;
+/// Hard ceiling for summaries returned by one block-feed page. Block summaries
+/// are fixed-size rows, so one page carries ten ordinary pages; the other
+/// history and world collections keep `EXPLORER_CURSOR_MAX_LIMIT`.
+pub(crate) const EXPLORER_BLOCK_FEED_MAX_LIMIT: u32 = 1_000;
 /// Hard ceiling for candidate keys inspected by one Explorer cursor page.
 pub(crate) const EXPLORER_CURSOR_MAX_SCAN: usize = 512;
 const EXPLORER_CURSOR_MAGIC: [u8; 4] = *b"IXC1";
@@ -61,7 +65,8 @@ const EXPLORER_CURSOR_MAX_ENCODED_BYTES: usize = 1_424;
 const EXPLORER_HISTORY_CURSOR_MAGIC: [u8; 4] = *b"IHC2";
 const EXPLORER_HISTORY_FILTER_DOMAIN: &[u8] = b"iroha-explorer-history-filter-v2";
 const EXPLORER_HISTORY_CURSOR_FRAME_BYTES: usize = 4 + 1 + 8 + 32 + 32 + 32 + 8 + 32 + 4;
-const EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES: usize = 208;
+/// Longest encoded history continuation a native page carries.
+pub(crate) const EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES: usize = 208;
 /// Maximum owned cursor and snapshot-hash text built after a history scan.
 pub(crate) const EXPLORER_HISTORY_RESPONSE_METADATA_BYTES: usize =
     EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES + 64;
@@ -83,8 +88,11 @@ impl ExplorerCursorCollection {
 /// Explorer cursor-page failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExplorerCursorError {
-    /// The requested page limit is outside the first-release bound.
-    InvalidLimit,
+    /// The requested page limit is outside this collection's bound of 1..=`max`.
+    InvalidLimit {
+        /// Largest page the collection serves.
+        max: u32,
+    },
     /// The cursor is not the unique canonical base64url representation.
     InvalidEncoding,
     /// The cursor is malformed or exceeds its fixed transport bound.
@@ -102,8 +110,11 @@ pub(crate) enum ExplorerCursorError {
 }
 impl fmt::Display for ExplorerCursorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::InvalidLimit { max } = self {
+            return write!(formatter, "limit must be between 1 and {max}");
+        }
         formatter.write_str(match self {
-            Self::InvalidLimit => "limit must be between 1 and 100",
+            Self::InvalidLimit { .. } => unreachable!("written above"),
             Self::InvalidEncoding => "cursor is not canonical base64url without padding",
             Self::InvalidFrame => "cursor frame is malformed or too large",
             Self::ScopeMismatch => "cursor does not belong to these filters",
@@ -142,8 +153,16 @@ pub(crate) struct ExplorerCursorQuery {
 }
 impl ExplorerCursorQuery {
     pub(crate) fn validated_limit(&self) -> Result<usize, ExplorerCursorError> {
-        if self.limit == 0 || self.limit > EXPLORER_CURSOR_MAX_LIMIT {
-            return Err(ExplorerCursorError::InvalidLimit);
+        self.validated_limit_up_to(EXPLORER_CURSOR_MAX_LIMIT)
+    }
+
+    /// The requested page size, when it lies between 1 and `max_limit`.
+    pub(crate) fn validated_limit_up_to(
+        &self,
+        max_limit: u32,
+    ) -> Result<usize, ExplorerCursorError> {
+        if self.limit == 0 || self.limit > max_limit {
+            return Err(ExplorerCursorError::InvalidLimit { max: max_limit });
         }
         Ok(usize::try_from(self.limit).expect("bounded u32 Explorer limit fits usize"))
     }
@@ -178,6 +197,18 @@ pub(crate) enum ExplorerHistoryCollection {
 impl ExplorerHistoryCollection {
     const fn tag(self) -> u8 {
         self as u8
+    }
+
+    /// Largest page this collection serves: fixed-size block summaries admit
+    /// larger pages than transaction and instruction rows.
+    pub(crate) const fn max_limit(self) -> u32 {
+        match self {
+            Self::Blocks => EXPLORER_BLOCK_FEED_MAX_LIMIT,
+            Self::Transactions
+            | Self::LatestTransactions
+            | Self::Instructions
+            | Self::LatestInstructions => EXPLORER_CURSOR_MAX_LIMIT,
+        }
     }
 
     const fn position_is_canonical(self, position: ExplorerHistoryPosition) -> bool {
@@ -2610,12 +2641,58 @@ mod tests {
             json::from_str(r#"{"limit":101}"#).expect("typed oversized limit");
         assert_eq!(
             oversized.validated_limit(),
-            Err(ExplorerCursorError::InvalidLimit),
+            Err(ExplorerCursorError::InvalidLimit { max: 100 }),
+        );
+        assert_eq!(
+            ExplorerCursorError::InvalidLimit { max: 100 }.to_string(),
+            "limit must be between 1 and 100"
+        );
+        assert_eq!(
+            oversized.validated_limit_up_to(EXPLORER_BLOCK_FEED_MAX_LIMIT),
+            Ok(101),
         );
         assert!(
             json::from_str::<ExplorerCursorQuery>(r#"{"page":1,"per_page":10}"#).is_err(),
             "first-release cursor routes must reject retired offset/page controls",
         );
+    }
+    #[test]
+    fn only_the_block_feed_admits_pages_beyond_one_hundred_rows() {
+        let query = |limit| ExplorerCursorQuery {
+            cursor: None,
+            limit,
+        };
+        let blocks = ExplorerHistoryCollection::Blocks.max_limit();
+        assert_eq!(blocks, EXPLORER_BLOCK_FEED_MAX_LIMIT);
+        assert_eq!(query(1_000).validated_limit_up_to(blocks), Ok(1_000));
+        assert_eq!(
+            query(1_001).validated_limit_up_to(blocks),
+            Err(ExplorerCursorError::InvalidLimit { max: 1_000 }),
+        );
+        assert_eq!(
+            query(0).validated_limit_up_to(blocks),
+            Err(ExplorerCursorError::InvalidLimit { max: 1_000 }),
+        );
+        assert_eq!(
+            ExplorerCursorError::InvalidLimit { max: blocks }.to_string(),
+            "limit must be between 1 and 1000",
+            "the block feed names its own ceiling"
+        );
+        for collection in [
+            ExplorerHistoryCollection::Transactions,
+            ExplorerHistoryCollection::LatestTransactions,
+            ExplorerHistoryCollection::Instructions,
+            ExplorerHistoryCollection::LatestInstructions,
+        ] {
+            let max = collection.max_limit();
+            assert_eq!(max, EXPLORER_CURSOR_MAX_LIMIT, "{collection:?}");
+            assert_eq!(query(100).validated_limit_up_to(max), Ok(100));
+            assert_eq!(
+                query(101).validated_limit_up_to(max),
+                Err(ExplorerCursorError::InvalidLimit { max: 100 }),
+                "{collection:?}",
+            );
+        }
     }
     #[test]
     fn sparse_cursor_scan_is_bounded_and_does_not_skip_first_unreturned_match() {

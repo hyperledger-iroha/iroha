@@ -558,7 +558,8 @@
       {"literal":"iroha keyed State commitment profile v1","owner":"use:record","sources":{"crates/iroha_data_model/src/runtime/keyed_state.rs":1}},
       {"literal":"iroha keyed State profile and schema v1","owner":"root:keyed_state_root","sources":{"crates/iroha_data_model/src/sumeragi_finality/keyed_schema.rs":1}},
       {"literal":"iroha-bootle-lantern-anoncred-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/privacy.rs":3,"crates/iroha_data_model/src/privacy/exact12_wire.rs":2,"crates/iroha_data_model/src/privacy/protocol.rs":1}},
-      {"literal":"iroha-canonical-summary-source-v1","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/native_execution_reads.rs":1}},
+      {"literal":"iroha-canonical-summary-image-v1","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/summary_source_identity.rs":1}},
+      {"literal":"iroha-canonical-summary-source-v2","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/native_execution_reads.rs":1}},
       {"literal":"iroha-checkpoint-prefix-files-v1","owner":"use:local_artifact","sources":{"crates/iroha_core/src/kura/checkpoint_prefix.rs":3}},
       {"literal":"iroha-demo-kaigi-chain-signal/v1","owner":"use:test","sources":{"crates/iroha_core/src/kura.rs":1,"crates/iroha_core/src/smartcontracts/isi/tx.rs":1}},
       {"literal":"iroha-election-v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/zk.rs":1}},
@@ -2206,8 +2207,9 @@
         "iroha:kura:eviction-file:v1\\0",
         "iroha:kura:lane-storage-instance:v1\\0"
       ]},
-      {"use":"local_artifact","reason":"Fingerprint of an inline canonical block's original file and journal metadata, height and header hash. It invalidates derived summary caches after source changes; it grants no body authority and commits no canonical State entry","literals":[
-        "iroha-canonical-summary-source-v1"
+      {"use":"local_artifact","reason":"Identity of an inline canonical block's source for derived summary caches: its height, header hash and slot, the journals' object identities, and the open block store's summary-source nonce and epoch, plus the digest of the journals' metadata image that the epoch is advanced against. Kura's own tail appends keep the token; any other journal change invalidates it. It grants no body authority and commits no canonical State entry","literals":[
+        "iroha-canonical-summary-image-v1",
+        "iroha-canonical-summary-source-v2"
       ]},
       {"use":"local_artifact","reason":"Framing of the journal witness of the telemetry status classifier: a digest of a bounded suffix of the committed block-hash journal (heights and header hashes of the history field state.block_hashes), compared inside one process. It digests authenticated history and no canonical State entry, and it is never stored or carried","literals":[
         "iroha:telemetry:classified-journal:v1\\0"

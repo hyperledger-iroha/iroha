@@ -11511,6 +11511,37 @@
         ],
         "type": "object"
       },
+      "ExplorerBlockListQuery": {
+        "additionalProperties": false,
+        "description": "Bounded Explorer block-feed query. The shared filter, select, limit and cursor controls of ExplorerListQuery, with pages of up to 1,000 block summaries; sort, aggregate and include_total are rejected. Empty pages can carry a continuation. See specs/torii/collection_queries.md.",
+        "properties": {
+          "cursor": {
+            "description": "The previous page's `next_cursor`.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "filter": {
+            "$ref": "#/components/schemas/CollectionFilter"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Page size, at most 1,000 block summaries; a page may hold fewer rows when its scan budget is spent.",
+            "format": "uint32",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "select": {
+            "description": "Fields to return, at their full-row JSON paths.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "ExplorerBlocksPage": {
         "additionalProperties": false,
         "properties": {
@@ -11518,7 +11549,7 @@
             "items": {
               "$ref": "#/components/schemas/JsonValue"
             },
-            "maxItems": 100,
+            "maxItems": 1000,
             "type": "array"
           },
           "next_cursor": {
@@ -77674,9 +77705,9 @@
             "required": false,
             "schema": {
               "default": 25,
-              "description": "Page size; a page may hold fewer rows when its scan budget is spent.",
+              "description": "Page size, at most 1,000 block summaries; a page may hold fewer rows when its scan budget is spent.",
               "format": "uint32",
-              "maximum": 100,
+              "maximum": 1000,
               "minimum": 1,
               "type": "integer"
             }
@@ -77746,7 +77777,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ExplorerListQuery"
+                "$ref": "#/components/schemas/ExplorerBlockListQuery"
               }
             }
           },

@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PATH = ROOT / "crates/iroha_torii/src/mcp.rs"
 ASSET_PATH = ROOT / "crates/iroha_torii/src/mcp/manual_tool_descriptors_v1.json"
 # Manual asset formatting owner: one-space JSON indentation, enforced below.
-EXPECTED_ASSET_LENGTH = 129_052
-EXPECTED_ASSET_SHA256 = "0e9ca8f21025400102fbc414c1d696775dcffc6b9085ab689efc824ca7d9399d"
-EXPECTED_SEMANTIC_SHA256 = "81b10c7abe67a40879c619ccf10c0fef854f9769b6e41022e9f592c402e73b9b"
+EXPECTED_ASSET_LENGTH = 129_114
+EXPECTED_ASSET_SHA256 = "c3005b472cce6e824a98444e8893edac8561ea025613440fb0497ee2d3bc77c7"
+EXPECTED_SEMANTIC_SHA256 = "1ab34b79cd110999cab263c79905fe55749053df63915177b33da1de8f538f6c"
 EXPECTED_HISTORICAL_RUST_PREIMAGE_SHA256 = (
     "1273686f98de21c686573d399d511be7606155b9d09de21869a8c060436242b4"
 )
@@ -663,7 +663,13 @@ class ToriiMcpManualDescriptorAssetTest(unittest.TestCase):
                     for retired in ("box.encoded", "box.json"):
                         self.assertNotIn(retired, record["description"])
                 if name.startswith("iroha.explorer.") or name in EXPLORER_LIST_ROUTES:
-                    for needle in ("Fixed bounded order:", "default limit 25, maximum 100"):
+                    # Block summaries are fixed-size rows: only the block feed pages 1,000.
+                    maximum = (
+                        "default limit 25, maximum 1,000"
+                        if name in ("iroha.explorer.blocks.query", "iroha.blocks.list")
+                        else "default limit 25, maximum 100"
+                    )
+                    for needle in ("Fixed bounded order:", maximum):
                         self.assertIn(needle, record["description"])
         for name, record in descriptors.items():
             if name not in EXPECTED_COLLECTION_SHAPES:

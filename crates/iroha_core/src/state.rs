@@ -32014,7 +32014,8 @@ impl State {
     /// This performs only bounded metadata reads and enforces Kura's original
     /// journal binding, poison and recovery checks. It grants no body authority:
     /// a consumer must have read the exact same token through the canonical reader.
-    /// A new append invalidates old tokens; evicted bodies are never cacheable.
+    /// Kura's own tail appends keep earlier tokens; every other journal change, a
+    /// replaced journal or a reopened store changes them. Evicted bodies are never cacheable.
     ///
     /// # Errors
     /// Preserves source corruption and original local resource refusal. Absent

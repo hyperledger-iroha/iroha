@@ -278,6 +278,8 @@ pub struct BlockStore {
     commit_marker_pending: Option<u64>,
     /// Committed DA rewrite whose body promotion must be retried before the next mutation.
     deferred_da_recovery_fault: Option<String>,
+    /// What derived block summaries may reuse: changed by anything but a tail append.
+    summary_source: SummarySourceIdentity,
     /// Test hook for failing after a DA rewrite is staged and journal files are written, but before
     /// its commit marker is published.
     #[cfg(test)]
