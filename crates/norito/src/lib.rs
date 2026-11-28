@@ -1021,7 +1021,7 @@ pub mod json {
     #[doc(hidden)]
     pub use bounded::{
         write_json_container, write_json_field_prefix, write_json_field_value,
-        write_json_named_field, write_json_variant_header,
+        write_json_named_field, write_json_unit_variant, write_json_variant_header,
     };
     pub use bounded_frame_hex::{write_canonical_json_hex_to, write_frame_json_hex_to};
     #[doc(hidden)]
@@ -4811,27 +4811,29 @@ pub mod json {
         pub fn preflight_array_entries(&mut self) -> Result<usize, Error> {
             self.preflight_container_entries(b'[')
         }
-        /// Read the next key of a derived JSON object, consuming its colon.
+        /// Visit a derived object's fields in input order after checking its resource limits.
         ///
-        /// Pass `first` when entering the object so its entries are checked before
-        /// reading any fields. After decoding each value, pass `false` to consume
-        /// the delimiter. A closing brace ends the object and returns `None`.
+        /// The callback starts at the value following each key and consumes that value.
         ///
         /// # Errors
-        /// Propagates lexical, resource-limit, key, and delimiter errors.
+        /// Propagates the first preflight, key, value, or delimiter error.
         #[doc(hidden)]
-        pub fn next_object_field(&mut self, first: bool) -> Result<Option<KeyRef<'a>>, Error> {
-            if first {
-                self.preflight_object_entries()?;
-                self.expect(b'{')?;
-                if self.try_consume_char(b'}')? {
-                    return Ok(None);
-                }
-            } else if !self.try_consume_char(b',')? {
-                self.expect(b'}')?;
-                return Ok(None);
+        pub fn visit_object_fields(
+            &mut self,
+            field: &mut dyn FnMut(&mut Self, KeyRef<'a>) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            self.preflight_object_entries()?;
+            self.expect(b'{')?;
+            if self.try_consume_char(b'}')? {
+                return Ok(());
             }
-            self.parse_key().map(Some)
+            loop {
+                let key = self.parse_key()?;
+                field(self, key)?;
+                if !self.try_consume_char(b',')? {
+                    return self.expect(b'}');
+                }
+            }
         }
         /// Borrow the exact source spelling of the next JSON value.
         ///
@@ -9266,6 +9268,18 @@ pub mod json {
         Owned(B),
     }
     impl<'a> KeyRef<'a> {
+        /// Find this decoded key in the derive's sorted list of distinct field names.
+        #[doc(hidden)]
+        pub fn index_in_sorted_fields(&self, names: &str, ranges: &[(u16, u16)]) -> Option<usize> {
+            let key = self.as_str().as_bytes();
+            let bytes = names.as_bytes();
+            ranges
+                .binary_search_by(|&(start, end)| {
+                    bytes[usize::from(start)..usize::from(end)].cmp(key)
+                })
+                .ok()
+        }
+
         #[inline]
         pub fn as_str(&self) -> &str {
             match self {

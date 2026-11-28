@@ -157,7 +157,7 @@ fn container_body_runs_only_after_the_opening_delimiter_and_preserves_its_error(
     );
     sink.limit = usize::MAX;
     assert_eq!(
-        json::write_json_container(&mut sink, '[', ']', &|out| {
+        json::write_json_container(&mut sink, '[', ']', |out| {
             out.push('1')?;
             Err(BoundedJsonError::LengthMismatch)
         }),

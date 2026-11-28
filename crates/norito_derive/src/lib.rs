@@ -2489,7 +2489,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                                 &self,
                                 out: &mut dyn norito::json::JsonWriteSink,
                             ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                norito::json::write_json_container(out, '{', '}', &|out| {
+                                norito::json::write_json_container(out, '{', '}', |out| {
                                     let mut __norito_first = true;
                                     #(#writers)*
                                     ::core::result::Result::Ok(())
@@ -2545,7 +2545,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                                 &self,
                                 out: &mut dyn norito::json::JsonWriteSink,
                             ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                norito::json::write_json_container(out, '[', ']', &|out| {
+                                norito::json::write_json_container(out, '[', ']', |out| {
                                     let mut __norito_first = true;
                                     #(#writers)*
                                     ::core::result::Result::Ok(())
@@ -2648,7 +2648,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                             quote!(#(#serializers)*)
                         } else {
                             quote! {
-                                norito::json::write_json_container(out, '[', ']', &|out| {
+                                norito::json::write_json_container(out, '[', ']', |out| {
                                     #(#serializers)*
                                     ::core::result::Result::Ok(())
                                 })?;
@@ -2677,7 +2677,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                             writers.push(attrs.named_field_writer(&key, quote!(#binding)));
                         }
                         let payload = quote! {
-                            norito::json::write_json_container(out, '{', '}', &|out| {
+                            norito::json::write_json_container(out, '{', '}', |out| {
                                 let mut __norito_first = true;
                                 #(#writers)*
                                 ::core::result::Result::Ok(())
@@ -2688,13 +2688,13 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                 };
                 variants.push((pattern, variant_lit, payload));
             }
-            let write_variant = if variants.iter().all(|(_, _, payload)| payload.is_none()) {
+            let write_container = if variants.iter().all(|(_, _, payload)| payload.is_none()) {
                 let names = variants
                     .iter()
                     .map(|(pattern, name, _)| quote!(#pattern => #name));
                 quote! {
                     let variant = match *self { #(#names),* };
-                    norito::json::write_json_variant_header(out, #tag_lit, variant, #content_lit, true)?;
+                    norito::json::write_json_unit_variant(out, #tag_lit, variant, #content_lit)
                 }
             } else {
                 let arms = variants.iter().map(|(pattern, name, payload)| {
@@ -2708,7 +2708,12 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                         }
                     }
                 });
-                quote! { match self { #(#arms),* } }
+                quote! {
+                    norito::json::write_json_container(out, '{', '}', |out| {
+                        match self { #(#arms),* }
+                        ::core::result::Result::Ok(())
+                    })
+                }
             };
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
             quote! {
@@ -2722,10 +2727,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                         &self,
                         out: &mut dyn norito::json::JsonWriteSink,
                     ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                        norito::json::write_json_container(out, '{', '}', &|out| {
-                            #write_variant
-                            ::core::result::Result::Ok(())
-                        })
+                        #write_container
                     }
                 }
             }
@@ -2819,7 +2821,7 @@ fn derive_struct_json_deserialize(
                 } else {
                     quote! { parser.parse_named_field(&mut #var_ident, #key_lit)?; }
                 };
-                arms.push(quote! { #key_lit => { #read_field } });
+                arms.push((key, read_field));
                 let default_expr = if let Some(path) = &attrs.default_fn {
                     Some(quote! { (#path)() })
                 } else if attrs.default {
@@ -2844,23 +2846,47 @@ fn derive_struct_json_deserialize(
             }
             let field_loop = if arms.is_empty() && container_attrs.deny_unknown_fields {
                 quote! {
-                    if let ::core::option::Option::Some(key) = parser.next_object_field(true)? {
-                        return Err(norito::json::Error::unknown_field(key.as_str()));
-                    }
+                    parser.visit_object_fields(&mut |_, key| {
+                        Err(norito::json::Error::unknown_field(key.as_str()))
+                    })?;
                 }
             } else {
-                quote! {
-                    let mut key = parser.next_object_field(true)?;
-                    loop {
-                        match key {
-                            ::core::option::Option::Some(key) => match key.as_str() {
-                                #( #arms, )*
-                                #unknown_field_arm
-                            },
-                            ::core::option::Option::None => break,
+                // Share the string search for wider records. Small records keep
+                // their direct comparisons without a separate lookup table.
+                let name_bytes: usize = arms.iter().map(|(key, _)| key.len()).sum();
+                let dispatch = if arms.len() < 8 || name_bytes > usize::from(u16::MAX) {
+                    let cases = arms.iter().map(|(key, read)| quote!(#key => { #read }));
+                    quote! { match key.as_str() { #(#cases,)* #unknown_field_arm } }
+                } else {
+                    arms.sort_by(|a, b| a.0.cmp(&b.0));
+                    // The first declared arm handles a repeated wire name.
+                    arms.dedup_by(|a, b| a.0 == b.0);
+                    // Contiguous UTF-8 and byte ranges need no pointer relocation per key.
+                    let mut names = String::with_capacity(name_bytes);
+                    let ranges: Vec<_> = arms
+                        .iter()
+                        .map(|(key, _)| {
+                            let start = names.len() as u16;
+                            names.push_str(key);
+                            let end = names.len() as u16;
+                            quote!((#start, #end))
+                        })
+                        .collect();
+                    let cases = arms.iter().enumerate().map(|(index, (_, read))| {
+                        quote!(::core::option::Option::Some(#index) => { #read })
+                    });
+                    quote! {
+                        match key.index_in_sorted_fields(#names, &[#(#ranges),*]) {
+                            #(#cases,)*
+                            #unknown_field_arm
                         }
-                        key = parser.next_object_field(false)?;
                     }
+                };
+                quote! {
+                    parser.visit_object_fields(&mut |parser, key| {
+                        #dispatch
+                        Ok(())
+                    })?;
                 }
             };
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();

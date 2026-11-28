@@ -215,17 +215,25 @@ fn object_fields_keep_borrowed_and_escaped_keys_at_the_enclosing_cursor() {
     let input = r#"[{"plain":{"v\u0061lue":7},"e\u0073caped":{}},false]"#;
     let mut parser = json::Parser::new(input);
     parser.expect(b'[').unwrap();
-    assert!(matches!(
-        parser.next_object_field(true).unwrap(),
-        Some(json::KeyRef::Borrowed("plain"))
-    ));
-    assert_eq!(StrictInner::json_deserialize(&mut parser).unwrap().value, 7);
-    assert!(matches!(
-        parser.next_object_field(false).unwrap(),
-        Some(json::KeyRef::Owned(key)) if key == "escaped"
-    ));
-    StrictEmpty::json_deserialize(&mut parser).unwrap();
-    assert!(parser.next_object_field(false).unwrap().is_none());
+    let mut count = 0;
+    parser
+        .visit_object_fields(&mut |parser, key| {
+            match key {
+                json::KeyRef::Borrowed("plain") => {
+                    assert_eq!(count, 0);
+                    assert_eq!(StrictInner::json_deserialize(parser)?.value, 7);
+                }
+                json::KeyRef::Owned(key) if key == "escaped" => {
+                    assert_eq!(count, 1);
+                    StrictEmpty::json_deserialize(parser)?;
+                }
+                key => panic!("unexpected key {}", key.as_str()),
+            }
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 2);
     assert_eq!(parser.input_from_pos(), ",false]");
 
     let input = r#"{"child":{"value":1,"v\u0061lue":false},"children":[]}"#;
@@ -247,6 +255,46 @@ fn named_decode_allows_a_const_parameter_named_like_the_first_field_flag() {
 
     let record = json::from_json::<Record<true>>(r#"{"value":7}"#).unwrap();
     assert_eq!(record.value, 7);
+}
+
+#[test]
+fn wide_objects_dispatch_exact_names_before_decoding_the_value() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[norito(deny_unknown_fields)]
+    struct Wide {
+        z: u8,
+        ab: u8,
+        #[norito(rename = "π")]
+        pi: u8,
+        #[norito(rename = "")]
+        empty: u8,
+        abc: u8,
+        a: u8,
+        b: u8,
+        aa: u8,
+    }
+
+    let input = r#"{"\u03c0":3,"":4,"aa":8,"ab":2,"a":6,"abc":5,"z":1,"b":7}"#;
+    assert_eq!(
+        json::from_json::<Wide>(input).unwrap(),
+        Wide {
+            z: 1,
+            ab: 2,
+            pi: 3,
+            empty: 4,
+            abc: 5,
+            a: 6,
+            b: 7,
+            aa: 8
+        }
+    );
+    for unknown in ["aaa", "abcd", "zz"] {
+        let input = format!(r#"{{"{unknown}":false}}"#);
+        assert_unknown_field(json::from_json::<Wide>(&input).unwrap_err(), unknown);
+    }
+    let mut parser = json::Parser::new(r#"{"ab":1,"a\u0062":false}"#);
+    assert_duplicate_field(Wide::json_deserialize(&mut parser).unwrap_err(), "ab");
+    assert_eq!(parser.input_from_pos(), "false}");
 }
 
 #[test]

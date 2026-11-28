@@ -581,18 +581,36 @@ pub fn write_json_object_key_to<K: JsonObjectKey + ?Sized>(
 /// # Errors
 /// Propagates the first refusal and leaves every successfully entered container.
 #[doc(hidden)]
+#[inline]
 pub fn write_json_container(
     output: &mut dyn JsonWriteSink,
     open: char,
     close: char,
-    contents: &dyn Fn(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+    contents: impl FnOnce(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+) -> Result<(), BoundedJsonError> {
+    begin_json_container(output, open)?;
+    let result = contents(output);
+    finish_json_container(output, close, result)
+}
+
+fn begin_json_container(
+    output: &mut dyn JsonWriteSink,
+    open: char,
 ) -> Result<(), BoundedJsonError> {
     output.begin_container()?;
-    let result = (|| {
-        output.push(open)?;
-        contents(output)?;
-        output.push(close)
-    })();
+    if let Err(error) = output.push(open) {
+        output.end_container();
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn finish_json_container(
+    output: &mut dyn JsonWriteSink,
+    close: char,
+    contents: Result<(), BoundedJsonError>,
+) -> Result<(), BoundedJsonError> {
+    let result = contents.and_then(|()| output.push(close));
     output.end_container();
     result
 }
@@ -673,6 +691,22 @@ pub fn write_json_variant_header(
     output.push_str(content)?;
     // A unit variant writes the delimiter and null in one fallible sink operation.
     output.push_str(if null_payload { "\":null" } else { "\":" })
+}
+
+/// Write a complete tagged enum with a null payload.
+///
+/// # Errors
+/// Returns the first refusal from the sink.
+#[doc(hidden)]
+pub fn write_json_unit_variant(
+    output: &mut dyn JsonWriteSink,
+    tag: &str,
+    variant: &str,
+    content: &str,
+) -> Result<(), BoundedJsonError> {
+    write_json_container(output, '{', '}', |output| {
+        write_json_variant_header(output, tag, variant, content, true)
+    })
 }
 
 fn visit_u128_text<E>(
