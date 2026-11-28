@@ -942,6 +942,20 @@ fn import_programs<const N: usize>(
 }
 
 impl ParameterSet {
+    /// Reuse this installation's row keys only for its own selected program pair.
+    fn trace_pair(
+        &self,
+        pair: full::UniformPair,
+        original: Option<Vec<u8>>,
+    ) -> Result<full::TracedPair> {
+        let keys = self
+            .programs
+            .get(pair.kind)
+            .filter(|p| Arc::ptr_eq(&p.primary, &pair.cp) && Arc::ptr_eq(&p.secondary, &pair.cs))
+            .and_then(|_| self.generators.fixed_row_keys(pair.kind));
+        full::trace_with_fixed_keys(pair, &self.generators, original, keys).map_err(Error::Rejected)
+    }
+
     /// The compiler supplies real programs; the independent installation supplies
     /// its trusted scheme root and already authenticated native genesis reader.
     #[cfg(test)]
@@ -3049,7 +3063,7 @@ impl Engine for NativeEngine {
         let mut pairs = Vec::new();
         let predecessor_blocks = if k != full::BOOTSTRAP {
             let verified = self.predecessor_for_proof(&mut prepared, parameters)?;
-            pairs.push(full::trace_uniform(verified.pair, &p.generators));
+            pairs.push(p.trace_pair(verified.pair, None)?);
             Some(verified.blocks)
         } else {
             None
@@ -3062,11 +3076,7 @@ impl Engine for NativeEngine {
                 .receive
                 .as_ref()
                 .ok_or(Error::Malformed("missing prepared Receive"))?;
-            pairs.push(full::trace_incoming_candidate(
-                incoming.pair.clone(),
-                &p.generators,
-                incoming.pair_bytes.clone(),
-            ));
+            pairs.push(p.trace_pair(incoming.pair.clone(), Some(incoming.pair_bytes.clone()))?);
             stage.mark("incoming trace");
         }
         if k == full::ARCHIVE_SENT {
@@ -3074,11 +3084,7 @@ impl Engine for NativeEngine {
                 .archive
                 .as_ref()
                 .ok_or(Error::Malformed("missing prepared ArchiveSent"))?;
-            pairs.push(full::trace_incoming_candidate(
-                incoming.pair.clone(),
-                &p.generators,
-                incoming.pair_bytes.clone(),
-            ));
+            pairs.push(p.trace_pair(incoming.pair.clone(), Some(incoming.pair_bytes.clone()))?);
         }
         let entropy = ProofEntropy::fresh().map_err(|_| Error::Unavailable("OS proof entropy"))?;
         let verified_payment = prepared
@@ -3282,6 +3288,15 @@ impl Engine for NativeEngine {
             &p.generators.s,
             allow_fold_tables,
         )?;
+        let keys = p.generators.fixed_row_keys(k);
+        let fixed_s = spartan::fixed_for_instance(
+            &cs.shape,
+            &p.generators.s,
+            &*cs,
+            &is.io,
+            keys.map(|k| k.1),
+        )
+        .map_err(Error::Rejected)?;
         let (ps, rho, r) = spartan::prove_linked_witness(
             &cs.shape,
             &p.generators.s,
@@ -3290,7 +3305,9 @@ impl Engine for NativeEngine {
             &mut entropy.stream(b"secondary"),
             &Link::Second { d, rlc: &rlc },
             &*cs,
+            &fixed_s,
         );
+        drop(fixed_s);
         // Verification uses the independently authenticated public programs.
         // Retaining the secondary's private arrays/plans through the primary
         // proof only increased memory; the completion needs its proof and IO.
@@ -3302,7 +3319,16 @@ impl Engine for NativeEngine {
             &p.generators.p,
             allow_fold_tables,
         )?;
-        let (pp, d2, _) = primary.prove_first(rho, r);
+        let fixed_p = spartan::fixed_for_instance(
+            &cp.shape,
+            &p.generators.p,
+            &*cp,
+            &ip.io,
+            keys.map(|k| k.0),
+        )
+        .map_err(Error::Rejected)?;
+        let (pp, d2, _) = primary.prove_first_with_fixed(rho, r, &fixed_p);
+        drop(fixed_p);
         if d != d2 {
             return Err(Error::Rejected("primary preparation replay".into()));
         }

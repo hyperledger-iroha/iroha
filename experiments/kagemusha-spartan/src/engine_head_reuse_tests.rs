@@ -402,7 +402,36 @@ pub(in crate::native) fn check_signed_receive_inputs(
     let incoming = direct.receive.as_ref().expect("prepared Receive");
     let pair = &incoming.pair;
     let gens = &parameters.inner.generators;
-    let traced = full::trace_incoming_candidate(pair.clone(), gens, incoming.pair_bytes.clone());
+    let reference = full::trace_incoming_candidate(pair.clone(), gens, incoming.pair_bytes.clone());
+    let traced = parameters
+        .inner
+        .trace_pair(pair.clone(), Some(incoming.pair_bytes.clone()))?;
+    // A wrong kind names a different mounted key. A trace of the same circuits
+    // must still reproduce their own fixed rows and transcript.
+    let mut wrong_kind = pair.clone();
+    wrong_kind.kind = full::BOOTSTRAP;
+    assert_ne!(
+        gens.fixed_row_keys(pair.kind),
+        gens.fixed_row_keys(wrong_kind.kind)
+    );
+    let recomputed = parameters
+        .inner
+        .trace_pair(wrong_kind, Some(incoming.pair_bytes.clone()))?;
+    fn same_trace<C: iroha_pasta::PastaCurve>(
+        a: &crate::verifier::Trace<C>,
+        b: &crate::verifier::Trace<C>,
+    ) {
+        assert_eq!(
+            a.circuit.as_ref().unwrap().fixed,
+            b.circuit.as_ref().unwrap().fixed
+        );
+        assert_eq!(a.challenges, b.challenges);
+        assert_eq!(a.accepts, b.accepts);
+    }
+    for actual in [&traced, &recomputed] {
+        same_trace(&actual.tr_p, &reference.tr_p);
+        same_trace(&actual.tr_s, &reference.tr_s);
+    }
     fn check<C: iroha_pasta::PastaCurve>(
         gens: &Gens<C>,
         key: &[crate::ipa::Aff<C>],
