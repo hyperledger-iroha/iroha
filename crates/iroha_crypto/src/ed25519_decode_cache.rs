@@ -93,7 +93,7 @@ pub fn validate(payload: &[u8]) -> Result<(), KeyRejection> {
 fn validate_uncached(payload: &[u8]) -> Result<(), KeyRejection> {
     #[cfg(test)]
     UNCACHED_VALIDATIONS.with(|count| count.set(count.get() + 1));
-    Ed25519Sha512::parse_public_key_uncached_for_decode(payload).map(drop)
+    Ed25519Sha512::validate_public_key_uncached(payload)
 }
 
 #[cfg(test)]
