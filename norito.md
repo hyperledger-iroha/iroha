@@ -1869,6 +1869,13 @@ including `transparent` and `untagged`, are rejected rather than ignored.
 Tuple newtypes therefore keep the ordinary tuple layout; changing that layout
 requires a deliberately specified and tested wire-format change.
 
+For named structs without flattened fields, `JsonDeserialize` checks the
+object's resource limits before visiting its keys in input order. With at least
+eight decoded fields and at most 65,535 total UTF-8 bytes of field names, the
+derive sorts the names at compile time and stores them in one string with
+16-bit byte ranges. The reader binary-searches those ranges using the decoded
+key. Other named structs without flattened fields use direct string comparisons.
+
 Named enum fields honor `#[norito(json = "module")]` and
 `#[norito(with = "module")]` in both `JsonDeserialize` and explicit `FastJson`
 derives, matching their serializers. A helper-owned field does not require its
