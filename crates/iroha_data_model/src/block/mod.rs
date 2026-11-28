@@ -84,7 +84,9 @@ pub use execution_context::{
 };
 pub use header::{BlockHeader as Header, BlockHeader, BlockSignature};
 pub use payload::{BlockPayload as Payload, BlockPayload, BlockResult};
-pub use prepared_signatures::{PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode};
+pub use prepared_signatures::{
+    PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode, ProposalCustody,
+};
 pub use proposal_prefix::{MAX_PROPOSAL_PREFIX_BYTES, ParsedProposalPrefix, parse_proposal_prefix};
 pub use shared::{ReservedSharedSignedBlock, SharedBlockAdmissionError, SharedSignedBlock};
 pub use signatures::{BlockSignatureCustodyError, BlockSignatures, PreparedBlockSignatures};
