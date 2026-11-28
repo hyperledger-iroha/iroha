@@ -241,6 +241,25 @@ fn strict_struct_keeps_optional_absence_and_explicit_null_semantics() {
     );
 }
 #[test]
+fn required_fields_report_the_first_absent_wire_key_in_declaration_order() {
+    #[derive(Debug, JsonDeserialize)]
+    #[norito(no_fast_from_json)]
+    struct Record {
+        #[norito(required, rename = "left")]
+        first: Option<String>,
+        #[norito(rename = "right")]
+        second: String,
+    }
+
+    for (input, missing) in [(r#"{}"#, "left"), (r#"{"left":null}"#, "right")] {
+        assert_structured_missing_field(json::from_json::<Record>(input).unwrap_err(), missing);
+    }
+    let record: Record = json::from_json(r#"{"right":"value","left":null}"#).unwrap();
+    assert_eq!(record.first, None);
+    assert_eq!(record.second, "value");
+}
+
+#[test]
 fn derived_missing_fields_remain_structured_on_every_object_decode_path() {
     assert_structured_missing_field(
         json::from_slice::<StrictInner>(br#"{}"#).expect_err("direct omission must reject"),

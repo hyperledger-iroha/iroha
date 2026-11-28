@@ -132,9 +132,14 @@ struct OriginalTuple(String, Vec<u64>);
 enum OriginalTagged {
     Unit,
     Empty(),
+    #[norito(rename = "say\"hi\n")]
+    Escaped,
     One(Vec<u64>),
     Pair(String, Vec<u64>),
-    Named { label: String, values: Vec<u64> },
+    Named {
+        label: String,
+        values: Vec<u64>,
+    },
 }
 #[test]
 fn original_derived_struct_refusal_preserves_inherited_depth() {
@@ -181,6 +186,50 @@ fn original_derived_tagged_enum_refusal_preserves_inherited_depth() {
         audit_all_byte_refusals(&value, label, &mut defects);
     }
     assert_no_defects(defects);
+}
+#[test]
+fn null_payload_variants_keep_the_same_output_prefix_on_every_refusal() {
+    #[derive(norito::derive::JsonSerialize)]
+    #[norito(tag = "kind", content = "body")]
+    enum OnlyNull {
+        Unit,
+        Empty(),
+        #[norito(rename = "say\"hi\n")]
+        Escaped,
+    }
+    for (value, mixed, expected) in [
+        (
+            OnlyNull::Unit,
+            OriginalTagged::Unit,
+            r#"{"kind":"Unit","body":null}"#,
+        ),
+        (
+            OnlyNull::Empty(),
+            OriginalTagged::Empty(),
+            r#"{"kind":"Empty","body":null}"#,
+        ),
+        (
+            OnlyNull::Escaped,
+            OriginalTagged::Escaped,
+            r#"{"kind":"say\"hi\n","body":null}"#,
+        ),
+    ] {
+        assert_eq!(json::to_json(&value).unwrap(), expected);
+        for limit in 0..=expected.len() {
+            let mut actual = TrackingSink::new(limit);
+            let mut reference = TrackingSink::new(limit);
+            let result = value.json_serialize_to(&mut actual);
+            assert_eq!(result, mixed.json_serialize_to(&mut reference));
+            assert_eq!(actual.output, reference.output);
+            assert_eq!(actual.depth, INHERITED_DEPTH);
+            if limit == expected.len() {
+                assert_eq!(result, Ok(()));
+                assert_eq!(actual.output, expected);
+            } else {
+                assert_eq!(result, Err(BoundedJsonError::BodyTooLarge));
+            }
+        }
+    }
 }
 #[test]
 fn original_hash_set_refusal_preserves_inherited_depth() {

@@ -359,7 +359,12 @@ def validate_codegen(sources: dict[str, str]) -> None:
         and "ifdeny_unknown_fields{returnErr(Error::unknown_field(" in envelope.code,
         "codegen.strict_enum_envelope",
     )
-    require(any("norito::json::Error::missing_field(" in item.code for item in json_roots), "codegen.structured_missing_fields")
+    required = operation(sources, JSON_PARSER, "required_field")
+    require(
+        any("norito::json::required_field(" in item.code for item in json_roots)
+        and "slot.ok_or_else(||Error::missing_field(key))" in required.code,
+        "codegen.structured_missing_fields",
+    )
     bounded = reachable(sources, ("derive_fast_json_write",))
     writers = [child for item in bounded for child in functions(item.raw_body) if child.name == "write_json_to"]
     require(bool(writers) and all("JsonWriteSink" in item.signature and "BoundedJsonError" in item.signature for item in writers), "codegen.bounded_json_sink")

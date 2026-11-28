@@ -921,6 +921,15 @@ pub mod json {
         #[error("{0}")]
         Message(String),
     }
+    /// Take a required field from a derived object's presence slot.
+    ///
+    /// # Errors
+    /// Returns the missing field's wire name if the decoder never saw its key.
+    #[doc(hidden)]
+    pub fn required_field<T>(slot: Option<T>, key: &str) -> Result<T, Error> {
+        slot.ok_or_else(|| Error::missing_field(key))
+    }
+
     impl Error {
         #[inline]
         pub fn missing_field(field: impl Into<String>) -> Self {

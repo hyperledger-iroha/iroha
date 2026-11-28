@@ -1579,16 +1579,8 @@ fn json_flatten_parts(
             )
         } else if let Some(default) = default {
             quote! { #variable.unwrap_or_else(|| #default) }
-        } else if fast {
-            quote! {
-                #variable.ok_or_else(|| norito::Error::from(
-                    norito::json::Error::missing_field(#missing_key)
-                ))?
-            }
         } else {
-            quote! {
-                #variable.ok_or_else(|| norito::json::Error::missing_field(#missing_key))?
-            }
+            quote! { norito::json::required_field(#variable, #missing_key)? }
         };
         finals.push(quote! { #field_ident: #value });
     }
@@ -1960,9 +1952,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                 finals.push(quote! { #name: #name.unwrap_or(None) });
                             } else {
                                 finals.push(quote! {
-                                    #name: #name.ok_or_else(|| norito::Error::from(
-                                        norito::json::Error::missing_field(#key_lit)
-                                    ))?
+                                    #name: norito::json::required_field(#name, #key_lit)?
                                 });
                             }
                         }
@@ -2249,9 +2239,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                 }
                             });
                             finals.push(quote! {
-                                #field_ident: #var_ident.ok_or_else(|| norito::Error::from(
-                                    norito::json::Error::missing_field(#key_lit)
-                                ))?
+                                #field_ident: norito::json::required_field(#var_ident, #key_lit)?
                             });
                         }
                         parse_arms.push(quote! {
@@ -2630,7 +2618,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
             let tag_lit = syn::LitStr::new(&tag, proc_macro2::Span::call_site());
             let content_lit = syn::LitStr::new(&content, proc_macro2::Span::call_site());
             let mut r#gen = generics.clone();
-            let mut arms = Vec::new();
+            let mut variants = Vec::new();
             for variant in de.variants.iter() {
                 let v_ident = &variant.ident;
                 let v_attr = match VariantAttr::parse(&variant.attrs) {
@@ -2718,16 +2706,30 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                         (quote!(Self::#v_ident { #(#patterns),* }), Some(payload))
                     }
                 };
-                let null_payload = payload.is_none();
-                arms.push(quote! {
-                    #pattern => {
-                        norito::json::write_json_variant_header(
-                            out, #tag_lit, #variant_lit, #content_lit, #null_payload,
-                        )?;
-                        #payload
+                variants.push((pattern, variant_lit, payload));
+            }
+            let write_variant = if variants.iter().all(|(_, _, payload)| payload.is_none()) {
+                let names = variants
+                    .iter()
+                    .map(|(pattern, name, _)| quote!(#pattern => #name));
+                quote! {
+                    let variant = match *self { #(#names),* };
+                    norito::json::write_json_variant_header(out, #tag_lit, variant, #content_lit, true)?;
+                }
+            } else {
+                let arms = variants.iter().map(|(pattern, name, payload)| {
+                    let null_payload = payload.is_none();
+                    quote! {
+                        #pattern => {
+                            norito::json::write_json_variant_header(
+                                out, #tag_lit, #name, #content_lit, #null_payload,
+                            )?;
+                            #payload
+                        }
                     }
                 });
-            }
+                quote! { match self { #(#arms),* } }
+            };
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
             quote! {
                 #[automatically_derived]
@@ -2743,9 +2745,7 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                         out.begin_container()?;
                         let result = (|| {
                             out.push('{')?;
-                            match self {
-                                #(#arms),*
-                            }
+                            #write_variant
                             out.push('}')
                         })();
                         out.end_container();
@@ -2862,7 +2862,7 @@ fn derive_struct_json_deserialize(
                     finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
                 } else {
                     finals.push(quote! {
-                        #field_ident: #var_ident.ok_or_else(|| norito::json::Error::missing_field(#key_lit))?
+                        #field_ident: norito::json::required_field(#var_ident, #key_lit)?
                     });
                 }
             }
@@ -3263,7 +3263,7 @@ fn derive_enum_json_deserialize(
                         }
                     });
                     finals.push(quote! {
-                        #field_ident: #var_ident.ok_or_else(|| norito::json::Error::missing_field(#key_lit))?
+                        #field_ident: norito::json::required_field(#var_ident, #key_lit)?
                     });
                 }
                 arms.push(quote! {
