@@ -828,8 +828,7 @@ pub fn sign(algorithm: Algorithm, message: &[u8], private: &PrivateKey) -> Resul
 }
 /// Verify a signature produced by the specified parameter set.
 ///
-/// On the 512-bit sets, verification time depends on the signature, message
-/// digest, and public key.
+/// Verification time depends on the signature, message digest, and public key.
 ///
 /// # Errors
 /// Returns [`Error::BadSignature`] for invalid signatures or keys, and

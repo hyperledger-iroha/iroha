@@ -16,13 +16,7 @@ const ALGORITHMS: [Algorithm; 5] = [
 
 #[test]
 fn signed_mixed_add_handles_nonunit_z_and_both_signs() {
-    for algorithm in [
-        Algorithm::Gost3410_2012_512ParamSetA,
-        Algorithm::Gost3410_2012_512ParamSetB,
-    ] {
-        let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
-            unreachable!()
-        };
+    fn check<const LIMBS: usize>(curve: &CurveParameters<LIMBS>) {
         let g = &curve.affine_generator();
         let z = FieldElement::from_uint(Uint::from_u8(17), curve.field_params());
         let zz = z.square();
@@ -49,17 +43,17 @@ fn signed_mixed_add_handles_nonunit_z_and_both_signs() {
             assert_eq!(negative.y.as_uint(), g.y.negate().as_uint());
         }
     }
+    for algorithm in ALGORITHMS {
+        match curve_for_algorithm(algorithm).unwrap() {
+            CurveSelection::Bits256(curve) => check(curve),
+            CurveSelection::Bits512(curve) => check(curve),
+        }
+    }
 }
 
 #[test]
-fn merged_512_step_matches_separate_group_operations() {
-    for algorithm in [
-        Algorithm::Gost3410_2012_512ParamSetA,
-        Algorithm::Gost3410_2012_512ParamSetB,
-    ] {
-        let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
-            unreachable!()
-        };
+fn merged_step_matches_separate_group_operations() {
+    fn check<const LIMBS: usize>(curve: &CurveParameters<LIMBS>) {
         let g = curve.affine_generator();
         let two_g = curve.generator().double();
         let affine_two_g = two_g.as_affine().unwrap();
@@ -71,9 +65,8 @@ fn merged_512_step_matches_separate_group_operations() {
             z,
         };
         let infinity = JacobianPoint::infinity(curve.field_params());
-        let coordinates = |point: JacobianPoint<{ crypto_bigint::U512::LIMBS }>| {
-            point.as_affine().map(|p| (p.x.as_uint(), p.y.as_uint()))
-        };
+        let coordinates =
+            |point: JacobianPoint<LIMBS>| point.as_affine().map(|p| (p.x.as_uint(), p.y.as_uint()));
         // Covers P = O, P = ±Q, 2P = ±Q, and a nonunit Jacobian scale.
         for p in [infinity, scaled_g, two_g] {
             for (point, q) in [
@@ -93,36 +86,36 @@ fn merged_512_step_matches_separate_group_operations() {
             }
         }
     }
+    for algorithm in ALGORITHMS {
+        match curve_for_algorithm(algorithm).unwrap() {
+            CurveSelection::Bits256(curve) => check(curve),
+            CurveSelection::Bits512(curve) => check(curve),
+        }
+    }
 }
 
 #[test]
-fn public_512_lincomb_handles_top_carries_and_signed_point_collisions() {
+fn public_lincomb_handles_top_carries_and_signed_point_collisions() {
     use super::super::uint_to_biguint;
-    use crypto_bigint::U512;
-    for algorithm in [
-        Algorithm::Gost3410_2012_512ParamSetA,
-        Algorithm::Gost3410_2012_512ParamSetB,
-    ] {
-        let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
-            unreachable!()
-        };
+    fn check<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, algorithm: Algorithm) {
         let params = gost::params_for_algorithm(algorithm).unwrap().curve();
         let generator = curve.affine_generator();
         let negative_g = AffinePoint {
             x: generator.x,
             y: generator.y.negate(),
         };
-        let top = U512::ONE.shl_vartime(511);
-        let alternating = U512::from_be_slice(&[0xaa; 64]);
+        let top = Uint::<LIMBS>::ONE.shl_vartime(Uint::<LIMBS>::BITS - 1);
+        let alternating =
+            Uint::<LIMBS>::from_be_slice(&[0xaa; U512::BYTES][..Uint::<LIMBS>::BYTES]);
         for (k, l) in [
-            (U512::ZERO, U512::ZERO),
-            (U512::ONE, U512::ONE),
-            (U512::ONE, U512::from_u8(3)),
-            (U512::MAX, U512::ZERO),
-            (U512::ZERO, U512::MAX),
-            (U512::MAX, U512::MAX),
+            (Uint::<LIMBS>::ZERO, Uint::<LIMBS>::ZERO),
+            (Uint::<LIMBS>::ONE, Uint::<LIMBS>::ONE),
+            (Uint::<LIMBS>::ONE, Uint::<LIMBS>::from_u8(3)),
+            (Uint::<LIMBS>::MAX, Uint::<LIMBS>::ZERO),
+            (Uint::<LIMBS>::ZERO, Uint::<LIMBS>::MAX),
+            (Uint::<LIMBS>::MAX, Uint::<LIMBS>::MAX),
             (top, alternating),
-            (alternating, U512::MAX),
+            (alternating, Uint::<LIMBS>::MAX),
         ] {
             let big_k = uint_to_biguint(&k);
             let big_l = uint_to_biguint(&l);
@@ -143,6 +136,12 @@ fn public_512_lincomb_handles_top_carries_and_signed_point_collisions() {
                     .map(|p| (p.x, p.y));
                 assert_eq!(actual, expected, "{algorithm:?}, k={k:x}, l={l:x}");
             }
+        }
+    }
+    for algorithm in ALGORITHMS {
+        match curve_for_algorithm(algorithm).unwrap() {
+            CurveSelection::Bits256(curve) => check(curve, algorithm),
+            CurveSelection::Bits512(curve) => check(curve, algorithm),
         }
     }
 }
@@ -268,6 +267,32 @@ fn compare_scalar<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &g
             super::super::uint_to_biguint(&inverse),
             gost::mod_inv(&expected, &params.q).unwrap()
         );
+    }
+}
+
+#[test]
+fn shared_subgroup_arithmetic_handles_zero_and_full_width_operands() {
+    for algorithm in ALGORITHMS {
+        let order: Odd<U512> = match curve_for_algorithm(algorithm).unwrap() {
+            CurveSelection::Bits256(curve) => curve.order.resize(),
+            CurveSelection::Bits512(curve) => curve.order,
+        };
+        let q = super::super::uint_to_biguint(order.as_ref());
+        assert!(subgroup_inverse(&U512::ZERO, &order).is_err());
+        for a in [
+            U512::ONE,
+            order.as_ref().wrapping_sub(&U512::ONE),
+            U512::MAX,
+        ] {
+            let lhs = super::super::uint_to_biguint(&a);
+            for b in [U512::ZERO, U512::ONE, *order.as_ref(), U512::MAX] {
+                let rhs = super::super::uint_to_biguint(&b);
+                assert_eq!(
+                    super::super::uint_to_biguint(&subgroup_product(&a, &b, &order)),
+                    &lhs * rhs % &q
+                );
+            }
+        }
     }
 }
 

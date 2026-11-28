@@ -1,15 +1,15 @@
 //! Borrowed GOST verification using the existing fixed-width point relation.
 //!
 //! Public bytes are checked before conversion or Montgomery reduction. The
-//! selected curve fixes every scalar, point, and digest width. This owner does
-//! not construct decoded-key caches or heap-backed integer intermediates.
+//! selected curve fixes the wire and digest widths. The verifier borrows its inputs
+//! and uses fixed-width integers on the stack for subgroup and point arithmetic.
 
 use super::{
     AffinePoint, CurveParameters, CurveSelection, FieldElement, JacobianPoint, Uint,
-    curve_for_algorithm, joint_mul,
+    curve_for_algorithm,
 };
 use crate::{Algorithm, Error, ParseError};
-use crypto_bigint::Limb;
+use crypto_bigint::{Limb, Odd, U512};
 use streebog::{Digest, Streebog256, Streebog512};
 use subtle::ConstantTimeEq;
 
@@ -122,6 +122,7 @@ fn reduce_digest<const LIMBS: usize>(
     }
 }
 
+#[inline(never)]
 fn message_scalar<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     message: &[u8],
@@ -136,30 +137,9 @@ fn message_scalar<const LIMBS: usize>(
     reduce_digest(curve, &digest)
 }
 
-pub(super) fn mul_add<const LIMBS: usize>(
-    curve: &CurveParameters<LIMBS>,
-    scalar_g: &Uint<LIMBS>,
-    scalar_q: &Uint<LIMBS>,
-    point_q: &AffinePoint<LIMBS>,
-) -> JacobianPoint<LIMBS> {
-    if Uint::<LIMBS>::BYTES == 64 {
-        return interleaved_naf_vartime(curve, scalar_g, scalar_q, point_q);
-    }
-    let point = JacobianPoint::from_affine(point_q, curve.field_params());
-    let both = curve.generator().add(&point, curve);
-    joint_mul(
-        curve,
-        scalar_g,
-        scalar_q,
-        Uint::<LIMBS>::BITS,
-        &point,
-        &both,
-    )
-}
-
 // Only verification calls this variable-time multiplication. Its digits depend
 // on the signature and message digest. Private operations use the masked comb.
-fn interleaved_naf_vartime<const LIMBS: usize>(
+pub(super) fn mul_add<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     scalar_g: &Uint<LIMBS>,
     scalar_q: &Uint<LIMBS>,
@@ -325,7 +305,21 @@ fn matches_signature_x<const LIMBS: usize>(
     lifted < *p && matches(lifted)
 }
 
-// These public-scalar temporaries can be released before point multiplication.
+// Compute both products at the maximum admitted width, sharing the same
+// order arithmetic for 256- and 512-bit verification.
+#[inline(never)]
+fn subgroup_product(a: &U512, b: &U512, order: &Odd<U512>) -> U512 {
+    a.mul_mod_vartime(b, order.as_nz_ref())
+}
+
+#[inline(never)]
+fn subgroup_inverse(value: &U512, order: &Odd<U512>) -> Result<U512, Error> {
+    value
+        .invert_odd_mod_vartime(order)
+        .into_option()
+        .ok_or(Error::BadSignature)
+}
+
 #[inline(never)]
 fn verification_scalars<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
@@ -333,16 +327,12 @@ fn verification_scalars<const LIMBS: usize>(
     r: &Uint<LIMBS>,
     s: &Uint<LIMBS>,
 ) -> Result<(Uint<LIMBS>, Uint<LIMBS>), Error> {
-    let q = curve.scalar_modulus();
-    let inverse = message_scalar(curve, message)
-        .invert_odd_mod_vartime(&curve.order)
-        .into_option()
-        .ok_or(Error::BadSignature)?;
-    let z1 = s.mul_mod_vartime(&inverse, curve.order.as_nz_ref());
-    let z2 = q
-        .wrapping_sub(r)
-        .mul_mod_vartime(&inverse, curve.order.as_nz_ref());
-    Ok((z1, z2))
+    let e = message_scalar(curve, message).resize();
+    let q = curve.order.resize();
+    let inverse = subgroup_inverse(&e, &q)?;
+    let z1 = subgroup_product(&s.resize(), &inverse, &q);
+    let z2 = subgroup_product(&q.as_ref().wrapping_sub(&r.resize()), &inverse, &q);
+    Ok((z1.resize(), z2.resize()))
 }
 
 fn verify<const LIMBS: usize>(
