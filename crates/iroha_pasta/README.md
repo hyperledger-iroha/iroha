@@ -20,7 +20,7 @@ gadget or recursion code.
 ## Rules
 
 - Encodings, seeded sampling, square roots, hash-to-curve and parameter bytes
-  are identical to `pasta_curves` 0.5.2 and the vendored halo2 stack.
+  are identical to `pasta_curves` 0.6.1 and the vendored halo2 stack.
   `pasta_curves` is a dev-dependency used only as a differential oracle; it
   never appears in this crate's public API.
 - Results are deterministic: exact integer arithmetic, identical on aarch64 and
@@ -45,10 +45,10 @@ gadget or recursion code.
   reduction weights each running sum by the exact following gap using complete
   curve formulas; dense windows retain linear summation. Occupancy includes
   affine and overflow contributions, including cancellation. Ordinary secret
-  MSMs plan for 255-bit scalars. `BoundedSecretScalars` validates every canonical
-  integer against a caller-selected public bound before the same secret kernel
-  can use fewer windows. Bounds must come from public protocol data, never a
-  witness maximum. Constant-time secret inversion and scratch clearing remain
+  MSMs plan for 255-bit scalars. At full width the Pasta field type guarantees
+  the bound. For narrower bounds, `BoundedSecretScalars` checks every scalar
+  before the secret kernel can use fewer windows. The caller chooses the bound
+  from public protocol data. Constant-time secret inversion and scratch clearing remain
   unchanged; this does not make bucket access constant-time.
 - Memory budgets are charged for everything a kernel holds at once (fixed-base
   tables include their construction scratch), and whether a kernel fits a
@@ -60,8 +60,11 @@ gadget or recursion code.
   nested Rayon workers. The shared cap covers digits, bucket queues and inversion
   buffers, wave results and table-construction scratch; retained tables, caller
   inputs, allocator metadata and worker stacks are outside this scratch limit.
-- Hash-to-curve fails closed: an off-curve result is an error, never a
-  substitute point.
+- `PastaCurve::hash_to_curve_batch(domain, messages)` hashes public messages
+  in order and shares one field inversion across up to 32 messages. It checks
+  every mapped point and returns the same point encoding for each message as
+  `PastaCurve::hash_to_curve`. Both methods return an error for an off-curve
+  result.
 - The portable implementation is the reference. Any later accelerated path
   must produce identical bytes.
 - No `unsafe` code (`#![forbid(unsafe_code)]`).

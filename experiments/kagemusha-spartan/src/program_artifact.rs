@@ -31,6 +31,79 @@ fn encode(value: &PublicProgram) -> Result<Vec<u8>, String> {
     let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::V1_LAYOUT_FLAGS);
     norito::to_bytes(value).map_err(|e| format!("public program encode: {e}"))
 }
+#[derive(Clone, Copy, Default)]
+struct MultilinearDegrees {
+    /// Bits 0..63 indicate coordinate dependence. The high bit means at least
+    /// one coordinate has formal degree greater than one.
+    support: u64,
+    challenge: [u8; 2],
+}
+
+/// Propagate formal degrees over the physical registers, including aliased writes.
+/// Import bounds the combined row and column coordinates to 61.
+fn check_register_degrees(
+    regs: &Regs,
+    coordinates: usize,
+    challenges: usize,
+    declared: (usize, usize),
+) -> Result<(), String> {
+    const NONLINEAR: u64 = 1 << 63;
+    if coordinates >= u64::BITS as usize
+        || challenges > 2
+        || regs.inputs.len() != coordinates + challenges
+    {
+        return Err("matrix tape input layout".into());
+    }
+    if regs.count > MAX_PROGRAM_BYTES / size_of::<MultilinearDegrees>() {
+        return Err("matrix tape degree table bound".into());
+    }
+    let mut degree = vec![MultilinearDegrees::default(); regs.count];
+    for (i, &r) in regs.inputs.iter().enumerate() {
+        if i < coordinates {
+            degree[r as usize].support = 1 << i;
+        } else {
+            degree[r as usize].challenge[i - coordinates] = 1;
+        }
+    }
+    for &(op, dest) in &regs.ops {
+        degree[dest as usize] = match op {
+            Op::Add(a, b) | Op::Sub(a, b) => {
+                let (a, b) = (degree[a as usize], degree[b as usize]);
+                MultilinearDegrees {
+                    support: a.support | b.support,
+                    challenge: std::array::from_fn(|i| a.challenge[i].max(b.challenge[i])),
+                }
+            }
+            Op::Mul(a, b) => {
+                let (a, b) = (degree[a as usize], degree[b as usize]);
+                // Formal degrees add: a shared coordinate occurs twice, and
+                // a nonlinear operand remains nonlinear. Dead slots do not
+                // affect the result until a declared output uses them.
+                let repeated = (a.support & b.support) != 0;
+                MultilinearDegrees {
+                    support: a.support | b.support | (u64::from(repeated) << 63),
+                    challenge: std::array::from_fn(|i| {
+                        a.challenge[i].saturating_add(b.challenge[i])
+                    }),
+                }
+            }
+            Op::Scale(a, _) => degree[a as usize],
+            Op::Const(_) => MultilinearDegrees::default(),
+        };
+    }
+    let valid = regs.out.iter().all(|&out| {
+        let d = degree[out as usize];
+        d.support & NONLINEAR == 0
+            && usize::from(d.challenge[0]) <= declared.0
+            && usize::from(d.challenge[1]) <= declared.1
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err("matrix tape exceeds its declared degree".into())
+    }
+}
+
 fn u32s<const N: usize>(v: [usize; N]) -> Result<[u32; N], String> {
     let mut out = [0; N];
     for (i, v) in v.into_iter().enumerate() {
@@ -373,6 +446,12 @@ impl<F: Scalar> UniformCircuit<F> {
             return Err("public program output bound".into());
         }
         let regs = Regs::of(p.inputs as usize, &ops, p.outputs);
+        check_register_degrees(
+            &regs,
+            sx + shape.sz(),
+            p.challenges as usize,
+            (p.degrees[0] as usize, p.degrees[1] as usize),
+        )?;
         let tape = Tape {
             inputs: p.inputs as usize,
             ops,
@@ -563,6 +642,17 @@ mod tests {
         assert_eq!(c.link_io(&rho, &r), loaded.link_io(&rho, &r));
         assert!(UniformCircuit::<F>::import_program(&bytes, !primary).is_err());
         assert!(UniformCircuit::<F>::import_program(&bytes[..bytes.len() - 1], primary).is_err());
+        let mut nonlinear: PublicProgram = norito::decode_from_bytes(&bytes).unwrap();
+        nonlinear.outputs[0] = nonlinear.inputs + (nonlinear.operations.len() / 12) as u32;
+        for word in [2u32, 0, 0] {
+            nonlinear.operations.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(
+            UniformCircuit::<F>::import_program(&encode(&nonlinear).unwrap(), primary)
+                .err()
+                .as_deref(),
+            Some("matrix tape exceeds its declared degree")
+        );
         let mut p: PublicProgram = norito::decode_from_bytes(&bytes).unwrap();
         p.operations[..4].copy_from_slice(&2u32.to_le_bytes());
         p.operations[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -602,6 +692,26 @@ mod tests {
         check::<Fp>(true);
         check::<Fq>(false);
     }
+    #[test]
+    fn register_degrees_follow_live_outputs_and_challenge_bounds() {
+        let (coordinates, challenges) = (61, 2);
+        let n = coordinates + challenges;
+        let ops = [
+            Op::Mul(60, 60), // Squared coordinate, dead in the valid program.
+            Op::Mul(0, 60),
+            Op::Mul(62, 62), // beta squared.
+            Op::Mul(64, 65),
+            Op::Add(66, 61), // alpha + x0 * x60 * beta^2.
+        ];
+        let valid = Regs::of(n, &ops, [67, 65, 61]);
+        assert!(check_register_degrees(&valid, coordinates, challenges, (1, 2)).is_ok());
+        for bounds in [(0, 2), (1, 1)] {
+            assert!(check_register_degrees(&valid, coordinates, challenges, bounds).is_err());
+        }
+        let nonlinear = Regs::of(n, &ops, [63, 65, 61]);
+        assert!(check_register_degrees(&nonlinear, coordinates, challenges, (1, 2)).is_err());
+    }
+
     #[test]
     fn fixed_padding_runs_have_one_bounded_canonical_encoding() {
         for values in [

@@ -129,6 +129,92 @@ fn adaptive_enum_short_repeated_names_preserve_raw_ids_and_codes() {
 }
 
 #[test]
+fn adaptive_enum_code_delta_recovers_after_a_large_first_jump() {
+    let mut codes = std::iter::once(0).chain((0..).map(|step| u32::MAX - step));
+    let rows: Vec<_> = (0..128)
+        .map(|id| {
+            let payload = if id % 4 == 0 {
+                EnumBorrow::Name("ready")
+            } else {
+                EnumBorrow::Code(codes.next().unwrap())
+            };
+            (id, payload, id % 3 == 0)
+        })
+        .collect();
+    let raw = encode_ncb_u64_enum_bool(&rows, true, true, false);
+    let delta = encode_ncb_u64_enum_bool(&rows, true, true, true);
+    // After the common four-byte base there is one five-byte jump and 94 one-byte steps.
+    assert_eq!(raw.len() - delta.len(), 4 * 95 - (5 + 94));
+    let adaptive = encode_rows_u64_enum_bool_adaptive(&rows);
+    assert_eq!(adaptive[0], ADAPTIVE_ENUM_TAG_NCB);
+    assert_eq!(&adaptive[1..], delta.as_slice());
+    assert_enum_roundtrip(&rows, &adaptive);
+}
+
+#[test]
+fn adaptive_enum_code_delta_uses_raw_codes_on_ties() {
+    // The final pair needs exactly four bytes for its zigzag delta.
+    for codes in [&[][..], &[7], &[0, 1 << 21]] {
+        let rows: Vec<_> = (0..128)
+            .map(|i| {
+                let payload = codes
+                    .get(i)
+                    .map_or(EnumBorrow::Name("ready"), |&code| EnumBorrow::Code(code));
+                (i as u64, payload, i % 3 == 0)
+            })
+            .collect();
+        let raw = encode_ncb_u64_enum_bool(&rows, true, true, false);
+        let delta = encode_ncb_u64_enum_bool(&rows, true, true, true);
+        assert_eq!(raw.len(), delta.len());
+        let adaptive = encode_rows_u64_enum_bool_adaptive(&rows);
+        assert_eq!(adaptive[0], ADAPTIVE_ENUM_TAG_NCB);
+        assert_eq!(&adaptive[1..], raw.as_slice());
+        assert_enum_roundtrip(&rows, &adaptive);
+    }
+}
+
+#[test]
+fn adaptive_enum_code_deltas_match_forced_sizes_at_chunk_boundaries() {
+    for count in [31, 32, 33, 63, 64, 65] {
+        // A five-byte jump costs one extra byte; a one-byte repeat saves three.
+        let crossover = 3 * count / 4;
+        for jumps in [crossover - 1, crossover, crossover + 1] {
+            for jumps_first in [true, false] {
+                let mut code = 0u32;
+                let mut rows = vec![
+                    (0, EnumBorrow::Name("ready"), false),
+                    (1, EnumBorrow::Name("ready"), true),
+                    (2, EnumBorrow::Code(code), false),
+                ];
+                for i in 0..count {
+                    let jump = if jumps_first {
+                        i < jumps
+                    } else {
+                        i >= count - jumps
+                    };
+                    if jump {
+                        code = !code;
+                    }
+                    let id = rows.len() as u64;
+                    rows.push((id, EnumBorrow::Name("ready"), true));
+                    rows.push((id + 1, EnumBorrow::Code(code), false));
+                }
+                let raw = encode_ncb_u64_enum_bool(&rows, true, true, false);
+                let delta = encode_ncb_u64_enum_bool(&rows, true, true, true);
+                let adaptive = encode_rows_u64_enum_bool_adaptive(&rows);
+                let expected = if delta.len() < raw.len() { delta } else { raw };
+                assert_eq!(adaptive[0], ADAPTIVE_ENUM_TAG_NCB);
+                assert_eq!(
+                    &adaptive[1..],
+                    expected.as_slice(),
+                    "{count} deltas, {jumps} jumps, jumps_first={jumps_first}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn forced_enum_dictionary_handles_zero_or_many_distinct_names() {
     let unique: Vec<_> = (0..1025).map(|i| format!("name-{i}")).collect();
     let names: Vec<_> = unique

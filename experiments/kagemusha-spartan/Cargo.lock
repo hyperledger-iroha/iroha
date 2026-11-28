@@ -1458,6 +1458,7 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -2220,6 +2221,7 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "blake3",
  "hkdf",
+ "keccak 0.2.2",
  "ml-dsa",
  "ml-kem",
  "rand 0.10.3",
@@ -2750,6 +2752,7 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
+ "p256",
  "rayon",
  "w3f-bls",
  "zeroize",

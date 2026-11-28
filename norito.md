@@ -1798,6 +1798,15 @@ adaptive encoder can use a dictionary when the repeated names exceed the
 32-bit offset range, or AoS when neither column representation fits.
 The descriptor records the chosen column layout.
 
+For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
+varint bytes between consecutive codes, including codes separated by `Name`
+rows. The first code occupies four bytes in either layout. For `c >= 2`
+codes, delta coding wins only when the remaining varints total less than
+`4 * (c - 1)` bytes. Each delta occupies one to five bytes. With `s` bytes
+saved so far and `r` deltas left, the final savings lie in `[s - r, s + 3r]`.
+The encoder can stop counting once that interval decides the layout. Ties,
+empty columns and single codes use raw u32s.
+
 For four-column string rows, an overflowing plain name blob can still use
 a dictionary if its offsets fit. The tagged adaptive helper can use AoS
 when neither NCB representation fits. Lookups scan up to four distinct

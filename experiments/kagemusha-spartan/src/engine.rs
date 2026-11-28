@@ -154,6 +154,20 @@ impl AuthenticatedParameters {
 }
 
 impl ParameterSet {
+    /// Reuse this installation's row keys only for its own selected program pair.
+    fn trace_pair(
+        &self,
+        pair: full::UniformPair,
+        original: Option<Vec<u8>>,
+    ) -> Result<full::TracedPair> {
+        let keys = self
+            .programs
+            .get(pair.kind)
+            .filter(|p| Arc::ptr_eq(&p.primary, &pair.cp) && Arc::ptr_eq(&p.secondary, &pair.cs))
+            .and_then(|_| self.generators.fixed_row_keys(pair.kind));
+        full::trace_with_fixed_keys(pair, &self.generators, original, keys).map_err(Error::Rejected)
+    }
+
     /// The compiler supplies real programs; the independent installation supplies
     /// its trusted scheme root and already authenticated native genesis reader.
     pub(crate) fn authenticate(
@@ -420,22 +434,25 @@ fn verify_pair(
         .ok_or(Error::Malformed("wallet kind"))?;
     let r = d.r;
     let rlc = move |_: &[u8; 32]| r;
-    let vp = spartan::verify_linked_circuit(
+    let keys = parameters.generators.fixed_row_keys(kind);
+    let vp = spartan::verify_linked_with_key(
         &p.primary.shape,
         &parameters.generators.p,
         &d.ip,
         &d.pp.to_bytes(),
         &Link::First { rho: d.rho, r: d.r },
         p.primary.as_ref(),
+        keys.map(|key| key.0),
     )
     .map_err(|_| Error::Rejected("primary linked proof".into()))?;
-    let vs = spartan::verify_linked_circuit(
+    let vs = spartan::verify_linked_with_key(
         &p.secondary.shape,
         &parameters.generators.s,
         &d.is,
         &d.ps.to_bytes(),
         &Link::Second { d: d.d, rlc: &rlc },
         p.secondary.as_ref(),
+        keys.map(|key| key.1),
     )
     .map_err(|_| Error::Rejected("secondary linked proof".into()))?;
     if vp != d.d || vs != d.rho {
@@ -467,7 +484,7 @@ fn verify_pair(
         r: d.r,
         kind,
     };
-    let traced = full::trace_uniform(u.clone(), &parameters.generators);
+    let traced = parameters.trace_pair(u.clone(), None)?;
     let inherited_p = full::inherited_generator_claim(&traced.tr_p, &parameters.generators.p)
         .map_err(Error::Malformed)?;
     let inherited_s = full::inherited_generator_claim(&traced.tr_s, &parameters.generators.s)
@@ -1292,18 +1309,14 @@ impl Engine for NativeEngine {
         let mut pairs = Vec::new();
         if k != full::BOOTSTRAP {
             let (_, _, _, _, u) = decode_head(&prepared.predecessor.pair, parameters)?;
-            pairs.push(full::trace_uniform(u, &p.generators));
+            pairs.push(p.trace_pair(u, None)?);
         }
         if let ExactOperationWitness::Receive {
             incoming_payment, ..
         } = &witness
         {
             let candidate = self.incoming_candidate(incoming_payment, parameters)?;
-            pairs.push(full::trace_incoming_candidate(
-                candidate.pair,
-                &p.generators,
-                candidate.pair_bytes,
-            ));
+            pairs.push(p.trace_pair(candidate.pair, Some(candidate.pair_bytes))?);
         }
         let entropy = ProofEntropy::fresh().map_err(|_| Error::Unavailable("OS proof entropy"))?;
         let folds = if k == full::BOOTSTRAP {
@@ -1397,7 +1410,16 @@ impl Engine for NativeEngine {
             cs.phase_memory_accounting().additional_peak_bytes,
             p.generators.s.commitment_cache_bytes(&cs.shape, true),
         )?;
-        let (ps, rho, r) = spartan::prove_linked_circuit(
+        let keys = p.generators.fixed_row_keys(k);
+        let fixed_s = spartan::fixed_for_instance(
+            &cs.shape,
+            &p.generators.s,
+            &*cs,
+            &is.io,
+            keys.map(|key| key.1),
+        )
+        .map_err(Error::Rejected)?;
+        let (ps, rho, r) = spartan::prove_linked_with_fixed(
             &cs.shape,
             &p.generators.s,
             &is,
@@ -1405,7 +1427,9 @@ impl Engine for NativeEngine {
             &mut entropy.stream(b"secondary"),
             &Link::Second { d, rlc: &rlc },
             &*cs,
+            &fixed_s,
         );
+        drop(fixed_s);
         // Verification uses the independently authenticated public programs.
         // Retaining the secondary's private arrays/plans through the primary
         // proof only increased memory; the completion needs its proof and IO.
@@ -1415,7 +1439,15 @@ impl Engine for NativeEngine {
             cp.phase_memory_accounting().additional_peak_bytes,
             p.generators.p.commitment_cache_bytes(&cp.shape, true),
         )?;
-        let (pp, d2, _) = spartan::prove_linked_circuit(
+        let fixed_p = spartan::fixed_for_instance(
+            &cp.shape,
+            &p.generators.p,
+            &*cp,
+            &ip.io,
+            keys.map(|key| key.0),
+        )
+        .map_err(Error::Rejected)?;
+        let (pp, d2, _) = spartan::prove_linked_with_fixed(
             &cp.shape,
             &p.generators.p,
             &ip,
@@ -1423,7 +1455,9 @@ impl Engine for NativeEngine {
             &mut entropy.stream(b"primary"),
             &Link::First { rho, r },
             &*cp,
+            &fixed_p,
         );
+        drop(fixed_p);
         if d != d2 {
             return Err(Error::Rejected("primary preparation replay".into()));
         }

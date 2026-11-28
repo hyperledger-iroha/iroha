@@ -576,6 +576,27 @@ pub fn write_json_object_key_to<K: JsonObjectKey + ?Sized>(
     output.push('"')
 }
 
+/// Write the delimiters and contents of a derived JSON container.
+///
+/// # Errors
+/// Propagates the first refusal and leaves every successfully entered container.
+#[doc(hidden)]
+pub fn write_json_container(
+    output: &mut dyn JsonWriteSink,
+    open: char,
+    close: char,
+    contents: &dyn Fn(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+) -> Result<(), BoundedJsonError> {
+    output.begin_container()?;
+    let result = (|| {
+        output.push(open)?;
+        contents(output)?;
+        output.push(close)
+    })();
+    output.end_container();
+    result
+}
+
 /// Write a named field's separator and key in a derived JSON object.
 ///
 /// Each append remains separately fallible so a sink can accept exactly the

@@ -2989,10 +2989,8 @@ pub enum RowEnumOwned {
 /// Rows are provided with borrowed enum payloads.
 pub fn encode_rows_u64_enum_bool_adaptive(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8> {
     let use_delta_ids = should_use_id_delta_enum(rows);
-    let use_code_delta = should_use_code_delta_enum(rows);
     let timer = (rows.len() <= small_smart_n()).then(probe_start);
-    let Some((ncb, plain_blob_len)) =
-        try_encode_enum_columns(rows, use_delta_ids, None, use_code_delta)
+    let Some((ncb, plain_blob_len)) = try_encode_enum_columns(rows, use_delta_ids, None, None)
     else {
         return tagged_payload(ADAPTIVE_ENUM_TAG_AOS, aos::encode_rows_u64_enum_bool(rows));
     };
@@ -3176,7 +3174,7 @@ mod tests {
         let rows: Vec<_> = (0..1 << 16)
             .map(|id| (id, super::EnumBorrow::Name(name.as_str()), false))
             .collect();
-        assert!(super::try_encode_enum_columns(&rows, false, Some(false), false).is_none());
+        assert!(super::try_encode_enum_columns(&rows, false, Some(false), Some(false)).is_none());
     }
 
     #[test]
@@ -3270,31 +3268,36 @@ fn should_use_id_delta_enum(rows: &[(u64, EnumBorrow<'_>, bool)]) -> bool {
     true
 }
 
-fn should_use_code_delta_enum(rows: &[(u64, EnumBorrow<'_>, bool)]) -> bool {
-    // With corrected zigzag encoding and offset checks, allow combined deltas.
-    // Size-based heuristic over the subsequence of Code variants
-    let mut prev_opt: Option<i64> = None;
-    let mut varint_bytes: usize = 0;
-    let mut count: usize = 0;
-    for (_, e, _) in rows.iter() {
-        if let EnumBorrow::Code(v) = e {
-            let v = *v as i64;
-            if let Some(prev) = prev_opt {
-                let d = (v as i128) - (prev as i128);
-                if d < i64::MIN as i128 || d > i64::MAX as i128 {
-                    return false;
-                }
-                let zz = zigzag_encode(d as i64);
-                varint_bytes += varint_len(zz);
-                if varint_bytes >= 4usize.saturating_mul(count) {
-                    return false;
-                }
-            }
-            prev_opt = Some(v);
-            count += 1;
+fn should_use_code_delta_enum(codes: &[u32]) -> bool {
+    let Some((_, tail)) = codes.split_first() else {
+        return false;
+    };
+    // The first code costs four bytes in both layouts. Each later ZigZag
+    // delta between u32s takes 1..=5 bytes, saving between -1 and 3 bytes.
+    let mut remaining = tail.len() as i64;
+    let mut savings = 0i64;
+    for (previous, next) in codes[..tail.len()].chunks(32).zip(tail.chunks(32)) {
+        let encoded: i64 = previous
+            .iter()
+            .zip(next)
+            .map(|(&a, &b)| {
+                let delta = i64::from(b) - i64::from(a);
+                crate::core::varint_encoded_len_u64(zigzag_encode(delta)) as i64
+            })
+            .sum();
+        let count = next.len() as i64;
+        savings += 4 * count - encoded;
+        remaining -= count;
+        // Stop only when even the most adverse remaining deltas cannot
+        // change the decision. An exact tie uses the raw column.
+        if savings > remaining {
+            return true;
+        }
+        if savings + 3 * remaining <= 0 {
+            return false;
         }
     }
-    count >= 2 && varint_bytes < 4usize.saturating_mul(count.saturating_sub(1))
+    false
 }
 
 #[inline]
@@ -5418,16 +5421,21 @@ pub fn encode_ncb_u64_enum_bool(
         && rows
             .windows(2)
             .all(|pair| i64::try_from(i128::from(pair[1].0) - i128::from(pair[0].0)).is_ok());
-    try_encode_enum_columns(rows, use_delta_ids, Some(use_name_dict), use_code_delta)
-        .expect("NCB row count or name offsets exceed u32")
-        .0
+    try_encode_enum_columns(
+        rows,
+        use_delta_ids,
+        Some(use_name_dict),
+        Some(use_code_delta),
+    )
+    .expect("NCB row count or name offsets exceed u32")
+    .0
 }
 
 fn try_encode_enum_columns(
     rows: &[(u64, EnumBorrow<'_>, bool)],
     use_delta_ids: bool,
     force_name_dict: Option<bool>,
-    use_code_delta: bool,
+    force_code_delta: Option<bool>,
 ) -> Option<(Vec<u8>, Option<u32>)> {
     let n = rows.len();
     let row_count = u32::try_from(n).ok()?;
@@ -5448,6 +5456,7 @@ fn try_encode_enum_columns(
             }
         }
     }
+    let use_code_delta = force_code_delta.unwrap_or_else(|| should_use_code_delta_enum(&codes));
     let plain_blob_len = u32::try_from(name_bytes).ok();
     let dictionary = if force_name_dict == Some(false) {
         None
@@ -5496,11 +5505,20 @@ fn try_encode_enum_columns(
         for &c in &codes[1..] {
             let d = (c as i64) - prev;
             prev = c as i64;
-            sink.write_var_u64(zigzag_encode(d));
+            let encoded = zigzag_encode(d);
+            if encoded < 0x80 {
+                sink.write_u8(encoded as u8);
+            } else {
+                sink.write_var_u64(encoded);
+            }
         }
     } else {
-        for v in &codes {
-            sink.write_u32_le(*v);
+        let (blocks, tail) = codes.as_chunks::<32>();
+        for block in blocks {
+            sink.write_bytes(block.map(u32::to_le_bytes).as_flattened());
+        }
+        for &v in tail {
+            sink.write_u32_le(v);
         }
     }
 

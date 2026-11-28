@@ -12622,6 +12622,7 @@ dependencies = [
  "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
+ "p256",
  "rayon",
  "w3f-bls",
  "zeroize",

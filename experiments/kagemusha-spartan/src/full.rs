@@ -2996,6 +2996,21 @@ pub struct PairGens {
     pub keys_s: Option<Vec<Vec<crate::ipa::Aff<iroha_pasta::Ep>>>>,
 }
 
+/// Ordinary fixed-row commitments ordered by curve. Wallet rows come from the instance.
+pub(crate) type FixedRowKeys<'a> = (
+    &'a [crate::ipa::Aff<iroha_pasta::Eq>],
+    &'a [crate::ipa::Aff<iroha_pasta::Ep>],
+);
+
+impl PairGens {
+    pub(crate) fn fixed_row_keys(&self, kind: usize) -> Option<FixedRowKeys<'_>> {
+        Some((
+            self.keys_p.as_ref()?.get(kind)?.as_slice(),
+            self.keys_s.as_ref()?.get(kind)?.as_slice(),
+        ))
+    }
+}
+
 /// How a verifier slot takes its proof's kind: (the proof's kind, whether
 /// the slot reads it from the proof's io and selects the key by it).
 type SlotKind = (usize, bool);
@@ -3413,26 +3428,40 @@ pub fn next_gens_with_load_at(
 /// A proved uniform pair traced as circuit proofs on `gens`' generators (its
 /// accumulators are its late io).
 pub fn trace_uniform(u: UniformPair, gens: &PairGens) -> TracedPair {
-    trace_uniform_mode(u, gens, None, true)
+    trace_with_fixed_keys(u, gens, None, None).expect("valid fixed rows for the uniform pair")
 }
 
 /// Witness construction for the total Receive relation. The candidate has
 /// already passed bounded framing; canonical decoding can select the unique
 /// dummy proof. The circuit derives and authenticates that selection itself.
 pub fn trace_incoming_candidate(u: UniformPair, gens: &PairGens, original: Vec<u8>) -> TracedPair {
-    trace_uniform_mode(u, gens, Some(original), false)
+    trace_with_fixed_keys(u, gens, Some(original), None)
+        .expect("valid fixed rows for the candidate")
 }
 
-fn trace_uniform_mode(
+/// Trace with ordinary row keys only when the caller has matched the pair's programs.
+pub(crate) fn trace_with_fixed_keys(
     u: UniformPair,
     gens: &PairGens,
     incoming_original: Option<Vec<u8>>,
-    require_acceptance: bool,
-) -> TracedPair {
-    use crate::spartan::Link;
+    keys: Option<FixedRowKeys<'_>>,
+) -> Result<TracedPair, String> {
+    use crate::spartan::{Link, fixed_for_instance};
     use crate::verifier::trace_circuit;
-    let fixed_p = crate::spartan::fixed_for(&u.cp.shape, &gens.p, u.cp.as_ref(), &u.ip.io);
-    let fixed_s = crate::spartan::fixed_for(&u.cs.shape, &gens.s, u.cs.as_ref(), &u.is.io);
+    let fixed_p = fixed_for_instance(
+        &u.cp.shape,
+        &gens.p,
+        u.cp.as_ref(),
+        &u.ip.io,
+        keys.map(|k| k.0),
+    )?;
+    let fixed_s = fixed_for_instance(
+        &u.cs.shape,
+        &gens.s,
+        u.cs.as_ref(),
+        &u.is.io,
+        keys.map(|k| k.1),
+    )?;
     let r = u.r;
     let rlc = move |_: &[u8; 32]| r;
     let tr_p = trace_circuit(
@@ -3456,10 +3485,10 @@ fn trace_uniform_mode(
         &fixed_s,
     );
     assert!(
-        !require_acceptance || (tr_p.accepts && tr_s.accepts),
+        incoming_original.is_some() || (tr_p.accepts && tr_s.accepts),
         "the uniform pair's traces accept"
     );
-    TracedPair {
+    Ok(TracedPair {
         incoming_original,
         shape_p: u.cp.shape,
         acc_p: crate::deferral::claim_of(&u.pp.late[..gens.defer_p.n() + 1]),
@@ -3474,7 +3503,7 @@ fn trace_uniform_mode(
         proof_s: u.ps,
         tr_s,
         kind: u.kind,
-    }
+    })
 }
 
 /// Where P-recv's parts sit.

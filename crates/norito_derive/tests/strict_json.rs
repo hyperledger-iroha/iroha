@@ -209,6 +209,113 @@ fn empty_named_struct_accepts_only_an_empty_object() {
         .expect_err("empty strict object must reject every field");
     assert_unknown_field(error, "retired");
 }
+
+#[test]
+fn object_fields_keep_borrowed_and_escaped_keys_at_the_enclosing_cursor() {
+    let input = r#"[{"plain":{"v\u0061lue":7},"e\u0073caped":{}},false]"#;
+    let mut parser = json::Parser::new(input);
+    parser.expect(b'[').unwrap();
+    assert!(matches!(
+        parser.next_object_field(true).unwrap(),
+        Some(json::KeyRef::Borrowed("plain"))
+    ));
+    assert_eq!(StrictInner::json_deserialize(&mut parser).unwrap().value, 7);
+    assert!(matches!(
+        parser.next_object_field(false).unwrap(),
+        Some(json::KeyRef::Owned(key)) if key == "escaped"
+    ));
+    StrictEmpty::json_deserialize(&mut parser).unwrap();
+    assert!(parser.next_object_field(false).unwrap().is_none());
+    assert_eq!(parser.input_from_pos(), ",false]");
+
+    let input = r#"{"child":{"value":1,"v\u0061lue":false},"children":[]}"#;
+    let mut parser = json::Parser::new(input);
+    assert_duplicate_field(
+        StrictOuter::json_deserialize(&mut parser).unwrap_err(),
+        "value",
+    );
+    assert_eq!(parser.input_from_pos(), r#"false},"children":[]}"#);
+}
+
+#[test]
+#[allow(non_upper_case_globals)]
+fn named_decode_allows_a_const_parameter_named_like_the_first_field_flag() {
+    #[derive(JsonDeserialize)]
+    struct Record<const __norito_first: bool> {
+        value: u8,
+    }
+
+    let record = json::from_json::<Record<true>>(r#"{"value":7}"#).unwrap();
+    assert_eq!(record.value, 7);
+}
+
+#[test]
+fn strict_empty_objects_preflight_before_reporting_the_first_unknown_field() {
+    use norito::core::{DecodeLimits, DecodeResourceError, with_decode_limits_scope};
+
+    let mut parser = json::Parser::new(r#" {"unknown":0,"other":1}"#);
+    let limits = DecodeLimits::new(1, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let error = with_decode_limits_scope(limits, || StrictEmpty::json_deserialize(&mut parser))
+        .unwrap_err();
+    assert_eq!(
+        error.into_core_error().decode_resource_error(),
+        Some(DecodeResourceError::SequenceLengthExceeded {
+            length: 2,
+            limit: 1
+        })
+    );
+    assert_eq!(parser.position(), 1);
+
+    let input = r#" {"unknown":0,"other":?}"#;
+    let mut parser = json::Parser::new(input);
+    assert!(matches!(
+        StrictEmpty::json_deserialize(&mut parser),
+        Err(Error::UnexpectedCharacter { found: json::UnexpectedToken::Char('?'), byte, .. })
+            if byte == input.find('?').unwrap()
+    ));
+    assert_eq!(parser.position(), 1);
+
+    let mut parser = json::Parser::new(r#"{"\u0075nknown": 0,}"#);
+    assert_unknown_field(
+        StrictEmpty::json_deserialize(&mut parser).unwrap_err(),
+        "unknown",
+    );
+    assert_eq!(parser.input_from_pos(), " 0,}");
+}
+
+#[test]
+fn object_delimiter_errors_point_to_the_value_left_by_a_custom_decoder() {
+    mod digit {
+        use norito::json::{Error, Parser};
+
+        pub(super) fn deserialize(parser: &mut Parser<'_>) -> Result<u8, Error> {
+            parser.expect(b'1')?;
+            Ok(1)
+        }
+    }
+    #[derive(Debug, JsonDeserialize)]
+    struct Record {
+        #[norito(with = "digit")]
+        number: u8,
+    }
+
+    assert_eq!(
+        json::from_json::<Record>(r#"{"number":1}"#).unwrap().number,
+        1
+    );
+    let mut parser = json::Parser::new("{\n\"number\":12}");
+    assert!(matches!(
+        Record::json_deserialize(&mut parser),
+        Err(Error::UnexpectedCharacter {
+            found: json::UnexpectedToken::Char('2'),
+            byte: 12,
+            line: 2,
+            col: 11
+        })
+    ));
+    assert_eq!(parser.input_from_pos(), "2}");
+}
+
 #[test]
 fn tagged_unit_enum_requires_explicit_content_member() {
     let canonical = json::from_slice::<StrictEvent>(br#"{"kind":"Unit","payload":null}"#)

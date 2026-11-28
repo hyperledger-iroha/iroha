@@ -310,8 +310,11 @@ fn check_phased<C: PastaCurve>() {
     );
     assert_eq!((actual_d, actual_r), (d, r));
     let bytes = proof.to_bytes();
+    let key = fixed_commitments(&shape, &gens, &c);
+    assert!(!key.is_empty());
+    let fixed = fixed_for_instance(&shape, &gens, &c, &instance.io, Some(&key)).unwrap();
     assert_eq!(
-        prove_linked_circuit(
+        prove_linked_with_fixed(
             &shape,
             &gens,
             &instance,
@@ -319,6 +322,7 @@ fn check_phased<C: PastaCurve>() {
             &mut SpikeRng::new(seed),
             &link,
             &c,
+            &fixed,
         )
         .0
         .to_bytes(),
@@ -326,7 +330,7 @@ fn check_phased<C: PastaCurve>() {
         "fixed/link/lookup proof replays exactly after all plans are cached"
     );
     assert_eq!(
-        verify_linked_circuit(&shape, &gens, &instance, &bytes, &link, &c).unwrap(),
+        verify_linked_with_key(&shape, &gens, &instance, &bytes, &link, &c, Some(&key)).unwrap(),
         d
     );
     let mut wrong_rho = rho;

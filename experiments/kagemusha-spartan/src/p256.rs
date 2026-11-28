@@ -5,16 +5,27 @@
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{One, Zero};
+use std::sync::LazyLock;
+
+use ::p256::elliptic_curve::{
+    group::ff::PrimeField, hazmat::FieldArithmetic, point::AffineCoordinates,
+};
+use ::p256::{AffinePoint, FieldBytes, NistP256, ProjectivePoint, Scalar};
+
+static BASE_MODULUS: LazyLock<BigUint> =
+    LazyLock::new(|| hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+static SCALAR_MODULUS: LazyLock<BigUint> =
+    LazyLock::new(|| hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
 
 fn hex(s: &str) -> BigUint {
     BigUint::parse_bytes(s.as_bytes(), 16).expect("hex constant")
 }
 
 pub fn p() -> BigUint {
-    hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    BASE_MODULUS.clone()
 }
 pub fn n() -> BigUint {
-    hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+    SCALAR_MODULUS.clone()
 }
 pub fn b() -> BigUint {
     hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
@@ -39,7 +50,45 @@ pub fn modp(x: &BigInt, m: &BigUint) -> BigUint {
 }
 
 pub fn inv(x: &BigUint, m: &BigUint) -> BigUint {
+    // A canonical witness denominator can go straight through the constant-time
+    // field inversion. Keep the reference exponentiation for other moduli and
+    // unreduced inputs, including its result for zero.
+    if x < m && (m == &*BASE_MODULUS || m == &*SCALAR_MODULUS) {
+        fn inverse<F: PrimeField<Repr = FieldBytes>>(bytes: FieldBytes) -> BigUint {
+            let element = F::from_repr(bytes).expect("canonical field element");
+            BigUint::from_bytes_be(&element.invert().unwrap_or(F::ZERO).to_repr())
+        }
+        let bytes = field_bytes(x).expect("P-256 denominator fits 32 bytes");
+        return if m == &*BASE_MODULUS {
+            inverse::<<NistP256 as FieldArithmetic>::FieldElement>(bytes)
+        } else {
+            inverse::<Scalar>(bytes)
+        };
+    }
     x.modpow(&(m - 2u32), m)
+}
+
+fn field_bytes(value: &BigUint) -> Option<FieldBytes> {
+    let bytes = value.to_bytes_be();
+    let mut word = FieldBytes::default();
+    let start = word.len().checked_sub(bytes.len())?;
+    word[start..].copy_from_slice(&bytes);
+    Some(word)
+}
+
+fn affine(point: &Point) -> Option<AffinePoint> {
+    AffinePoint::from_coordinates(&field_bytes(&point.x)?, &field_bytes(&point.y)?).into_option()
+}
+
+fn coordinates(point: ProjectivePoint) -> Option<Point> {
+    if point == ProjectivePoint::IDENTITY {
+        return None;
+    }
+    let point = point.to_affine();
+    Some(Point {
+        x: BigUint::from_bytes_be(&point.x()),
+        y: BigUint::from_bytes_be(&point.y()),
+    })
 }
 
 fn sub_mod(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
@@ -56,21 +105,31 @@ pub fn on_curve(pt: &Point) -> bool {
 /// Affine addition of two points with distinct x (incomplete; `None` result
 /// would be the point at infinity, which callers never produce).
 pub fn add(a: &Point, c: &Point) -> Point {
+    add_with_slope(a, c).1
+}
+
+/// The affine witness needs both the chord and the resulting coordinates.
+pub(crate) fn add_with_slope(a: &Point, c: &Point) -> (BigUint, Point) {
     let p = p();
     assert_ne!(a.x, c.x, "incomplete addition: distinct x");
     let lam = sub_mod(&c.y, &a.y, &p) * inv(&sub_mod(&c.x, &a.x, &p), &p) % &p;
     let x3 = sub_mod(&sub_mod(&(&lam * &lam % &p), &a.x, &p), &c.x, &p);
     let y3 = sub_mod(&(&lam * sub_mod(&a.x, &x3, &p) % &p), &a.y, &p);
-    Point { x: x3, y: y3 }
+    (lam, Point { x: x3, y: y3 })
 }
 
 pub fn double(a: &Point) -> Point {
+    double_with_slope(a).1
+}
+
+/// The tangent and coordinates of the doubled affine point.
+pub(crate) fn double_with_slope(a: &Point) -> (BigUint, Point) {
     let p = p();
     let num = (BigUint::from(3u32) * &a.x * &a.x + (&p - 3u32)) % &p;
     let lam = num * inv(&(BigUint::from(2u32) * &a.y % &p), &p) % &p;
     let x3 = sub_mod(&(&lam * &lam % &p), &(BigUint::from(2u32) * &a.x % &p), &p);
     let y3 = sub_mod(&(&lam * sub_mod(&a.x, &x3, &p) % &p), &a.y, &p);
-    Point { x: x3, y: y3 }
+    (lam, Point { x: x3, y: y3 })
 }
 
 pub fn neg(a: &Point) -> Point {
@@ -83,24 +142,11 @@ pub fn neg(a: &Point) -> Point {
 
 /// Complete scalar multiplication (handles the identity internally).
 pub fn mul(base: &Point, k: &BigUint) -> Option<Point> {
-    let mut acc: Option<Point> = None;
-    for i in (0..k.bits()).rev() {
-        acc = acc.map(|a| double(&a));
-        if k.bit(i) {
-            acc = Some(match acc {
-                None => base.clone(),
-                Some(a) if a.x == base.x => {
-                    if a.y == base.y {
-                        double(&a)
-                    } else {
-                        return None;
-                    }
-                }
-                Some(a) => add(&a, base),
-            });
-        }
-    }
-    acc
+    let point = affine(base)?;
+    let reduced = k % &*SCALAR_MODULUS;
+    let scalar = Scalar::from_repr(field_bytes(&reduced).expect("reduced scalar fits 32 bytes"))
+        .expect("scalar below the group order");
+    coordinates(ProjectivePoint::from(point) * scalar)
 }
 
 pub fn mul_signed(base: &Point, k: &BigInt) -> Option<Point> {
@@ -137,17 +183,36 @@ pub fn sign(d: &BigUint, z: &BigUint, k: &BigUint) -> Signature {
 
 /// Standard ECDSA verification: x(u1 G + u2 Q) mod n == r.
 pub fn verify(q: &Point, z: &BigUint, sig: &Signature) -> bool {
+    verified_point(q, z, &sig.r, &sig.s).is_some()
+}
+
+/// Return the ECDSA scalars `u1 = z/s`, `u2 = r/s` and the checked point
+/// `u1 G + u2 Q` for comparison with the circuit's independent comb walk.
+pub(crate) fn verified_point(
+    q: &Point,
+    z: &BigUint,
+    r: &BigUint,
+    s: &BigUint,
+) -> Option<(BigUint, BigUint, Point)> {
+    use ::p256::elliptic_curve::ops::LinearCombination;
+
     let n = n();
-    if sig.r.is_zero() || sig.s.is_zero() || sig.r >= n || sig.s >= n {
-        return false;
+    if r.is_zero() || s.is_zero() || r >= &n || s >= &n {
+        return None;
     }
-    let w = inv(&sig.s, &n);
+    let w = inv(s, &n);
     let u1 = z * &w % &n;
-    let u2 = &sig.r * &w % &n;
-    match add_any(mul(&generator(), &u1), mul(q, &u2)) {
-        None => false,
-        Some(rp) => &rp.x % &n == sig.r,
-    }
+    let u2 = r * &w % &n;
+    let key = affine(q)?;
+    let scalar = |u: &BigUint| {
+        Scalar::from_repr(field_bytes(u).expect("reduced P-256 scalar fits 32 bytes"))
+            .expect("scalar below the group order")
+    };
+    let point = coordinates(ProjectivePoint::lincomb(&[
+        (ProjectivePoint::GENERATOR, scalar(&u1)),
+        (ProjectivePoint::from(key), scalar(&u2)),
+    ]))?;
+    (&point.x % &n == *r).then_some((u1, u2, point))
 }
 
 /// Short (v, v') with v = v' u (mod n), both odd, v' != 0 (Lagrange-Gauss
@@ -288,6 +353,47 @@ mod tests {
     }
 
     #[test]
+    fn witness_inverses_match_modular_exponentiation() {
+        for modulus in [p(), n(), BigUint::from(101u32)] {
+            for x in [
+                BigUint::zero(),
+                BigUint::one(),
+                &modulus - 1u32,
+                scalar_below("witness denominator", &modulus),
+                modulus.clone(),
+                &modulus * 3u32 + 7u32,
+            ] {
+                assert_eq!(inv(&x, &modulus), x.modpow(&(&modulus - 2u32), &modulus));
+            }
+        }
+    }
+
+    #[test]
+    fn witness_slopes_and_products_match_curve_equations() {
+        let modulus = p();
+        let g = generator();
+        let (tangent, two) = double_with_slope(&g);
+        assert_eq!(
+            (&tangent * &g.y * 2u32 + 3u32) % &modulus,
+            (&g.x * &g.x * 3u32) % &modulus
+        );
+        let (chord, three) = add_with_slope(&g, &two);
+        assert_eq!(
+            (&chord * sub_mod(&two.x, &g.x, &modulus)) % &modulus,
+            sub_mod(&two.y, &g.y, &modulus)
+        );
+        assert_eq!(mul(&g, &BigUint::from(2u32)), Some(two));
+        assert_eq!(mul(&g, &BigUint::from(3u32)), Some(three.clone()));
+        let mut sum = None;
+        for k in 0..19u32 {
+            assert_eq!(mul(&three, &BigUint::from(k)), sum);
+            sum = add_any(sum, Some(three.clone()));
+        }
+        assert_eq!(mul(&three, &(&n() - 1u32)), Some(neg(&three)));
+        assert_eq!(mul(&three, &(&n() + 1u32)), Some(three));
+    }
+
+    #[test]
     fn ecdsa_roundtrip_and_half_scalars() {
         let n = n();
         let d = scalar_below("d", &n);
@@ -298,5 +404,80 @@ mod tests {
         let u2 = &sig.r * inv(&sig.s, &n) % &n;
         let (v, vp) = half_scalars(&u2);
         assert!(v.bits() <= 130 && vp.bits() <= 130);
+    }
+
+    #[test]
+    fn verified_point_matches_affine_scalar_products() {
+        let n = n();
+        let d = scalar_below("verified key", &n);
+        let q = mul(&generator(), &d).unwrap();
+        let k = scalar_below("verified nonce", &n);
+        let nonce_point = mul(&generator(), &k).unwrap();
+        for z in [BigUint::zero(), &n + scalar_below("verified digest", &n)] {
+            let sig = sign(&d, &z, &k);
+            for (s, expected) in [
+                (sig.s.clone(), nonce_point.clone()),
+                (&n - &sig.s, neg(&nonce_point)),
+            ] {
+                let (u1, u2, checked) = verified_point(&q, &z, &sig.r, &s).unwrap();
+                let w = inv(&s, &n);
+                let scalars = (&z * &w % &n, &sig.r * &w % &n);
+                let affine = add_any(mul(&generator(), &scalars.0), mul(&q, &scalars.1));
+                assert_eq!((u1, u2), scalars);
+                assert_eq!(Some(&checked), affine.as_ref());
+                assert_eq!(checked, expected);
+            }
+        }
+        // A canonical coordinate can exceed the group order. Compare x modulo n.
+        let three = BigUint::from(3u32);
+        let q = Point {
+            x: &n + &three,
+            y: hex("484f0c0fda434ef0a808458914f328715d7a545e198ac7eee31dffe861b5d23f"),
+        };
+        assert!(on_curve(&q));
+        assert_eq!(
+            verified_point(&q, &BigUint::zero(), &three, &three),
+            Some((BigUint::zero(), BigUint::one(), q))
+        );
+    }
+
+    #[test]
+    fn verified_point_rejects_invalid_scalars_and_points() {
+        let n = n();
+        let g = generator();
+        let z = BigUint::from(9u32);
+        let sig = sign(&BigUint::one(), &z, &BigUint::from(7u32));
+        let rejects = |q: &Point, z: &BigUint, r: &BigUint, s: &BigUint| {
+            assert!(verified_point(q, z, r, s).is_none());
+            assert!(!verify(
+                q,
+                z,
+                &Signature {
+                    r: r.clone(),
+                    s: s.clone()
+                }
+            ));
+        };
+        for invalid in [BigUint::zero(), n.clone(), &n + 1u32] {
+            rejects(&g, &z, &invalid, &sig.s);
+            rejects(&g, &z, &sig.r, &invalid);
+        }
+        rejects(&g, &(&z + 1u32), &sig.r, &sig.s);
+        // u1 G + u2 Q = (n - 1)G + G is the identity.
+        rejects(&g, &(&n - 1u32), &BigUint::one(), &BigUint::one());
+
+        for key in [
+            Point {
+                x: g.x.clone(),
+                y: &g.y + 1u32,
+            },
+            Point {
+                x: (&g.x << 256) + &g.x,
+                y: g.y.clone(),
+            },
+        ] {
+            rejects(&key, &z, &sig.r, &sig.s);
+            assert!(mul(&key, &BigUint::one()).is_none());
+        }
     }
 }

@@ -142,6 +142,32 @@ enum OriginalTagged {
     },
 }
 #[test]
+fn container_body_runs_only_after_the_opening_delimiter_and_preserves_its_error() {
+    let mut sink = TrackingSink::new(0);
+    let reject = |_: &mut dyn JsonWriteSink| panic!("body ran before its delimiter");
+    sink.depth_limit = Some(INHERITED_DEPTH + 1);
+    assert_eq!(
+        json::write_json_container(&mut sink, '[', ']', &reject),
+        Err(BoundedJsonError::Unsupported)
+    );
+    sink.depth_limit = None;
+    assert_eq!(
+        json::write_json_container(&mut sink, '[', ']', &reject),
+        Err(BoundedJsonError::BodyTooLarge)
+    );
+    sink.limit = usize::MAX;
+    assert_eq!(
+        json::write_json_container(&mut sink, '[', ']', &|out| {
+            out.push('1')?;
+            Err(BoundedJsonError::LengthMismatch)
+        }),
+        Err(BoundedJsonError::LengthMismatch)
+    );
+    assert_eq!(sink.output, "[1");
+    assert_eq!(sink.depth, INHERITED_DEPTH);
+}
+
+#[test]
 fn original_derived_struct_refusal_preserves_inherited_depth() {
     let mut defects = Vec::new();
     audit_all_byte_refusals(

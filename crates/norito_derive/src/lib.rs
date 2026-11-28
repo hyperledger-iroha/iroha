@@ -2489,17 +2489,11 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                                 &self,
                                 out: &mut dyn norito::json::JsonWriteSink,
                             ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                out.begin_container()?;
-                                let __norito_container_result_1 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                out.push('{')?;
-                                let mut __norito_first = true;
-                                #(#writers)*
-                                out.push('}')?;
-                                ::core::result::Result::Ok(())
-                                })();
-                                out.end_container();
-                                __norito_container_result_1?;
-                                ::core::result::Result::Ok(())
+                                norito::json::write_json_container(out, '{', '}', &|out| {
+                                    let mut __norito_first = true;
+                                    #(#writers)*
+                                    ::core::result::Result::Ok(())
+                                })
                             }
                         }
                     }
@@ -2551,17 +2545,11 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                                 &self,
                                 out: &mut dyn norito::json::JsonWriteSink,
                             ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                out.begin_container()?;
-                                let __norito_container_result_2 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                out.push('[')?;
-                                let mut __norito_first = true;
-                                #(#writers)*
-                                out.push(']')?;
-                                ::core::result::Result::Ok(())
-                                })();
-                                out.end_container();
-                                __norito_container_result_2?;
-                                ::core::result::Result::Ok(())
+                                norito::json::write_json_container(out, '[', ']', &|out| {
+                                    let mut __norito_first = true;
+                                    #(#writers)*
+                                    ::core::result::Result::Ok(())
+                                })
                             }
                         }
                     }
@@ -2660,14 +2648,10 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                             quote!(#(#serializers)*)
                         } else {
                             quote! {
-                                out.begin_container()?;
-                                let result = (|| {
-                                    out.push('[')?;
+                                norito::json::write_json_container(out, '[', ']', &|out| {
                                     #(#serializers)*
-                                    out.push(']')
-                                })();
-                                out.end_container();
-                                result?;
+                                    ::core::result::Result::Ok(())
+                                })?;
                             }
                         };
                         (quote!(Self::#v_ident(#(#bindings),*)), Some(payload))
@@ -2693,15 +2677,11 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                             writers.push(attrs.named_field_writer(&key, quote!(#binding)));
                         }
                         let payload = quote! {
-                            out.begin_container()?;
-                            let result = (|| {
-                                out.push('{')?;
+                            norito::json::write_json_container(out, '{', '}', &|out| {
                                 let mut __norito_first = true;
                                 #(#writers)*
-                                out.push('}')
-                            })();
-                            out.end_container();
-                            result?;
+                                ::core::result::Result::Ok(())
+                            })?;
                         };
                         (quote!(Self::#v_ident { #(#patterns),* }), Some(payload))
                     }
@@ -2742,14 +2722,10 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                         &self,
                         out: &mut dyn norito::json::JsonWriteSink,
                     ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                        out.begin_container()?;
-                        let result = (|| {
-                            out.push('{')?;
+                        norito::json::write_json_container(out, '{', '}', &|out| {
                             #write_variant
-                            out.push('}')
-                        })();
-                        out.end_container();
-                        result
+                            ::core::result::Result::Ok(())
+                        })
                     }
                 }
             }
@@ -2868,29 +2844,22 @@ fn derive_struct_json_deserialize(
             }
             let field_loop = if arms.is_empty() && container_attrs.deny_unknown_fields {
                 quote! {
-                    if !parser.try_consume_char(b'}')? {
-                        parser.skip_ws();
-                        let key = parser.parse_key()?;
+                    if let ::core::option::Option::Some(key) = parser.next_object_field(true)? {
                         return Err(norito::json::Error::unknown_field(key.as_str()));
                     }
                 }
             } else {
                 quote! {
-                    if !parser.try_consume_char(b'}')? {
-                        loop {
-                            parser.skip_ws();
-                            let key = parser.parse_key()?;
-                            match key.as_str() {
+                    let mut key = parser.next_object_field(true)?;
+                    loop {
+                        match key {
+                            ::core::option::Option::Some(key) => match key.as_str() {
                                 #( #arms, )*
                                 #unknown_field_arm
-                            }
-                            parser.skip_ws();
-                            if parser.try_consume_char(b',')? {
-                                continue;
-                            }
-                            parser.expect(b'}')?;
-                            break;
+                            },
+                            ::core::option::Option::None => break,
                         }
+                        key = parser.next_object_field(false)?;
                     }
                 }
             };
@@ -2900,10 +2869,6 @@ fn derive_struct_json_deserialize(
                 impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
                     #[allow(clippy::useless_let_if_seq)]
                     fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
-                        parser.skip_ws();
-                        parser.preflight_object_entries()?;
-                        parser.expect(b'{')?;
-                        parser.skip_ws();
                         #(#inits)*
                         #field_loop
                         Ok(Self { #( #finals ),* })

@@ -550,7 +550,9 @@ credit-digest records are preserved.
 ## 9. The native side
 
 - **Programs:** eight public verifier programs, one per kind and side, holding instructions, constants and geometry
-  and no witness data (`program_artifact.rs`). A root-signed manifest pins them (`engine.rs`).
+  and no witness data (`program_artifact.rs`). Import checks the formal degrees of the matrix program. A root-signed
+  manifest pins all eight programs. The engine reuses the selected program’s fixed-row commitments on its installed
+  generators and decodes the wallet-row commitment from each instance (`engine.rs`).
 - **The engine** verifies every output against its program, checks both matrix accumulators and the generator claims,
   and takes fresh OS entropy for every proof's masks and the pair's μ.
 - **Custody:**

@@ -21,6 +21,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 #[path = "mldsa_matrix_pair.rs"]
 mod matrix_pair;
 
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+#[path = "mldsa_ntt_neon.rs"]
+mod ntt_neon;
+#[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+use self::{scalar_invntt_tomont as invntt_tomont, scalar_ntt as ntt};
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+use ntt_neon::{invntt_tomont, ntt};
+
 const N: usize = 256;
 const Q: i32 = 8_380_417;
 const D: u32 = 13;
@@ -88,7 +96,11 @@ fn reduce32(a: i32) -> i32 {
 fn caddq(a: i32) -> i32 {
     a + ((a >> 31) & Q)
 }
-fn ntt(poly: &mut Poly) {
+#[cfg(any(
+    test,
+    not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))
+))]
+fn scalar_ntt(poly: &mut Poly) {
     let mut k = 0;
     let mut len = 128;
     while len > 0 {
@@ -106,7 +118,11 @@ fn ntt(poly: &mut Poly) {
         len >>= 1;
     }
 }
-fn invntt_tomont(poly: &mut Poly) {
+#[cfg(any(
+    test,
+    not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))
+))]
+fn scalar_invntt_tomont(poly: &mut Poly) {
     const F: i32 = 41_978;
     let mut k = N;
     let mut len = 1;
@@ -598,19 +614,39 @@ pub(super) fn pack_verified_w1(
         *az = reduce32(*az - montgomery_reduce(i64::from(c) * i64::from(t1)));
     }
     invntt_tomont(az);
-    let mut high = Poly::default();
-    for (high, &r) in high.coeffs.iter_mut().zip(&az.coeffs) {
-        *high = decompose(gamma2, caddq(r)).0;
+    if gamma2 == (Q - 1) / 88 {
+        encode_hinted_high_bits::<{ (Q - 1) / 88 }>(output, az, hints);
+    } else {
+        debug_assert_eq!(gamma2, (Q - 1) / 32);
+        encode_hinted_high_bits::<{ (Q - 1) / 32 }>(output, az, hints);
     }
-    let modulus = (Q - 1) / (2 * gamma2);
+}
+
+/// FIPS 204 w1Encode after the inverse transform, with the suite's fixed field width.
+fn encode_hinted_high_bits<const GAMMA2: i32>(output: &mut [u8], row: &Poly, hints: &[u8]) {
+    let mut high = row.coeffs.map(|r| decompose(GAMMA2, caddq(r)).0 as u8);
+    let modulus = (Q - 1) / (2 * GAMMA2);
     for &index in hints {
         let i = usize::from(index);
-        let (hi, lo) = decompose(gamma2, caddq(az.coeffs[i]));
-        high.coeffs[i] = if lo > 0 { hi + 1 } else { hi - 1 }.rem_euclid(modulus);
+        let (hi, lo) = decompose(GAMMA2, caddq(row.coeffs[i]));
+        high[i] = (if lo > 0 { hi + 1 } else { hi - 1 }).rem_euclid(modulus) as u8;
     }
-    let bits = if gamma2 == (Q - 1) / 88 { 6 } else { 4 };
-    pack_poly(output, &high, bits, |coeff| coeff as u32);
+    if GAMMA2 == (Q - 1) / 88 {
+        for (dst, &[a, b, c, d]) in output
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(high.as_chunks::<4>().0)
+        {
+            *dst = [a | b << 6, b >> 2 | c << 4, c >> 4 | d << 2];
+        }
+    } else {
+        for (dst, &[a, b]) in output.iter_mut().zip(high.as_chunks::<2>().0) {
+            *dst = a | b << 4;
+        }
+    }
 }
+
 fn pack_t0(output: &mut [u8], value: &Poly) {
     pack_poly(output, value, 13, |coeff| ((1 << (D - 1)) - coeff) as u32);
 }
@@ -897,6 +933,34 @@ mod tests {
                     group[bit / 8] = 1 << (bit % 8);
                 }
                 compare(&input);
+            }
+        }
+    }
+    #[test]
+    fn transforms_match_scalar_butterflies_coefficient_for_coefficient() {
+        for inverse in [false, true] {
+            for seed in [0_u32, 1, 0x8549_ad11] {
+                let mut rng = seed;
+                let coefficients = array::from_fn(|i| {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    match i % 7 {
+                        0 => Q / 2,
+                        1 => -Q / 2,
+                        _ => (rng % Q as u32) as i32 - Q / 2,
+                    }
+                });
+                let mut poly = Poly {
+                    coeffs: coefficients,
+                };
+                let mut reference = poly.clone();
+                if inverse {
+                    scalar_invntt_tomont(&mut reference);
+                    invntt_tomont(&mut poly);
+                } else {
+                    scalar_ntt(&mut reference);
+                    ntt(&mut poly);
+                }
+                assert_eq!(poly.coeffs, reference.coeffs);
             }
         }
     }

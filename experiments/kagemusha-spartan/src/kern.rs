@@ -1,7 +1,6 @@
 //! Prover kernels of the committed sumchecks (review lane ebb983).
 //!
-//! Same round values and folded tables as `spartan::round_values` and
-//! `spartan::fold_top`, as exact field elements, with less work per row:
+//! Each round computes its grid values and folds the multilinear tables:
 //!
 //! - Round polynomials are accumulated on `{0, 1, inf}^k` (the value at
 //!   infinity is the leading coefficient along that axis) and converted to the

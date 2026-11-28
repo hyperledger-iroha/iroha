@@ -1020,8 +1020,8 @@ pub mod json {
     };
     #[doc(hidden)]
     pub use bounded::{
-        write_json_field_prefix, write_json_field_value, write_json_named_field,
-        write_json_variant_header,
+        write_json_container, write_json_field_prefix, write_json_field_value,
+        write_json_named_field, write_json_variant_header,
     };
     pub use bounded_frame_hex::{write_canonical_json_hex_to, write_frame_json_hex_to};
     #[doc(hidden)]
@@ -4810,6 +4810,28 @@ pub mod json {
         #[doc(hidden)]
         pub fn preflight_array_entries(&mut self) -> Result<usize, Error> {
             self.preflight_container_entries(b'[')
+        }
+        /// Read the next key of a derived JSON object, consuming its colon.
+        ///
+        /// Pass `first` when entering the object so its entries are checked before
+        /// reading any fields. After decoding each value, pass `false` to consume
+        /// the delimiter. A closing brace ends the object and returns `None`.
+        ///
+        /// # Errors
+        /// Propagates lexical, resource-limit, key, and delimiter errors.
+        #[doc(hidden)]
+        pub fn next_object_field(&mut self, first: bool) -> Result<Option<KeyRef<'a>>, Error> {
+            if first {
+                self.preflight_object_entries()?;
+                self.expect(b'{')?;
+                if self.try_consume_char(b'}')? {
+                    return Ok(None);
+                }
+            } else if !self.try_consume_char(b',')? {
+                self.expect(b'}')?;
+                return Ok(None);
+            }
+            self.parse_key().map(Some)
         }
         /// Borrow the exact source spelling of the next JSON value.
         ///

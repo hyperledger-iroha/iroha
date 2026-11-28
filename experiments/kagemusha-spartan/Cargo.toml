@@ -26,6 +26,7 @@ zeroize = "1.8.2"
 num-bigint = "0.4.8"
 num-integer = "0.1.46"
 num-traits = "0.2.19"
+p256 = { version = "0.14.0", default-features = false, features = ["alloc", "arithmetic"] }
 norito = { path = "../../crates/norito", default-features = false, features = ["base-codec"] }
 
 [dev-dependencies]

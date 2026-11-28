@@ -23,8 +23,7 @@ use rayon::prelude::*;
 
 use crate::fs::{Scalar, SpikeRng, Transcript};
 use crate::grid::{
-    Extender, boolean_positions, eq_table, grid_vars, grid_weights, lagrange3, pow3, pow4,
-    slot_positions,
+    boolean_positions, eq_table, grid_vars, grid_weights, lagrange3, pow3, pow4, slot_positions,
 };
 use crate::ipa::{self, Aff, Claim, F, Gens, IpaProof};
 use crate::r1cs::{self, Circuit, Instance, Rel, Shape, ToyCircuit, Witness};
@@ -554,91 +553,8 @@ pub(crate) fn relation<S: Scalar>(
     (b, kappa, eq_table(r_row), coefficient, r_col.to_vec())
 }
 
-fn fold_top<S: Field>(table: &[S], r: &[S]) -> Vec<S> {
-    let low = table.len() >> r.len();
-    let eq_r = eq_table(r);
-    (0..low)
-        .into_par_iter()
-        .map(|j| {
-            eq_r.iter()
-                .enumerate()
-                .map(|(hi, e)| *e * table[hi * low + j])
-                .sum()
-        })
-        .collect()
-}
-
-fn add_into<S: Field>(mut a: Vec<S>, b: Vec<S>) -> Vec<S> {
-    a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-    a
-}
-
-/// Grid values of `t(Y) = sum_low e(low) (A B - C)(Y, low)` (outer, `e` given)
-/// or `sum_low (A B)(Y, low)` (inner, `c` and `e` absent).
-fn round_values<S: Field>(
-    extender: &Extender,
-    a: &[S],
-    b: &[S],
-    c: Option<&[S]>,
-    e: Option<&[S]>,
-) -> Vec<S> {
-    let k = extender.k;
-    let (cube, grid) = (1 << k, pow3(k));
-    let low = a.len() >> k;
-    (0..low)
-        .into_par_iter()
-        .with_min_len(64)
-        .fold(
-            || {
-                (
-                    vec![S::ZERO; grid],
-                    vec![S::ZERO; 3 * cube],
-                    vec![S::ZERO; 3 * grid],
-                )
-            },
-            |(mut acc, mut input, mut ext), j| {
-                for hi in 0..cube {
-                    input[hi] = a[hi * low + j];
-                    input[cube + hi] = b[hi * low + j];
-                    if let Some(c) = c {
-                        input[2 * cube + hi] = c[hi * low + j];
-                    }
-                }
-                let (ga, rest) = ext.split_at_mut(grid);
-                let (gb, gc) = rest.split_at_mut(grid);
-                extender.extend(&input[..cube], ga);
-                extender.extend(&input[cube..2 * cube], gb);
-                match (c, e) {
-                    (Some(_), Some(e)) => {
-                        extender.extend(&input[2 * cube..], gc);
-                        let weight = e[j];
-                        for g in 0..grid {
-                            acc[g] += weight * (ga[g] * gb[g] - gc[g]);
-                        }
-                    }
-                    _ => {
-                        for g in 0..grid {
-                            acc[g] += ga[g] * gb[g];
-                        }
-                    }
-                }
-                (acc, input, ext)
-            },
-        )
-        .map(|(acc, _, _)| acc)
-        .reduce(|| vec![S::ZERO; grid], add_into)
-}
-
 /// A round's grid values committed at its slot's base-4 positions.
 fn commit_values<C: PastaCurve>(gens: &Gens<C>, offset: usize, values: &[F<C>], blind: F<C>) -> C {
-    if ipa::old_kernels() {
-        let bases: Vec<Aff<C>> = slot_positions(grid_vars(values.len()))
-            .iter()
-            .map(|p| gens.g[offset + p])
-            .collect();
-        return msm_secret::<C>(values, &bases, MemoryBudget::DEFAULT).expect("msm")
-            + C::from(gens.h) * blind;
-    }
     // The slot's fixed-base table holds its grid generators and H: one table
     // MSM gives the same group element.
     let table = gens.round_table(offset, values.len());
@@ -710,11 +626,8 @@ pub static TABLE_BUILD: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
 /// Builds (or finds) the commitment table for `shape` before timing, and
 /// returns its build time; zero when tables are off.
 pub fn warm_table<C: PastaCurve>(gens: &Gens<C>, shape: &Shape) -> f64 {
-    if !ipa::old_kernels() {
-        // The round slots' tables are per-shape setup too.
-        for slot in slots(shape) {
-            let _ = gens.round_table(slot.offset, pow3(slot.k));
-        }
+    for slot in slots(shape) {
+        let _ = gens.round_table(slot.offset, pow3(slot.k));
     }
     if !table_commits() {
         return 0.0;
@@ -882,21 +795,11 @@ pub(crate) fn commit_rows_lanes<C: PastaCurve>(
         .filter(|(_, g)| g.is_none())
         .map(|(r, _)| (r, &w[r * cols..r * cols + active]))
         .collect();
-    let old = ipa::old_kernels();
-    // The new kernels check the rows' bounds, and blind and normalise the
-    // sums, one row per task instead of one row after another.
-    let columns: Vec<BoundedSecretScalars<F<C>>> = if old {
-        lanes
-            .iter()
-            .map(|(r, row)| bounded_row::<C>(row, bounds[*r]))
-            .collect()
-    } else {
-        lanes
-            .par_iter()
-            .with_max_len(1)
-            .map(|(r, row)| bounded_row::<C>(row, bounds[*r]))
-            .collect()
-    };
+    let columns: Vec<BoundedSecretScalars<F<C>>> = lanes
+        .par_iter()
+        .with_max_len(1)
+        .map(|(r, row)| bounded_row::<C>(row, bounds[*r]))
+        .collect();
     let checked = clock.elapsed().as_secs_f64();
     let lane_sums = column_sums(gens, active, &columns, table_commits());
     let mut sums: Vec<C> = grouped.iter().map(|g| g.unwrap_or(C::identity())).collect();
@@ -905,15 +808,12 @@ pub(crate) fn commit_rows_lanes<C: PastaCurve>(
     }
     let summed = clock.elapsed().as_secs_f64();
     let blinded = |(sum, r): (C, usize)| (sum + C::from(gens.h) * blinds[r]).to_affine();
-    let out = if old {
-        sums.into_iter().zip(range).map(blinded).collect()
-    } else {
-        sums.into_par_iter()
-            .zip(range.into_par_iter())
-            .with_max_len(1)
-            .map(blinded)
-            .collect()
-    };
+    let out = sums
+        .into_par_iter()
+        .zip(range.into_par_iter())
+        .with_max_len(1)
+        .map(blinded)
+        .collect();
     let done = clock.elapsed().as_secs_f64();
     let mut split = COMMIT_SPLIT.lock().unwrap();
     split[0] += checked;
@@ -1103,7 +1003,7 @@ pub fn verify_circuit<C: PastaCurve>(
     bytes: &[u8],
     circuit: &dyn Circuit<F<C>>,
 ) -> Result<(), String> {
-    let fixed = fixed_for_verifier(shape, gens, circuit, &inst.io)?;
+    let fixed = fixed_for_instance(shape, gens, circuit, &inst.io, None)?;
     verify_inner(
         shape,
         gens,
@@ -1128,26 +1028,32 @@ pub fn fixed_for<C: PastaCurve>(
     circuit: &dyn Circuit<F<C>>,
     io: &[F<C>],
 ) -> Vec<Aff<C>> {
-    let mut fixed = wallet_commitments::<C>(circuit, io)
-        .expect("a trusted instance names valid wallet row commitments");
-    fixed.extend(fixed_commitments(shape, gens, circuit));
-    fixed
+    fixed_for_instance(shape, gens, circuit, io, None)
+        .expect("a trusted instance has a valid fixed-row layout and wallet commitments")
 }
 
-/// Fixed-row assembly at the verifier boundary. Check the wallet inputs
-/// before computing the circuit's ordinary verification-key commitments.
-fn fixed_for_verifier<C: PastaCurve>(
+/// Decode this instance's wallet rows and append the ordinary circuit constants.
+/// A mounted key must be the circuit's key on these exact generators.
+pub(crate) fn fixed_for_instance<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,
     circuit: &dyn Circuit<F<C>>,
     io: &[F<C>],
+    mounted_key: Option<&[Aff<C>]>,
 ) -> Result<Vec<Aff<C>>, String> {
     let nf = circuit.fixed_rows(shape);
     if nf > shape.rows() || circuit.wallet_rows() > nf {
         return Err("invalid fixed-row layout".into());
     }
     let mut fixed = wallet_commitments::<C>(circuit, io)?;
-    fixed.extend(fixed_commitments(shape, gens, circuit));
+    if let Some(key) = mounted_key {
+        if key.len() != nf - fixed.len() {
+            return Err("invalid fixed-row verification key".into());
+        }
+        fixed.extend_from_slice(key);
+    } else {
+        fixed.extend(fixed_commitments(shape, gens, circuit));
+    }
     Ok(fixed)
 }
 
@@ -1521,20 +1427,13 @@ fn prove_inner<C: PastaCurve>(
     let mut outer = Vec::new();
     let mut rx: Vec<Vec<F<C>>> = Vec::new();
     let mut position = 0;
-    let old_kernels = ipa::old_kernels();
-    // An honest prover's first outer round has zero Boolean points (the
-    // relation holds on every row); `ZKS_OUTER=exact` computes them anyway.
+    // An honest prover's first outer round vanishes on every Boolean point.
     let assume_satisfied = cheat == Cheat::Honest;
     for (i, &k) in shape.outer_blocks().iter().enumerate() {
-        let extender = Extender::new(k);
         let basis = crate::kern::Basis::new(k);
         let e_low = crate::prof::time("o.eq", || eq_table(&tau[position + k..]));
         let values = crate::prof::time("o.round", || {
-            if old_kernels {
-                round_values(&extender, &a, &b, Some(&c), Some(&e_low))
-            } else {
-                crate::kern::outer_round(&basis, &a, &b, &c, &e_low, i == 0 && assume_satisfied)
-            }
+            crate::kern::outer_round(&basis, &a, &b, &c, &e_low, i == 0 && assume_satisfied)
         });
         let mut blind: F<C> = rng.scalar();
         let mut commitment = crate::prof::time("o.commit", || {
@@ -1563,15 +1462,9 @@ fn prove_inner<C: PastaCurve>(
         t.point(b"outer", &commitment);
         let r: Vec<F<C>> = round_challenges(&mut t, k);
         let fold_clock = Instant::now();
-        if old_kernels {
-            a = fold_top(&a, &r);
-            b = fold_top(&b, &r);
-            c = fold_top(&c, &r);
-        } else {
-            a = crate::kern::fold_top(&a, &r, None);
-            b = crate::kern::fold_top(&b, &r, None);
-            c = crate::kern::fold_top(&c, &r, None);
-        }
+        a = crate::kern::fold_top(&a, &r, None);
+        b = crate::kern::fold_top(&b, &r, None);
+        c = crate::kern::fold_top(&c, &r, None);
         crate::prof::add("o.fold", fold_clock.elapsed().as_secs_f64());
         outer.push(commitment);
         tail_values.push(values);
@@ -1598,19 +1491,14 @@ fn prove_inner<C: PastaCurve>(
     let mut ry = Vec::new();
     let mut start = 0;
     for (i, &k) in shape.inner_blocks().iter().enumerate() {
-        let extender = Extender::new(k);
         let basis = crate::kern::Basis::new(k);
         // Which corners of this round's variables hold anything: the public
         // half of z is zero beyond the public inputs, and a padded witness
         // has empty rows.
-        let support = (!old_kernels && m.len() >> k >= crate::kern::SEGMENT)
+        let support = (m.len() >> k >= crate::kern::SEGMENT)
             .then(|| crate::prof::time("i.support", || crate::kern::support(k, &m, &z)));
         let values = crate::prof::time("i.round", || {
-            if old_kernels {
-                round_values(&extender, &m, &z, None, None)
-            } else {
-                crate::kern::inner_round(&basis, &m, &z, support.as_ref())
-            }
+            crate::kern::inner_round(&basis, &m, &z, support.as_ref())
         });
         let blind: F<C> = rng.scalar();
         let commitment = crate::prof::time("i.commit", || {
@@ -1620,13 +1508,8 @@ fn prove_inner<C: PastaCurve>(
         let r: Vec<F<C>> = inner_challenges(&mut t, shape, start, k);
         start += k;
         let fold_clock = Instant::now();
-        if old_kernels {
-            m = fold_top(&m, &r);
-            z = fold_top(&z, &r);
-        } else {
-            m = crate::kern::fold_top(&m, &r, support.as_ref());
-            z = crate::kern::fold_top(&z, &r, support.as_ref());
-        }
+        m = crate::kern::fold_top(&m, &r, support.as_ref());
+        z = crate::kern::fold_top(&z, &r, support.as_ref());
         crate::prof::add("i.fold", fold_clock.elapsed().as_secs_f64());
         inner.push(commitment);
         tail_values.push(values);
@@ -1774,6 +1657,19 @@ pub fn prove_linked_circuit<C: PastaCurve>(
     circuit: &dyn Circuit<F<C>>,
 ) -> (Proof<C>, [u8; 32], [u8; 32]) {
     let fixed = fixed_for(shape, gens, circuit, &inst.io);
+    prove_linked_with_fixed(shape, gens, inst, wit, rng, link, circuit, &fixed)
+}
+
+pub(crate) fn prove_linked_with_fixed<C: PastaCurve>(
+    shape: &Shape,
+    gens: &Gens<C>,
+    inst: &Instance<F<C>>,
+    wit: &Witness<F<C>>,
+    rng: &mut SpikeRng,
+    link: &Link,
+    circuit: &dyn Circuit<F<C>>,
+    fixed: &[Aff<C>],
+) -> (Proof<C>, [u8; 32], [u8; 32]) {
     let (proof, _, out) = prove_inner(
         shape,
         gens,
@@ -1785,7 +1681,7 @@ pub fn prove_linked_circuit<C: PastaCurve>(
         &[],
         link,
         circuit,
-        &fixed,
+        fixed,
     );
     let (word, r) = out.expect("linked proof");
     (proof, word, r)
@@ -1800,7 +1696,20 @@ pub fn verify_linked_circuit<C: PastaCurve>(
     link: &Link,
     circuit: &dyn Circuit<F<C>>,
 ) -> Result<[u8; 32], String> {
-    let fixed = fixed_for_verifier(shape, gens, circuit, &inst.io)?;
+    verify_linked_with_key(shape, gens, inst, bytes, link, circuit, None)
+}
+
+/// The key is the selected circuit's ordinary fixed rows on these generators.
+pub(crate) fn verify_linked_with_key<C: PastaCurve>(
+    shape: &Shape,
+    gens: &Gens<C>,
+    inst: &Instance<F<C>>,
+    bytes: &[u8],
+    link: &Link,
+    circuit: &dyn Circuit<F<C>>,
+    key: Option<&[Aff<C>]>,
+) -> Result<[u8; 32], String> {
+    let fixed = fixed_for_instance(shape, gens, circuit, &inst.io, key)?;
     verify_inner(shape, gens, inst, bytes, true, &[], link, circuit, &fixed)
         .map(|o| o.expect("linked").0)
 }
@@ -2109,6 +2018,10 @@ mod wallet_input_tests {
         let commitment = row_commitment(&shape, &gens, &wit.w[last..]);
         inst.io.extend(limbs_of_point::<Vesta>(&commitment));
         let fixed = fixed_for(&shape, &gens, &WalletToy, &inst.io);
+        let mounted =
+            |io: &[F<Vesta>]| fixed_for_instance(&shape, &gens, &WalletToy, io, Some(&[]));
+        assert_eq!(mounted(&inst.io).unwrap(), fixed);
+        assert!(fixed_for_instance(&shape, &gens, &WalletToy, &inst.io, Some(&fixed)).is_err());
         let (proof, _) = prove_circuit(&shape, &gens, &inst, &wit, &mut rng, &WalletToy);
         let bytes = proof.to_bytes();
         assert!(verify_circuit(&shape, &gens, &inst, &bytes, &WalletToy).is_ok());
@@ -2126,6 +2039,7 @@ mod wallet_input_tests {
         );
 
         let rejected = |bad: &Instance<F<Vesta>>, label: &str| {
+            assert!(mounted(&bad.io).is_err(), "{label}");
             assert!(
                 verify_circuit(&shape, &gens, bad, &bytes, &WalletToy).is_err(),
                 "uncached verifier: {label}"
@@ -2163,6 +2077,7 @@ mod wallet_input_tests {
         );
         let mut other_inst = inst.clone();
         other_inst.io[r1cs::NUM_PUBLIC..].copy_from_slice(&limbs_of_point::<Vesta>(&other));
+        assert_eq!(mounted(&other_inst.io).unwrap(), vec![other]);
         assert_eq!(
             verify_circuit_with(&shape, &gens, &other_inst, &bytes, &WalletToy, &fixed),
             Err("cached wallet commitments do not match instance io".into())

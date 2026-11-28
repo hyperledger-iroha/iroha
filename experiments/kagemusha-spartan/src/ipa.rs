@@ -41,29 +41,36 @@ pub struct Gens<C: PastaCurve> {
 /// (`ZKS_KBENCH=roundcommit`: 0.19 ms against 0.51 ms for the generic MSM).
 const ROUND_WINDOW: usize = 9;
 
-/// The backend has one pinned prover implementation. Benchmark environment
-/// variables cannot change a native wallet's cryptographic execution path.
-pub fn old_kernels() -> bool {
-    false
-}
-
 impl<C: PastaCurve> Gens<C> {
     /// Derive `g[i] = H_curve(GENERATOR_DOMAIN, LE64(i))`, with `h` at `n`
     /// and `u` at `n + 1`. The full capacity therefore identifies the
     /// blinding bases, even when only a prefix of `g` is used.
     pub fn new(n: usize) -> Self {
-        let points: Vec<C> = (0..n + 2)
-            .into_par_iter()
-            .map(|i| {
-                C::hash_to_curve(GENERATOR_DOMAIN, &(i as u64).to_le_bytes())
-                    .expect("hash to curve")
-            })
-            .collect();
-        let affine = iroha_pasta::curve::batch_normalize(&points);
+        // Normalize each public hash-to-curve batch directly into its final slots.
+        const MAX_BATCH: usize = 2048;
+        let mut affine = vec![C::AffineExt::default(); n + 2];
+        let batch_size = affine
+            .len()
+            .div_ceil(rayon::current_num_threads())
+            .min(MAX_BATCH);
+        affine
+            .par_chunks_mut(batch_size)
+            .enumerate()
+            .for_each(|(batch, out)| {
+                let first = batch * batch_size;
+                let messages: Vec<_> = (first..first + out.len())
+                    .map(|i| (i as u64).to_le_bytes())
+                    .collect();
+                let points =
+                    C::hash_to_curve_batch(GENERATOR_DOMAIN, &messages).expect("hash to curve");
+                C::batch_normalize(&points, out);
+            });
+        let u = affine.pop().expect("U generator");
+        let h = affine.pop().expect("H generator");
         Self {
-            g: affine[..n].to_vec(),
-            h: affine[n],
-            u: affine[n + 1],
+            g: affine,
+            h,
+            u,
             tables: Default::default(),
             round_tables: Default::default(),
         }
@@ -306,9 +313,7 @@ pub fn prove<C: PastaCurve>(
     }
     let u_point = begin(gens, t, &p, &kappa);
     let h = C::from(gens.h);
-    let old = old_kernels();
-    // U as a base of the L/R sums (the new kernels fold the value and blind
-    // terms into each sum instead of four separate scalar multiplications).
+    // Include the value and the blind in each side of the opening.
     let u_affine = group::Curve::to_affine(&u_point);
     let mut g = gens.g.clone();
     let mut lr = Vec::with_capacity(n.trailing_zeros() as usize);
@@ -317,20 +322,7 @@ pub fn prove<C: PastaCurve>(
         let half = len / 2;
         let (lam, mu): (F<C>, F<C>) = (rng.scalar(), rng.scalar());
         let lr_clock = std::time::Instant::now();
-        let (l, r) = if old {
-            let (x_lo, x_hi) = x.split_at(half);
-            let (b_lo, b_hi) = b.split_at(half);
-            let (g_lo, g_hi) = g[..len].split_at(half);
-            let l = msm_secret::<C>(x_lo, g_hi, MemoryBudget::DEFAULT).expect("msm")
-                + u_point * inner(x_lo, b_hi)
-                + h * lam;
-            let r = msm_secret::<C>(x_hi, g_lo, MemoryBudget::DEFAULT).expect("msm")
-                + u_point * inner(x_hi, b_lo)
-                + h * mu;
-            (l.to_affine(), r.to_affine())
-        } else {
-            // L and R at the same time, each one sum over its generators, U
-            // and H: the same group elements as above.
+        let (l, r) = {
             let (x_lo, x_hi) = x.split_at(half);
             let (b_lo, b_hi) = b.split_at(half);
             let (g_lo, g_hi) = g[..len].split_at(half);
@@ -548,6 +540,23 @@ mod generator_tests {
                 "Pallas {index}"
             );
             assert_eq!(encoded::<Vesta>(v.to_affine()), expected_v, "Vesta {index}");
+        }
+    }
+
+    #[test]
+    fn generator_batches_preserve_indices_and_blinding_bases() {
+        fn check<C: PastaCurve>(n: usize) {
+            let gens = Gens::<C>::new(n);
+            assert_eq!(gens.g.len(), n);
+            for (index, point) in gens.g.iter().chain([&gens.h, &gens.u]).enumerate() {
+                let expected =
+                    C::hash_to_curve(GENERATOR_DOMAIN, &(index as u64).to_le_bytes()).unwrap();
+                assert_eq!(*point, expected.to_affine());
+            }
+        }
+        for n in [0, 1, 35] {
+            check::<Pallas>(n);
+            check::<Vesta>(n);
         }
     }
 

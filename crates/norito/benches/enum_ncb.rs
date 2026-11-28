@@ -108,6 +108,27 @@ fn bench_enum_encode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
+fn bench_enum_code_patterns(c: &mut Criterion) {
+    let mut group = c.benchmark_group("adaptive_enum_codes");
+    for pattern in ["steady_codes", "early_outlier", "wide_codes"] {
+        let rows: Vec<_> = (0..4096u32)
+            .map(|i| {
+                let code = match pattern {
+                    "early_outlier" if i > 0 => u32::MAX - (i - 1),
+                    "wide_codes" if i % 2 == 0 => 0,
+                    "wide_codes" => u32::MAX,
+                    _ => i,
+                };
+                (u64::from(i) * 3, ncb::EnumBorrow::Code(code), i % 5 == 0)
+            })
+            .collect();
+        group.bench_with_input(BenchmarkId::new(pattern, rows.len()), &rows, |b, rows| {
+            b.iter(|| ncb::encode_rows_u64_enum_bool_adaptive(std::hint::black_box(rows)))
+        });
+    }
+    group.finish();
+}
+#[cfg(feature = "bench-internal")]
 fn bench_enum_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("enum_decode");
     for &n in &[64usize, 512, 4096] {
@@ -373,7 +394,12 @@ fn bench_enum_decode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
-criterion_group!(benches, bench_enum_encode, bench_enum_decode);
+criterion_group!(
+    benches,
+    bench_enum_encode,
+    bench_enum_code_patterns,
+    bench_enum_decode
+);
 #[cfg(feature = "bench-internal")]
 criterion_main!(benches);
 #[cfg(not(feature = "bench-internal"))]

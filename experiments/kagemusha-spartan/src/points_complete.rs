@@ -35,7 +35,15 @@ impl<F: PrimeField> E<F> {
         }
     }
     fn sub(&self, b: &Self) -> Self {
-        self.add(&b.scale(-F::ONE))
+        Self {
+            lin: plus(&self.lin, &scaled(&b.lin, -F::ONE)),
+            values: self
+                .values
+                .iter()
+                .zip(&b.values)
+                .map(|(a, b)| *a - b)
+                .collect(),
+        }
     }
 }
 struct B<F: PrimeField> {
@@ -84,14 +92,14 @@ impl<F: PrimeField> B<F> {
         self.a.widths.push(width);
         self.own(k)
     }
-    fn equal(&mut self, a: &E<F>, b: &E<F>) {
+    fn require_zero(&mut self, expression: Lin<F>) {
         self.a
             .rows
-            .push([a.sub(b).lin, constant(vec![F::ONE; self.n]), vec![]]);
+            .push([expression, constant(vec![F::ONE; self.n]), vec![]]);
     }
     fn put(&mut self, k: usize, v: &E<F>) {
         self.a.values[k] = v.values.clone();
-        self.equal(&self.own(k), v);
+        self.require_zero(plus(&own(k, self.n), &scaled(&v.lin, -F::ONE)));
     }
     fn mul(&mut self, a: &E<F>, b: &E<F>) -> E<F> {
         let out = self.allocate(
@@ -108,31 +116,31 @@ impl<F: PrimeField> B<F> {
         out
     }
     fn zero(&mut self, a: &E<F>) -> E<F> {
-        let z = self.allocate(
-            a.values
-                .iter()
-                .map(|v| if *v == F::ZERO { F::ONE } else { F::ZERO })
-                .collect(),
-            1,
-        );
-        let inv = self.allocate(
-            a.values
-                .iter()
-                .map(|v| Option::<F>::from(v.invert()).unwrap_or(F::ZERO))
-                .collect(),
-            255,
-        );
+        self.zero_and_inverse(a).0
+    }
+    /// The zero flag of `a` and its inverse, which is zero at zero.
+    fn zero_and_inverse(&mut self, a: &E<F>) -> (E<F>, E<F>) {
+        let mut inverse = a.values.clone();
+        let mut flags = vec![F::ZERO; inverse.len()];
+        // Before writing the zero flags, use their column for Montgomery
+        // prefix products. Zero denominators retain their zero inverses.
+        ff::BatchInverter::invert_with_external_scratch(&mut inverse, &mut flags);
+        for (flag, value) in flags.iter_mut().zip(&a.values) {
+            *flag = F::conditional_select(&F::ZERO, &F::ONE, value.is_zero());
+        }
+        let z = self.allocate(flags, 1);
+        let inv = self.allocate(inverse, 255);
         self.a.rows.push([a.lin.clone(), z.lin.clone(), vec![]]);
         self.a.rows.push([
             a.lin.clone(),
             inv.lin.clone(),
-            self.constant(F::ONE).sub(&z).lin,
+            plus(&constant(vec![F::ONE; self.n]), &scaled(&z.lin, -F::ONE)),
         ]);
         self.a.rows.push([inv.lin.clone(), z.lin.clone(), vec![]]);
         self.a
             .rows
             .push([z.lin.clone(), z.lin.clone(), z.lin.clone()]);
-        z
+        (z, inv)
     }
     fn select(&mut self, z: &E<F>, yes: &E<F>, no: &E<F>) -> E<F> {
         self.mul(z, &yes.sub(no)).add(no)
@@ -151,18 +159,12 @@ impl<F: PrimeField> B<F> {
         let xx = self.mul(&p[0], &p[0]);
         let num = self.select(&samex, &xx.scale(F::from(3)), &dy);
         let den = self.select(&samex, &p[1].scale(F::from(2)), &dx);
-        let dz = self.zero(&den);
-        let inverse = self.allocate(
-            den.values
-                .iter()
-                .map(|v| Option::<F>::from(v.invert()).unwrap_or(F::ZERO))
-                .collect(),
-            255,
-        );
+        let (dz, den_inverse) = self.zero_and_inverse(&den);
+        let inverse = self.allocate(den_inverse.values, 255);
         self.a.rows.push([
             den.lin.clone(),
             inverse.lin.clone(),
-            self.constant(F::ONE).sub(&dz).lin.clone(),
+            plus(&constant(vec![F::ONE; self.n]), &scaled(&dz.lin, -F::ONE)),
         ]);
         self.a
             .rows
@@ -271,7 +273,7 @@ pub fn additions<F: PrimeField>(
     b.put(8, &out[0]);
     b.put(9, &out[1]);
     for k in [5, 6, 7] {
-        b.equal(&b.own(k), &b.constant(F::ZERO));
+        b.require_zero(own(k, b.n));
     }
     b.a.r_count = p.len();
     zero_absent(&mut b.a, 1);
@@ -299,7 +301,7 @@ pub fn endoscale<C: PastaCurve>(
     init.put(5, &start[0]);
     init.put(6, &start[1]);
     for k in 0..5 {
-        init.equal(&init.own(k), &init.constant(F::<C>::ZERO));
+        init.require_zero(own(k, init.n));
     }
     let mut step = B::new("complete endo steps", family, rho, slots, 10);
     let mut prev = vec![vec![F::<C>::ZERO; slots * n]; 2];
@@ -310,7 +312,8 @@ pub fn endoscale<C: PastaCurve>(
             .get(p)
             .cloned()
             .unwrap_or((C::identity(), vec![false; 2 * steps]));
-        let mut acc = (point.endo() + point).double();
+        let endo = point.endo();
+        let mut acc = (endo + point).double();
         let mut t = F::<C>::ZERO;
         for r in 0..n {
             let (x, y) = coords(&acc);
@@ -323,10 +326,8 @@ pub fn endoscale<C: PastaCurve>(
             };
             step.a.values[0][p * n + r] = F::<C>::from(s as u64);
             step.a.values[1][p * n + r] = F::<C>::from(e as u64);
-            let mut chosen = if s { point } else { -point };
-            if e {
-                chosen = chosen.endo();
-            }
+            let unsigned = C::conditional_select(&point, &endo, (e as u8).into());
+            let chosen = C::conditional_select(&(-unsigned), &unsigned, (s as u8).into());
             acc = acc.double() + chosen;
             t = t * F::<C>::from(4) + F::<C>::from(s as u64) + F::<C>::from(2 * (e as u64));
             step.a.values[9][p * n + r] = t;
@@ -386,7 +387,7 @@ pub fn endoscale<C: PastaCurve>(
         vec![],
     ]);
     for k in [4, 5, 6] {
-        step.equal(&step.own(k), &step.constant(F::<C>::ZERO));
+        step.require_zero(own(k, step.n));
     }
     let mut arrays = vec![
         base_array("complete endo base", family, base, false),
@@ -429,7 +430,7 @@ pub fn mixed_mul<C: PastaCurve>(
     init.put(2, &out[0]);
     init.put(3, &out[1]);
     for k in 0..2 {
-        init.equal(&init.own(k), &init.constant(F::<C>::ZERO));
+        init.require_zero(own(k, init.n));
     }
     let mut step = B::new("complete multiplication steps", family, rho, slots, 8);
     let mut previous_values = vec![vec![F::<C>::ZERO; slots * n]; 2];
@@ -446,7 +447,7 @@ pub fn mixed_mul<C: PastaCurve>(
             let bit = r < bits && inputs.get(p).is_some_and(|(_, b, _)| b[bits - 1 - r]);
             let v = F::<C>::from(bit as u64);
             step.a.values[0][p * n + r] = v;
-            acc = acc.double() + if bit { point } else { -point };
+            acc = acc.double() + C::conditional_select(&(-point), &point, (bit as u8).into());
             t = t.double() + v;
             step.a.values[7][p * n + r] = t;
             if r + 1 == bits && p < inputs.len() {
@@ -499,7 +500,7 @@ pub fn mixed_mul<C: PastaCurve>(
         vec![],
     ]);
     for k in [2, 3, 4] {
-        step.equal(&step.own(k), &step.constant(F::<C>::ZERO));
+        step.require_zero(own(k, step.n));
     }
     let mut tail = B::new("complete multiplication final ports", family, 2, slots, 12);
     for k in 0..12 {
@@ -516,7 +517,7 @@ pub fn mixed_mul<C: PastaCurve>(
             let e = tail.source(link(first + 2, source, vec![Some(bits - 1); 4], one), v);
             tail.put(k, &e);
         } else {
-            tail.equal(&tail.own(k), &tail.constant(F::<C>::ZERO));
+            tail.require_zero(own(k, tail.n));
         }
     }
     let factor = C::ScalarExt::from(2).pow_vartime([bits as u64]) + C::ScalarExt::ONE;
@@ -568,7 +569,7 @@ pub fn mixed_mul<C: PastaCurve>(
     end.put(3, &out[0]);
     end.put(4, &out[1]);
     for k in 0..3 {
-        end.equal(&end.own(k), &end.constant(F::<C>::ZERO));
+        end.require_zero(own(k, end.n));
     }
     let results = inputs
         .iter()
@@ -604,5 +605,28 @@ pub fn mixed_mul<C: PastaCurve>(
         arrays,
         results,
         scalars,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_pasta::{Ep as Pallas, Eq as Vesta};
+
+    #[test]
+    fn batched_zero_flags_and_inverses_match_each_scalar() {
+        fn check<F: PrimeField>() {
+            for values in [[0; 8], [0, 7, 2, 0, 0, 3, 7, 0], [5; 8]] {
+                let mut builder = B::<F>::new("zero test", 0, 3, 1, 1);
+                builder.a.values[0] = values.map(F::from).to_vec();
+                let (flags, inverse) = builder.zero_and_inverse(&builder.own(0));
+                for (i, value) in builder.a.values[0].iter().enumerate() {
+                    assert_eq!(flags.values[i], F::from(u64::from(*value == F::ZERO)));
+                    assert_eq!(inverse.values[i], value.invert().unwrap_or(F::ZERO));
+                }
+            }
+        }
+        check::<<Pallas as PastaCurve>::Base>();
+        check::<<Vesta as PastaCurve>::Base>();
     }
 }
