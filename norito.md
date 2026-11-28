@@ -1926,7 +1926,7 @@ A group starts with one prefix extent followed by 1–16 user records. A window
 contains four consecutive groups, starting at group ordinals 0, 4, 8, and so
 on. Only the final group or window can be short. Prefix extents use tag 0 or
 1. A group dictionary for tag 2 is at most 8 KiB uncompressed. The first
-prefix in a window can hold up to 56 KiB for tag 3. If it exceeds 8 KiB, the
+prefix in a window can hold up to 88 KiB for tag 3. If it exceeds 8 KiB, the
 other prefix extents in its window must be empty. An empty archive has an
 empty directory.
 
@@ -1942,12 +1942,17 @@ For windows longer than 16 records, the writer tries three shared dictionaries.
 The first uses five records ranked by independent stored size, at
 `floor(q(n−1)/4)` for `q = 3, 1, 2, 4, 0`. It scans at most 64 KiB per
 exemplar, skips verified matches of at least 48 bytes, and retains up to
-32 KiB. The other two sample the same ordinals, starting at the midpoint,
-then the two quarter points, the four eighth points and the eight sixteenth
-points. Each ordinal is `floor((n−1)q/16)` for the corresponding numerator.
-Both sample at most 16 KiB per exemplar and retain up to 56 KiB. Their
-minimum repeated spans are 80 and 128 bytes. The longer span can leave
-more redundancy in a dictionary and reduce the size of its stored frame.
+32 KiB. The other two take at most 16 KiB from each sampled record. They
+visit the midpoint, then the two quarter points, the four eighth points and
+the eight sixteenth points. The first retains up to 56 KiB and skips
+verified repeats of at least 80 bytes.
+
+The second skips repeats of at least 128 bytes. Its byte limit is
+`clamp(floor(2 MiB / W), 56 KiB, 88 KiB)`, where `W` is the number of
+64-record windows in the complete file. When the window has at least 32
+records and the limit exceeds 56 KiB, it also samples the sixteen odd
+thirty-second points. Each fractional point `q/d` selects the zero-based
+ordinal `floor((n−1)q/d)` in a window of `n` records.
 
 The writer uses zstd level 6 for independent records and dictionaries up to
 8 KiB, and level 9 for records encoded against larger shared dictionaries.
@@ -1969,8 +1974,17 @@ Opening reads the footer and directory. A lookup reads the selected extent
 and, on a prefix cache miss, its single dictionary extent. The Rust reader
 bounds decoded prefix storage at 2 MiB. It sizes its directly mapped cache
 from the largest prefix declared in the directory, budgeting at least 32 KiB
-per window for four local dictionaries. Up to 64 windows fit with 32 KiB
-prefixes, or 36 with 56 KiB prefixes. A hit reads only the selected extent.
+per window for four local dictionaries. The cache holds every window of a
+writer-produced archive with up to 36 windows. Longer archives use at most
+56 KiB per window. A cache hit reads only the selected extent.
+
+Opening the archive validates the directory frame, including its schema and
+CRC. Each dense extent occupies exactly 30 bytes. The reader checks the
+canonical vector count, row and field lengths, and the four allowed tags as
+it loads the three little-endian integers. Opens under an enclosing decode
+or encode-work budget use the general canonical decoder to preserve those
+charges. Directories above the canonical decoder’s uncapped allocation
+range also use the general decoder.
 The reader lazily allocates a zstd decoder and reuses its workspace across
 point reads. Each frame uses only its declared prefix. The reader checks
 the length and checksum of each extent it restores. The caller supplies

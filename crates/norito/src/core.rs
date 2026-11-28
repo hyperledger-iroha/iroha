@@ -1151,6 +1151,11 @@ pub(crate) fn with_optional_decode_budget<R>(
 pub fn decode_limits_active() -> bool {
     budget_scope::with_active(|layers| !layers.is_empty())
 }
+/// Whether a canonical frame must preserve an enclosing decode or encode work charge.
+#[inline]
+pub(crate) fn frame_accounting_active() -> bool {
+    decode_limits_active() || encode_work::thread_accounting_active()
+}
 /// What this thread's active decode scopes still allow, as limits for one fresh budget.
 ///
 /// Each member is the tightest across all active layers, and the cumulative members are

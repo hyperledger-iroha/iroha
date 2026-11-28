@@ -599,3 +599,192 @@ fn reused_decoder_treats_dictionary_magic_as_raw_prefix_bytes() {
     assert!(matches!(reader.read(2, relative.len()), Err(Error::Io(_))));
     assert_eq!(reader.read(0, independent.len()).unwrap(), independent);
 }
+
+#[test]
+fn directory_reader_matches_canonical_decoder_at_varint_boundaries() {
+    for count in [0, 1, 4, 5, 127, 128, 546, 547, 16_383, 16_384] {
+        let entries = (0..count)
+            .map(|i| Extent {
+                end: i as u64,
+                wire_len: u64::MAX - i as u64,
+                checksum: (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                coding: [
+                    Coding::Plain,
+                    Coding::Zstd,
+                    Coding::PrefixZstd,
+                    Coding::WindowPrefixZstd,
+                ][i % 4],
+            })
+            .collect();
+        let bytes =
+            crate::encode_canonical_with_layout(&Directory { entries }, WireLayout::Dense).unwrap();
+        let decoded = Directory::decode_index(&bytes).unwrap();
+        assert_eq!(
+            crate::encode_canonical_with_layout(&decoded, WireLayout::Dense).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn directory_reader_checks_every_structural_byte_and_accepts_all_scalar_bits() {
+    let bytes = crate::encode_canonical_with_layout(
+        &Directory {
+            entries: vec![
+                Extent {
+                    end: 17,
+                    wire_len: 31,
+                    checksum: 41,
+                    coding: Coding::WindowPrefixZstd,
+                };
+                2
+            ],
+        },
+        WireLayout::Dense,
+    )
+    .unwrap();
+    let flags = WireLayout::Dense.code();
+    let original = crate::canonical_frame_payload::<Directory>(&bytes, flags).unwrap();
+    let compare = |frame: &[u8]| {
+        let generic: Result<Directory, _> =
+            crate::decode_canonical_with_layout(frame, WireLayout::Dense);
+        let fast = Directory::decode_index(frame);
+        assert_eq!(generic.is_ok(), fast.is_ok());
+        if let Ok(decoded) = fast {
+            assert_eq!(
+                crate::encode_canonical_with_layout(&decoded, WireLayout::Dense).unwrap(),
+                frame
+            );
+        }
+    };
+    let compare_payload = |payload: &[u8]| {
+        compare(&crate::core::frame_bare_with_header_flags::<Directory>(payload, flags).unwrap());
+    };
+    for i in 0..Header::SIZE {
+        let mut changed = bytes.clone();
+        changed[i] ^= 1;
+        compare(&changed);
+    }
+    for i in 0..original.len() {
+        for bit in 0..8 {
+            let mut changed = original.to_vec();
+            changed[i] ^= 1 << bit;
+            compare_payload(&changed);
+        }
+    }
+    // Keep the envelope and CRC authentic while supplying nonminimal varints,
+    // trailing bytes, a truncated row or an unrepresentable declared row count.
+    for overlong in [
+        [&[original[0] | 0x80, 0], &original[1..]].concat(),
+        [&[original[0] + 1, original[1] | 0x80, 0], &original[2..]].concat(),
+    ] {
+        let frame =
+            crate::core::frame_bare_with_header_flags::<Directory>(&overlong, flags).unwrap();
+        assert!(Directory::decode_index(&frame).is_err());
+        compare(&frame);
+    }
+    compare_payload(&[original, &[0]].concat());
+    compare_payload(&original[..original.len() - 1]);
+    compare_payload(&[11, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2]);
+}
+
+#[test]
+fn directory_reader_preserves_enclosing_decode_and_encode_accounting() {
+    let bytes = crate::encode_canonical_with_layout(
+        &Directory {
+            entries: vec![
+                Extent {
+                    end: 0,
+                    wire_len: 0,
+                    checksum: 0,
+                    coding: Coding::Plain,
+                };
+                9
+            ],
+        },
+        WireLayout::Dense,
+    )
+    .unwrap();
+    let generic =
+        |frame: &[u8]| crate::decode_canonical_with_layout::<Directory>(frame, WireLayout::Dense);
+    for limits in [
+        crate::canonical_decode_limits(bytes.len()),
+        crate::DecodeLimits::new(8, 40, 100, 64, 2),
+    ] {
+        let measured = |decode: fn(&[u8]) -> Result<Directory, Error>| {
+            crate::core::with_decode_limits_scope(limits, || {
+                let result = decode(&bytes)
+                    .map(|d| d.entries.len())
+                    .map_err(|e| format!("{e:?}"));
+                (result, crate::core::active_decode_limits_remaining())
+            })
+        };
+        assert_eq!(measured(Directory::decode_index), measured(generic));
+    }
+    let measured = |decode: fn(&[u8]) -> Result<Directory, Error>| {
+        let limits = crate::core::EncodeWorkLimits {
+            max_frame_bytes: bytes.len(),
+            max_byte_visits: 8,
+            max_operations: 4,
+            max_depth: 8,
+        };
+        crate::core::with_bounded_encode_work(limits, || decode(&bytes).map(|d| d.entries.len()))
+            .map_err(|e| format!("{e:?}"))
+    };
+    let expected = measured(generic);
+    assert!(expected.is_err());
+    assert_eq!(measured(Directory::decode_index), expected);
+}
+
+#[test]
+fn shared_prefix_limit_preserves_the_resident_window_count() {
+    assert_eq!(window_prefix_limit(0), MAX_WINDOW_PREFIX);
+    assert_eq!(window_prefix_limit(RECORDS_PER_WINDOW), MAX_WINDOW_PREFIX);
+    for windows in 1..=2 * CACHE_BYTES / BASE_WINDOW_PREFIX {
+        let last = windows * RECORDS_PER_WINDOW;
+        let limit = window_prefix_limit(last);
+        assert_eq!(window_prefix_limit(last - RECORDS_PER_WINDOW + 1), limit);
+        assert!((BASE_WINDOW_PREFIX..=MAX_WINDOW_PREFIX).contains(&limit));
+        assert!(CACHE_BYTES / limit >= windows.min(CACHE_BYTES / BASE_WINDOW_PREFIX));
+    }
+    assert_eq!(window_prefix_limit(usize::MAX), BASE_WINDOW_PREFIX);
+}
+
+#[test]
+fn compaction_finds_repeated_bytes_past_a_16_bit_offset() {
+    let mut state = 19_u64;
+    let sample: Vec<u8> = (0..MAX_SAMPLE + 2048)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .collect();
+    let (first, tail) = sample.split_at(MAX_SAMPLE);
+    let repeated = &tail[tail.len() - 128..];
+    let prefix = compact_prefix(&[first, tail, repeated], MAX_WINDOW_PREFIX, 128).unwrap();
+    assert_eq!(prefix, sample);
+}
+
+#[test]
+fn small_archives_can_share_history_above_64_kib() {
+    let mut seed = 7_u64;
+    // Seven regions exercise every residue under the odd dyadic sample ordinals.
+    let samples: Vec<Vec<u8>> = (0..7)
+        .map(|_| {
+            (0..TEMPORAL_SAMPLE_BYTES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (seed >> 56) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let wires: Vec<_> = (0..RECORDS_PER_WINDOW)
+        .map(|i| samples[i % samples.len()].as_slice())
+        .collect();
+    let mut archive = WireArchive::open(Cursor::new(encode(&wires))).unwrap();
+    assert!(archive.entries[0].wire_len > (64 * 1024));
+    for (i, wire) in wires.iter().enumerate().rev() {
+        assert_eq!(archive.read(i, wire.len()).unwrap(), *wire);
+    }
+}

@@ -187,12 +187,12 @@ path while keeping outputs deterministic:
   `norito::wire_archive::write`. Open the file with
   `norito::wire_archive::WireArchive::open` and use
   `read(ordinal, max_wire_len)` to retrieve the exact bytes. A lookup reads
-  one record and, on a dictionary cache miss, one prefix of up to 56 KiB.
+  one record and, on a dictionary cache miss, one prefix of up to 88 KiB.
   Up to 64 neighboring records can share that prefix. The writer uses a
   shared dictionary when it saves more bytes than separate 16-record group
   dictionaries, counting the stored dictionaries in both totals. The reader
-  caches up to 2 MiB of decoded prefixes, enough for 36 windows (2,304
-  blocks) at the maximum dictionary size.
+  caches up to 2 MiB of decoded prefixes. The writer sizes its largest
+  dictionary so archives of up to 36 windows (2,304 blocks) fit in that cache.
   The compression-enabled `iroha_data_model` example `block_archive` measures
   sizes and single-block reads on directories of captured wires.
   To favor typed reads, archive the complete frames from
@@ -201,26 +201,20 @@ path while keeping outputs deterministic:
   the caller requests signed wire. The example checks restored wire equality.
 
   On 13,941 distinct committed blocks from 76 local four-validator banking
-  and Mochi runs, the indexed signed wires occupy **38,969,990 bytes**,
-  down from 39,443,769. This includes every dictionary, index and footer.
-  Of 258 files, 235 shrank and 23 tied. The files occupied
-  39,501,824 allocated bytes on the benchmark APFS volume. Two release
-  exports were byte-identical. A separate decoder matched all 13,941 capture-time
-  SHA-256 hashes across 257,490,679 signed bytes.
-  It also compared 13,810 blocks directly with their original Kura files.
+  and Mochi runs, the indexed signed wires occupy **37,924,313 bytes**, down
+  from 38,969,990. That includes the stored dictionaries, indexes and footers.
+  Of 258 files, 234 shrank, 23 tied and one grew by 12 bytes. The files occupied
+  38,477,824 allocated bytes on the benchmark APFS volume. An independent
+  decoder matched all 13,941 capture-time SHA-256 hashes across 257,490,679
+  signed bytes and compared 13,810 blocks with their original Kura files.
 
-  Across two paired runs of 97,587 shuffled lookups per reader, the mean
-  of the resident run medians fell from 3.40 to 2.71 µs. The mean p95
-  was 9.08 µs, versus 10.79 µs. Opening a resident archive and returning
-  its first block took 51.90 µs median on average, versus 51.81 µs.
-  Exporting and verifying the corpus used 9.99 CPU seconds on average
-  across two runs, versus 9.66 seconds with the preceding writer.
-
-  For one file containing the longest chain (2,153 blocks), 8,612 shuffled
-  reads per version took 4.92 µs median with warm file caching, versus
-  5.71 µs. With macOS file caching bypassed, the median was
-  114 µs, versus 112 µs. Across the same chain’s 34 export files,
-  warm reads took 5.08 µs median, versus 4.83 µs.
+  In two paired release runs of 97,587 shuffled reads per version, resident
+  medians averaged 2.21 µs before and 2.90 µs after. The corresponding p95
+  values were 9.00 and 8.54 µs. Opening a resident archive took 0.79 µs
+  at the median, down from 12.54 µs. Opening and returning the first block
+  took 51.17 µs, versus 50.88 µs. On the longest chain (2,153 blocks in
+  one file), the median open and first read with macOS file caching bypassed
+  took 521 µs, down from 944 µs.
 
   Reproduce the signed-wire and dense-frame comparison on the three-block
   fixture with

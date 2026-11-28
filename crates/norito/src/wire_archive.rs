@@ -22,11 +22,15 @@ const MAX_PREFIX: usize = 8192;
 const GROUPS_PER_WINDOW: usize = 4;
 const RECORDS_PER_WINDOW: usize = GROUP_LEN * GROUPS_PER_WINDOW;
 const RANKED_PREFIX: usize = MAX_PREFIX * GROUPS_PER_WINDOW;
-const MAX_WINDOW_PREFIX: usize = 56 * 1024;
+const BASE_WINDOW_PREFIX: usize = 56 * 1024;
+const MAX_WINDOW_PREFIX: usize = 88 * 1024;
 const CACHE_BYTES: usize = 2 * 1024 * 1024;
 const TEMPORAL_SAMPLE_BYTES: usize = 16 * 1024;
 // Midpoint, then the midpoints of successive halves, quarters and eighths.
-const TEMPORAL_RANKS: [usize; 15] = [8, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15];
+const TEMPORAL_RANKS: [usize; 31] = [
+    16, 8, 24, 4, 12, 20, 28, 2, 6, 10, 14, 18, 22, 26, 30, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21,
+    23, 25, 27, 29, 31,
+];
 const TEMPORAL_MIN_REPEAT: usize = 80;
 const FOOTER_SIZE: u64 = 8;
 const SHARED_FRAME_LEVEL: i32 = 9;
@@ -61,15 +65,15 @@ fn compact_prefix(samples: &[&[u8]], limit: usize, min_repeat: usize) -> Result<
     offsets
         .try_reserve_exact(slots)
         .map_err(|_| Error::AllocationFailed {
-            bytes: (slots * size_of::<u16>()) as u64,
+            bytes: (slots * size_of::<u32>()) as u64,
         })?;
-    offsets.resize(slots, 0u16);
+    offsets.resize(slots, 0u32);
     for mut input in samples {
         while !input.is_empty() && prefix.len() < limit {
             if input.len() >= min_repeat {
                 let offset = offsets[window_hash(input)];
                 if offset != 0 {
-                    let previous = &prefix[usize::from(offset) - 1..];
+                    let previous = &prefix[offset as usize - 1..];
                     if previous.starts_with(&input[..min_repeat]) {
                         let extra = previous[min_repeat..]
                             .iter()
@@ -85,7 +89,7 @@ fn compact_prefix(samples: &[&[u8]], limit: usize, min_repeat: usize) -> Result<
             input = &input[1..];
             if prefix.len() >= HASH_WINDOW {
                 let start = prefix.len() - HASH_WINDOW;
-                offsets[window_hash(&prefix[start..])] = (start + 1) as u16;
+                offsets[window_hash(&prefix[start..])] = (start + 1) as u32;
             }
         }
     }
@@ -116,17 +120,71 @@ struct Directory {
     entries: Vec<Extent>,
 }
 
+// One framed dense extent contains three eight-byte fields and a unit enum tag.
+const EXTENT_STRIDE: usize = 1 + 3 * (1 + 8) + (1 + 1);
+
 fn directory_len(slots: usize) -> Result<usize, Error> {
-    // Dense ExtentV1 has three length-prefixed u64s and a length-prefixed
-    // one-byte enum tag. The vector prefixes each extent with its length.
-    const ROW: usize = 3 * (1 + 8) + (1 + 1);
     let vector = slots
-        .checked_mul(1 + ROW)
+        .checked_mul(EXTENT_STRIDE)
         .and_then(|rows| rows.checked_add(varint_len_prefix_len(slots)))
         .ok_or(Error::LengthMismatch)?;
     vector
         .checked_add(varint_len_prefix_len(vector) + Header::SIZE)
         .ok_or(Error::LengthMismatch)
+}
+
+impl Directory {
+    fn decode_index(bytes: &[u8]) -> Result<Self, Error> {
+        // A caller's budget counts the generic field visits and canonical re-encoding.
+        // Large directories can also reach the capped default allocation allowance.
+        if crate::core::frame_accounting_active()
+            || bytes.len()
+                > crate::CANONICAL_DECODE_MAX_EXTRA_ALLOCATION_BYTES
+                    / crate::CANONICAL_DECODE_ALLOCATION_EXTRA_MULTIPLIER
+        {
+            return crate::decode_canonical_with_layout(bytes, WireLayout::Dense);
+        }
+        let flags = WireLayout::Dense.code();
+        let payload = crate::canonical_frame_payload::<Self>(bytes, flags)?;
+        let (field_length, field_header) =
+            crate::core::read_len_from_slice_with_flags(payload, flags)?;
+        let field = &payload[field_header..];
+        if field.len() != field_length {
+            return Err(Error::LengthMismatch);
+        }
+        let (count, count_header) = crate::core::read_len_from_slice_with_flags(field, flags)?;
+        let (rows, tail) = field[count_header..].as_chunks::<EXTENT_STRIDE>();
+        if rows.len() != count || !tail.is_empty() {
+            return Err(Error::LengthMismatch);
+        }
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: count.saturating_mul(size_of::<Extent>()) as u64,
+            })?;
+        for row in rows {
+            // All lengths and tags fit a single canonical varint. Every bit pattern
+            // of the three little-endian u64 fields re-encodes to itself.
+            if [row[0], row[1], row[10], row[19], row[28]] != [29, 8, 8, 8, 1] {
+                return Err(Error::NonCanonicalEncoding);
+            }
+            let coding = match row[29] {
+                0 => Coding::Plain,
+                1 => Coding::Zstd,
+                2 => Coding::PrefixZstd,
+                3 => Coding::WindowPrefixZstd,
+                _ => return Err(Error::NonCanonicalEncoding),
+            };
+            entries.push(Extent {
+                end: u64::from_le_bytes(row[2..10].try_into().unwrap()),
+                wire_len: u64::from_le_bytes(row[11..19].try_into().unwrap()),
+                checksum: u64::from_le_bytes(row[20..28].try_into().unwrap()),
+                coding,
+            });
+        }
+        Ok(Self { entries })
+    }
 }
 
 fn zstd_error(code: usize) -> Error {
@@ -293,10 +351,18 @@ fn ranked(sizes: &[usize]) -> [usize; RECORDS_PER_WINDOW] {
     order
 }
 
+// Larger shared prefixes are useful when the cache can hold them. For long
+// archives, preserve the number of windows addressable at the base size.
+fn window_prefix_limit(record_count: usize) -> usize {
+    let windows = record_count.div_ceil(RECORDS_PER_WINDOW).max(1);
+    (CACHE_BYTES / windows).clamp(BASE_WINDOW_PREFIX, MAX_WINDOW_PREFIX)
+}
+
 fn write_window(
     writer: &mut impl Write,
     entries: &mut Vec<Extent>,
     records: &[&[u8]],
+    prefix_limit: usize,
 ) -> Result<(), Error> {
     let mut independent = FrameEncoder::new(&[]);
     let mut sizes = [0; RECORDS_PER_WINDOW];
@@ -333,17 +399,25 @@ fn write_window(
             compact_prefix(&samples, RANKED_PREFIX, MIN_REPEAT)?,
             &mut independent,
         )?;
-        // A window longer than 16 records has a distinct ordinal at every rank.
+        // The first fifteen ranks bisect the window down to sixteenths.
         let temporal = TEMPORAL_RANKS.map(|q| {
-            let wire = records[(records.len() - 1) * q / 16];
+            let wire = records[(records.len() - 1) * q / 32];
             &wire[..wire.len().min(TEMPORAL_SAMPLE_BYTES)]
         });
         // Longer retained matches can be cheaper to encode in the stored donor.
-        for min_repeat in [TEMPORAL_MIN_REPEAT, 128] {
+        let count = if records.len() >= 32 && prefix_limit > BASE_WINDOW_PREFIX {
+            temporal.len()
+        } else {
+            15
+        };
+        for (limit, min_repeat, count) in [
+            (BASE_WINDOW_PREFIX, TEMPORAL_MIN_REPEAT, 15),
+            (prefix_limit, 128, count),
+        ] {
             shared.consider(
                 records,
                 sizes,
-                compact_prefix(&temporal, MAX_WINDOW_PREFIX, min_repeat)?,
+                compact_prefix(&temporal[..count], limit, min_repeat)?,
                 &mut independent,
             )?;
         }
@@ -443,8 +517,9 @@ pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
         .map_err(|_| Error::AllocationFailed {
             bytes: (slots as u64).saturating_mul(size_of::<Extent>() as u64),
         })?;
+    let prefix_limit = window_prefix_limit(records.len());
     for records in records.chunks(RECORDS_PER_WINDOW) {
-        write_window(&mut writer, &mut entries, records)?;
+        write_window(&mut writer, &mut entries, records, prefix_limit)?;
     }
     let index = crate::encode_canonical_with_layout(&Directory { entries }, WireLayout::Dense)?;
     if index.len() != index_len {
@@ -483,7 +558,7 @@ impl<R: Read + Seek> WireArchive<R> {
         let index_len = payload_len_to_usize(index_len)?;
         reader.seek(SeekFrom::Start(index_start))?;
         let bytes = read_exact_vec(&mut reader, index_len)?;
-        let Directory { entries } = crate::decode_canonical_with_layout(&bytes, WireLayout::Dense)?;
+        let Directory { entries } = Directory::decode_index(&bytes)?;
         let mut start = 0;
         let mut prefix_len = 0;
         let mut window_prefix_len = 0;
