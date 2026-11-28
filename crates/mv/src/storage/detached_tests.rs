@@ -136,6 +136,39 @@ fn replacement_mode_retains_discarded_tip_only_changes_and_real_undo() {
 }
 
 #[test]
+fn empty_undo_remains_versioned_across_ordinary_and_replacement_commits() {
+    let storage: Storage<u64, u64> = [(1, 10)].into_iter().collect();
+    let retained = storage.snapshot();
+    for mode in [BlockMode::Ordinary, BlockMode::Replace] {
+        let predecessor = detach(storage.block());
+        let block = match mode {
+            BlockMode::Ordinary => storage.block(),
+            BlockMode::Replace => storage.block_and_revert(),
+        };
+        block.commit();
+        assert!(!predecessor.matches_current(&storage));
+        assert!(storage.snapshot().revert_map().is_empty());
+        assert_eq!(storage.view().get(&1), Some(&10));
+    }
+
+    let mut block = storage.block();
+    let mut child = block.transaction();
+    child.insert(1, 11);
+    child.remove(2);
+    child.apply();
+    block.commit();
+    let tip = storage.snapshot();
+    assert_eq!(tip.revert_map().get(&1), Some(&Some(10)));
+    assert_eq!(tip.revert_map().get(&2), Some(&None));
+    storage.block_and_revert().commit();
+    assert!(storage.snapshot().revert_map().is_empty());
+    assert_eq!(storage.view().get(&1), Some(&10));
+    assert_eq!(tip.current().get(&1), Some(&11));
+    assert!(retained.revert_map().is_empty());
+    assert_eq!(retained.current().get(&1), Some(&10));
+}
+
+#[test]
 fn unchanged_replacement_and_undo_only_commit_have_distinct_pair_identity() {
     let storage: Storage<u64, u64> = [(1, 10)].into_iter().collect();
     let mut tip = storage.block();
