@@ -73,13 +73,13 @@ fn parse_point<const LIMBS: usize>(
     let (x_bytes, y_bytes) = payload.split_at(Uint::<LIMBS>::BYTES);
     let x = Uint::<LIMBS>::from_le_slice(x_bytes);
     let y = Uint::<LIMBS>::from_le_slice(y_bytes);
-    let modulus = curve.field_params.modulus().as_ref();
+    let modulus = curve.field_params().modulus().as_ref();
     if x >= *modulus || y >= *modulus {
         return Err(KeyRejection::NotOnCurve(curve.name));
     }
     let point = AffinePoint {
-        x: FieldElement::from_uint(x, curve.field_params),
-        y: FieldElement::from_uint(y, curve.field_params),
+        x: FieldElement::from_uint(x, curve.field_params()),
+        y: FieldElement::from_uint(y, curve.field_params()),
     };
     let lhs = point.y.square();
     let rhs = point
@@ -164,18 +164,18 @@ fn interleaved_naf_vartime<const LIMBS: usize>(
     // of ones reaching the top bit produces +1 in the extra column.
     let (positive_g, carry_g) = scalar_g.carrying_add(&scalar_g.shr_vartime(1), Limb::ZERO);
     let (positive_q, carry_q) = scalar_q.carrying_add(&scalar_q.shr_vartime(1), Limb::ZERO);
-    let mut acc = JacobianPoint::infinity(curve.field_params);
+    let mut acc = JacobianPoint::infinity(curve.field_params());
     if carry_g != Limb::ZERO {
-        acc = JacobianPoint::from_affine(&curve.generator, curve.field_params);
+        acc = curve.generator();
     }
     if carry_q != Limb::ZERO {
-        acc = add_signed_affine(&acc, point_q, false);
+        acc = add_signed_affine(&acc, Addend::Public(point_q), false);
     }
     for i in (0..Uint::<LIMBS>::BITS).rev() {
         acc = acc.double();
         for (scalar, positive, point) in [
-            (scalar_g, &positive_g, &curve.generator),
-            (scalar_q, &positive_q, point_q),
+            (scalar_g, &positive_g, Addend::Generator(curve)),
+            (scalar_q, &positive_q, Addend::Public(point_q)),
         ] {
             let negative = scalar.bit_vartime(i + 1);
             if positive.bit_vartime(i) != negative {
@@ -186,24 +186,42 @@ fn interleaved_naf_vartime<const LIMBS: usize>(
     acc
 }
 
+#[derive(Clone, Copy)]
+enum Addend<'a, const LIMBS: usize> {
+    Generator(&'a CurveParameters<LIMBS>),
+    Public(&'a AffinePoint<LIMBS>),
+}
+
 // Jacobian plus affine, with H = x2 Z1² - X1 and R = y2 Z1³ - Y1.
 // Use the tangent slope when the two finite points coincide.
 fn add_signed_affine<const LIMBS: usize>(
     acc: &JacobianPoint<LIMBS>,
-    point: &AffinePoint<LIMBS>,
+    point: Addend<'_, LIMBS>,
     negative: bool,
 ) -> JacobianPoint<LIMBS> {
-    let y2 = if negative { point.y.negate() } else { point.y };
-    let params = point.x.params;
+    let y2 = match point {
+        Addend::Generator(curve) => curve.generator_y(),
+        Addend::Public(point) => point.y,
+    };
+    let params = y2.params;
+    let y2 = if negative { y2.negate() } else { y2 };
     if bool::from(acc.is_infinity()) {
+        let x = match point {
+            Addend::Generator(curve) => curve.mul_generator_x(&FieldElement::one(params)),
+            Addend::Public(point) => point.x,
+        };
         return JacobianPoint {
-            x: point.x,
+            x,
             y: y2,
             z: FieldElement::one(params),
         };
     }
     let zz = acc.z.square();
-    let h = point.x.mul(&zz).sub(&acc.x);
+    let u2 = match point {
+        Addend::Generator(curve) => curve.mul_generator_x(&zz),
+        Addend::Public(point) => point.x.mul(&zz),
+    };
+    let h = u2.sub(&acc.x);
     let r = y2.mul(&zz.mul(&acc.z)).sub(&acc.y);
     let tangent = bool::from(h.is_zero());
     let (h, r) = if tangent {
@@ -237,13 +255,13 @@ fn matches_signature_x<const LIMBS: usize>(
     sum: &JacobianPoint<LIMBS>,
     r: &Uint<LIMBS>,
 ) -> bool {
-    let p = curve.field_params.modulus().as_ref();
+    let p = curve.field_params().modulus().as_ref();
     if bool::from(sum.is_infinity()) || r >= p {
         return false;
     }
     let zz = sum.z.square();
     let matches = |x| {
-        let x = FieldElement::from_uint(x, curve.field_params);
+        let x = FieldElement::from_uint(x, curve.field_params());
         bool::from(sum.x.ct_eq(&x.mul(&zz)))
     };
     if matches(*r) {

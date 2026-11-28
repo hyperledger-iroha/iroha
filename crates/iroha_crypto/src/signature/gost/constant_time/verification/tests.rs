@@ -23,26 +23,31 @@ fn signed_mixed_add_handles_nonunit_z_and_both_signs() {
         let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
             unreachable!()
         };
-        let g = &curve.generator;
-        let z = FieldElement::from_uint(Uint::from_u8(17), curve.field_params);
+        let g = &curve.affine_generator();
+        let z = FieldElement::from_uint(Uint::from_u8(17), curve.field_params());
         let zz = z.square();
         let scaled = JacobianPoint {
             x: g.x.mul(&zz),
             y: g.y.mul(&zz.mul(&z)),
             z,
         };
-        let positive = add_signed_affine(&scaled, g, false).as_affine().unwrap();
-        let expected = curve.generator().double().as_affine().unwrap();
-        assert_eq!(positive.x.as_uint(), expected.x.as_uint());
-        assert_eq!(positive.y.as_uint(), expected.y.as_uint());
-        assert!(bool::from(
-            add_signed_affine(&scaled, g, true).is_infinity()
-        ));
-
-        let infinity = JacobianPoint::infinity(curve.field_params);
-        let negative = add_signed_affine(&infinity, g, true).as_affine().unwrap();
-        assert_eq!(negative.x.as_uint(), g.x.as_uint());
-        assert_eq!(negative.y.as_uint(), g.y.negate().as_uint());
+        for addend in [Addend::Public(g), Addend::Generator(curve)] {
+            let positive = add_signed_affine(&scaled, addend, false)
+                .as_affine()
+                .unwrap();
+            let expected = curve.generator().double().as_affine().unwrap();
+            assert_eq!(positive.x.as_uint(), expected.x.as_uint());
+            assert_eq!(positive.y.as_uint(), expected.y.as_uint());
+            assert!(bool::from(
+                add_signed_affine(&scaled, addend, true).is_infinity()
+            ));
+            let infinity = JacobianPoint::infinity(curve.field_params());
+            let negative = add_signed_affine(&infinity, addend, true)
+                .as_affine()
+                .unwrap();
+            assert_eq!(negative.x.as_uint(), g.x.as_uint());
+            assert_eq!(negative.y.as_uint(), g.y.negate().as_uint());
+        }
     }
 }
 
@@ -58,9 +63,10 @@ fn public_512_lincomb_handles_top_carries_and_signed_point_collisions() {
             unreachable!()
         };
         let params = gost::params_for_algorithm(algorithm).unwrap().curve();
+        let generator = curve.affine_generator();
         let negative_g = AffinePoint {
-            x: curve.generator.x,
-            y: curve.generator.y.negate(),
+            x: generator.x,
+            y: generator.y.negate(),
         };
         let top = U512::ONE.shl_vartime(511);
         let alternating = U512::from_be_slice(&[0xaa; 64]);
@@ -77,7 +83,7 @@ fn public_512_lincomb_handles_top_carries_and_signed_point_collisions() {
             let big_k = uint_to_biguint(&k);
             let big_l = uint_to_biguint(&l);
             for (point, combined) in [
-                (&curve.generator, (&big_k + &big_l) % &params.q),
+                (&generator, (&big_k + &big_l) % &params.q),
                 (
                     &negative_g,
                     (&big_k + &params.q - (&big_l % &params.q)) % &params.q,
@@ -397,7 +403,7 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
     fn check<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &gost::CurveParams) {
         assert_eq!(Uint::<LIMBS>::BYTES, params.scalar_len);
         assert_eq!(core::mem::size_of::<Uint<LIMBS>>(), params.scalar_len);
-        let modulus = curve.field_params.modulus().as_ref();
+        let modulus = curve.field_params().modulus().as_ref();
         for value in [
             BigUint::zero(),
             BigUint::one(),
@@ -414,7 +420,7 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
             assert_eq!(fixed < *curve.scalar_modulus(), value < params.q);
             assert_eq!(
                 super::super::uint_to_biguint(
-                    &FieldElement::from_uint(fixed, curve.field_params).as_uint()
+                    &FieldElement::from_uint(fixed, curve.field_params()).as_uint()
                 ),
                 &value % &params.p
             );
@@ -448,7 +454,7 @@ fn projective_x_matches_integer_reduction_at_field_boundaries() {
             rs.extend([p - q - 1u8, p - q, p - q + 1u8]);
         }
         let radix = BigUint::one() << (params.scalar_len * 8);
-        let z = FieldElement::from_uint(Uint::from_u64(17), curve.field_params);
+        let z = FieldElement::from_uint(Uint::from_u64(17), curve.field_params());
         for r in rs {
             let r_fixed = super::super::biguint_to_uint(&r).unwrap();
             let lift = &r + q;
@@ -457,9 +463,9 @@ fn projective_x_matches_integer_reduction_at_field_boundaries() {
                 let point = JacobianPoint {
                     x: FieldElement::from_uint(
                         super::super::biguint_to_uint(&scaled_x).unwrap(),
-                        curve.field_params,
+                        curve.field_params(),
                     ),
-                    y: FieldElement::one(curve.field_params),
+                    y: FieldElement::one(curve.field_params()),
                     z,
                 };
                 assert_eq!(
@@ -471,7 +477,7 @@ fn projective_x_matches_integer_reduction_at_field_boundaries() {
             }
             assert!(!matches_signature_x(
                 curve,
-                &JacobianPoint::infinity(curve.field_params),
+                &JacobianPoint::infinity(curve.field_params()),
                 &r_fixed
             ));
         }
