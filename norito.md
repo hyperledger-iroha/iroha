@@ -1938,20 +1938,30 @@ It scans up to 64 KiB of that record, skipping spans of at least 48 bytes that
 match bytes already in the dictionary, until it fills 8 KiB or exhausts the
 sample.
 
-For windows longer than 16 records, the writer tries two shared dictionaries.
+For windows longer than 16 records, the writer tries three shared dictionaries.
 The first uses five records ranked by independent stored size, at
 `floor(q(n−1)/4)` for `q = 3, 1, 2, 4, 0`. It scans at most 64 KiB per
 exemplar, skips verified matches of at least 48 bytes, and retains up to
-32 KiB. The second samples records by ordinal, starting at the midpoint,
-then the two quarter points, then the four eighth points and eight sixteenth
+32 KiB. The other two sample the same ordinals, starting at the midpoint,
+then the two quarter points, the four eighth points and the eight sixteenth
 points. Each ordinal is `floor((n−1)q/16)` for the corresponding numerator.
-It takes at most 16 KiB per exemplar and skips verified matches of at least
-80 bytes across the samples, retaining up to 56 KiB.
+Both sample at most 16 KiB per exemplar and retain up to 56 KiB. Their
+minimum repeated spans are 80 and 128 bytes. The longer span can leave
+more redundancy in a dictionary and reduce the size of its stored frame.
+
+The writer uses zstd level 6 for independent records and dictionaries up to
+8 KiB, and level 9 for records encoded against larger shared dictionaries.
+It reuses zstd’s prepared match tables across independent frames using the
+same dictionary. Archive dictionaries are raw bytes even when they begin
+with zstd’s trained-dictionary magic.
 
 Each candidate's net saving is the sum of its positive savings over the
 independent records, less its own stored size. The first candidate wins
-ties between dictionaries of the same scope. A shared dictionary replaces
-the group dictionaries only if it beats their combined net savings. Each
+ties between dictionaries of the same scope. Before comparing the best
+shared plan with the group plans, the writer also tries level 18 on the
+winning shared dictionary itself if it exceeds 8 KiB. It credits any
+additional saving once and emits the smaller dictionary frame. A shared
+dictionary replaces the group dictionaries only if its net savings are greater. Each
 record uses the prefix only if its frame gets smaller. All encoding tags
 occupy the same directory space.
 
@@ -1960,8 +1970,10 @@ and, on a prefix cache miss, its single dictionary extent. The Rust reader
 bounds decoded prefix storage at 2 MiB. It sizes its directly mapped cache
 from the largest prefix declared in the directory, budgeting at least 32 KiB
 per window for four local dictionaries. Up to 64 windows fit with 32 KiB
-prefixes, or 36 with 56 KiB prefixes. A hit reads only the selected extent. The reader
-checks the length and checksum of each extent it restores. The caller supplies
+prefixes, or 36 with 56 KiB prefixes. A hit reads only the selected extent.
+The reader lazily allocates a zstd decoder and reuses its workspace across
+point reads. Each frame uses only its declared prefix. The reader checks
+the length and checksum of each extent it restores. The caller supplies
 a maximum wire length per lookup.
 
 ### Streaming media compression

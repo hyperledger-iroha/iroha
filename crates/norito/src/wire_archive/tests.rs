@@ -70,7 +70,14 @@ fn dictionary_choice_charges_its_storage_and_reconstructs_every_wire() {
     assert_eq!(ranked(&[9, 3, 9, 6])[..4], [1, 3, 0, 2]);
     let mut archive = WireArchive::open(Cursor::new(encode(&rows))).unwrap();
     assert_eq!(
-        read_extent(&mut archive.reader, &archive.entries, 0, &[]).unwrap(),
+        read_extent(
+            &mut archive.reader,
+            &mut archive.decoder,
+            &archive.entries,
+            0,
+            &[]
+        )
+        .unwrap(),
         compact
     );
     assert_eq!(
@@ -104,7 +111,14 @@ fn unrelated_large_exemplar_keeps_the_more_useful_raw_prefix() {
     let mut archive = WireArchive::open(Cursor::new(encode(&rows))).unwrap();
     let raw = &HISTORY[1][..(HISTORY[1].len() / 2).min(MAX_PREFIX)];
     assert_eq!(
-        read_extent(&mut archive.reader, &archive.entries, 0, &[]).unwrap(),
+        read_extent(
+            &mut archive.reader,
+            &mut archive.decoder,
+            &archive.entries,
+            0,
+            &[]
+        )
+        .unwrap(),
         raw
     );
 }
@@ -463,6 +477,31 @@ fn frame_encoder_reuses_workspace_without_carrying_record_history() {
 }
 
 #[test]
+fn prepared_dictionaries_and_magic_prefixed_history_restore_independent_frames() {
+    let mut prefix = [0; MAX_PREFIX + 2048];
+    let mut state = 1_u32;
+    for byte in &mut prefix {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    for first_word in [*b"data", zstd_safe::MAGIC_DICTIONARY.to_le_bytes()] {
+        prefix[..4].copy_from_slice(&first_word);
+        let mut encoder = FrameEncoder::new(&prefix);
+        for range in [0..1500, 31..2016, 0..1500] {
+            // Use a separate backing allocation, as with records in a real archive.
+            let wire = prefix[MAX_PREFIX + range.start..MAX_PREFIX + range.end].to_vec();
+            let packed = encoder.pack(&wire).unwrap();
+            assert!(packed.len() < wire.len());
+            let mut restored = Vec::with_capacity(wire.len());
+            let mut decoder = DCtx::create();
+            decoder.ref_prefix(&prefix).unwrap();
+            decoder.decompress(&mut restored, packed).unwrap();
+            assert_eq!(restored, wire);
+        }
+    }
+}
+
+#[test]
 fn temporal_compaction_keeps_a_shorter_verified_match() {
     let input: Vec<u8> = (0..160_u8).collect();
     let sample = [&input[..], &input[..TEMPORAL_MIN_REPEAT - 1]];
@@ -496,4 +535,67 @@ fn plain_archive_golden() {
             .unwrap(),
         b"AB"
     );
+}
+
+#[test]
+fn shared_donor_refinement_credits_the_stored_frame_once() {
+    let prefix = b"common bytes in neighboring signed records".repeat(256);
+    let original_len = prefix.len();
+    let mut plan = PrefixPlan {
+        prefix,
+        stored_prefix_len: original_len,
+        savings: 37,
+        ..Default::default()
+    };
+    plan.refine_shared_prefix().unwrap();
+    let stored = plan.refined_prefix.as_deref().unwrap();
+    assert_eq!(stored.len(), plan.stored_prefix_len);
+    assert_eq!(plan.savings, 37 + (original_len - stored.len()) as u64);
+    assert_eq!(
+        zstd::bulk::decompress(stored, original_len).unwrap(),
+        plan.prefix
+    );
+    let savings = plan.savings;
+    plan.refine_shared_prefix().unwrap();
+    assert_eq!(plan.savings, savings);
+    let mut local = PrefixPlan {
+        prefix: vec![7; MAX_PREFIX],
+        stored_prefix_len: MAX_PREFIX,
+        ..Default::default()
+    };
+    local.refine_shared_prefix().unwrap();
+    assert!(local.refined_prefix.is_none());
+}
+
+#[test]
+fn reused_decoder_treats_dictionary_magic_as_raw_prefix_bytes() {
+    let mut prefix = zstd_safe::MAGIC_DICTIONARY.to_le_bytes().to_vec();
+    prefix.extend((0..200).map(|i| (i * 97) as u8));
+    let independent = vec![45; 512];
+    let relative = prefix.clone();
+    let mut entries = Vec::new();
+    let mut data = Vec::new();
+    append(&mut data, &mut entries, &prefix, &prefix, Coding::Plain).unwrap();
+    for (wire, donor, coding) in [
+        (&independent, &[][..], Coding::Zstd),
+        (&relative, prefix.as_slice(), Coding::PrefixZstd),
+        // This entry omits the raw prefix required by its frame.
+        (&relative, prefix.as_slice(), Coding::Zstd),
+    ] {
+        let mut encoder = FrameEncoder::new(donor);
+        let packed = encoder.pack(wire).unwrap();
+        assert!(packed.len() < wire.len());
+        append(&mut data, &mut entries, wire, packed, coding).unwrap();
+    }
+    let index =
+        crate::encode_canonical_with_layout(&Directory { entries }, WireLayout::Dense).unwrap();
+    data.extend_from_slice(&index);
+    data.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    let mut reader = WireArchive::open(Cursor::new(data)).unwrap();
+    assert!(reader.decoder.is_none());
+    assert_eq!(reader.read(0, independent.len()).unwrap(), independent);
+    assert!(reader.decoder.is_some());
+    assert_eq!(reader.read(1, relative.len()).unwrap(), relative);
+    assert!(matches!(reader.read(2, relative.len()), Err(Error::Io(_))));
+    assert_eq!(reader.read(0, independent.len()).unwrap(), independent);
 }

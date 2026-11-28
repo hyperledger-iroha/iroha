@@ -201,38 +201,29 @@ path while keeping outputs deterministic:
   the caller requests signed wire. The example checks restored wire equality.
 
   On 13,941 distinct committed blocks from 76 local four-validator banking
-  and Mochi runs, individual storage frames totaled 72,179,209 bytes.
-  Indexed signed wires took **39,443,769 bytes**, down from 41,196,970 with
-  a 32 KiB window dictionary. The compressed records saved 4,599,691 bytes
-  and the dictionaries cost an additional 2,846,490 bytes. Directories
-  and footers consumed 458,505 bytes in both exports. The archive files
-  occupied 39,981,056 bytes on the benchmark host’s APFS volume. Of the
-  258 files, 234 shrank and 24 tied. The release reader returned all
-  257,490,679 signed input bytes exactly. An independent decoder using zstd
-  1.6.0 matched all 13,941 capture-time SHA-256 hashes. For the 74 Kura
-  stores still available, it also compared all 13,810 blocks directly with
-  the original bytes in `blocks.data`.
+  and Mochi runs, the indexed signed wires occupy **38,969,990 bytes**,
+  down from 39,443,769. This includes every dictionary, index and footer.
+  Of 258 files, 235 shrank and 23 tied. The files occupied
+  39,501,824 allocated bytes on the benchmark APFS volume. Two release
+  exports were byte-identical. A separate decoder matched all 13,941 capture-time
+  SHA-256 hashes across 257,490,679 signed bytes.
+  It also compared 13,810 blocks directly with their original Kura files.
 
-  In a release-to-release comparison of 97,587 shuffled lookups per reader,
-  resident single-block reads took 3.13 µs median and 12.63 µs p95, versus
-  4.29 and 14.04 µs previously. Opening a resident archive and returning
-  its first block took 57.17 µs median, up from 45.33 µs. Two full exports
-  reproduced all 258 archives byte for byte. Exporting and verifying the
-  corpus used 10.33 CPU seconds on average, versus 8.02 seconds previously.
+  Across two paired runs of 97,587 shuffled lookups per reader, the mean
+  of the resident run medians fell from 3.40 to 2.71 µs. The mean p95
+  was 9.08 µs, versus 10.79 µs. Opening a resident archive and returning
+  its first block took 51.90 µs median on average, versus 51.81 µs.
+  Exporting and verifying the corpus used 9.99 CPU seconds on average
+  across two runs, versus 9.66 seconds with the preceding writer.
 
-  On the longest chain (2,153 blocks), 8,612 shuffled reads per release
-  reader from one file took 5.33 µs median and 22.33 µs p95 with warm file
-  caching, versus 5.29 and 24.67 µs previously. With macOS file caching
-  bypassed, the same reads took 147 µs median and 2.97 ms p95, versus
-  149 µs and 3.00 ms. Across the same chain’s 34 export files, warm reads
-  took 5.92 µs median and 25.83 µs p95, versus 6.63 and 23.83 µs.
-  Opening a file with caching bypassed and reading its first requested block
-  took 3.89 ms median for the whole chain and 0.71 ms for the split files,
-  versus 4.22 and 0.68 ms previously.
+  For one file containing the longest chain (2,153 blocks), 8,612 shuffled
+  reads per version took 4.92 µs median with warm file caching, versus
+  5.71 µs. With macOS file caching bypassed, the median was
+  114 µs, versus 112 µs. Across the same chain’s 34 export files,
+  warm reads took 5.08 µs median, versus 4.83 µs.
 
-  The three-block fixture took 11,279 bytes in standalone frames, 9,095
-  as indexed signed wires, and 8,343 as indexed dense frames. Reproduce
-  the fixture comparison with
+  Reproduce the signed-wire and dense-frame comparison on the three-block
+  fixture with
   `cargo run --release -p iroha_data_model --features norito/node-codec --example block_archive -- fixtures/core/first_release_history`.
 - Headerless (bare) codec: `norito::codec::encode_adaptive(&T) -> Vec<u8>` and
   `norito::codec::decode_adaptive::<T>(&[u8])` use the compact sequential v1
