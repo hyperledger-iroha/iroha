@@ -42,6 +42,7 @@ pub(super) fn execute<T>(
                 OpenSslSmError::PreviewDisabled
                     | OpenSslSmError::Sm4GcmNotImplemented
                     | OpenSslSmError::Sm4CcmNotImplemented
+                    | OpenSslSmError::UnsupportedInputLength
             );
             let result = canonical_result(operation, canonical);
             // Authentication failure alone is not evidence of a faulty backend.

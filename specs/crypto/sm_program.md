@@ -38,6 +38,19 @@ Optional `sm-ffi-openssl` selects the separately qualified SM3/SM4 provider.
 implementations, while local hash and DistID defaults are generation
 preferences. They do not enable ABI V1 syscalls.
 
+SM2 verification computes `[s]G + [r+s]P` with the dependency's interleaved
+window non-adjacent form. Both scalars come from the public signature.
+Sparse signed digits reduce point additions while keeping the computation
+allocation-free. Private-key operations use the signing backend.
+
+The ARM SM3 helper borrows full message blocks, uses a rolling schedule and
+reuses one 64-byte padding block. Portable SM4-GCM uses RustCrypto CTR and
+GHASH with a detached tag. It authenticates borrowed ciphertext before
+allocating plaintext. SM4-CCM builds its two initial blocks once per message
+and shares one implementation across the seven nonce and seven tag sizes.
+The SM4 regression suite checks exact ciphertext and tags against
+[RFC 8998 Appendix A](https://www.rfc-editor.org/rfc/rfc8998.html#appendix-A).
+
 Transaction/controller admission and peer authentication have separate
 authority owners. Their committed-policy migration and qualification are
 tracked by [`crypto_admission_policy.md`](../crypto_admission_policy.md)

@@ -1,14 +1,12 @@
 #![allow(clippy::missing_const_for_fn)]
 //! NEON helpers for the SM3 hash function.
 //!
-//! The routine below implements the SM3 compression function and padding while keeping the API
-//! surface aligned with the `sm4-neon` helper. The current implementation still mirrors the scalar
-//! RustCrypto path but executes inside an AArch64 NEON context so additional vectorisation can be
-//! layered in step-by-step.
+//! Complete blocks are borrowed directly. The compression function expands four message words
+//! at a time in a rolling NEON schedule.
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
-    use std::vec::Vec;
+
     #[inline]
     pub fn is_supported() -> bool {
         cfg!(feature = "force-neon") || std::arch::is_aarch64_feature_detected!("neon")
@@ -34,151 +32,121 @@ mod neon {
             0xB0FB_0E4E,
         ];
         let mut state = IV;
-        let buffer = allocate_padded(message);
-        for chunk in buffer.as_chunks::<64>().0 {
-            compress_block(&mut state, chunk);
+        let (blocks, tail) = message.as_chunks::<64>();
+        for block in blocks {
+            compress_block(&mut state, block);
         }
+        let mut last = [0u8; 64];
+        last[..tail.len()].copy_from_slice(tail);
+        last[tail.len()] = 0x80;
+        if tail.len() >= 56 {
+            compress_block(&mut state, &last);
+            last.fill(0);
+        }
+        last[56..].copy_from_slice(&(message.len() as u64).wrapping_mul(8).to_be_bytes());
+        compress_block(&mut state, &last);
         let mut out = [0u8; 32];
         for (slot, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(state.iter()) {
             slot.copy_from_slice(&value.to_be_bytes());
         }
         out
     }
+    // W[j..j+4] from the preceding 16 words. Each vector holds four words,
+    // oldest first. For each index k, the SM3 recurrence reads W[k-d] for
+    // d = 16, 13, 9, 6, 3.
     #[inline]
     #[target_feature(enable = "neon")]
-    fn compress_block(state: &mut [u32; 8], block: &[u8]) {
-        debug_assert_eq!(block.len(), 64);
-        let mut w = [0u32; 68];
-        let mut w_prime = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for j in 16..68 {
-            let x = w[j - 16] ^ w[j - 9] ^ rotl32(w[j - 3], 15);
-            w[j] = p1(x) ^ rotl32(w[j - 13], 7) ^ w[j - 6];
-        }
-        compute_w_prime(&w, &mut w_prime);
-        let mut t_rot = [0u32; 64];
-        for (idx, slot) in t_rot.iter_mut().enumerate() {
-            let t: u32 = if idx < 16 { 0x79CC_4519 } else { 0x7A87_9D8A };
-            *slot = t.rotate_left(idx as u32);
-        }
-        let mut a = state[0];
-        let mut b = state[1];
-        let mut c = state[2];
-        let mut d = state[3];
-        let mut e = state[4];
-        let mut f = state[5];
-        let mut g = state[6];
-        let mut h = state[7];
-        let mut j = 0usize;
-        while j < 64 {
-            let w_lane = unsafe {
-                core::mem::transmute::<uint32x4_t, [u32; 4]>(vld1q_u32(w.as_ptr().add(j)))
+    fn expand(a: uint32x4_t, b: uint32x4_t, c: uint32x4_t, d: uint32x4_t) -> uint32x4_t {
+        let zero = vdupq_n_u32(0);
+        let minus_13 = vextq_u32::<3>(a, b);
+        let minus_9 = vextq_u32::<3>(b, c);
+        let minus_6 = vextq_u32::<2>(c, d);
+        let minus_3 = vextq_u32::<1>(d, zero);
+        let rotated_3 = vsriq_n_u32::<17>(vshlq_n_u32::<15>(minus_3), minus_3);
+        let x = veorq_u32(veorq_u32(a, minus_9), rotated_3);
+        let rot15 = vsriq_n_u32::<17>(vshlq_n_u32::<15>(x), x);
+        let rot23 = vsriq_n_u32::<9>(vshlq_n_u32::<23>(x), x);
+        let p1 = veorq_u32(veorq_u32(x, rot15), rot23);
+        let rot7 = vsriq_n_u32::<25>(vshlq_n_u32::<7>(minus_13), minus_13);
+        let next = veorq_u32(p1, veorq_u32(rot7, minus_6));
+
+        // The last lane depends on the newly computed first lane. P1 is linear
+        // over XOR, so we can add its missing P1(ROL15(W[j])) contribution now.
+        let first = vgetq_lane_u32::<0>(next);
+        let correction = first.rotate_left(15) ^ first.rotate_left(30) ^ first.rotate_left(6);
+        veorq_u32(next, vsetq_lane_u32::<3>(correction, zero))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let (chunks, _) = block.as_chunks::<16>();
+        let [mut w0, mut w4, mut w8, mut w12] = core::array::from_fn(|i| {
+            // SAFETY: each chunk contains 16 bytes and NEON accepts unaligned loads.
+            let native = unsafe { vld1q_u8(chunks[i].as_ptr()) };
+            #[cfg(target_endian = "little")]
+            let native = vrev32q_u8(native);
+            vreinterpretq_u32_u8(native)
+        });
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        const ROTATED_T: [u32; 64] = {
+            let mut constants = [0; 64];
+            let mut j = 0;
+            while j < 64 {
+                let t: u32 = if j < 16 { 0x79CC_4519 } else { 0x7A87_9D8A };
+                constants[j] = t.rotate_left(j as u32);
+                j += 1;
+            }
+            constants
+        };
+        for (group, constants) in ROTATED_T.as_chunks::<4>().0.iter().enumerate() {
+            let [words, primes] = [w0, veorq_u32(w0, w4)].map(|v| {
+                [
+                    vgetq_lane_u32::<0>(v),
+                    vgetq_lane_u32::<1>(v),
+                    vgetq_lane_u32::<2>(v),
+                    vgetq_lane_u32::<3>(v),
+                ]
+            });
+            // Groups 0..13 produce W[16..68]. The last three groups consume the
+            // remaining window, including W[64..68] for the final four XORs.
+            let next = if group < 13 {
+                expand(w0, w4, w8, w12)
+            } else {
+                vdupq_n_u32(0)
             };
-            let w_prime_lane = unsafe {
-                core::mem::transmute::<uint32x4_t, [u32; 4]>(vld1q_u32(w_prime.as_ptr().add(j)))
-            };
-            let t_lane = unsafe {
-                core::mem::transmute::<uint32x4_t, [u32; 4]>(vld1q_u32(t_rot.as_ptr().add(j)))
-            };
-            let lane_count = (64 - j).min(4);
-            for lane in 0..lane_count {
-                let index = j + lane;
-                let a_rotl12 = rotl32(a, 12);
-                let ss1 = rotl32(a_rotl12.wrapping_add(e).wrapping_add(t_lane[lane]), 7);
-                let ss2 = ss1 ^ a_rotl12;
-                let tt1 = ff(index, a, b, c)
-                    .wrapping_add(d)
-                    .wrapping_add(ss2)
-                    .wrapping_add(w_prime_lane[lane]);
-                let tt2 = gg(index, e, f, g)
-                    .wrapping_add(h)
-                    .wrapping_add(ss1)
-                    .wrapping_add(w_lane[lane]);
+            (w0, w4, w8, w12) = (w4, w8, w12, next);
+            for lane in 0..4 {
+                let (ff, gg) = if group < 4 {
+                    (a ^ b ^ c, e ^ f ^ g)
+                } else {
+                    ((a & b) | ((a | b) & c), g ^ (e & (f ^ g)))
+                };
+                let a12 = a.rotate_left(12);
+                let ss1 = a12
+                    .wrapping_add(e)
+                    .wrapping_add(constants[lane])
+                    .rotate_left(7);
+                let tt1 = d
+                    .wrapping_add(primes[lane])
+                    .wrapping_add(ff)
+                    .wrapping_add(ss1 ^ a12);
+                let tt2 = h
+                    .wrapping_add(words[lane])
+                    .wrapping_add(gg)
+                    .wrapping_add(ss1);
                 d = c;
-                c = rotl32(b, 9);
+                c = b.rotate_left(9);
                 b = a;
                 a = tt1;
                 h = g;
-                g = rotl32(f, 19);
+                g = f.rotate_left(19);
                 f = e;
-                e = p0(tt2);
+                e = tt2 ^ tt2.rotate_left(9) ^ tt2.rotate_left(17);
             }
-            j += 4;
         }
-        state[0] ^= a;
-        state[1] ^= b;
-        state[2] ^= c;
-        state[3] ^= d;
-        state[4] ^= e;
-        state[5] ^= f;
-        state[6] ^= g;
-        state[7] ^= h;
-    }
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn p0(x: u32) -> u32 {
-        x ^ rotl32(x, 9) ^ rotl32(x, 17)
-    }
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn p1(x: u32) -> u32 {
-        x ^ rotl32(x, 15) ^ rotl32(x, 23)
-    }
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn ff(j: usize, x: u32, y: u32, z: u32) -> u32 {
-        if j < 16 {
-            x ^ y ^ z
-        } else {
-            (x & y) | (x & z) | (y & z)
-        }
-    }
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn gg(j: usize, x: u32, y: u32, z: u32) -> u32 {
-        if j < 16 {
-            x ^ y ^ z
-        } else {
-            (x & y) | ((!x) & z)
-        }
-    }
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn rotl32(value: u32, n: u32) -> u32 {
-        value.rotate_left(n)
-    }
-    #[inline]
-    fn allocate_padded(message: &[u8]) -> Vec<u8> {
-        let len = message.len();
-        let len_bits = (len as u64) * 8;
-        let padded_blocks = (len + 9).div_ceil(64);
-        let total_len = padded_blocks * 64;
-        let mut buffer = vec![0u8; total_len];
-        buffer[..len].copy_from_slice(message);
-        buffer[len] = 0x80;
-        let tail_offset = total_len
-            .checked_sub(8)
-            .expect("SM3 padded length always >= 8");
-        buffer[tail_offset..].copy_from_slice(&len_bits.to_be_bytes());
-        buffer
-    }
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn compute_w_prime(w: &[u32; 68], w_prime: &mut [u32; 64]) {
-        // Compute W' schedule using 128-bit NEON XOR so four words are processed per
-        // iteration. The scalar path remains available as a fallback in the SM3
-        // reference implementation; this helper strictly accelerates the NEON build.
-        unsafe {
-            let mut idx = 0usize;
-            while idx < 64 {
-                let base = vld1q_u32(w.as_ptr().add(idx));
-                let ahead = vld1q_u32(w.as_ptr().add(idx + 4));
-                let combined = veorq_u32(base, ahead);
-                vst1q_u32(w_prime.as_mut_ptr().add(idx), combined);
-                idx += 4;
-            }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot ^= value;
         }
     }
 }
@@ -271,6 +239,31 @@ mod tests {
                 digest, expected,
                 "SM3 NEON digest mismatch for message {message:?}"
             );
+        }
+    }
+    #[test]
+    fn every_padding_offset_matches_scalar() {
+        if !is_supported() {
+            return;
+        }
+        let input: Vec<u8> = (0..4225).map(|i| (i * 23) as u8).collect();
+        for blocks in [0, 1, 64] {
+            for tail in 0..64 {
+                let len = blocks * 64 + tail;
+                let message = &input[1..1 + len];
+                assert_eq!(digest(message), Some(scalar_digest(message)), "len {len}");
+            }
+        }
+    }
+    #[test]
+    fn single_bit_blocks_match_scalar() {
+        if !is_supported() {
+            return;
+        }
+        for bit in 0..512 {
+            let mut message = [0u8; 64];
+            message[bit / 8] = 1 << (bit % 8);
+            assert_eq!(digest(&message), Some(scalar_digest(&message)), "bit {bit}");
         }
     }
     fn scalar_digest(message: &[u8]) -> [u8; 32] {

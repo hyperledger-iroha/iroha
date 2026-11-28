@@ -1,6 +1,9 @@
 //! Support types for SM2/SM3/SM4 primitives.
 #[cfg(feature = "sm-ffi-openssl")]
 pub use self::openssl_sm::{OpenSslSmBackend, OpenSslSmError};
+#[cfg(feature = "sm-ccm")]
+mod ccm;
+mod gcm;
 #[cfg(feature = "sm-ffi-openssl")]
 mod openssl_dispatch;
 pub(crate) mod verification;
@@ -26,7 +29,6 @@ use sm2::{
     pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey},
 };
 use sm4::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as Sm4BlockKeyInit};
-use sm4_gcm::{Sm4Key as Sm4AeadKey, sm4_gcm_aad_decrypt, sm4_gcm_aad_encrypt};
 use std::sync::{OnceLock, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const SM2_DISTID_INITIAL: &str = "1234567812345678";
@@ -1521,269 +1523,6 @@ impl<'a> norito::core::DecodeFromSlice<'a> for Sm3Digest {
         Ok((Sm3Digest(buf), Sm3Digest::LENGTH))
     }
 }
-#[cfg(feature = "sm-ccm")]
-mod sm4_ccm_compat {
-    use super::Error;
-    use core::convert::TryFrom;
-    use sm4::{
-        Sm4,
-        cipher::{Block, BlockCipherEncrypt, KeyInit},
-    };
-    const BLOCK_SIZE: usize = 16;
-    fn is_valid_tag_len(len: usize) -> bool {
-        (4..=16).contains(&len) && len.is_multiple_of(2)
-    }
-    fn is_valid_nonce_len(len: usize) -> bool {
-        (7..=13).contains(&len)
-    }
-    fn m_tick(tag_len: usize) -> Result<u8, Error> {
-        if !is_valid_tag_len(tag_len) {
-            return Err(Error::Other("invalid SM4-CCM tag length".into()));
-        }
-        let tag_len = u8::try_from(tag_len)
-            .map_err(|_| Error::Other("SM4-CCM tag length exceeds u8".into()))?;
-        Ok(tag_len.saturating_sub(2) / 2)
-    }
-    fn l_parameter(nonce_len: usize) -> Result<u8, Error> {
-        if !is_valid_nonce_len(nonce_len) {
-            return Err(Error::Other("invalid SM4-CCM nonce length".into()));
-        }
-        let nonce_len = u8::try_from(nonce_len)
-            .map_err(|_| Error::Other("SM4-CCM nonce length exceeds u8".into()))?;
-        Ok(15u8.saturating_sub(nonce_len))
-    }
-    fn max_payload(nonce_len: usize) -> Result<usize, Error> {
-        let l = u128::from(l_parameter(nonce_len)?);
-        let max = (1u128 << (8 * l)) - 1;
-        Ok(usize::try_from(max).unwrap_or(usize::MAX))
-    }
-    struct CbcMac<'a> {
-        cipher: &'a Sm4,
-        state: [u8; BLOCK_SIZE],
-    }
-    impl<'a> CbcMac<'a> {
-        fn new(cipher: &'a Sm4) -> Self {
-            Self {
-                cipher,
-                state: [0u8; BLOCK_SIZE],
-            }
-        }
-        fn update(&mut self, data: &[u8]) {
-            for chunk in data.chunks(BLOCK_SIZE) {
-                let mut block = [0u8; BLOCK_SIZE];
-                let len = chunk.len();
-                block[..len].copy_from_slice(chunk);
-                self.block_update(&block);
-            }
-        }
-        fn block_update(&mut self, block: &[u8; BLOCK_SIZE]) {
-            xor_full(&mut self.state, block);
-            encrypt_block_raw(self.cipher, &mut self.state);
-        }
-        fn finalize(self) -> [u8; BLOCK_SIZE] {
-            self.state
-        }
-    }
-    fn encrypt_block_raw(cipher: &Sm4, block: &mut [u8; BLOCK_SIZE]) {
-        let mut buf = Block::<Sm4>::default();
-        buf.copy_from_slice(block);
-        cipher.encrypt_block(&mut buf);
-        block.copy_from_slice(buf.as_ref());
-    }
-    fn xor_full(target: &mut [u8; BLOCK_SIZE], other: &[u8; BLOCK_SIZE]) {
-        for (dst, src) in target.iter_mut().zip(other.iter()) {
-            *dst ^= *src;
-        }
-    }
-    fn xor_partial(target: &mut [u8], stream: &[u8]) {
-        for (dst, src) in target.iter_mut().zip(stream.iter()) {
-            *dst ^= *src;
-        }
-    }
-    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (left, right) in a.iter().zip(b.iter()) {
-            diff |= left ^ right;
-        }
-        diff == 0
-    }
-    fn fill_aad_header(len: usize) -> Result<(usize, [u8; BLOCK_SIZE]), Error> {
-        let mut header = [0u8; BLOCK_SIZE];
-        let used = if len < 0xFF00 {
-            let value = u16::try_from(len)
-                .map_err(|_| Error::Other("SM4-CCM AAD length exceeds u16".into()))?;
-            header[..2].copy_from_slice(&value.to_be_bytes());
-            2
-        } else if let Ok(value) = u32::try_from(len) {
-            header[0] = 0xFF;
-            header[1] = 0xFE;
-            header[2..6].copy_from_slice(&value.to_be_bytes());
-            6
-        } else {
-            header[0] = 0xFF;
-            header[1] = 0xFF;
-            let value = u64::try_from(len)
-                .map_err(|_| Error::Other("SM4-CCM AAD length exceeds u64".into()))?;
-            header[2..10].copy_from_slice(&value.to_be_bytes());
-            10
-        };
-        Ok((used, header))
-    }
-    fn gen_ctr_block<const NONCE_LEN: usize>(
-        block: &mut [u8; BLOCK_SIZE],
-        nonce: &[u8],
-        counter: usize,
-    ) -> Result<(), Error> {
-        let l = l_parameter(NONCE_LEN)?;
-        block[0] = l - 1;
-        let n = nonce.len();
-        block[1..=n].copy_from_slice(nonce);
-        let remaining = BLOCK_SIZE - 1 - n;
-        let ctr_bytes = counter.to_be_bytes();
-        let start = ctr_bytes.len() - remaining;
-        block[1 + n..].copy_from_slice(&ctr_bytes[start..]);
-        Ok(())
-    }
-    fn calc_mac<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        cipher: &Sm4,
-        nonce: &[u8],
-        aad: &[u8],
-        buffer: &[u8],
-    ) -> Result<[u8; BLOCK_SIZE], Error> {
-        debug_assert!(is_valid_tag_len(TAG_LEN));
-        debug_assert!(is_valid_nonce_len(NONCE_LEN));
-        if buffer.len() > max_payload(NONCE_LEN)? {
-            return Err(Error::Other(
-                "SM4-CCM payload length exceeds supported range".into(),
-            ));
-        }
-        let mut b0 = [0u8; BLOCK_SIZE];
-        let l = l_parameter(NONCE_LEN)?;
-        let flags = 64 * u8::from(!aad.is_empty()) + 8 * m_tick(TAG_LEN)? + (l - 1);
-        b0[0] = flags;
-        let n = nonce.len();
-        b0[1..=n].copy_from_slice(nonce);
-        let cb = BLOCK_SIZE - 1 - n;
-        if cb > 4 {
-            let bytes = u64::try_from(buffer.len())
-                .map_err(|_| Error::Other("SM4-CCM payload length exceeds u64".into()))?;
-            let bytes = bytes.to_be_bytes();
-            let start = bytes.len() - cb;
-            b0[1 + n..].copy_from_slice(&bytes[start..]);
-        } else {
-            let bytes = u32::try_from(buffer.len())
-                .map_err(|_| Error::Other("SM4-CCM payload length exceeds u32".into()))?;
-            let bytes = bytes.to_be_bytes();
-            let start = bytes.len() - cb;
-            b0[1 + n..].copy_from_slice(&bytes[start..]);
-        }
-        let mut mac = CbcMac::new(cipher);
-        mac.block_update(&b0);
-        if !aad.is_empty() {
-            let (prefix_len, mut header) = fill_aad_header(aad.len())?;
-            let head_copy = core::cmp::min(aad.len(), BLOCK_SIZE - prefix_len);
-            header[prefix_len..prefix_len + head_copy].copy_from_slice(&aad[..head_copy]);
-            mac.block_update(&header);
-            if head_copy < aad.len() {
-                mac.update(&aad[head_copy..]);
-            }
-        }
-        mac.update(buffer);
-        Ok(mac.finalize())
-    }
-    pub(super) fn encrypt<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        key_bytes: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        debug_assert!(is_valid_tag_len(TAG_LEN));
-        debug_assert!(is_valid_nonce_len(NONCE_LEN));
-        let cipher = Sm4::new_from_slice(key_bytes)
-            .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-        if nonce.len() != NONCE_LEN {
-            return Err(Error::Other(
-                "SM4-CCM nonce length does not match selected variant".into(),
-            ));
-        }
-        let mut buffer = plaintext.to_vec();
-        let mut tag_block = calc_mac::<TAG_LEN, NONCE_LEN>(&cipher, nonce, aad, &buffer)?;
-        let mut ctr = [0u8; BLOCK_SIZE];
-        gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, 0)?;
-        encrypt_block_raw(&cipher, &mut ctr);
-        xor_full(&mut tag_block, &ctr);
-        let mut counter = 1usize;
-        {
-            let (chunks, rem) = buffer.as_chunks_mut::<BLOCK_SIZE>();
-            for chunk in chunks {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(chunk, &ctr);
-                counter += 1;
-            }
-            if !rem.is_empty() {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(rem, &ctr[..rem.len()]);
-            }
-        }
-        let tag = tag_block[..TAG_LEN].to_vec();
-        Ok((buffer, tag))
-    }
-    pub(super) fn decrypt<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        key_bytes: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        debug_assert!(is_valid_tag_len(TAG_LEN));
-        debug_assert!(is_valid_nonce_len(NONCE_LEN));
-        if nonce.len() != NONCE_LEN {
-            return Err(Error::Other(
-                "SM4-CCM nonce length does not match selected variant".into(),
-            ));
-        }
-        if tag.len() != TAG_LEN {
-            return Err(Error::Other(
-                "SM4-CCM tag length does not match selected variant".into(),
-            ));
-        }
-        let cipher = Sm4::new_from_slice(key_bytes)
-            .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-        let mut buffer = ciphertext.to_vec();
-        let mut ctr = [0u8; BLOCK_SIZE];
-        gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, 0)?;
-        encrypt_block_raw(&cipher, &mut ctr);
-        let s0 = ctr;
-        let mut counter = 1usize;
-        {
-            let (chunks, rem) = buffer.as_chunks_mut::<BLOCK_SIZE>();
-            for chunk in chunks {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(chunk, &ctr);
-                counter += 1;
-            }
-            if !rem.is_empty() {
-                gen_ctr_block::<NONCE_LEN>(&mut ctr, nonce, counter)?;
-                encrypt_block_raw(&cipher, &mut ctr);
-                xor_partial(rem, &ctr[..rem.len()]);
-            }
-        }
-        let mut tag_block = calc_mac::<TAG_LEN, NONCE_LEN>(&cipher, nonce, aad, &buffer)?;
-        xor_full(&mut tag_block, &s0);
-        if constant_time_eq(&tag_block[..tag.len()], tag) {
-            Ok(buffer)
-        } else {
-            buffer.fill(0);
-            Err(Error::Other("SM4-CCM decryption failed".into()))
-        }
-    }
-}
 /// Zeroizing SM4 key wrapper for block operations and authenticated encryption.
 ///
 /// Configured OpenSSL operations preserve the Rust result on backend failure.
@@ -1813,27 +1552,18 @@ impl Sm4Key {
     /// Encrypt a message with SM4-GCM.
     ///
     /// Returns the ciphertext and 16-byte authentication tag.
+    /// SP 800-38D bounds the payload at 2^36 − 32 bytes and AAD at 2^61 − 1 bytes.
     ///
     /// # Errors
-    /// Returns [`Error::Other`] when the encryption routine produces an unexpected output length.
+    /// Returns [`Error::Other`] when the input exceeds the GCM length limits.
     pub fn encrypt_gcm(
         &self,
         nonce: &[u8; 12],
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, [u8; 16]), Error> {
-        let canonical = || {
-            let sm4_key = Sm4AeadKey::from_slice(self.0.expose_secret().as_ref())
-                .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-            let mut output = sm4_gcm_aad_encrypt(&sm4_key, nonce, aad, plaintext);
-            if output.len() < 16 {
-                return Err(Error::Other("SM4-GCM output truncated".into()));
-            }
-            let tag_vec = output.split_off(output.len() - 16);
-            let mut tag = [0u8; 16];
-            tag.copy_from_slice(&tag_vec);
-            Ok((output, tag))
-        };
+        gcm::validate_lengths(aad.len() as u64, plaintext.len() as u64)?;
+        let canonical = || Ok(gcm::encrypt(self.0.expose_secret(), nonce, aad, plaintext));
         #[cfg(feature = "sm-ffi-openssl")]
         {
             openssl_dispatch::execute(
@@ -1856,8 +1586,10 @@ impl Sm4Key {
     }
     /// Decrypt a message with SM4-GCM, returning the plaintext.
     ///
+    /// The payload and AAD limits match [`Self::encrypt_gcm`].
+    ///
     /// # Errors
-    /// Returns [`Error::Other`] when the tag validation fails.
+    /// Returns [`Error::Other`] when input exceeds the GCM length limits or authentication fails.
     pub fn decrypt_gcm(
         &self,
         nonce: &[u8; 12],
@@ -1865,136 +1597,14 @@ impl Sm4Key {
         ciphertext: &[u8],
         tag: &[u8; 16],
     ) -> Result<Vec<u8>, Error> {
-        let canonical = || {
-            let sm4_key = Sm4AeadKey::from_slice(self.0.expose_secret().as_ref())
-                .map_err(|err| Error::Other(format!("invalid SM4 key length: {err}")))?;
-            let mut combined = Vec::with_capacity(ciphertext.len() + tag.len());
-            combined.extend_from_slice(ciphertext);
-            combined.extend_from_slice(tag);
-            sm4_gcm_aad_decrypt(&sm4_key, nonce, aad, &combined)
-                .map_err(|err| Error::Other(format!("SM4-GCM decryption failed: {err}")))
-        };
+        gcm::validate_lengths(aad.len() as u64, ciphertext.len() as u64)?;
+        let canonical = || gcm::decrypt(self.0.expose_secret(), nonce, aad, ciphertext, tag);
         #[cfg(feature = "sm-ffi-openssl")]
         {
             openssl_dispatch::execute(
                 openssl_dispatch::Operation::GcmDecrypt,
                 || {
                     OpenSslSmBackend::sm4_gcm_decrypt(
-                        self.0.expose_secret().as_ref(),
-                        nonce,
-                        aad,
-                        ciphertext,
-                        tag,
-                    )
-                },
-                canonical,
-            )
-        }
-        #[cfg(not(feature = "sm-ffi-openssl"))]
-        {
-            canonical()
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn encrypt_ccm_for_tag<const TAG_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        match nonce.len() {
-            7 => self.encrypt_ccm_with::<TAG_LEN, 7>(nonce, aad, plaintext),
-            8 => self.encrypt_ccm_with::<TAG_LEN, 8>(nonce, aad, plaintext),
-            9 => self.encrypt_ccm_with::<TAG_LEN, 9>(nonce, aad, plaintext),
-            10 => self.encrypt_ccm_with::<TAG_LEN, 10>(nonce, aad, plaintext),
-            11 => self.encrypt_ccm_with::<TAG_LEN, 11>(nonce, aad, plaintext),
-            12 => self.encrypt_ccm_with::<TAG_LEN, 12>(nonce, aad, plaintext),
-            13 => self.encrypt_ccm_with::<TAG_LEN, 13>(nonce, aad, plaintext),
-            _ => Err(Error::Other(
-                "SM4-CCM nonce must be between 7 and 13 bytes".into(),
-            )),
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn encrypt_ccm_with<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        let canonical = || {
-            sm4_ccm_compat::encrypt::<TAG_LEN, NONCE_LEN>(
-                self.0.expose_secret().as_ref(),
-                nonce,
-                aad,
-                plaintext,
-            )
-        };
-        #[cfg(feature = "sm-ffi-openssl")]
-        {
-            openssl_dispatch::execute(
-                openssl_dispatch::Operation::CcmEncrypt,
-                || {
-                    OpenSslSmBackend::sm4_ccm_encrypt(
-                        self.0.expose_secret().as_ref(),
-                        nonce,
-                        aad,
-                        plaintext,
-                        TAG_LEN,
-                    )
-                },
-                canonical,
-            )
-        }
-        #[cfg(not(feature = "sm-ffi-openssl"))]
-        {
-            canonical()
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn decrypt_ccm_for_tag<const TAG_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        match nonce.len() {
-            7 => self.decrypt_ccm_with::<TAG_LEN, 7>(nonce, aad, ciphertext, tag),
-            8 => self.decrypt_ccm_with::<TAG_LEN, 8>(nonce, aad, ciphertext, tag),
-            9 => self.decrypt_ccm_with::<TAG_LEN, 9>(nonce, aad, ciphertext, tag),
-            10 => self.decrypt_ccm_with::<TAG_LEN, 10>(nonce, aad, ciphertext, tag),
-            11 => self.decrypt_ccm_with::<TAG_LEN, 11>(nonce, aad, ciphertext, tag),
-            12 => self.decrypt_ccm_with::<TAG_LEN, 12>(nonce, aad, ciphertext, tag),
-            13 => self.decrypt_ccm_with::<TAG_LEN, 13>(nonce, aad, ciphertext, tag),
-            _ => Err(Error::Other(
-                "SM4-CCM nonce must be between 7 and 13 bytes".into(),
-            )),
-        }
-    }
-    #[cfg(feature = "sm-ccm")]
-    fn decrypt_ccm_with<const TAG_LEN: usize, const NONCE_LEN: usize>(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let canonical = || {
-            sm4_ccm_compat::decrypt::<TAG_LEN, NONCE_LEN>(
-                self.0.expose_secret().as_ref(),
-                nonce,
-                aad,
-                ciphertext,
-                tag,
-            )
-        };
-        #[cfg(feature = "sm-ffi-openssl")]
-        {
-            openssl_dispatch::execute(
-                openssl_dispatch::Operation::CcmDecrypt,
-                || {
-                    OpenSslSmBackend::sm4_ccm_decrypt(
                         self.0.expose_secret().as_ref(),
                         nonce,
                         aad,
@@ -2025,17 +1635,27 @@ impl Sm4Key {
         plaintext: &[u8],
         tag_len: usize,
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        match tag_len {
-            4 => self.encrypt_ccm_for_tag::<4>(nonce, aad, plaintext),
-            6 => self.encrypt_ccm_for_tag::<6>(nonce, aad, plaintext),
-            8 => self.encrypt_ccm_for_tag::<8>(nonce, aad, plaintext),
-            10 => self.encrypt_ccm_for_tag::<10>(nonce, aad, plaintext),
-            12 => self.encrypt_ccm_for_tag::<12>(nonce, aad, plaintext),
-            14 => self.encrypt_ccm_for_tag::<14>(nonce, aad, plaintext),
-            16 => self.encrypt_ccm_for_tag::<16>(nonce, aad, plaintext),
-            _ => Err(Error::Other(
-                "SM4-CCM tag length must be one of {4,6,8,10,12,14,16} bytes".into(),
-            )),
+        let headers = ccm::Headers::new(nonce, tag_len, !aad.is_empty(), plaintext.len())?;
+        let canonical = || Ok(headers.encrypt(self.0.expose_secret(), aad, plaintext));
+        #[cfg(feature = "sm-ffi-openssl")]
+        {
+            openssl_dispatch::execute(
+                openssl_dispatch::Operation::CcmEncrypt,
+                || {
+                    OpenSslSmBackend::sm4_ccm_encrypt(
+                        self.0.expose_secret().as_ref(),
+                        nonce,
+                        aad,
+                        plaintext,
+                        tag_len,
+                    )
+                },
+                canonical,
+            )
+        }
+        #[cfg(not(feature = "sm-ffi-openssl"))]
+        {
+            canonical()
         }
     }
     /// Decrypt a message with SM4-CCM.
@@ -2050,17 +1670,27 @@ impl Sm4Key {
         ciphertext: &[u8],
         tag: &[u8],
     ) -> Result<Vec<u8>, Error> {
-        match tag.len() {
-            4 => self.decrypt_ccm_for_tag::<4>(nonce, aad, ciphertext, tag),
-            6 => self.decrypt_ccm_for_tag::<6>(nonce, aad, ciphertext, tag),
-            8 => self.decrypt_ccm_for_tag::<8>(nonce, aad, ciphertext, tag),
-            10 => self.decrypt_ccm_for_tag::<10>(nonce, aad, ciphertext, tag),
-            12 => self.decrypt_ccm_for_tag::<12>(nonce, aad, ciphertext, tag),
-            14 => self.decrypt_ccm_for_tag::<14>(nonce, aad, ciphertext, tag),
-            16 => self.decrypt_ccm_for_tag::<16>(nonce, aad, ciphertext, tag),
-            _ => Err(Error::Other(
-                "SM4-CCM tag length must be one of {4,6,8,10,12,14,16} bytes".into(),
-            )),
+        let headers = ccm::Headers::new(nonce, tag.len(), !aad.is_empty(), ciphertext.len())?;
+        let canonical = || headers.decrypt(self.0.expose_secret(), aad, ciphertext, tag);
+        #[cfg(feature = "sm-ffi-openssl")]
+        {
+            openssl_dispatch::execute(
+                openssl_dispatch::Operation::CcmDecrypt,
+                || {
+                    OpenSslSmBackend::sm4_ccm_decrypt(
+                        self.0.expose_secret().as_ref(),
+                        nonce,
+                        aad,
+                        ciphertext,
+                        tag,
+                    )
+                },
+                canonical,
+            )
+        }
+        #[cfg(not(feature = "sm-ffi-openssl"))]
+        {
+            canonical()
         }
     }
 }
@@ -2485,6 +2115,9 @@ pub mod openssl_sm {
         /// Indicates that the linked OpenSSL build does not provide SM4-CCM.
         #[error("SM4 CCM via OpenSSL is unavailable")]
         Sm4CcmNotImplemented,
+        /// The linked EVP API cannot process these input lengths in a single call.
+        #[error("SM4 input exceeds the OpenSSL single-call length limit")]
+        UnsupportedInputLength,
         /// Indicates that the provided SM4 GCM tag has an unexpected length.
         #[error("Invalid SM4 GCM tag length: expected 16 bytes, got {0}")]
         InvalidGcmTagLength(usize),
@@ -2504,6 +2137,16 @@ pub mod openssl_sm {
     /// Preview-only facade over the optional OpenSSL-backed SM primitives.
     #[derive(Debug, Clone, Copy)]
     pub struct OpenSslSmBackend;
+    fn validate_sm4_input_lengths(aad: usize, payload: usize) -> Result<(), OpenSslSmError> {
+        // EVP_CipherUpdate takes a C int. The Rust wrapper also reserves room
+        // for a final block, which must fit a Vec on 32-bit targets.
+        let max_evp = core::ffi::c_int::MAX as usize;
+        let max_payload = max_evp.min(isize::MAX as usize - 16);
+        if aad > max_evp || payload > max_payload {
+            return Err(OpenSslSmError::UnsupportedInputLength);
+        }
+        Ok(())
+    }
     fn fetch_sm4_gcm_cipher() -> Result<Cipher, OpenSslSmError> {
         Cipher::fetch(None, "SM4-GCM", None).map_err(|_| OpenSslSmError::Sm4GcmNotImplemented)
     }
@@ -2578,6 +2221,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_gcm_params(key, nonce, 16)?;
+            validate_sm4_input_lengths(aad.len(), plaintext.len())?;
             let cipher = fetch_sm4_gcm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2611,6 +2255,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_gcm_params(key, nonce, tag.len())?;
+            validate_sm4_input_lengths(aad.len(), ciphertext.len())?;
             let cipher = fetch_sm4_gcm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2645,6 +2290,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_ccm_params(key, nonce, tag_len)?;
+            validate_sm4_input_lengths(aad.len(), plaintext.len())?;
             let cipher = fetch_sm4_ccm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2681,6 +2327,7 @@ pub mod openssl_sm {
                 return Err(OpenSslSmError::PreviewDisabled);
             }
             validate_sm4_ccm_params(key, nonce, tag.len())?;
+            validate_sm4_input_lengths(aad.len(), ciphertext.len())?;
             let cipher = fetch_sm4_ccm_cipher()?;
             let mut ctx = CipherCtx::new()?;
             let cipher_ref: &CipherRef = &cipher;
@@ -2695,6 +2342,25 @@ pub mod openssl_sm {
             let mut plaintext = Vec::with_capacity(ciphertext.len());
             ctx.cipher_update_vec(ciphertext, &mut plaintext)?;
             Ok(plaintext)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn single_call_length_boundaries() {
+            let max_evp = core::ffi::c_int::MAX as usize;
+            let max_payload = max_evp.min(isize::MAX as usize - 16);
+            assert!(validate_sm4_input_lengths(max_evp, max_payload).is_ok());
+            assert!(matches!(
+                validate_sm4_input_lengths(max_evp + 1, 0),
+                Err(OpenSslSmError::UnsupportedInputLength)
+            ));
+            assert!(matches!(
+                validate_sm4_input_lengths(0, max_payload + 1),
+                Err(OpenSslSmError::UnsupportedInputLength)
+            ));
         }
     }
 }
@@ -3026,7 +2692,7 @@ mod tests {
         }
     }
     #[test]
-    fn sm4_gcm_vector_matches_rfc8998() {
+    fn sm4_gcm_short_message_roundtrip() {
         let key = Sm4Key::new(hex_to_array::<16>("0123456789abcdeffedcba9876543210"));
         let nonce = hex_to_array::<12>("00001234567800000000abcd");
         let aad = hex_to_vec("feedfacedeadbeeffeedfacedeadbeefabaddad2");
@@ -3049,7 +2715,7 @@ mod tests {
         assert!(result.is_err(), "tampering must fail verification");
     }
     #[test]
-    fn sm4_ccm_vector_matches_rfc8998() {
+    fn sm4_ccm_short_nonce_vector() {
         let key = Sm4Key::new(hex_to_array::<16>("404142434445464748494a4b4c4d4e4f"));
         let nonce = hex_to_vec("10111213141516");
         let aad = hex_to_vec("000102030405060708090a0b0c0d0e0f");
@@ -3095,7 +2761,7 @@ mod tests {
     }
     #[cfg(all(feature = "sm-ffi-openssl", feature = "sm-ccm"))]
     #[test]
-    fn openssl_sm4_ccm_preview_matches_rfc8998_when_available() {
+    fn openssl_sm4_ccm_preview_matches_short_nonce_vector_when_available() {
         let _guard = OpenSslPreviewGuard::set(true);
         let key_bytes = hex_to_array::<16>("404142434445464748494a4b4c4d4e4f");
         let nonce = hex_to_vec("10111213141516");
@@ -3119,7 +2785,7 @@ mod tests {
         assert_eq!(tag, expected_tag);
         assert_eq!(
             OpenSslSmBackend::sm4_ccm_decrypt(&key_bytes, &nonce, &aad, &ciphertext, &tag)
-                .expect("OpenSSL SM4-CCM decrypts RFC8998 vector"),
+                .expect("OpenSSL SM4-CCM decrypts short-nonce vector"),
             plaintext
         );
         let mut tampered_tag = tag.clone();

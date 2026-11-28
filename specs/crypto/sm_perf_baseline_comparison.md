@@ -1,3 +1,48 @@
+### SM implementation comparison on Apple M3 Max
+
+Local release-mode measurements on macOS arm64 used rustc 1.99.1. The timing
+harness alternated the old and new implementations and recorded thread CPU
+time to reduce noise from concurrent builds. The SM2 and SM4 rows use medians
+of 19 samples and SM3 uses nine. The SM2 row divides the time for 64 distinct
+public scalar pairs by 64. The SM4 rows use a 16-byte AAD and a 1 KiB payload.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| SM2 verification double-scalar multiplication | 164.8 µs | 140.4 µs |
+| SM3 NEON digest, 32 B | 298 ns | 190 ns |
+| SM3 NEON digest, 1 MiB | 4.50 ms | 2.76 ms |
+| SM4-GCM encrypt | 15.65 µs | 13.56 µs |
+| SM4-GCM decrypt | 15.78 µs | 13.64 µs |
+| SM4-CCM encrypt | 32.05 µs | 29.86 µs |
+| SM4-CCM decrypt | 32.11 µs | 31.05 µs |
+
+For 1 KiB, the counted Rust heap requests for GCM encryption fell from eight
+allocations totaling 5,184 bytes to one 1,024-byte allocation. Decryption
+fell from eight totaling 4,192 bytes to one 1,024-byte allocation. The
+1 MiB NEON hash eliminated its 1,048,640-byte padded message allocation.
+In two otherwise identical executables calling only CCM encrypt and decrypt
+with runtime lengths, Mach-O `__text` measured 296,316 bytes before and
+218,044 bytes after. Each figure includes the executable's Rust runtime.
+Protocol digest, signature, ciphertext and tag sizes are identical between
+the two implementations.
+
+For public-entry-point comparisons, run `cargo bench -p iroha_crypto --bench
+sm_perf` on both revisions. `cargo bench -p sm3-neon --bench digest` covers
+the three NEON message sizes. These Criterion runs report wall time.
+On this host during concurrent builds, the wall-time comparison for SM2
+verification and SM4-GCM encrypt/decrypt was inconclusive (Criterion
+`p = 0.21`, `0.06` and `0.82`, respectively).
+To check the SM2, SM3 and portable GCM allocation counts through the public
+API, run `cargo test -p iroha_crypto --test public_key_allocation_custody sm`.
+
+The NEON schedule applies a rolling register window to one CPU message.
+Dong and coauthors study schedule storage for parallel GPU hashes.
+[HI-SM3 (2025)](https://doi.org/10.1007/s11390-025-4285-7)
+
+For GCM, RustCrypto's GHASH supplies the field multiplication over GF(2¹²⁸).
+Tarsha Kurdi and Möller compare multiplication strategies on CPUs with and
+without carry-less multiply instructions. [GHASH and POLYVAL study](https://eprint.iacr.org/2025/2171)
+
 ### SM Performance Snapshot (Apple Silicon)
 
 Benchmarks compare scalar, runtime auto-detection, and forced NEON runs (medians, µs).

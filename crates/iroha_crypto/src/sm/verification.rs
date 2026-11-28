@@ -146,8 +146,8 @@ impl<'a> BorrowedKey<'a> {
 }
 
 /// SM2 relation over the existing fixed scalar and point implementation.
-/// The same checked r/s parser and lincomb/reduction primitives are used by the
-/// pinned dependency. Infinity is rejected before affine-coordinate extraction.
+/// The pinned dependency parses r/s and supplies the group arithmetic.
+/// Infinity is rejected before affine-coordinate extraction.
 /// There is no ECDSA, backend-specific or cache-based verdict.
 pub fn verify(
     point: &AffinePoint,
@@ -166,7 +166,10 @@ pub fn verify(
         .finalize()
         .into();
     let digest_scalar = <Scalar as Reduce<sm2::FieldBytes>>::reduce(&digest.into());
-    let combined = ProjectivePoint::lincomb(&[
+    // Both scalars come solely from the public signature. Interleaved wNAF
+    // skips additions for zero digits and shares the doublings across terms.
+    // The fixed array selects the allocation-free implementation.
+    let combined = ProjectivePoint::lincomb_vartime(&[
         (ProjectivePoint::generator(), *s),
         (ProjectivePoint::from(*point), t),
     ]);

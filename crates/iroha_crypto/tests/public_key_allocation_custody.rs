@@ -1,4 +1,4 @@
-//! Actual allocator refusal and deallocation ordering for canonical key custody.
+//! Allocator refusal and deallocation ordering for key custody, and SM hot-path allocations.
 
 use iroha_allocation::{
     AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferFromChargeError,
@@ -244,6 +244,48 @@ fn observe_allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     let result = operation();
     drop(guard);
     (result, CALLS.load(SeqCst))
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn sm3_hash_uses_no_heap_for_message_blocks_or_padding() {
+    use sm3::{Digest, Sm3};
+
+    let _serial = SERIAL.lock().unwrap();
+    let message = [0x52; 65_536];
+    for len in [0, 55, 56, 64, message.len() - 1, message.len()] {
+        let input = &message[..len];
+        let expected: [u8; 32] = Sm3::digest(input).into();
+        let (digest, calls) = observe_allocations(|| iroha_crypto::Sm3Digest::hash(input));
+        assert_eq!(digest.as_bytes(), &expected);
+        assert_eq!(calls, 0, "heap allocation while hashing {len} bytes");
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn sm4_gcm_allocates_only_the_returned_payload() {
+    let _serial = SERIAL.lock().unwrap();
+    let key = iroha_crypto::Sm4Key::new([0x19; 16]);
+    let message = [0x52; 65536];
+    for len in [0, 1, 16, 17, message.len()] {
+        let mut nonce = [0; 12];
+        nonce[8..].copy_from_slice(&(len as u32).to_be_bytes());
+        let (sealed, calls) =
+            observe_allocations(|| key.encrypt_gcm(&nonce, b"aad", &message[..len]));
+        let (ciphertext, tag) = sealed.unwrap();
+        assert_eq!(calls, usize::from(len != 0));
+        assert_eq!(ciphertext.capacity(), len);
+        // Release the allocation tracked by the seal observation before arming
+        // the observer for open. The input copy is outside both measurements.
+        let input = ciphertext.clone();
+        drop(ciphertext);
+        let (opened, calls) = observe_allocations(|| key.decrypt_gcm(&nonce, b"aad", &input, &tag));
+        let plaintext = opened.unwrap();
+        assert_eq!(calls, usize::from(len != 0));
+        assert_eq!(plaintext.capacity(), len);
+        assert_eq!(plaintext, &message[..len]);
+    }
 }
 
 #[cfg(feature = "sm")]

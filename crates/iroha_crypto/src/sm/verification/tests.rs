@@ -168,6 +168,26 @@ fn nonzero_signature_scalars_with_zero_sum_are_rejected() {
 }
 
 #[test]
+fn public_double_scalar_matches_fixed_window_at_sparse_and_dense_boundaries() {
+    let one = Scalar::from(1_u64);
+    let mut high_bit = [0; 32];
+    high_bit[0] = 0x80;
+    let high_bit = <Scalar as Reduce<sm2::FieldBytes>>::reduce(&high_bit.into());
+    let generator = ProjectivePoint::generator();
+    for point in [generator, -generator, generator.double()] {
+        for s in [one, -one, high_bit] {
+            for t in [one, -s, high_bit - one] {
+                let terms = [(generator, s), (point, t)];
+                assert_eq!(
+                    ProjectivePoint::lincomb_vartime(&terms),
+                    ProjectivePoint::lincomb(&terms)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn infinite_combined_point_is_rejected_by_every_public_verification_path() {
     let distid = "finite affine point required";
     let d = Scalar::from(2_u64);

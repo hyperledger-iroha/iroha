@@ -161,6 +161,35 @@ fn bench_sm4_vs_chacha20poly1305(c: &mut Criterion) {
     });
     decrypt_group.finish();
 }
+/// Measures CCM with run-time nonce and tag sizes, as selected by the public API.
+fn bench_sm4_ccm(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sm4_ccm");
+    let key = Sm4Key::new([0x11; 16]);
+    let nonce: &[u8] = &[0x22; 12];
+    let aad = [0x33; 16];
+    let plaintext = [0x44; 1024];
+    group.throughput(Throughput::Bytes(plaintext.len() as u64));
+    let (ciphertext, tag) = key.encrypt_ccm(nonce, &aad, &plaintext, 16).unwrap();
+    group.bench_function("encrypt", |b| {
+        b.iter(|| {
+            key.encrypt_ccm(black_box(nonce), &aad, black_box(&plaintext), black_box(16))
+                .unwrap()
+        });
+    });
+    group.bench_function("decrypt", |b| {
+        b.iter(|| {
+            key.decrypt_ccm(
+                black_box(nonce),
+                &aad,
+                black_box(&ciphertext),
+                black_box(&tag),
+            )
+            .unwrap()
+        });
+    });
+    group.finish();
+}
+
 fn apply_intrinsic_policy_from_env() {
     let raw_policy = match std::env::var("CRYPTO_SM_INTRINSICS") {
         Ok(value) => value,
@@ -185,5 +214,6 @@ fn main() {
     bench_sm2_vs_ed25519(&mut criterion);
     bench_sm3_vs_sha256(&mut criterion);
     bench_sm4_vs_chacha20poly1305(&mut criterion);
+    bench_sm4_ccm(&mut criterion);
     criterion.final_summary();
 }

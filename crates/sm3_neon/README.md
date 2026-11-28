@@ -1,53 +1,40 @@
-SM3 NEON Helper
-================
+# SM3 NEON helper
 
-This crate prepares the ARMv8 NEON acceleration path for the SM3 hash used by
-`iroha_crypto`. The deterministic API mirrors the SM4 helper so the crypto
-module can dispatch to it under the `sm-neon` feature.
+`iroha_crypto` uses this crate for SM3 hashing on AArch64 with the
+`sm-neon` feature. The safe `digest(message)` entry point checks NEON support
+and returns `Option<[u8; 32]>`. An unsupported target returns `None` so the
+caller can use RustCrypto. The optional `force-neon` feature assumes NEON on
+AArch64 for benchmarks and tests on known hardware.
 
-Overview
---------
+## Compression and storage
 
-- Targets `aarch64` NEON with runtime detection via `is_aarch64_feature_detected!`.
-- `digest(message)` returns `Option<[u8; 32]>`, yielding `None` when NEON is not
-  available so callers can fall back to the scalar RustCrypto implementation.
-- When the optional `force-neon` feature is enabled (for benchmarking or CI on
-  known hardware), `digest` always returns `Some` as long as the target is
-  `aarch64`.
+The digest reads full 64-byte blocks directly from the caller's slice and uses
+one 64-byte stack buffer for final padding. Hashing uses no heap allocations.
 
-Implementation Status
----------------------
+Four NEON vectors hold the previous 16 schedule words. Each expansion produces
+four new words. The fourth word depends on the first, and the linearity of the
+SM3 permutation `P1` lets the implementation add that contribution after the
+other lanes have been computed. Each group of four rounds consumes
+`W[j] XOR W[j+4]` directly. The 32-byte digest follows the standard SM3
+compression function and padding rules. [SM3 algorithm description](https://datatracker.ietf.org/doc/html/draft-sca-cfrg-sm3-02#section-5)
 
-- Full SM3 compression loop is implemented with NEON intrinsics, including the
-  message schedule expansion and round function parity with the scalar
-  RustCrypto backend. Parity tests cover known vectors and random inputs to
-  guarantee identical digests before we wire in benchmarking coverage.
-- Additional optimisation passes (wider parallelism, benchmarking artefacts)
-  are tracked on the roadmap; the helper remains source compatible while those
-  refinements land.
+Rolling schedule storage also appears in recent work on SM3 register
+utilization. That study measures independent messages on GPUs. This helper
+operates on a single message on the CPU. [Dong et al., HI-SM3 (2025), §3.3](https://doi.org/10.1007/s11390-025-4285-7)
 
-Safety
-------
+## Building and testing
 
-- All NEON intrinsics will be contained in internal `unsafe` blocks once the
-  acceleration is wired in.
-- Callers receive a safe wrapper that either returns an accelerated digest or
-  `None`, guaranteeing deterministic fallbacks across heterogeneous nodes.
-
-Building & Testing
-------------------
-
-```
-cargo check -p sm3-neon
-cargo test  -p sm3-neon
-cargo test  -p iroha_crypto --features "sm sm-neon sm-neon-force" \
+```sh
+cargo test -p sm3-neon
+cargo bench -p sm3-neon --bench digest
+cargo test -p iroha_crypto --features "sm sm-neon sm-neon-force" \
     sm::sm_accel::tests::neon_sm3_digest_matches_scalar_under_force
 ```
 
-The forced feature makes auto dispatch exercise the NEON path during tests and
-benchmarks; an explicit runtime disable policy still pins the scalar fallback.
+The tests compare digests with published vectors and RustCrypto, including
+every padding offset and single-bit input blocks. The benchmarks compare NEON
+with RustCrypto for 32-byte, 1 KiB, and 1 MiB messages.
 
-License
--------
+## License
 
-Apache License, Version 2.0 (see the workspace `LICENSE` file).
+Apache License, Version 2.0 (see the workspace `LICENSE` file).
