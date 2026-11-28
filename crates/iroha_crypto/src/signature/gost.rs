@@ -309,16 +309,20 @@ impl AffinePoint {
     }
 }
 struct CurveParams {
+    algorithm: Algorithm,
     name: &'static str,
     p: BigUint,
     q: BigUint,
     a: BigUint,
     b: BigUint,
+    #[cfg(test)]
     gx: BigUint,
+    #[cfg(test)]
     gy: BigUint,
     scalar_len: usize,
     digest_len: usize,
 }
+#[cfg(test)]
 impl CurveParams {
     fn generator(&self) -> AffinePoint {
         AffinePoint::new(self.gx.clone(), self.gy.clone())
@@ -350,11 +354,14 @@ fn params_for_algorithm(algorithm: Algorithm) -> Result<Params<'static>, ParseEr
 fn curve_from_constants(constants: &parameters::CurveConstants) -> CurveParams {
     let p = be_hex(constants.p);
     CurveParams {
+        algorithm: constants.algorithm,
         name: constants.name,
         q: be_hex(constants.q),
         a: be_hex(constants.a) % &p,
         b: be_hex(constants.b) % &p,
+        #[cfg(test)]
         gx: be_hex(constants.gx) % &p,
+        #[cfg(test)]
         gy: be_hex(constants.gy) % &p,
         p,
         scalar_len: constants.scalar_len,
@@ -449,12 +456,6 @@ fn is_on_curve(params: &CurveParams, point: &AffinePoint) -> bool {
 #[cfg(test)]
 fn point_add(params: &CurveParams, p: &AffinePoint, q: &AffinePoint) -> Option<AffinePoint> {
     constant_time::point_add(params, p, q)
-}
-fn scalar_mul(params: &CurveParams, scalar: &BigUint, point: &AffinePoint) -> Option<AffinePoint> {
-    if point.x == params.gx && point.y == params.gy {
-        return constant_time::scalar_mul_base(params, scalar);
-    }
-    constant_time::scalar_mul(params, scalar, point)
 }
 #[cfg(test)]
 #[allow(private_interfaces)]
@@ -620,9 +621,8 @@ fn sign_impl(
         message_scalar = BigUint::one();
     }
     let mut nonce = nonce_gen.generate(params, &private_scalar, message, extra_entropy)?;
-    let generator = params.generator();
     loop {
-        let point = if let Some(point) = scalar_mul(params, &nonce, &generator) {
+        let point = if let Some(point) = constant_time::scalar_mul_base(params, &nonce) {
             point
         } else {
             nonce = increment_nonce(params, &nonce);
@@ -648,7 +648,7 @@ fn sign_impl(
 }
 fn derive_public_impl(params: &CurveParams, private: &PrivateKey) -> Result<PublicKey, Error> {
     let scalar = scalar_from_private(params, private)?;
-    let point = scalar_mul(params, &scalar, &params.generator())
+    let point = constant_time::scalar_mul_base(params, &scalar)
         .ok_or_else(|| Error::KeyGen("failed to derive GOST public key".into()))?;
     if !is_on_curve(params, &point) {
         return Err(Error::KeyGen(
@@ -827,6 +827,9 @@ pub fn sign(algorithm: Algorithm, message: &[u8], private: &PrivateKey) -> Resul
     )
 }
 /// Verify a signature produced by the specified parameter set.
+///
+/// On the 512-bit sets, verification time depends on the signature, message
+/// digest, and public key.
 ///
 /// # Errors
 /// Returns [`Error::BadSignature`] for invalid signatures or keys, and
@@ -1296,11 +1299,11 @@ mod tests {
             _ => unreachable!(),
         };
         let generator = params.generator();
-        let two = scalar_mul(params, &BigUint::from(2u8), &generator).unwrap();
+        let two = constant_time::scalar_mul_base(params, &BigUint::from(2u8)).unwrap();
         let expected_two = point_add(params, &generator, &generator).unwrap();
         assert_eq!(two.x, expected_two.x);
         assert_eq!(two.y, expected_two.y);
-        let three = scalar_mul(params, &BigUint::from(3u8), &generator).unwrap();
+        let three = constant_time::scalar_mul_base(params, &BigUint::from(3u8)).unwrap();
         let expected_three = point_add(params, &expected_two, &generator).unwrap();
         assert_eq!(three.x, expected_three.x);
         assert_eq!(three.y, expected_three.y);
@@ -1378,6 +1381,7 @@ mod tests {
             _ => unreachable!(),
         };
         let invalid_params = CurveParams {
+            algorithm: params.algorithm,
             name: "invalid-streebog-digest-test",
             p: params.p.clone(),
             q: params.q.clone(),

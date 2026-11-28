@@ -72,23 +72,27 @@ fn bench_sign_verify(c: &mut Criterion) {
     for target in TARGETS {
         let key_pair = KeyPair::try_from_seed(target.seed.to_vec(), target.algorithm)
             .expect("bench seeded keypair should be valid");
-        let public = key_pair.public_key().clone();
-        let private = key_pair.private_key().clone();
-        group.bench_with_input(
-            BenchmarkId::new("sign_verify", target.name),
-            target,
-            move |b, target| {
-                let public = public.clone();
-                let private = private.clone();
-                b.iter(|| {
-                    let message = black_box(target.message);
-                    let signature = checked_signature(&private, message);
-                    signature
-                        .verify(&public, message)
-                        .expect("signature must verify");
-                });
-            },
-        );
+        let public = key_pair.public_key();
+        let private = key_pair.private_key();
+        group.bench_function(BenchmarkId::new("sign_verify", target.name), |b| {
+            b.iter(|| {
+                let message = black_box(target.message);
+                checked_signature(private, message)
+                    .verify(public, message)
+                    .expect("signature must verify");
+            });
+        });
+        let signature = checked_signature(private, target.message);
+        group.bench_function(BenchmarkId::new("sign", target.name), |b| {
+            b.iter(|| checked_signature(private, black_box(target.message)));
+        });
+        group.bench_function(BenchmarkId::new("verify", target.name), |b| {
+            b.iter(|| {
+                signature
+                    .verify(public, black_box(target.message))
+                    .expect("signature must verify")
+            });
+        });
     }
     group.finish();
 }

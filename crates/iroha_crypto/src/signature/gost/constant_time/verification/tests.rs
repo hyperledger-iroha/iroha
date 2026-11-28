@@ -15,6 +15,89 @@ const ALGORITHMS: [Algorithm; 5] = [
 ];
 
 #[test]
+fn signed_mixed_add_handles_nonunit_z_and_both_signs() {
+    for algorithm in [
+        Algorithm::Gost3410_2012_512ParamSetA,
+        Algorithm::Gost3410_2012_512ParamSetB,
+    ] {
+        let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
+            unreachable!()
+        };
+        let g = &curve.generator;
+        let z = FieldElement::from_uint(Uint::from_u8(17), curve.field_params);
+        let zz = z.square();
+        let scaled = JacobianPoint {
+            x: g.x.mul(&zz),
+            y: g.y.mul(&zz.mul(&z)),
+            z,
+        };
+        let positive = add_signed_affine(&scaled, g, false).as_affine().unwrap();
+        let expected = curve.generator().double().as_affine().unwrap();
+        assert_eq!(positive.x.as_uint(), expected.x.as_uint());
+        assert_eq!(positive.y.as_uint(), expected.y.as_uint());
+        assert!(bool::from(
+            add_signed_affine(&scaled, g, true).is_infinity()
+        ));
+
+        let infinity = JacobianPoint::infinity(curve.field_params);
+        let negative = add_signed_affine(&infinity, g, true).as_affine().unwrap();
+        assert_eq!(negative.x.as_uint(), g.x.as_uint());
+        assert_eq!(negative.y.as_uint(), g.y.negate().as_uint());
+    }
+}
+
+#[test]
+fn public_512_lincomb_handles_top_carries_and_signed_point_collisions() {
+    use super::super::uint_to_biguint;
+    use crypto_bigint::U512;
+    for algorithm in [
+        Algorithm::Gost3410_2012_512ParamSetA,
+        Algorithm::Gost3410_2012_512ParamSetB,
+    ] {
+        let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
+            unreachable!()
+        };
+        let params = gost::params_for_algorithm(algorithm).unwrap().curve();
+        let negative_g = AffinePoint {
+            x: curve.generator.x,
+            y: curve.generator.y.negate(),
+        };
+        let top = U512::ONE.shl_vartime(511);
+        let alternating = U512::from_be_slice(&[0xaa; 64]);
+        for (k, l) in [
+            (U512::ZERO, U512::ZERO),
+            (U512::ONE, U512::ONE),
+            (U512::ONE, U512::from_u8(3)),
+            (U512::MAX, U512::ZERO),
+            (U512::ZERO, U512::MAX),
+            (U512::MAX, U512::MAX),
+            (top, alternating),
+            (alternating, U512::MAX),
+        ] {
+            let big_k = uint_to_biguint(&k);
+            let big_l = uint_to_biguint(&l);
+            for (point, combined) in [
+                (&curve.generator, (&big_k + &big_l) % &params.q),
+                (
+                    &negative_g,
+                    (&big_k + &params.q - (&big_l % &params.q)) % &params.q,
+                ),
+            ] {
+                let actual = mul_add(curve, &k, &l, point).as_affine().map(|p| {
+                    (
+                        uint_to_biguint(&p.x.as_uint()),
+                        uint_to_biguint(&p.y.as_uint()),
+                    )
+                });
+                let expected = gost::compat_scalar_mul(params, &combined, &params.generator())
+                    .map(|p| (p.x, p.y));
+                assert_eq!(actual, expected, "{algorithm:?}, k={k:x}, l={l:x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn borrowed_key_boundaries_preserve_diagnostics_and_key_before_signature_order() {
     for algorithm in ALGORITHMS {
         let params = gost::params_for_algorithm(algorithm).unwrap().curve();
@@ -277,9 +360,9 @@ fn check_infinite_sum<const LIMBS: usize>(
     let z2 = inverse.negate().as_uint();
     assert_ne!(z1, Uint::ZERO);
     assert_ne!(z2, Uint::ZERO);
-    assert!(z1 < curve.scalar_modulus);
-    assert!(z2 < curve.scalar_modulus);
-    assert!(mul_add_impl(curve, &z1, &z2, &point).is_none());
+    assert!(z1 < *curve.scalar_modulus());
+    assert!(z2 < *curve.scalar_modulus());
+    assert!(bool::from(mul_add(curve, &z1, &z2, &point).is_infinity()));
     let mut signature = vec![0; params.scalar_len * 2];
     signature[0] = 1;
     signature[params.scalar_len] = 1;
@@ -328,7 +411,7 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
             let fixed = Uint::<LIMBS>::from_le_slice(&encoded);
             assert_eq!(super::super::uint_to_biguint(&fixed), value);
             assert_eq!(fixed < *modulus, value < params.p);
-            assert_eq!(fixed < curve.scalar_modulus, value < params.q);
+            assert_eq!(fixed < *curve.scalar_modulus(), value < params.q);
             assert_eq!(
                 super::super::uint_to_biguint(
                     &FieldElement::from_uint(fixed, curve.field_params).as_uint()
@@ -349,5 +432,91 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
             CurveSelection::Bits256(curve) => check(curve, params),
             CurveSelection::Bits512(curve) => check(curve, params),
         }
+    }
+}
+
+#[test]
+fn projective_x_matches_integer_reduction_at_field_boundaries() {
+    fn check<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &gost::CurveParams) {
+        let p = &params.p;
+        let q = &params.q;
+        let mut rs = vec![BigUint::one(), q - 1u8];
+        if p < q {
+            rs.extend([p - 1u8, p.clone(), p + 1u8]);
+        } else {
+            // Cross the exact upper bound for the second lift.
+            rs.extend([p - q - 1u8, p - q, p - q + 1u8]);
+        }
+        let radix = BigUint::one() << (params.scalar_len * 8);
+        let z = FieldElement::from_uint(Uint::from_u64(17), curve.field_params);
+        for r in rs {
+            let r_fixed = super::super::biguint_to_uint(&r).unwrap();
+            let lift = &r + q;
+            for x in [&r % p, &lift % p, (&lift % &radix) % p, p - 1u8] {
+                let scaled_x = (&x * 17u32 * 17u32) % p;
+                let point = JacobianPoint {
+                    x: FieldElement::from_uint(
+                        super::super::biguint_to_uint(&scaled_x).unwrap(),
+                        curve.field_params,
+                    ),
+                    y: FieldElement::one(curve.field_params),
+                    z,
+                };
+                assert_eq!(
+                    matches_signature_x(curve, &point, &r_fixed),
+                    &x % q == r,
+                    "{}",
+                    params.name
+                );
+            }
+            assert!(!matches_signature_x(
+                curve,
+                &JacobianPoint::infinity(curve.field_params),
+                &r_fixed
+            ));
+        }
+    }
+    for algorithm in ALGORITHMS {
+        let params = gost::params_for_algorithm(algorithm).unwrap().curve();
+        match curve_for_algorithm(algorithm).unwrap() {
+            CurveSelection::Bits256(curve) => check(curve, params),
+            CurveSelection::Bits512(curve) => check(curve, params),
+        }
+    }
+}
+
+#[test]
+fn verifies_signatures_whose_affine_x_is_r_plus_q() {
+    let message = b"GOST upper affine x lift";
+    // For the three sets with q < p, these small r give a valid x = q+r.
+    for (algorithm, r) in [
+        (Algorithm::Gost3410_2012_256ParamSetA, 4u8),
+        (Algorithm::Gost3410_2012_256ParamSetC, 3u8),
+        (Algorithm::Gost3410_2012_512ParamSetA, 3u8),
+    ] {
+        let params = gost::params_for_algorithm(algorithm).unwrap().curve();
+        let r = BigUint::from(r);
+        let x = &params.q + &r;
+        assert!(x < params.p);
+        // All three field primes are 3 mod 4, so a square root is v^((p+1)/4).
+        let rhs = (x.pow(3) + &params.a * &x + &params.b) % &params.p;
+        let y = rhs.modpow(&((&params.p + BigUint::one()) >> 2u8), &params.p);
+        let target = gost::AffinePoint::new(x, y);
+        assert!(gost::is_on_curve(params, &target));
+
+        // Use the independent affine oracle to set Q = G - (e/r)P. Then the
+        // verification relation for (r,s) = (r,r) produces exactly P.
+        let e = gost::hash_to_scalar(params, message);
+        let coefficient = &params.q - e * gost::mod_inv(&r, &params.q).unwrap() % &params.q;
+        let offset = gost::compat_scalar_mul(params, &coefficient, &target).unwrap();
+        let public = gost::compat_point_add(params, &params.generator(), &offset).unwrap();
+        let public = PublicKey::from_bytes(
+            algorithm,
+            &gost::point_to_le_bytes(&public, params.scalar_len),
+        )
+        .unwrap();
+        let scalar = gost::scalar_to_le_bytes(&r, params.scalar_len);
+        let signature = Signature::from_bytes(&scalar.repeat(2));
+        signature.verify(&public, message).unwrap();
     }
 }

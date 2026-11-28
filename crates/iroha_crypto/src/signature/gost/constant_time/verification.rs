@@ -5,10 +5,11 @@
 //! not construct decoded-key caches or heap-backed integer intermediates.
 
 use super::{
-    AffinePoint, CurveParameters, CurveSelection, FieldElement, Uint, curve_for_algorithm,
-    mul_add_impl,
+    AffinePoint, CurveParameters, CurveSelection, FieldElement, JacobianPoint, Uint,
+    curve_for_algorithm, joint_mul,
 };
 use crate::{Algorithm, Error, ParseError};
+use crypto_bigint::Limb;
 use streebog::{Digest, Streebog256, Streebog512};
 use subtle::ConstantTimeEq;
 
@@ -85,7 +86,7 @@ fn parse_point<const LIMBS: usize>(
         .x
         .square()
         .mul(&point.x)
-        .add(&curve.a.mul(&point.x))
+        .sub(&point.x.triple())
         .add(&curve.b);
     if !bool::from(lhs.ct_eq(&rhs)) {
         return Err(KeyRejection::NotOnCurve(curve.name));
@@ -129,6 +130,130 @@ fn message_scalar<const LIMBS: usize>(
     reduce_digest(curve, &digest)
 }
 
+pub(super) fn mul_add<const LIMBS: usize>(
+    curve: &CurveParameters<LIMBS>,
+    scalar_g: &Uint<LIMBS>,
+    scalar_q: &Uint<LIMBS>,
+    point_q: &AffinePoint<LIMBS>,
+) -> JacobianPoint<LIMBS> {
+    if Uint::<LIMBS>::BYTES == 64 {
+        return interleaved_naf_vartime(curve, scalar_g, scalar_q, point_q);
+    }
+    let point = JacobianPoint::from_affine(point_q, curve.field_params());
+    let both = curve.generator().add(&point, curve);
+    joint_mul(
+        curve,
+        scalar_g,
+        scalar_q,
+        Uint::<LIMBS>::BITS,
+        &point,
+        &both,
+    )
+}
+
+// Only verification calls this variable-time multiplication. Its digits depend
+// on the signature and message digest. Private operations use the masked comb.
+fn interleaved_naf_vartime<const LIMBS: usize>(
+    curve: &CurveParameters<LIMBS>,
+    scalar_g: &Uint<LIMBS>,
+    scalar_q: &Uint<LIMBS>,
+    point_q: &AffinePoint<LIMBS>,
+) -> JacobianPoint<LIMBS> {
+    // The non-adjacent signed digits of k are the bitwise differences of
+    // floor(3k/2) and floor(k/2). Compute the former with its carry so a run
+    // of ones reaching the top bit produces +1 in the extra column.
+    let (positive_g, carry_g) = scalar_g.carrying_add(&scalar_g.shr_vartime(1), Limb::ZERO);
+    let (positive_q, carry_q) = scalar_q.carrying_add(&scalar_q.shr_vartime(1), Limb::ZERO);
+    let mut acc = JacobianPoint::infinity(curve.field_params);
+    if carry_g != Limb::ZERO {
+        acc = JacobianPoint::from_affine(&curve.generator, curve.field_params);
+    }
+    if carry_q != Limb::ZERO {
+        acc = add_signed_affine(&acc, point_q, false);
+    }
+    for i in (0..Uint::<LIMBS>::BITS).rev() {
+        acc = acc.double();
+        for (scalar, positive, point) in [
+            (scalar_g, &positive_g, &curve.generator),
+            (scalar_q, &positive_q, point_q),
+        ] {
+            let negative = scalar.bit_vartime(i + 1);
+            if positive.bit_vartime(i) != negative {
+                acc = add_signed_affine(&acc, point, negative);
+            }
+        }
+    }
+    acc
+}
+
+// Jacobian plus affine, with H = x2 Z1² - X1 and R = y2 Z1³ - Y1.
+// Use the tangent slope when the two finite points coincide.
+fn add_signed_affine<const LIMBS: usize>(
+    acc: &JacobianPoint<LIMBS>,
+    point: &AffinePoint<LIMBS>,
+    negative: bool,
+) -> JacobianPoint<LIMBS> {
+    let y2 = if negative { point.y.negate() } else { point.y };
+    let params = point.x.params;
+    if bool::from(acc.is_infinity()) {
+        return JacobianPoint {
+            x: point.x,
+            y: y2,
+            z: FieldElement::one(params),
+        };
+    }
+    let zz = acc.z.square();
+    let h = point.x.mul(&zz).sub(&acc.x);
+    let r = y2.mul(&zz.mul(&acc.z)).sub(&acc.y);
+    let tangent = bool::from(h.is_zero());
+    let (h, r) = if tangent {
+        if !bool::from(r.is_zero()) {
+            return JacobianPoint::infinity(params);
+        }
+        // The scaled tangent has denominator 2Y and numerator 3(X² - Z⁴).
+        (acc.y.double(), acc.x.sub(&zz).mul(&acc.x.add(&zz)).triple())
+    } else {
+        (h, r)
+    };
+    let hh = h.square();
+    let hhh = h.mul(&hh);
+    let v = acc.x.mul(&hh);
+    // X3 = R² - (X1 + x2 Z1²) H². The abscissas agree on the tangent.
+    let x = r.square().sub(&v.double());
+    let x = if tangent { x } else { x.sub(&hhh) };
+    let y = r.mul(&v.sub(&x)).sub(&acc.y.mul(&hhh));
+    JacobianPoint {
+        x,
+        y,
+        z: acc.z.mul(&h),
+    }
+}
+
+// RFC 7091 compares the affine x modulo q. With p < 2q, its only
+// possible representatives in [0,p) are r and r+q. Test X = x Z²
+// directly in the prime field to avoid an inversion and computing y.
+fn matches_signature_x<const LIMBS: usize>(
+    curve: &CurveParameters<LIMBS>,
+    sum: &JacobianPoint<LIMBS>,
+    r: &Uint<LIMBS>,
+) -> bool {
+    let p = curve.field_params.modulus().as_ref();
+    if bool::from(sum.is_infinity()) || r >= p {
+        return false;
+    }
+    let zz = sum.z.square();
+    let matches = |x| {
+        let x = FieldElement::from_uint(x, curve.field_params);
+        bool::from(sum.x.ct_eq(&x.mul(&zz)))
+    };
+    if matches(*r) {
+        return true;
+    }
+    // Saturation maps an overflowing lift to MAX, which fails the strict bound.
+    let lifted = r.saturating_add(curve.scalar_modulus());
+    lifted < *p && matches(lifted)
+}
+
 fn verify<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     message: &[u8],
@@ -141,8 +266,8 @@ fn verify<const LIMBS: usize>(
     let (r_bytes, s_bytes) = signature.split_at(Uint::<LIMBS>::BYTES);
     let r = Uint::<LIMBS>::from_le_slice(r_bytes);
     let s = Uint::<LIMBS>::from_le_slice(s_bytes);
-    if r == Uint::ZERO || r >= curve.scalar_modulus || s == Uint::ZERO || s >= curve.scalar_modulus
-    {
+    let q = curve.scalar_modulus();
+    if r == Uint::ZERO || &r >= q || s == Uint::ZERO || &s >= q {
         return Err(Error::BadSignature);
     }
     let point = parse_point(curve, public).map_err(|_| Error::BadSignature)?;
@@ -156,9 +281,8 @@ fn verify<const LIMBS: usize>(
         .negate()
         .mul(&inverse)
         .as_uint();
-    let sum = mul_add_impl(curve, &z1, &z2, &point).ok_or(Error::BadSignature)?;
-    let x = FieldElement::from_uint(sum.x.as_uint(), curve.scalar_params).as_uint();
-    if bool::from(x.ct_eq(&r)) {
+    let sum = mul_add(curve, &z1, &z2, &point);
+    if matches_signature_x(curve, &sum, &r) {
         Ok(())
     } else {
         Err(Error::BadSignature)

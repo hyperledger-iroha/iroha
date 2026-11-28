@@ -5,8 +5,8 @@ usage() {
     cat <<'EOF'
 Usage: scripts/gost_bench.sh [--write-baseline] [--tolerance FRACTION] [--baseline PATH]
 
-Runs the GOST Criterion benchmark (Ed25519, Secp256k1, TC26 curves) with the
-repo-standard settings, then verifies performance against the recorded medians.
+Runs the combined Criterion signing and verification benchmark for Ed25519,
+Secp256k1, and the five admitted GOST curves, then checks the recorded medians.
 Pass --write-baseline to refresh crates/iroha_crypto/benches/gost_perf_baseline.json
 with the new results (after manual review).
 Use --tolerance to override the default 20% guard, and --baseline to point at
@@ -43,7 +43,7 @@ while (($#)); do
     esac
 done
 
-cargo bench -p iroha_crypto --bench gost_sign --features gost -- --noplot
+cargo bench -p iroha_crypto --bench gost_sign --features gost -- sign_verify/sign_verify/ --noplot
 
 summary_args=(
     --criterion-dir target/criterion

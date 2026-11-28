@@ -11,90 +11,107 @@ use crypto_bigint::{
     modular::{FixedMontyForm, FixedMontyParams},
 };
 use num_bigint::BigUint;
-use num_traits::Zero;
-use std::{ptr, sync::LazyLock};
+use std::{ptr, sync::OnceLock};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-/// Field element represented in Montgomery form with constant-time operations.
+use zeroize::Zeroize;
+/// A canonical Montgomery residue and its shared field or scalar modulus.
 #[derive(Clone, Copy)]
 struct FieldElement<const LIMBS: usize> {
-    residue: FixedMontyForm<LIMBS>,
+    residue: Uint<LIMBS>,
+    params: &'static FixedMontyParams<LIMBS>,
 }
 impl<const LIMBS: usize> FieldElement<LIMBS> {
-    fn zero(params: FixedMontyParams<LIMBS>) -> Self {
+    fn zero(params: &'static FixedMontyParams<LIMBS>) -> Self {
         Self {
-            residue: FixedMontyForm::zero(&params),
+            residue: Uint::ZERO,
+            params,
         }
     }
-    fn one(params: FixedMontyParams<LIMBS>) -> Self {
+    fn one(params: &'static FixedMontyParams<LIMBS>) -> Self {
         Self {
-            residue: FixedMontyForm::one(&params),
+            residue: *params.one(),
+            params,
         }
     }
-    fn from_uint(value: Uint<LIMBS>, params: FixedMontyParams<LIMBS>) -> Self {
+    const fn from_uint(value: Uint<LIMBS>, params: &'static FixedMontyParams<LIMBS>) -> Self {
         Self {
-            residue: FixedMontyForm::new(&value, &params),
+            residue: FixedMontyForm::new(&value, params).to_montgomery(),
+            params,
         }
+    }
+    fn as_monty(&self) -> FixedMontyForm<LIMBS> {
+        FixedMontyForm::from_montgomery(self.residue, self.params)
     }
     fn as_uint(&self) -> Uint<LIMBS> {
-        self.residue.retrieve()
+        self.as_monty().retrieve()
     }
     fn add(&self, rhs: &Self) -> Self {
+        debug_assert!(ptr::eq(self.params, rhs.params));
         Self {
-            residue: self.residue.add(&rhs.residue),
+            residue: self
+                .residue
+                .add_mod(&rhs.residue, self.params.modulus().as_nz_ref()),
+            ..*self
         }
     }
     fn sub(&self, rhs: &Self) -> Self {
+        debug_assert!(ptr::eq(self.params, rhs.params));
         Self {
-            residue: self.residue.sub(&rhs.residue),
+            residue: self
+                .residue
+                .sub_mod(&rhs.residue, self.params.modulus().as_nz_ref()),
+            ..*self
         }
     }
     fn mul(&self, rhs: &Self) -> Self {
+        debug_assert!(ptr::eq(self.params, rhs.params));
         Self {
-            residue: self.residue.mul(&rhs.residue),
+            residue: self.as_monty().mul(&rhs.as_monty()).to_montgomery(),
+            ..*self
         }
     }
     fn square(&self) -> Self {
         Self {
-            residue: self.residue.square(),
+            residue: self.as_monty().square().to_montgomery(),
+            ..*self
         }
     }
     fn double(&self) -> Self {
-        self.add(self)
+        Self {
+            residue: self.residue.double_mod(self.params.modulus().as_nz_ref()),
+            ..*self
+        }
     }
     fn triple(&self) -> Self {
         self.double().add(self)
     }
     fn negate(&self) -> Self {
         Self {
-            residue: self.residue.neg(),
+            residue: self.residue.neg_mod(self.params.modulus().as_nz_ref()),
+            ..*self
         }
     }
     fn is_zero(&self) -> Choice {
-        self.residue.retrieve().ct_eq(&Uint::<LIMBS>::ZERO)
+        self.residue.ct_eq(&Uint::ZERO)
     }
     fn invert(&self) -> Option<Self> {
-        if bool::from(self.is_zero()) {
-            return None;
-        }
-        let exponent = self
-            .residue
-            .params()
-            .modulus()
-            .as_ref()
-            .wrapping_sub(&Uint::<LIMBS>::from_u64(2));
-        Some(Self {
-            residue: self.residue.pow(&exponent),
+        self.as_monty().invert().into_option().map(|inverse| Self {
+            residue: inverse.to_montgomery(),
+            ..*self
         })
     }
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
+        debug_assert!(ptr::eq(a.params, b.params));
         Self {
-            residue: FixedMontyForm::conditional_select(&a.residue, &b.residue, choice),
+            residue: Uint::conditional_select(&a.residue, &b.residue, choice),
+            params: a.params,
         }
     }
 }
 impl<const LIMBS: usize> ConstantTimeEq for FieldElement<LIMBS> {
     fn ct_eq(&self, other: &Self) -> Choice {
-        self.residue.retrieve().ct_eq(&other.residue.retrieve())
+        debug_assert!(ptr::eq(self.params, other.params));
+        self.residue.ct_eq(&other.residue)
     }
 }
 #[derive(Clone, Copy)]
@@ -109,14 +126,14 @@ struct JacobianPoint<const LIMBS: usize> {
     z: FieldElement<LIMBS>,
 }
 impl<const LIMBS: usize> JacobianPoint<LIMBS> {
-    fn infinity(params: FixedMontyParams<LIMBS>) -> Self {
+    fn infinity(params: &'static FixedMontyParams<LIMBS>) -> Self {
         Self {
             x: FieldElement::zero(params),
             y: FieldElement::one(params),
             z: FieldElement::zero(params),
         }
     }
-    fn from_affine(point: &AffinePoint<LIMBS>, params: FixedMontyParams<LIMBS>) -> Self {
+    fn from_affine(point: &AffinePoint<LIMBS>, params: &'static FixedMontyParams<LIMBS>) -> Self {
         Self {
             x: point.x,
             y: point.y,
@@ -126,28 +143,18 @@ impl<const LIMBS: usize> JacobianPoint<LIMBS> {
     fn is_infinity(&self) -> Choice {
         self.z.is_zero()
     }
-    fn double(&self, curve: &CurveParameters<LIMBS>) -> Self {
-        let params = curve.field_params;
-        let is_inf = self.is_infinity();
-        let mut result = Self::infinity(params);
-        if bool::from(is_inf) {
-            return result;
-        }
-        let xx = self.x.square();
+    fn double(&self) -> Self {
+        // All five curves have a = -3. Factor 3X² + aZ⁴ into
+        // 3(X - Z²)(X + Z²). Z' = 2YZ also handles infinity and Y = 0.
         let yy = self.y.square();
         let yyyy = yy.square();
         let zz = self.z.square();
-        let zz2 = zz.square();
-        let s = self.x.mul(&yy).double().double(); // 4 * X * Y^2
-        let m = xx.triple().add(&curve.a.mul(&zz2));
-        let x3 = m.square().sub(&s.double());
-        let s_minus_x3 = s.sub(&x3);
-        let y3 = m.mul(&s_minus_x3).sub(&yyyy.double().double().double());
-        let z3 = self.y.mul(&self.z).double();
-        result.x = x3;
-        result.y = y3;
-        result.z = z3;
-        result
+        let s = self.x.mul(&yy).double().double();
+        let m = self.x.sub(&zz).mul(&self.x.add(&zz)).triple();
+        let x = m.square().sub(&s.double());
+        let y = m.mul(&s.sub(&x)).sub(&yyyy.double().double().double());
+        let z = self.y.mul(&self.z).double();
+        Self { x, y, z }
     }
     fn add(&self, other: &Self, curve: &CurveParameters<LIMBS>) -> Self {
         let params = curve.field_params;
@@ -187,7 +194,7 @@ impl<const LIMBS: usize> JacobianPoint<LIMBS> {
             z: z3_generic,
         };
         let infinity = Self::infinity(params);
-        let doubled = self.double(curve);
+        let doubled = self.double();
         // H == 0 && R == 0  => points are equal (use doubling)
         let select_double = delta_x_is_zero & double_delta_y_is_zero;
         // H == 0 && R != 0 => result is infinity
@@ -218,60 +225,76 @@ impl<const LIMBS: usize> JacobianPoint<LIMBS> {
     }
 }
 struct CurveParameters<const LIMBS: usize> {
-    field_params: FixedMontyParams<LIMBS>,
-    a: FieldElement<LIMBS>,
+    field_params: &'static FixedMontyParams<LIMBS>,
     b: FieldElement<LIMBS>,
     generator: AffinePoint<LIMBS>,
-    scalar_modulus: Uint<LIMBS>,
-    scalar_params: FixedMontyParams<LIMBS>,
+    scalar_params: &'static FixedMontyParams<LIMBS>,
     name: &'static str,
 }
 impl<const LIMBS: usize> CurveParameters<LIMBS> {
     fn generator(&self) -> JacobianPoint<LIMBS> {
         JacobianPoint::from_affine(&self.generator, self.field_params)
     }
-    fn field_params(&self) -> FixedMontyParams<LIMBS> {
+    fn scalar_modulus(&self) -> &Uint<LIMBS> {
+        self.scalar_params.modulus().as_ref()
+    }
+    fn field_params(&self) -> &'static FixedMontyParams<LIMBS> {
         self.field_params
     }
 }
-fn params_from_hex<const LIMBS: usize>(hex: &str) -> FixedMontyParams<LIMBS> {
-    let modulus = Odd::new(Uint::<LIMBS>::from_be_hex(hex)).expect("curve modulus must be odd");
-    FixedMontyParams::new_vartime(modulus)
+const fn params_from_hex<const LIMBS: usize>(hex: &str) -> FixedMontyParams<LIMBS> {
+    FixedMontyParams::new_vartime(Odd::<Uint<LIMBS>>::from_be_hex(hex))
 }
-fn fe_from_hex<const LIMBS: usize>(
+const fn fe_from_hex<const LIMBS: usize>(
     hex: &str,
-    params: FixedMontyParams<LIMBS>,
+    params: &'static FixedMontyParams<LIMBS>,
 ) -> FieldElement<LIMBS> {
     FieldElement::from_uint(Uint::<LIMBS>::from_be_hex(hex), params)
 }
-fn curve_from_constants<const LIMBS: usize>(
+const fn curve_from_constants<const LIMBS: usize>(
     constants: &super::parameters::CurveConstants,
+    field_params: &'static FixedMontyParams<LIMBS>,
+    scalar_params: &'static FixedMontyParams<LIMBS>,
 ) -> CurveParameters<LIMBS> {
-    assert_eq!(constants.scalar_len, Uint::<LIMBS>::BYTES);
-    let field_params = params_from_hex::<LIMBS>(constants.p);
+    assert!(constants.scalar_len == Uint::<LIMBS>::BYTES);
+    // The doubling and projective verification formulas require a=-3 and p<2q.
+    let p = field_params.modulus().as_ref();
+    let a = Uint::from_be_hex(constants.a);
+    assert!(matches!(
+        a.cmp_vartime(&p.wrapping_sub(&Uint::from_u64(3))),
+        std::cmp::Ordering::Equal
+    ));
+    assert!(matches!(
+        p.shr_vartime(1)
+            .cmp_vartime(scalar_params.modulus().as_ref()),
+        std::cmp::Ordering::Less
+    ));
     CurveParameters {
         field_params,
-        a: fe_from_hex(constants.a, field_params),
         b: fe_from_hex(constants.b, field_params),
         generator: AffinePoint {
             x: fe_from_hex(constants.gx, field_params),
             y: fe_from_hex(constants.gy, field_params),
         },
-        scalar_modulus: Uint::<LIMBS>::from_be_hex(constants.q),
-        scalar_params: params_from_hex(constants.q),
+        scalar_params,
         name: constants.name,
     }
 }
-static CURVE_256_A: LazyLock<CurveParameters<{ U256::LIMBS }>> =
-    LazyLock::new(|| curve_from_constants(&super::parameters::PARAM_256_A));
-static CURVE_256_B: LazyLock<CurveParameters<{ U256::LIMBS }>> =
-    LazyLock::new(|| curve_from_constants(&super::parameters::PARAM_256_B));
-static CURVE_256_C: LazyLock<CurveParameters<{ U256::LIMBS }>> =
-    LazyLock::new(|| curve_from_constants(&super::parameters::PARAM_256_C));
-static CURVE_512_A: LazyLock<CurveParameters<{ U512::LIMBS }>> =
-    LazyLock::new(|| curve_from_constants(&super::parameters::PARAM_512_A));
-static CURVE_512_B: LazyLock<CurveParameters<{ U512::LIMBS }>> =
-    LazyLock::new(|| curve_from_constants(&super::parameters::PARAM_512_B));
+// Give every modulus one shared address for all of its coordinates and scalars.
+macro_rules! define_curve {
+    ($name:ident, $uint:ty, $constants:path) => {
+        static $name: CurveParameters<{ <$uint>::LIMBS }> = {
+            static FIELD: FixedMontyParams<{ <$uint>::LIMBS }> = params_from_hex($constants.p);
+            static SCALAR: FixedMontyParams<{ <$uint>::LIMBS }> = params_from_hex($constants.q);
+            curve_from_constants(&$constants, &FIELD, &SCALAR)
+        };
+    };
+}
+define_curve!(CURVE_256_A, U256, super::parameters::PARAM_256_A);
+define_curve!(CURVE_256_B, U256, super::parameters::PARAM_256_B);
+define_curve!(CURVE_256_C, U256, super::parameters::PARAM_256_C);
+define_curve!(CURVE_512_A, U512, super::parameters::PARAM_512_A);
+define_curve!(CURVE_512_B, U512, super::parameters::PARAM_512_B);
 enum CurveSelection {
     Bits256(&'static CurveParameters<{ U256::LIMBS }>),
     Bits512(&'static CurveParameters<{ U512::LIMBS }>),
@@ -286,66 +309,23 @@ fn curve_for_algorithm(algo: Algorithm) -> Option<CurveSelection> {
         _ => None,
     }
 }
-fn curve_for_params(params: &OuterCurveParams) -> Option<CurveSelection> {
-    if ptr::eq(
-        ptr::from_ref(params),
-        ptr::from_ref(LazyLock::force(&super::PARAM_256_A)),
-    ) {
-        return Some(CurveSelection::Bits256(&CURVE_256_A));
-    }
-    if ptr::eq(
-        ptr::from_ref(params),
-        ptr::from_ref(LazyLock::force(&super::PARAM_256_B)),
-    ) {
-        return Some(CurveSelection::Bits256(&CURVE_256_B));
-    }
-    if ptr::eq(
-        ptr::from_ref(params),
-        ptr::from_ref(LazyLock::force(&super::PARAM_256_C)),
-    ) {
-        return Some(CurveSelection::Bits256(&CURVE_256_C));
-    }
-    if ptr::eq(
-        ptr::from_ref(params),
-        ptr::from_ref(LazyLock::force(&super::PARAM_512_A)),
-    ) {
-        return Some(CurveSelection::Bits512(&CURVE_512_A));
-    }
-    if ptr::eq(
-        ptr::from_ref(params),
-        ptr::from_ref(LazyLock::force(&super::PARAM_512_B)),
-    ) {
-        return Some(CurveSelection::Bits512(&CURVE_512_B));
-    }
-    None
-}
 fn biguint_to_uint<const LIMBS: usize>(value: &BigUint) -> Option<Uint<LIMBS>> {
-    let bytes = value.to_bytes_be();
-    if bytes.len() > Uint::<LIMBS>::BYTES {
+    let digits = value.iter_u32_digits();
+    if digits.len() > Uint::<LIMBS>::BYTES / 4 {
         return None;
     }
-    let mut padded = vec![0u8; Uint::<LIMBS>::BYTES];
-    let offset = padded.len() - bytes.len();
-    padded[offset..].copy_from_slice(&bytes);
-    Some(Uint::<LIMBS>::from_be_slice(&padded))
+    let mut bytes = Uint::<LIMBS>::ZERO.to_le_bytes();
+    for (chunk, digit) in bytes.as_mut_slice().chunks_exact_mut(4).zip(digits) {
+        chunk.copy_from_slice(&digit.to_le_bytes());
+    }
+    let fixed = Uint::from_le_slice(bytes.as_slice());
+    bytes.as_mut_slice().zeroize();
+    Some(fixed)
 }
 fn uint_to_biguint<const LIMBS: usize>(value: &Uint<LIMBS>) -> BigUint {
-    let mut bytes = Vec::with_capacity(Uint::<LIMBS>::BYTES);
-    for word in value.to_words() {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    BigUint::from_bytes_le(&bytes)
+    BigUint::from_bytes_le(value.to_le_bytes().as_slice())
 }
-fn generator_outer_point<const LIMBS: usize>(curve: &CurveParameters<LIMBS>) -> OuterAffinePoint {
-    let generator_affine = curve
-        .generator()
-        .as_affine()
-        .expect("generator must not be at infinity");
-    OuterAffinePoint::new(
-        uint_to_biguint(&generator_affine.x.as_uint()),
-        uint_to_biguint(&generator_affine.y.as_uint()),
-    )
-}
+#[cfg(test)]
 fn affine_from_outer<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     point: &OuterAffinePoint,
@@ -354,34 +334,6 @@ fn affine_from_outer<const LIMBS: usize>(
     let x = FieldElement::from_uint(biguint_to_uint::<LIMBS>(&point.x)?, params);
     let y = FieldElement::from_uint(biguint_to_uint::<LIMBS>(&point.y)?, params);
     Some(AffinePoint { x, y })
-}
-fn scalar_mul_impl<const LIMBS: usize>(
-    curve: &CurveParameters<LIMBS>,
-    scalar: &BigUint,
-    point: &OuterAffinePoint,
-) -> Option<OuterAffinePoint> {
-    if scalar.is_zero() {
-        return None;
-    }
-    let scalar_uint = biguint_to_uint::<LIMBS>(scalar)?;
-    if bool::from(scalar_uint.ct_eq(&Uint::<LIMBS>::ZERO)) {
-        return None;
-    }
-    let params = curve.field_params();
-    let base_affine = affine_from_outer(curve, point)?;
-    let base = JacobianPoint::from_affine(&base_affine, params);
-    let mut acc = JacobianPoint::infinity(params);
-    for i in (0..Uint::<LIMBS>::BITS).rev() {
-        let doubled = acc.double(curve);
-        let added = doubled.add(&base, curve);
-        let choice = scalar_uint.bit(i);
-        acc = JacobianPoint::conditional_select(&doubled, &added, choice.into());
-    }
-    let affine = acc.as_affine()?;
-    Some(OuterAffinePoint::new(
-        uint_to_biguint(&affine.x.as_uint()),
-        uint_to_biguint(&affine.y.as_uint()),
-    ))
 }
 #[cfg(test)]
 fn point_add_impl<const LIMBS: usize>(
@@ -399,72 +351,73 @@ fn point_add_impl<const LIMBS: usize>(
         uint_to_biguint(&affine.y.as_uint()),
     ))
 }
-pub(super) fn scalar_mul(
-    params: &OuterCurveParams,
-    scalar: &BigUint,
-    point: &OuterAffinePoint,
-) -> Option<OuterAffinePoint> {
-    curve_for_params(params).and_then(|selection| match selection {
-        CurveSelection::Bits256(curve) => scalar_mul_impl(curve, scalar, point),
-        CurveSelection::Bits512(curve) => scalar_mul_impl(curve, scalar, point),
-    })
-}
 fn scalar_mul_base_impl<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     scalar: &BigUint,
+    comb: &OnceLock<[JacobianPoint<LIMBS>; 2]>,
 ) -> Option<OuterAffinePoint> {
-    if scalar.is_zero() {
-        return None;
-    }
-    let generator = generator_outer_point(curve);
-    scalar_mul_impl(curve, scalar, &generator)
+    let scalar = biguint_to_uint(scalar)?;
+    let half = Uint::<LIMBS>::BITS / 2;
+    let [high, both] = comb.get_or_init(|| {
+        let base = curve.generator();
+        let mut high = base;
+        for _ in 0..half {
+            high = high.double();
+        }
+        [high, base.add(&high, curve)]
+    });
+    // kG = k_low G + k_high (2^half G). The loop reads only the low
+    // 'half' bits of each argument, even when the scalar has leading zeros.
+    let upper = scalar.shr_vartime(half);
+    let point = joint_mul(curve, &scalar, &upper, half, high, both).as_affine()?;
+    Some(OuterAffinePoint::new(
+        uint_to_biguint(&point.x.as_uint()),
+        uint_to_biguint(&point.y.as_uint()),
+    ))
 }
 pub(super) fn scalar_mul_base(
     params: &OuterCurveParams,
     scalar: &BigUint,
 ) -> Option<OuterAffinePoint> {
-    curve_for_params(params).and_then(|selection| match selection {
-        CurveSelection::Bits256(curve) => scalar_mul_base_impl(curve, scalar),
-        CurveSelection::Bits512(curve) => scalar_mul_base_impl(curve, scalar),
-    })
+    // Each private-operation call site owns its two comb points. Verification
+    // can link just the immutable curve without reserving this writable table.
+    macro_rules! multiply {
+        ($curve:ident, $uint:ty) => {{
+            static COMB: OnceLock<[JacobianPoint<{ <$uint>::LIMBS }>; 2]> = OnceLock::new();
+            scalar_mul_base_impl(&$curve, scalar, &COMB)
+        }};
+    }
+    match params.algorithm {
+        Algorithm::Gost3410_2012_256ParamSetA => multiply!(CURVE_256_A, U256),
+        Algorithm::Gost3410_2012_256ParamSetB => multiply!(CURVE_256_B, U256),
+        Algorithm::Gost3410_2012_256ParamSetC => multiply!(CURVE_256_C, U256),
+        Algorithm::Gost3410_2012_512ParamSetA => multiply!(CURVE_512_A, U512),
+        Algorithm::Gost3410_2012_512ParamSetB => multiply!(CURVE_512_B, U512),
+        _ => None,
+    }
 }
-fn mul_add_impl<const LIMBS: usize>(
+// Interleave two scalar bit streams with one doubling per column. All
+// selections are masked because signing also uses this loop with a secret k.
+fn joint_mul<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
-    generator_scalar_uint: &Uint<LIMBS>,
-    point_scalar_uint: &Uint<LIMBS>,
-    point_q: &AffinePoint<LIMBS>,
-) -> Option<AffinePoint<LIMBS>> {
-    if bool::from(
-        generator_scalar_uint.ct_eq(&Uint::<LIMBS>::ZERO)
-            & point_scalar_uint.ct_eq(&Uint::<LIMBS>::ZERO),
-    ) {
-        return None;
-    }
-    let params = curve.field_params();
+    scalar_g: &Uint<LIMBS>,
+    scalar_q: &Uint<LIMBS>,
+    columns: u32,
+    point_q: &JacobianPoint<LIMBS>,
+    g_plus_q: &JacobianPoint<LIMBS>,
+) -> JacobianPoint<LIMBS> {
+    let zero = JacobianPoint::infinity(curve.field_params());
     let base = curve.generator();
-    let point = JacobianPoint::from_affine(point_q, params);
-    let mut table = [
-        JacobianPoint::infinity(params),
-        JacobianPoint::infinity(params),
-        JacobianPoint::infinity(params),
-        JacobianPoint::infinity(params),
-    ];
-    table[1] = base;
-    table[2] = point;
-    table[3] = table[1].add(&table[2], curve);
-    let mut acc = JacobianPoint::infinity(params);
-    for bit_index in (0..Uint::<LIMBS>::BITS).rev() {
-        acc = acc.double(curve);
-        let bit_g = Choice::from(generator_scalar_uint.bit(bit_index));
-        let bit_q = Choice::from(point_scalar_uint.bit(bit_index));
-        let both = bit_g & bit_q;
-        let mut addend = table[0];
-        addend = JacobianPoint::conditional_select(&addend, &table[1], bit_g);
-        addend = JacobianPoint::conditional_select(&addend, &table[2], bit_q);
-        addend = JacobianPoint::conditional_select(&addend, &table[3], both);
-        acc = acc.add(&addend, curve);
+    let mut acc = zero;
+    for i in (0..columns).rev() {
+        let bit_g = Choice::from(scalar_g.bit(i));
+        let bit_q = Choice::from(scalar_q.bit(i));
+        let without_q = JacobianPoint::conditional_select(&zero, &base, bit_g);
+        let with_q = JacobianPoint::conditional_select(point_q, g_plus_q, bit_g);
+        let addend = JacobianPoint::conditional_select(&without_q, &with_q, bit_q);
+        acc = acc.double().add(&addend, curve);
     }
-    acc.as_affine()
+    acc
 }
 #[cfg(test)]
 pub(super) fn mul_add_for_test(
@@ -479,12 +432,13 @@ pub(super) fn mul_add_for_test(
         scalar_q: &BigUint,
         point_q: &OuterAffinePoint,
     ) -> Option<OuterAffinePoint> {
-        let actual = mul_add_impl(
+        let actual = verification::mul_add(
             curve,
             &biguint_to_uint(scalar_g)?,
             &biguint_to_uint(scalar_q)?,
             &affine_from_outer(curve, point_q)?,
-        )?;
+        )
+        .as_affine()?;
         Some(OuterAffinePoint::new(
             uint_to_biguint(&actual.x.as_uint()),
             uint_to_biguint(&actual.y.as_uint()),
@@ -501,7 +455,7 @@ pub(super) fn point_add(
     p: &OuterAffinePoint,
     q: &OuterAffinePoint,
 ) -> Option<OuterAffinePoint> {
-    curve_for_params(params).and_then(|selection| match selection {
+    curve_for_algorithm(params.algorithm).and_then(|selection| match selection {
         CurveSelection::Bits256(curve) => point_add_impl(curve, p, q),
         CurveSelection::Bits512(curve) => point_add_impl(curve, p, q),
     })
@@ -561,9 +515,9 @@ mod tests {
     }
     #[test]
     fn jacobian_double_matches_compat_add() {
-        let curve = &*CURVE_256_A;
+        let curve = &CURVE_256_A;
         let generator_point = curve.generator();
-        let doubled = generator_point.double(curve);
+        let doubled = generator_point.double();
         let affine = doubled.as_affine().expect("affine conversion");
         let compat_params =
             match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetA).unwrap() {
@@ -580,7 +534,7 @@ mod tests {
     }
     #[test]
     fn scalar_mul_matches_compat() {
-        let curve = &*CURVE_256_B;
+        let curve = &CURVE_256_B;
         let params = match params_for_algorithm(Algorithm::Gost3410_2012_256ParamSetB).unwrap() {
             Params::Bits256(p) => p,
             _ => unreachable!(),
@@ -600,7 +554,7 @@ mod tests {
         let mut acc = JacobianPoint::infinity(curve.field_params());
         let base = curve.generator();
         for i in (0..U256::BITS).rev() {
-            acc = acc.double(curve);
+            acc = acc.double();
             if bool::from(scalar.bit(i)) {
                 acc = acc.add(&base, curve);
             }
@@ -630,13 +584,13 @@ mod tests {
             params.name
         );
         assert_eq!(
-            uint_to_biguint(&curve.scalar_modulus),
+            uint_to_biguint(curve.scalar_modulus()),
             params.q,
             "{} q",
             params.name
         );
         assert_eq!(
-            uint_to_biguint(&curve.a.as_uint()),
+            uint_to_biguint(curve.field_params.modulus().as_ref()) - 3u8,
             params.a,
             "{} a",
             params.name
@@ -665,7 +619,7 @@ mod tests {
         curve: &CurveParameters<LIMBS>,
         params: &OuterCurveParams,
     ) {
-        let order = uint_to_biguint(&curve.scalar_modulus);
+        let order = uint_to_biguint(curve.scalar_modulus());
         let generator = params.generator();
         assert!(super::super::is_on_curve(params, &generator));
         assert!(
@@ -674,14 +628,13 @@ mod tests {
             params.name
         );
         assert!(
-            scalar_mul_impl(curve, &order, &generator).is_none(),
+            scalar_mul_base(params, &order).is_none(),
             "{} fixed qG",
             params.name
         );
         let previous = &order - BigUint::one();
         let expected = compat_scalar_mul(params, &previous, &generator).expect("(q-1)G is nonzero");
-        let actual =
-            scalar_mul_impl(curve, &previous, &generator).expect("fixed (q-1)G is nonzero");
+        let actual = scalar_mul_base(params, &previous).expect("fixed (q-1)G is nonzero");
         assert_eq!(actual, expected, "{} predecessor", params.name);
     }
 
@@ -694,6 +647,115 @@ mod tests {
     ];
 
     #[test]
+    fn compact_points_and_fixed_base_precomputation_fit_the_curve_storage_budget() {
+        fn check<const LIMBS: usize>(max_verify_bytes: usize, max_total_bytes: usize) {
+            let field_size = (Uint::<LIMBS>::BYTES + size_of::<&FixedMontyParams<LIMBS>>())
+                .next_multiple_of(align_of::<FieldElement<LIMBS>>());
+            assert_eq!(size_of::<FieldElement<LIMBS>>(), field_size);
+            assert_eq!(size_of::<AffinePoint<LIMBS>>(), 2 * field_size);
+            assert_eq!(size_of::<JacobianPoint<LIMBS>>(), 3 * field_size);
+            assert!(field_size < size_of::<FixedMontyForm<LIMBS>>());
+            // The two Montgomery parameter blocks are shared. Private operations
+            // additionally own a separate two-point comb for this curve.
+            let curve_bytes =
+                size_of::<CurveParameters<LIMBS>>() + 2 * size_of::<FixedMontyParams<LIMBS>>();
+            assert!(
+                curve_bytes <= max_verify_bytes,
+                "{curve_bytes} bytes per curve"
+            );
+            assert!(
+                curve_bytes + size_of::<OnceLock<[JacobianPoint<LIMBS>; 2]>>() <= max_total_bytes
+            );
+        }
+        check::<{ U256::LIMBS }>(376, 624);
+        check::<{ U512::LIMBS }>(664, 1104);
+    }
+
+    #[test]
+    fn compact_field_and_scalar_arithmetic_matches_big_integers_at_boundaries() {
+        fn check<const LIMBS: usize>(params: &'static FixedMontyParams<LIMBS>) {
+            let modulus = uint_to_biguint(params.modulus().as_ref());
+            let maximum = (BigUint::one() << Uint::<LIMBS>::BITS) - BigUint::one();
+            let inputs = [
+                BigUint::zero(),
+                BigUint::one(),
+                BigUint::from(2u8),
+                &modulus - BigUint::one(),
+                modulus.clone(),
+                maximum,
+            ];
+            let zero = FieldElement::zero(params);
+            let one = FieldElement::one(params);
+            for a in &inputs {
+                let reduced = a % &modulus;
+                let field = FieldElement::from_uint(biguint_to_uint(a).unwrap(), params);
+                assert_eq!(bool::from(field.is_zero()), reduced.is_zero());
+                assert_eq!(bool::from(field.ct_eq(&one)), reduced.is_one());
+                assert_eq!(bool::from(field.ct_eq(&zero)), reduced.is_zero());
+                assert_eq!(
+                    field.invert().map(|v| uint_to_biguint(&v.as_uint())),
+                    super::super::mod_inv(&reduced, &modulus)
+                );
+                assert_eq!(
+                    uint_to_biguint(&field.negate().as_uint()),
+                    (&modulus - &reduced) % &modulus
+                );
+                assert_eq!(
+                    uint_to_biguint(&field.square().as_uint()),
+                    (&reduced * &reduced) % &modulus
+                );
+                assert_eq!(
+                    uint_to_biguint(&field.double().as_uint()),
+                    (&reduced * 2u8) % &modulus
+                );
+                assert_eq!(
+                    uint_to_biguint(&field.triple().as_uint()),
+                    (&reduced * 3u8) % &modulus
+                );
+                for b in &inputs {
+                    let rhs = FieldElement::from_uint(biguint_to_uint(b).unwrap(), params);
+                    assert_eq!(
+                        uint_to_biguint(&field.add(&rhs).as_uint()),
+                        (a + b) % &modulus
+                    );
+                    assert_eq!(
+                        uint_to_biguint(&field.sub(&rhs).as_uint()),
+                        (&reduced + &modulus - b % &modulus) % &modulus
+                    );
+                    assert_eq!(
+                        uint_to_biguint(&field.mul(&rhs).as_uint()),
+                        (a * b) % &modulus
+                    );
+                    for choice in [0, 1] {
+                        let selected =
+                            FieldElement::conditional_select(&field, &rhs, Choice::from(choice));
+                        assert_eq!(
+                            selected.as_uint(),
+                            if choice == 0 {
+                                field.as_uint()
+                            } else {
+                                rhs.as_uint()
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        for algorithm in PARAMETER_ALGORITHMS {
+            match curve_for_algorithm(algorithm).unwrap() {
+                CurveSelection::Bits256(curve) => {
+                    check(curve.field_params);
+                    check(curve.scalar_params);
+                }
+                CurveSelection::Bits512(curve) => {
+                    check(curve.field_params);
+                    check(curve.scalar_params);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fixed_and_outer_parameters_match_all_six_fields_in_all_five_sets() {
         for algorithm in PARAMETER_ALGORITHMS {
             let params = params_for_algorithm(algorithm).unwrap().curve();
@@ -701,6 +763,33 @@ mod tests {
                 CurveSelection::Bits256(curve) => compare_parameter_fields(curve, params),
                 CurveSelection::Bits512(curve) => compare_parameter_fields(curve, params),
             }
+        }
+    }
+
+    #[test]
+    fn fixed_base_comb_crosses_both_columns_for_all_curves() {
+        for algorithm in PARAMETER_ALGORITHMS {
+            let params = params_for_algorithm(algorithm).unwrap().curve();
+            let half = params.scalar_len * 4;
+            let tooth = BigUint::one() << half;
+            let max = (&tooth * &tooth) - 1u8;
+            let generator = params.generator();
+            for scalar in [
+                BigUint::zero(),
+                BigUint::one(),
+                &tooth - 1u8,
+                tooth.clone(),
+                &tooth + 1u8,
+                max.clone(),
+            ] {
+                let expected = compat_scalar_mul(params, &scalar, &generator);
+                assert_eq!(
+                    scalar_mul_base(params, &scalar),
+                    expected,
+                    "{algorithm:?}: {scalar}"
+                );
+            }
+            assert!(scalar_mul_base(params, &(max + 1u8)).is_none());
         }
     }
 
