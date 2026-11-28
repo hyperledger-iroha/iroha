@@ -55,6 +55,10 @@ pub struct PayloadAcquisition {
     manifest: PayloadManifest,
     shape: Option<CompactShape>,
     rows: Option<ChargedBuffer<Option<RowBytes>>>,
+    // Earlier stripes already have k distinct evaluation points. Only the first
+    // incomplete stripe needs a count; later arrivals stay in their original slots.
+    ready_stripes: usize,
+    frontier_rows: usize,
     material: Option<VerifiedMaterial>,
 }
 impl PayloadAcquisition {
@@ -65,6 +69,8 @@ impl PayloadAcquisition {
             manifest,
             shape: None,
             rows: None,
+            ready_stripes: 0,
+            frontier_rows: 0,
             material: None,
         }
     }
@@ -183,12 +189,31 @@ impl PayloadAcquisition {
         if self.material.is_some() {
             return Ok(false);
         }
-        let slot =
-            &mut self.rows.as_mut().expect("prepared slots").as_mut_slice()[chunk.index as usize];
+        let rows = self.rows.as_mut().expect("prepared slots").as_mut_slice();
+        let index = chunk.index as usize;
+        let slot = &mut rows[index];
         if slot.is_some() {
             return Ok(false);
         }
         *slot = Some(chunk.bytes);
+        let layout = self.source.config().epoch.da_layout;
+        let k = usize::from(layout.data_shards);
+        let width = k + usize::from(layout.parity_shards);
+        if index / width == self.ready_stripes {
+            self.frontier_rows += 1;
+            if self.frontier_rows == k {
+                self.ready_stripes += 1;
+                // Each stripe is visited here at most once, including stripes that
+                // filled out of order. Retries and duplicate rows do no readiness work.
+                for stripe in rows[self.ready_stripes * width..].chunks_exact(width) {
+                    self.frontier_rows = stripe.iter().flatten().count();
+                    if self.frontier_rows < k {
+                        break;
+                    }
+                    self.ready_stripes += 1;
+                }
+            }
+        }
         Ok(true)
     }
     /// Reconstruct only after every stripe has k distinct authenticated actual rows.
@@ -231,14 +256,10 @@ impl PayloadAcquisition {
         if self.material.is_some() {
             return Ok(());
         }
-        let layout = self.source.config().epoch.da_layout;
-        let rows = self.rows.as_ref().expect("prepared slots").as_slice();
-        let width = usize::from(layout.data_shards) + usize::from(layout.parity_shards);
-        if rows.chunks_exact(width).any(|stripe| {
-            stripe.iter().filter(|row| row.is_some()).count() < usize::from(layout.data_shards)
-        }) {
+        if self.ready_stripes != self.shape.expect("verified shape").stripe_count() {
             return Err(AcquisitionError::Incomplete);
         }
+        let rows = self.rows.as_ref().expect("prepared slots").as_slice();
         let mut refs = ChargedBuffer::new(rows.len(), budget).map_err(AcquisitionError::Slots)?;
         for row in rows {
             refs.push_reserved(row.as_ref().map(crate::bytes::ByteSequence::as_slice));

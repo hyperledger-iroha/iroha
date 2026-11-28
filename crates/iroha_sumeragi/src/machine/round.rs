@@ -7,7 +7,7 @@ use crate::{
     message::{BlockHeader, Evidence, Qc, VoteKind, WireMessage},
     pacemaker::{effective_t_max, t_req_nominal},
     safety::{SafetyRecord, SignerChoice, select_signer},
-    topology::{Topology, initial_stage},
+    topology::{Topology, demoted_set_by, initial_stage},
     types::{AppliedConfig, ConfigSlot, Hash32},
 };
 
@@ -163,13 +163,15 @@ impl Core {
         }
     }
 
-    fn trim_headers(&mut self) {
+    /// Retain the applied header's demotion fields, reusing the oldest slot at capacity.
+    fn remember_header(&mut self, header: BlockHeader) {
         let window = usize::try_from(self.w)
             .unwrap_or(usize::MAX)
             .saturating_add(2);
-        while self.recent_headers.len() > window {
+        if self.recent_headers.len() == window {
             self.recent_headers.pop_front();
         }
+        self.recent_headers.push_back(header.into());
     }
 
     /// `enter_height` (§6.8 step 5): enter round `(new_h, 0)`. `late`: the entry came from
@@ -217,12 +219,14 @@ impl Core {
             self.applied
         );
         // The stage-1 hint needs the topology of h − 1 (reuse the current one when it is).
+        let reconstructed;
         let parent = if self.topo.height() == self.tip.height {
-            Some(self.topo.clone())
+            Some(&self.topo)
         } else {
-            self.topology_of(self.tip.height)
+            reconstructed = self.topology_of(self.tip.height);
+            reconstructed.as_ref()
         };
-        self.hint = parent.map_or(0, |p| initial_stage(&p, self.tip.commit_qc.as_ref()));
+        self.hint = parent.map_or(0, |p| initial_stage(p, self.tip.commit_qc.as_ref()));
         self.awaiting = false;
         self.height = new_h;
         self.view = 0;
@@ -246,7 +250,6 @@ impl Core {
         }
         self.rnd = self.topo.round(0);
         self.update_t_max();
-        self.trim_headers();
         let floor = self.tip.height.saturating_sub(1);
         self.configs.retain(|height, _| *height >= floor);
         self.prune_probe();
@@ -290,16 +293,21 @@ impl Core {
     /// Topology of `height` from its configuration and the recent committed headers.
     pub(super) fn topology_of(&self, height: u64) -> Option<Topology> {
         let config = self.config(height)?;
-        let headers: Vec<BlockHeader> = self.recent_headers.iter().cloned().collect();
-        Some(Topology::compute(
+        let demoted = demoted_set_by(
+            &config.committee,
+            height,
+            self.genesis,
+            self.w,
+            &self.recent_headers,
+            |record| (record.height, &record.skipped_leaders),
+        );
+        Some(Topology::from_demoted(
             &*self.crypto,
             &self.instance,
             &config.epoch,
             &config.committee,
             height,
-            self.genesis,
-            self.w,
-            &headers,
+            &demoted,
         ))
     }
 
@@ -433,8 +441,7 @@ impl Core {
         for (height, slot) in updates {
             self.configs.insert(height, slot);
         }
-        self.recent_headers.push_back(header);
-        self.trim_headers();
+        self.remember_header(header);
         let floor = self.tip.height.saturating_sub(1);
         self.configs.retain(|h, _| *h >= floor);
         // SPEC: §7.4 R2 checks anchoring "on every fresh reply and every height entry", but at a

@@ -17,6 +17,11 @@ wire bytes, advertised flags, complete field consumption and enclosing logical
 limit causes remain mandatory. Logical codec-work quotas do not fund physical
 storage, and prepared custody does not authenticate finality.
 
+During one synchronous decode, child fields that bind to the same complete input
+share its BLAKE2b-256 digest for the lifetime of the immutable borrow. A different
+slice computes its own digest. Returning from the decode releases the borrowed
+identity, so a retry authenticates its current bytes again.
+
 TODO: physically fund the complete `SignedBlock` payload, transactions, results,
 DA, witnesses and execution/private-authority contexts, plus the decoded
 certificate header/QC/result/availability semantic graphs. `NativeFinalitySource` preserves an opaque borrow of the actual charged source

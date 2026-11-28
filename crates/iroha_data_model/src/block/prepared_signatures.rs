@@ -95,14 +95,14 @@ impl Source {
         Self {
             address: bytes.as_ptr().addr(),
             length: bytes.len(),
-            hash: Hash::new(bytes),
+            hash: crate::block::prepared_source::hash(bytes),
             span,
         }
     }
     fn matches(&self, bytes: &[u8], span: SequenceSpan) -> bool {
         self.address == bytes.as_ptr().addr()
             && self.length == bytes.len()
-            && self.hash == Hash::new(bytes)
+            && self.hash == crate::block::prepared_source::hash(bytes)
             && self.span == span
     }
 }
@@ -498,6 +498,17 @@ impl PreparedSignedBlockSignaturesDecode {
         if !input.belongs_to(&self.budget) {
             return Err(PreparedSignatureBlockError::Source);
         }
+        crate::block::prepared_source::with_borrow(input.as_slice(), || {
+            self.decode_borrowed(input, span, limits)
+        })
+    }
+
+    fn decode_borrowed(
+        &mut self,
+        input: &ChargedBuffer<u8>,
+        span: SequenceSpan,
+        limits: norito::DecodeLimits,
+    ) -> Result<SignedBlock, PreparedSignatureBlockError> {
         if let Some(source) = &self.source {
             if !source.matches(input.as_slice(), span) {
                 return Err(PreparedSignatureBlockError::SourceChanged);

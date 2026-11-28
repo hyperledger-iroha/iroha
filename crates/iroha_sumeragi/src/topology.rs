@@ -4,7 +4,7 @@
 //!
 //! Topology only affects liveness and routing; no safety rule depends on positions.
 
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
 
 use crate::{
     crypto::Crypto,
@@ -75,21 +75,43 @@ pub fn demoted_set(
     height: u64,
     genesis_height: u64,
     window: u64,
-    headers: impl IntoIterator<Item = impl std::borrow::Borrow<BlockHeader>>,
+    headers: impl IntoIterator<Item = impl Borrow<BlockHeader>>,
+) -> Vec<ValidatorIndex> {
+    demoted_set_by(
+        committee,
+        height,
+        genesis_height,
+        window,
+        headers,
+        |entry| {
+            let header = entry.borrow();
+            (header.height, &header.skipped_leaders)
+        },
+    )
+}
+
+/// Rank skipped leaders using the same fields from full headers or the core's compact window.
+pub(crate) fn demoted_set_by<T>(
+    committee: &Committee,
+    height: u64,
+    genesis_height: u64,
+    window: u64,
+    records: impl IntoIterator<Item = T>,
+    fields: impl Fn(&T) -> (u64, &[PublicKey]),
 ) -> Vec<ValidatorIndex> {
     let Some((lo, hi)) = demotion_window(height, genesis_height, window) else {
         return Vec::new();
     };
     let mut last: BTreeMap<ValidatorIndex, u64> = BTreeMap::new();
-    for header in headers {
-        let header = std::borrow::Borrow::borrow(&header);
-        if header.height < lo || header.height > hi {
+    for record in records {
+        let (height, skipped) = fields(&record);
+        if height < lo || height > hi {
             continue;
         }
-        for key in &header.skipped_leaders {
+        for key in skipped {
             if let Some(index) = committee.index_of(key) {
-                let entry = last.entry(index).or_insert(header.height);
-                *entry = (*entry).max(header.height);
+                let entry = last.entry(index).or_insert(height);
+                *entry = (*entry).max(height);
             }
         }
     }
@@ -182,11 +204,23 @@ impl Topology {
         window: u64,
         headers: &[BlockHeader],
     ) -> Self {
-        let perm = committee_permutation(crypto, instance, epoch, committee);
         let demoted = demoted_set(committee, height, genesis_height, window, headers);
+        Self::from_demoted(crypto, instance, epoch, committee, height, &demoted)
+    }
+
+    /// Construct the height topology using the demotions ranked for its committee.
+    pub(crate) fn from_demoted(
+        crypto: &dyn Crypto,
+        instance: &Hash32,
+        epoch: &EpochConfig,
+        committee: &Committee,
+        height: u64,
+        demoted: &[ValidatorIndex],
+    ) -> Self {
+        let perm = committee_permutation(crypto, instance, epoch, committee);
         // Committee construction proves n >= 1; shuffle preserves a permutation and
         // demotion retains at most f < n members. No substitute committee is permissible.
-        Self::from_parts(perm, &demoted, height).expect("validated committee gives a topology")
+        Self::from_parts(perm, demoted, height).expect("validated committee gives a topology")
     }
 
     /// Height `h`.

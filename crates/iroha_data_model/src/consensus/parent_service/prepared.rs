@@ -90,7 +90,7 @@ impl PreparedParentServiceCommitQc {
             parent: None,
             address: input.as_slice().as_ptr().addr(),
             length: input.as_slice().len(),
-            hash: Hash::new(input.as_slice()),
+            hash: crate::block::prepared_source::hash(input.as_slice()),
             span,
             byte_count,
             flags,
@@ -122,7 +122,7 @@ impl PreparedParentServiceCommitQc {
             parent: Some(parent.clone()),
             address: bytes.as_ptr().addr(),
             length: bytes.len(),
-            hash: Hash::new(bytes),
+            hash: crate::block::prepared_source::hash(bytes),
             span: SequenceSpan {
                 start: 0,
                 end: bytes.len(),
@@ -163,7 +163,7 @@ impl PreparedParentServiceCommitQc {
         if !cfg!(all(test, sumeragi_model_mutation = "DM51"))
             && (self.address != input.as_slice().as_ptr().addr()
                 || self.length != input.as_slice().len()
-                || self.hash != Hash::new(input.as_slice()))
+                || self.hash != crate::block::prepared_source::hash(input.as_slice()))
         {
             return Err(Error::SourceChanged);
         }

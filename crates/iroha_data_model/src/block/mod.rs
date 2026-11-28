@@ -66,6 +66,7 @@ pub(crate) mod output_test_support;
 #[doc = "Payload container types shared between block variants."]
 pub mod payload;
 mod prepared_signatures;
+pub(crate) mod prepared_source;
 mod proposal;
 mod proposal_prefix;
 mod shared;

@@ -160,7 +160,11 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let (body, source, budget) = crate::sumeragi::body_record::tests::fixture(2049);
+        Self::with_payload_size(2049)
+    }
+
+    pub(super) fn with_payload_size(size: usize) -> Self {
+        let (body, source, budget) = crate::sumeragi::body_record::tests::fixture(size);
         let crypto = Arc::new(BlsCrypto::new());
         let mut signers: Vec<Arc<dyn Signer>> = (1..=4)
             .map(|seed| -> Arc<dyn Signer> {
@@ -310,6 +314,54 @@ fn original_rows_reconstruct_through_worker_and_waiting_does_not_spin() {
     }
     assert!(matches!(available.as_slice(),[Event::BodyAvailable{block}] if block==&f.body));
 }
+
+#[test]
+fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_row() {
+    let f = Fixture::with_payload_size((1 << 20) + 1);
+    let mut sender = f.worker();
+    let first = f.poll(&mut sender, f.disseminate());
+    let frames = f.drain(&mut sender, first);
+    let mut messages = frames.sends.into_iter().map(|(_, msg)| msg);
+    let WireMessage::PayloadManifest(manifest) = messages.next().unwrap() else {
+        panic!("manifest precedes all signed rows")
+    };
+    let rows: Vec<_> = messages
+        .map(|msg| match msg {
+            WireMessage::PayloadChunk(row) => row,
+            _ => panic!("expected signed row"),
+        })
+        .collect();
+    assert_eq!(
+        rows.iter().map(|row| row.index).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 10, 11]
+    );
+    for (missing, completes_at) in [(None, 9), (Some(6), 10)] {
+        let mut receiver = f.worker();
+        f.poll(
+            &mut receiver,
+            PayloadWork::Acquire {
+                source: f.source.clone(),
+                manifest: manifest.clone(),
+            },
+        );
+        let mut completed = Vec::new();
+        for row in rows.iter().filter(|row| Some(row.index) != missing) {
+            let p = f.poll(
+                &mut receiver,
+                PayloadWork::Chunk {
+                    from: f.signers[0].public_key().clone(),
+                    chunk: row.clone(),
+                },
+            );
+            for event in p.events {
+                assert!(matches!(event, Event::BodyAvailable { block } if block == f.body));
+                completed.push(row.index);
+            }
+        }
+        assert_eq!(completed, [completes_at]);
+    }
+}
+
 #[test]
 fn rebroadcast_reuses_retained_codeword_and_original_signatures() {
     let f = Fixture::new();
