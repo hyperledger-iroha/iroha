@@ -82,7 +82,7 @@ fn parse_point<const LIMBS: usize>(
     let one = FieldElement::one(curve.field_params());
     // x³−3x−(g³−3g), with g in 0..=3. For g=1 or 2 this factors
     // as a square times a linear term.
-    let rhs = match curve.generator_x {
+    let rhs = match curve.generator_x() {
         0 => x.square().sub(&one.triple()).mul(x),
         1 => x.sub(&one).square().mul(&x.add(&one.double())),
         2 => x.add(&one).square().mul(&x.sub(&one.double())),
@@ -113,11 +113,7 @@ pub(in crate::signature::gost) fn validate_public_key(
     .map_err(|reason| KeyRejection { algorithm, reason })
 }
 
-fn reduce_digest<const LIMBS: usize>(
-    curve: &CurveParameters<LIMBS>,
-    digest: &Uint<LIMBS>,
-) -> Uint<LIMBS> {
-    let q = curve.scalar_modulus();
+fn reduce_digest<const LIMBS: usize>(q: &Uint<LIMBS>, digest: &Uint<LIMBS>) -> Uint<LIMBS> {
     // Every admitted order has the top bit set, so the digest is below 2q.
     let reduced = if digest >= q {
         digest.wrapping_sub(q)
@@ -132,10 +128,7 @@ fn reduce_digest<const LIMBS: usize>(
 }
 
 #[inline(never)]
-fn message_scalar<const LIMBS: usize>(
-    curve: &CurveParameters<LIMBS>,
-    message: &[u8],
-) -> Uint<LIMBS> {
+fn message_scalar<const LIMBS: usize>(q: &Uint<LIMBS>, message: &[u8]) -> Uint<LIMBS> {
     // The canonical existing relation reverses the digest before little-endian
     // decoding, which is exactly big-endian decoding of the original digest.
     let digest = if Uint::<LIMBS>::BYTES == 32 {
@@ -143,7 +136,7 @@ fn message_scalar<const LIMBS: usize>(
     } else {
         Uint::from_be_slice(Streebog512::digest(message).as_slice())
     };
-    reduce_digest(curve, &digest)
+    reduce_digest(q, &digest)
 }
 
 // Only verification calls this variable-time multiplication. Its digits depend
@@ -310,7 +303,7 @@ fn matches_signature_x<const LIMBS: usize>(
         return true;
     }
     // Saturation maps an overflowing lift to MAX, which fails the strict bound.
-    let lifted = r.saturating_add(curve.scalar_modulus());
+    let lifted = r.saturating_add(curve.subgroup_order().as_ref());
     lifted < *p && matches(lifted)
 }
 
@@ -318,7 +311,8 @@ fn matches_signature_x<const LIMBS: usize>(
 // order arithmetic for 256- and 512-bit verification.
 #[inline(never)]
 fn subgroup_product(a: &U512, b: &U512, order: &Odd<U512>) -> U512 {
-    a.mul_mod_vartime(b, order.as_nz_ref())
+    // Reuse the coordinate multiplier for the full-width subgroup product.
+    U512::rem_wide_vartime(super::wide_product_512(a, b), order.as_nz_ref())
 }
 
 #[inline(never)]
@@ -336,8 +330,9 @@ fn verification_scalars<const LIMBS: usize>(
     r: &Uint<LIMBS>,
     s: &Uint<LIMBS>,
 ) -> Result<(Uint<LIMBS>, Uint<LIMBS>), Error> {
-    let e = message_scalar(curve, message).resize();
-    let q = curve.order.resize();
+    let order = curve.subgroup_order();
+    let e = message_scalar(order.as_ref(), message).resize();
+    let q = order.resize();
     let inverse = subgroup_inverse(&e, &q)?;
     let z1 = subgroup_product(&s.resize(), &inverse, &q);
     let z2 = subgroup_product(&q.as_ref().wrapping_sub(&r.resize()), &inverse, &q);
@@ -356,7 +351,8 @@ fn verify<const LIMBS: usize>(
     let (r_bytes, s_bytes) = signature.split_at(Uint::<LIMBS>::BYTES);
     let r = Uint::<LIMBS>::from_le_slice(r_bytes);
     let s = Uint::<LIMBS>::from_le_slice(s_bytes);
-    let q = curve.scalar_modulus();
+    let order = curve.subgroup_order();
+    let q = order.as_ref();
     if r == Uint::ZERO || &r >= q || s == Uint::ZERO || &s >= q {
         return Err(Error::BadSignature);
     }
