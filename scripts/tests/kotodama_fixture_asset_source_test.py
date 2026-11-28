@@ -37,7 +37,7 @@ class SourceSpec:
 SOURCES = (
     SourceSpec(
         'crates/ivm/tests/kotodama.rs',
-        'c1bb5609fc0c2a7f7b46881f7a96e9b2ff630398565f03016b6069547e841950',
+        'ff5e9a4a1db0738e76fd202920e434e2c840a73192a1e678074198a002331d50',
         (
             AssetSpec('001.ko', '3b0dc428d838d7448dc26b228709fea882f41a1dbcb15fe05431df58c6d53544', 246, True),
             AssetSpec('002.ko', '24a24ebec2af2c9f2dd940362b242fe84b8d351ea1efedc618069b31df90abb1', 329, True),
@@ -300,6 +300,9 @@ SOURCE_REQUIRED_FRAGMENTS = {
         b'use crate::common;',
         b'common::select_kotodama_entrypoint(&mut vm, &code, case.entrypoint);',
         b'fn run_vm_result_cases(cases: &[VmResultCase]) {',
+        b'for successor in [branch_index + 1, target] {',
+        b'for (b, expected) in [(true, 1), (false, 2)] {',
+        b'assert_eq!(common::decode_i64_return_word(&vm, 0), expected);',
         b'common::decode_i64_return_word(&vm, 0)',
         b'fn retired_axt_handle_intrinsics_are_rejected()',
         b'"asset_handle",',

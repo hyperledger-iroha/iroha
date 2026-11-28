@@ -66,6 +66,9 @@ impl PartialEq for Type {
                     pending.push((left_element, right_element));
                 }
                 (Self::Tuple(left), Self::Tuple(right)) => {
+                    if Arc::ptr_eq(&left.0, &right.0) {
+                        continue;
+                    }
                     if left.len() != right.len() {
                         return false;
                     }
@@ -116,7 +119,6 @@ impl Clone for Type {
             Option,
             Result,
             List(u8),
-            Tuple(usize),
         }
 
         let mut pending = vec![Pending::Type(self)];
@@ -180,10 +182,7 @@ impl Clone for Type {
                         pending.push(Pending::List(*capacity));
                         pending.push(Pending::Type(element));
                     }
-                    Self::Tuple(items) => {
-                        pending.push(Pending::Tuple(items.len()));
-                        pending.extend(items.iter().rev().map(Pending::Type));
-                    }
+                    Self::Tuple(items) => values.push(Self::Tuple(items.clone())),
                     Self::Struct { name, fields } => values.push(Self::Struct {
                         name: name.clone(),
                         fields: Arc::clone(fields),
@@ -215,11 +214,6 @@ impl Clone for Type {
                 Pending::List(capacity) => {
                     let element = values.pop().expect("visited list element type");
                     values.push(Self::List(Box::new(element), capacity));
-                }
-                Pending::Tuple(len) => {
-                    let start = values.len().saturating_sub(len);
-                    let items = values.split_off(start);
-                    values.push(Self::Tuple(items));
                 }
             }
         }

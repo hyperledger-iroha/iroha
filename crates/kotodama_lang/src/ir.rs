@@ -41,8 +41,8 @@ fn append_value_word_types(ty: &Type, words: &mut Vec<Type>) {
             }
         }
         Type::Tuple(items) => {
-            for item in items {
-                append_value_word_types(&item, words);
+            for item in &items {
+                append_value_word_types(item, words);
             }
         }
         // Sums are compiler-owned heap values. Their complete ABI value is
@@ -2054,17 +2054,17 @@ fn lower_list_comprehension(
     ctx.start_block(end);
     result
 }
-fn emit_product_value_eq(
+fn emit_product_value_eq<'a>(
     ctx: &mut LowerCtx,
     left: Temp,
     right: Temp,
-    fields: impl IntoIterator<Item = Type>,
+    fields: impl IntoIterator<Item = &'a Type>,
 ) -> Temp {
     let mut result = emit_i64_const(ctx, 1);
     for (index, field_ty) in fields.into_iter().enumerate() {
         let left_field = emit_tuple_get(ctx, left, index);
         let right_field = emit_tuple_get(ctx, right, index);
-        let equal = emit_typed_value_eq(ctx, left_field, right_field, &field_ty);
+        let equal = emit_typed_value_eq(ctx, left_field, right_field, field_ty);
         let combined = emit_binary(ctx, BinaryOp::And, result, equal);
         result = combined;
     }
@@ -2265,9 +2265,9 @@ fn emit_typed_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -
             ctx,
             left,
             right,
-            fields.iter().map(|(_, field_ty)| field_ty.clone()),
+            fields.iter().map(|(_, field_ty)| field_ty),
         ),
-        Type::Tuple(items) => emit_product_value_eq(ctx, left, right, items),
+        Type::Tuple(items) => emit_product_value_eq(ctx, left, right, &items),
         Type::Option(_) | Type::Result(_, _) => emit_sum_value_eq(ctx, left, right, ty),
         Type::List(element, _) => emit_list_value_eq(ctx, left, right, &element),
         leaf => {
@@ -3263,8 +3263,8 @@ fn append_entrypoint_value_type_nodes(
             let arity = u16::try_from(items.len())
                 .map_err(|_| format!("entrypoint value `{value_name}` tuple arity exceeds u16"))?;
             nodes.push(Node::Tuple(arity));
-            for item in items {
-                append_entrypoint_value_type_nodes(value_name, &item, nodes)?;
+            for item in &items {
+                append_entrypoint_value_type_nodes(value_name, item, nodes)?;
             }
         }
         Type::Option(inner) => {
@@ -4323,7 +4323,7 @@ fn lower_state_page_intrinsic(
         decode_state_map_key(ctx, key_blob, &key_ty).expect("validated StateMap key decoder");
     let value_temp = lower_state_map_get_value(ctx, &base_name, key_temp, &key_ty, &value_ty)
         .expect("validated StateMap value decoder");
-    let element = Type::Tuple(vec![*key_ty, *value_ty]);
+    let element = Type::Tuple(vec![*key_ty, *value_ty].into());
     let pair = emit_tuple_pack(ctx, vec![key_temp, value_temp]);
     store_list_element(ctx, items, index, pair, &element);
     ctx.current_instr(Instr::Binary {
@@ -7952,7 +7952,7 @@ mod tests {
             Type::Int,
             Type::Decimal,
             Type::Quantity,
-            Type::Tuple(vec![Type::AccountId, Type::Int]),
+            Type::Tuple(vec![Type::AccountId, Type::Int].into()),
         ] {
             assert!(state_map_key_type(&ty).is_some());
             let mut context = LowerCtx::new(Type::Unit, 64, HashMap::new(), HashMap::new());
@@ -8722,7 +8722,10 @@ mod tests {
         assert_eq!(layout.capacity(), 64);
         assert_eq!(layout.element_words(), 1);
         assert_eq!(layout.allocation_bytes(), Ok((2 + 64) * 8));
-        let enumerated = Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Quantity])), 4);
+        let enumerated = Type::List(
+            Box::new(Type::Tuple(vec![Type::Int, Type::Quantity].into())),
+            4,
+        );
         let (_, layout) = list_layout_for_type(&enumerated).expect("pair List layout");
         assert_eq!(layout.element_words(), 2);
     }

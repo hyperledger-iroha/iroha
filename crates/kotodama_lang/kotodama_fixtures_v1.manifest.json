@@ -4527,6 +4527,7 @@
       "test_names": [
         "trigger_metadata_integer_domain_is_exact_through_u128",
         "typed_aggregate_traits_are_spawn_free_for_flat_width",
+        "tuple_projections_share_the_parent_schema_and_its_secret_classification",
         "semantic_type_and_expression_traits_are_iterative_at_the_depth_boundary",
         "public_semantic_apis_handoff_from_a_small_caller",
         "large_shared_struct_references_and_expression_checks_reuse_one_canonical_dag",
@@ -4795,7 +4796,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "a4a7e7db88932c4b78fa29f1495270276103e927c060c1e53ec181131155c0ab"
+      "test_names_sha256": "621b834330c60fa9a26aa8bf2ca8eb90fbd4072c77de705b1ba1d7668999a0ef"
     },
     {
       "external_fixtures": [],
@@ -4922,5 +4923,5 @@
       "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
     }
   ],
-  "test_inventory_sha256": "26b2db363d9085f7efbd5b2780703cb4fe64e05b4214fe443af8140e840ec6b1"
+  "test_inventory_sha256": "e681b87604d57e2c5d0a002a867cb1a5a11c987e4df72cbdddca7ba6ec483f78"
 }

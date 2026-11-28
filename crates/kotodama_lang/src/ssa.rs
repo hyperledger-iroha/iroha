@@ -378,8 +378,14 @@ impl Function {
     fn coalesce_trivial_values(&mut self) -> Result<bool, String> {
         let mut aliases = projection_and_copy_aliases(self)?;
         let mut equivalence = ValueEquivalence::default();
-        for (destination, source) in &aliases {
-            equivalence.union(*destination, *source);
+        // Copy and projection aliases already point directly to their canonical
+        // source. Only Phi operands participate in the equivalence worklist.
+        for phi in self.blocks.iter().flat_map(|block| &block.phis) {
+            for input in &phi.inputs {
+                if let Some(&source) = aliases.get(&input.value) {
+                    equivalence.union(input.value, source);
+                }
+            }
         }
 
         let phi_locations = self
@@ -482,7 +488,9 @@ impl Function {
         if aliases.is_empty() {
             return Ok(false);
         }
-        compress_aliases(&mut aliases)?;
+        if removed_phis.contains(&true) {
+            compress_aliases(&mut aliases)?;
+        }
         let canonical = |value: Value| aliases.get(&value).copied().unwrap_or(value);
         let mut phi_id = 0usize;
         for block in &mut self.blocks {
@@ -1482,12 +1490,8 @@ impl ValueEquivalence {
     fn find(&mut self, value: Value) -> Value {
         let mut root = value;
         while let Some(parent) = self.parents.get(&root).copied() {
-            if parent == root {
-                break;
-            }
             root = parent;
         }
-        self.parents.entry(root).or_insert(root);
         let mut current = value;
         while let Some(parent) = self.parents.get(&current).copied() {
             if parent == root {
@@ -1496,7 +1500,6 @@ impl ValueEquivalence {
             self.parents.insert(current, root);
             current = parent;
         }
-        self.parents.entry(value).or_insert(root);
         root
     }
     fn union(&mut self, left: Value, right: Value) -> Option<EquivalenceMerge> {
@@ -1560,8 +1563,9 @@ fn projection_and_copy_aliases(function: &Function) -> Result<BTreeMap<Value, Va
     }
     let mut resolved = BTreeMap::new();
     let mut active = BTreeSet::new();
+    let mut pending = Vec::new();
     for &value in definitions.keys() {
-        let mut pending = vec![Pending::Visit(value)];
+        pending.push(Pending::Visit(value));
         while let Some(operation) = pending.pop() {
             match operation {
                 Pending::Visit(value) => {
@@ -4724,6 +4728,81 @@ mod tests {
             block.terminator.as_ir(),
             Terminator::Return(Some(_))
         ));
+    }
+    #[test]
+    fn coalescing_phi_inputs_uses_the_terminal_copy_and_projection_sources() {
+        let copy = |dest, src| Instr::Copy {
+            dest: Temp(dest),
+            src: Temp(src),
+        };
+        let mut function = SsaFunction::from_ir(function(vec![
+            BasicBlock {
+                label: Label(0),
+                instrs: vec![
+                    Instr::LoadVar {
+                        dest: Temp(0),
+                        name: "seed".into(),
+                    },
+                    Instr::LoadVar {
+                        dest: Temp(1),
+                        name: "other".into(),
+                    },
+                    Instr::TuplePack {
+                        dest: Temp(2),
+                        items: vec![Temp(0)],
+                    },
+                ],
+                terminator: Terminator::Branch {
+                    cond: Temp(0),
+                    then_bb: Label(1),
+                    else_bb: Label(2),
+                },
+            },
+            BasicBlock {
+                label: Label(1),
+                instrs: vec![copy(3, 0), copy(4, 3), copy(5, 4)],
+                terminator: Terminator::Jump(Label(3)),
+            },
+            BasicBlock {
+                label: Label(2),
+                instrs: vec![
+                    Instr::TupleGet {
+                        dest: Temp(4),
+                        tuple: Temp(2),
+                        index: 0,
+                    },
+                    copy(5, 1),
+                ],
+                terminator: Terminator::Jump(Label(3)),
+            },
+            BasicBlock {
+                label: Label(3),
+                instrs: vec![],
+                terminator: Terminator::Return2(Temp(4), Temp(5)),
+            },
+        ]))
+        .expect("construct copy and projection joins");
+        assert_eq!(function.blocks[3].phis.len(), 2);
+        assert!(
+            function
+                .coalesce_trivial_values()
+                .expect("coalesce identical inputs")
+        );
+        function
+            .verify()
+            .expect("both return values must dominate their uses");
+        let Instr::LoadVar { dest: seed, .. } = function.blocks[0].instructions[0].as_ir() else {
+            panic!("expected the original seed");
+        };
+        let join = &function.blocks[3];
+        let [remaining] = join.phis.as_slice() else {
+            panic!("only the distinct-input Phi survives");
+        };
+        assert_eq!(remaining.variable, Temp(5));
+        assert_eq!(
+            join.terminator.as_ir(),
+            &Terminator::Return2(*seed, remaining.destination.encoded())
+        );
     }
     #[test]
     fn coalescing_rewrites_a_long_copy_chain_in_one_batch() {

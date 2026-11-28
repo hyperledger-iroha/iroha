@@ -50,7 +50,7 @@ use norito::json::{self, native::Number as JsonNumber};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 /// First-release collection-iteration limit.
 ///
@@ -208,6 +208,58 @@ pub(crate) struct TestTargetEnvironment {
     pub(crate) event_names: BTreeSet<String>,
     pub(crate) contracts: BTreeMap<String, ImportedContractInterface>,
 }
+/// Immutable, shared tuple field types. Cloning a typed projection retains its
+/// parent schema without copying every sibling field.
+#[derive(Clone)]
+pub struct TupleType(Arc<TupleFields>);
+
+struct TupleFields {
+    items: Vec<Type>,
+    contains_secret: OnceLock<bool>,
+}
+
+impl TupleType {
+    pub(crate) fn contains_secret(&self) -> bool {
+        *self
+            .0
+            .contains_secret
+            .get_or_init(|| self.iter().any(crate::secret::type_contains_secret))
+    }
+}
+
+impl From<Vec<Type>> for TupleType {
+    fn from(items: Vec<Type>) -> Self {
+        Self(Arc::new(TupleFields {
+            items,
+            contains_secret: OnceLock::new(),
+        }))
+    }
+}
+
+impl FromIterator<Type> for TupleType {
+    fn from_iter<I: IntoIterator<Item = Type>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl std::ops::Deref for TupleType {
+    type Target = [Type];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.items
+    }
+}
+
+impl<'a> IntoIterator for &'a TupleType {
+    type Item = &'a Type;
+    type IntoIter = std::slice::Iter<'a, Type>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Semantic type of a checked Kotodama expression or declaration.
 pub enum Type {
     /// Opaque execution-local reference bound to an admitted compiled interface.
     ContractRef(Arc<ImportedContractInterface>),
@@ -259,7 +311,8 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     /// Contiguous compiler-owned list with a compile-time capacity in `1..=64`.
     List(Box<Type>, u8),
-    Tuple(Vec<Type>),
+    /// Ordered field types shared by all projections of this product.
+    Tuple(TupleType),
     /// User-defined product type with named fields.
     Struct {
         name: String,
@@ -5259,8 +5312,8 @@ fn validate_state_type_inner(ty: &Type, allow_map: bool) -> Result<(), SemanticE
             Ok(())
         }
         Type::Tuple(items) => {
-            for item in items {
-                validate_state_type_inner(&item, false)?;
+            for item in &items {
+                validate_state_type_inner(item, false)?;
             }
             Ok(())
         }
@@ -5357,12 +5410,15 @@ fn is_pointer_type_inline(ty: &Type) -> bool {
     )
 }
 fn transfer_batch_element_type() -> Type {
-    Type::Tuple(vec![
-        Type::AccountId,
-        Type::AccountId,
-        Type::AssetDefinitionId,
-        Type::Quantity,
-    ])
+    Type::Tuple(
+        vec![
+            Type::AccountId,
+            Type::AccountId,
+            Type::AssetDefinitionId,
+            Type::Quantity,
+        ]
+        .into(),
+    )
 }
 fn ensure_transfer_batch_args(args: &[TypedExpr]) -> Result<(), SemanticError> {
     if let [argument] = args
@@ -5484,7 +5540,7 @@ fn rebuild_assigned_product(
                 }
                 Type::Tuple(types) => ExprKind::Tuple(
                     types
-                        .into_iter()
+                        .iter()
                         .enumerate()
                         .map(|(index, ty)| {
                             if index.to_string() == *field {
@@ -5495,7 +5551,7 @@ fn rebuild_assigned_product(
                                         object: object.clone(),
                                         field: index.to_string(),
                                     },
-                                    ty,
+                                    ty: ty.clone(),
                                 }
                             }
                         })
@@ -7803,7 +7859,10 @@ fn state_page_type(key: Type, value: Type, capacity: u8) -> Result<Type, Semanti
         fields: Arc::from(vec![
             (
                 "items".into(),
-                Type::List(Box::new(Type::Tuple(vec![key.clone(), value])), capacity),
+                Type::List(
+                    Box::new(Type::Tuple(vec![key.clone(), value].into())),
+                    capacity,
+                ),
             ),
             (
                 "next".into(),
@@ -7831,7 +7890,7 @@ fn state_page_components(ty: &Type) -> Option<(&Type, &Type, u8)> {
     let Type::Tuple(pair) = element.as_ref() else {
         return None;
     };
-    let [key, value] = pair.as_slice() else {
+    let [key, value] = &pair[..] else {
         return None;
     };
     let Type::StateCursor(cursor_key) = next.as_ref() else {
@@ -9206,7 +9265,7 @@ fn analyze_surface_builtin_call(
             Ok(typed_builtin_call(
                 builtin,
                 arg_typed,
-                Type::Tuple(vec![Type::Int, Type::Int]),
+                Type::Tuple(vec![Type::Int, Type::Int].into()),
             ))
         }
         Builtin::QueryGetAccount
@@ -10791,7 +10850,7 @@ fn analyze_list_method_call(
             Type::List(element.clone(), limit.max(1))
         }
         CompilerIntrinsic::ListEnumerate => Type::List(
-            Box::new(Type::Tuple(vec![Type::Int, (*element).clone()])),
+            Box::new(Type::Tuple(vec![Type::Int, (*element).clone()].into())),
             capacity,
         ),
         _ => unreachable!("known List intrinsic"),
@@ -13651,7 +13710,7 @@ fn convert_type_expr_inner(
                 for e in elems {
                     out.push(convert_type_expr(context, e)?);
                 }
-                Type::Tuple(out)
+                Type::Tuple(out.into())
             }
         }
         TypeExpr::Const(value) => {
@@ -13900,25 +13959,9 @@ fn assign_op_to_binary(op: AssignOp) -> Option<BinaryOp> {
     }
 }
 pub(crate) fn resolve_struct_type(ty: &Type) -> Type {
-    match ty {
-        Type::NamedStruct(_) => ty.clone(),
-        Type::StateMap(key, value) => Type::StateMap(
-            Box::new(resolve_struct_type(key)),
-            Box::new(resolve_struct_type(value)),
-        ),
-        Type::Option(inner) => Type::Option(Box::new(resolve_struct_type(inner))),
-        Type::Result(ok, err) => Type::Result(
-            Box::new(resolve_struct_type(ok)),
-            Box::new(resolve_struct_type(err)),
-        ),
-        Type::List(element, capacity) => {
-            Type::List(Box::new(resolve_struct_type(element)), *capacity)
-        }
-        Type::Secret(inner) => Type::Secret(Box::new(resolve_struct_type(inner))),
-        Type::Tuple(items) => Type::Tuple(items.iter().map(resolve_struct_type).collect()),
-        Type::Struct { .. } => ty.clone(),
-        _ => ty.clone(),
-    }
+    // Semantic types already carry resolved field schemas. Named placeholders
+    // can only be resolved by the context-aware pass below.
+    ty.clone()
 }
 fn resolve_struct_type_with_context(
     context: &SemanticContext,
@@ -15840,6 +15883,27 @@ mod tests {
     }
 
     #[test]
+    fn tuple_projections_share_the_parent_schema_and_its_secret_classification() {
+        let public: TupleType = std::iter::repeat_n(Type::Bool, 512).collect();
+        let mut fields = public.to_vec();
+        fields.push(Type::Option(Box::new(Type::Secret(Box::new(Type::Int)))));
+        let private: TupleType = fields.into();
+        for (tuple, expected) in [(public, false), (private, true)] {
+            let original = Type::Tuple(tuple);
+            let copy = resolve_struct_type(&original);
+            let (Type::Tuple(original_fields), Type::Tuple(copy_fields)) = (&original, &copy)
+            else {
+                panic!("a resolved tuple must retain its fields");
+            };
+            assert!(Arc::ptr_eq(&original_fields.0, &copy_fields.0));
+            assert_eq!(original_fields.0.contains_secret.get(), None);
+            assert_eq!(crate::secret::type_contains_secret(&original), expected);
+            assert_eq!(copy_fields.0.contains_secret.get(), Some(&expected));
+            assert_eq!(original, Type::Tuple(copy_fields.iter().cloned().collect()));
+        }
+    }
+
+    #[test]
     fn semantic_type_and_expression_traits_are_iterative_at_the_depth_boundary() {
         let mut ty = Type::Int;
         for _ in 0..crate::source::MAX_NESTING_DEPTH {
@@ -16665,7 +16729,7 @@ mod tests {
         let TypedItem::Function(function) = &typed.items[0];
         assert_eq!(
             function.body.tail.as_ref().expect("enumerate tail").ty,
-            Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Int])), 4)
+            Type::List(Box::new(Type::Tuple(vec![Type::Int, Type::Int].into())), 4)
         );
         let error =
             analyze_error("fn immutable() { let List<int, 2> values = [1]; values.try_push(2); }");

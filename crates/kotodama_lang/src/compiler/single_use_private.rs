@@ -252,7 +252,7 @@ fn typed_private_candidates_exclude_attributes_secrets_and_state_or_aggregate_ha
             5 => function.param_types[0].ty = Type::Secret(Box::new(Type::Int)),
             6 => function.param_types[0].is_state = true,
             7 => function.ret_ty = Some(Type::Option(Box::new(Type::Int))),
-            8 => function.param_types[0].ty = Type::Tuple(vec![Type::Int, Type::Int]),
+            8 => function.param_types[0].ty = Type::Tuple(vec![Type::Int, Type::Int].into()),
             9 => {
                 function.param_types[0].ty =
                     Type::StateMap(Box::new(Type::Int), Box::new(Type::Int))

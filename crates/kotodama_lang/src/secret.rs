@@ -28,7 +28,7 @@ pub(crate) fn type_contains_secret(ty: &Type) -> bool {
         Type::StateMap(key, value) => type_contains_secret(key) || type_contains_secret(value),
         Type::Option(inner) | Type::List(inner, _) => type_contains_secret(inner),
         Type::Result(ok, err) => type_contains_secret(ok) || type_contains_secret(err),
-        Type::Tuple(items) => items.iter().any(type_contains_secret),
+        Type::Tuple(items) => items.contains_secret(),
         Type::Struct { fields, .. } => fields
             .iter()
             .any(|(_, field_ty)| type_contains_secret(field_ty)),

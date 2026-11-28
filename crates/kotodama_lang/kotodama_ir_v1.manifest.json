@@ -11,8 +11,8 @@
       "owner": "crates/kotodama_lang/src/ir.rs",
       "declaration": "mod sum;",
       "source": "crates/kotodama_lang/src/ir/sum.rs",
-      "bytes": 8860,
-      "sha256": "15b789d3490328433b2084fecbf01878e703080d55014fde4e194be970f1af6e",
+      "bytes": 8867,
+      "sha256": "8b5d0d5be278a1f48aa738616c07ad2357f91fdbcc36cbb33c588c86b3d829b2",
       "functions": [
         "sum_layout_for_type",
         "sum_active_payload_type",
@@ -1040,7 +1040,7 @@
     },
     {
       "name": "append_value_word_types",
-      "sha256": "722228c40975cbb7b296f993384a34a064dce38ad95061a140a09b4116c69585",
+      "sha256": "51aeb66654aefe3f7d14fad886ec4db2e30996df25df0bbdbf72c83aa5519822",
       "calls": 4
     },
     {
@@ -1068,7 +1068,7 @@
     [
       "append_value_word_types",
       "append_value_word_types",
-      "append_value_word_types(&item,words)"
+      "append_value_word_types(item,words)"
     ],
     [
       "function_value_word_types",
@@ -1949,7 +1949,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 427120,
-    "sha256": "1b8c61310b8987fb6c3120d48940419fee5090be44679c43da6e12b8dd9e5de7"
+    "bytes": 427176,
+    "sha256": "0c6ba02be9c2180ac3bad60835c1548f4f7a77cd1747a4b2d93198806093bba5"
   }
 }
