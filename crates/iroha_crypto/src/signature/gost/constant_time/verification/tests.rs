@@ -518,6 +518,9 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
             assert_eq!(super::super::uint_to_biguint(&fixed), value);
             assert_eq!(fixed < *modulus, value < params.p);
             assert_eq!(fixed < *curve.subgroup_order().as_ref(), value < params.q);
+            let in_range = !value.is_zero() && value < params.q;
+            assert_eq!(valid_signature_scalars(curve, &fixed, &Uint::ONE), in_range);
+            assert_eq!(valid_signature_scalars(curve, &Uint::ONE, &fixed), in_range);
             assert_eq!(
                 super::super::uint_to_biguint(
                     &FieldElement::from_uint(fixed, curve.field_params()).as_uint()

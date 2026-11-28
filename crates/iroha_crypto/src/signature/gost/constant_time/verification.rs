@@ -339,6 +339,20 @@ fn verification_scalars<const LIMBS: usize>(
     Ok((z1.resize(), z2.resize()))
 }
 
+// Keep the reconstructed order off the point multiplication stack.
+#[inline(never)]
+fn valid_signature_scalars<const LIMBS: usize>(
+    curve: &CurveParameters<LIMBS>,
+    r: &Uint<LIMBS>,
+    s: &Uint<LIMBS>,
+) -> bool {
+    let order = curve.subgroup_order();
+    let q = order.as_ref();
+    r != &Uint::ZERO && r < q && s != &Uint::ZERO && s < q
+}
+
+// Keep each fixed-width verification frame separate from the algorithm dispatch.
+#[inline(never)]
 fn verify<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     message: &[u8],
@@ -351,9 +365,7 @@ fn verify<const LIMBS: usize>(
     let (r_bytes, s_bytes) = signature.split_at(Uint::<LIMBS>::BYTES);
     let r = Uint::<LIMBS>::from_le_slice(r_bytes);
     let s = Uint::<LIMBS>::from_le_slice(s_bytes);
-    let order = curve.subgroup_order();
-    let q = order.as_ref();
-    if r == Uint::ZERO || &r >= q || s == Uint::ZERO || &s >= q {
+    if !valid_signature_scalars(curve, &r, &s) {
         return Err(Error::BadSignature);
     }
     let point = parse_point(curve, public).map_err(|_| Error::BadSignature)?;
