@@ -40689,7 +40689,7 @@ where
 
 /// Serve one event subscription; `scope` owns its authorization and
 /// visibility for the whole stream.
-fn handle_v1_events_sse_with_scope<S>(
+pub(crate) fn handle_v1_events_sse_with_scope<S>(
     events: &EventsSender,
     params: &EventsSseParams,
     scope: S,
@@ -60854,7 +60854,7 @@ pub mod event {
     }
     /// Subscribe a pre-registered receiver to the event stream, ensuring buffered events
     /// emitted during the WebSocket upgrade are not dropped.
-    #[cfg(any(test, feature = "test-fixtures"))]
+    #[cfg(any(test, feature = "test-fixtures", feature = "bench"))]
     #[iroha_futures::telemetry_future]
     pub async fn handle_events_stream_with_receiver(
         mut events_rx: tokio::sync::broadcast::Receiver<iroha_data_model::events::EventBox>,

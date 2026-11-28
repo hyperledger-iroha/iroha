@@ -1484,6 +1484,80 @@ fn hmac_known_vector() {
 }
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
 #[test]
+fn enqueue_persists_only_for_active_matching_webhooks() {
+    let _env = TestDataDirGuard::new();
+    super::init_persistence().expect("initialize webhook persistence");
+    let event = proof_verified_event("halo2/ipa", Some([0xA5; 32]));
+    let time_only = crate::filter::FilterExpr::Eq(
+        crate::filter::FieldPath("event_kind".into()),
+        norito::json::Value::String("Time".into()),
+    );
+    let install = |entries: &[(u64, bool, Option<crate::filter::FilterExpr>)]| {
+        let mut registry = lock_registry();
+        registry.items.clear();
+        registry.next_id = u64::try_from(entries.len()).expect("few registrations");
+        for (id, active, filter) in entries {
+            registry.items.insert(
+                *id,
+                RegisteredWebhook {
+                    entry: WebhookEntry {
+                        id: *id,
+                        url: "http://local.test/hook".to_string(),
+                        active: *active,
+                        secret: None,
+                        filter: filter.clone(),
+                    },
+                    generation: test_webhook_generation(*id),
+                },
+            );
+        }
+    };
+    let queued = || -> Vec<PendingDelivery> {
+        fs::read_dir(queue_dir())
+            .expect("read webhook queue")
+            .map(|entry| entry.expect("queue entry").path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .map(|path| {
+                decode_pending_delivery(&fs::read(path).expect("read delivery"))
+                    .expect("decode delivery")
+            })
+            .collect()
+    };
+    // No registration, and only registrations that do not take the event:
+    // nothing is selected and nothing reaches the queue.
+    let not_taking = [(1, false, None), (2, true, Some(time_only.clone()))];
+    for entries in [&not_taking[..0], &not_taking[..]] {
+        install(entries);
+        assert!(matching_webhooks(&event).is_empty());
+        enqueue_event_for_matching_webhooks(&event, "application/json");
+        assert!(queued().is_empty(), "no registration takes the event");
+    }
+    // The selection is exactly the active registrations whose filter matches.
+    install(&[
+        (1, false, None),
+        (2, true, Some(time_only)),
+        (3, true, None),
+    ]);
+    let matching = matching_webhooks(&event);
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].0, 3);
+    enqueue_event_for_matching_webhooks(&event, "application/json");
+    let deliveries = queued();
+    assert_eq!(deliveries.len(), 1, "exactly the matching registration");
+    assert_eq!(deliveries[0].webhook_id, 3);
+    assert_eq!(deliveries[0].webhook_generation, test_webhook_generation(3));
+    let json =
+        norito::json::to_json(&crate::routing::event_to_json_value(&event)).expect("event JSON");
+    assert_eq!(deliveries[0].body, json.into_bytes());
+    let mut registry = lock_registry();
+    registry.next_id = 0;
+    registry.items.clear();
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
 fn queued_delivery_is_invalidated_by_durable_registration_deletion() {
     let _env = TestDataDirGuard::new();
     super::init_persistence().expect("initialize webhook persistence");

@@ -71,6 +71,9 @@ mod response_memory_custody;
 mod sccp;
 mod sns_lease;
 mod staking_preparation;
+#[cfg(all(feature = "app_api", feature = "bench"))]
+#[doc(hidden)]
+pub mod stream_bench_support;
 mod stream_control;
 mod stream_read_authorization;
 mod stream_token_custody_proof;
