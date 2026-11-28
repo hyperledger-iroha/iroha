@@ -100,8 +100,9 @@ Each NEON lane processes a separate 32-bit counter. Interleaving two independent
 groups of four lets the processor overlap their round dependencies. The helper
 uses a zeroizing 128-byte round-key schedule per bulk call. Its ARM64 Mach-O
 machine-code section grew from 1,124 to 2,704 bytes. Raw single-block
-encryption took 229 ns in both versions. The public Criterion cases include
-`sm4_gcm_encrypt` and `sm4_gcm_decrypt`. The four-lane word layout follows the
+encryption took 229 ns in both versions. Run `cargo bench -p iroha_crypto
+--bench sm_perf -- sm4_gcm_sizes` to measure the public API at six sizes
+from 63 bytes to 64 KiB. The four-lane word layout follows the
 parallel SM4 construction described in [Guo, §2](https://eprint.iacr.org/2022/1154).
 
 The SM3 helper replaced a 256-byte table with rotations of the two standard

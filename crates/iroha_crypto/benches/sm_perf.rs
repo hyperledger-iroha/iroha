@@ -184,6 +184,29 @@ fn bench_sm4_vs_chacha20poly1305(c: &mut Criterion) {
     });
     decrypt_group.finish();
 }
+/// Exercises the GCM counter-group boundaries and larger messages through the public API.
+fn bench_sm4_gcm_sizes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sm4_gcm_sizes");
+    let key = Sm4Key::new([0x11; 16]);
+    let nonce = [0x22; 12];
+    let aad = [0x33; 16];
+    for len in [63, 64, 128, 1024, 4097, 65536] {
+        let message = vec![0x44; len];
+        let (ciphertext, tag) = key.encrypt_gcm(&nonce, &aad, &message).unwrap();
+        group.throughput(Throughput::Bytes(len as u64));
+        group.bench_function(BenchmarkId::new("encrypt", len), |b| {
+            b.iter(|| key.encrypt_gcm(&nonce, &aad, black_box(&message)).unwrap());
+        });
+        group.bench_function(BenchmarkId::new("decrypt", len), |b| {
+            b.iter(|| {
+                key.decrypt_gcm(&nonce, &aad, black_box(&ciphertext), &tag)
+                    .unwrap()
+            });
+        });
+    }
+    group.finish();
+}
+
 /// Measures the public single-block operations including round-key expansion.
 fn bench_sm4_block(c: &mut Criterion) {
     let mut group = c.benchmark_group("sm4_block");
@@ -253,6 +276,7 @@ fn main() {
     bench_sm2_vs_ed25519(&mut criterion);
     bench_sm3_vs_sha256(&mut criterion);
     bench_sm4_block(&mut criterion);
+    bench_sm4_gcm_sizes(&mut criterion);
     bench_sm4_vs_chacha20poly1305(&mut criterion);
     bench_sm4_ccm(&mut criterion);
     criterion.final_summary();
