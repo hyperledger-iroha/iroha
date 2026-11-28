@@ -28,18 +28,22 @@ fn empty() -> Hash {
     Hash::new([])
 }
 
-fn leaf(key: &[u8], value: &[u8]) -> Hash {
-    let path = Hash::new(key);
+pub(super) fn leaf(path: &[u8; 32], value: &[u8]) -> Hash {
     let value = Hash::new(value);
-    Hash::new_from_chunks(&[&[0], path.as_ref(), value.as_ref()])
+    Hash::new_from_chunks(&[&[0], path, value.as_ref()])
 }
 
-fn node(left: &Hash, right: &Hash) -> Hash {
-    Hash::new_from_chunks(&[&[1], left.as_ref(), right.as_ref()])
+pub(super) fn node(left: &[u8; 32], right: &[u8; 32]) -> Hash {
+    Hash::new_from_chunks(&[&[1], left, right])
 }
 
 fn bit(path: &[u8; 32], index: usize) -> bool {
     path[index / 8] & (1 << (index % 8)) != 0
+}
+
+/// Lexicographic order of these bytes is the tree's LSB-first branch order.
+pub(super) fn tree_order(path: [u8; 32]) -> [u8; 32] {
+    path.map(u8::reverse_bits)
 }
 
 /// The sparse-Merkle path of one write: the non-empty siblings from the leaf level up, and a
@@ -75,7 +79,7 @@ impl AmxWriteProofV1 {
     /// The root this path proves for the write `(key, value)`.
     ///
     /// # Errors
-    /// The sibling count differs from the bitmap.
+    /// The sibling count differs from the bitmap or a sibling lacks the chain hash marker.
     pub fn root(&self, key: &[u8], value: &[u8]) -> Result<Hash, AmxError> {
         let present = self
             .present
@@ -87,23 +91,28 @@ impl AmxWriteProofV1 {
                 "sibling count differs from the bitmap".into(),
             ));
         }
+        // Validate the entire bounded shape before hashing a potentially large value.
+        if self
+            .siblings
+            .iter()
+            .any(|hash| Hash::from_marked_bytes(*hash).is_none())
+        {
+            return Err(AmxError::Proof("sibling is not a chain hash".into()));
+        }
         let path: [u8; 32] = Hash::new(key).into();
-        let mut current = leaf(key, value);
+        let mut current = leaf(&path, value);
+        let empty = empty();
         let mut siblings = self.siblings.iter();
         for level in 0..DEPTH {
             let sibling = if bit(&self.present, level) {
-                let Some(sibling) = siblings.next() else {
-                    return Err(AmxError::Proof("missing sibling".into()));
-                };
-                Hash::from_marked_bytes(*sibling)
-                    .ok_or_else(|| AmxError::Proof("sibling is not a chain hash".into()))?
+                siblings.next().expect("checked bitmap population")
             } else {
-                empty()
+                empty.as_ref()
             };
             current = if bit(&path, DEPTH - level - 1) {
-                node(&sibling, &current)
+                node(sibling, current.as_ref())
             } else {
-                node(&current, &sibling)
+                node(current.as_ref(), sibling)
             };
         }
         Ok(current)
@@ -119,28 +128,34 @@ impl AmxWriteProofV1 {
         key: &[u8],
     ) -> Result<(Self, Vec<u8>), AmxError> {
         let leaves = canonical_leaves(writes)?;
-        let target: [u8; 32] = Hash::new(key).into();
-        let index = leaves
+        let target = tree_order(Hash::new(key).into());
+        let mut index = leaves
             .binary_search_by_key(&target, |leaf| leaf.path)
-            .map_err(|_| AmxError::Proof("the key is not in the write set".into()))?;
+            .ok()
+            .filter(|&i| leaves[i].key == key)
+            .ok_or_else(|| AmxError::Proof("the key is not in the write set".into()))?;
         let value = leaves[index].value.to_vec();
-        let mut siblings_top_down = Vec::with_capacity(DEPTH);
-        let mut subset: Vec<&Leaf<'_>> = leaves.iter().collect();
-        for depth in 0..DEPTH {
-            let (same, other): (Vec<&Leaf<'_>>, Vec<&Leaf<'_>>) = subset
-                .into_iter()
-                .partition(|leaf| bit(&leaf.path, depth) == bit(&target, depth));
-            siblings_top_down.push(subtree(&other, depth + 1));
-            subset = same;
-        }
+        let empty = empty();
         let mut present = [0; 32];
         let mut siblings = Vec::new();
-        for (level, sibling) in siblings_top_down.iter().rev().enumerate() {
-            if *sibling != empty() {
+        let mut branch = leaves.as_slice();
+        while branch.len() > 1 {
+            let (depth, left, right) = fork(branch);
+            let other;
+            if index < left.len() {
+                (branch, other) = (left, right);
+            } else {
+                index -= left.len();
+                (branch, other) = (right, left);
+            }
+            let hash = subtree(other, depth + 1, empty);
+            if hash != empty {
+                let level = DEPTH - depth - 1;
                 present[level / 8] |= 1 << (level % 8);
-                siblings.push(<[u8; 32]>::from(*sibling));
+                siblings.push(hash.into());
             }
         }
+        siblings.reverse();
         Ok((Self { present, siblings }, value))
     }
 }
@@ -153,65 +168,88 @@ pub fn write_set_root<'a>(
     writes: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<Hash, AmxError> {
     let leaves = canonical_leaves(writes)?;
-    let all: Vec<&Leaf<'_>> = leaves.iter().collect();
-    Ok(subtree(&all, 0))
+    let empty = empty();
+    Ok(if leaves.is_empty() {
+        empty
+    } else {
+        subtree(&leaves, 0, empty)
+    })
 }
 
 struct Leaf<'a> {
+    /// Bit-reversed per byte so every subtree occupies one contiguous slice.
     path: [u8; 32],
     key: &'a [u8],
     value: &'a [u8],
-    hash: Hash,
+    order: usize,
 }
 
-/// The leaves of a write set sorted by path, the last write of each key kept.
 fn canonical_leaves<'a>(
     writes: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<Vec<Leaf<'a>>, AmxError> {
-    let mut leaves: Vec<(usize, Leaf<'a>)> = writes
+    let mut leaves: Vec<_> = writes
         .into_iter()
         .enumerate()
-        .map(|(order, (key, value))| {
-            (
-                order,
-                Leaf {
-                    path: Hash::new(key).into(),
-                    key,
-                    value,
-                    hash: leaf(key, value),
-                },
-            )
+        .map(|(order, (key, value))| Leaf {
+            path: tree_order(Hash::new(key).into()),
+            key,
+            value,
+            order,
         })
         .collect();
-    leaves.sort_by(|(left_order, left), (right_order, right)| {
-        left.path.cmp(&right.path).then(left_order.cmp(right_order))
-    });
-    let mut out: Vec<Leaf<'a>> = Vec::with_capacity(leaves.len());
-    for (_, leaf) in leaves {
-        match out.last_mut() {
-            Some(last) if last.path == leaf.path => {
-                if last.key != leaf.key {
-                    return Err(AmxError::Proof("write keys collide on their path".into()));
-                }
-                *last = leaf;
-            }
-            _ => out.push(leaf),
-        }
+    // Keep the latest write first in each run. Check all raw keys before discarding any.
+    leaves.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| b.order.cmp(&a.order)));
+    if leaves
+        .windows(2)
+        .any(|pair| pair[0].path == pair[1].path && pair[0].key != pair[1].key)
+    {
+        return Err(AmxError::Proof("write keys collide on their path".into()));
     }
-    Ok(out)
+    leaves.dedup_by_key(|leaf| leaf.path);
+    Ok(leaves)
 }
 
-/// The root of the subtree at `depth` holding exactly `leaves`.
-fn subtree(leaves: &[&Leaf<'_>], depth: usize) -> Hash {
-    match leaves {
-        [] => empty(),
-        [only] if depth == DEPTH => only.hash,
-        _ => {
-            let (left, right): (Vec<&Leaf<'_>>, Vec<&Leaf<'_>>) =
-                leaves.iter().partition(|leaf| !bit(&leaf.path, depth));
-            node(&subtree(&left, depth + 1), &subtree(&right, depth + 1))
-        }
+/// The extreme paths of a sorted range determine its first branching bit. Both
+/// children are nonempty because canonical leaves have distinct paths.
+fn fork<'s, 'a>(leaves: &'s [Leaf<'a>]) -> (usize, &'s [Leaf<'a>], &'s [Leaf<'a>]) {
+    let first = &leaves[0].path;
+    let last = &leaves[leaves.len() - 1].path;
+    let byte = first
+        .iter()
+        .zip(last)
+        .position(|(a, b)| a != b)
+        .expect("distinct paths");
+    let shared_bits = (first[byte] ^ last[byte]).leading_zeros() as usize;
+    let mask = 0x80 >> shared_bits;
+    let split = leaves.partition_point(|leaf| leaf.path[byte] & mask == 0);
+    let (left, right) = leaves.split_at(split);
+    (byte * 8 + shared_bits, left, right)
+}
+
+/// Recurse only at forks. Every skipped unary level still contributes its
+/// domain-separated hash, in leaf-to-root order, to the certified root.
+fn subtree(leaves: &[Leaf<'_>], depth: usize, empty: Hash) -> Hash {
+    let first = &leaves[0];
+    let (mut hash, height) = if leaves.len() == 1 {
+        (leaf(&tree_order(first.path), first.value), DEPTH)
+    } else {
+        let (fork_depth, left, right) = fork(leaves);
+        (
+            node(
+                subtree(left, fork_depth + 1, empty).as_ref(),
+                subtree(right, fork_depth + 1, empty).as_ref(),
+            ),
+            fork_depth,
+        )
+    };
+    for index in (depth..height).rev() {
+        hash = if first.path[index / 8] & (0x80 >> (index % 8)) != 0 {
+            node(empty.as_ref(), hash.as_ref())
+        } else {
+            node(hash.as_ref(), empty.as_ref())
+        };
     }
+    hash
 }
 
 /// A certified block of a Sumeragi instance, without its payload: the canonical core header,
@@ -365,4 +403,39 @@ impl AmxRecordProofV1 {
 pub struct AmxHandoffProofV1 {
     /// The certified boundary block.
     pub block: AmxCertifiedBlockV1,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_and_subtree_follow_lsb_first_at_every_depth() {
+        let empty = empty();
+        for depth in 0..DEPTH {
+            // Synthetic canonical paths make late forks reachable deterministically.
+            let left_path = [0_u8; 32];
+            let mut right_path = left_path;
+            right_path[depth / 8] |= 1 << (depth % 8);
+            let leaves = [left_path, right_path].map(|path| Leaf {
+                path: tree_order(path),
+                key: b"",
+                value: b"value",
+                order: 0,
+            });
+            let (split, left, right) = fork(&leaves);
+            assert_eq!((split, left.len(), right.len()), (depth, 1, 1));
+            let mut left = leaf(&left_path, b"value");
+            let mut right = leaf(&right_path, b"value");
+            for _ in depth + 1..DEPTH {
+                left = node(left.as_ref(), empty.as_ref());
+                right = node(right.as_ref(), empty.as_ref());
+            }
+            let mut expected = node(left.as_ref(), right.as_ref());
+            for _ in 0..depth {
+                expected = node(expected.as_ref(), empty.as_ref());
+            }
+            assert_eq!(subtree(&leaves, 0, empty), expected);
+        }
+    }
 }

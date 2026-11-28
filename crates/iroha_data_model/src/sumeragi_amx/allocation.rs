@@ -10,6 +10,7 @@ use super::{
     AmxBeginV1, AmxCertifiedBlockV1, AmxDecisionV1, AmxOutcomeV1, AmxPreparedV1, AmxRecordKind,
     AmxRecordProofV1, AmxRecordV1, AmxVoteV1, AmxWriteProofV1, MAX_AMX_HEADER_BYTES,
     MAX_AMX_PARTICIPANTS, MAX_AMX_QC_BYTES, MIN_AMX_PARTICIPANTS, amx_record_witness_key,
+    proof::{leaf, node, tree_order},
 };
 use crate::{
     block::{CommitCertificate, consensus::ExecWitness},
@@ -248,7 +249,7 @@ impl AllocatedAmxRecordProofV1 {
         let raw = frame.decode_exact_with::<AmxRecordV1, _, _>(|payload| {
             Ok((RawRecord::scan(payload)?, payload.len()))
         })?;
-        // Tree scratch is a real charged 2*N Node allocation. Output demand is determined
+        // Tree scratch is one charged Node per original write. Output demand is determined
         // only after computing the exact path; no uncharged leaf/subtree/value clone exists.
         let (present, siblings, root) = original_path(witness, &key, budget)?;
         if root != original_root {
@@ -647,15 +648,11 @@ impl std::io::Write for ExactWriter<'_> {
 
 #[derive(Clone, Copy)]
 struct Node {
+    // Reversing bits within each digest byte puts the AMX root-to-leaf bits in
+    // lexicographic order. This representation never enters a hash preimage.
     path: [u8; 32],
     hash: Hash,
     source: usize,
-}
-fn lookup<'a>(nodes: &'a [Node], path: &[u8; 32]) -> Option<&'a Node> {
-    nodes
-        .binary_search_by_key(path, |node| node.path)
-        .ok()
-        .map(|index| &nodes[index])
 }
 type OriginalPath = ([u8; 32], [[u8; 32]; 256], Hash);
 
@@ -665,31 +662,22 @@ fn original_path(
     budget: &AllocationBudget,
 ) -> Result<OriginalPath, Error> {
     let count = witness.writes.len();
-    let capacity = count
-        .checked_mul(2)
-        .ok_or(AllocationRefusal::DemandOverflow)?;
-    let scratch = Layout::array::<Node>(capacity).map_err(|_| AllocationRefusal::DemandOverflow)?;
+    let scratch = Layout::array::<Node>(count).map_err(|_| AllocationRefusal::DemandOverflow)?;
     ncore::reserve_decode_allocation(scratch.size())?;
-    let mut storage = ChargedBuffer::new(capacity, budget)?;
+    let mut storage = ChargedBuffer::new(count, budget)?;
     let empty = Hash::new([]);
-    for _ in 0..capacity {
+    for (source, write) in witness.writes.iter().enumerate() {
+        let path: [u8; 32] = Hash::new(&write.key).into();
         storage.push_reserved(Node {
-            path: [0; 32],
+            path: tree_order(path),
             hash: empty,
-            source: 0,
+            source,
         });
     }
-    let (mut current, mut next) = storage.as_mut_slice().split_at_mut(count);
-    for (source, write) in witness.writes.iter().enumerate() {
-        let path = Hash::new(&write.key);
-        let value = Hash::new(&write.value);
-        current[source] = Node {
-            path: path.into(),
-            hash: Hash::new_from_chunks(&[&[0], path.as_ref(), value.as_ref()]),
-            source,
-        };
-    }
-    current.sort_unstable_by_key(|node| (node.path, node.source));
+    let current = storage.as_mut_slice();
+    current.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.source.cmp(&b.source)));
+    // Verify key equality before discarding a colliding path. Only the last value
+    // of each actual key contributes a leaf, so superseded values need no hash.
     let mut length = 0;
     for source in 0..current.len() {
         let node = current[source];
@@ -703,47 +691,59 @@ fn original_path(
             length += 1;
         }
     }
-    let mut target: [u8; 32] = Hash::new(key).into();
+    for node in &mut current[..length] {
+        node.hash = leaf(&tree_order(node.path), &witness.writes[node.source].value);
+    }
+    let target: [u8; 32] = Hash::new(key).into();
+    let mut target_index = current[..length]
+        .binary_search_by_key(&tree_order(target), |node| node.path)
+        .map_err(|_| Error::Invalid("ordinary-write tree geometry"))?;
     let mut present = [0_u8; 32];
     let mut siblings = [[0_u8; 32]; 256];
     for (level, output) in siblings.iter_mut().enumerate() {
-        let bit = 255 - level;
-        let byte = bit / 8;
-        let mask = 1_u8 << (bit % 8);
-        let mut sibling = target;
-        sibling[byte] ^= mask;
-        let hash = lookup(&current[..length], &sibling).map_or(empty, |node| node.hash);
-        *output = hash.into();
-        if hash != empty {
-            present[level / 8] |= 1 << (level % 8);
-        }
+        let byte = 31 - level / 8;
+        let mask = 1_u8 << (level % 8);
+        let mut input = 0;
         let mut out = 0;
-        for node in &current[..length] {
-            let mut sibling = node.path;
-            sibling[byte] ^= mask;
-            let other = lookup(&current[..length], &sibling);
-            let right = node.path[byte] & mask != 0;
-            if right && other.is_some() {
-                continue;
-            }
-            let other_hash = other.map_or(empty, |node| node.hash);
-            let (left, right) = if right {
-                (other_hash, node.hash)
-            } else {
-                (node.hash, other_hash)
-            };
-            let mut parent = node.path;
+        // Children of each parent form one run of one or two adjacent nodes.
+        // Clearing this bit preserves parent order. The output cursor never passes input.
+        while input < length {
+            let first = input;
+            let child = current[first];
+            let mut parent = child.path;
             parent[byte] &= !mask;
-            next[out] = Node {
+            let (left, right) = if child.path[byte] & mask != 0 {
+                (empty, child.hash)
+            } else {
+                let mut right_path = parent;
+                right_path[byte] |= mask;
+                if input + 1 < length && current[input + 1].path == right_path {
+                    input += 1;
+                    (child.hash, current[input].hash)
+                } else {
+                    (child.hash, empty)
+                }
+            };
+            if (first..=input).contains(&target_index) {
+                let sibling = if current[target_index].path[byte] & mask == 0 {
+                    right
+                } else {
+                    left
+                };
+                *output = sibling.into();
+                if sibling != empty {
+                    present[level / 8] |= 1 << (level % 8);
+                }
+                target_index = out;
+            }
+            current[out] = Node {
                 path: parent,
-                hash: Hash::new_from_chunks(&[&[1], left.as_ref(), right.as_ref()]),
+                hash: node(left.as_ref(), right.as_ref()),
                 source: 0,
             };
             out += 1;
+            input += 1;
         }
-        next[..out].sort_unstable_by_key(|node| node.path);
-        target[byte] &= !mask;
-        std::mem::swap(&mut current, &mut next);
         length = out;
     }
     if length != 1 {
@@ -807,8 +807,14 @@ mod tests {
                     selected, original,
                     "the last write is the actual canonical record"
                 );
-                let budget = AllocationBudget::new(1 << 20);
-                let (present, siblings, root) = original_path(&witness, &key, &budget).unwrap();
+                let ceiling = Layout::array::<Node>(witness.writes.len()).unwrap().size();
+                let budget = AllocationBudget::new(ceiling);
+                let limits = |bytes| norito::DecodeLimits::new(0, usize::MAX, 0, bytes, 0);
+                let (result, usage) = ncore::with_decode_limits_measured(limits(ceiling), || {
+                    original_path(&witness, &key, &budget)
+                });
+                let (present, siblings, root) = result.unwrap();
+                assert_eq!(usage.total_allocated_bytes(), ceiling);
                 assert_eq!(present, canonical.present);
                 let compressed = siblings
                     .iter()
@@ -830,7 +836,6 @@ mod tests {
                     0,
                     "only real temporary charged scratch was allocated"
                 );
-                let ceiling = original_scratch_layout(&witness).size();
                 let insufficient = AllocationBudget::new(ceiling - 1);
                 assert!(matches!(
                     original_path(&witness, &key, &insufficient),
@@ -839,12 +844,15 @@ mod tests {
                     )))
                 ));
                 assert_eq!(insufficient.reserved_bytes(), 0);
+                let (result, _) = ncore::with_decode_limits_measured(limits(ceiling - 1), || {
+                    original_path(&witness, &key, &budget)
+                });
+                assert!(matches!(result, Err(Error::Codec(error))
+                    if matches!(error.decode_resource_error(),
+                        Some(ncore::DecodeResourceError::TotalAllocationExceeded { .. }))));
+                assert_eq!(budget.reserved_bytes(), 0);
             }
         }
-    }
-
-    fn original_scratch_layout(witness: &ExecWitness) -> Layout {
-        Layout::array::<Node>(witness.writes.len().checked_mul(2).unwrap()).unwrap()
     }
 
     fn scan_fixed_frame(frame: &[u8]) -> Result<AmxRecordV1, norito::Error> {

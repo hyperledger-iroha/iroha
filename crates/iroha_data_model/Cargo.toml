@@ -115,6 +115,10 @@ harness = false
 name = "chain_wire"
 harness = false
 
+[[bench]]
+name = "amx_write_proof"
+harness = false
+
 [[bin]]
 name = "axt_fixtures"
 path = "src/bin/axt_fixtures.rs"
