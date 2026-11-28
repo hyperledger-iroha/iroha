@@ -1,4 +1,57 @@
 Ed25519 performance measurements on Apple M3 Max
+
+Singleton rejection and executable size
+
+Baseline 810dad86d87fa35699965a1978741266b60df034
+Candidate b5cbe09b00f12e160aacc54b6028ea055343c4c6
+Merged as 1c839a56f11a2e9c9120a23e342069473809f5dd.
+
+Both revisions used the same checkout, rustc 1.99.1, aarch64-apple-darwin,
+cargo build --release --locked -p iroha_crypto and the default node-crypto features.
+Four runs per revision in ABBA/BAAB order gave 28 per-thread CPU samples for
+each metric on an active host. Each signing or single verification sample used
+512 distinct 32-byte messages. Each batch used 256 tuples and fresh scratch.
+For the wrong-message workload, 255 tuples were already verified. The remaining
+tuple contained a correctly encoded signature over another message. Each sample
+timed 512 such batches. Key generation, fixture signing and priming were untimed.
+
+Median time in microseconds                            Before          After
+One wrong message in a batch                           110.75          37.22
+One valid uncached tuple in a batch                     34.57          35.33
+All 256 tuples cached                                    2.22           2.24
+Two valid uncached tuples                              117.93         120.56
+All 256 tuples uncached                              11063.35       10845.61
+Sign                                                    11.58          12.30
+Fresh signature, warm parsed key                        32.01          33.95
+Strict key validation                                   28.57          29.23
+Borrowed key admission and verification                 61.48          64.62
+
+Same-thread control, median microseconds               Before          After
+Sign                                                    12.61          12.86
+Fresh signature, warm parsed key                        34.81          33.26
+
+The control linked each library revision into a separate dynamic library. One
+thread alternated calls on identical fresh inputs, reversing order each epoch.
+Two warm-up epochs were discarded before collecting 64 paired 512-message
+samples. The historical signing and fresh verification baselines were 32.58 µs
+and 62.77 µs respectively, recorded below.
+
+Stripped executable bytes                              Before          After
+Compile-time Ed25519 selection                      1,578,576      1,359,168
+Runtime algorithm selection                         1,578,576      1,578,624
+
+Both clients called KeyPair::try_from_seed, Signature::try_new and Signature::verify.
+The fixed client passed Algorithm::Ed25519 directly. The runtime control passed
+black_box(Algorithm::Ed25519). Both signing clients completed a sign/verify check.
+Both used rustc --edition=2024 -Copt-level=3 -Cstrip=symbols against the release
+library, with identical output basenames across revisions. These sizes measure
+the linked clients.
+
+Run the wrong-message workload from the repository root with
+cargo bench --locked -p iroha_crypto --bench ed25519_hotpaths -- ed25519/batch_256/fresh_scratch_one_wrong_message
+
+Initial signing, verification and cache measurements
+
 Baseline e9f507b7aab6a42844cde41fc1ca2f00ca04e332
 Candidate b8ece9d3eb7aa5b5ddd59d22d365c5c167739baa. Both builds used rustc 1.99.1, cargo build --release --locked -p iroha_crypto, and the default node-crypto feature set.
 Times are medians across 42 per-thread CPU samples per build across three alternating ABBA/BAAB/ABBA blocks. This is a component benchmark on an active host.
