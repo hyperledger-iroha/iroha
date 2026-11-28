@@ -137,21 +137,16 @@ const DA_PIN_INTENT_MERKLE_COMMITMENT_DOMAIN_V1: &[u8] =
 #[must_use]
 pub fn pin_intent_leaf_hash(intent: &DaPinIntent) -> Hash {
     let encoded = encode_canonical(intent).expect("DaPinIntent Norito encoding must succeed");
-    let mut preimage =
-        Vec::with_capacity(DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1.len() + encoded.len());
-    preimage.extend_from_slice(DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1);
-    preimage.extend_from_slice(&encoded);
-    Hash::new(preimage)
+    Hash::new_from_chunks(&[DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1, &encoded])
 }
 /// Hash two child nodes into a domain-separated pin-intent Merkle node.
 #[must_use]
 pub fn pin_intent_internal_hash(left: &Hash, right: &Hash) -> Hash {
-    let mut preimage =
-        Vec::with_capacity(DA_PIN_INTENT_MERKLE_INTERNAL_DOMAIN_V1.len() + Hash::LENGTH * 2);
-    preimage.extend_from_slice(DA_PIN_INTENT_MERKLE_INTERNAL_DOMAIN_V1);
-    preimage.extend_from_slice(left.as_ref());
-    preimage.extend_from_slice(right.as_ref());
-    Hash::new(preimage)
+    Hash::new_from_chunks(&[
+        DA_PIN_INTENT_MERKLE_INTERNAL_DOMAIN_V1,
+        left.as_ref(),
+        right.as_ref(),
+    ])
 }
 /// Reconstruct the header commitment for a DA pin-intent Merkle tree.
 #[must_use]
@@ -160,17 +155,12 @@ pub fn pin_intent_merkle_commitment(
     leaf_count: u32,
     root: &Hash,
 ) -> HashOf<DaPinIntentBundle> {
-    let mut preimage = Vec::with_capacity(
-        DA_PIN_INTENT_MERKLE_COMMITMENT_DOMAIN_V1.len()
-            + core::mem::size_of::<u16>()
-            + core::mem::size_of::<u32>()
-            + Hash::LENGTH,
-    );
-    preimage.extend_from_slice(DA_PIN_INTENT_MERKLE_COMMITMENT_DOMAIN_V1);
-    preimage.extend_from_slice(&version.to_le_bytes());
-    preimage.extend_from_slice(&leaf_count.to_le_bytes());
-    preimage.extend_from_slice(root.as_ref());
-    HashOf::from_untyped_unchecked(Hash::new(preimage))
+    HashOf::from_untyped_unchecked(Hash::new_from_chunks(&[
+        DA_PIN_INTENT_MERKLE_COMMITMENT_DOMAIN_V1,
+        &version.to_le_bytes(),
+        &leaf_count.to_le_bytes(),
+        root.as_ref(),
+    ]))
 }
 #[cfg(test)]
 mod tests {
@@ -351,7 +341,11 @@ mod tests {
         );
         let encoded = encode_canonical(&intent).expect("encode pin intent");
         let leaf = pin_intent_leaf_hash(&intent);
-        assert_ne!(leaf, Hash::new(encoded));
+        assert_eq!(
+            leaf,
+            Hash::new([DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1, &encoded].concat())
+        );
+        assert_ne!(leaf, Hash::new(&encoded));
         for flags in [0, norito::core::header_flags::COMPACT_LEN] {
             let _layout = norito::core::DecodeFlagsGuard::enter(flags);
             assert_eq!(leaf, pin_intent_leaf_hash(&intent));
@@ -361,12 +355,28 @@ mod tests {
         let mut untagged = Vec::with_capacity(Hash::LENGTH * 2);
         untagged.extend_from_slice(left.as_ref());
         untagged.extend_from_slice(right.as_ref());
+        assert_eq!(
+            pin_intent_internal_hash(&left, &right),
+            Hash::new([DA_PIN_INTENT_MERKLE_INTERNAL_DOMAIN_V1, &untagged].concat())
+        );
         assert_ne!(pin_intent_internal_hash(&left, &right), Hash::new(untagged));
     }
     #[test]
     fn pin_intent_merkle_commitment_binds_version_leaf_count_and_root() {
         let root = Hash::new(b"root");
         let baseline = pin_intent_merkle_commitment(DaPinIntentBundle::VERSION_V1, 3, &root);
+        assert_eq!(
+            baseline,
+            HashOf::from_untyped_unchecked(Hash::new(
+                [
+                    DA_PIN_INTENT_MERKLE_COMMITMENT_DOMAIN_V1,
+                    &DaPinIntentBundle::VERSION_V1.to_le_bytes(),
+                    &3_u32.to_le_bytes(),
+                    root.as_ref()
+                ]
+                .concat()
+            ))
+        );
         assert_ne!(
             baseline,
             pin_intent_merkle_commitment(DaPinIntentBundle::VERSION_V1 + 1, 3, &root)

@@ -369,20 +369,16 @@ const DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1: &[u8] =
 pub fn commitment_leaf_hash(record: &DaCommitmentRecord) -> Hash {
     // Encoding a commitment must be infallible; treat failures as unreachable.
     let bytes = encode_canonical(record).expect("DA commitment must encode");
-    let mut preimage = Vec::with_capacity(DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1.len() + bytes.len());
-    preimage.extend_from_slice(DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1);
-    preimage.extend_from_slice(&bytes);
-    Hash::new(preimage)
+    Hash::new_from_chunks(&[DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1, &bytes])
 }
 /// Hash two child nodes into a domain-separated DA commitment Merkle node.
 #[must_use]
 pub fn commitment_internal_hash(left: &Hash, right: &Hash) -> Hash {
-    let mut preimage =
-        Vec::with_capacity(DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1.len() + Hash::LENGTH * 2);
-    preimage.extend_from_slice(DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1);
-    preimage.extend_from_slice(left.as_ref());
-    preimage.extend_from_slice(right.as_ref());
-    Hash::new(preimage)
+    Hash::new_from_chunks(&[
+        DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1,
+        left.as_ref(),
+        right.as_ref(),
+    ])
 }
 /// Reconstruct the header commitment for a DA commitment Merkle tree.
 #[must_use]
@@ -391,17 +387,12 @@ pub fn commitment_merkle_commitment(
     leaf_count: u32,
     root: &Hash,
 ) -> HashOf<DaCommitmentBundle> {
-    let mut preimage = Vec::with_capacity(
-        DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1.len()
-            + core::mem::size_of::<u16>()
-            + core::mem::size_of::<u32>()
-            + Hash::LENGTH,
-    );
-    preimage.extend_from_slice(DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1);
-    preimage.extend_from_slice(&version.to_le_bytes());
-    preimage.extend_from_slice(&leaf_count.to_le_bytes());
-    preimage.extend_from_slice(root.as_ref());
-    HashOf::from_untyped_unchecked(Hash::new(preimage))
+    HashOf::from_untyped_unchecked(Hash::new_from_chunks(&[
+        DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1,
+        &version.to_le_bytes(),
+        &leaf_count.to_le_bytes(),
+        root.as_ref(),
+    ]))
 }
 #[cfg(test)]
 mod tests {
@@ -608,18 +599,38 @@ mod tests {
     fn merkle_leaf_and_internal_nodes_use_disjoint_hash_domains() {
         let record = sample_record();
         let encoded = encode_canonical(&record).expect("encode commitment");
+        assert_eq!(
+            commitment_leaf_hash(&record),
+            Hash::new([DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1, &encoded].concat())
+        );
         assert_ne!(commitment_leaf_hash(&record), Hash::new(&encoded));
         let left = Hash::new(b"left");
         let right = Hash::new(b"right");
         let mut untagged = Vec::with_capacity(Hash::LENGTH * 2);
         untagged.extend_from_slice(left.as_ref());
         untagged.extend_from_slice(right.as_ref());
+        assert_eq!(
+            commitment_internal_hash(&left, &right),
+            Hash::new([DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1, &untagged].concat())
+        );
         assert_ne!(commitment_internal_hash(&left, &right), Hash::new(untagged));
     }
     #[test]
     fn merkle_commitment_binds_version_leaf_count_and_root() {
         let root = Hash::new(b"root");
         let baseline = commitment_merkle_commitment(DaCommitmentBundle::VERSION_V1, 3, &root);
+        assert_eq!(
+            baseline,
+            HashOf::from_untyped_unchecked(Hash::new(
+                [
+                    DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1,
+                    &DaCommitmentBundle::VERSION_V1.to_le_bytes(),
+                    &3_u32.to_le_bytes(),
+                    root.as_ref()
+                ]
+                .concat()
+            ))
+        );
         assert_ne!(
             baseline,
             commitment_merkle_commitment(DaCommitmentBundle::VERSION_V1 + 1, 3, &root)

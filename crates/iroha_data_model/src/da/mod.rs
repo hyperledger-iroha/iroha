@@ -17,6 +17,7 @@ pub mod confidential_compute;
 pub mod ingest;
 /// Canonical manifest structure emitted after chunking/replication.
 pub mod manifest;
+mod merkle;
 /// Intent records used to populate the `SoraFS` registry from DA ingest artefacts.
 pub mod pin_intent;
 /// Common DA type aliases and shared structs (blob identifiers, policies, etc.).
