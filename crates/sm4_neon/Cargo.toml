@@ -11,7 +11,8 @@ readme = "README.md"
 default = []
 force-neon = []
 
-[dependencies]
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+zeroize.workspace = true
 
 [dev-dependencies]
 

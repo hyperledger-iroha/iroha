@@ -51,7 +51,9 @@ identifier uses its exact bytes and bit length.
 
 The ARM SM3 helper borrows full message blocks, uses a rolling schedule and
 reuses one 64-byte padding block. Portable SM4-GCM uses RustCrypto CTR and
-GHASH with a detached tag. It authenticates borrowed ciphertext before
+GHASH with a detached tag. On AArch64 with SM4 NEON enabled, complete
+64-byte groups use four parallel counters, and the portable counter
+handles the final 0–63 bytes. Decryption authenticates borrowed ciphertext before
 allocating plaintext. SM4-CCM builds its two initial blocks once per message
 and shares one implementation across the seven nonce and seven tag sizes.
 The SM4 regression suite checks exact ciphertext and tags against

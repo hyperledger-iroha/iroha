@@ -72,9 +72,12 @@ mod neon {
 
         // The last lane depends on the newly computed first lane. P1 is linear
         // over XOR, so we can add its missing P1(ROL15(W[j])) contribution now.
-        let first = vgetq_lane_u32::<0>(next);
-        let correction = first.rotate_left(15) ^ first.rotate_left(30) ^ first.rotate_left(6);
-        veorq_u32(next, vsetq_lane_u32::<3>(correction, zero))
+        // Place W[j] in the last lane with zeros in the other lanes.
+        let first = vextq_u32::<1>(zero, next);
+        let rot6 = vsriq_n_u32::<26>(vshlq_n_u32::<6>(first), first);
+        let rot15 = vsriq_n_u32::<17>(vshlq_n_u32::<15>(first), first);
+        let rot30 = vsriq_n_u32::<2>(vshlq_n_u32::<30>(first), first);
+        veorq_u32(next, veorq_u32(rot6, veorq_u32(rot15, rot30)))
     }
 
     #[inline]
@@ -89,17 +92,13 @@ mod neon {
             vreinterpretq_u32_u8(native)
         });
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        const ROTATED_T: [u32; 64] = {
-            let mut constants = [0; 64];
-            let mut j = 0;
-            while j < 64 {
-                let t: u32 = if j < 16 { 0x79CC_4519 } else { 0x7A87_9D8A };
-                constants[j] = t.rotate_left(j as u32);
-                j += 1;
+        // Within a four-round group the round constants differ by a one-bit
+        // rotation. Advance the base by four bits for the next group.
+        let mut group_constant = 0x79CC_4519u32;
+        for group in 0..16 {
+            if group == 4 {
+                group_constant = 0x7A87_9D8Au32.rotate_left(16);
             }
-            constants
-        };
-        for (group, constants) in ROTATED_T.as_chunks::<4>().0.iter().enumerate() {
             let [words, primes] = [w0, veorq_u32(w0, w4)].map(|v| {
                 [
                     vgetq_lane_u32::<0>(v),
@@ -125,7 +124,7 @@ mod neon {
                 let a12 = a.rotate_left(12);
                 let ss1 = a12
                     .wrapping_add(e)
-                    .wrapping_add(constants[lane])
+                    .wrapping_add(group_constant.rotate_left(lane as u32))
                     .rotate_left(7);
                 let tt1 = d
                     .wrapping_add(primes[lane])
@@ -144,9 +143,43 @@ mod neon {
                 f = e;
                 e = tt2 ^ tt2.rotate_left(9) ^ tt2.rotate_left(17);
             }
+            group_constant = group_constant.rotate_left(4);
         }
         for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *slot ^= value;
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn four_word_expansion_matches_scalar_on_every_basis_vector() {
+            if !is_supported() {
+                return;
+            }
+            // The recurrence is linear over XOR. These 512 windows span all
+            // possible inputs, including the just-computed W[16] in W[19].
+            for bit in 0..512 {
+                let mut words = [0u32; 20];
+                words[bit / 32] = 1 << (bit % 32);
+                for j in 16..20 {
+                    let x = words[j - 16] ^ words[j - 9] ^ words[j - 3].rotate_left(15);
+                    words[j] = x
+                        ^ x.rotate_left(15)
+                        ^ x.rotate_left(23)
+                        ^ words[j - 13].rotate_left(7)
+                        ^ words[j - 6];
+                }
+                let mut expanded = [0u32; 4];
+                // SAFETY: NEON is available. All four input loads and the
+                // four-word output store fit in their respective arrays.
+                unsafe {
+                    let [a, b, c, d] = core::array::from_fn(|i| vld1q_u32(words[4 * i..].as_ptr()));
+                    vst1q_u32(expanded.as_mut_ptr(), expand(a, b, c, d));
+                }
+                assert_eq!(expanded, words[16..20], "input bit {bit}");
+            }
         }
     }
 }

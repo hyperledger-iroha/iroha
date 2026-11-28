@@ -694,28 +694,28 @@ impl Sm2Signature {
     /// Returns [`ParseError`] if the internally bounded SM2 integer lengths ever
     /// exceed DER short-form length encoding.
     pub fn try_as_der(&self) -> Result<Vec<u8>, ParseError> {
-        fn encode_integer(component: &[u8; 32]) -> Vec<u8> {
-            let mut bytes = component.to_vec();
-            while bytes.len() > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
-                bytes.remove(0);
-            }
-            if bytes[0] & 0x80 != 0 {
-                bytes.insert(0, 0);
-            }
-            bytes
-        }
-        let r = encode_integer(&self.r);
-        let s = encode_integer(&self.s);
-        let len = 2 + r.len() + 2 + s.len();
+        // DER INTEGER uses the shortest signed big-endian representation.
+        // Borrow the magnitude and emit a sign byte only for a set high bit.
+        let integers = [&self.r, &self.s].map(|component| {
+            let start = component.iter().position(|&b| b != 0).unwrap_or(31);
+            let magnitude = &component[start..];
+            (magnitude, magnitude[0] & 0x80 != 0)
+        });
+        let len = integers
+            .iter()
+            .map(|(value, pad)| 2 + value.len() + usize::from(*pad))
+            .sum();
         let mut der = Vec::with_capacity(2 + len);
         der.push(0x30);
         push_der_short_len(&mut der, len, "sequence")?;
-        der.push(0x02);
-        push_der_short_len(&mut der, r.len(), "r")?;
-        der.extend_from_slice(&r);
-        der.push(0x02);
-        push_der_short_len(&mut der, s.len(), "s")?;
-        der.extend_from_slice(&s);
+        for (value, pad) in integers {
+            der.push(0x02);
+            push_der_short_len(&mut der, value.len() + usize::from(pad), "integer")?;
+            if pad {
+                der.push(0);
+            }
+            der.extend_from_slice(value);
+        }
         Ok(der)
     }
     /// Export the signature as a DER-encoded `SEQUENCE` of two INTEGERs.
@@ -1075,6 +1075,17 @@ mod sm_accel {
         #[cfg(not(all(feature = "sm-neon", target_arch = "aarch64")))]
         Unsupported,
     }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn xor_gcm_groups(
+        key: &[u8; 16],
+        nonce: &[u8; 12],
+        groups: &mut [[u8; 64]],
+    ) -> Option<u32> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::xor_gcm_groups(key, nonce, groups)
+    }
     pub fn neon_enabled() -> bool {
         #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
         {
@@ -1221,7 +1232,11 @@ mod sm_accel {
                 super::neon::encrypt_block(&key, &block).is_none(),
                 "runtime disable must bypass NEON acceleration"
             );
+            let mut groups = [[0x5a; 64]; 1];
+            assert_eq!(super::xor_gcm_groups(&key, &[0; 12], &mut groups), None);
+            assert_eq!(groups, [[0x5a; 64]]);
             drop(guard);
+            assert_eq!(super::xor_gcm_groups(&key, &[0; 12], &mut groups), Some(5));
             let resumed = super::neon::encrypt_block(&key, &block)
                 .expect("acceleration should resume after guard drop");
             assert_eq!(
@@ -3112,6 +3127,37 @@ mod tests {
             Some(checked.len() - 2)
         );
     }
+    #[test]
+    fn sm2_signature_der_uses_minimal_integers_at_every_byte_position() {
+        let zero = Sm2Signature {
+            r: [0; 32],
+            s: [0; 32],
+        };
+        assert_eq!(zero.as_der(), [0x30, 6, 2, 1, 0, 2, 1, 0]);
+        for start in 0..32 {
+            for head in [1, 0x7f, 0x80, 0xfe] {
+                let mut component = [0; 32];
+                component[start] = head;
+                let signature = Sm2Signature {
+                    r: component,
+                    s: component,
+                };
+                let der = signature.try_as_der().unwrap();
+                let pad = usize::from(head >= 0x80);
+                let integer_len = 32 - start + pad;
+                assert_eq!(usize::from(der[1]), 4 + 2 * integer_len);
+                for integer in der[2..].chunks_exact(2 + integer_len) {
+                    assert_eq!(&integer[..2], &[2, integer_len as u8]);
+                    if pad != 0 {
+                        assert_eq!(integer[2], 0);
+                    }
+                    assert_eq!(&integer[2 + pad..], &component[start..]);
+                }
+                assert_eq!(Sm2Signature::from_der(&der).unwrap(), signature);
+            }
+        }
+    }
+
     #[test]
     fn sm2_signature_der_handles_high_bit_components() {
         let mut rng = SysRng;

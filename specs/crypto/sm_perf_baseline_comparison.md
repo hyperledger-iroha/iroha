@@ -80,6 +80,43 @@ verification still hashes its own key coordinates. The paired median ratio
 for parsing plus verifying a valid signature was 1.003×, within measurement
 noise.
 
+### SM4-GCM bulk counters, SM3 constants and SM2 DER on Apple M3 Max
+
+These measurements compare against `41f0cf212d` on macOS arm64 with rustc
+1.99.1 at `opt-level=3`. GCM and DER use median thread CPU times from 19
+alternating before/after samples. GCM measures the Rust encryption and
+authenticated decryption functions with a 12-byte nonce and 16-byte AAD.
+Each nonempty message made one heap allocation for the returned payload.
+
+| SM4-GCM operation | Before | After |
+| --- | ---: | ---: |
+| Encrypt 64 bytes | 1.53 µs | 1.10 µs |
+| Encrypt 1 KiB | 13.54 µs | 3.20 µs |
+| Decrypt 1 KiB | 13.57 µs | 3.20 µs |
+| Encrypt 64 KiB | 820.63 µs | 149.23 µs |
+| Decrypt 64 KiB | 843.10 µs | 149.47 µs |
+
+Each NEON lane processes a separate 32-bit counter. Interleaving two independent
+groups of four lets the processor overlap their round dependencies. The helper
+uses a zeroizing 128-byte round-key schedule per bulk call. Its ARM64 Mach-O
+machine-code section grew from 1,124 to 2,704 bytes. Raw single-block
+encryption took 229 ns in both versions. The public Criterion cases include
+`sm4_gcm_encrypt` and `sm4_gcm_decrypt`. The four-lane word layout follows the
+parallel SM4 construction described in [Guo, §2](https://eprint.iacr.org/2022/1154).
+
+The SM3 helper replaced a 256-byte table with rotations of the two standard
+round constants. Its standalone ARM64 object footprint including alignment
+fell from 1,752 to 1,536 bytes. In 41 alternating pairs, the median time for
+a 32-byte input fell from 166.6 to 160.2 ns. The paired ratios for 1 KiB and
+1 MiB were within 0.2% of parity.
+
+SM2 DER export now writes both scalar magnitudes into one exactly sized
+allocation. For two full-width integers requiring sign padding, the 72-byte
+result took 33 ns and one 72-byte allocation, down from 128 ns and five
+allocations totaling 264 bytes. For two full-width integers needing no sign
+padding, the 70-byte result went from 68 to 33 ns and from three allocations
+to one. The public Criterion case is `sm2_signature_der`.
+
 ### SM Performance Snapshot (Apple Silicon)
 
 Benchmarks compare scalar, runtime auto-detection, and forced NEON runs (medians, µs).

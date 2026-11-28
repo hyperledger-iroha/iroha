@@ -248,6 +248,19 @@ fn observe_allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
 
 #[cfg(feature = "sm")]
 #[test]
+fn sm2_der_export_allocates_only_the_encoded_signature() {
+    let _serial = SERIAL.lock().unwrap();
+    for (r, s) in [([0x81; 32], [0x82; 32]), ([0; 32], [1; 32])] {
+        let signature = iroha_crypto::Sm2Signature { r, s };
+        let (der, calls) = observe_allocations(|| signature.try_as_der().unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(der.capacity(), der.len());
+        drop(der);
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
 fn sm3_hash_uses_no_heap_for_message_blocks_or_padding() {
     use sm3::{Digest, Sm3};
 

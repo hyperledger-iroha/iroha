@@ -22,6 +22,10 @@ Overview
   three `TBX` lookups select from the four quarters of the published S-box.
   The tables load directly from its 256 read-only bytes. The scalar key
   schedule uses the same S-box.
+- For GCM, each NEON lane encrypts a different counter. Two sets of four
+  counters can run independent round chains. One 128-byte round-key schedule
+  serves the full groups and is zeroized when the call returns. The caller
+  resumes the portable counter at the returned block offset for the tail.
 - A scalar parity test runs when the crate is compiled for `aarch64` to ensure
   deterministic behaviour against the crate's own portable GM/T 0002‑2012
   reference rounds.

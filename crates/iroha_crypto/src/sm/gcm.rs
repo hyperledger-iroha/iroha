@@ -57,6 +57,30 @@ fn tag(mut hash: GHash, mut mask: Block, aad: &[u8], ciphertext: &[u8]) -> [u8; 
     mask.into()
 }
 
+fn apply_keystream(
+    counter: CtrCore<Sm4, Ctr32BE>,
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    buffer: &mut [u8],
+) {
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    {
+        use sm4::cipher::StreamCipherSeekCore;
+        let (groups, tail) = buffer.as_chunks_mut::<64>();
+        if !groups.is_empty()
+            && let Some(tail_offset) = super::sm_accel::xor_gcm_groups(key, nonce, groups)
+        {
+            // CtrCore starts at J0. The tag mask consumes its first block.
+            let mut counter = counter;
+            counter.set_block_pos(tail_offset);
+            counter.apply_keystream_partial(tail.into());
+            return;
+        }
+    }
+    let _ = (key, nonce);
+    counter.apply_keystream_partial(buffer.into());
+}
+
 pub(super) fn encrypt(
     key: &[u8; 16],
     nonce: &[u8; 12],
@@ -65,7 +89,7 @@ pub(super) fn encrypt(
 ) -> (Vec<u8>, [u8; 16]) {
     let (hash, mask, counter) = initialize(key, nonce);
     let mut ciphertext = plaintext.to_vec();
-    counter.apply_keystream_partial(ciphertext.as_mut_slice().into());
+    apply_keystream(counter, key, nonce, &mut ciphertext);
     let tag = tag(hash, mask, aad, &ciphertext);
     (ciphertext, tag)
 }
@@ -82,13 +106,36 @@ pub(super) fn decrypt(
         return Err(Error::Other("SM4-GCM decryption failed".into()));
     }
     let mut plaintext = ciphertext.to_vec();
-    counter.apply_keystream_partial(plaintext.as_mut_slice().into());
+    apply_keystream(counter, key, nonce, &mut plaintext);
     Ok(plaintext)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_counters_and_every_tail_match_the_portable_cipher() {
+        let key = core::array::from_fn(|i| (i * 13 + 7) as u8);
+        let nonce = core::array::from_fn(|i| (i * 17 + 3) as u8);
+        let input: Vec<_> = (0..(65 * 64 + 63)).map(|i| (i * 23) as u8).collect();
+        let mut expected = input.clone();
+        let (_, _, counter) = initialize(&key, &nonce);
+        counter.apply_keystream_partial(expected.as_mut_slice().into());
+        for groups in [0, 1, 2, 65] {
+            for tail in 0..64 {
+                let len = 64 * groups + tail;
+                let mut actual = input[..len].to_vec();
+                let (_, _, counter) = initialize(&key, &nonce);
+                apply_keystream(counter, &key, &nonce, &mut actual);
+                assert_eq!(
+                    actual,
+                    &expected[..len],
+                    "{groups} groups, {tail} tail bytes"
+                );
+            }
+        }
+    }
 
     #[test]
     fn last_counter_and_bit_length_boundaries() {

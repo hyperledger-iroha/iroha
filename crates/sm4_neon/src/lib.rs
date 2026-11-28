@@ -61,6 +61,9 @@ const SM4_SBOX: [u8; 256] = [
 ];
 #[cfg(target_arch = "aarch64")]
 mod neon {
+    mod gcm;
+    pub use gcm::xor_gcm_groups;
+
     use super::{CK, SM4_SBOX};
     use core::arch::aarch64::*;
     #[inline]
@@ -116,6 +119,7 @@ mod neon {
         }
         out
     }
+    #[inline]
     #[target_feature(enable = "neon")]
     fn round_transform(value: uint32x4_t, tables: &[uint8x16x4_t; 4]) -> uint32x4_t {
         let b = vreinterpretq_u32_u8(sub_bytes(vreinterpretq_u8_u32(value), tables));
@@ -206,7 +210,12 @@ mod neon {
     }
 }
 #[cfg(target_arch = "aarch64")]
-pub use neon::{decrypt_block, encrypt_block, is_supported};
+pub use neon::{decrypt_block, encrypt_block, is_supported, xor_gcm_groups};
+#[cfg(not(target_arch = "aarch64"))]
+/// Return `None` when ARM NEON is unavailable.
+pub fn xor_gcm_groups(_: &[u8; 16], _: &[u8; 12], _: &mut [[u8; 64]]) -> Option<u32> {
+    None
+}
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 pub fn is_supported() -> bool {
@@ -251,6 +260,34 @@ mod tests {
                 "SM4 scalar decrypt mismatch for seed {seed:#04x}"
             );
         }
+    }
+    #[test]
+    fn gcm_groups_match_scalar_through_counter_byte_carry() {
+        if !is_supported() {
+            return;
+        }
+        let (key, seed) = render_case(0xc7);
+        let nonce: [u8; 12] = seed[..12].try_into().unwrap();
+        let mut groups: [[u8; 64]; 66] = core::array::from_fn(|i| {
+            core::array::from_fn(|j| (i as u8).wrapping_mul(37).wrapping_add(j as u8))
+        });
+        let mut expected = groups;
+        for (index, block) in expected
+            .as_flattened_mut()
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let mut counter = [0; 16];
+            counter[..12].copy_from_slice(&nonce);
+            counter[12..].copy_from_slice(&(2 + index as u32).to_be_bytes());
+            for (byte, mask) in block.iter_mut().zip(sm4_scalar_encrypt(&key, &counter)) {
+                *byte ^= mask;
+            }
+        }
+        assert_eq!(super::xor_gcm_groups(&key, &nonce, &mut groups), Some(265));
+        assert_eq!(groups, expected);
     }
     #[test]
     fn standard_single_block_vector() {

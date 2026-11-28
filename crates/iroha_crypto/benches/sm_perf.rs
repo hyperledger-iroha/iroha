@@ -62,6 +62,10 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
     });
     verify_group.finish();
 
+    c.bench_function("sm2_signature_der", |b| {
+        b.iter(|| black_box(&sm2_signature).try_as_der().unwrap());
+    });
+
     let mut identity_group = c.benchmark_group("sm2_identity");
     let sec1 = sm2_public.to_sec1_bytes(false);
     for (label, distid) in [

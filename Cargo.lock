@@ -9830,6 +9830,9 @@ dependencies = [
 [[package]]
 name = "sm4-neon"
 version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "smallvec"
