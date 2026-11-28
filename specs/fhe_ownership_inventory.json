@@ -12397,7 +12397,8 @@
     {"path": "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs", "purpose": "PQ-MASP labeled key derivation."},
     {
      "path": "crates/iroha_crypto/Cargo.toml",
-     "purpose": "Declaration of the hkdf dependency, shared by the RAM-LFE backend and the preserved users."
+     "purpose": "Declaration of the hkdf dependency, shared by the RAM-LFE backend and the preserved users.",
+     "evidence": "hkdf = { version"
     },
     {"path": "crates/iroha_crypto/src/confidential.rs", "purpose": "Confidential key hierarchy and note or memo key derivation."},
     {"path": "crates/iroha_crypto/src/confidential_memo.rs", "purpose": "Confidential key hierarchy and note or memo key derivation."},
