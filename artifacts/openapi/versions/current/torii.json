@@ -46335,12 +46335,17 @@
           "recent_messages": {
             "const": 50,
             "type": "integer"
+          },
+          "rotations_page": {
+            "const": 16,
+            "type": "integer"
           }
         },
         "required": [
           "recent_messages",
           "outbound_page",
-          "controls_page"
+          "controls_page",
+          "rotations_page"
         ],
         "type": "object"
       },
