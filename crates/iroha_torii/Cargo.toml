@@ -223,6 +223,11 @@ harness = false
 required-features = ["app_api", "bench"]
 
 [[bench]]
+name = "signed_query_paging"
+harness = false
+required-features = ["node-api", "bench", "test-fixtures"]
+
+[[bench]]
 name = "collection_metadata"
 harness = false
 required-features = ["app_api", "bench"]
