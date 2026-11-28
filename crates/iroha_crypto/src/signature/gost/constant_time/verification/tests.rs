@@ -232,7 +232,10 @@ fn compare_scalar<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &g
         &[0x5a; 64],
         &[0xc3; 65],
     ] {
-        let actual = super::super::uint_to_biguint(&message_scalar(curve, message));
+        let actual = super::super::uint_to_biguint(&message_scalar(
+            curve.subgroup_order().as_ref(),
+            message,
+        ));
         assert_eq!(
             actual,
             gost::hash_to_scalar(params, message),
@@ -267,13 +270,15 @@ fn compare_scalar<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &g
         (BigUint::one() << Uint::<LIMBS>::BITS) - BigUint::one(),
     ] {
         let fixed = super::super::biguint_to_uint(&value).unwrap();
-        let actual = reduce_digest(curve, &fixed);
+        let actual = reduce_digest(curve.subgroup_order().as_ref(), &fixed);
         let mut expected = &value % &params.q;
         if expected.is_zero() {
             expected = BigUint::one();
         }
         assert_eq!(super::super::uint_to_biguint(&actual), expected);
-        let inverse = actual.invert_odd_mod_vartime(&curve.order).unwrap();
+        let inverse = actual
+            .invert_odd_mod_vartime(&curve.subgroup_order())
+            .unwrap();
         assert_eq!(
             super::super::uint_to_biguint(&inverse),
             gost::mod_inv(&expected, &params.q).unwrap()
@@ -285,8 +290,8 @@ fn compare_scalar<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &g
 fn shared_subgroup_arithmetic_handles_zero_and_full_width_operands() {
     for algorithm in ALGORITHMS {
         let order: Odd<U512> = match curve_for_algorithm(algorithm).unwrap() {
-            CurveSelection::Bits256(curve) => curve.order.resize(),
-            CurveSelection::Bits512(curve) => curve.order,
+            CurveSelection::Bits256(curve) => curve.subgroup_order().resize(),
+            CurveSelection::Bits512(curve) => curve.subgroup_order(),
         };
         let q = super::super::uint_to_biguint(order.as_ref());
         assert!(subgroup_inverse(&U512::ZERO, &order).is_err());
@@ -461,8 +466,8 @@ fn check_infinite_sum<const LIMBS: usize>(
     let (z1, z2) = verification_scalars(curve, hash.as_ref(), &Uint::ONE, &Uint::ONE).unwrap();
     assert_ne!(z1, Uint::ZERO);
     assert_ne!(z2, Uint::ZERO);
-    assert!(z1 < *curve.scalar_modulus());
-    assert!(z2 < *curve.scalar_modulus());
+    assert!(z1 < *curve.subgroup_order().as_ref());
+    assert!(z2 < *curve.subgroup_order().as_ref());
     assert!(bool::from(mul_add(curve, &z1, &z2, &point).is_infinity()));
     let mut signature = vec![0; params.scalar_len * 2];
     signature[0] = 1;
@@ -512,7 +517,7 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
             let fixed = Uint::<LIMBS>::from_le_slice(&encoded);
             assert_eq!(super::super::uint_to_biguint(&fixed), value);
             assert_eq!(fixed < *modulus, value < params.p);
-            assert_eq!(fixed < *curve.scalar_modulus(), value < params.q);
+            assert_eq!(fixed < *curve.subgroup_order().as_ref(), value < params.q);
             assert_eq!(
                 super::super::uint_to_biguint(
                     &FieldElement::from_uint(fixed, curve.field_params()).as_uint()
@@ -521,7 +526,10 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
             );
             let expected_scalar = (&value % &params.q).max(BigUint::one());
             assert_eq!(
-                super::super::uint_to_biguint(&reduce_digest(curve, &fixed)),
+                super::super::uint_to_biguint(&reduce_digest(
+                    curve.subgroup_order().as_ref(),
+                    &fixed
+                )),
                 expected_scalar
             );
         }
