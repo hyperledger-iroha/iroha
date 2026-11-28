@@ -242,6 +242,11 @@ name = "collection_metadata"
 harness = false
 required-features = ["app_api", "bench"]
 
+[[bench]]
+name = "collection_http_pages"
+harness = false
+required-features = ["app_api", "bench", "test-fixtures"]
+
 [[test]]
 name = "taira_app_contracts"
 path = "tests/grouped/taira_app_contracts.rs"

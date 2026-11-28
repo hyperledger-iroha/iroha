@@ -302,16 +302,12 @@ impl Compiled {
             Self::Range(path, ty, comparison, literal) => path
                 .get(row)
                 .is_some_and(|actual| range_matches(*ty, actual, *comparison, literal)),
-            Self::In(path, ty, literals) => path.get(row).is_some_and(|actual| {
-                literals
-                    .iter()
-                    .any(|literal| literal_matches(&path.full, *ty, actual, literal))
-            }),
-            Self::Nin(path, ty, literals) => path.get(row).is_none_or(|actual| {
-                literals
-                    .iter()
-                    .all(|literal| !literal_matches(&path.full, *ty, actual, literal))
-            }),
+            Self::In(path, ty, literals) => path
+                .get(row)
+                .is_some_and(|actual| membership_matches(&path.full, *ty, actual, literals)),
+            Self::Nin(path, ty, literals) => path
+                .get(row)
+                .is_none_or(|actual| !membership_matches(&path.full, *ty, actual, literals)),
             Self::Exists(path) => path.get(row).is_some(),
             Self::IsNull(path) => path.get(row).is_none_or(Value::is_null),
         }
@@ -384,6 +380,30 @@ fn literal_matches(field: &str, ty: FieldType, actual: &Value, literal: &Literal
             actual == expected
         }
     }
+}
+
+/// Compare a row's numeric scalar once across the membership list. Nulls and
+/// array-valued rows retain the same element and whole-value matching rules as equality.
+fn membership_matches(field: &str, ty: FieldType, actual: &Value, literals: &[Literal]) -> bool {
+    if ty == FieldType::Number
+        && literals.len() > 1
+        && matches!(actual, Value::Number(_) | Value::String(_))
+    {
+        // Filter validation admits only numeric literals in a number field's
+        // membership list (null, mixed and duplicate lists are refused); any
+        // other literal keeps the equality rules. Parse the row's decimal at
+        // most once, and only when a numeric literal needs it.
+        let mut number = None;
+        return literals.iter().any(|literal| match literal {
+            Literal::Number(expected) => {
+                number.get_or_insert_with(|| numeric(actual)).as_ref() == Some(expected)
+            }
+            _ => literal_matches(field, ty, actual, literal),
+        });
+    }
+    literals
+        .iter()
+        .any(|literal| literal_matches(field, ty, actual, literal))
 }
 
 fn range_matches(ty: FieldType, actual: &Value, comparison: Comparison, literal: &Literal) -> bool {
@@ -3029,6 +3049,65 @@ mod tests {
             .map(|row| row["asset"].as_str().unwrap())
             .collect();
         assert_eq!(assets, ["a", "b"]);
+    }
+
+    #[test]
+    fn numeric_membership_matches_individual_equalities() {
+        let rows: Vec<Map> = norito::json::from_str(
+            r#"[{},{"quantity":null},{"quantity":"10.500"},{"quantity":10.5},
+                {"quantity":-3},{"quantity":"10.500000000000000001"},
+                {"quantity":"bad"},{"quantity":true},{"quantity":{"amount":10.5}},
+                {"quantity":[[null]]},{"quantity":[0,["10.50"]]}]"#,
+        )
+        .unwrap();
+        let path = FieldPath("quantity".to_owned());
+        // Membership lists accept only unique numeric literals for a number field.
+        for refused in [
+            vec![Value::Null],
+            vec![Value::Null, Value::from(1)],
+            vec![Value::from(1), Value::from(1)],
+            vec![Value::from(true), Value::from(false)],
+        ] {
+            let query = ListQuery::new().filter(FilterExpr::In(path.clone(), refused));
+            assert!(prepare(&ACCOUNT_ASSETS, "", &query, &LIMITS).is_err());
+        }
+        for literals in [
+            vec![Value::from("10.5")],
+            vec![Value::from("10.50"), Value::from(-3)],
+            vec![Value::from("10.50"), Value::from("10.500")],
+            vec![
+                Value::from("10.500000000000000001"),
+                Value::from(7),
+                Value::from("0"),
+            ],
+            vec![Value::from(8), Value::from("9.25")],
+        ] {
+            let equalities = FilterExpr::Or(
+                literals
+                    .iter()
+                    .map(|value| FilterExpr::Eq(path.clone(), value.clone()))
+                    .collect(),
+            );
+            for (tested, reference) in [
+                (
+                    FilterExpr::In(path.clone(), literals.clone()),
+                    equalities.clone(),
+                ),
+                (
+                    FilterExpr::Nin(path.clone(), literals),
+                    FilterExpr::Not(Box::new(equalities)),
+                ),
+            ] {
+                let select_bytes = |filter| {
+                    let query = ListQuery::new().filter(filter);
+                    let prepared = prepare(&ACCOUNT_ASSETS, "", &query, &LIMITS).unwrap();
+                    let selected: Vec<_> =
+                        rows.iter().filter(|row| prepared.matches(row)).collect();
+                    norito::json::to_vec(&selected).unwrap()
+                };
+                assert_eq!(select_bytes(tested), select_bytes(reference));
+            }
+        }
     }
 
     #[test]
