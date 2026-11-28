@@ -281,6 +281,20 @@ fn bench_compact_lengths(c: &mut Criterion) {
     });
 }
 fn bench_signed_transaction(c: &mut Criterion) {
+    let fixtures: Vec<_> = signed_rpc_transactions()
+        .iter()
+        .map(|tx| tx.encode_wire_v1().expect("encode signed RPC transaction"))
+        .collect();
+    c.bench_function("chain_wire/signed_transaction/rpc_versioned_decode", |b| {
+        b.iter(|| {
+            for wire in &fixtures {
+                black_box(
+                    SignedTransaction::decode_all_versioned(black_box(wire))
+                        .expect("decode signed RPC transaction"),
+                );
+            }
+        })
+    });
     let tx = sample_transaction(8);
     let bare = norito::codec::encode_adaptive(&tx);
     let versioned = tx.encode_versioned();
@@ -362,6 +376,19 @@ fn bench_transaction_entrypoint(c: &mut Criterion) {
     bench_layout_candidates(c, "transaction_entrypoint", &entrypoint);
 }
 fn bench_signed_block(c: &mut Criterion) {
+    let genesis =
+        include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt");
+    let archived = decode_framed_signed_block(genesis).expect("decode stored Taira genesis");
+    assert_eq!(
+        archived.encode_wire().expect("re-encode genesis"),
+        genesis.as_slice()
+    );
+    c.bench_function("chain_wire/signed_block/taira_genesis_wire_decode", |b| {
+        b.iter(|| {
+            decode_framed_signed_block(black_box(genesis.as_slice()))
+                .expect("decode stored genesis")
+        })
+    });
     let block = sample_block(4, 4);
     let bare = norito::codec::encode_adaptive(&block);
     let wire = block.encode_wire().expect("encode signed block wire");
@@ -440,6 +467,125 @@ fn main() {
     bench_transaction_entrypoint(&mut c);
     bench_signed_block(&mut c);
     bench_signed_block_mixed(&mut c);
+    bench_history_archives(&mut c);
     bench_empty_block_header(&mut c);
     c.final_summary();
+}
+
+fn signed_rpc_transactions() -> Vec<SignedTransaction> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let manifest: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../fixtures/norito_rpc/transaction_fixtures.manifest.json"
+    ))
+    .expect("transaction fixture manifest");
+    manifest["fixtures"]
+        .as_array()
+        .expect("fixture list")
+        .iter()
+        .map(|entry| {
+            let frame = STANDARD
+                .decode(entry["signed_base64"].as_str().expect("signed frame"))
+                .expect("canonical base64");
+            norito::decode_canonical(&frame).expect("canonical signed transaction")
+        })
+        .collect()
+}
+
+fn bench_archive_records<T>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    records: Vec<T>,
+    wire: impl Fn(&T) -> Vec<u8>,
+) where
+    T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>,
+{
+    let mut adaptive_frames = Vec::new();
+    let mut storage_frames = Vec::new();
+    for record in &records {
+        let archive = norito::to_bytes_auto(record).unwrap();
+        let storage = norito::to_storage_bytes(record).unwrap();
+        for frame in [&archive, &storage] {
+            let restored: T = norito::decode_from_bytes(frame).unwrap();
+            assert_eq!(wire(&restored), wire(record));
+        }
+        adaptive_frames.push(archive);
+        storage_frames.push(storage);
+    }
+    for (profile, frames) in [("individual", adaptive_frames), ("storage", storage_frames)] {
+        let bytes: usize = frames.iter().map(Vec::len).sum();
+        println!("{name} {profile} archive bytes = {bytes}");
+        // Visit even positions, then odd positions. Each iteration reads one record.
+        let mut reads = frames
+            .iter()
+            .step_by(2)
+            .chain(frames.iter().skip(1).step_by(2))
+            .cycle();
+        group.bench_function(format!("{name}_{profile}_read"), |b| {
+            b.iter(|| {
+                black_box(norito::decode_from_bytes::<T>(black_box(reads.next().unwrap())).unwrap())
+            })
+        });
+    }
+    group.bench_function(name, |b| {
+        b.iter(|| {
+            for record in &records {
+                black_box(norito::to_bytes_auto(black_box(record)).unwrap());
+            }
+        })
+    });
+    group.bench_function(format!("{name}_storage_encode"), |b| {
+        b.iter(|| {
+            for record in &records {
+                black_box(norito::to_storage_bytes(black_box(record)).unwrap());
+            }
+        })
+    });
+    if records.len() > 1 {
+        let batch = norito::to_bytes_auto(&records).unwrap();
+        let restored: Vec<T> = norito::decode_from_bytes(&batch).unwrap();
+        assert_eq!(restored.len(), records.len());
+        for (actual, original) in restored.iter().zip(&records) {
+            assert_eq!(wire(actual), wire(original));
+        }
+        println!("{name} batched archive bytes = {}", batch.len());
+        group.bench_function(format!("{name}_batch"), |b| {
+            b.iter(|| black_box(norito::to_bytes_auto(black_box(&records)).unwrap()))
+        });
+    }
+}
+
+fn bench_history_archives(c: &mut Criterion) {
+    let mut group = c.benchmark_group("chain_wire/history_archive");
+    bench_archive_records(
+        &mut group,
+        "signed_transactions",
+        signed_rpc_transactions(),
+        |tx| tx.encode_versioned(),
+    );
+    let history = [
+        include_bytes!("../../../fixtures/core/first_release_history/block-1.wire").as_slice(),
+        include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").as_slice(),
+        include_bytes!("../../../fixtures/core/first_release_history/block-3.wire").as_slice(),
+    ];
+    let genesis = [include_bytes!(
+        "../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt"
+    )
+    .as_slice()];
+    for (name, wires) in [
+        ("first_release_history", history.as_slice()),
+        ("taira_genesis", genesis.as_slice()),
+    ] {
+        let blocks = wires
+            .iter()
+            .map(|&wire| {
+                let block = decode_framed_signed_block(wire).expect("captured signed block");
+                assert_eq!(block.encode_wire().unwrap(), wire);
+                block
+            })
+            .collect();
+        bench_archive_records(&mut group, name, blocks, |block| {
+            block.encode_wire().unwrap()
+        });
+    }
+    group.finish();
 }

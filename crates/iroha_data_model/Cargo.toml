@@ -247,3 +247,7 @@ path = "tests/amx_prepare_streaming_allocations.rs"
 [[bench]]
 name = "keyed_state"
 harness = false
+
+[[example]]
+name = "block_archive"
+required-features = ["norito/compression"]

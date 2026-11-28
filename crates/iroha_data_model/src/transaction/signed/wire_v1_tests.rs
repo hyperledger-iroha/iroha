@@ -73,6 +73,35 @@ fn same_payload_with_different_authorization_has_different_exact_wire() {
 }
 
 #[test]
+fn borrowed_comparison_checks_version_extent_content_and_serializer_errors() {
+    let value = Changing {
+        length: Cell::new(3),
+        fail: Cell::new(false),
+    };
+    let wire = [1, 7, 7, 7];
+    let _outer = DecodeFlagsGuard::enter(0);
+    WireV1Plan::new(&value).unwrap().verify(&wire).unwrap();
+    for changed in [
+        &[2, 7, 7, 7][..],
+        &[1, 7, 8, 7],
+        &wire[..3],
+        &[1, 7, 7, 7, 7],
+    ] {
+        assert!(matches!(
+            WireV1Plan::new(&value).unwrap().verify(changed),
+            Err(Error::NonCanonicalEncoding)
+        ));
+    }
+    let plan = WireV1Plan::new(&value).unwrap();
+    value.fail.set(true);
+    assert!(matches!(
+        plan.verify(&wire),
+        Err(Error::AllocationFailed { bytes: 73 })
+    ));
+    assert_eq!(norito::core::effective_decode_flags(), Some(0));
+}
+
+#[test]
 fn sealed_entrypoint_variants_preserve_canonical_wire_and_roundtrip() {
     let signed = support::signed("advance");
     let keypair =

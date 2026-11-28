@@ -388,6 +388,9 @@ destination:
   child produced. A compact prefix reserves one byte; a child of 128 bytes or
   more moves up once to admit its wider varint. The length cannot disagree with
   the payload, and nesting depth does not multiply the work.
+  For a fixed outer prefix, `encode_canonical_with_prefix` reserves room for
+  that prefix and the Norito header before serializing. Kura's signed block
+  version byte uses this path. Only the payload contributes to the frame CRC.
 - A length-only destination adds the child's bytes to its own total and then
   the prefix they require, again in one pass.
 - An exact comparison (`decode_canonical`, `verify_exact_frame`,
@@ -399,7 +402,11 @@ destination:
   `L` bytes, and those bytes match; canonical varint decoding admits only the
   shortest encoding, so this is the measured path's verdict without its
   measuring pass. A top-level frame compares its payload first, then the header
-  those payload bytes determine. Comparison allocates nothing.
+  those payload bytes determine. Comparison allocates nothing. The signed block
+  wire decoder checks its version prefix and canonical size, then uses this
+  same verifier on the complete Norito frame. Versioned signed transaction and
+  entrypoint decoders compare their measured V1 wire against the input in
+  place, charging the full measured wire extent to the admission budget.
 - Any other streaming destination (a writer or a checksum) must emit the length
   first. It measures the child with a counting pass, then constrains the write
   to that length and fails with a length mismatch if a stateful serializer
@@ -1470,7 +1477,9 @@ produce the same semantic result as the scalar path or fall back:
   call is recomputed on CPU.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
   the portable fallback. Targets whose SIMD kernel fails the check use the
-  portable slicing-by-16 tables instead.
+  portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
+  16-byte blocks at any input alignment, with eight independent accumulators
+  per 128-byte group. The portable tail processes eight bytes together when available.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1775,6 +1784,22 @@ NCB payloads are exact and canonical:
 - Bitset padding bits (flags and presence) must be zero.
 - Trailing bytes after the NCB payload are rejected.
 
+For `(u64, str, u32, bool)` blocks the automatic encoder chooses the shorter
+of the two existing name encodings, with offsets winning ties. Let `T` be the
+sum of all UTF-8 name lengths, `U` the sum for distinct names, and `D` the
+distinct count. Both representations start and end at four-byte boundaries.
+After cancelling the common row-count-dependent words, a dictionary saves
+space exactly when `ceil(U / 4) + D + 1 < ceil(T / 4)`. The comparison applies
+when both blob lengths fit their `u32` offsets. If only the dictionary blob
+fits, the encoder uses it when eligible. The automatic search stops when
+the dictionary's lower bound reaches the cost of eligible offsets or its
+distinct count would exceed the 1,024-entry cap. Explicit dictionary requests
+retain the cap and use first-occurrence code order. For up to four distinct
+labels of at most eight UTF-8 bytes, the encoder searches those labels directly.
+A longer label or a fifth distinct label switches lookups to a hash table
+with the same code order. The descriptor identifies the emitted representation.
+The tagged adaptive helper can choose AoS when neither NCB representation fits.
+
 ## AoS Ad-hoc (Adaptive Columnar)
 
 The `norito::aos` helpers used by adaptive columnar encoders follow the same
@@ -1854,8 +1879,90 @@ values or unsupported algorithms; builds without the `compression` feature
 accept only `None`.
 
 Encoders choose compression explicitly (`to_compressed_bytes`) or via the
-adaptive helper (`to_bytes_auto`) that applies deterministic heuristics. The
-chosen algorithm is recorded in the header; there is no on-wire negotiation.
+adaptive helper (`to_bytes_auto`). The helper uses size thresholds to decide when
+to try zstd, then compares the two frame lengths. The common header cancels out.
+Zstd wins when its body is shorter than the plain payload plus required alignment
+padding. Equal lengths select plain bytes. The header records the result.
+
+The adaptive CPU encoder uses a known-size zstd input for bodies up to one
+zstd block (128 KiB). For bodies through 1 KiB it uses the double-fast match
+finder with a six-byte minimum search length. Medium bodies below 32 KiB use a
+4,096-slot hash table, and bodies from 32 KiB through 128 KiB use a four-byte
+minimum search length. Larger inputs use streaming compression to limit the
+encoder's output-buffer reservation. Every compressed body is an independent
+standard zstd frame. The Norito header supplies its uncompressed length.
+
+For separately addressable storage records, `norito::to_storage_bytes` selects
+the dense layout (header minor 1). With compression enabled it tries CPU zstd
+level 6 on payloads of at least 32 bytes and keeps the smaller representation,
+with plain bytes winning ties. Inputs through 128 KiB use a known-size
+compressor. Larger inputs stream. Each record carries its own complete Norito
+header and can be decoded with `norito::decode_from_bytes` from that record's
+bytes alone. The normal schema, checksum and decode limits apply. Trusted
+high-expansion records can use `decode_from_bytes_with_limits` with a
+finite budget supplied by their owner. To reproduce
+the signed wire, encode the restored value with its canonical model encoder.
+Kura uses the canonical `SignedBlockWire` for block persistence and distribution.
+
+### Indexed wire archives
+
+The optional Rust `norito::wire_archive` storage container accepts complete wire
+records in ordinal order. For a byte-exact block export, supply each block's
+`encode_wire()` bytes. A lookup returns the original version byte, header,
+payload and signatures. The container uses the `compression` feature.
+
+The file contains the stored extents, an uncompressed canonical dense Norito
+frame of type `norito.wire_archive.DirectoryV1`, and the frame's length as a
+little-endian `u64`. The directory has one `entries` vector. Each extent
+records its exclusive end offset from file start, original byte length and
+CRC64-XZ (three `u64` fields), then its encoding tag. Tag 0 stores plain bytes.
+Tag 1 stores one independent zstd frame. Tags 2 and 3 store one zstd frame
+using a decoded prefix as raw dictionary content. Tag 2 selects the record's
+group prefix. Tag 3 selects the first group's prefix in the record's window.
+All zstd frames carry the exact uncompressed size. The first extent starts at
+zero and the last ends at the directory.
+
+A group starts with one prefix extent followed by 1–16 user records. A window
+contains four consecutive groups, starting at group ordinals 0, 4, 8, and so
+on. Only the final group or window can be short. Prefix extents use tag 0 or
+1. A group dictionary for tag 2 is at most 8 KiB uncompressed. The first
+prefix in a window can hold up to 56 KiB for tag 3. If it exceeds 8 KiB, the
+other prefix extents in its window must be empty. An empty archive has an
+empty directory.
+
+For each group of at least two records, the Rust writer measures two dictionary
+candidates. One contains the first half of the second record, capped at 8 KiB.
+For the other, it ranks records by independent stored size, breaking ties by
+ordinal, and samples the record at zero-based rank `floor(3(n−1)/4)`.
+It scans up to 64 KiB of that record, skipping spans of at least 48 bytes that
+match bytes already in the dictionary, until it fills 8 KiB or exhausts the
+sample.
+
+For windows longer than 16 records, the writer tries two shared dictionaries.
+The first uses five records ranked by independent stored size, at
+`floor(q(n−1)/4)` for `q = 3, 1, 2, 4, 0`. It scans at most 64 KiB per
+exemplar, skips verified matches of at least 48 bytes, and retains up to
+32 KiB. The second samples records by ordinal, starting at the midpoint,
+then the two quarter points, then the four eighth points and eight sixteenth
+points. Each ordinal is `floor((n−1)q/16)` for the corresponding numerator.
+It takes at most 16 KiB per exemplar and skips verified matches of at least
+80 bytes across the samples, retaining up to 56 KiB.
+
+Each candidate's net saving is the sum of its positive savings over the
+independent records, less its own stored size. The first candidate wins
+ties between dictionaries of the same scope. A shared dictionary replaces
+the group dictionaries only if it beats their combined net savings. Each
+record uses the prefix only if its frame gets smaller. All encoding tags
+occupy the same directory space.
+
+Opening reads the footer and directory. A lookup reads the selected extent
+and, on a prefix cache miss, its single dictionary extent. The Rust reader
+bounds decoded prefix storage at 2 MiB. It sizes its directly mapped cache
+from the largest prefix declared in the directory, budgeting at least 32 KiB
+per window for four local dictionaries. Up to 64 windows fit with 32 KiB
+prefixes, or 36 with 56 KiB prefixes. A hit reads only the selected extent. The reader
+checks the length and checksum of each extent it restores. The caller supplies
+a maximum wire length per lookup.
 
 ### Streaming media compression
 

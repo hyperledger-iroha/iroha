@@ -68,11 +68,14 @@ pub mod core;
 pub mod schema;
 pub use schema::identity::NoritoSchema;
 pub mod streaming;
+#[cfg(feature = "compression")]
+pub mod wire_archive;
 pub use core::{
     Archived, ArchivedBox, Compression, CompressionConfig, DecodeLimits, DeserializePayload,
     Encoder, Error, NoritoDeserialize, NoritoSerialize, SerializePayload, crc64_fallback,
     default_encode_flags, from_bytes, from_compressed_bytes, hardware_crc64, to_bytes,
-    to_bytes_auto, to_bytes_in, to_compressed_bytes, with_decode_limits, with_decode_limits_scope,
+    to_bytes_auto, to_bytes_in, to_compressed_bytes, to_storage_bytes, with_decode_limits,
+    with_decode_limits_scope,
 };
 #[doc(hidden)]
 pub use core::{SequencePlan, SequenceSpan, plan_binary_sequence};
@@ -9572,8 +9575,21 @@ pub fn encode_canonical<T>(value: &T) -> Result<Vec<u8>, Error>
 where
     T: NoritoSerialize,
 {
+    encode_canonical_with_prefix(value, &[])
+}
+/// Encode a fixed prefix and a canonical frame into the same allocation.
+/// The prefix is outside the frame's checksum, length, and alignment.
+///
+/// # Errors
+/// Returns the serialization error or a length overflow.
+pub fn encode_canonical_with_prefix<T: NoritoSerialize>(
+    value: &T,
+    prefix: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
     let _canonical_flags = core::DecodeFlagsGuard::enter(core::default_encode_flags());
-    core::to_bytes(value)
+    core::to_bytes_in_with_prefix(value, &mut out, prefix)?;
+    Ok(out)
 }
 /// Count the exact uncompressed V1 frame produced by [`encode_canonical`].
 ///

@@ -1,0 +1,499 @@
+//! Indexed archive extent validation, point-read I/O and exact-wire fixtures.
+
+use super::*;
+use std::io::Cursor;
+
+fn encode(records: &[&[u8]]) -> Vec<u8> {
+    let mut data = Vec::new();
+    write(&mut data, records).unwrap();
+    data
+}
+
+const HISTORY: [&[u8]; 3] = [
+    include_bytes!("../../../../fixtures/core/first_release_history/block-1.wire"),
+    include_bytes!("../../../../fixtures/core/first_release_history/block-2.wire"),
+    include_bytes!("../../../../fixtures/core/first_release_history/block-3.wire"),
+];
+
+#[test]
+fn compact_dictionary_elides_verified_long_matches_and_bounds_sampling() {
+    let head: Vec<u8> = (0..128).collect();
+    let tail: Vec<u8> = (200..250).collect();
+    let input = [head.as_slice(), &head, &tail].concat();
+    assert_eq!(
+        compact_prefix(&[&input], MAX_PREFIX, MIN_REPEAT).unwrap(),
+        [head.as_slice(), &tail].concat()
+    );
+
+    // A matching leading word alone cannot remove a short or differing span.
+    let short = [head.as_slice(), &head[..MIN_REPEAT - 1], &tail].concat();
+    assert_eq!(
+        compact_prefix(&[&short], MAX_PREFIX, MIN_REPEAT).unwrap(),
+        short
+    );
+    let mut long = head.repeat(MAX_SAMPLE / head.len());
+    let expected = compact_prefix(&[&long], MAX_PREFIX, MIN_REPEAT).unwrap();
+    assert!(expected.len() <= MAX_PREFIX);
+    long.extend(&tail);
+    assert_eq!(
+        compact_prefix(&[&long], MAX_PREFIX, MIN_REPEAT).unwrap(),
+        expected
+    );
+    assert_eq!(
+        compact_prefix(&[&head, &head, &tail], MAX_WINDOW_PREFIX, MIN_REPEAT).unwrap(),
+        [head.as_slice(), &tail].concat()
+    );
+    assert!(
+        compact_prefix(&[], MAX_PREFIX, MIN_REPEAT)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn dictionary_choice_charges_its_storage_and_reconstructs_every_wire() {
+    // The small second record provides no raw prefix. Repeated signed wires
+    // give the compacted upper-quartile exemplar a measurable net saving.
+    let mut rows = [HISTORY[1]; GROUP_LEN];
+    rows[1] = b"x";
+    let mut independent = FrameEncoder::new(&[]);
+    let mut sizes = [0; GROUP_LEN];
+    for (i, row) in rows.iter().enumerate() {
+        sizes[i] = independent.pack(row).unwrap().len();
+    }
+    let compact = compact_prefix(&[HISTORY[1]], MAX_PREFIX, MIN_REPEAT).unwrap();
+    let mut plan = PrefixPlan::default();
+    plan.consider(&rows, &sizes, compact.clone(), &mut independent)
+        .unwrap();
+    let saving = plan.savings;
+    assert!(saving > 0 && plan.relative & 3 == 1);
+    assert_eq!(ranked(&[9, 3, 9, 6])[..4], [1, 3, 0, 2]);
+    let mut archive = WireArchive::open(Cursor::new(encode(&rows))).unwrap();
+    assert_eq!(
+        read_extent(&mut archive.reader, &archive.entries, 0, &[]).unwrap(),
+        compact
+    );
+    assert_eq!(
+        archive.entries.last().unwrap().end + saving,
+        sizes.iter().sum::<usize>() as u64
+    );
+    for (i, row) in rows.iter().enumerate().rev() {
+        assert_eq!(archive.read(i, row.len()).unwrap(), *row);
+    }
+}
+
+#[test]
+fn unrelated_large_exemplar_keeps_the_more_useful_raw_prefix() {
+    let mut state = 17u64;
+    let outliers: Vec<Vec<_>> = (0..5)
+        .map(|_| {
+            (0..2 * MAX_PREFIX)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    (state >> 56) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let mut rows = [HISTORY[1]; GROUP_LEN];
+    for (slot, outlier) in rows[GROUP_LEN - outliers.len()..].iter_mut().zip(&outliers) {
+        *slot = outlier;
+    }
+    let mut archive = WireArchive::open(Cursor::new(encode(&rows))).unwrap();
+    let raw = &HISTORY[1][..(HISTORY[1].len() / 2).min(MAX_PREFIX)];
+    assert_eq!(
+        read_extent(&mut archive.reader, &archive.entries, 0, &[]).unwrap(),
+        raw
+    );
+}
+
+#[test]
+fn measured_directory_matches_dense_codec_at_length_boundaries() {
+    let row = Extent {
+        end: u64::MAX,
+        wire_len: 11,
+        checksum: 99,
+        coding: Coding::PrefixZstd,
+    };
+    for count in [0, 1, 4, 5, 127, 128, 546, 547, 16_383, 16_384] {
+        let directory = Directory {
+            entries: vec![row; count],
+        };
+        assert_eq!(
+            directory_len(count).unwrap(),
+            crate::encode_canonical_with_layout(&directory, WireLayout::Dense)
+                .unwrap()
+                .len()
+        );
+    }
+    assert!(directory_len(usize::MAX).is_err());
+}
+
+#[test]
+fn point_reads_recover_distinct_captured_wires_across_group_boundaries() {
+    let wires = HISTORY
+        .into_iter()
+        .cycle()
+        .take(2 * GROUP_LEN + 1)
+        .collect::<Vec<_>>();
+    let mut archive = WireArchive::open(Cursor::new(encode(&wires))).unwrap();
+    assert_eq!(archive.len(), wires.len());
+    assert!(!archive.is_empty());
+    // Alternate between groups to exercise lookup of distinct cached prefixes.
+    for i in (0..wires.len()).map(|i| (i * 17) % wires.len()) {
+        assert_eq!(archive.read(i, wires[i].len()).unwrap(), wires[i]);
+    }
+    assert!(archive.read(wires.len(), usize::MAX).is_err());
+}
+
+#[test]
+fn empty_and_uncompressed_wires_are_addressable() {
+    let mut empty = WireArchive::open(Cursor::new(encode(&[]))).unwrap();
+    assert!(empty.is_empty());
+    assert!(empty.read(0, usize::MAX).is_err());
+    let mut data = WireArchive::open(Cursor::new(encode(&[b"", b"first", b"", b"last"]))).unwrap();
+    assert_eq!(data.entries[0].wire_len, 0);
+    assert_eq!(data.read(2, 0).unwrap(), b"");
+    assert_eq!(data.read(3, 4).unwrap(), b"last");
+}
+
+#[test]
+fn writing_reports_errors_from_the_final_buffer_flush() {
+    struct FailsOnFlush;
+    impl Write for FailsOnFlush {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+    assert!(matches!(write(FailsOnFlush, &[b"AB"]), Err(Error::Io(_))));
+}
+
+#[test]
+fn prefix_compression_is_independent_of_input_aliasing() {
+    let copies: Vec<Vec<u8>> = (0..4).map(|_| HISTORY[1].to_vec()).collect();
+    let distinct: Vec<_> = copies.iter().map(Vec::as_slice).collect();
+    let aliased = encode(&[HISTORY[1]; 4]);
+    assert_eq!(aliased, encode(&distinct));
+    let archive = WireArchive::open(Cursor::new(aliased)).unwrap();
+    assert!(
+        archive.entries[1..]
+            .iter()
+            .all(|entry| entry.coding == Coding::PrefixZstd)
+    );
+}
+
+#[test]
+fn distinct_history_improves_on_individually_stored_blocks() {
+    // Current independent dense storage frames for these three captured signed blocks.
+    let standalone = 11_279;
+    assert!(encode(&HISTORY).len() * 100 < standalone * 85);
+}
+
+#[test]
+fn index_checksum_extent_bounds_and_selected_wire_crc_are_checked() {
+    let data = encode(&[b"first", b"second"]);
+    let mut bad = data.clone();
+    bad[5] ^= 1;
+    let mut archive = WireArchive::open(Cursor::new(&bad)).unwrap();
+    assert_eq!(archive.read(0, 5).unwrap(), b"first");
+    assert!(matches!(archive.read(1, 6), Err(Error::ChecksumMismatch)));
+
+    for cut in [0, 1, 7, 8, data.len() - 1] {
+        assert!(WireArchive::open(Cursor::new(&data[..cut])).is_err());
+    }
+    let mut corrupt = data.clone();
+    let footer = data.len() - 8;
+    corrupt[footer - 1] ^= 1;
+    assert!(WireArchive::open(Cursor::new(corrupt)).is_err());
+    let mut shifted = data.clone();
+    shifted.insert(0, 0);
+    assert!(WireArchive::open(Cursor::new(shifted)).is_err());
+}
+
+#[test]
+fn indexed_reads_limit_io_to_the_selected_span_and_its_prefix() {
+    #[derive(Default)]
+    struct Traced {
+        file: Cursor<Vec<u8>>,
+        reads: Vec<(u64, usize)>,
+    }
+    impl Read for Traced {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let offset = self.file.position();
+            let n = self.file.read(buf)?;
+            self.reads.push((offset, n));
+            Ok(n)
+        }
+    }
+    impl Seek for Traced {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    let input = Traced {
+        file: Cursor::new(encode(&HISTORY)),
+        ..Traced::default()
+    };
+    let mut a = WireArchive::open(input).unwrap();
+    assert!(
+        a.reader
+            .reads
+            .iter()
+            .all(|&(pos, _)| pos >= a.entries.last().unwrap().end)
+    );
+    a.reader.reads.clear();
+    let slot = (1..a.entries.len())
+        .find(|&i| a.entries[i].coding == Coding::PrefixZstd)
+        .unwrap();
+    let idx = slot - 1;
+    let size = HISTORY[idx].len();
+    assert!(matches!(
+        a.read(idx, size - 1),
+        Err(Error::ArchiveLengthExceeded { .. })
+    ));
+    assert!(a.reader.reads.is_empty());
+    assert_eq!(a.read(idx, size).unwrap(), HISTORY[idx]);
+    let offset = a.entries[slot - 1].end;
+    let requested = (offset, (a.entries[slot].end - offset) as usize);
+    assert_eq!(a.reader.reads, [(0, a.entries[0].end as usize), requested]);
+    a.reader.reads.clear();
+    assert_eq!(a.read(idx, size).unwrap(), HISTORY[idx]);
+    assert_eq!(a.reader.reads, [requested]);
+
+    // Both ends of a full window use the same prefix, including mask bit 63.
+    // Read the last record first, with an empty cache, then the first record.
+    let wires = [HISTORY[1]; RECORDS_PER_WINDOW];
+    let mut a = WireArchive::open(Traced {
+        file: Cursor::new(encode(&wires)),
+        ..Default::default()
+    })
+    .unwrap();
+    for i in [RECORDS_PER_WINDOW - 1, 0] {
+        let slot = i + i / GROUP_LEN + 1;
+        assert_eq!(a.entries[slot].coding, Coding::WindowPrefixZstd);
+        let offset = a.entries[slot - 1].end;
+        let wanted = (offset, (a.entries[slot].end - offset) as usize);
+        a.reader.reads.clear();
+        assert_eq!(a.read(i, wires[i].len()).unwrap(), wires[i]);
+        if i == 0 {
+            assert_eq!(a.reader.reads, [wanted]);
+        } else {
+            assert_eq!(a.reader.reads, [(0, a.entries[0].end as usize), wanted]);
+        }
+    }
+}
+
+#[test]
+fn damaged_prefix_and_relative_frame_fail_independently() {
+    let bytes = encode(&HISTORY);
+    let entries = WireArchive::open(Cursor::new(bytes.as_slice()))
+        .unwrap()
+        .entries;
+    let slot = (1..entries.len())
+        .find(|&i| entries[i].coding == Coding::PrefixZstd)
+        .unwrap();
+    for offset in [0, entries[slot - 1].end as usize] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 0x80;
+        let mut archive = WireArchive::open(Cursor::new(bad)).unwrap();
+        assert!(archive.read(slot - 1, usize::MAX).is_err());
+    }
+}
+
+#[test]
+fn prefix_cache_retains_other_groups_and_bounds_resident_prefixes() {
+    const CACHE_WINDOWS: usize = CACHE_BYTES / RANKED_PREFIX;
+    let mut wires = vec![&b"x"[..]; RECORDS_PER_WINDOW * CACHE_WINDOWS + GROUP_LEN];
+    for group in [0, GROUPS_PER_WINDOW, CACHE_WINDOWS * GROUPS_PER_WINDOW] {
+        let first = group * GROUP_LEN;
+        wires[first..first + GROUP_LEN].fill(HISTORY[1]);
+    }
+    let mut archive = WireArchive::open(Cursor::new(encode(&wires))).unwrap();
+    assert_eq!(archive.cache.len(), CACHE_WINDOWS);
+    assert!(archive.cache.iter().all(|window| window.index.is_none()));
+    let read =
+        |archive: &mut WireArchive<_>, group| archive.read(group * GROUP_LEN, HISTORY[1].len());
+    assert_eq!(read(&mut archive, 0).unwrap(), HISTORY[1]);
+    assert_eq!(read(&mut archive, GROUPS_PER_WINDOW).unwrap(), HISTORY[1]);
+    // Reading the next window kept the first window’s verified prefix resident.
+    archive.reader.get_mut()[0] ^= 0x80;
+    assert_eq!(read(&mut archive, 0).unwrap(), HISTORY[1]);
+    // The group 256 slots away competes for that entry and forces a reload.
+    assert_eq!(
+        read(&mut archive, CACHE_WINDOWS * GROUPS_PER_WINDOW).unwrap(),
+        HISTORY[1]
+    );
+    assert!(read(&mut archive, 0).is_err());
+    assert_eq!(read(&mut archive, GROUPS_PER_WINDOW).unwrap(), HISTORY[1]);
+}
+
+#[test]
+fn shared_prefix_is_bounded_and_resolves_within_its_own_window() {
+    let mut state = 1337_u64;
+    let mut random = || {
+        (0..MAX_WINDOW_PREFIX + 4096)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (random(), random());
+    let wires = [
+        [first.as_slice(); RECORDS_PER_WINDOW].as_slice(),
+        &[second.as_slice(); GROUP_LEN + 1],
+    ]
+    .concat();
+    let mut a = WireArchive::open(Cursor::new(encode(&wires))).unwrap();
+    for group in 0..6 {
+        let prefix = a.entries[group * (GROUP_LEN + 1)];
+        assert_eq!(
+            prefix.wire_len,
+            if group % GROUPS_PER_WINDOW == 0 {
+                RANKED_PREFIX as u64
+            } else {
+                0
+            }
+        );
+    }
+    for i in [
+        wires.len() - 1,
+        RECORDS_PER_WINDOW - 1,
+        3,
+        RECORDS_PER_WINDOW,
+    ] {
+        assert_eq!(a.read(i, wires[i].len()).unwrap(), wires[i]);
+    }
+}
+
+#[test]
+fn directory_rejects_invalid_dictionary_sizes_and_references() {
+    // A single byte of unverified compressed body is enough to validate each
+    // extent structurally. No decompressor is invoked while opening a directory.
+    let empty = Extent {
+        end: 0,
+        wire_len: 0,
+        checksum: 0,
+        coding: Coding::Plain,
+    };
+    let rejects = |changes: &[(usize, u64, Coding)]| {
+        let mut rows = vec![empty; GROUP_LEN + 3];
+        let mut end = 0;
+        for (i, row) in rows.iter_mut().enumerate() {
+            if let Some(&(_, len, coding)) = changes.iter().find(|&&(slot, _, _)| slot == i) {
+                row.wire_len = len;
+                row.coding = coding;
+                end += 1;
+            }
+            row.end = end;
+        }
+        let mut file = vec![0; end as usize];
+        let index =
+            crate::encode_canonical_with_layout(&Directory { entries: rows }, WireLayout::Dense)
+                .unwrap();
+        file.extend_from_slice(&index);
+        file.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        assert!(WireArchive::open(Cursor::new(file)).is_err());
+    };
+    let follower = GROUP_LEN + 1;
+    rejects(&[(0, MAX_WINDOW_PREFIX as u64 + 1, Coding::Zstd)]);
+    rejects(&[(follower, MAX_PREFIX as u64 + 1, Coding::Zstd)]);
+    rejects(&[
+        (0, MAX_WINDOW_PREFIX as u64, Coding::Zstd),
+        (follower, 2, Coding::Zstd),
+    ]);
+    rejects(&[(0, 2, Coding::WindowPrefixZstd)]);
+    rejects(&[
+        (0, MAX_WINDOW_PREFIX as u64, Coding::Zstd),
+        (1, 2, Coding::PrefixZstd),
+    ]);
+    rejects(&[
+        (follower, 2, Coding::Zstd),
+        (follower + 1, 2, Coding::WindowPrefixZstd),
+    ]);
+}
+
+#[test]
+fn temporal_prefix_covers_different_records_and_respects_cache_budget() {
+    let mut state = 13_u64;
+    // Each record includes one of six distinct regions. Keep the full window
+    // cheap to test while making more than 32 KiB of shared history valuable.
+    let candidates: Vec<Vec<u8>> = (0..6)
+        .map(|_| {
+            (0..TEMPORAL_SAMPLE_BYTES)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 56) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let mut wires = vec![&[][..]; (CACHE_BYTES / RANKED_PREFIX + 1) * RECORDS_PER_WINDOW];
+    for (i, wire) in wires[..RECORDS_PER_WINDOW].iter_mut().enumerate() {
+        *wire = &candidates[i % candidates.len()];
+    }
+    let mut archive = WireArchive::open(Cursor::new(encode(&wires))).unwrap();
+    let prefix = archive.entries[0].wire_len as usize;
+    assert!((RANKED_PREFIX + 1..=MAX_WINDOW_PREFIX).contains(&prefix));
+    assert_eq!(archive.cache.len(), CACHE_BYTES / prefix);
+    for i in (0..RECORDS_PER_WINDOW).rev() {
+        assert_eq!(archive.read(i, wires[i].len()).unwrap(), wires[i]);
+    }
+    assert!(archive.read(wires.len() - 1, 0).unwrap().is_empty());
+}
+
+#[test]
+fn frame_encoder_reuses_workspace_without_carrying_record_history() {
+    let prefix = &HISTORY[1][..1024];
+    let mut encoder = FrameEncoder::new(prefix);
+    for wire in [b"".as_slice(), b"AB", &[1; 31]] {
+        assert_eq!(encoder.pack(wire).unwrap(), wire);
+        assert!(encoder.ctx.is_none());
+    }
+    for wire in [HISTORY[1], b"short", HISTORY[2], b"", HISTORY[1]] {
+        let mut fresh = FrameEncoder::new(prefix);
+        assert_eq!(encoder.pack(wire).unwrap(), fresh.pack(wire).unwrap());
+    }
+}
+
+#[test]
+fn temporal_compaction_keeps_a_shorter_verified_match() {
+    let input: Vec<u8> = (0..160_u8).collect();
+    let sample = [&input[..], &input[..TEMPORAL_MIN_REPEAT - 1]];
+    assert_eq!(
+        compact_prefix(&sample, MAX_WINDOW_PREFIX, TEMPORAL_MIN_REPEAT).unwrap(),
+        sample.concat()
+    );
+    assert_eq!(
+        compact_prefix(&sample, RANKED_PREFIX, MIN_REPEAT).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn plain_archive_golden() {
+    let bytes = encode(&[b"AB"]);
+    let hex = bytes.iter().map(|v| format!("{v:02x}")).collect::<String>();
+    assert_eq!(
+        hex,
+        concat!(
+            "41424e52543000017fda2d41af9eeaef88864f9a6294dca9003e00000000000000",
+            "431564194fb3704c003d021d080000000000000000080000000000000000080000",
+            "00000000000001001d0802000000000000000802000000000000000848d3b4f2",
+            "e8c6da0701006600000000000000",
+        )
+    );
+    assert_eq!(
+        WireArchive::open(Cursor::new(bytes))
+            .unwrap()
+            .read(0, 2)
+            .unwrap(),
+        b"AB"
+    );
+}

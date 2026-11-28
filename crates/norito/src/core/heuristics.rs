@@ -2,8 +2,8 @@
 //!
 //! This module exposes the canonical heuristics profile used by Norito for compression and adaptive
 //! layout selection. Thresholds are fixed at compile time; overriding them requires rebuilding
-//! Norito with a different profile. Decisions depend only on payload size and hardware capabilities
-//! and never affect on-wire layout semantics.
+//! Norito with a different profile. Payload size and hardware select the compression backend.
+//! The measured byte counts decide whether to keep the compressed body.
 use super::{Compression, hw};
 /// Adaptive compression plan produced by the selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +53,9 @@ pub struct Heuristics {
     pub combo_enable_u32_delta_bytes: bool,
     /// Enable/disable name dictionary in (u64, &str, u32, bool) combos. Default: true
     pub combo_enable_name_dict: bool,
-    /// Maximum distinct/name-count ratio to allow building a dictionary. Default: 0.40
+    /// Maximum distinct/name-count ratio for the three-column string encoder. Default: 0.40
     pub combo_dict_ratio_max: f64,
-    /// Minimum average string length to use the dictionary. Default: 8.0
+    /// Minimum average string length for that three-column dictionary. Default: 8.0
     pub combo_dict_avg_len_min: f64,
     /// Maximum number of distinct strings to include in a combo dictionary.
     /// A value of `0` disables the cap (allow unbounded dictionary growth).
@@ -130,42 +130,84 @@ pub fn select_compression_for_len(len: usize) -> CompressionPlan {
     };
     CompressionPlan::CpuZstd { level }
 }
-/// Compress payload according to heuristics and return the Norito compression tag
-/// and compressed bytes (or the original payload for `None`).
+/// Try the selected compression plan and keep the shorter body, preferring plain bytes on ties.
 pub fn compress_auto(payload: Vec<u8>) -> std::io::Result<(Compression, Vec<u8>)> {
-    match select_compression_for_len(payload.len()) {
-        CompressionPlan::None => Ok((Compression::None, payload)),
-        CompressionPlan::GpuZstd { level: _level } => {
-            #[cfg(all(feature = "compression", feature = "gpu-compression"))]
-            {
-                let out = super::gpu_zstd::encode_all(payload, _level)?;
-                Ok((Compression::Zstd, out))
-            }
-            #[cfg(all(feature = "compression", not(feature = "gpu-compression")))]
-            {
-                // GPU path requested, but GPU compression is not compiled in: fall back to CPU zstd
-                let out = zstd::encode_all(std::io::Cursor::new(payload), get().zstd_level_large)?;
-                Ok((Compression::Zstd, out))
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                // Compression fully disabled: degrade gracefully with no compression
-                Ok((Compression::None, payload))
-            }
-        }
-        CompressionPlan::CpuZstd { level } => {
-            #[cfg(feature = "compression")]
-            {
-                let out = zstd::encode_all(std::io::Cursor::new(payload), level)?;
-                Ok((Compression::Zstd, out))
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                let _ = level;
-                Ok((Compression::None, payload))
-            }
+    compress_auto_with_padding(payload, 0)
+}
+
+pub(super) fn compress_for_storage(
+    payload: Vec<u8>,
+    plain_padding: usize,
+) -> std::io::Result<(Compression, Vec<u8>)> {
+    debug_assert_eq!(plain_padding, 0, "dense records have no alignment padding");
+    // Leave tiny records directly readable.
+    #[cfg(feature = "compression")]
+    if payload.len() >= 32 {
+        const STORAGE_LEVEL: i32 = 6;
+        let compressed = if payload.len() <= zstd::zstd_safe::BLOCKSIZE_MAX as usize {
+            let mut compressor = zstd::bulk::Compressor::new(STORAGE_LEVEL)?;
+            compressor.include_contentsize(false)?;
+            compressor.compress(&payload)?
+        } else {
+            // Bound the temporary output reservation for multi-block records.
+            zstd::encode_all(payload.as_slice(), STORAGE_LEVEL)?
+        };
+        if compressed.len() < payload.len() {
+            return Ok((Compression::Zstd, compressed));
         }
     }
+    Ok((Compression::None, payload))
+}
+
+#[cfg(feature = "compression")]
+fn compress_cpu(payload: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+    use zstd::zstd_safe::{BLOCKSIZE_MAX, CParameter, Strategy};
+
+    // One-shot zstd sizes its workspace for the actual input. Bound its
+    // worst-case output reservation to one zstd block. Larger archives stream.
+    if payload.len() > BLOCKSIZE_MAX as usize {
+        return zstd::encode_all(payload, level);
+    }
+    let mut compressor = zstd::bulk::Compressor::new(level)?;
+    // The outer Norito frame already carries the exact uncompressed length.
+    compressor.include_contentsize(false)?;
+    if payload.len() <= 1024 {
+        // Sub-kilobyte signed records mix entropy-dense keys and signatures
+        // with repeated framing. Prefer longer matches in zstd's double-fast parser.
+        compressor.set_parameter(CParameter::Strategy(Strategy::ZSTD_dfast))?;
+        compressor.set_parameter(CParameter::MinMatch(6))?;
+    } else if payload.len() < get().large_threshold {
+        // 4,096 four-byte hash slots keep the level-one match table at 16 KiB.
+        compressor.set_parameter(CParameter::HashLog(12))?;
+    } else {
+        // Four-byte matches also capture short recurring fields in a block.
+        compressor.set_parameter(CParameter::MinMatch(4))?;
+    }
+    compressor.compress(payload)
+}
+
+/// Compare the complete frame costs. Only a plain frame pays alignment padding.
+pub(super) fn compress_auto_with_padding(
+    payload: Vec<u8>,
+    plain_padding: usize,
+) -> std::io::Result<(Compression, Vec<u8>)> {
+    #[cfg(feature = "compression")]
+    {
+        let compressed = match select_compression_for_len(payload.len()) {
+            CompressionPlan::None => return Ok((Compression::None, payload)),
+            CompressionPlan::CpuZstd { level } => compress_cpu(&payload, level)?,
+            #[cfg(feature = "gpu-compression")]
+            CompressionPlan::GpuZstd { level } => super::gpu_zstd::encode_slice(&payload, level)?,
+            #[cfg(not(feature = "gpu-compression"))]
+            CompressionPlan::GpuZstd { .. } => compress_cpu(&payload, get().zstd_level_large)?,
+        };
+        if compressed.len() < payload.len().saturating_add(plain_padding) {
+            return Ok((Compression::Zstd, compressed));
+        }
+    }
+    #[cfg(not(feature = "compression"))]
+    let _ = plain_padding;
+    Ok((Compression::None, payload))
 }
 #[cfg(test)]
 mod tests {
@@ -182,6 +224,59 @@ mod tests {
         fn drop(&mut self) {
             hw::set_gpu_compression_allowed(self.0);
         }
+    }
+    #[cfg(feature = "compression")]
+    #[test]
+    fn cpu_archive_roundtrips_at_parser_and_block_boundaries() {
+        use zstd::zstd_safe::{BLOCKSIZE_MAX, find_frame_compressed_size};
+
+        let block = BLOCKSIZE_MAX as usize;
+        let large = get().large_threshold;
+        for size in [
+            0,
+            256,
+            1023,
+            1024,
+            1025,
+            large - 1,
+            large,
+            block - 1,
+            block,
+            block + 1,
+        ] {
+            let payload: Vec<_> = (0..size).map(|index| (index % 251) as u8).collect();
+            let level = if size < large {
+                get().zstd_level_small
+            } else {
+                get().zstd_level_large
+            };
+            let encoded = compress_cpu(&payload, level).unwrap();
+            assert_eq!(find_frame_compressed_size(&encoded).unwrap(), encoded.len());
+            assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), payload);
+        }
+    }
+    #[cfg(feature = "compression")]
+    #[test]
+    fn adaptive_compression_counts_plain_padding_and_prefers_plain_on_ties() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut data = vec![0; 1024];
+        StdRng::seed_from_u64(123).fill(data.as_mut_slice());
+        let compressed = compress_cpu(&data, get().zstd_level_small).unwrap();
+        let overhead = compressed.len().checked_sub(data.len()).unwrap();
+        assert!(overhead > 0);
+        assert_eq!(
+            compress_auto(data.clone()).unwrap(),
+            (Compression::None, data.clone())
+        );
+        assert_eq!(
+            compress_auto_with_padding(data.clone(), overhead).unwrap(),
+            (Compression::None, data.clone())
+        );
+        assert_eq!(
+            compress_auto_with_padding(data, overhead + 1).unwrap(),
+            (Compression::Zstd, compressed)
+        );
     }
     #[test]
     fn canonical_gpu_cutoff_stays_above_measured_cuda_window() {

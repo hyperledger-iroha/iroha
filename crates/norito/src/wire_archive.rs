@@ -1,0 +1,589 @@
+//! Indexed storage of exact wire records with a bounded shared zstd prefix.
+//!
+//! Write complete canonical wire bytes with [`write`]. Open the resulting file
+//! once with [`WireArchive::open`] and request individual records by ordinal.
+//! Records can be copied back to their original wire without deserializing a model.
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+use zstd::zstd_safe::{self, CCtx, CParameter, DCtx};
+
+use crate::{
+    Error, NoritoDeserialize, NoritoSchema, NoritoSerialize,
+    core::{
+        Header, WireLayout, payload_len_to_usize, reserve_decode_allocation, varint_len_prefix_len,
+    },
+    hardware_crc64,
+};
+
+// Each group has a prefix slot followed by up to GROUP_LEN record slots.
+const GROUP_LEN: usize = 16;
+const MAX_PREFIX: usize = 8192;
+const GROUPS_PER_WINDOW: usize = 4;
+const RECORDS_PER_WINDOW: usize = GROUP_LEN * GROUPS_PER_WINDOW;
+const RANKED_PREFIX: usize = MAX_PREFIX * GROUPS_PER_WINDOW;
+const MAX_WINDOW_PREFIX: usize = 56 * 1024;
+const CACHE_BYTES: usize = 2 * 1024 * 1024;
+const TEMPORAL_SAMPLE_BYTES: usize = 16 * 1024;
+// Midpoint, then the midpoints of successive halves, quarters and eighths.
+const TEMPORAL_RANKS: [usize; 15] = [8, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15];
+const TEMPORAL_MIN_REPEAT: usize = 80;
+const FOOTER_SIZE: u64 = 8;
+
+// Index eight-byte windows in the dictionary being built. An entry is the
+// most recent offset plus one; zero denotes an empty slot.
+const HASH_WINDOW: usize = 8;
+const HASH_BITS: u32 = 15;
+const MIN_REPEAT: usize = 48;
+const MAX_SAMPLE: usize = 64 * 1024;
+
+fn window_hash(bytes: &[u8]) -> usize {
+    let word = u64::from_le_bytes(bytes[..HASH_WINDOW].try_into().unwrap());
+    ((word ^ (word >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) >> (64 - HASH_BITS)) as usize
+}
+
+// Carry the match table across exemplars so a span common to multiple records
+// occupies the dictionary only once. Source records are never modified.
+fn compact_prefix(samples: &[&[u8]], limit: usize, min_repeat: usize) -> Result<Vec<u8>, Error> {
+    let samples = samples.iter().map(|s| &s[..s.len().min(MAX_SAMPLE)]);
+    let capacity = samples.clone().map(<[u8]>::len).sum::<usize>().min(limit);
+    let mut prefix = buffer(capacity)?;
+    if capacity < 2 * min_repeat {
+        for sample in samples {
+            prefix.extend_from_slice(&sample[..sample.len().min(capacity - prefix.len())]);
+        }
+        return Ok(prefix);
+    }
+    let slots = 1_usize << HASH_BITS;
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(slots)
+        .map_err(|_| Error::AllocationFailed {
+            bytes: (slots * size_of::<u16>()) as u64,
+        })?;
+    offsets.resize(slots, 0u16);
+    for mut input in samples {
+        while !input.is_empty() && prefix.len() < limit {
+            if input.len() >= min_repeat {
+                let offset = offsets[window_hash(input)];
+                if offset != 0 {
+                    let previous = &prefix[usize::from(offset) - 1..];
+                    if previous.starts_with(&input[..min_repeat]) {
+                        let extra = previous[min_repeat..]
+                            .iter()
+                            .zip(&input[min_repeat..])
+                            .take_while(|(left, right)| left == right)
+                            .count();
+                        input = &input[min_repeat + extra..];
+                        continue;
+                    }
+                }
+            }
+            prefix.push(input[0]);
+            input = &input[1..];
+            if prefix.len() >= HASH_WINDOW {
+                let start = prefix.len() - HASH_WINDOW;
+                offsets[window_hash(&prefix[start..])] = (start + 1) as u16;
+            }
+        }
+    }
+    Ok(prefix)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, NoritoSchema)]
+#[norito_schema(name = "norito.wire_archive.CodingV1")]
+enum Coding {
+    Plain,
+    Zstd,
+    PrefixZstd,
+    WindowPrefixZstd,
+}
+
+#[derive(Clone, Copy, Debug, NoritoSerialize, NoritoDeserialize, NoritoSchema)]
+#[norito_schema(name = "norito.wire_archive.ExtentV1")]
+struct Extent {
+    end: u64,
+    wire_len: u64,
+    checksum: u64,
+    coding: Coding,
+}
+
+#[derive(NoritoSerialize, NoritoDeserialize, NoritoSchema)]
+#[norito_schema(name = "norito.wire_archive.DirectoryV1")]
+struct Directory {
+    entries: Vec<Extent>,
+}
+
+fn directory_len(slots: usize) -> Result<usize, Error> {
+    // Dense ExtentV1 has three length-prefixed u64s and a length-prefixed
+    // one-byte enum tag. The vector prefixes each extent with its length.
+    const ROW: usize = 3 * (1 + 8) + (1 + 1);
+    let vector = slots
+        .checked_mul(1 + ROW)
+        .and_then(|rows| rows.checked_add(varint_len_prefix_len(slots)))
+        .ok_or(Error::LengthMismatch)?;
+    vector
+        .checked_add(varint_len_prefix_len(vector) + Header::SIZE)
+        .ok_or(Error::LengthMismatch)
+}
+
+fn zstd_error(code: usize) -> Error {
+    io::Error::other(zstd_safe::get_error_name(code)).into()
+}
+
+fn buffer(size: usize) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| Error::AllocationFailed { bytes: size as u64 })?;
+    Ok(buf)
+}
+
+// Each trial uses one prefix for several independent frames. Reuse the zstd
+// workspace and output capacity, and reattach the prefix for each new frame.
+struct FrameEncoder<'p> {
+    ctx: Option<CCtx<'p>>,
+    prefix: &'p [u8],
+    output: Vec<u8>,
+}
+
+impl<'p> FrameEncoder<'p> {
+    fn new(prefix: &'p [u8]) -> Self {
+        Self {
+            ctx: None,
+            prefix,
+            output: Vec::new(),
+        }
+    }
+
+    fn pack<'a>(&'a mut self, wire: &'a [u8]) -> Result<&'a [u8], Error> {
+        if wire.len() < 32 {
+            return Ok(wire);
+        }
+        let ctx = match &mut self.ctx {
+            Some(ctx) => ctx,
+            empty => {
+                let mut ctx = CCtx::try_create()
+                    .ok_or_else(|| io::Error::other("zstd encoder allocation"))?;
+                ctx.set_parameter(CParameter::CompressionLevel(6))
+                    .map_err(zstd_error)?;
+                empty.insert(ctx)
+            }
+        };
+        ctx.ref_prefix(self.prefix).map_err(zstd_error)?;
+        self.output.clear();
+        let bound = zstd_safe::compress_bound(wire.len());
+        self.output
+            .try_reserve_exact(bound)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: bound as u64,
+            })?;
+        ctx.compress2(&mut self.output, wire).map_err(zstd_error)?;
+        if self.output.len() < wire.len() {
+            Ok(&self.output)
+        } else {
+            Ok(wire)
+        }
+    }
+}
+
+#[derive(Default)]
+struct PrefixPlan {
+    prefix: Vec<u8>,
+    // A window contains at most 64 records. A set bit chooses the prefix.
+    relative: u64,
+    savings: u64,
+}
+
+impl PrefixPlan {
+    fn consider(
+        &mut self,
+        records: &[&[u8]],
+        independent: &[usize],
+        candidate: Vec<u8>,
+        independent_encoder: &mut FrameEncoder<'_>,
+    ) -> Result<(), Error> {
+        if candidate.is_empty() || candidate == self.prefix {
+            return Ok(());
+        }
+        let mut gross = 0_u64;
+        let mut relative = 0;
+        let mut encoder = FrameEncoder::new(&candidate);
+        for (i, (wire, &size)) in records.iter().zip(independent).enumerate() {
+            let packed = encoder.pack(wire)?.len();
+            if packed < size {
+                relative |= 1 << i;
+                gross = gross
+                    .checked_add((size - packed) as u64)
+                    .ok_or(Error::LengthMismatch)?;
+            }
+        }
+        drop(encoder);
+        let savings = gross.saturating_sub(independent_encoder.pack(&candidate)?.len() as u64);
+        if savings > self.savings {
+            *self = Self {
+                prefix: candidate,
+                relative,
+                savings,
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Rank by independent stored size, with input order breaking ties.
+fn ranked(sizes: &[usize]) -> [usize; RECORDS_PER_WINDOW] {
+    let mut order = std::array::from_fn(|i| i);
+    order[..sizes.len()].sort_unstable_by_key(|&i| (sizes[i], i));
+    order
+}
+
+fn write_window(
+    writer: &mut impl Write,
+    entries: &mut Vec<Extent>,
+    records: &[&[u8]],
+) -> Result<(), Error> {
+    let mut independent = FrameEncoder::new(&[]);
+    let mut sizes = [0; RECORDS_PER_WINDOW];
+    for (size, wire) in sizes.iter_mut().zip(records) {
+        *size = independent.pack(wire)?.len();
+    }
+    let sizes = &sizes[..records.len()];
+    let mut locals: [PrefixPlan; GROUPS_PER_WINDOW] = Default::default();
+    let groups = records.chunks(GROUP_LEN).zip(sizes.chunks(GROUP_LEN));
+    for ((group, sizes), plan) in groups.zip(&mut locals) {
+        if let Some(second) = group.get(1) {
+            // zstd drops prefix history that overlaps the source. Keep distinct copies.
+            let raw = second[..MAX_PREFIX.min(second.len() / 2)].to_vec();
+            plan.consider(group, sizes, raw, &mut independent)?;
+            let exemplar = ranked(sizes)[(group.len() - 1) * 3 / 4];
+            plan.consider(
+                group,
+                sizes,
+                compact_prefix(&[group[exemplar]], MAX_PREFIX, MIN_REPEAT)?,
+                &mut independent,
+            )?;
+        }
+    }
+
+    let mut shared = PrefixPlan::default();
+    if records.len() > GROUP_LEN {
+        let order = ranked(sizes);
+        // Start with the upper quartile. The remaining ranks cover smaller,
+        // median and extreme records if there is space left in the dictionary.
+        let samples = [3, 1, 2, 4, 0].map(|q| records[order[(records.len() - 1) * q / 4]]);
+        shared.consider(
+            records,
+            sizes,
+            compact_prefix(&samples, RANKED_PREFIX, MIN_REPEAT)?,
+            &mut independent,
+        )?;
+        // A window longer than 16 records has a distinct ordinal at every rank.
+        let temporal = TEMPORAL_RANKS.map(|q| {
+            let wire = records[(records.len() - 1) * q / 16];
+            &wire[..wire.len().min(TEMPORAL_SAMPLE_BYTES)]
+        });
+        shared.consider(
+            records,
+            sizes,
+            compact_prefix(&temporal, MAX_WINDOW_PREFIX, TEMPORAL_MIN_REPEAT)?,
+            &mut independent,
+        )?;
+    }
+    let use_shared =
+        u128::from(shared.savings) > locals.iter().map(|p| u128::from(p.savings)).sum();
+    for (i, group) in records.chunks(GROUP_LEN).enumerate() {
+        let (plan, mask, coding) = if use_shared {
+            (
+                &shared,
+                shared.relative >> (i * GROUP_LEN),
+                Coding::WindowPrefixZstd,
+            )
+        } else {
+            (&locals[i], locals[i].relative, Coding::PrefixZstd)
+        };
+        let donor = if use_shared && i != 0 {
+            &[][..]
+        } else {
+            &plan.prefix
+        };
+        append(
+            writer,
+            entries,
+            donor,
+            independent.pack(donor)?,
+            Coding::Zstd,
+        )?;
+        let mut relative = FrameEncoder::new(&plan.prefix);
+        for (j, &wire) in group.iter().enumerate() {
+            let (packed, coding) = if mask & (1 << j) != 0 {
+                (relative.pack(wire)?, coding)
+            } else {
+                (independent.pack(wire)?, Coding::Zstd)
+            };
+            append(writer, entries, wire, packed, coding)?;
+        }
+    }
+    Ok(())
+}
+
+fn append(
+    writer: &mut impl Write,
+    entries: &mut Vec<Extent>,
+    wire: &[u8],
+    packed: &[u8],
+    compressed_coding: Coding,
+) -> Result<(), Error> {
+    let coding = if packed.len() < wire.len() {
+        compressed_coding
+    } else {
+        Coding::Plain
+    };
+    let start = entries.last().map_or(0, |last| last.end);
+    let end = start
+        .checked_add(packed.len() as u64)
+        .ok_or(Error::LengthMismatch)?;
+    writer.write_all(packed)?;
+    entries.push(Extent {
+        end,
+        wire_len: wire.len() as u64,
+        checksum: hardware_crc64(wire),
+        coding,
+    });
+    Ok(())
+}
+
+/// Write an immutable archive starting at offset zero of an empty destination.
+/// Each input is a complete wire record. Its ordinal is its position in `records`.
+/// Discard a partial destination if writing fails.
+///
+/// Each window of up to 64 records uses the cheaper of group dictionaries and
+/// a shared dictionary. The comparison includes dictionary storage. Each record
+/// can still use independent compression or plain bytes.
+pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
+    let slots = records
+        .len()
+        .checked_add(records.len().div_ceil(GROUP_LEN))
+        .ok_or(Error::LengthMismatch)?;
+    let index_len = directory_len(slots)?;
+    payload_len_to_usize(index_len as u64)?;
+    for wire in records {
+        payload_len_to_usize(wire.len() as u64)?;
+    }
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(slots)
+        .map_err(|_| Error::AllocationFailed {
+            bytes: (slots as u64).saturating_mul(size_of::<Extent>() as u64),
+        })?;
+    for records in records.chunks(RECORDS_PER_WINDOW) {
+        write_window(&mut writer, &mut entries, records)?;
+    }
+    let index = crate::encode_canonical_with_layout(&Directory { entries }, WireLayout::Dense)?;
+    if index.len() != index_len {
+        return Err(Error::LengthMismatch);
+    }
+    writer.write_all(&index)?;
+    writer.write_all(&(index.len() as u64).to_le_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct CachedWindow {
+    index: Option<usize>,
+    prefixes: [Option<Vec<u8>>; GROUPS_PER_WINDOW],
+}
+
+/// Seekable archive of byte-exact records. The reader retains the directory
+/// and lazily caches at most 2 MiB of decoded prefixes.
+pub struct WireArchive<R> {
+    reader: R,
+    entries: Vec<Extent>,
+    cache: Vec<CachedWindow>,
+}
+
+impl<R: Read + Seek> WireArchive<R> {
+    /// Verify the directory, physical extents and exact file length. Record
+    /// contents and prefixes are read and verified on demand.
+    pub fn open(mut reader: R) -> Result<Self, Error> {
+        let footer = reader.seek(SeekFrom::End(-(FOOTER_SIZE as i64)))?;
+        let mut length = [0; 8];
+        reader.read_exact(&mut length)?;
+        let index_len = u64::from_le_bytes(length);
+        let index_start = footer.checked_sub(index_len).ok_or(Error::LengthMismatch)?;
+        let index_len = payload_len_to_usize(index_len)?;
+        reader.seek(SeekFrom::Start(index_start))?;
+        let bytes = read_exact_vec(&mut reader, index_len)?;
+        let Directory { entries } = crate::decode_canonical_with_layout(&bytes, WireLayout::Dense)?;
+        let mut start = 0;
+        let mut prefix_len = 0;
+        let mut window_prefix_len = 0;
+        // Four local dictionaries together occupy at most RANKED_PREFIX.
+        let mut largest_window = RANKED_PREFIX;
+        for (i, e) in entries.iter().enumerate() {
+            let stored = e.end.checked_sub(start).ok_or(Error::LengthMismatch)?;
+            if e.end > index_start {
+                return Err(Error::LengthMismatch);
+            }
+            if i % (GROUP_LEN + 1) == 0 {
+                let first = (i / (GROUP_LEN + 1)).is_multiple_of(GROUPS_PER_WINDOW);
+                if first {
+                    window_prefix_len = e.wire_len;
+                }
+                let limit = if first {
+                    MAX_WINDOW_PREFIX
+                } else if window_prefix_len > MAX_PREFIX as u64 {
+                    0
+                } else {
+                    MAX_PREFIX
+                };
+                if e.wire_len > limit as u64 || !matches!(e.coding, Coding::Plain | Coding::Zstd) {
+                    return Err(Error::LengthMismatch);
+                }
+                largest_window = largest_window.max(e.wire_len as usize);
+                prefix_len = e.wire_len;
+            }
+            let valid = match e.coding {
+                Coding::Plain => stored == e.wire_len,
+                Coding::Zstd => stored > 0 && stored < e.wire_len,
+                Coding::PrefixZstd => {
+                    (1..=MAX_PREFIX as u64).contains(&prefix_len)
+                        && stored > 0
+                        && stored < e.wire_len
+                }
+                Coding::WindowPrefixZstd => {
+                    window_prefix_len > 0 && stored > 0 && stored < e.wire_len
+                }
+            };
+            if !valid {
+                return Err(Error::LengthMismatch);
+            }
+            start = e.end;
+        }
+        if entries.len() % (GROUP_LEN + 1) == 1 || start != index_start {
+            return Err(Error::LengthMismatch);
+        }
+        let slots = entries
+            .len()
+            .div_ceil(GROUP_LEN + 1)
+            .div_ceil(GROUPS_PER_WINDOW)
+            .min(CACHE_BYTES / largest_window);
+        let cache_bytes = slots * size_of::<CachedWindow>();
+        reserve_decode_allocation(cache_bytes)?;
+        let mut cache = Vec::new();
+        cache
+            .try_reserve_exact(slots)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: cache_bytes as u64,
+            })?;
+        cache.resize_with(slots, CachedWindow::default);
+        Ok(Self {
+            reader,
+            entries,
+            cache,
+        })
+    }
+
+    /// Number of addressable wire records.
+    pub fn len(&self) -> usize {
+        self.entries.len() - self.entries.len().div_ceil(GROUP_LEN + 1)
+    }
+
+    /// Whether the archive has zero records.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Restore a single original wire, enforcing the caller's uncompressed size
+    /// ceiling and Norito's archive limit before reading or allocating its body.
+    pub fn read(&mut self, index: usize, max_wire_len: usize) -> Result<Vec<u8>, Error> {
+        if index >= self.len() {
+            return Err(Error::LengthMismatch);
+        }
+        let group = index / GROUP_LEN;
+        let slot = index + group + 1;
+        let entry = self.entries[slot];
+        let len = payload_len_to_usize(entry.wire_len)?;
+        if len > max_wire_len {
+            return Err(Error::ArchiveLengthExceeded {
+                length: entry.wire_len,
+                limit: max_wire_len as u64,
+            });
+        }
+        let mut prefix = &[][..];
+        if matches!(entry.coding, Coding::PrefixZstd | Coding::WindowPrefixZstd) {
+            let window = group / GROUPS_PER_WINDOW;
+            let within = if entry.coding == Coding::WindowPrefixZstd {
+                0
+            } else {
+                group % GROUPS_PER_WINDOW
+            };
+            let slot = window % self.cache.len();
+            let cached = &mut self.cache[slot];
+            if cached.index != Some(window) {
+                *cached = CachedWindow {
+                    index: Some(window),
+                    ..Default::default()
+                };
+            }
+            if cached.prefixes[within].is_none() {
+                let owner = window * GROUPS_PER_WINDOW + within;
+                cached.prefixes[within] = Some(read_extent(
+                    &mut self.reader,
+                    &self.entries,
+                    owner * (GROUP_LEN + 1),
+                    &[],
+                )?);
+            }
+            prefix = cached.prefixes[within].as_deref().unwrap();
+        }
+        read_extent(&mut self.reader, &self.entries, slot, prefix)
+    }
+}
+
+fn read_exact_vec(reader: &mut impl Read, len: usize) -> Result<Vec<u8>, Error> {
+    reserve_decode_allocation(len)?;
+    let mut bytes = buffer(len)?;
+    bytes.resize(len, 0);
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_extent(
+    reader: &mut (impl Read + Seek),
+    entries: &[Extent],
+    slot: usize,
+    prefix: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let e = entries[slot];
+    let raw_len = payload_len_to_usize(e.wire_len)?;
+    let start = if slot == 0 { 0 } else { entries[slot - 1].end };
+    reader.seek(SeekFrom::Start(start))?;
+    let stored = read_exact_vec(reader, payload_len_to_usize(e.end - start)?)?;
+    let wire = if e.coding == Coding::Plain {
+        stored
+    } else {
+        if zstd_safe::find_frame_compressed_size(&stored).ok() != Some(stored.len())
+            || zstd_safe::get_frame_content_size(&stored).ok() != Some(Some(e.wire_len))
+        {
+            return Err(Error::LengthMismatch);
+        }
+        reserve_decode_allocation(raw_len)?;
+        let mut wire = buffer(raw_len)?;
+        let mut ctx =
+            DCtx::try_create().ok_or_else(|| io::Error::other("zstd decoder allocation"))?;
+        ctx.ref_prefix(prefix).map_err(zstd_error)?;
+        ctx.decompress(&mut wire, &stored).map_err(zstd_error)?;
+        if wire.len() != raw_len {
+            return Err(Error::LengthMismatch);
+        }
+        wire
+    };
+    if hardware_crc64(&wire) != e.checksum {
+        return Err(Error::ChecksumMismatch);
+    }
+    Ok(wire)
+}
+
+#[cfg(test)]
+mod tests;
