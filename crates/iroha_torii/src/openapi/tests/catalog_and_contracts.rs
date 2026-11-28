@@ -4,6 +4,63 @@ use super::*;
 
 #[cfg(feature = "app_api")]
 #[test]
+fn da_ingest_openapi_authored_responses_match_the_served_cache_policy() {
+    use iroha_torii_shared::route_catalog::data_availability::{INGEST, INGEST_PARTS};
+
+    let authored = canonical_document();
+    let served = compiled_spec();
+    for route in [INGEST, INGEST_PARTS] {
+        let path = route.path();
+        let responses = &authored["paths"][path]["post"]["responses"];
+        assert_eq!(
+            responses, &served["paths"][path]["post"]["responses"],
+            "{path}"
+        );
+        let responses = responses.as_object().expect("authored DA responses");
+        assert!(responses.contains_key("202"));
+        assert_eq!(responses.contains_key("200"), path == INGEST_PARTS.path());
+        let required_errors = [
+            "400", "401", "403", "406", "408", "409", "413", "415", "429", "500", "503", "507",
+        ];
+        for status in required_errors {
+            assert!(responses.contains_key(status), "{path} {status}");
+        }
+        if path == INGEST_PARTS.path() {
+            assert!(responses.contains_key("404") && responses.contains_key("422"));
+        }
+        for (status, response) in responses {
+            let header = &response["headers"]["Cache-Control"];
+            assert_eq!(header["required"].as_bool(), Some(true), "{path} {status}");
+            assert_eq!(
+                header["schema"]["const"].as_str(),
+                Some("private, no-store"),
+                "{path} {status}"
+            );
+            if status.starts_with('4') || status.starts_with('5') {
+                let content = response["content"]
+                    .as_object()
+                    .expect("error representations");
+                assert_eq!(
+                    content["application/json"]["schema"]["$ref"].as_str(),
+                    Some("#/components/schemas/ErrorEnvelope"),
+                    "{path} {status}"
+                );
+                if status == "406" {
+                    assert_eq!(content.len(), 1, "{path} {status}");
+                } else {
+                    assert_eq!(
+                        content["application/x-norito"]["schema"]["format"].as_str(),
+                        Some("binary"),
+                        "{path} {status}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "app_api")]
+#[test]
 fn wallet_call_and_original_reads_survive_compiled_openapi_projection() {
     use iroha_torii_shared::route_catalog::{
         application_api as calls, contracts_and_verification_keys as originals,
@@ -621,8 +678,8 @@ fn openapi_operations_equal_the_enabled_catalog_projection() {
     ))]
     assert_eq!(
         expected.len(),
-        652,
-        "the supported full Torii documentation profile must remain exactly 652 cataloged operations"
+        655,
+        "the supported full Torii documentation profile must contain all 655 cataloged operations"
     );
     let spec = generate_spec();
     let paths = spec
@@ -1196,7 +1253,32 @@ fn generated_spec_includes_documented_paths() {
         .and_then(Value::as_object)
         .expect("DA ingest response map");
     assert!(da_ingest_responses.contains_key("202"));
+    assert!(da_ingest_responses.contains_key("507"));
     assert!(!da_ingest_responses.contains_key("200"));
+    #[cfg(feature = "app_api")]
+    {
+        let path = route_catalog::data_availability::INGEST_PARTS.path();
+        let parts = &paths.get(path).expect("compiled multipart DA route")["post"];
+        assert_eq!(
+            parts["x-iroha-route-auth"]["stableRouteId"].as_str(),
+            Some("data_availability.ingest.parts")
+        );
+        let responses = parts["responses"].as_object().unwrap();
+        for status in ["200", "202", "409", "413", "422", "429", "503", "507"] {
+            assert!(
+                responses.contains_key(status),
+                "missing DA upload status {status}"
+            );
+        }
+        let schema = &parts["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(
+            schema["properties"]["next_part"]["maximum"].as_u64(),
+            Some(
+                (iroha_torii_shared::da::upload::DA_UPLOAD_MAX_BYTES
+                    / iroha_torii_shared::da::upload::DA_UPLOAD_PART_BYTES) as u64
+            )
+        );
+    }
     #[cfg(feature = "connect")]
     assert!(paths.contains_key("/v1/connect/session"));
     #[cfg(not(feature = "connect"))]

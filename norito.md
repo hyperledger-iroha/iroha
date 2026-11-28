@@ -549,6 +549,14 @@ failure. This isolation does not reset enclosing resource counters: nested or
 repeated decodes continue charging the original caller's budget, and a refusal
 retains its original scope identity.
 
+`core::with_decode_depth_scope` lets a schema-directed dynamic container enter
+the same existing nested-value guard as a typed field decoder. It preserves
+the original budget's refusal and restores depth on success or failure; it
+neither resets cumulative counters nor grants schema or allocation authority.
+The new, unselected [generic carrier codec](specs/runtime/generic_carriers_v1.md)
+uses it for its explicitly defined container grammar. No native Norito layout
+changes through this scope helper.
+
 `ArchiveView::decode_exact_with<T, R, F>` keeps `T` as the original wire
 schema and padding owner while permitting a callback to return a different
 result `R`, such as a borrowed payload view with prepaid field allocations.
@@ -1848,6 +1856,44 @@ accept only `None`.
 Encoders choose compression explicitly (`to_compressed_bytes`) or via the
 adaptive helper (`to_bytes_auto`) that applies deterministic heuristics. The
 chosen algorithm is recorded in the header; there is no on-wire negotiation.
+
+### Streaming media compression
+
+Kaigi’s video encoder losslessly compresses the plane records of each frame
+when Zstandard reduces the transmitted byte count. Bit 7 of the frame flags
+advertises this encoding. [Video chunk payload](specs/norito_streaming.md#video-chunk-payload)
+
+At nonzero quantizers, the video encoder can refresh all planes within a
+segment when prediction from the previous decoded frame increases texture energy.
+Video quantization favors zero at equal error, and luma RDO ranks
+coefficients by reconstruction gain per block record. A centered-energy bound
+lets the encoder emit the DC delta and end marker directly when every AC
+level must quantize to zero. It computes the residual sums and squared sums
+for one row of blocks at a time. The forward transform folds the block into four
+reflection groups. Within each group it evaluates frequencies in order of quantization weight
+and stops when the remaining levels are provably zero. Integer dot products
+produce the retained coefficients directly from the source and predictor rows,
+with reference-order evaluation at ambiguous binary64 rounding boundaries. On
+AArch64, bounded eight-bit dot products can certify four low-magnitude levels
+at a time. At Q16, a block whose energy permits only zero or unit AC levels
+can use signed-byte projections directly on its source rows. The encoder stops
+when the remaining energy cannot support the next frequency. The transform carries the positions of surviving AC levels directly
+into the run/level writer. Prediction
+reuses the reference pixels when all residual levels quantize to zero.
+The bundled entropy recorder counts repeated low-frequency patterns and neutral
+zero suffixes by multiplicity. A suffix starts once the occupied coefficients
+can no longer affect a neighbor or preceding-level context. The recorder
+tabulates singleton context IDs and accounts for a suffix once per tile and
+frame class. Unmapped sparse prefixes with the same occupied
+AC positions share their context sequence across signs. On a fresh report the
+recorder fills singleton zero symbols together and expands runs of DC blocks
+with equal significance from contiguous periods of eight tiles. Matching aligned spans in successive reports
+reuse both the records and their projected symbols. The encoder writes luma
+and chroma run/level records directly into the frame buffer.
+Reconstruction sums the contributions of the nonzero coefficients in raster
+order. The native audio encoder scores step
+sizes against the receiver's reconstructed samples.
+[Streaming quantization and rate model](specs/norito_streaming_math_notes.md#encoder-decisions)
 
 ## Schema Hash Details
 
