@@ -1052,7 +1052,7 @@ pub fn verify_circuit<C: PastaCurve>(
     bytes: &[u8],
     circuit: &dyn Circuit<F<C>>,
 ) -> Result<(), String> {
-    let fixed = fixed_for_verifier(shape, gens, circuit, &inst.io, None)?;
+    let fixed = fixed_for_instance(shape, gens, circuit, &inst.io, None)?;
     verify_inner(
         shape,
         gens,
@@ -1077,16 +1077,13 @@ pub fn fixed_for<C: PastaCurve>(
     circuit: &dyn Circuit<F<C>>,
     io: &[F<C>],
 ) -> Vec<Aff<C>> {
-    let mut fixed = wallet_commitments::<C>(circuit, io)
-        .expect("a trusted instance names valid wallet row commitments");
-    fixed.extend(fixed_commitments(shape, gens, circuit));
-    fixed
+    fixed_for_instance(shape, gens, circuit, io, None)
+        .expect("a trusted instance has a valid fixed-row layout and wallet commitments")
 }
 
-/// Fixed-row assembly at the verifier boundary. Check the wallet inputs
-/// before assembling the circuit's ordinary verification-key commitments.
-/// A mounted key contains only the circuit constants for these generators.
-fn fixed_for_verifier<C: PastaCurve>(
+/// Decode this instance's wallet rows and append the ordinary circuit constants.
+/// A mounted key must be the circuit's key on these exact generators.
+pub(crate) fn fixed_for_instance<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,
     circuit: &dyn Circuit<F<C>>,
@@ -1512,7 +1509,18 @@ impl<C: PastaCurve> LinkedPhase1<'_, C> {
     /// for byte [`prove_linked_built`]'s over the prepared arguments, the
     /// replayed stream and `Link::First { rho, r }`, with the first-phase
     /// rows committed once. Returns the proof, the squeezed d and R.
-    pub fn prove_first(mut self, rho: [u8; 32], r: [u8; 32]) -> (Proof<C>, [u8; 32], [u8; 32]) {
+    pub fn prove_first(self, rho: [u8; 32], r: [u8; 32]) -> (Proof<C>, [u8; 32], [u8; 32]) {
+        let fixed = fixed_for(&self.shape, self.gens, self.circuit, &self.inst.io);
+        self.prove_first_with_fixed(rho, r, &fixed)
+    }
+
+    /// Finish after the caller has assembled all fixed rows for this instance.
+    pub(crate) fn prove_first_with_fixed(
+        mut self,
+        rho: [u8; 32],
+        r: [u8; 32],
+        fixed: &[Aff<C>],
+    ) -> (Proof<C>, [u8; 32], [u8; 32]) {
         if crate::prof::memory_enabled() {
             println!(
                 "prover retained first phase {}: {} row commitments, {} B held since its preparation",
@@ -1521,7 +1529,6 @@ impl<C: PastaCurve> LinkedPhase1<'_, C> {
                 self.retained_bytes()
             );
         }
-        let fixed = fixed_for(&self.shape, self.gens, self.circuit, &self.inst.io);
         let rows = std::mem::take(&mut self.rows);
         let (proof, _, out) = prove_rows(
             &self.shape,
@@ -1534,7 +1541,7 @@ impl<C: PastaCurve> LinkedPhase1<'_, C> {
             &[],
             &Link::First { rho, r },
             self.circuit,
-            &fixed,
+            fixed,
             Some(rows),
         );
         let (word, r) = out.expect("linked proof");
@@ -2183,6 +2190,7 @@ pub fn prove_linked_built<C: PastaCurve>(
     link: &Link,
     circuit: &dyn Circuit<F<C>>,
 ) -> (Proof<C>, [u8; 32], [u8; 32]) {
+    let fixed = fixed_for(shape, gens, circuit, &inst.io);
     prove_linked_witness(
         shape,
         gens,
@@ -2191,9 +2199,11 @@ pub fn prove_linked_built<C: PastaCurve>(
         rng,
         link,
         circuit,
+        &fixed,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_linked_witness<C: PastaCurve>(
     shape: &Shape,
     gens: &Gens<C>,
@@ -2202,8 +2212,8 @@ pub(crate) fn prove_linked_witness<C: PastaCurve>(
     rng: &mut SpikeRng,
     link: &Link,
     circuit: &dyn Circuit<F<C>>,
+    fixed: &[Aff<C>],
 ) -> (Proof<C>, [u8; 32], [u8; 32]) {
-    let fixed = fixed_for(shape, gens, circuit, &inst.io);
     let (proof, _, out) = prove_rows(
         shape,
         gens,
@@ -2215,7 +2225,7 @@ pub(crate) fn prove_linked_witness<C: PastaCurve>(
         &[],
         link,
         circuit,
-        &fixed,
+        fixed,
         None,
     );
     let (word, r) = out.expect("linked proof");
@@ -2301,7 +2311,7 @@ pub(crate) fn verify_linked_circuit_deciding<
     circuit: &dyn Circuit<F<C>>,
     mounted_key: Option<&[Aff<C>]>,
 ) -> Result<(VerifiedLink<F<C>>, D), String> {
-    let fixed = fixed_for_verifier(shape, gens, circuit, &inst.io, mounted_key)?;
+    let fixed = fixed_for_instance(shape, gens, circuit, &inst.io, mounted_key)?;
     verify_inner_deciding::<C, D>(shape, gens, inst, bytes, true, &[], link, circuit, &fixed)
         .map(|(o, decision)| (o.expect("linked"), decision))
 }
@@ -2634,6 +2644,10 @@ mod wallet_input_tests {
         let commitment = row_commitment(&shape, &gens, &wit.w[last..]);
         inst.io.extend(limbs_of_point::<Vesta>(&commitment));
         let fixed = fixed_for(&shape, &gens, &WalletToy, &inst.io);
+        let mounted =
+            |io: &[F<Vesta>]| fixed_for_instance(&shape, &gens, &WalletToy, io, Some(&[]));
+        assert_eq!(mounted(&inst.io).unwrap(), fixed);
+        assert!(fixed_for_instance(&shape, &gens, &WalletToy, &inst.io, Some(&fixed)).is_err());
         let (proof, _) = prove_circuit(&shape, &gens, &inst, &wit, &mut rng, &WalletToy);
         let bytes = proof.to_bytes();
         assert!(verify_circuit(&shape, &gens, &inst, &bytes, &WalletToy).is_ok());
@@ -2651,6 +2665,7 @@ mod wallet_input_tests {
         );
 
         let rejected = |bad: &Instance<F<Vesta>>, label: &str| {
+            assert!(mounted(&bad.io).is_err(), "{label}");
             assert!(
                 verify_circuit(&shape, &gens, bad, &bytes, &WalletToy).is_err(),
                 "uncached verifier: {label}"
@@ -2688,6 +2703,7 @@ mod wallet_input_tests {
         );
         let mut other_inst = inst.clone();
         other_inst.io[r1cs::NUM_PUBLIC..].copy_from_slice(&limbs_of_point::<Vesta>(&other));
+        assert_eq!(mounted(&other_inst.io).unwrap(), vec![other]);
         assert_eq!(
             verify_circuit_with(&shape, &gens, &other_inst, &bytes, &WalletToy, &fixed),
             Err("cached wallet commitments do not match instance io".into())
@@ -3220,6 +3236,8 @@ mod retained_phase1_tests {
                 fill.clone(),
             ))
         };
+        let key = fixed_commitments(&shape, &gens, &c);
+        let mounted = fixed_for_instance(&shape, &gens, &c, &inst.io, Some(&key)).unwrap();
         let (owned_secondary, owned_rho, owned_r) = prove_linked_witness(
             &shape,
             &gens,
@@ -3228,6 +3246,7 @@ mod retained_phase1_tests {
             &mut SpikeRng::new(b"retained first phase, secondary"),
             &Link::Second { d, rlc: &fallback },
             &c,
+            &mounted,
         );
         assert_eq!(owned_secondary.to_bytes(), secondary.to_bytes());
         assert_eq!((owned_rho, owned_r), (rho, r));
@@ -3251,7 +3270,7 @@ mod retained_phase1_tests {
             retain_linked_witness(&shape, &gens, &inst, owned(), &mut SpikeRng::new(seed), &c);
         assert_eq!(first.digest(), d);
         assert!(first.retained_bytes() >= original.len() * std::mem::size_of::<F<C>>());
-        let (owned_first, owned_d, owned_r) = first.prove_first(rho, r);
+        let (owned_first, owned_d, owned_r) = first.prove_first_with_fixed(rho, r, &mounted);
         assert_eq!(
             owned_first.to_bytes(),
             bytes,
