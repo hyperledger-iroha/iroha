@@ -362,6 +362,49 @@ fn unit_enum_validates_payload_after_resolving_the_tag() {
 }
 
 #[test]
+fn unit_variant_constructor_allows_a_caller_named_str() {
+    use std::ffi::CStr as str;
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        Alpha,
+    }
+    let input: &str = c"{\"kind\":\"Alpha\",\"payload\":null}";
+    assert_eq!(
+        json::from_json::<Unit>(input.to_str().unwrap()).unwrap(),
+        Unit::Alpha
+    );
+}
+
+#[test]
+fn malformed_unit_payload_does_not_drop_an_unaccepted_enum() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(JsonDeserialize)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        Alpha,
+        Beta,
+    }
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for kind in ["Alpha", "Beta", "Unknown"] {
+        let input = format!(r#"{{"kind":"{kind}","payload":false}}"#);
+        assert!(json::from_json::<Unit>(&input).is_err());
+        assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+    }
+    let value = json::from_json::<Unit>(r#"{"kind":"Beta","payload":null}"#).unwrap();
+    assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+    drop(value);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn plain_unicode_key_borrows_the_original_utf8_after_a_nonzero_start() {
     let text = r#"π"long field λ name" : 0"#;
     let (key, suffix) = {

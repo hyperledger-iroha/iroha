@@ -3114,7 +3114,7 @@ fn derive_enum_json_deserialize(
         let variant_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
         match &variant.fields {
             Fields::Unit if unit_only => {
-                arms.push(quote!(#variant_lit => Self::#v_ident));
+                arms.push(quote!(#variant_lit => || Self::#v_ident));
             }
             Fields::Unit => {
                 arms.push(quote! {
@@ -3316,12 +3316,12 @@ fn derive_enum_json_deserialize(
     ));
     let dispatch = if unit_only {
         quote! {
-            let tag = (match tag.as_str() {
+            let tag: (fn() -> Self, _) = (match tag.as_str() {
                 #(#arms,)*
                 _ => return Err(#unknown),
             }, tag.as_str());
             norito::json::Parser::parse_unit_variant(__norito_content_str, tag.1)?;
-            Ok(tag.0)
+            Ok((tag.0)())
         }
     } else {
         quote! { match tag.as_str() { #(#arms,)* _ => Err(#unknown) } }
