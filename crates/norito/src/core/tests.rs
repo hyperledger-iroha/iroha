@@ -15,14 +15,14 @@ fn schema_directed_depth_scope_preserves_original_refusal_and_restores_depth() {
         })
         .unwrap_err();
         assert_eq!(refused.kind(), DecodeAttemptErrorKind::EnclosingLimit);
-        assert!(matches!(
-            refused.error(),
-            Error::NestingDepthExceeded {
+        assert_eq!(
+            refused.error().decode_resource_error(),
+            Some(DecodeResourceError::NestingDepthExceeded {
                 depth: 2,
                 limit: 1,
-                ..
-            }
-        ));
+                context: "decode budget",
+            })
+        );
         assert!(with_decode_depth_scope(|| Ok(())).is_ok());
         assert!(with_decode_depth_scope::<()>(|| Err(Error::LengthMismatch)).is_err());
         assert!(with_decode_depth_scope(|| Ok(())).is_ok());
