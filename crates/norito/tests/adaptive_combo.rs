@@ -272,6 +272,85 @@ fn combo_policy_can_force_dictionary() {
         .collect();
     assert_eq!(decoded, expected);
 }
+
+#[test]
+fn combo_selects_the_shorter_complete_name_encoding() {
+    let long = "x".repeat(256);
+    let cases = [
+        (vec!["JPY"; 32], std::cmp::Ordering::Less),
+        (["あ", "い"].repeat(8), std::cmp::Ordering::Less),
+        (vec!["hello"; 3], std::cmp::Ordering::Equal),
+        (
+            [vec![long.as_str()], vec![""; 15]].concat(),
+            std::cmp::Ordering::Greater,
+        ),
+        (vec!["", "", ""], std::cmp::Ordering::Greater),
+    ];
+    for (names, expected_order) in cases {
+        let rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (i as u64, name, (i % 7) as u32, i % 2 == 0))
+            .collect();
+        let offsets = encode_ncb_u64_str_u32_bool_with_policy(
+            &rows,
+            ComboPolicy::default().with_dictionary(false),
+        );
+        let dictionary = encode_ncb_u64_str_u32_bool_with_policy(
+            &rows,
+            ComboPolicy::default().with_dictionary(true),
+        );
+        assert_eq!(dictionary.len().cmp(&offsets.len()), expected_order);
+        let auto = ncb::encode_ncb_u64_str_u32_bool(&rows);
+        assert_eq!(
+            auto,
+            if dictionary.len() < offsets.len() {
+                dictionary
+            } else {
+                offsets
+            }
+        );
+        let decoded = decode_ncb_str_u32_bool(&auto);
+        assert_eq!(decoded.len(), rows.len());
+        for ((id, name, value, flag), expected) in decoded.iter().zip(rows) {
+            assert_eq!((*id, name.as_str(), *value, *flag), expected);
+        }
+    }
+}
+
+#[test]
+fn combo_forced_dictionary_respects_distinct_entry_cap() {
+    let cap = norito::core::heuristics::get().combo_dict_max_entries;
+    let names: Vec<_> = (0..=cap).map(|i| format!("name-{i}")).collect();
+    let rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (i as u64, name.as_str(), i as u32, true))
+        .collect();
+    let force = ComboPolicy::default().with_dictionary(true);
+    let at_cap = encode_ncb_u64_str_u32_bool_with_policy(&rows[..cap], force);
+    assert_ne!(at_cap[4] & 0x80, 0);
+    let over_cap = encode_ncb_u64_str_u32_bool_with_policy(&rows, force);
+    let offsets = encode_ncb_u64_str_u32_bool_with_policy(
+        &rows,
+        ComboPolicy::default().with_dictionary(false),
+    );
+    assert_eq!(over_cap, offsets);
+}
+
+#[test]
+#[should_panic(expected = "NCB row count or name offsets exceed u32")]
+fn combo_rejects_overflowing_plain_offsets_when_the_dictionary_is_over_cap() {
+    let cap = norito::core::heuristics::get().combo_dict_max_entries;
+    let unique: Vec<_> = (0..=cap).map(|i| i.to_string()).collect();
+    let large = "a".repeat(1024 * 1024);
+    let mut rows: Vec<_> = unique
+        .iter()
+        .map(|name| (1, name.as_str(), 2, true))
+        .collect();
+    rows.extend(std::iter::repeat_n((1, large.as_str(), 2, true), 4096));
+    ncb::encode_ncb_u64_str_u32_bool(&rows);
+}
 #[test]
 fn combo_policy_can_disable_id_delta() {
     const ID_DELTA_BIT: u8 = 0x40;
@@ -334,4 +413,21 @@ fn combo_policy_can_force_id_delta() {
         .map(|(id, s, v, b)| (*id, s.clone(), *v, *b))
         .collect();
     assert_eq!(decoded, expected);
+}
+
+#[test]
+fn combo_forced_id_deltas_require_signed_wire_range() {
+    let policy = ComboPolicy::default().with_id_delta(true);
+    for (first, second, fits) in [
+        (0, i64::MAX as u64, true),
+        (0, 1u64 << 63, false),
+        (1u64 << 63, 0, true),
+        ((1u64 << 63) + 1, 0, false),
+    ] {
+        let rows = [(first, "a", 0, false), (second, "b", 1, true)];
+        let bytes = encode_ncb_u64_str_u32_bool_with_policy(&rows, policy);
+        assert_eq!(bytes[4] & 0x40 != 0, fits);
+        let view = view_ncb_u64_str_u32_bool(&bytes).unwrap();
+        assert_eq!((view.id(0), view.id(1)), (first, second));
+    }
 }

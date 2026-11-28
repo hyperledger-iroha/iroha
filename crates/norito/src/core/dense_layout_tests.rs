@@ -103,6 +103,89 @@ fn compact<T: SerializePayload>(value: &T) -> Vec<u8> {
 }
 
 #[test]
+fn storage_records_restore_the_callers_layout_and_read_independently() {
+    for value in records() {
+        let plain = crate::encode_canonical_with_layout(&value, WireLayout::Dense).unwrap();
+        let bytes = {
+            let _outer = DecodeFlagsGuard::enter(WireLayout::Fixed.code());
+            let bytes = crate::to_storage_bytes(&value).unwrap();
+            assert_eq!(
+                current_decode_flags_effective(),
+                Some(WireLayout::Fixed.code())
+            );
+            bytes
+        };
+        assert_eq!(
+            Header::read(bytes.as_slice()).unwrap().layout(),
+            WireLayout::Dense
+        );
+        assert!(bytes.len() <= plain.len());
+        // The largest fixture expands well beyond the default allocation budget
+        // for its compressed length. Use a finite budget from the known value.
+        let limits = crate::canonical_decode_limits(plain.len());
+        assert_eq!(
+            crate::decode_from_bytes_with_limits::<Record>(&bytes, limits).unwrap(),
+            value
+        );
+        if Header::read(bytes.as_slice()).unwrap().compression == Compression::None {
+            assert_eq!(bytes, plain);
+        }
+    }
+}
+
+#[test]
+fn storage_keeps_plain_tiny_and_incompressible_records() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let mut random = vec![0_u8; 1024];
+    StdRng::seed_from_u64(17).fill(&mut random[..]);
+    for value in [Vec::new(), vec![7; 30], random] {
+        let bytes = crate::to_storage_bytes(&value).unwrap();
+        assert_eq!(
+            bytes,
+            crate::encode_canonical_with_layout(&value, WireLayout::Dense).unwrap()
+        );
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn storage_point_reads_preserve_the_frame_allocation_budget() {
+    let value = vec![0_u8; 256 * 1024];
+    let frame = crate::to_storage_bytes(&value).unwrap();
+    assert!(matches!(
+        crate::decode_from_bytes::<Vec<u8>>(&frame),
+        Err(Error::TotalAllocationExceeded { .. })
+    ));
+    let limits = crate::canonical_decode_limits(value.len() + Header::SIZE);
+    assert_eq!(
+        crate::decode_from_bytes_with_limits::<Vec<u8>>(&frame, limits).unwrap(),
+        value
+    );
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn storage_compresses_single_and_multiple_zstd_blocks() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let block = zstd::zstd_safe::BLOCKSIZE_MAX as usize;
+    // The three-byte dense count is part of the payload size.
+    for length in [block - 4, block - 3, block - 2] {
+        let mut value = vec![0_u8; length];
+        StdRng::seed_from_u64(23).fill(&mut value[..length / 2]);
+        let bytes = crate::to_storage_bytes(&value).unwrap();
+        let header = Header::read(bytes.as_slice()).unwrap();
+        assert_eq!(header.compression, Compression::Zstd);
+        assert_eq!(header.length as usize, length + 3);
+        let body = &bytes[Header::SIZE..];
+        assert_eq!(
+            zstd::zstd_safe::find_frame_compressed_size(body).unwrap(),
+            body.len()
+        );
+        assert_eq!(crate::decode_from_bytes::<Vec<u8>>(&bytes).unwrap(), value);
+    }
+}
+
+#[test]
 fn byte_vectors_carry_a_varint_count_and_raw_bytes() {
     let value = vec![1_u8, 2, 3];
     assert_eq!(dense(&value), [3, 1, 2, 3]);

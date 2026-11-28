@@ -10,6 +10,46 @@ use iroha_data_model::{
 use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
 use norito::core::{DecodeFlagsGuard, Header, frame_bare_with_header_flags, header_flags};
 use std::fmt::Debug;
+
+#[test]
+fn independent_storage_records_restore_signed_rpc_frames() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let manifest: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../fixtures/norito_rpc/transaction_fixtures.manifest.json"
+    ))
+    .unwrap();
+    for fixture in manifest["fixtures"].as_array().unwrap() {
+        let signed = STANDARD
+            .decode(fixture["signed_base64"].as_str().unwrap())
+            .unwrap();
+        let tx: SignedTransaction = norito::decode_canonical(&signed).unwrap();
+        let storage = norito::to_storage_bytes(&tx).unwrap();
+        let restored: SignedTransaction = norito::decode_from_bytes(&storage).unwrap();
+        assert_eq!(norito::encode_canonical(&restored).unwrap(), signed);
+    }
+}
+
+#[test]
+fn independent_storage_records_restore_captured_block_wire() {
+    let history = [
+        include_bytes!("../../../fixtures/core/first_release_history/block-1.wire").as_slice(),
+        include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").as_slice(),
+        include_bytes!("../../../fixtures/core/first_release_history/block-3.wire").as_slice(),
+        include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt")
+            .as_slice(),
+    ];
+    for wire in history {
+        let block = decode_framed_signed_block(wire).unwrap();
+        let frame = norito::to_storage_bytes(&block).unwrap();
+        assert_eq!(
+            Header::read(frame.as_slice()).unwrap().layout(),
+            norito::core::WireLayout::Dense
+        );
+        let restored: SignedBlock = norito::decode_from_bytes(&frame).unwrap();
+        assert_eq!(restored.encode_wire().unwrap(), wire);
+    }
+}
 #[derive(Clone, Copy)]
 struct LayoutCandidate {
     name: &'static str,

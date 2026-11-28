@@ -15,8 +15,8 @@ use iroha_schema::IntoSchema;
 use norito::{
     codec::{Decode, Encode},
     core::{
-        Compression, Error as NoritoFrameError, MAGIC, VERSION_MAJOR, VERSION_MINOR,
-        default_encode_flags, hardware_crc64 as norito_crc64,
+        Compression, Error as NoritoFrameError, VERSION_MAJOR, VERSION_MINOR, default_encode_flags,
+        hardware_crc64 as norito_crc64,
     },
 };
 #[cfg(any(test, feature = "transparent_api"))]
@@ -1138,12 +1138,8 @@ impl SignedBlock {
     /// Returns [`NoritoFrameError`] if the Norito header cannot be emitted with the V1 layout
     /// flags.
     pub fn canonical_wire(&self) -> Result<SignedBlockWire, NoritoFrameError> {
-        let payload = encode_signed_block_payload(self);
-        let version = Self::WIRE_VERSION;
-        let mut frame = Vec::with_capacity(1 + norito::core::Header::SIZE + payload.len());
-        frame.push(version);
-        write_signed_block_header(&payload, &mut frame)?;
-        frame.extend_from_slice(&payload);
+        let frame = norito::encode_canonical_with_prefix(self, &[Self::WIRE_VERSION])?;
+        enforce_payload_len_limit(frame.len() - (1 + norito::core::Header::SIZE))?;
         Ok(SignedBlockWire { frame })
     }
     fn get_genesis_block_creation_time(transactions: &[SignedTransaction]) -> u64 {
@@ -1476,6 +1472,10 @@ impl fmt::Display for error::BlockRejectionReason {
         }
     }
 }
+// SignedBlockWire places its payload immediately after the version and header.
+// Its typed Norito frame must have zero alignment padding on every target.
+const _: () = assert!(norito::core::Header::SIZE.is_multiple_of(align_of::<SignedBlock>()));
+
 /// Canonical wire representation of a [`SignedBlock`], owning only its framed bytes.
 #[derive(Clone)]
 pub struct SignedBlockWire {
@@ -1506,31 +1506,6 @@ impl SignedBlockWire {
         let header_size = norito::core::Header::SIZE;
         &self.frame[1 + header_size..]
     }
-}
-fn write_signed_block_header(payload: &[u8], out: &mut Vec<u8>) -> Result<(), NoritoFrameError> {
-    enforce_payload_len_limit(payload.len())?;
-    out.extend_from_slice(MAGIC.as_slice());
-    out.push(VERSION_MAJOR);
-    out.push(VERSION_MINOR);
-    out.extend_from_slice(&norito::schema::identity::frame_hash::<SignedBlock>());
-    out.push(Compression::None as u8);
-    let len = u64::try_from(payload.len()).map_err(|_| NoritoFrameError::LengthMismatch)?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&norito_crc64(payload).to_le_bytes());
-    #[cfg(debug_assertions)]
-    if norito::debug_trace_enabled() {
-        eprintln!(
-            "write_signed_block_header default_flags=0x{:02x}",
-            default_encode_flags()
-        );
-    }
-    let encode_flags = default_encode_flags();
-    #[cfg(debug_assertions)]
-    if norito::debug_trace_enabled() {
-        eprintln!("write_signed_block_header flags=0x{encode_flags:02x}");
-    }
-    out.push(encode_flags);
-    Ok(())
 }
 fn validate_signed_block_header(payload: &[u8]) -> Result<(), NoritoFrameError> {
     let header_size = norito::core::Header::SIZE;
@@ -1641,32 +1616,11 @@ fn borrow_framed_signed_block_payload(bytes: &[u8]) -> Result<(u8, &[u8]), Norit
     validate_signed_block_header(framed_payload)?;
     Ok((version, framed_payload))
 }
-fn encode_signed_block_payload<T: norito::core::SerializePayload>(block: &T) -> Vec<u8> {
-    norito::core::reset_decode_state();
-    norito::codec::encode_adaptive(block)
-}
 fn decode_framed_versioned_signed_block_inner(
     version: u8,
     framed_payload: &[u8],
     source: &[u8],
 ) -> Result<SignedBlock, NoritoFrameError> {
-    struct CanonicalSource<'a> {
-        remaining: &'a [u8],
-        mismatch: bool,
-    }
-    impl std::io::Write for CanonicalSource<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.remaining.get(..bytes.len()) != Some(bytes) {
-                self.mismatch = true;
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            self.remaining = &self.remaining[bytes.len()..];
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     if version != SignedBlock::WIRE_VERSION {
         return Err(NoritoFrameError::UnsupportedVersion {
             found: version,
@@ -1686,22 +1640,10 @@ fn decode_framed_versioned_signed_block_inner(
     if canonical_len != source.len() {
         return Err(NoritoFrameError::NonCanonicalEncoding);
     }
-    let mut canonical = CanonicalSource {
-        remaining: source,
-        mismatch: false,
-    };
-    if std::io::Write::write_all(&mut canonical, &[version]).is_err() {
-        return Err(NoritoFrameError::NonCanonicalEncoding);
-    }
-    let encoded = norito::core::write_canonical_to_writer(&block, &mut canonical);
-    if canonical.mismatch {
-        return Err(NoritoFrameError::NonCanonicalEncoding);
-    }
-    // A serializer resource error without a byte mismatch is still the original error.
-    encoded?;
-    if !canonical.remaining.is_empty() {
-        return Err(NoritoFrameError::NonCanonicalEncoding);
-    }
+    let framed_source = source
+        .strip_prefix(&[version])
+        .ok_or(NoritoFrameError::NonCanonicalEncoding)?;
+    norito::verify_exact_canonical_frame(&block, framed_source)?;
     Ok(block)
 }
 pub mod prelude {

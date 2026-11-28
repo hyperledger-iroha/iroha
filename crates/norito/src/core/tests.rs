@@ -3385,3 +3385,16 @@ fn raw_shape_inspection_does_not_preempt_canonical_root_refusal() {
         );
     }
 }
+
+#[test]
+fn fixed_prefix_keeps_the_inner_frame_exact_under_another_layout() {
+    let value = vec![7_u64; 300];
+    let expected = crate::encode_canonical(&value).unwrap();
+    let _ambient = DecodeFlagsGuard::enter(WireLayout::Dense.code());
+    for prefix in [&[][..], &[1][..], b"abc"] {
+        let bytes = crate::encode_canonical_with_prefix(&value, prefix).unwrap();
+        assert_eq!(&bytes[..prefix.len()], prefix);
+        assert_eq!(&bytes[prefix.len()..], expected);
+    }
+    assert_eq!(effective_layout_flags(), WireLayout::Dense.code());
+}

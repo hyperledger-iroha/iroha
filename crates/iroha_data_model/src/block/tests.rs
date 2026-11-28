@@ -5,6 +5,7 @@ use crate::consensus::NposConsensusEffects;
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature};
 use iroha_version::codec::EncodeVersioned;
 use norito::codec::{DecodeAll as _, Encode};
+use norito::core::MAGIC;
 use std::num::NonZeroU64;
 // Bring commonly used types referenced in transparent API tests.
 #[cfg(feature = "transparent_api")]
@@ -54,7 +55,13 @@ fn test_network_id() -> crate::NetworkId {
 fn frame_block_payload(version: u8, payload: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(1 + norito::core::Header::SIZE + payload.len());
     framed.push(version);
-    write_signed_block_header(payload, &mut framed).expect("canonical V1 block header");
+    framed.extend_from_slice(&MAGIC);
+    framed.extend_from_slice(&[VERSION_MAJOR, VERSION_MINOR]);
+    framed.extend_from_slice(&norito::schema::identity::frame_hash::<SignedBlock>());
+    framed.push(Compression::None as u8);
+    framed.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    framed.extend_from_slice(&norito_crc64(payload).to_le_bytes());
+    framed.push(default_encode_flags());
     framed.extend_from_slice(payload);
     framed
 }
@@ -1108,8 +1115,7 @@ fn canonical_wire_deframe_roundtrip() {
 #[test]
 fn framed_decode_borrows_payload_from_original_wire() {
     let wire_version = SignedBlock::WIRE_VERSION;
-    let mut framed = vec![wire_version];
-    write_signed_block_header(&[], &mut framed).expect("write empty canonical frame header");
+    let framed = frame_block_payload(SignedBlock::WIRE_VERSION, &[]);
     let (version, payload) = borrow_framed_signed_block_payload(&framed)
         .expect("canonical frame header must be borrowable");
     assert_eq!(version, wire_version);
@@ -1136,7 +1142,13 @@ fn canonical_wire_matches_framed_payload() {
         commit_certificate: None,
     };
     let versioned = headerless_block_fixture(&block);
-    let canonical = block.canonical_wire().expect("canonical wire");
+    let canonical = {
+        let _ambient =
+            norito::core::DecodeFlagsGuard::enter(norito::core::WireLayout::Dense.code());
+        let wire = block.canonical_wire().expect("canonical wire");
+        assert!(norito::core::dense_layout_active());
+        wire
+    };
     let framed = frame_block_payload(versioned[0], &versioned[1..]);
     assert_eq!(canonical.version(), SignedBlock::WIRE_VERSION);
     assert_eq!(canonical.version(), versioned[0]);
@@ -1429,6 +1441,17 @@ fn framed_decode_counts_canonical_size_before_materialization() {
         decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &wrong_identity,).is_err(),
         "equal byte count never substitutes for exact canonical equality"
     );
+    // The other source has the same extent, version and a valid checksum of its
+    // own. Its payload still has to match the particular block just decoded.
+    let mut different = wire.clone();
+    let payload_start = 1 + norito::core::Header::SIZE;
+    different[payload_start] ^= 1;
+    let checksum = norito_crc64(&different[payload_start..]);
+    different[32..40].copy_from_slice(&checksum.to_le_bytes());
+    assert!(matches!(
+        decode_framed_versioned_signed_block_inner(wire[0], &wire[1..], &different),
+        Err(NoritoFrameError::NonCanonicalEncoding)
+    ));
 }
 #[test]
 fn set_da_commitments_updates_header_hash() {

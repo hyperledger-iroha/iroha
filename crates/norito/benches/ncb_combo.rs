@@ -111,6 +111,35 @@ fn bench_combo(c: &mut Criterion) {
         });
     }
     g.finish();
+    let mut names_group = c.benchmark_group("combo_name_selection");
+    for (case, distinct, width) in [
+        ("short_repeated", 4, 3),
+        ("long_repeated", 37, 9),
+        ("all_unique", 4096, 9),
+    ] {
+        let names: Vec<String> = (0..distinct).map(|i| format!("{i:0width$}")).collect();
+        let rows: Vec<_> = (0..4096)
+            .map(|i| (i as u64, names[i % distinct].as_str(), i as u32, i % 2 == 0))
+            .collect();
+        names_group.bench_function(case, |b| {
+            b.iter(|| ncb::encode_ncb_u64_str_u32_bool(std::hint::black_box(&rows)))
+        });
+    }
+    let names: Vec<_> = ["JPY", "CNY", "TRY", "PYG"]
+        .into_iter()
+        .cycle()
+        .take(4096)
+        .map(str::to_owned)
+        .collect();
+    let rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (i as u64, name.as_str(), i as u32, i % 2 == 0))
+        .collect();
+    names_group.bench_function("short_separately_owned", |b| {
+        b.iter(|| ncb::encode_ncb_u64_str_u32_bool(std::hint::black_box(&rows)))
+    });
+    names_group.finish();
     // u64, &[u8], u32, bool
     let mut g2 = c.benchmark_group("combo_u64_bytes_u32_bool");
     for n in sizes {

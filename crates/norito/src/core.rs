@@ -7205,12 +7205,23 @@ pub fn to_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
 /// The output buffer will be overwritten with a Norito-framed payload containing
 /// the header, alignment padding, and archived bytes.
 pub fn to_bytes_in<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
+    to_bytes_in_with_prefix(value, out, &[])
+}
+
+pub(crate) fn to_bytes_in_with_prefix<T: NoritoSerialize>(
+    value: &T,
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+) -> Result<(), Error> {
     let encode_guard = EncodeContextGuard::enter();
     let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
     validate_layout_code(base_flags)?;
     let flags = base_flags;
     let padding = payload_padding_for::<T>(flags);
-    let headroom = Header::SIZE + padding;
+    let headroom = prefix
+        .len()
+        .checked_add(Header::SIZE + padding)
+        .ok_or(Error::LengthMismatch)?;
     let mut sink = ByteSink::with_headroom_from(std::mem::take(out), 0, headroom);
     {
         let _guard = DecodeFlagsGuard::enter(flags);
@@ -7230,7 +7241,9 @@ pub fn to_bytes_in<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(
         compact_len_used,
     );
     {
-        let mut header_slice = &mut sink.buf[..Header::SIZE];
+        let (prefix_out, frame) = sink.buf.split_at_mut(prefix.len());
+        prefix_out.copy_from_slice(prefix);
+        let mut header_slice = &mut frame[..Header::SIZE];
         header.write(&mut header_slice)?;
     }
     *out = sink.into_inner();
@@ -7746,21 +7759,37 @@ pub fn compression_metrics_delta_json(
 /// Serialize an object and adaptively choose compression based on payload size
 /// and hardware availability.
 ///
-/// This API preserves determinism and on‑wire format stability: it only picks whether to apply zstd
-/// compression (and GPU offload when compiled and available) based on heuristics. The header
-/// encodes the chosen compression and layout flags exactly as in [`to_compressed_bytes`].
+/// Emit zstd only if its body is smaller than the plain payload plus frame padding.
+/// The header identifies the selected compression and payload layout.
 pub fn to_bytes_auto<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
+    encode_adaptive_frame(value, heuristics::compress_auto_with_padding)
+}
+
+/// Encode one independently readable storage record using the dense layout.
+///
+/// With compression enabled, try CPU zstd level 6 and keep it only if it
+/// shortens the frame. Each record carries its own schema, layout, length
+/// and checksum and is read directly by [`crate::decode_from_bytes`]. For
+/// trusted records whose expansion exceeds the default allocation budget,
+/// use [`crate::decode_from_bytes_with_limits`] with an explicit finite budget.
+/// Both readers enforce [`max_archive_len`] on the uncompressed payload.
+/// Use the model's canonical encoder when signing or producing protocol wire.
+pub fn to_storage_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
+    let _layout = DecodeFlagsGuard::enter(WireLayout::Dense.code());
+    encode_adaptive_frame(value, heuristics::compress_for_storage)
+}
+
+fn encode_adaptive_frame<T: NoritoSerialize>(
+    value: &T,
+    compress: impl FnOnce(Vec<u8>, usize) -> std::io::Result<(Compression, Vec<u8>)>,
+) -> Result<Vec<u8>, Error> {
     let (payload, flags) = encode_bare_with_flags(value)?;
     let checksum = crc64(&payload);
     let len = payload.len() as u64;
-    // Choose compression engine using heuristics module
     #[cfg(feature = "adaptive-telemetry")]
     let __t0 = std::time::Instant::now();
-    let (algorithm, body) = match heuristics::compress_auto(payload) {
-        Ok((Compression::None, p)) => (Compression::None, p),
-        Ok((Compression::Zstd, p)) => (Compression::Zstd, p),
-        Err(e) => return Err(e.into()),
-    };
+    let plain_padding = payload_padding_for::<T>(flags);
+    let (algorithm, body) = compress(payload, plain_padding)?;
     #[cfg(feature = "adaptive-telemetry")]
     let __ns = __t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
     #[cfg(not(feature = "adaptive-telemetry"))]
@@ -7772,7 +7801,7 @@ pub fn to_bytes_auto<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
         __ns,
     );
     let padding = if matches!(algorithm, Compression::None) {
-        payload_padding_for::<T>(flags)
+        plain_padding
     } else {
         0
     };

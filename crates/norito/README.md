@@ -106,6 +106,21 @@ compression, and columnar-layout micro-benchmarks.
 
 - `ncb_sink_vs_vec`: compares NCB encoders using a simple `Vec<u8>` growth pattern vs the internal `ByteSink` with aligned growth and coalesced writes.
   Run: `cargo bench -p norito --bench ncb_sink_vs_vec`.
+- `cargo bench -p norito --bench crc64_simd -- rpc_` measures payload checksums
+  and complete frame validation across the checked-in RPC transaction fixtures.
+- `cargo bench -p norito --bench ncb_combo -- combo_name_selection` measures
+  columnar encoding of 4,096 rows with short repeated, long repeated or unique names.
+- `cargo bench -p iroha_data_model --features norito/node-codec --bench chain_wire -- history_archive`
+  prints compressed archive sizes and measures adaptive encoding for the signed RPC
+  transactions, the pinned three-block history, and the archived Taira genesis.
+  The benchmark also measures batching records into an ordinary Norito vector and
+  checks each restored record against its original versioned wire. A batch is
+  read as a unit. Kura persists the canonical `SignedBlockWire` for each block.
+  The `_storage_encode` cases measure individually encoded dense storage frames.
+  The `_storage_read` and `_individual_read` cases each decode one record per
+  iteration from the storage and adaptive frames respectively.
+  The same benchmark accepts the filters `rpc_versioned_decode` and
+  `taira_genesis_wire_decode` for end-to-end canonical decoding.
 
 `examples/codec_cpu_profile.rs` reports binary encode, decode and
 `decode_canonical` cost per operation in thread CPU time, which stays
@@ -159,10 +174,66 @@ Norito auto-detects available hardware and applies heuristics to pick the best
 path while keeping outputs deterministic:
 
 - `to_bytes_auto(&T) -> Vec<u8>`: adaptively selects compression (None/CPU zstd/GPU zstd)
-  based on payload size and hardware availability. The on-wire format remains the
-  same; only the `compression` header byte differs. Layout flags remain the
+  based on payload size and hardware availability. After a compression attempt,
+  it emits zstd only if the complete frame is smaller, counting plain-frame padding. Layout flags remain the
   compact v1 default (`COMPACT_LEN`, `0x02`) unless explicitly set and framed
   by the caller.
+- `norito::to_storage_bytes(&value)?` writes one dense, self-contained archive
+  for point reads. Read it with `norito::decode_from_bytes::<T>(&record)?`.
+  Each frame includes its layout, schema and checksum. Compression-enabled
+  builds try level-6 CPU zstd and keep the plain payload when it costs less
+  or the same.
+- For indexed block exports, pass the original signed wires to
+  `norito::wire_archive::write`. Open the file with
+  `norito::wire_archive::WireArchive::open` and use
+  `read(ordinal, max_wire_len)` to retrieve the exact bytes. A lookup reads
+  one record and, on a dictionary cache miss, one prefix of up to 56 KiB.
+  Up to 64 neighboring records can share that prefix. The writer uses a
+  shared dictionary when it saves more bytes than separate 16-record group
+  dictionaries, counting the stored dictionaries in both totals. The reader
+  caches up to 2 MiB of decoded prefixes, enough for 36 windows (2,304
+  blocks) at the maximum dictionary size.
+  The compression-enabled `iroha_data_model` example `block_archive` measures
+  sizes and single-block reads on directories of captured wires.
+  To favor typed reads, archive the complete frames from
+  `encode_canonical_with_layout(&block, WireLayout::Dense)`, read the selected
+  frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
+  the caller requests signed wire. The example checks restored wire equality.
+
+  On 13,941 distinct committed blocks from 76 local four-validator banking
+  and Mochi runs, individual storage frames totaled 72,179,209 bytes.
+  Indexed signed wires took **39,443,769 bytes**, down from 41,196,970 with
+  a 32 KiB window dictionary. The compressed records saved 4,599,691 bytes
+  and the dictionaries cost an additional 2,846,490 bytes. Directories
+  and footers consumed 458,505 bytes in both exports. The archive files
+  occupied 39,981,056 bytes on the benchmark host’s APFS volume. Of the
+  258 files, 234 shrank and 24 tied. The release reader returned all
+  257,490,679 signed input bytes exactly. An independent decoder using zstd
+  1.6.0 matched all 13,941 capture-time SHA-256 hashes. For the 74 Kura
+  stores still available, it also compared all 13,810 blocks directly with
+  the original bytes in `blocks.data`.
+
+  In a release-to-release comparison of 97,587 shuffled lookups per reader,
+  resident single-block reads took 3.13 µs median and 12.63 µs p95, versus
+  4.29 and 14.04 µs previously. Opening a resident archive and returning
+  its first block took 57.17 µs median, up from 45.33 µs. Two full exports
+  reproduced all 258 archives byte for byte. Exporting and verifying the
+  corpus used 10.33 CPU seconds on average, versus 8.02 seconds previously.
+
+  On the longest chain (2,153 blocks), 8,612 shuffled reads per release
+  reader from one file took 5.33 µs median and 22.33 µs p95 with warm file
+  caching, versus 5.29 and 24.67 µs previously. With macOS file caching
+  bypassed, the same reads took 147 µs median and 2.97 ms p95, versus
+  149 µs and 3.00 ms. Across the same chain’s 34 export files, warm reads
+  took 5.92 µs median and 25.83 µs p95, versus 6.63 and 23.83 µs.
+  Opening a file with caching bypassed and reading its first requested block
+  took 3.89 ms median for the whole chain and 0.71 ms for the split files,
+  versus 4.22 and 0.68 ms previously.
+
+  The three-block fixture took 11,279 bytes in standalone frames, 9,095
+  as indexed signed wires, and 8,343 as indexed dense frames. Reproduce
+  the fixture comparison with
+  `cargo run --release -p iroha_data_model --features norito/node-codec --example block_archive -- fixtures/core/first_release_history`.
 - Headerless (bare) codec: `norito::codec::encode_adaptive(&T) -> Vec<u8>` and
   `norito::codec::decode_adaptive::<T>(&[u8])` use the compact sequential v1
   layout (`flags = 0x02`). Use `encode_with_header_flags` and

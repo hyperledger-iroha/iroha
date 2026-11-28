@@ -2175,13 +2175,8 @@ impl iroha_version::codec::DecodeVersioned for SignedTransaction {
         let transaction: Self = iroha_version::codec::decode_exact_versioned(input)?;
         // Observe the actual checked writer while its original enclosing allowance
         // is live; returned numeric fields cannot recover this provenance later.
-        let canonical = norito::core::classify_decode_attempt(|| transaction.encode_wire_v1())
+        norito::core::classify_decode_attempt(|| transaction.wire_plan_v1()?.verify(input))
             .map_err(iroha_version::error::Error::from)?;
-        if canonical.as_slice() != input {
-            return Err(iroha_version::error::Error::from(
-                norito::core::Error::NonCanonicalEncoding,
-            ));
-        }
         Ok(transaction)
     }
 }
@@ -2220,13 +2215,8 @@ impl iroha_version::codec::DecodeVersioned for TransactionEntrypoint {
         let entrypoint: Self = iroha_version::codec::decode_exact_versioned(input)?;
         // Observe the actual checked writer while its original enclosing allowance
         // is live; returned numeric fields cannot recover this provenance later.
-        let canonical = norito::core::classify_decode_attempt(|| entrypoint.encode_wire_v1())
+        norito::core::classify_decode_attempt(|| entrypoint.wire_plan_v1()?.verify(input))
             .map_err(iroha_version::error::Error::from)?;
-        if canonical.as_slice() != input {
-            return Err(iroha_version::error::Error::from(
-                norito::core::Error::NonCanonicalEncoding,
-            ));
-        }
         Ok(entrypoint)
     }
 }

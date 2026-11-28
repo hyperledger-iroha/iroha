@@ -582,7 +582,7 @@ fn detect_best_impl() -> UpdateFn {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn crc64_candidate_matches_reference(candidate: UpdateFn) -> bool {
-    /// Fixed alignment, so the samples deterministically cover kernel heads and tails.
+    /// Fixed alignment so the samples cover aligned and unaligned vector loads.
     #[repr(align(16))]
     struct Aligned([u8; 8192]);
     // Stack storage: the one-time selection runs inside the first checksum
@@ -599,6 +599,9 @@ fn crc64_candidate_matches_reference(candidate: UpdateFn) -> bool {
         &b""[..],
         &b"123456789"[..],
         &b"norito-crc64-simd-startup-check"[..],
+        &large.0[3..19],
+        &large.0[3..130],
+        &large.0[3..131],
         &large.0[..],
         &large.0[3..],
         &large.0[..large.0.len() - 5],
@@ -898,20 +901,18 @@ mod simd {
     unsafe fn make_simd(high: u64, low: u64) -> Simd {
         unsafe { <Simd as SimdOps>::new(high, low) }
     }
-    /// Raw register update: table head and tail around 128-byte aligned folding blocks.
+    // A block is exactly one register. Loading the byte array by value permits
+    // an unaligned vector load without aligning or reading past the input.
+    #[inline(always)]
+    fn load(block: &[u8; 16]) -> Simd {
+        // SAFETY: the vector wrappers are transparent and accept every bit pattern.
+        unsafe { mem::transmute::<[u8; 16], Simd>(*block) }
+    }
+
+    /// Fold complete 16-byte polynomials, then update the remaining 0–15 bytes.
     ///
     /// # Safety
     /// The CPU must support the features proven by `has_x86_accel` / `has_aarch64_accel`.
-    pub(super) unsafe fn update(state: u64, bytes: &[u8]) -> u64 {
-        // SAFETY: every bit pattern is a valid `Simd` lane.
-        let (head, blocks, tail) = unsafe { bytes.align_to::<[Simd; 8]>() };
-        let Some((first, rest)) = blocks.split_first() else {
-            return update_table(state, bytes);
-        };
-        let state = update_table(state, head);
-        let state = unsafe { update_simd(state, first, rest) };
-        update_table(state, tail)
-    }
     #[cfg_attr(
         target_arch = "x86_64",
         target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")
@@ -920,13 +921,41 @@ mod simd {
         target_arch = "aarch64",
         target_feature(enable = "aes", enable = "neon")
     )]
-    unsafe fn update_simd(state: u64, first: &[Simd; 8], rest: &[[Simd; 8]]) -> u64 {
-        let mut lanes = *first;
+    pub(super) unsafe fn update(state: u64, bytes: &[u8]) -> u64 {
+        let (blocks, tail) = bytes.as_chunks::<16>();
+        let (groups, remainder) = blocks.as_chunks::<8>();
+        let (mut acc, remainder) = if let Some((first, rest)) = groups.split_first() {
+            (unsafe { fold_groups(state, first, rest) }, remainder)
+        } else if let Some((first, rest)) = remainder.split_first() {
+            (load(first) ^ make_simd(0, state), rest)
+        } else {
+            return update_table(state, tail);
+        };
+        // Advance the lane by x^128 (mod P) for each additional full block.
+        let coeff = make_simd(K_127, K_191);
+        for block in remainder {
+            acc = acc.fold_16(coeff) ^ load(block);
+        }
+        let state = acc.fold_8(K_127).barrett(BARRETT_POLY, MU);
+        update_table(state, tail)
+    }
+
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")
+    )]
+    #[cfg_attr(
+        target_arch = "aarch64",
+        target_feature(enable = "aes", enable = "neon")
+    )]
+    #[inline]
+    unsafe fn fold_groups(state: u64, first: &[[u8; 16]; 8], rest: &[[[u8; 16]; 8]]) -> Simd {
+        let mut lanes = first.each_ref().map(load);
         lanes[0] ^= make_simd(0, state);
         let coeff = make_simd(K_1023, K_1087);
         for chunk in rest {
             for (dst, src) in lanes.iter_mut().zip(chunk.iter()) {
-                *dst = *src ^ dst.fold_16(coeff);
+                *dst = load(src) ^ dst.fold_16(coeff);
             }
         }
         let coeffs = [
@@ -942,8 +971,6 @@ mod simd {
             .iter()
             .zip(&coeffs)
             .fold(lanes[7], |acc, (lane, coeff)| acc ^ lane.fold_16(*coeff))
-            .fold_8(K_127)
-            .barrett(BARRETT_POLY, MU)
     }
 }
 /// Slicing-by-16 tables for [`POLY_REFLECTED`], built at compile time.
@@ -1003,6 +1030,21 @@ fn update_table(mut state: u64, bytes: &[u8]) -> u64 {
             ^ TABLES[14][usize::from(block[1] ^ s[1])]
             ^ TABLES[15][usize::from(block[0] ^ s[0])];
     }
+    // The last half-block uses the low eight slices of the same polynomial table.
+    let rest = if let Some((first, rest)) = rest.split_first_chunk::<8>() {
+        let bytes = (u64::from_le_bytes(*first) ^ state).to_le_bytes();
+        state = TABLES[7][usize::from(bytes[0])]
+            ^ TABLES[6][usize::from(bytes[1])]
+            ^ TABLES[5][usize::from(bytes[2])]
+            ^ TABLES[4][usize::from(bytes[3])]
+            ^ TABLES[3][usize::from(bytes[4])]
+            ^ TABLES[2][usize::from(bytes[5])]
+            ^ TABLES[1][usize::from(bytes[6])]
+            ^ TABLES[0][usize::from(bytes[7])];
+        rest
+    } else {
+        rest
+    };
     for &byte in rest {
         state = (state >> 8) ^ TABLES[0][usize::from(byte ^ state as u8)];
     }
@@ -1236,6 +1278,27 @@ mod tests {
                 };
             }
             assert_eq!(TABLES[0][usize::from(byte)], crc, "byte {byte}");
+        }
+    }
+    #[test]
+    fn table_and_simd_tails_match_bitwise_at_block_boundaries() {
+        let data = pseudo_random(528, 0x81f9_d8c4_6a3b_e507);
+        let initial = 0xab93_019d_ec28_476f;
+        for offset in 0..16 {
+            let mut reference = initial;
+            for (index, &byte) in data[offset..offset + 512].iter().enumerate() {
+                reference ^= u64::from(byte);
+                for _ in 0..8 {
+                    reference = if reference & 1 == 0 {
+                        reference >> 1
+                    } else {
+                        (reference >> 1) ^ POLY_REFLECTED
+                    };
+                }
+                let input = &data[offset..=offset + index];
+                assert_eq!(update_table(initial, input), reference);
+                assert_eq!(crc64_update(!initial, input), !reference);
+            }
         }
     }
     #[cfg(feature = "simd-accel")]
