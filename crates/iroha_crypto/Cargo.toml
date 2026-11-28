@@ -50,7 +50,7 @@ rayon = ["dep:rayon"]
 # Enable elliptic-curve batch verification (deterministic) where available.
 # - Ed25519 uses ed25519-dalek's MSM-based batch verify with a deterministic transcript
 # - Secp256k1 remains per-signature (no secure MSM batch included); kept for symmetry
-ecc-batch = ["ed25519-dalek/batch"]
+ecc-batch = ["ed25519-dalek/batch", "dep:strobe-rs"]
 pqc = ["dep:soranet_pq"]
 
 [dependencies]
@@ -87,7 +87,9 @@ pairing = { version = "0.23", default-features = false, optional = true }
 parking_lot = { workspace = true }
 
 signature = { version = "3.0.0", default-features = false, features = ["alloc"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+# The singleton transcript is pinned to this implementation (see ed25519.rs).
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+strobe-rs = { version = "0.13.0", optional = true }
 curve25519-dalek = { version = "5.0.0", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 

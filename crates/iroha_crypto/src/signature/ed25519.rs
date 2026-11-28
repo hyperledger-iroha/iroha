@@ -458,14 +458,16 @@ impl Ed25519ParsedPublicKey {
         let parsed =
             Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
         self.verification_point()
-            .verify_equation(message, &parsed)?;
+            .verify_equation::<false>(message, &parsed)?;
         remember_verify_ok(&self.0, message, signature);
         Ok(())
     }
 
-    pub(crate) fn verify_uncached(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+    #[cfg(test)]
+    fn verify_uncached(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
         let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
-        self.verification_point().verify_equation(message, &parsed)
+        self.verification_point()
+            .verify_equation::<false>(message, &parsed)
     }
 
     /// Verify the only uncached tuple left in a deterministic batch.
@@ -474,25 +476,49 @@ impl Ed25519ParsedPublicKey {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
-        if self.verify_uncached(message, signature).is_ok() {
-            remember_verify_ok(&self.0, message, signature);
-            return Ok(());
-        }
-        #[cfg(feature = "ecc-batch")]
-        {
-            // The strict equation implies the weighted singleton equation for
-            // every transcript. On a mismatch, dalek owns the verdict because
-            // its transcript coefficient can also be zero.
-            let parsed = Ed25519Sha512::parse_signature(signature)?;
-            Ed25519Sha512::verify_batch_preparsed_signatures_uncached(
-                &[message],
-                &[parsed],
-                core::slice::from_ref(&self.0),
-            )
-        }
-        #[cfg(not(feature = "ecc-batch"))]
-        Err(Error::BadSignature)
+        let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
+        self.verification_point()
+            .verify_equation::<true>(message, &parsed)?;
+        remember_verify_ok(&self.0, message, signature);
+        Ok(())
     }
+}
+
+/// The first 128-bit weight of ed25519-dalek 3.0.0's singleton batch transcript.
+/// Keep field framing, deterministic RNG finalization, and the single 16-byte
+/// draw in sync with its `batch.rs` and `batch/transcript.rs`.
+#[cfg(feature = "ecc-batch")]
+fn singleton_weight(hram: &[u8; 64], s: &[u8; 32]) -> u128 {
+    use strobe_rs::{SecParam, Strobe};
+
+    let mut transcript = Strobe::new(b"Merlin v1.0", SecParam::B128);
+    for (label, value) in [
+        (
+            b"dom-sep".as_slice(),
+            b"ed25519 batch verification".as_slice(),
+        ),
+        (b"hram".as_slice(), hram.as_slice()),
+        (b"sig.s".as_slice(), s.as_slice()),
+    ] {
+        transcript.meta_ad(label, false);
+        let len = u32::try_from(value.len()).expect("fixed transcript field length fits in u32");
+        transcript.meta_ad(&len.to_le_bytes(), true);
+        transcript.ad(value, false);
+    }
+    transcript.meta_ad(b"rng", false);
+    transcript.key(&[0; 32], false);
+    let mut weight = [0; 16];
+    transcript.meta_ad(&16_u32.to_le_bytes(), false);
+    transcript.prf(&mut weight, false);
+    u128::from_le_bytes(weight)
+}
+
+/// For an admissible R, the residual is in the prime-order subgroup. A nonzero
+/// weight cannot annihilate a nonzero residual. A zero weight still requires
+/// canonical, nonidentity, prime-order R, as in the multi-signature parser.
+#[cfg(feature = "ecc-batch")]
+fn singleton_mismatch_is_valid(weight: u128, r: &[u8; 32]) -> bool {
+    weight == 0 && strict_point::decompress_strict_r(r).is_some()
 }
 
 /// The admitted point and its original canonical encoding, borrowed for one
@@ -503,7 +529,11 @@ struct ValidatedPublicPoint<'a> {
 }
 
 impl ValidatedPublicPoint<'_> {
-    fn verify_equation(&self, message: &[u8], signature: &Signature) -> Result<(), Error> {
+    fn verify_equation<const BATCH_SINGLETON: bool>(
+        &self,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Result<(), Error> {
         use curve25519_dalek::{scalar::Scalar, traits::Identity};
         use sha2::Sha512;
 
@@ -518,19 +548,28 @@ impl ValidatedPublicPoint<'_> {
         }
         let scalar = Option::<Scalar>::from(Scalar::from_canonical_bytes(*signature.s_bytes()))
             .ok_or(Error::BadSignature)?;
-        let digest = Sha512::new()
+        let digest: [u8; 64] = Sha512::new()
             .chain_update(signature.r_bytes())
             .chain_update(self.bytes)
             .chain_update(message)
-            .finalize();
-        let challenge = Scalar::from_bytes_mod_order_wide(&digest.into());
+            .finalize()
+            .into();
+        let challenge = Scalar::from_bytes_mod_order_wide(&digest);
         let expected =
             EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-self.point, &scalar);
         if expected.compress().as_bytes() == signature.r_bytes() {
-            Ok(())
-        } else {
-            Err(Error::BadSignature)
+            return Ok(());
         }
+        #[cfg(feature = "ecc-batch")]
+        if BATCH_SINGLETON
+            && singleton_mismatch_is_valid(
+                singleton_weight(&digest, signature.s_bytes()),
+                signature.r_bytes(),
+            )
+        {
+            return Ok(());
+        }
+        Err(Error::BadSignature)
     }
 }
 
@@ -635,7 +674,7 @@ impl Ed25519Sha512 {
     ) -> Result<(), UncachedRejection> {
         let key = public_key::parse(key_payload).map_err(UncachedRejection::Key)?;
         let parsed = Signature::try_from(signature).map_err(|_| UncachedRejection::Signature)?;
-        key.verify_equation(message, &parsed)
+        key.verify_equation::<false>(message, &parsed)
             .map_err(|_| UncachedRejection::Signature)
     }
     /// Deterministic batch verification helper using already parsed public keys.
@@ -767,6 +806,50 @@ mod test {
         let parsed = Ed25519ParsedPublicKey::parse_cached(&key).unwrap();
         parsed.verify(b"", &expected).unwrap();
         crate::verify_ed25519_signature_borrowed(&key, &expected, b"").unwrap();
+    }
+
+    #[cfg(feature = "ecc-batch")]
+    #[test]
+    fn singleton_weight_matches_dalek_transcript_vectors() {
+        // Generated by ed25519-dalek 3.0.0's Transcript, ZeroRng and gen_u128
+        // with the hram and sig.s fields below, before any scalar reduction.
+        for (hram, s, expected) in [
+            ([0; 64], [0; 32], 0x17a7_4b73_b482_d5f9_c011_f0b0_8552_8f21),
+            (
+                core::array::from_fn(|i| i as u8),
+                core::array::from_fn(|i| 31 - i as u8),
+                0xb47a_6eb9_fbbc_505c_2a69_f414_4474_f153,
+            ),
+            (
+                [0xff; 64],
+                [0x51; 32],
+                0xc0fd_8743_a6bb_6437_f714_1621_4bfd_a946,
+            ),
+        ] {
+            assert_eq!(singleton_weight(&hram, &s), expected);
+        }
+    }
+
+    #[cfg(feature = "ecc-batch")]
+    #[test]
+    fn singleton_zero_weight_still_requires_strict_r() {
+        use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+
+        let valid = ED25519_BASEPOINT_POINT.compress().to_bytes();
+        assert!(singleton_mismatch_is_valid(0, &valid));
+        for nonzero in [1, 8, u128::MAX] {
+            assert!(!singleton_mismatch_is_valid(nonzero, &valid));
+        }
+        for r in [
+            EIGHT_TORSION[0].compress().to_bytes(),
+            EIGHT_TORSION[1].compress().to_bytes(),
+            (ED25519_BASEPOINT_POINT + EIGHT_TORSION[1])
+                .compress()
+                .to_bytes(),
+            [0xff; 32],
+        ] {
+            assert!(!singleton_mismatch_is_valid(0, &r));
+        }
     }
 
     #[test]
@@ -2135,14 +2218,21 @@ mod test {
         }
 
         messages[135] = &hashes[2];
-        assert!(matches!(
+        reset_batch_cache_counters_for_tests();
+        let rejection = test_allocations::without_allocations(|| {
             ed25519_verify_batch_preparsed_deterministic_with_scratch(
                 &messages,
                 &signatures,
                 &keys,
                 &mut scratch,
-            ),
-            Err(Error::BadSignature)
+            )
+        });
+        assert!(matches!(rejection, Err(Error::BadSignature)));
+        assert_eq!(uncached_batch_verify_calls_for_tests(), 0);
+        assert!(!is_verify_ok_cached(
+            key.as_dalek(),
+            &hashes[2],
+            proofs[1].payload()
         ));
         // The untouched cached tuples stay valid after a singleton mismatch.
         messages[135] = &hashes[1];

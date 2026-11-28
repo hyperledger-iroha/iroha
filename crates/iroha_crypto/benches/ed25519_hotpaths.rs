@@ -172,6 +172,21 @@ fn bench_batch_cache_misses(c: &mut Criterion) {
             .unwrap()
         })
     });
+    let wrong_message = [0x33; 32];
+    let mut wrong_messages = messages;
+    wrong_messages[128] = &wrong_message;
+    c.bench_function("ed25519/batch_256/fresh_scratch_one_wrong_message", |b| {
+        b.iter(|| {
+            assert!(
+                ed25519_verify_batch_preparsed_deterministic(
+                    black_box(&wrong_messages),
+                    black_box(&signatures),
+                    black_box(&keys),
+                )
+                .is_err()
+            )
+        })
+    });
     c.bench_function("ed25519/batch_256/fresh_scratch_one_miss", |b| {
         b.iter_batched(
             || {

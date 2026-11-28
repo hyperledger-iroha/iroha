@@ -781,8 +781,13 @@
     "not_preceded_by": "abcdefghijklmnopqrstuvwxyz",
     "camel_case": true
    },
-   "owners": [],
-   "in_use": false
+   "owners": [
+    {
+     "path": "crates/iroha_crypto/src/signature/ed25519.rs",
+     "symbol": "fn singleton_weight("
+    }
+   ],
+   "in_use": true
   }
  ],
  "digest_roles": [
@@ -4130,6 +4135,10 @@
      "class": "standard-internal",
      "note": "Keccak-256 of secp256k1 address derivation."
     },
+    "merlin": {
+     "class": "standard-internal",
+     "note": "Deterministic 128-bit coefficient for Ed25519 singleton batch verification."
+    },
     "pedersen": {
      "class": "commitment-scheme",
      "note": "Threshold BLS verifiable secret sharing."
@@ -5645,7 +5654,7 @@
    "crates/iroha_crypto/src/signature/bls/implementation.rs": ["blake2b", "hkdf", "sha2-256"],
    "crates/iroha_crypto/src/signature/bls/uncached.rs": ["sha2-256"],
    "crates/iroha_crypto/src/signature/borrowed_payload/tests.rs": ["iroha-hash"],
-   "crates/iroha_crypto/src/signature/ed25519.rs": ["blake2b", "sha2-256", "sha2-512"],
+   "crates/iroha_crypto/src/signature/ed25519.rs": ["blake2b", "merlin", "sha2-256", "sha2-512"],
    "crates/iroha_crypto/src/signature/ed25519/candidate_tests.rs": ["iroha-hash", "sha2-512"],
    "crates/iroha_crypto/src/signature/ed25519/differential_tests.rs": ["sha2-512"],
    "crates/iroha_crypto/src/signature/encoding.rs": ["sha2-512"],

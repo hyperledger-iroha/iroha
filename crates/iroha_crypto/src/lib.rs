@@ -511,11 +511,24 @@ impl KeyPair {
     /// internally consistent key pair from the seed material. Returns
     /// [`Error::UnsupportedImplementation`] when its key-generation implementation
     /// is unavailable, after zeroizing the moved seed.
+    #[inline]
     pub fn try_from_seed(seed: Vec<u8>, algorithm: Algorithm) -> Result<Self, Error> {
+        if algorithm == Algorithm::Ed25519 {
+            return Self::from_ed25519_seed(seed);
+        }
+        Self::from_selected_seed(seed, algorithm)
+    }
+
+    fn from_ed25519_seed(seed: Vec<u8>) -> Result<Self, Error> {
+        ed25519::Ed25519Sha512::try_keypair(KeyGenOption::UseSeed(seed)).map(Into::into)
+    }
+
+    // Keep the full dispatcher in the library. A caller selecting Ed25519 can
+    // link its single derivation without copying other backends into the caller.
+    #[inline(never)]
+    fn from_selected_seed(seed: Vec<u8>, algorithm: Algorithm) -> Result<Self, Error> {
         match algorithm {
-            Algorithm::Ed25519 => {
-                ed25519::Ed25519Sha512::try_keypair(KeyGenOption::UseSeed(seed)).map(Into::into)
-            }
+            Algorithm::Ed25519 => Self::from_ed25519_seed(seed),
             Algorithm::Secp256k1 => {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::UseSeed(seed))
                     .map(Into::into)
@@ -614,6 +627,7 @@ impl KeyPair {
     ///
     /// Deterministic derivation does not add entropy. Production callers must
     /// supply secret seed material with at least 256 bits of entropy.
+    #[inline]
     pub fn from_seed(seed: Vec<u8>, algorithm: Algorithm) -> Self {
         Self::try_from_seed(seed, algorithm)
             .expect("seeded key generation should succeed for supported algorithms")
@@ -1085,8 +1099,10 @@ pub fn ed25519_verify_batch_preparsed_deterministic(
 }
 /// Deterministic Ed25519 batch verification wrapper using pre-parsed public keys and caller scratch.
 ///
-/// Only uncached tuples need verification. A valid singleton uses the strict single
-/// equation. Two or more misses share scratch across chunks and bisection probes.
+/// Only uncached tuples need verification. A singleton uses one unweighted curve
+/// equation. With `ecc-batch`, a mismatch also checks the deterministic weight
+/// to preserve the weighted verifier's verdict. Two or more misses share scratch
+/// across chunks and bisection probes.
 ///
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
