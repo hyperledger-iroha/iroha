@@ -3667,8 +3667,15 @@ with caller-owned scratch; those borrowed checks cannot manufacture native custo
    recovery, never a new execution or fabricated successful apply.
 6. `DisseminatePayload` and `ServePayload` derive rows from the original retained codeword or
    exact restored payload and reuse all original authorizations. No post-commit signing occurs.
-   The current worker sends the manifest and each row to its requested peer list, with bounded
-   queues, original-pool backing and serving quotas. It does not claim the retired holder-based
+   The worker sends the manifest, then the systematic rows of every stripe, then all parity
+   rows. Each row keeps its canonical signed index. In the absence of loss, custody can be
+   reconstructed immediately after `d × stripe_count` rows. The author worker retains its
+   verified table and the exact codeword it signed across the durable-body barrier. The
+   released body must share both original byte owners to reuse this stream. The sender advances
+   at most four recipients per worker turn. A backpressured recipient keeps its original send
+   ticket while ready recipients continue. When all remaining recipients are blocked, the
+   sender waits for its retry timer. Delivery uses bounded queues, original-pool backing and
+   serving quotas. It does not claim the retired holder-based
    forwarding bandwidth reduction. `PayloadRequest` triggers original-manifest/row repair at
    any needed height; sync carries manifests plus QCs and separately obtains actual row custody.
 

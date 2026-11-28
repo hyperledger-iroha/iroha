@@ -467,7 +467,7 @@ impl PreparedNposPenaltyActions {
         Ok(Self {
             address: input.as_slice().as_ptr().addr(),
             length: input.as_slice().len(),
-            hash: Hash::new(input.as_slice()),
+            hash: crate::block::prepared_source::hash(input.as_slice()),
             span,
             flags,
             count,
@@ -486,7 +486,7 @@ impl PreparedNposPenaltyActions {
         if !cfg!(all(test, sumeragi_model_mutation = "DM46"))
             && (input.as_slice().as_ptr().addr() != self.address
                 || input.as_slice().len() != self.length
-                || Hash::new(input.as_slice()) != self.hash)
+                || crate::block::prepared_source::hash(input.as_slice()) != self.hash)
         {
             return Err(Error::SourceChanged);
         }

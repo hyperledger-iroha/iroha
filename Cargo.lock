@@ -4462,6 +4462,7 @@ dependencies = [
  "ivm_abi",
  "kaigi_zk",
  "kotodama_lang",
+ "libc",
  "mv",
  "norito",
  "orchard",

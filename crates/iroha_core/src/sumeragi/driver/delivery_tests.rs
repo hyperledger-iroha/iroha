@@ -362,6 +362,57 @@ fn forever_blocked_recipient_cannot_stop_all_six_rows_to_healthy_peer() {
 }
 
 #[test]
+fn multistripe_slow_recipient_resumes_its_own_systematic_and_parity_cursor() {
+    let f = Fixture::with_payload_size((1 << 20) + 1);
+    let slow = f.signers[1].public_key().clone();
+    let fast = f.signers[2].public_key().clone();
+    let net = RankOne::default();
+    let mut worker = f.worker();
+    let mut p = poll(
+        &f,
+        &mut worker,
+        &net,
+        PayloadWork::Disseminate {
+            peers: vec![slow.clone(), fast.clone()],
+            body: f.body.clone(),
+        },
+    );
+    for turn in 0..128 {
+        if !p.retry {
+            break;
+        }
+        net.release(&fast);
+        if turn % 3 == 0 {
+            net.release(&slow);
+        }
+        p = poll(&f, &mut worker, &net, PayloadWork::Poll);
+    }
+    assert!(!p.retry);
+    let state = net.0.lock().unwrap();
+    for peer in [&slow, &fast] {
+        let mut frames = state
+            .accepted
+            .iter()
+            .filter(|(to, _)| to == peer)
+            .map(|(_, frame)| WireMessage::decode(&frame.bytes, usize::MAX).unwrap());
+        assert!(matches!(
+            frames.next(),
+            Some(WireMessage::PayloadManifest(_))
+        ));
+        let indices: Vec<_> = frames
+            .map(|frame| match frame {
+                WireMessage::PayloadChunk(row) => row.index,
+                _ => panic!("expected signed row"),
+            })
+            .collect();
+        assert_eq!(indices, [0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 10, 11]);
+    }
+    assert!(state.retries > 0);
+    assert_eq!(state.attempts, 26);
+    assert_eq!(state.dropped_pending, 0);
+}
+
+#[test]
 fn aligned_recipients_share_exact_encoded_rows() {
     let f = Fixture::new();
     let a = f.signers[1].public_key().clone();
@@ -971,4 +1022,154 @@ fn blocked_metadata_response_does_not_block_another_requester() {
         "the unresponsive recipient retains its own receipt"
     );
     assert_eq!(charges, vec![(healthy, frame.bytes.len() as u64)]);
+}
+
+#[test]
+fn blocked_recipients_do_not_force_healthy_rows_to_wait_for_the_retry_clock() {
+    let f = Fixture::new();
+    let net = RankOne::default();
+    let blocked: Vec<_> = (1..=4)
+        .map(|id| PublicKey::new(vec![id]).unwrap())
+        .collect();
+    let healthy = f.signers[2].public_key().clone();
+    let mut peers = blocked.clone();
+    peers.push(healthy.clone());
+    let mut sched = ServeSched::new(ServeLimits::default());
+    let mut worker = f.worker();
+    let start = 70;
+    assert!(sched.push(
+        ServeRequest::Payload(Box::new(PayloadWork::Disseminate {
+            peers,
+            body: f.body.clone()
+        })),
+        start
+    ));
+
+    for _ in 0..24 {
+        net.release(&healthy);
+        let Some(request) = sched.next(start) else {
+            break;
+        };
+        let before = {
+            let s = net.0.lock().unwrap();
+            s.attempts + s.retries
+        };
+        let served = serve(
+            request,
+            f.source.instance(),
+            &f.bodies,
+            &f.blocks,
+            &net,
+            &mut worker,
+        )
+        .unwrap();
+        assert!(served.charges.is_empty(), "proactive frames are unmetered");
+        let after = {
+            let s = net.0.lock().unwrap();
+            s.attempts + s.retries
+        };
+        assert!(after - before <= 4, "finite attempted posts per turn");
+        sched.done(start, served);
+    }
+    {
+        let (frames, attempts, dropped) = {
+            let s = net.0.lock().unwrap();
+            let frames: Vec<_> = s
+                .accepted
+                .iter()
+                .filter(|(peer, _)| peer == &healthy)
+                .map(|(_, frame)| WireMessage::decode(&frame.bytes, usize::MAX).unwrap())
+                .collect();
+            (frames, s.attempts, s.dropped_pending)
+        };
+        let rows: Vec<_> = frames
+            .iter()
+            .filter_map(|f| {
+                if let WireMessage::PayloadChunk(c) = f {
+                    Some(c.index)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![0, 1, 2, 3, 4, 5],
+            "healthy receipt must not wait for a blocked peer's ten-millisecond backoff"
+        );
+        assert!(matches!(
+            frames.first(),
+            Some(WireMessage::PayloadManifest(_))
+        ));
+        assert_eq!(
+            attempts, 11,
+            "four retained blocked manifests and seven accepted healthy originals"
+        );
+        assert_eq!(dropped, 0);
+    }
+    assert!(sched.next(start + 9).is_none());
+    assert_eq!(
+        sched.wakeup(),
+        start + 10,
+        "when every remaining peer is blocked the scheduler must sleep"
+    );
+    let request = sched.next(start + 10).expect("one bounded retry when due");
+    net.release(&blocked[0]);
+    let served = serve(
+        request,
+        f.source.instance(),
+        &f.bodies,
+        &f.blocks,
+        &net,
+        &mut worker,
+    )
+    .unwrap();
+    sched.done(start + 10, served);
+    let s = net.0.lock().unwrap();
+    assert!(s.accepted.iter().any(|(peer, frame)| peer == &blocked[0]
+        && matches!(
+            WireMessage::decode(&frame.bytes, usize::MAX),
+            Ok(WireMessage::PayloadManifest(_))
+        )));
+    assert_eq!(s.attempts, 11, "resumption retains the original receipt");
+    assert_eq!(s.dropped_pending, 0);
+}
+
+#[test]
+fn ready_row_rounds_yield_to_queued_metadata_and_pending_local_work() {
+    let f = Fixture::new();
+    let mut sched = ServeSched::new(ServeLimits::default());
+    let metadata = ServeRequest::Blocks {
+        to: f.signers[1].public_key().clone(),
+        from_height: 1,
+        max_count: 1,
+        max_bytes: 4096,
+    };
+    let poll = ServeRequest::Payload(Box::new(PayloadWork::Poll));
+    let now = 42;
+    let pending = || Served {
+        payload: true,
+        retry: true,
+        ..Served::default()
+    };
+    sched.done(now, pending());
+    assert_eq!(sched.next(now), Some(poll.clone()));
+    sched.done(now, pending());
+    assert!(sched.push(metadata.clone(), now));
+    let local = ServeRequest::Payload(Box::new(PayloadWork::Applied(1)));
+    assert!(sched.push(local.clone(), now));
+    assert_eq!(sched.next(now), Some(local));
+    sched.done(now, pending());
+    assert_eq!(
+        sched.next(now),
+        Some(metadata.clone()),
+        "a ready continuation cannot starve queued metadata"
+    );
+    sched.done(now, pending());
+    assert!(sched.push(metadata, now));
+    assert_eq!(
+        sched.next(now),
+        Some(poll),
+        "continuous metadata cannot starve the next row round"
+    );
 }

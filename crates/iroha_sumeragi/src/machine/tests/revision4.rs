@@ -757,6 +757,57 @@ fn det_r4_demotion_window_from_init() {
     );
 }
 
+#[test]
+fn compact_demotion_window_matches_full_headers_on_apply_and_restart() {
+    let mut h = H::new(7, pick::set_b(0));
+    h.w = 2;
+    h.restart();
+    for view in [1, 0, 2, 1, 0, 2, 1] {
+        let height = h.height();
+        let window = usize::try_from(h.w + 2).unwrap();
+        let capacity = h.core.recent_headers.capacity();
+        let full = h.core.recent_headers.len() == window;
+        h.commit_with(view, &height.to_be_bytes());
+        if full {
+            assert_eq!(h.core.recent_headers.capacity(), capacity);
+        }
+        let headers: Vec<_> = h.store.iter().map(|(b, _)| b.header().clone()).collect();
+        let check_window = |h: &H| {
+            let retained = &h.core.recent_headers;
+            let keep = headers.len().min(window);
+            assert_eq!(retained.len(), keep);
+            assert!(
+                retained.capacity() <= 2 * window,
+                "oversized header backing"
+            );
+            for (record, header) in retained.iter().zip(&headers[headers.len() - keep..]) {
+                assert_eq!(record.height, header.height);
+                assert_eq!(record.skipped_leaders, header.skipped_leaders);
+                // The fixed inline witness must never occupy a slot in this history.
+                assert!(
+                    size_of_val(record) + crate::types::MAX_CONTROL_WITNESS_BYTES
+                        <= size_of::<BlockHeader>()
+                );
+            }
+            let cfg = h.config(h.height());
+            let expected = Topology::compute(
+                &h.v.crypto,
+                &I,
+                &cfg.epoch,
+                &cfg.committee,
+                h.height(),
+                0,
+                h.w,
+                &headers,
+            );
+            assert_eq!(h.core.topo, expected);
+        };
+        check_window(&h);
+        h.restart();
+        check_window(&h);
+    }
+}
+
 /// §6.9 serving (4.1 §3.5): a `PayloadRequest` for an unknown body is handed to the driver, which
 /// may answer from its stores or not at all.
 #[test]

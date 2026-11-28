@@ -122,6 +122,7 @@ pub struct ServeSched {
     in_flight: bool,
     in_flight_refusal: Option<crate::execution_attempt::ExecutionDeferred>,
     retry_at: Option<Millis>,
+    prefer_peer: bool,
     failed: Option<(
         Millis,
         ServeRequest,
@@ -143,6 +144,7 @@ impl ServeSched {
             in_flight: false,
             in_flight_refusal: None,
             retry_at: None,
+            prefer_peer: false,
             failed: None,
             dropped: 0,
         }
@@ -261,10 +263,9 @@ impl ServeSched {
             self.in_flight_refusal = refusal;
             return Some(request);
         }
-        if self.retry_at.is_some_and(|at| at <= now) {
-            self.retry_at = None;
-            self.in_flight = true;
-            return Some(ServeRequest::Payload(Box::new(PayloadWork::Poll)));
+        let poll_due = self.retry_at.is_some_and(|at| at <= now);
+        if poll_due && !self.prefer_peer {
+            return Some(self.poll_request());
         }
         // The sole failed metadata slot must survive until its original request completes.
         // Still serve payload requests and local row progress while metadata backs off.
@@ -301,10 +302,19 @@ impl ServeSched {
                 p.queued = false;
             }
             self.in_flight = true;
+            self.prefer_peer = false;
             return Some(request);
         }
-        None
+        poll_due.then(|| self.poll_request())
     }
+
+    fn poll_request(&mut self) -> ServeRequest {
+        self.in_flight = true;
+        self.retry_at = None;
+        self.prefer_peer = true;
+        ServeRequest::Payload(Box::new(PayloadWork::Poll))
+    }
+
     /// Release this turn, charge actual responses and schedule only actual retained work.
     pub fn done(&mut self, now: Millis, served: Served) -> Vec<Event> {
         self.in_flight = false;
@@ -318,9 +328,13 @@ impl ServeSched {
             }
         }
         if served.payload {
-            self.retry_at = served
-                .retry
-                .then_some(now.saturating_add(if served.refused { 10 } else { 0 }));
+            self.retry_at = served.retry.then_some(now.saturating_add(
+                if served.refused && !served.ready_outgoing {
+                    10
+                } else {
+                    0
+                },
+            ));
         }
         if let Some(request) = served.retry_request {
             self.failed = Some((now.saturating_add(10), request, served.deferred));
@@ -414,8 +428,10 @@ pub struct Served {
     pub charges: Vec<(PublicKey, u64)>,
     /// Another retained phase can make progress.
     pub retry: bool,
-    /// Resource refusal needs backoff.
+    /// An occurrence retained a resource refusal.
     pub refused: bool,
+    /// Another recipient remains eligible without retrying any refused occurrence.
+    pub ready_outgoing: bool,
 }
 /// One bounded encoded output batch. Each peer retains its own original admission receipt;
 /// a refused peer does not prevent the other peers from admitting this same batch.
@@ -435,7 +451,7 @@ impl DeliveryBatch {
         outputs: Vec<(Vec<PublicKey>, Frame)>,
         metered: &[PublicKey],
     ) -> io::Result<Self> {
-        // A worker turn emits at most a fetch request, a manifest and one row.
+        // A delivery batch holds at most three frames. A turn can advance several batches.
         if outputs.len() > 3 {
             return Err(io::Error::other(
                 "availability output batch exceeds turn bound",
@@ -630,6 +646,7 @@ pub fn serve(
     })();
     result.map(|mut served| {
         served.retry |= worker.has_runnable();
+        served.ready_outgoing = served.refused && worker.has_ready_outgoing();
         served
     })
 }

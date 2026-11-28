@@ -69,13 +69,13 @@ impl Identity {
         Self {
             address: bytes.as_ptr().addr(),
             length: bytes.len(),
-            hash: Hash::new(bytes),
+            hash: crate::block::prepared_source::hash(bytes),
         }
     }
     fn matches(&self, bytes: &[u8]) -> bool {
         self.address == bytes.as_ptr().addr()
             && self.length == bytes.len()
-            && self.hash == Hash::new(bytes)
+            && self.hash == crate::block::prepared_source::hash(bytes)
     }
 }
 struct Slot<T> {

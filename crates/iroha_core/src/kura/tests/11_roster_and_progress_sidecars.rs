@@ -3189,6 +3189,68 @@ fn based_sidecar_index_pruning_preserves_base_height() {
     ));
 }
 #[test]
+fn sparse_height_gaps_match_dense_index_bytes_through_reopen_and_backfill() {
+    let directory = sidecar_test_directory();
+    let data = directory.path().join(PIPELINE_SIDECARS_DATA_FILE);
+    let index = directory.path().join(PIPELINE_SIDECARS_INDEX_FILE);
+    let base = MAX_INDEXED_SIDECAR_GAP_ENTRIES + 1;
+    let last = 2 * base;
+    let append = |session: &mut IndexedSidecarSession, height, bytes: &[u8]| {
+        assert!(session.append_indexed_sidecar(
+            &data,
+            &index,
+            height,
+            bytes,
+            "sparse sidecar",
+            FsyncMode::Batched,
+            None,
+        ));
+    };
+    {
+        let mut session = IndexedSidecarSession::default();
+        append(&mut session, base, b"middle");
+        append(&mut session, last, b"last");
+        append(&mut session, 1, b"first");
+    }
+    append(&mut IndexedSidecarSession::default(), base + 1, b"filled");
+
+    let mut expected = SidecarIndexLayout::base_header(1).to_vec();
+    for height in 1..=last {
+        let (offset, len) = match height {
+            1 => (10, 5),
+            h if h == base => (0, 6),
+            h if h == last => (6, 4),
+            h if h == base + 1 => (15, 6),
+            _ => (0, 0),
+        };
+        expected.extend_from_slice(&SidecarIndexEntry { offset, len }.to_bytes());
+    }
+    assert_eq!(fs::read(&index).unwrap(), expected);
+    assert_eq!(fs::read(data).unwrap(), b"middlelastfirstfilled");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dense = directory.path().join("dense-reference.index");
+        fs::write(&dense, &expected).unwrap();
+        let allocated = fs::metadata(index).unwrap().blocks() * 512;
+        let reference = fs::metadata(dense).unwrap().blocks() * 512;
+        if reference >= expected.len() as u64
+            && sidecar_index_extents::volume_supports_small_holes(directory.path()).unwrap()
+        {
+            assert!(
+                allocated < reference,
+                "sparse index allocated {allocated} bytes"
+            );
+        }
+        eprintln!(
+            "sidecar index: {} logical bytes, {allocated} allocated bytes (dense reference: {reference})",
+            expected.len(),
+        );
+    }
+}
+
+#[test]
 fn canonical_v1_sidecar_index_keeps_sparse_gaps_readable_from_base_one() {
     let temp_dir = sidecar_test_directory();
     let mut sidecars = IndexedSidecarSession::default();

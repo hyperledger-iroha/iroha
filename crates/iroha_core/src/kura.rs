@@ -15,6 +15,7 @@ mod membership_storage;
 #[cfg(windows)]
 mod native_sidecar_transaction;
 mod runtime_boundary;
+mod sidecar_index_extents;
 use crate::telemetry::StateTelemetry;
 use crate::{
     block::CommittedBlock,

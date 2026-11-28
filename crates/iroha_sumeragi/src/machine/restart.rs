@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{Build, CertCache, Core, LocalKey, Mine, Tip, sync::SyncState, votes::Pools};
+use super::{
+    Build, CertCache, Core, DemotionRecord, LocalKey, Mine, Tip, sync::SyncState, votes::Pools,
+};
 use crate::{
     api::{Action, ConfigError, ConfigError::InvalidInit, HaltReason, Init, LocalParams},
     crypto::{Crypto, Signer},
@@ -159,9 +161,9 @@ impl Core {
             .map(|header| (header.parent_hash, header.parent_result));
         let mut headers: Vec<_> = init
             .recent_headers
-            .iter()
+            .into_iter()
             .filter(|header| header.height <= tip.height && header.instance == init.instance)
-            .cloned()
+            .map(DemotionRecord::from)
             .collect();
         headers.sort_by_key(|header| header.height);
         headers.dedup_by_key(|header| header.height);
@@ -169,7 +171,10 @@ impl Core {
             .unwrap_or(usize::MAX)
             .saturating_add(2);
         let skip = headers.len().saturating_sub(window);
-        let recent_headers: VecDeque<_> = headers.into_iter().skip(skip).collect();
+        // Vec's in-place collection may reuse the full-header input allocation for the
+        // compact records. Allocate the retained deque for the actual window at restart.
+        let mut recent_headers = VecDeque::with_capacity(headers.len() - skip);
+        recent_headers.extend(headers.into_iter().skip(skip));
         let tip = init.tip;
         let pm = Pacemaker::new(&local, effective_t_max(&local, &first));
         let n = first.committee.n();
