@@ -1145,6 +1145,30 @@ Sequential execution saved 7.97 s end to end, including 3.99 s between the first
 Simultaneous execution saved 7.72 s end to end, including 4.79 s during that exchange. These wallet savings
 cover all changes between the two signed revisions.
 
+Two additional six-worker pairs reversed version order. Each cell averages totals for seven openings per
+process and curve. Each process prepared two cold tables per curve. The native opening stage CPU comes from OS
+samples and excludes the separately timed preparation.
+
+| Matched wallet profiles (s) | Primary Vesta | Saved | Secondary Pallas | Saved |
+|---|---:|---:|---:|---:|
+| Cold table preparation, elapsed | 0.3460 / 0.3510 | -1.42% | 0.2692 / 0.2139 | +20.56% |
+| First generator fold, elapsed | 2.5823 / 2.2149 | +14.23% | 1.5874 / 1.1562 | +27.16% |
+| Subsequent generator folds, elapsed | 4.8806 / 4.2369 | +13.19% | 3.0670 / 2.5598 | +16.54% |
+| All generator folds with preparation, elapsed | 7.8089 / 6.8026 | +12.89% | 4.9235 / 3.9299 | +20.18% |
+| Full IPA opening with preparation, elapsed | 15.2748 / 13.4847 | +11.72% | 9.4837 / 7.9450 | +16.22% |
+| Native opening stage, sampled CPU | 48.4700 / 39.9050 | +17.67% | 21.9250 / 18.9000 | +13.80% |
+
+Two reversed, fixed-entropy pairs reproduced every archived proof, next transcript challenge and next blinding
+scalar. The cold case prepared the table without an inherited claim. The warm case reused it with one
+inherited claim. Both clocks include table setup.
+
+| Standalone opening | Mean elapsed (s) | Mean process CPU (s) | CPU saved |
+|---|---:|---:|---:|
+| Vesta, cold | 1.9992 / 1.7215 | 6.4101 / 5.6822 | +11.36% |
+| Vesta, warm | 1.7745 / 1.6330 | 6.0902 / 5.0701 | +16.75% |
+| Pallas, cold | 1.2626 / 1.1387 | 3.4697 / 3.3440 | +3.62% |
+| Pallas, warm | 1.2537 / 1.0605 | 3.3140 / 3.0432 | +8.17% |
+
 204 Pasta tests, 382 wallet tests and four signed-original checks passed. The compiler fixture preserved its
 encoded contract bytes and passed 2 JavaScript and 16 Rust admission tests. Release executable SHA-256
 prefixes were `5b6df2901d72532e` and `33ed425cd888b39a`.
