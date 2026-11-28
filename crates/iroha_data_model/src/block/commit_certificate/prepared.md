@@ -21,6 +21,9 @@ During one synchronous decode, child fields that bind to the same complete input
 share its BLAKE2b-256 digest for the lifetime of the immutable borrow. A different
 slice computes its own digest. Returning from the decode releases the borrowed
 identity, so a retry authenticates its current bytes again.
+At proposal validation and return, the validator takes a fresh immutable borrow
+and hashes the complete source once. It checks the signatures, penalty actions
+and parent-service QC against their respective original owners.
 
 TODO: physically fund the complete `SignedBlock` payload, transactions, results,
 DA, witnesses and execution/private-authority contexts, plus the decoded

@@ -137,3 +137,73 @@ fn field5_parent_service_survives_later_action_refusal_with_exact_original_cut_a
     drop(source);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn proposal_handoff_rechecks_source_and_distinguishes_independent_owners() {
+    let block = parent_fixture(Some(vec![0x51; 32]));
+    let pool = AllocationBudget::new(1 << 20);
+    let other_pool = AllocationBudget::new(1 << 20);
+    let (mut source, span) = source_for(&block, &pool);
+    let (copy, _) = source_for(&block, &pool);
+    let (foreign, _) = source_for(&block, &other_pool);
+    let mut decoder = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+    let limits = norito::canonical_decode_limits(span.end - span.start);
+    let original = decoder.decode(&source, span, limits).unwrap();
+    let all = ProposalCustody {
+        signatures: true,
+        penalty_actions: true,
+        parent_service: true,
+    };
+    assert_eq!(decoder.proposal_custody(&source, &original).unwrap(), all);
+    let mut independent = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+    let other = independent.decode(&source, span, limits).unwrap();
+    assert_eq!(original, other);
+    assert_eq!(
+        decoder.proposal_custody(&source, &other).unwrap(),
+        ProposalCustody {
+            signatures: false,
+            penalty_actions: false,
+            parent_service: false
+        }
+    );
+    let mut offered = original.clone();
+    let mut effects = other.npos_consensus_effects().unwrap().clone();
+    offered.set_npos_consensus_effects(Some(effects.clone()));
+    assert_eq!(
+        decoder.proposal_custody(&source, &offered).unwrap(),
+        ProposalCustody {
+            signatures: true,
+            penalty_actions: false,
+            parent_service: false
+        }
+    );
+    effects.penalty_actions = original
+        .npos_consensus_effects()
+        .unwrap()
+        .penalty_actions
+        .clone();
+    offered.set_npos_consensus_effects(Some(effects));
+    assert_eq!(
+        decoder.proposal_custody(&source, &offered).unwrap(),
+        ProposalCustody {
+            parent_service: false,
+            ..all
+        }
+    );
+    assert!(matches!(
+        decoder.proposal_custody(&foreign, &original),
+        Err(PreparedSignatureBlockError::Source)
+    ));
+    assert!(matches!(
+        decoder.proposal_custody(&copy, &original),
+        Err(PreparedSignatureBlockError::SourceChanged)
+    ));
+    // Change a byte outside the selected wire, keeping the address and decoded fields intact.
+    source.as_mut_slice()[0] ^= 1;
+    assert!(matches!(
+        decoder.proposal_custody(&source, &original),
+        Err(PreparedSignatureBlockError::SourceChanged)
+    ));
+    source.as_mut_slice()[0] ^= 1;
+    assert_eq!(decoder.proposal_custody(&source, &original).unwrap(), all);
+}

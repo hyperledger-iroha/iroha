@@ -106,6 +106,17 @@ impl Source {
             && self.span == span
     }
 }
+/// Physical owner identities checked at the validator's proposal handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposalCustody {
+    /// The signatures share the original decoder's physical owner.
+    pub signatures: bool,
+    /// The penalty actions share the original owner or their decoded absence.
+    pub penalty_actions: bool,
+    /// The parent-service QC bytes share the original owner or their decoded absence.
+    pub parent_service: bool,
+}
+
 /// Original-pool decoder controls and retained signature/certificate preparation for one source.
 ///
 /// Construct before consuming a protocol attempt. The caller must retain the actual
@@ -463,6 +474,25 @@ impl PreparedSignedBlockSignaturesDecode {
             (Some(original), Some(offered)) => NposParentServiceCommitQc::ptr_eq(original, offered),
             (None, None) => self.parent_absent,
             _ => false,
+        })
+    }
+
+    /// Check the three proposal owners against a single immutable borrow of the complete
+    /// original input. Each handoff authenticates its own source, including retries.
+    ///
+    /// # Errors
+    /// Rejects a foreign pool or changed source with the original custody error.
+    pub fn proposal_custody(
+        &self,
+        input: &ChargedBuffer<u8>,
+        block: &SignedBlock,
+    ) -> Result<ProposalCustody, PreparedSignatureBlockError> {
+        super::prepared_source::with_borrow(input.as_slice(), || {
+            Ok(ProposalCustody {
+                signatures: self.retains_signature_custody(input, block)?,
+                penalty_actions: self.retains_npos_penalty_action_custody(input, block)?,
+                parent_service: self.retains_parent_service_custody(input, block)?,
+            })
         })
     }
 
