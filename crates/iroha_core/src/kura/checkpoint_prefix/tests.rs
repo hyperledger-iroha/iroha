@@ -333,6 +333,125 @@ fn portable_bootstrap_recovers_exact_partial_promotion_with_marker_last() {
 }
 
 #[test]
+fn portable_bootstrap_reclaims_only_matching_journals_after_interrupted_cleanup() {
+    run(|| {
+        let (directory, mut config, kura, mut fixture) = imported();
+        let proof_dir = iroha_fs::OwnerDirectory::open(directory.path().join(DIRECTORY)).unwrap();
+        // A Strict open at the original H+1 still serves the complete immutable inventory.
+        assert!(
+            STAGED
+                .iter()
+                .all(|name| proof_dir.path().join(name).is_file())
+        );
+        let marker = std::fs::read(proof_dir.path().join(STAGED[3])).unwrap();
+        // The cleanup uses the original published prefix even after the live journal grows.
+        fixture.chain.commit(Vec::new());
+        kura.persist_block_immediate_for_bench(fixture.chain.committed(4).block())
+            .unwrap();
+        drop(kura);
+        let open = |config: &Config| {
+            Kura::open_test_kura_with_configured_lane_config(config, &LaneConfig::default())
+                .unwrap()
+        };
+        config.init_mode = InitMode::Fast;
+        drop(open(&config));
+        assert!(
+            STAGED[1..]
+                .iter()
+                .all(|name| proof_dir.path().join(name).is_file())
+        );
+
+        // A substituted file with the original byte count must survive Strict opening.
+        let mut wrong = marker.clone();
+        wrong[0] ^= 1;
+        proof_dir
+            .write_private_atomic(STAGED[3], &wrong, iroha_fs::PublishMode::Replace)
+            .unwrap();
+        config.init_mode = InitMode::Strict;
+        drop(open(&config));
+        assert!(!proof_dir.path().join(STAGED[1]).exists());
+        assert!(!proof_dir.path().join(STAGED[2]).exists());
+        assert_eq!(
+            std::fs::read(proof_dir.path().join(STAGED[3])).unwrap(),
+            wrong
+        );
+        assert!(proof_dir.path().join(STAGED[0]).is_file());
+
+        // Independently completed removals are idempotent on the next Strict open.
+        proof_dir
+            .write_private_atomic(STAGED[3], &marker, iroha_fs::PublishMode::Replace)
+            .unwrap();
+        drop(open(&config));
+        assert!(!proof_dir.path().join(STAGED[3]).exists());
+        let (clean, _) = open(&config);
+        assert_eq!(clean.checkpoint_prefix_height(), Some(2));
+    });
+}
+
+#[test]
+fn bootstrap_journal_comparison_checks_every_record_and_exact_extent() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("records");
+    let records: Vec<_> = (0..1025_u64).map(u64::to_le_bytes).collect();
+    std::fs::write(&path, records.concat()).unwrap();
+    let check = |records: &[[u8; 8]]| {
+        compare_staged_records(
+            &std::fs::File::open(&path).unwrap(),
+            records.iter().copied(),
+        )
+    };
+    check(&records).unwrap();
+    assert_eq!(
+        check(&records[1..]).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    let mut changed = records;
+    changed.last_mut().unwrap()[0] ^= 1;
+    assert_eq!(check(&changed).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix() {
+    const WINDOW: usize = journal_scan::BATCH_BYTES / Hash::LENGTH;
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = BlockStore::new(directory.path());
+    store.create_files_if_they_do_not_exist().unwrap();
+    let hashes: Vec<_> = (0..2 * WINDOW + 1)
+        .map(|height| HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())))
+        .collect();
+    store.overwrite_block_hashes(&hashes).unwrap();
+    assert!(store.checkpoint_hashes_match(&hashes).unwrap());
+    assert!(
+        store
+            .checkpoint_hashes_match(&hashes[..WINDOW + 1])
+            .unwrap()
+    );
+
+    let mut different = hashes.clone();
+    *different.last_mut().unwrap() = hashes[0];
+    assert!(!store.checkpoint_hashes_match(&different).unwrap());
+
+    // A mismatched identity in the first window cannot mask malformed bytes in the last.
+    different[0] = hashes[1];
+    let last = 2 * WINDOW;
+    let marker_offset = u64::try_from((last + 1) * Hash::LENGTH - 1).unwrap();
+    store
+        .ensure_hashes_file()
+        .unwrap()
+        .try_io(|file| {
+            file.seek(SeekFrom::Start(marker_offset))?;
+            file.write_all(&[0])
+        })
+        .unwrap();
+    assert!(matches!(store.checkpoint_hashes_match(&different),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData));
+    store.overwrite_block_hashes(&hashes[..last]).unwrap();
+    assert!(matches!(store.checkpoint_hashes_match(&hashes),
+        Err(Error::OutOfBoundsBlockRead { start_block_height, block_count: 1 })
+            if start_block_height == last as u64));
+}
+
+#[test]
 fn portable_bootstrap_original_refusal_and_quota_do_not_publish_an_intent() {
     run(|| {
         let fixture = fixture();

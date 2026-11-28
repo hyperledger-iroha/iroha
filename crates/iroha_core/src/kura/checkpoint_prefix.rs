@@ -311,8 +311,8 @@ pub(super) fn recover(root: &Path, may_publish: bool) -> Result<()> {
         .read_private_optional(INTENT, Hash::LENGTH)
         .map_err(|error| io(&directory, error))?
     else {
-        // Original staged images remain part of the bounded portable evidence owner.
-        // No startup cleanup mutates storage before its proof has been authenticated.
+        // Original staged images are required by the immutable package inventory.
+        // A Strict opener can release journal copies after the live node advances.
         return Ok(());
     };
     if !may_publish {
@@ -467,7 +467,155 @@ pub(super) fn recover(root: &Path, may_publish: bool) -> Result<()> {
     Ok(())
 }
 
+/// Compare the captured file against the original bootstrap extent and every record.
+fn compare_staged_records<const WIDTH: usize>(
+    mut file: &std::fs::File,
+    mut expected: impl ExactSizeIterator<Item = [u8; WIDTH]>,
+) -> std::io::Result<()> {
+    let count = expected.len();
+    let mismatch = || {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            "staged journal differs from its published prefix",
+        )
+    };
+    let extent = u64::try_from(count)
+        .ok()
+        .and_then(|len| len.checked_mul(WIDTH as u64));
+    if extent != Some(file.metadata()?.len()) {
+        return Err(mismatch());
+    }
+    journal_scan::read_records(&mut file, count, |actual| {
+        if expected.next().as_ref() == Some(actual) {
+            Ok(())
+        } else {
+            Err(mismatch())
+        }
+    })
+}
+
 impl BlockStore {
+    /// Reclaim redundant bootstrap journals once this active store has outgrown the immutable
+    /// package. The package at H+1 retains its original closed inventory for transfer. The
+    /// original body image remains necessary at every height for staged compaction recovery.
+    /// The Strict opener holds the root lock and has audited the occupied chain.
+    pub(super) fn reclaim_bootstrap_journals(&mut self, hashes: &[HashOf<BlockHeader>]) {
+        let Some(prefix) = &self.checkpoint_prefix else {
+            return;
+        };
+        let height = prefix.checkpoint().header().height().get();
+        let Some(count) = usize::try_from(height)
+            .ok()
+            .and_then(|height| height.checked_add(1))
+        else {
+            return;
+        };
+        if hashes.len() <= count {
+            return;
+        }
+        let hashes = &hashes[..count];
+        let mut reclaim = || -> Result<()> {
+            let directory = root_for_store(self)?.join(DIRECTORY);
+            // After the first successful cleanup, three negative lookups suffice. A
+            // pathname observation can only skip maintenance, never authorize removal.
+            if STAGED[1..].iter().all(|name| {
+                matches!(std::fs::symlink_metadata(directory.join(name)),
+                    Err(error) if error.kind() == ErrorKind::NotFound)
+            }) {
+                return Ok(());
+            }
+            let owner = iroha_fs::OwnerDirectory::open(&directory)
+                .map_err(|error| io(&directory, error))?;
+            if owner
+                .open_retained_regular_optional(INTENT)
+                .map_err(|error| io(&directory, error))?
+                .is_some()
+            {
+                return Ok(());
+            }
+            for name in &STAGED[1..] {
+                if let Err(error) = self.reclaim_bootstrap_journal(&owner, name, hashes) {
+                    warn!(%error, name, "deferred portable bootstrap journal cleanup");
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = reclaim() {
+            warn!(%error, "deferred portable bootstrap journal cleanup");
+        }
+    }
+
+    fn reclaim_bootstrap_journal(
+        &mut self,
+        owner: &iroha_fs::OwnerDirectory,
+        name: &str,
+        hashes: &[HashOf<BlockHeader>],
+    ) -> Result<()> {
+        let path = owner.path().join(name);
+        let Some(file) = owner
+            .open_retained_regular_optional(name)
+            .map_err(|error| io(&path, error))?
+        else {
+            return Ok(());
+        };
+        let snapshot = file.snapshot().map_err(|error| io(&path, error))?;
+        let count = hashes.len();
+        let matches = if name == STAGED[1] {
+            // A portable bootstrap retains only genesis and H+1 bodies. Its interior slots
+            // all have the exact same omission encoding, independent of later live appends.
+            let first = self.read_block_index(0)?.encode();
+            let last = self.read_block_index(u64::try_from(count - 1)?)?.encode();
+            let omitted = BlockIndex {
+                start: CHECKPOINT_OMITTED_BLOCK_START,
+                length: 0,
+            }
+            .encode();
+            compare_staged_records(
+                file.file(),
+                (0..count).map(|i| {
+                    if i == 0 {
+                        first
+                    } else if i == count - 1 {
+                        last
+                    } else {
+                        omitted
+                    }
+                }),
+            )
+        } else if name == STAGED[2] {
+            compare_staged_records(file.file(), hashes.iter().map(|hash| *hash.as_ref()))
+        } else {
+            let marker = BlockStoreCommitMarker::new(u64::try_from(count)?, hashes.last().copied());
+            let bytes = norito::core::classify_decode_attempt(|| norito::encode_canonical(&marker))
+                .map_err(Error::CodecAttempt)?;
+            compare_staged_records(file.file(), bytes.into_iter().map(|byte| [byte]))
+        };
+        matches.map_err(|error| io(&path, error))?;
+        if file.snapshot().map_err(|error| io(&path, error))? != snapshot {
+            return Err(invalid(
+                &path,
+                "bootstrap journal changed while verifying its original",
+            ));
+        }
+        drop(file); // Release Windows read custody before acquiring deletion custody.
+        owner
+            .remove_private_if_snapshot(name, &snapshot)
+            .map_err(|error| io(&path, error))?;
+        Ok(())
+    }
+
+    /// Reread the original journal in bounded windows while the caller holds its source.
+    /// Finish checking canonical marker bits even if a prior window differs.
+    fn checkpoint_hashes_match(&mut self, expected: &[HashOf<BlockHeader>]) -> Result<bool> {
+        const WINDOW: usize = journal_scan::BATCH_BYTES / Hash::LENGTH;
+        let mut matches = true;
+        for (index, window) in expected.chunks(WINDOW).enumerate() {
+            let start = u64::try_from(index * WINDOW)?;
+            matches &= self.read_block_hashes(start, window.len())? == window;
+        }
+        Ok(matches)
+    }
+
     /// Authenticate the durable omission corridor before any reconciliation or sparse read.
     pub(super) fn verify_checkpoint_prefix(
         &mut self,
@@ -501,7 +649,7 @@ impl BlockStore {
             let path = self.path_to_blockchain.join(name);
             journal_sources.push(Source::capture(&path).map_err(|error| io(&path, error))?);
         }
-        if self.read_block_hashes(0, count + 1)? != hashes[..=count] {
+        if !self.checkpoint_hashes_match(&hashes[..=count])? {
             return Err(invalid(
                 &directory,
                 "portable checkpoint hash journal changed before verification",

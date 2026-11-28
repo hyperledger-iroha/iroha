@@ -295,6 +295,13 @@ fn read_block_indices_out_of_bounds() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+    for start in [u64::MAX / BlockIndex::SIZE, u64::MAX] {
+        assert!(matches!(
+            store.read_block_indices(start, &mut buf),
+            Err(Error::OutOfBoundsBlockRead { start_block_height, block_count: 3 })
+                if start_block_height == start
+        ));
+    }
 }
 #[test]
 fn strict_init_rejects_oversized_block_length_without_pruning() {

@@ -41,23 +41,7 @@ fn strict_native_journal_audit_preserves_valid_original_bytes() {
             .incomplete_heights
             .is_empty()
     );
-    let mut slots = vec![BlockIndex::default(); 2];
-    store.read_block_indices(0, &mut slots).unwrap();
-    let marker_audit =
-        Kura::validate_committed_block_prefix(&mut store, &slots, &expected, None).unwrap();
-    assert!(!marker_audit.transaction_entrypoint_index.complete);
-    assert!(
-        marker_audit
-            .transaction_entrypoint_index
-            .indexed_heights
-            .is_empty()
-    );
-    assert!(
-        marker_audit
-            .transaction_entrypoint_index
-            .inventories_by_height
-            .is_empty()
-    );
+    Kura::validate_committed_block_prefix(&mut store, &expected, None).unwrap();
     assert_eq!(journal_image(&store), original);
 }
 
@@ -113,17 +97,91 @@ fn strict_native_journal_audit_rejects_corrupt_occupied_frame_without_mutation()
 }
 
 #[test]
+fn recovery_scan_finds_the_maximum_retained_end_across_index_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let canonical = Kura::canonical_storage_path(directory.path());
+    let mut store = BlockStore::new(&canonical);
+    store.create_files_if_they_do_not_exist().unwrap();
+    let window = journal_scan::BATCH_BYTES / BlockIndex::SIZE_USIZE;
+    let mut slots = vec![
+        BlockIndex {
+            start: 100,
+            length: 5
+        };
+        window + 2
+    ];
+    slots[window - 1] = BlockIndex {
+        start: 200,
+        length: 10,
+    };
+    slots[window] = BlockIndex {
+        start: EVICTED_BLOCK_START,
+        length: 70,
+    };
+    slots[window + 1] = BlockIndex {
+        start: u64::MAX - 8,
+        length: 16,
+    };
+    let wire: Vec<_> = slots.into_iter().flat_map(BlockIndex::encode).collect();
+    std::fs::write(canonical.join(INDEX_FILE_NAME), wire).unwrap();
+
+    assert_eq!(store.data_end_for_index_prefix(0).unwrap(), 0);
+    assert_eq!(
+        store.data_end_for_index_prefix(window as u64 - 1).unwrap(),
+        105
+    );
+    assert_eq!(
+        store.data_end_for_index_prefix(window as u64 + 1).unwrap(),
+        210
+    );
+    assert!(matches!(
+        store.data_end_for_index_prefix(window as u64 + 2),
+        Err(Error::CorruptedBlockRange {
+            length: 16,
+            data_len: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn strict_open_rejects_an_interior_corruption_before_trimming_any_suffix() {
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    chain.commit(Vec::new());
+    let mut store = chain.kura().block_store.lock();
+    let slot = store.read_block_index(0).unwrap();
+    let mut first = [0];
+    store.read_block_data(slot.start, &mut first).unwrap();
+    first[0] ^= 1;
+    store.write_block_data(slot.start, &first).unwrap();
+
+    // Both the clean-length path and the recovery path must inspect genesis,
+    // even though the tip frame and its published hash remain intact.
+    for trailing_bytes in [false, true] {
+        if trailing_bytes {
+            let end = store.data_file_len().unwrap();
+            store.write_block_data(end, b"unpublished").unwrap();
+        }
+        let original = journal_image(&store);
+        let mut reopened = BlockStore::new(&store.path_to_blockchain);
+        let result = reopened
+            .prepare_strict_journals(true)
+            .and_then(|()| Kura::init(&mut reopened, InitMode::Strict));
+        assert!(result.is_err());
+        assert_eq!(journal_image(&store), original);
+    }
+}
+
+#[test]
 fn strict_native_journal_audit_rejects_hash_mismatch_without_rewriting_hashes() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
     chain.commit(Vec::new());
     let mut store = chain.kura().block_store.lock();
-    let mut slots = vec![BlockIndex::default(); 2];
-    store.read_block_indices(0, &mut slots).unwrap();
     let mut expected = store.read_block_hashes(0, 2).unwrap();
     expected[1] = expected[0];
     let original = journal_image(&store);
     assert!(matches!(
-        Kura::validate_block_chain(&mut store, &slots, Some(&expected)),
+        Kura::validate_committed_block_prefix(&mut store, &expected, None),
         Err(Error::CanonicalBlockWireMismatch { height: 2 })
     ));
     assert_eq!(journal_image(&store), original);

@@ -8,6 +8,7 @@ mod certificate_corruption_test_support;
 pub(crate) mod checkpoint_prefix;
 mod fastpq_artifact_store;
 pub(crate) mod history_checkpoints;
+mod journal_scan;
 mod lane_geometry;
 mod lane_storage;
 mod membership_storage;
@@ -1471,14 +1472,11 @@ impl Kura {
             }
             InitMode::Strict => {
                 block_store.recover_canonical_storage_stages()?;
-                if canonical_preflight
-                    .as_ref()
-                    .is_some_and(|preflight| preflight.requires_existing_files)
-                {
-                    block_store.require_existing_journal_bound_canonical_files()?;
-                }
-                block_store.read_commit_marker()?;
-                block_store.create_files_if_they_do_not_exist()?;
+                block_store.prepare_strict_journals(
+                    canonical_preflight
+                        .as_ref()
+                        .is_some_and(|preflight| preflight.requires_existing_files),
+                )?;
             }
         }
         if let Some(expected_height) = fast_preflight_height
@@ -1506,6 +1504,9 @@ impl Kura {
         }
 
         let block_count = usize::try_from(block_store.read_exact_durable_index_count()?)?;
+        if config.init_mode == InitMode::Strict {
+            block_store.reclaim_bootstrap_journals(&chain_validation.hashes);
+        }
         let block_data = if config.init_mode == InitMode::Fast {
             BlockData::deferred(block_count)
         } else {
@@ -4882,127 +4883,66 @@ impl Kura {
         if block_store.read_hashes_count()? != u64::try_from(block_index_count)? {
             return Err(Error::HashesFileHeightMismatch);
         }
-        let mut indices = vec![BlockIndex::default(); block_index_count];
-        block_store.read_block_indices(0, &mut indices)?;
         let hashes = block_store.read_block_hashes(0, block_index_count)?;
-        Self::validate_block_chain(block_store, &indices, Some(&hashes))
-    }
-    /// Validate committed canonical frame identities; corruption never authorizes pruning.
-    fn validate_block_chain(
-        block_store: &mut BlockStore,
-        block_indices: &[BlockIndex],
-        expected_hashes: Option<&[HashOf<BlockHeader>]>,
-    ) -> Result<ChainValidation, Error> {
-        if block_store.read_hashes_count()? != u64::try_from(block_indices.len())? {
+        let mut index = TransactionEntrypointIndex::complete_empty();
+        Self::validate_committed_block_prefix(block_store, &hashes, Some(&mut index))?;
+        if block_store.read_hashes_count()? != u64::try_from(block_index_count)? {
             return Err(Error::HashesFileHeightMismatch);
         }
-        let mut index = TransactionEntrypointIndex::complete_empty();
-        let mut validated = Self::validate_committed_block_prefix(
-            block_store,
-            block_indices,
-            expected_hashes.ok_or(Error::HashesFileHeightMismatch)?,
-            Some(&mut index),
-        )?;
-        validated.transaction_entrypoint_index = index;
-        Ok(validated)
+        Ok(ChainValidation {
+            hashes,
+            transaction_entrypoint_index: index,
+        })
     }
     /// Audit the durable prefix before reconciling any uncommitted journal suffix.
     fn validate_committed_block_prefix(
         block_store: &mut BlockStore,
-        block_indices: &[BlockIndex],
         expected: &[HashOf<BlockHeader>],
         mut transaction_entrypoint_index: Option<&mut TransactionEntrypointIndex>,
-    ) -> Result<ChainValidation, Error> {
-        if expected.len() != block_indices.len()
-            || block_store.read_hashes_count()? < u64::try_from(block_indices.len())?
-        {
+    ) -> Result<()> {
+        if block_store.read_hashes_count()? < u64::try_from(expected.len())? {
             return Err(Error::HashesFileHeightMismatch);
         }
         let data_len = block_store.data_file_len()?;
         block_store.verify_checkpoint_prefix(expected)?;
         let mut buffer = Vec::new();
         let mut previous = None;
-        for (position, slot) in block_indices.iter().enumerate() {
-            let height = u64::try_from(position)?
-                .checked_add(1)
-                .ok_or(Error::HashesFileHeightMismatch)?;
-            let index_height = NonZeroUsize::new(usize::try_from(height)?)
-                .ok_or(Error::HashesFileHeightMismatch)?;
-            if block_store.valid_checkpoint_omission(height, slot) {
-                if let Some(index) = transaction_entrypoint_index.as_deref_mut() {
+        block_store.scan_index_prefix(
+            u64::try_from(expected.len())?,
+            |block_store, height, slot| {
+                let index_height = NonZeroUsize::new(usize::try_from(height)?)
+                    .ok_or(Error::HashesFileHeightMismatch)?;
+                let hash = expected[index_height.get() - 1];
+                let index = transaction_entrypoint_index.as_deref_mut();
+                if let Some(bytes) =
+                    block_store.read_committed_slot(height, slot, data_len, &mut buffer)?
+                {
+                    // The decoder compares the complete canonical encoding to these bytes as it
+                    // streams. Re-encoding here would allocate a second full frame per block.
+                    let block = decode_framed_signed_block(bytes).map_err(Error::CodecAttempt)?;
+                    if block.header().height().get() != height
+                        || block.hash() != hash
+                        || block.header().prev_block_hash() != previous
+                    {
+                        return Err(Error::CanonicalBlockWireMismatch { height });
+                    }
+                    // These locators are structural. Queries authenticate the original carrier
+                    // against its committed State cut before granting execution authority.
+                    if let Some(index) = index {
+                        Self::insert_transaction_entrypoint_heights(index, index_height, &block);
+                    }
+                } else if let Some(index) = index {
                     index.incomplete_heights.insert(index_height);
                 }
-                previous = Some(expected[position]);
-                continue;
-            }
-            if slot.length == 0 || slot.length > STRICT_INIT_MAX_BLOCK_BYTES {
-                return Err(Error::CorruptedBlockLength {
-                    length: slot.length,
-                    limit: STRICT_INIT_MAX_BLOCK_BYTES,
-                });
-            }
-            if slot.is_evicted() {
-                let Some(bytes) = block_store.read_optional_da_cache(height)? else {
-                    // Missing availability grants no execution authority. The native
-                    // certified-chain reader must obtain and authenticate the actual frame.
-                    if let Some(index) = transaction_entrypoint_index.as_deref_mut() {
-                        index.incomplete_heights.insert(index_height);
-                    }
-                    previous = Some(expected[position]);
-                    continue;
-                };
-                if u64::try_from(bytes.len())? != slot.length {
-                    return Err(Error::CanonicalBlockWireMismatch { height });
-                }
-                buffer = bytes;
-            } else {
-                let end =
-                    slot.start
-                        .checked_add(slot.length)
-                        .ok_or(Error::CorruptedBlockRange {
-                            start: slot.start,
-                            length: slot.length,
-                            data_len,
-                        })?;
-                if end > data_len {
-                    return Err(Error::CorruptedBlockRange {
-                        start: slot.start,
-                        length: slot.length,
-                        data_len,
-                    });
-                }
-                let length = usize::try_from(slot.length)?;
-                buffer.try_reserve(length.saturating_sub(buffer.len()))?;
-                buffer.resize(length, 0);
-                block_store.read_block_data(slot.start, &mut buffer)?;
-            }
-            let block = decode_framed_signed_block(&buffer).map_err(Error::CodecAttempt)?;
-            if block.header().height().get() != height
-                || block.hash() != expected[position]
-                || block.header().prev_block_hash() != previous
-                || block.encode_wire()? != buffer
-            {
-                return Err(Error::CanonicalBlockWireMismatch { height });
-            }
-            // Locators carry no execution authority. The query still rehydrates and
-            // authenticates each carrier against its original canonical State cut.
-            // Reuse this audited frame; never populate the index from request reads.
-            if let Some(index) = transaction_entrypoint_index.as_deref_mut() {
-                Self::insert_transaction_entrypoint_heights(index, index_height, &block);
-            }
-            previous = Some(expected[position]);
-        }
+                previous = Some(hash);
+                Ok(())
+            },
+        )?;
         if let Some(index) = transaction_entrypoint_index {
             index.complete = index.incomplete_heights.is_empty()
-                && index.indexed_heights.len() == block_indices.len();
+                && index.indexed_heights.len() == expected.len();
         }
-        Ok(ChainValidation {
-            hashes: expected.to_vec(),
-            transaction_entrypoint_index: TransactionEntrypointIndex {
-                complete: false,
-                ..TransactionEntrypointIndex::complete_empty()
-            },
-        })
+        Ok(())
     }
     #[iroha_logger::log(skip_all)]
     fn receive_blocks_loop(&self, shutdown_signal: &ShutdownSignal) {
@@ -7185,20 +7125,12 @@ impl BlockIndex {
         out[core::mem::size_of::<u64>()..].copy_from_slice(&self.length.to_le_bytes());
         out
     }
-    fn read(
-        file: &mut std::fs::File,
-        buff: &mut [u8; core::mem::size_of::<u64>()],
-    ) -> std::io::Result<Self> {
-        fn read_u64(
-            file: &mut std::fs::File,
-            buff: &mut [u8; core::mem::size_of::<u64>()],
-        ) -> std::io::Result<u64> {
-            file.read_exact(buff).map(|()| u64::from_le_bytes(*buff))
+    fn from_bytes(bytes: &[u8; Self::SIZE_USIZE]) -> Self {
+        let (start, length) = bytes.split_at(8);
+        Self {
+            start: u64::from_le_bytes(start.try_into().expect("eight-byte offset")),
+            length: u64::from_le_bytes(length.try_into().expect("eight-byte length")),
         }
-        Ok(Self {
-            start: read_u64(file, buff)?,
-            length: read_u64(file, buff)?,
-        })
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -9506,13 +9438,14 @@ impl BlockStore {
                     marker.count.saturating_sub(1) * BlockIndex::SIZE,
                 ))
                 .map_err(|error| Error::IO(error, index_path.clone()))?;
-            let mut buffer = [0_u8; core::mem::size_of::<u64>()];
-            let index = BlockIndex::read(&mut index_file, &mut buffer).map_err(|_| {
+            let mut buffer = [0; BlockIndex::SIZE_USIZE];
+            index_file.read_exact(&mut buffer).map_err(|_| {
                 invalid(
                     index_path.clone(),
                     "Kura fast init could not read the committed tip index",
                 )
             })?;
+            let index = BlockIndex::from_bytes(&buffer);
             if index.length == 0 || index.length > STRICT_INIT_MAX_BLOCK_BYTES {
                 return Err(invalid(
                     index_path,
@@ -9538,6 +9471,38 @@ impl BlockStore {
         self.commit_marker_pending = None;
         self.fast_prevalidated_count = Some(marker.count);
         Ok(marker.count)
+    }
+    /// Decide whether Strict opening has an unpublished tail to reconcile. When the
+    /// tip ends at EOF, the later audit proves all retained intervals end at or
+    /// before EOF. Their maximum end therefore equals EOF even for nonmonotone
+    /// offsets. The clean path can omit the pre-truncation audit and extent scan.
+    fn prepare_strict_journals(&mut self, require_existing_files: bool) -> Result<()> {
+        Kura::reject_retired_snapshot_tail(&self.path_to_blockchain)?;
+        self.drop_cached_handles();
+        let marker = self.read_commit_marker()?;
+        if require_existing_files || marker.as_ref().is_some_and(|marker| marker.count > 0) {
+            self.require_existing_journal_bound_canonical_files()?;
+        }
+        if let Some(marker) = marker
+            && marker.count > 0
+            && marker.count.checked_mul(BlockIndex::SIZE) == Some(self.index_file_len()?)
+            && marker.count.checked_mul(SIZE_OF_BLOCK_HASH) == Some(self.hashes_file_len()?)
+        {
+            let tip = self.read_block_index(marker.count - 1)?;
+            let temp = self.commit_marker_path().with_extension("norito.tmp");
+            if !tip.is_evicted()
+                && (1..=STRICT_INIT_MAX_BLOCK_BYTES).contains(&tip.length)
+                && tip.start.checked_add(tip.length) == Some(self.data_file_len()?)
+                && matches!(secure_file_metadata::from_path(&temp), Err(error) if error.kind() == ErrorKind::NotFound)
+            {
+                self.validate_commit_marker_tip(&marker, marker.count)?;
+                self.commit_marker_count = marker.count;
+                return Ok(());
+            }
+        }
+        // Includes evicted tips, unpublished marker/byte suffixes and fresh stores.
+        // Audit the original frames before the recovery path changes any journal.
+        self.create_files_if_they_do_not_exist()
     }
     fn init_commit_marker(&mut self) -> Result<()> {
         if self.path_to_blockchain.as_os_str().is_empty() {
@@ -9565,10 +9530,8 @@ impl BlockStore {
             // that would trim another committed body. Check the original frame
             // and hash correspondence before changing any journal bytes.
             let count = usize::try_from(marker.count)?;
-            let mut indices = vec![BlockIndex::default(); count];
-            self.read_block_indices(0, &mut indices)?;
             let hashes = self.read_block_hashes(0, count)?;
-            Kura::validate_committed_block_prefix(self, &indices, &hashes, None)?;
+            Kura::validate_committed_block_prefix(self, &hashes, None)?;
         }
         let data_backed_count = self.data_backed_count(logical_count, hashes_count)?;
         if existing_marker.is_none()
@@ -9879,24 +9842,86 @@ impl BlockStore {
         if block_count == 0 {
             return Ok(());
         }
-        let start_location = start_block_height * BlockIndex::SIZE;
-        let required = BlockIndex::SIZE * block_count as u64;
         let index_file = self.ensure_index_file()?;
         let file_len = index_file.try_io(|f| f.metadata().map(|meta| meta.len()))?;
-        if start_location + required > file_len {
-            return Err(Error::OutOfBoundsBlockRead {
-                start_block_height,
-                block_count,
-            });
-        }
+        let (start_location, _) = block_hash_range::checked_journal_read_range(
+            start_block_height,
+            block_count,
+            BlockIndex::SIZE,
+            file_len,
+        )?;
         index_file.try_io(|file| {
             file.seek(SeekFrom::Start(start_location))?;
-            let mut buffer = [0; 8];
-            for current in dest_buffer.iter_mut() {
-                *current = BlockIndex::read(file, &mut buffer)?;
-            }
-            Ok(())
+            let mut entries = dest_buffer.iter_mut();
+            journal_scan::read_records(file, block_count, |bytes| {
+                *entries.next().expect("one slot per record") = BlockIndex::from_bytes(bytes);
+                Ok(())
+            })
         })?;
+        Ok(())
+    }
+    /// Read the original frame for the Strict audit, honoring verified checkpoint
+    /// omissions and missing DA custody. A missing body cannot populate a locator.
+    fn read_committed_slot<'a>(
+        &mut self,
+        height: u64,
+        slot: &BlockIndex,
+        data_len: u64,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<Option<&'a [u8]>> {
+        if self.valid_checkpoint_omission(height, slot) {
+            return Ok(None);
+        }
+        if slot.length == 0 || slot.length > STRICT_INIT_MAX_BLOCK_BYTES {
+            return Err(Error::CorruptedBlockLength {
+                length: slot.length,
+                limit: STRICT_INIT_MAX_BLOCK_BYTES,
+            });
+        }
+        if slot.is_evicted() {
+            let Some(bytes) = self.read_optional_da_cache(height)? else {
+                return Ok(None);
+            };
+            if u64::try_from(bytes.len())? != slot.length {
+                return Err(Error::CanonicalBlockWireMismatch { height });
+            }
+            *buffer = bytes;
+        } else {
+            if slot
+                .start
+                .checked_add(slot.length)
+                .is_none_or(|end| end > data_len)
+            {
+                return Err(Error::CorruptedBlockRange {
+                    start: slot.start,
+                    length: slot.length,
+                    data_len,
+                });
+            }
+            let length = usize::try_from(slot.length)?;
+            buffer.try_reserve(length.saturating_sub(buffer.len()))?;
+            buffer.resize(length, 0);
+            self.read_block_data(slot.start, buffer)?;
+        }
+        Ok(Some(buffer))
+    }
+    /// Visit each one-based height in order, retaining only one index window.
+    fn scan_index_prefix(
+        &mut self,
+        count: u64,
+        mut visit: impl FnMut(&mut Self, u64, &BlockIndex) -> Result<()>,
+    ) -> Result<()> {
+        const WINDOW: usize = journal_scan::BATCH_BYTES / BlockIndex::SIZE_USIZE;
+        let mut indices = [BlockIndex::default(); WINDOW];
+        let mut position = 0;
+        while position < count {
+            let len = usize::try_from((count - position).min(WINDOW as u64))?;
+            self.read_block_indices(position, &mut indices[..len])?;
+            for slot in &indices[..len] {
+                position += 1;
+                visit(self, position, slot)?;
+            }
+        }
         Ok(())
     }
     /// Call `read_block_indices` with a buffer of one.
@@ -10107,18 +10132,16 @@ impl BlockStore {
         hashes.try_reserve(block_count)?;
         hashes_file.try_io(|file| {
             file.seek(SeekFrom::Start(start_location))?;
-            for _ in 0..block_count {
-                let mut buffer = [0; Hash::LENGTH];
-                file.read_exact(&mut buffer)?;
+            journal_scan::read_records(file, block_count, |buffer: &[u8; Hash::LENGTH]| {
                 if buffer[Hash::LENGTH - 1] & 1 == 0 {
                     return Err(std::io::Error::new(
                         ErrorKind::InvalidData,
                         "block hash journal entry lacks the canonical marker bit",
                     ));
                 }
-                hashes.push(HashOf::from_untyped_unchecked(Hash::prehashed(buffer)));
-            }
-            Ok(())
+                hashes.push(HashOf::from_untyped_unchecked(Hash::prehashed(*buffer)));
+                Ok(())
+            })
         })?;
         Ok(hashes)
     }
@@ -10151,21 +10174,19 @@ impl BlockStore {
     }
     fn data_end_for_index_prefix(&mut self, count: u64) -> Result<u64> {
         let mut data_end = 0u64;
-        for index_pos in 0..count {
-            let index = self.read_block_index(index_pos)?;
-            if index.is_evicted() || self.valid_checkpoint_omission(index_pos + 1, &index) {
-                continue;
+        self.scan_index_prefix(count, |store, height, index| {
+            if !index.is_evicted() && !store.valid_checkpoint_omission(height, index) {
+                let Some(end) = index.start.checked_add(index.length) else {
+                    return Err(Error::CorruptedBlockRange {
+                        start: index.start,
+                        length: index.length,
+                        data_len: store.data_file_len()?,
+                    });
+                };
+                data_end = data_end.max(end);
             }
-            let end = index
-                .start
-                .checked_add(index.length)
-                .ok_or(Error::CorruptedBlockRange {
-                    start: index.start,
-                    length: index.length,
-                    data_len: self.data_file_len()?,
-                })?;
-            data_end = data_end.max(end);
-        }
+            Ok(())
+        })?;
         Ok(data_end)
     }
     fn truncate_data_to_index(&mut self, count: u64) -> Result<()> {

@@ -26,6 +26,14 @@ durable journal names another network is refused before a State is anchored to
 it, and a supplied genesis that is not the stored one is refused before anything
 is applied.
 
+On a clean Strict restart, Kura checks that the published count and tip agree
+with both journals and that the tip body ends at the data-file boundary. It
+then audits the frames once, building the transaction index during that pass.
+The framed decoder streams the canonical encoding against the stored bytes.
+Kura checks the decoded height, parent and header hash against the journal.
+An unpublished suffix or a pending marker requires a prefix audit before
+reconciliation. The native execution replay described above follows Kura opening.
+
 Every history-bearing wire type admits exactly one version (`history_wire` in
 the inventory). A stored block is the version byte `1`, the Norito header with
 the fixed V1 flags and the canonical payload. Storage, block distribution and

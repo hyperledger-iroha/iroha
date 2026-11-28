@@ -717,7 +717,11 @@ complete prefix before startup accepts an omitted body. These observations never
 native full-body receipt, transaction proof or body for an omitted height.
 
 Kura stages bounded private proof files and bootstrap images, records a recoverable intent and
-publishes the durable count last. Strict reopening verifies the entire portable prefix before
+publishes the durable count last. At H+1 the immutable export retains its entire transfer
+inventory. Once a node commits a later block, its next Strict restart reclaims the original
+staged index, hashes and count after verifying each copy against the audited bootstrap prefix.
+The genesis/successor body image remains available for compaction recovery.
+Strict reopening verifies the entire portable prefix before
 ordinary journal reconciliation. The original proof files remain bound during reads; local
 decoder and allocation refusals retain their original retry owners. Complete-State authentication
 and native execution of the retained H+1 remain required after snapshot decoding. Current-candidate
