@@ -125,6 +125,11 @@ hashes. It remains covered by the complete artifact hash and manifest signature.
 
 ## Header
 
+`norito::core::append_frame` writes a complete frame after an existing byte
+prefix. It computes alignment padding, length and checksum from the standalone
+frame layout. An enclosing transport can include this frame directly in its
+final allocation.
+
 The Norito header is always present on wire and on disk. It frames the payload
 and supplies the schema hash and checksum needed for deterministic decoding.
 
@@ -555,14 +560,6 @@ the caller's flags, payload context and schema on both success and
 failure. This isolation does not reset enclosing resource counters: nested or
 repeated decodes continue charging the original caller's budget, and a refusal
 retains its original scope identity.
-
-`core::with_decode_depth_scope` lets a schema-directed dynamic container enter
-the same existing nested-value guard as a typed field decoder. It preserves
-the original budget's refusal and restores depth on success or failure; it
-neither resets cumulative counters nor grants schema or allocation authority.
-The new, unselected [generic carrier codec](specs/runtime/generic_carriers_v1.md)
-uses it for its explicitly defined container grammar. No native Norito layout
-changes through this scope helper.
 
 `ArchiveView::decode_exact_with<T, R, F>` keeps `T` as the original wire
 schema and padding owner while permitting a callback to return a different
@@ -1476,10 +1473,12 @@ produce the same semantic result as the scalar path or fall back:
   portable CRC64-XZ fallback; any mismatch marks the helper unavailable and the
   call is recomputed on CPU.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
-  the portable fallback. Targets whose SIMD kernel fails the check use the
-  portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
-  16-byte blocks at any input alignment, with eight independent accumulators
-  per 128-byte group. The portable tail processes eight bytes together when available.
+  the portable fallback. On CPUs with PCLMULQDQ or PMULL, the kernel processes
+  full 128-byte blocks in eight parallel lanes. It folds the remaining 16-byte
+  words and an optional 8-byte word over GF(2) before Barrett reduction. At most
+  seven trailing bytes need table lookups. Targets whose SIMD kernel fails the
+  check use the portable slicing-by-16 tables instead.
+  The portable tail processes eight bytes together when available.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1784,21 +1783,25 @@ NCB payloads are exact and canonical:
 - Bitset padding bits (flags and presence) must be zero.
 - Trailing bytes after the NCB payload are rejected.
 
-For `(u64, str, u32, bool)` blocks the automatic encoder chooses the shorter
-of the two existing name encodings, with offsets winning ties. Let `T` be the
-sum of all UTF-8 name lengths, `U` the sum for distinct names, and `D` the
-distinct count. Both representations start and end at four-byte boundaries.
-After cancelling the common row-count-dependent words, a dictionary saves
-space exactly when `ceil(U / 4) + D + 1 < ceil(T / 4)`. The comparison applies
-when both blob lengths fit their `u32` offsets. If only the dictionary blob
-fits, the encoder uses it when eligible. The automatic search stops when
-the dictionary's lower bound reaches the cost of eligible offsets or its
-distinct count would exceed the 1,024-entry cap. Explicit dictionary requests
-retain the cap and use first-occurrence code order. For up to four distinct
-labels of at most eight UTF-8 bytes, the encoder searches those labels directly.
-A longer label or a fifth distinct label switches lookups to a hash table
-with the same code order. The descriptor identifies the emitted representation.
-The tagged adaptive helper can choose AoS when neither NCB representation fits.
+For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
+automatic name encoding compares the existing offsets and dictionary layouts.
+Let `n` be the number of names (only `Name` variants for enum rows), `d` the
+distinct name count, `B` the total UTF-8 byte length and `U` the UTF-8 byte
+length of the distinct names. Including padding before the following u32
+column, offsets cost `n + 1 + ceil(B/4)` four-byte words.
+A dictionary costs `n + d + 2 + ceil(U/4)` words, including its entry count,
+offsets and row codes. Ties use offsets. The encoder assigns codes in order
+of first occurrence. The four-column shape has a 1,024-entry dictionary cap
+for automatic and explicit selection. Enum rows allow any representable
+dictionary size and also support explicitly forcing either layout. Their
+adaptive encoder can use a dictionary when the repeated names exceed the
+32-bit offset range, or AoS when neither column representation fits.
+The descriptor records the chosen column layout.
+
+For four-column string rows, an overflowing plain name blob can still use
+a dictionary if its offsets fit. The tagged adaptive helper can use AoS
+when neither NCB representation fits. Lookups scan up to four distinct
+labels of at most eight UTF-8 bytes before building a hash table.
 
 ## AoS Ad-hoc (Adaptive Columnar)
 
@@ -1989,44 +1992,6 @@ The reader lazily allocates a zstd decoder and reuses its workspace across
 point reads. Each frame uses only its declared prefix. The reader checks
 the length and checksum of each extent it restores. The caller supplies
 a maximum wire length per lookup.
-
-### Streaming media compression
-
-Kaigi’s video encoder losslessly compresses the plane records of each frame
-when Zstandard reduces the transmitted byte count. Bit 7 of the frame flags
-advertises this encoding. [Video chunk payload](specs/norito_streaming.md#video-chunk-payload)
-
-At nonzero quantizers, the video encoder can refresh all planes within a
-segment when prediction from the previous decoded frame increases texture energy.
-Video quantization favors zero at equal error, and luma RDO ranks
-coefficients by reconstruction gain per block record. A centered-energy bound
-lets the encoder emit the DC delta and end marker directly when every AC
-level must quantize to zero. It computes the residual sums and squared sums
-for one row of blocks at a time. The forward transform folds the block into four
-reflection groups. Within each group it evaluates frequencies in order of quantization weight
-and stops when the remaining levels are provably zero. Integer dot products
-produce the retained coefficients directly from the source and predictor rows,
-with reference-order evaluation at ambiguous binary64 rounding boundaries. On
-AArch64, bounded eight-bit dot products can certify four low-magnitude levels
-at a time. At Q16, a block whose energy permits only zero or unit AC levels
-can use signed-byte projections directly on its source rows. The encoder stops
-when the remaining energy cannot support the next frequency. The transform carries the positions of surviving AC levels directly
-into the run/level writer. Prediction
-reuses the reference pixels when all residual levels quantize to zero.
-The bundled entropy recorder counts repeated low-frequency patterns and neutral
-zero suffixes by multiplicity. A suffix starts once the occupied coefficients
-can no longer affect a neighbor or preceding-level context. The recorder
-tabulates singleton context IDs and accounts for a suffix once per tile and
-frame class. Unmapped sparse prefixes with the same occupied
-AC positions share their context sequence across signs. On a fresh report the
-recorder fills singleton zero symbols together and expands runs of DC blocks
-with equal significance from contiguous periods of eight tiles. Matching aligned spans in successive reports
-reuse both the records and their projected symbols. The encoder writes luma
-and chroma run/level records directly into the frame buffer.
-Reconstruction sums the contributions of the nonzero coefficients in raster
-order. The native audio encoder scores step
-sizes against the receiver's reconstructed samples.
-[Streaming quantization and rate model](specs/norito_streaming_math_notes.md#encoder-decisions)
 
 ## Schema Hash Details
 

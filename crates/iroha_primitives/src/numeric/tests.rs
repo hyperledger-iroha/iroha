@@ -2,6 +2,31 @@
 use super::*;
 use core::cmp::Ordering;
 use num_bigint::BigInt as ReferenceInt;
+
+#[test]
+fn decimal_limb_alignment_matches_unbounded_products_and_overflow() {
+    // Include widths that overflow on the first or second chunk, as well as the
+    // full canonical 511-bit mantissa and carries across every internal limb.
+    for bits in [0_usize, 1, 63, 64, 65, 255, 511, 576, 640] {
+        let mantissa = (ReferenceInt::from(1_u8) << bits) - 1_u8;
+        let mut limbs = [0; QUANTITY_SUM_RELATION_LIMBS];
+        let (_, digits) = mantissa.to_u64_digits();
+        limbs[..digits.len()].copy_from_slice(&digits);
+        for shift in 0..=MAX_DECIMAL_SCALE {
+            let product = &mantissa * ReferenceInt::from(10_u8).pow(shift);
+            let (_, digits) = product.to_u64_digits();
+            let actual = align_quantity_limbs(limbs, shift);
+            if digits.len() > limbs.len() {
+                assert_eq!(actual, Err(NumericOperationError::MantissaOverflow));
+            } else {
+                let mut expected = [0; QUANTITY_SUM_RELATION_LIMBS];
+                expected[..digits.len()].copy_from_slice(&digits);
+                assert_eq!(actual.unwrap(), expected, "{bits} bits, {shift} places");
+            }
+        }
+    }
+}
+
 #[test]
 fn aligned_quantity_sum_limbs_covers_the_complete_decimal_scale() {
     let aligned = aligned_quantity_sum_limbs(&Quantity::one(), MAX_DECIMAL_SCALE)

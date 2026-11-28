@@ -1,0 +1,71 @@
+{
+  "index_sha256": "51239b8793d4a3d3f1baf3fb082445cffd0d3d7ce7bbe70a2584f78be9c62fad",
+  "record_count": 4,
+  "records": [
+    {
+      "business_message_id": "native_payment-biz",
+      "filename": "827ddfeac7f2df4eb652cfd921980c818edb9e1ef70ad8f753abc51ef39f169e.json",
+      "message_id": "native_payment",
+      "message_type": "pacs.008",
+      "pacs002_code": "ACSC",
+      "payload_hash": "827ddfeac7f2df4eb652cfd921980c818edb9e1ef70ad8f753abc51ef39f169e",
+      "profile_id": "generic-iso20022",
+      "record_sha256": "99736614c13d9ad34f8207efc495fe3b869739ba44ee541e4d74edd8b707eac7",
+      "reference_snapshot_id": "snapshot",
+      "settled_at_ms": 1000,
+      "state": "Accepted",
+      "transaction_hash": "217960a2fc858290ed29a84ee99b5bc4d22527903e288f620da0954885e7a6eb",
+      "uetr": null,
+      "updated_at_ms": 1002
+    },
+    {
+      "business_message_id": "null_context-biz",
+      "filename": "7023a696aa84d70ba0a0e6000ea5656c00abb326914302461e50789694d088f9.json",
+      "message_id": "null_context",
+      "message_type": "pacs.008",
+      "pacs002_code": "ACTC",
+      "payload_hash": "7023a696aa84d70ba0a0e6000ea5656c00abb326914302461e50789694d088f9",
+      "profile_id": "generic-iso20022",
+      "record_sha256": "c3a8cd56da31f7d514ea4d5a83a3f57f896259a484851cfade70da9818fd9aa6",
+      "reference_snapshot_id": "snapshot",
+      "settled_at_ms": null,
+      "state": "Pending",
+      "transaction_hash": null,
+      "uetr": null,
+      "updated_at_ms": 1000
+    },
+    {
+      "business_message_id": "pending_native-biz",
+      "filename": "6a8584fe6d0542a53a9ff9c45096c0e060ea60122d4499ff3f657c62a61d6ef8.json",
+      "message_id": "pending_native",
+      "message_type": "pacs.008",
+      "pacs002_code": "ACTC",
+      "payload_hash": "6a8584fe6d0542a53a9ff9c45096c0e060ea60122d4499ff3f657c62a61d6ef8",
+      "profile_id": "generic-iso20022",
+      "record_sha256": "8fc7dae64da62e7e3908a2801be929a8b85eeb0f8669af524fe7c12208db1593",
+      "reference_snapshot_id": "snapshot",
+      "settled_at_ms": null,
+      "state": "Pending",
+      "transaction_hash": null,
+      "uetr": null,
+      "updated_at_ms": 1030
+    },
+    {
+      "business_message_id": "reported_return-biz",
+      "filename": "03bc2230dbe3a7346a6c932acf6d1e27de89f70b34a91b9e6febec70f72851be.json",
+      "message_id": "reported_return",
+      "message_type": "pacs.004",
+      "pacs002_code": "ACSP",
+      "payload_hash": "03bc2230dbe3a7346a6c932acf6d1e27de89f70b34a91b9e6febec70f72851be",
+      "profile_id": "generic-iso20022",
+      "record_sha256": "fbcd38b4a681e38d854c0028d885a3a563500231270af73b477b5695129d1d4c",
+      "reference_snapshot_id": "snapshot",
+      "settled_at_ms": null,
+      "state": "Accepted",
+      "transaction_hash": null,
+      "uetr": null,
+      "updated_at_ms": 1001
+    }
+  ],
+  "version": 3
+}

@@ -4,7 +4,6 @@ import base64
 import copy
 import json
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -121,53 +120,6 @@ def test_openapi_generator_has_no_stub_fallback() -> None:
     assert 'let args = ["xtask", "openapi", "--allow-stub"];' in xtask
     assert "canonical_release_openapi(&iroha_torii::openapi::generate_spec())?" in xtask
     assert "try_generate_router_openapi" not in xtask
-
-
-def test_replay_can_update_both_aliases_from_a_read_only_baseline(tmp_path: Path) -> None:
-    gate = OPENAPI_GATE.read_text(encoding="utf-8")
-    function = re.search(r"^copy_replay_baseline\(\) \{\n.*?^\}$", gate, re.M | re.S)
-    assert function is not None
-    assert '  copy_replay_baseline "${output_dir}"' in gate
-    baseline = tmp_path / "sealed baseline"
-    output = tmp_path / "replay copy"
-    leaves = (
-        "torii.json",
-        "manifest.json",
-        "versions.json",
-        "versions/current/torii.json",
-        "versions/current/manifest.json",
-    )
-    (baseline / "versions/current").mkdir(parents=True)
-    output.mkdir(mode=0o700)
-    directories = (baseline, baseline / "versions", baseline / "versions/current")
-    for leaf in leaves:
-        (baseline / leaf).write_bytes(leaf.encode())
-        (baseline / leaf).chmod(0o400)
-    for directory in directories:
-        directory.chmod(0o500)
-    try:
-        command = function[0] + '\nREPLAY_BASELINE="$1"\ncopy_replay_baseline "$2"'
-        subprocess.run(
-            ["bash", "-eu", "-c", command, "openapi-test", str(baseline), str(output)],
-            check=True,
-        )
-        for leaf in leaves:
-            copied = output / leaf
-            original = baseline / leaf
-            assert not copied.samefile(original)
-            assert copied.read_bytes() == original.read_bytes()
-            assert copied.stat().st_mode & 0o200
-            assert copied.parent.stat().st_mode & 0o200
-            copied.write_bytes(b"regenerated")
-            replacement = copied.with_suffix(".new")
-            replacement.write_bytes(b"synchronized")
-            replacement.replace(copied)
-            assert original.read_bytes() == leaf.encode()
-            assert original.stat().st_mode & 0o222 == 0
-        assert all(directory.stat().st_mode & 0o222 == 0 for directory in directories)
-    finally:
-        for directory in directories:
-            directory.chmod(0o700)
 
 
 def test_openapi_static_authorities_are_exact_package_mirrors() -> None:

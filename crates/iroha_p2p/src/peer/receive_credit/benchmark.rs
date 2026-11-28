@@ -1,7 +1,7 @@
 //! Non-shipping fixtures for the production record writer and credit-release path.
 
 use super::{super::*, Writing};
-use iroha_crypto::{Algorithm, KeyPair, encryption::ChaCha20Poly1305};
+use iroha_crypto::{Algorithm, KeyPair, encryption::TransportChaCha20Poly1305};
 use std::{
     future::Future,
     pin::Pin,
@@ -11,21 +11,27 @@ use tokio::sync::futures::Notified;
 
 /// A fixed plaintext and authenticated record header, prepared outside timing.
 pub struct RecordFixture {
-    crypto: cryptographer::Cryptographer<ChaCha20Poly1305>,
+    crypto: cryptographer::Cryptographer<TransportChaCha20Poly1305>,
     header: Header,
+    framed_header: Header,
     plaintext: Vec<u8>,
 }
 
 impl RecordFixture {
     /// Prepare a nonempty Data record of the requested plaintext length.
     pub fn new(bytes: usize) -> Self {
+        let plaintext = vec![0xA5; bytes];
+        let framed_len = ncore::encoded_frame_len(&plaintext).expect("benchmark frame length");
         Self {
             crypto: cryptographer::Cryptographer::new(&iroha_crypto::SessionKey::new(vec![19; 32]))
                 .expect("benchmark cipher"),
             header: Header::request([7; 32], Class::Lane, 1, bytes)
                 .expect("nonempty benchmark record")
                 .with_kind(Kind::Data),
-            plaintext: vec![0xA5; bytes],
+            framed_header: Header::request([7; 32], Class::Lane, 1, framed_len)
+                .expect("nonempty benchmark frame")
+                .with_kind(Kind::Data),
+            plaintext,
         }
     }
 
@@ -33,6 +39,26 @@ impl RecordFixture {
     pub fn seal(&self) -> Vec<u8> {
         record::seal_record(&self.crypto, &self.header, &self.plaintext)
             .expect("seal benchmark record")
+    }
+
+    /// Encode the application frame into standalone storage and copy it into the record.
+    pub fn encode_separately_and_seal(&self) -> Vec<u8> {
+        let len = self.framed_header.plaintext as usize;
+        let mut frame = Vec::with_capacity(len);
+        run::receive_credit_encode(&self.plaintext, &mut frame).expect("encode fixture");
+        record::seal_record(&self.crypto, &self.framed_header, &frame).expect("seal fixture")
+    }
+
+    /// Encode the same application frame directly into the wire record and seal it.
+    pub fn encode_in_place_and_seal(&self) -> Vec<u8> {
+        record::PreparedRecord::new(
+            &self.framed_header,
+            self.framed_header.plaintext as usize,
+            |out| run::receive_credit_encode(&self.plaintext, out),
+        )
+        .expect("prepare fixture")
+        .seal(&self.crypto)
+        .expect("seal fixture")
     }
 
     /// Prepare a sealed write outside timing, with a bounded in-memory transport.
@@ -211,6 +237,24 @@ impl ReleaseCase<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_encoding_measurements_authenticate_the_same_frame() {
+        let fixture = RecordFixture::new(4096);
+        let expected = ncore::to_bytes(&fixture.plaintext).unwrap();
+        for mut wire in [
+            fixture.encode_separately_and_seal(),
+            fixture.encode_in_place_and_seal(),
+        ] {
+            let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+            let (header, sealed) = wire.split_at_mut(4 + len);
+            assert_eq!(Header::decode(&header[4..]).unwrap(), fixture.framed_header);
+            assert_eq!(
+                record::open(&fixture.crypto, &header[4..], sealed).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[tokio::test]
     async fn record_fixture_authenticates_and_drains_complete_and_partial_writes() {

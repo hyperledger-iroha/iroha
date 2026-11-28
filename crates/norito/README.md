@@ -106,6 +106,8 @@ compression, and columnar-layout micro-benchmarks.
 
 - `ncb_sink_vs_vec`: compares NCB encoders using a simple `Vec<u8>` growth pattern vs the internal `ByteSink` with aligned growth and coalesced writes.
   Run: `cargo bench -p norito --bench ncb_sink_vs_vec`.
+- `cargo bench -p norito --bench ncb_combo -- ncb_name_distribution` reports encoded sizes and times complete block encoding for three string distributions.
+- `cargo bench -p norito --bench crc64 -- crc64_rpc` measures checksums over the transaction payloads in `fixtures/norito_rpc`.
 - `cargo bench -p norito --bench crc64_simd -- rpc_` measures payload checksums
   and complete frame validation across the checked-in RPC transaction fixtures.
 - `cargo bench -p norito --bench ncb_combo -- combo_name_selection` measures

@@ -1,7 +1,7 @@
 //! Non-serializable local attempt outcomes and the instruction-layer retry owner.
 
 use iroha_data_model::ValidationFail;
-use ivm::error::{ExecutionDeferral, VMError, VmDeferral};
+use ivm::error::{ExecutionDeferral, VMError};
 
 mod policy_decode;
 pub(crate) use policy_decode::PolicyDecodeControls;
@@ -27,8 +27,18 @@ pub enum ExecutionPhase {
 /// identity. It authorizes a fresh local attempt, never a transaction rejection.
 #[derive(Debug)]
 pub struct ExecutionDeferred {
-    cause: VmDeferral,
+    reason: ExecutionDeferral,
+    original: Option<OriginalRefusal>,
     phase: Option<ExecutionPhase>,
+}
+
+/// The actual non-wire cause, never reconstructed from diagnostic fields.
+#[derive(Debug)]
+enum OriginalRefusal {
+    Allocation(iroha_allocation::AllocationRefusal),
+    Allocator(iroha_allocation::AllocatorRefusal),
+    Decode(norito::core::DecodeLocalRefusal),
+    Verification(ivm::error::VerificationRefusal),
 }
 
 /// Publication remains forbidden after the original refusal moves to its caller.
@@ -111,8 +121,8 @@ impl ExecutionDeferred {
     }
 
     /// The VM-facing local reason, without erasing this owner's retry evidence.
-    pub fn reason(&self) -> ExecutionDeferral {
-        self.cause.reason()
+    pub const fn reason(&self) -> ExecutionDeferral {
+        self.reason
     }
 
     /// Borrow the original allocation refusal and its pre-probe release observation.
@@ -121,16 +131,16 @@ impl ExecutionDeferred {
     /// refusal, arithmetic overflow, or demand exceeding the configured pool
     /// limit cannot be cured by waiting on an invented notification.
     pub fn allocation_refusal(&self) -> Option<&iroha_allocation::AllocationRefusal> {
-        match &self.cause {
-            VmDeferral::AllocationDeferred(original) => Some(original),
+        match self.original.as_ref() {
+            Some(OriginalRefusal::Allocation(original)) => Some(original),
             _ => None,
         }
     }
 
     /// Borrow the original physical allocator failure, without inventing a pool wake.
     pub fn allocator_refusal(&self) -> Option<&iroha_allocation::AllocatorRefusal> {
-        match &self.cause {
-            VmDeferral::AllocatorDeferred(original) => Some(original),
+        match self.original.as_ref() {
+            Some(OriginalRefusal::Allocator(original)) => Some(original),
             _ => None,
         }
     }
@@ -138,17 +148,17 @@ impl ExecutionDeferred {
     /// Borrow the captured decoder cause, including its original opaque scope identity.
     /// No pool release observation is created by retaining this decoder owner.
     pub fn decode_refusal(&self) -> Option<&norito::core::DecodeLocalRefusal> {
-        match &self.cause {
-            VmDeferral::DecodeDeferred(original) => Some(original),
-            VmDeferral::VerificationDeferred(original) => original.decode_refusal(),
+        match self.original.as_ref() {
+            Some(OriginalRefusal::Decode(original)) => Some(original),
+            Some(OriginalRefusal::Verification(original)) => original.decode_refusal(),
             _ => None,
         }
     }
 
     /// Borrow the full native verifier cause without a second retry owner.
     pub fn verification_refusal(&self) -> Option<&ivm::error::VerificationRefusal> {
-        match &self.cause {
-            VmDeferral::VerificationDeferred(original) => Some(original),
+        match self.original.as_ref() {
+            Some(OriginalRefusal::Verification(original)) => Some(original),
             _ => None,
         }
     }
@@ -159,49 +169,92 @@ impl ExecutionDeferred {
     /// # Errors
     /// Returns the complete original error unchanged when it is not an execution deferral.
     pub fn try_from_vm_error(error: VMError) -> Result<Self, VMError> {
-        VmDeferral::try_from(error).map(Self::from)
+        let Some(reason) = error.execution_deferral() else {
+            return Err(error);
+        };
+        let original = match error.into_unmetered() {
+            VMError::AllocationDeferred(original) => Some(OriginalRefusal::Allocation(original)),
+            VMError::AllocatorDeferred(original) => Some(OriginalRefusal::Allocator(original)),
+            VMError::DecodeDeferred(original) => Some(OriginalRefusal::Decode(original)),
+            VMError::VerificationDeferred(original) => {
+                Some(OriginalRefusal::Verification(original))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            reason,
+            original,
+            phase: None,
+        })
     }
 
     /// Move this owner through a VM host boundary without losing its release source.
     /// Native finalizer provenance stays outside the VM error surface.
     pub fn into_vm_error(self) -> VMError {
-        self.cause.into()
-    }
-}
-
-impl From<VmDeferral> for ExecutionDeferred {
-    fn from(cause: VmDeferral) -> Self {
-        Self { cause, phase: None }
+        match self.original {
+            Some(OriginalRefusal::Allocation(refusal)) => VMError::AllocationDeferred(refusal),
+            Some(OriginalRefusal::Allocator(original)) => VMError::AllocatorDeferred(original),
+            Some(OriginalRefusal::Decode(original)) => VMError::DecodeDeferred(original),
+            Some(OriginalRefusal::Verification(original)) => {
+                VMError::VerificationDeferred(original)
+            }
+            None => VMError::ExecutionDeferred(self.reason),
+        }
     }
 }
 
 impl From<ExecutionDeferral> for ExecutionDeferred {
-    fn from(original: ExecutionDeferral) -> Self {
-        VmDeferral::ExecutionDeferred(original).into()
+    fn from(reason: ExecutionDeferral) -> Self {
+        Self {
+            reason,
+            original: None,
+            phase: None,
+        }
     }
 }
 
 impl From<iroha_allocation::AllocationRefusal> for ExecutionDeferred {
-    fn from(original: iroha_allocation::AllocationRefusal) -> Self {
-        VmDeferral::AllocationDeferred(original).into()
+    fn from(refusal: iroha_allocation::AllocationRefusal) -> Self {
+        Self {
+            reason: ExecutionDeferral::ActiveMemoryCapacity,
+            original: Some(OriginalRefusal::Allocation(refusal)),
+            phase: None,
+        }
     }
 }
 
 impl From<iroha_allocation::AllocatorRefusal> for ExecutionDeferred {
     fn from(original: iroha_allocation::AllocatorRefusal) -> Self {
-        VmDeferral::AllocatorDeferred(original).into()
+        Self {
+            reason: ExecutionDeferral::AllocationUnavailable,
+            original: Some(OriginalRefusal::Allocator(original)),
+            phase: None,
+        }
     }
 }
 
 impl From<norito::core::DecodeLocalRefusal> for ExecutionDeferred {
     fn from(original: norito::core::DecodeLocalRefusal) -> Self {
-        VmDeferral::DecodeDeferred(original).into()
+        let reason = match original.kind() {
+            norito::core::DecodeLocalRefusalKind::Allocator => {
+                ExecutionDeferral::AllocationUnavailable
+            }
+            norito::core::DecodeLocalRefusalKind::EnclosingLimit => {
+                ExecutionDeferral::ActiveMemoryCapacity
+            }
+        };
+        Self {
+            reason,
+            original: Some(OriginalRefusal::Decode(original)),
+            phase: None,
+        }
     }
 }
 
 impl From<ivm::error::VerificationRefusal> for ExecutionDeferred {
     fn from(original: ivm::error::VerificationRefusal) -> Self {
-        VmDeferral::VerificationDeferred(original).into()
+        Self::try_from_vm_error(VMError::VerificationDeferred(original))
+            .expect("native verifier refusals are local execution outcomes")
     }
 }
 
@@ -230,35 +283,24 @@ impl core::fmt::Display for ExecutionDeferred {
         if self.phase == Some(ExecutionPhase::NativeLaneFinalizer) {
             formatter.write_str("native lane finalizer: ")?;
         }
-        match &self.cause {
-            VmDeferral::AllocationDeferred(refusal) => refusal.fmt(formatter),
-            VmDeferral::AllocatorDeferred(original) => original.fmt(formatter),
-            VmDeferral::DecodeDeferred(original) => original.fmt(formatter),
-            VmDeferral::VerificationDeferred(original) => original.fmt(formatter),
-            VmDeferral::ExecutionDeferred(reason) => reason.fmt(formatter),
-            VmDeferral::HostUnavailable => formatter.write_str("host unavailable"),
-            VmDeferral::SyscallGasQuoteExceeded { quoted, actual } => write!(
-                formatter,
-                "syscall gas quote exceeded: quoted {quoted}, actual {actual}"
-            ),
-            VmDeferral::SyscallMeteringModeMismatch { syscall } => {
-                write!(formatter, "syscall metering mode mismatch: {syscall}")
-            }
+        match &self.original {
+            Some(OriginalRefusal::Allocation(refusal)) => refusal.fmt(formatter),
+            Some(OriginalRefusal::Allocator(original)) => original.fmt(formatter),
+            Some(OriginalRefusal::Decode(original)) => original.fmt(formatter),
+            Some(OriginalRefusal::Verification(original)) => original.fmt(formatter),
+            None => self.reason.fmt(formatter),
         }
     }
 }
 
 impl std::error::Error for ExecutionDeferred {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.cause {
-            VmDeferral::AllocationDeferred(original) => Some(original),
-            VmDeferral::AllocatorDeferred(original) => Some(original),
-            VmDeferral::DecodeDeferred(original) => Some(original),
-            VmDeferral::VerificationDeferred(original) => Some(original),
-            VmDeferral::ExecutionDeferred(_)
-            | VmDeferral::HostUnavailable
-            | VmDeferral::SyscallGasQuoteExceeded { .. }
-            | VmDeferral::SyscallMeteringModeMismatch { .. } => None,
+        match &self.original {
+            Some(OriginalRefusal::Allocation(original)) => Some(original),
+            Some(OriginalRefusal::Allocator(original)) => Some(original),
+            Some(OriginalRefusal::Decode(original)) => Some(original),
+            Some(OriginalRefusal::Verification(original)) => Some(original),
+            None => None,
         }
     }
 }
@@ -362,7 +404,6 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     use iroha_data_model::block::{BlockSignatureCustodyError, PreparedSignatureBlockError};
     use iroha_data_model::consensus::{NposPenaltyActionsCustodyError, ParentServiceCustodyError};
     use iroha_data_model::da::commitment::{DaCommitmentCustodyError, DaProofPolicyCustodyError};
-    use iroha_data_model::da::pin_intent::DaPinIntentCustodyError;
     use norito::core::{PreparedDecodeError, PreparedDecodeScopeError};
     fn buffer(error: ChargedBufferError) -> ExecutionDeferred {
         match error {
@@ -396,9 +437,6 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         return ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into());
     }
     match error {
-        PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Buffer(original)) => {
-            ExecutionAttemptError::Deferred(buffer(original))
-        }
         PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Buffer(
             original,
         ))
@@ -409,7 +447,6 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         | PreparedSignatureBlockError::Frame(original)
         | PreparedSignatureBlockError::Certificate(CertificateCustodyError::Decode(original))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Decode(original))
-        | PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Decode(original))
         | PreparedSignatureBlockError::Commitments(DaCommitmentCustodyError::Decode(original))
         | PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Decode(
             original,
@@ -426,7 +463,6 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         ))
         | PreparedSignatureBlockError::Certificate(CertificateCustodyError::Admission(original))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Admission(original))
-        | PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Admission(original))
         | PreparedSignatureBlockError::Commitments(DaCommitmentCustodyError::Admission(original)) => {
             ExecutionAttemptError::Deferred(original.into())
         }
@@ -456,9 +492,6 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             original @ SharedFromChargeError::Allocator { .. },
         ))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Control(
-            original @ SharedFromChargeError::Allocator { .. },
-        ))
-        | PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Control(
             original @ SharedFromChargeError::Allocator { .. },
         ))
         | PreparedSignatureBlockError::Commitments(DaCommitmentCustodyError::Control(
@@ -753,14 +786,6 @@ pub(crate) fn vm_attempt_error(
     error: VMError,
     deterministic: impl FnOnce(VMError) -> ValidationFail,
 ) -> ExecutionAttemptError<ValidationFail> {
-    vm_attempt_error_with_rejection(error, deterministic)
-}
-
-/// Keep the same original VM retry owner across an instruction or restore rejection boundary.
-pub(crate) fn vm_attempt_error_with_rejection<E>(
-    error: VMError,
-    deterministic: impl FnOnce(VMError) -> E,
-) -> ExecutionAttemptError<E> {
     match ExecutionDeferred::try_from_vm_error(error) {
         Ok(reason) => ExecutionAttemptError::Deferred(reason),
         Err(error) => ExecutionAttemptError::Rejected(deterministic(error)),
@@ -910,62 +935,7 @@ impl crate::state::StateTransaction<'_, '_> {
 #[cfg(test)]
 mod tests {
     use ivm::error::VMError;
-    use ivm_abi::error::{VmDeferral, VmTrap};
     include!("execution_attempt/json_scoped_tests.rs");
-
-    #[test]
-    fn vm_failure_classification_preserves_custody_for_each_rejection_type() {
-        let unfinished: super::ExecutionAttemptError<String> =
-            super::vm_attempt_error_with_rejection(
-                VMError::Deferred(VmDeferral::HostUnavailable),
-                |_| panic!("an unfinished attempt cannot enter the rejection mapper"),
-            );
-        let super::ExecutionAttemptError::Deferred(original) = unfinished else {
-            panic!("original host refusal must remain deferred");
-        };
-        assert!(matches!(
-            original.into_vm_error(),
-            VMError::Deferred(VmDeferral::HostUnavailable)
-        ));
-        let rejected = super::vm_attempt_error_with_rejection(
-            VMError::Trap(VmTrap::PermissionDenied),
-            |error| error.to_string(),
-        );
-        assert!(matches!(
-            rejected,
-            super::ExecutionAttemptError::Rejected(message) if !message.is_empty()
-        ));
-    }
-    #[test]
-    fn structured_local_host_causes_survive_vm_and_core_custody() {
-        use super::{ExecutionAttemptState, ExecutionDeferred};
-        for original in [
-            VMError::Deferred(VmDeferral::HostUnavailable),
-            VMError::Deferred(VmDeferral::SyscallGasQuoteExceeded {
-                quoted: 7,
-                actual: 13,
-            }),
-            VMError::Deferred(VmDeferral::SyscallMeteringModeMismatch { syscall: 57 }),
-        ] {
-            let expected = original.to_string();
-            let mut state = ExecutionAttemptState::Ready;
-            let owner =
-                ExecutionDeferred::try_from_vm_error(VMError::metered(81, original)).unwrap();
-            state.record(owner);
-            state.record(ivm::error::ExecutionDeferral::CanonicalHistoryUnavailable);
-            let returned = state.take_owner().unwrap().into_vm_error();
-            assert_eq!(returned.to_string(), expected);
-            assert_eq!(returned.metered_gas(), None);
-            assert!(state.take_owner().is_none());
-        }
-        let metered = VMError::metered(19, VMError::Trap(VmTrap::InvalidOpcode(17)));
-        let completed = ExecutionDeferred::try_from_vm_error(metered).unwrap_err();
-        assert!(matches!(
-            completed.split_metered(),
-            (Some(19), VMError::Trap(VmTrap::InvalidOpcode(17)))
-        ));
-    }
-
     #[test]
     fn kura_storage_attempt_keeps_original_refusal_and_deterministic_source_error() {
         let pool = iroha_allocation::AllocationBudget::new(8);
@@ -998,8 +968,7 @@ mod tests {
             retained.allocator_refusal().unwrap().buffer_error(),
             Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes: 8 })
         ));
-        let VMError::Deferred(VmDeferral::AllocatorDeferred(original)) = retained.into_vm_error()
-        else {
+        let VMError::AllocatorDeferred(original) = retained.into_vm_error() else {
             panic!("original buffer error crosses VM boundary")
         };
         assert!(matches!(
@@ -1060,8 +1029,7 @@ mod tests {
                 requested_bytes: 64
             })
         ));
-        let VMError::Deferred(VmDeferral::AllocatorDeferred(original)) = reason.into_vm_error()
-        else {
+        let VMError::AllocatorDeferred(original) = reason.into_vm_error() else {
             panic!("original buffer cause")
         };
         assert!(matches!(
@@ -1115,9 +1083,7 @@ mod tests {
             };
             assert_eq!(retained.reason(), ExecutionDeferral::AllocationUnavailable);
             assert!(retained.allocation_refusal().is_none());
-            let VMError::Deferred(VmDeferral::AllocatorDeferred(original)) =
-                retained.into_vm_error()
-            else {
+            let VMError::AllocatorDeferred(original) = retained.into_vm_error() else {
                 panic!("original lower error retained")
             };
             if shared {
@@ -1193,9 +1159,7 @@ mod tests {
             };
             assert_eq!(retained.reason(), ExecutionDeferral::AllocationUnavailable);
             assert!(retained.allocation_refusal().is_none());
-            let VMError::Deferred(VmDeferral::AllocatorDeferred(original)) =
-                retained.into_vm_error()
-            else {
+            let VMError::AllocatorDeferred(original) = retained.into_vm_error() else {
                 panic!("original lower error retained")
             };
             if shared {
@@ -1315,8 +1279,8 @@ mod tests {
             sequence: 3,
             client_blob_id: BlobDigest::new([0x11; 32]),
             manifest_hash: ManifestDigest::new([0x22; 32]),
-            proof_scheme: DaProofScheme::SorafsPorBlake3,
-            chunk_root: BlobDigest::new([0x33; 32]),
+            proof_scheme: DaProofScheme::MerkleSha256,
+            chunk_root: Hash::prehashed([0x33; 32]),
             proof_digest: Some(Hash::prehashed([0x55; 32])),
             retention_class: RetentionClass::default(),
             storage_ticket: StorageTicketId::new([0x66; 32]),
@@ -1847,8 +1811,8 @@ mod tests {
             impossible_observation.as_ref()
         );
         assert!(matches!(
-            ExecutionDeferred::try_from_vm_error(ivm::VMError::Trap(VmTrap::OutOfMemory)),
-            Err(ivm::VMError::Trap(VmTrap::OutOfMemory))
+            ExecutionDeferred::try_from_vm_error(ivm::VMError::OutOfMemory),
+            Err(ivm::VMError::OutOfMemory)
         ));
     }
 
@@ -1873,9 +1837,7 @@ mod tests {
         ));
         let mut transaction = block.transaction();
         assert!(!transaction.is_execution_deferred());
-        let refusal = ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
-            ExecutionDeferral::ActiveMemoryCapacity,
-        ));
+        let refusal = ivm::VMError::ExecutionDeferred(ExecutionDeferral::ActiveMemoryCapacity);
         transaction.vm_error_to_validation_fail(refusal, |_| {
             panic!("local refusal cannot enter deterministic mapper")
         });
@@ -1885,10 +1847,9 @@ mod tests {
             ExecutionDeferral::ActiveMemoryCapacity
         );
         assert_eq!(transaction.last_tx_gas_used, 0);
-        let failure = transaction
-            .vm_error_to_validation_fail(ivm::VMError::Trap(VmTrap::OutOfMemory), |error| {
-                iroha_data_model::ValidationFail::NotPermitted(error.to_string())
-            });
+        let failure = transaction.vm_error_to_validation_fail(ivm::VMError::OutOfMemory, |error| {
+            iroha_data_model::ValidationFail::NotPermitted(error.to_string())
+        });
         assert!(matches!(
             failure,
             iroha_data_model::ValidationFail::NotPermitted(_)
@@ -1913,10 +1874,13 @@ mod tests {
         use mv::storage::StorageReadOnly as _;
 
         let reason = ExecutionDeferral::TraceOwnerUnavailable;
-        let original = ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(reason));
-        let wrapped = ivm::VMError::metered(91, original);
+        let original = ivm::VMError::ExecutionDeferred(reason);
+        let wrapped = ivm::VMError::Metered {
+            gas: 91,
+            source: Box::new(original),
+        };
         assert_eq!(wrapped.metered_gas(), None);
-        let attempt = super::vm_attempt_error(wrapped, |_| -> iroha_data_model::ValidationFail {
+        let attempt = super::vm_attempt_error(wrapped, |_| {
             panic!("trace custody refusal must not enter the rejection mapper")
         });
         let ExecutionAttemptError::Deferred(retained) = attempt else {
@@ -1925,9 +1889,7 @@ mod tests {
         assert_eq!(retained.reason(), reason);
         assert!(retained.allocation_refusal().is_none());
         let returned_vm = retained.into_vm_error();
-        assert!(
-            matches!(&returned_vm, VMError::Deferred(VmDeferral::ExecutionDeferred(found)) if *found == reason)
-        );
+        assert!(matches!(&returned_vm, VMError::ExecutionDeferred(found) if *found == reason));
 
         let owner = iroha_test_samples::ALICE_ID.clone();
         let state = State::new_for_testing(
@@ -1989,11 +1951,9 @@ mod tests {
         for (context, metadata) in [("generic-program", false), ("generic-trigger", true)] {
             for allocation in [true, false] {
                 let original = if allocation {
-                    VMError::Deferred(VmDeferral::AllocationDeferred(refusal.clone()))
+                    VMError::AllocationDeferred(refusal.clone())
                 } else {
-                    VMError::Deferred(VmDeferral::ExecutionDeferred(
-                        ExecutionDeferral::AllocationUnavailable,
-                    ))
+                    VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable)
                 };
                 let expected_reason = original.execution_deferral().unwrap();
                 let mut transaction = block.transaction();
@@ -2015,7 +1975,7 @@ mod tests {
         }
         let mut transaction = block.transaction();
         let malformed = transaction.program_analysis_error_to_validation_fail(
-            ProgramAnalysisError::Decode(ivm::VMError::Trap(VmTrap::DecodeError)),
+            ProgramAnalysisError::Decode(ivm::VMError::DecodeError),
             "generic-program",
         );
         assert!(matches!(
@@ -2161,9 +2121,9 @@ mod tests {
         assert!(matches!(
             ExecutionAttemptError::Rejected(3_u8).into_vm_error(|value| {
                 assert_eq!(value, 3);
-                ivm::VMError::Trap(VmTrap::PermissionDenied)
+                ivm::VMError::PermissionDenied
             }),
-            ivm::VMError::Trap(VmTrap::PermissionDenied)
+            ivm::VMError::PermissionDenied
         ));
     }
 }
@@ -2352,9 +2312,7 @@ fn prepared_penalty_action_attempt_retains_exact_capacity_and_allocator_causes()
         };
         assert_eq!(retained.reason(), ExecutionDeferral::AllocationUnavailable);
         assert!(retained.allocation_refusal().is_none());
-        let ivm::VMError::Deferred(VmDeferral::AllocatorDeferred(original)) =
-            retained.into_vm_error()
-        else {
+        let ivm::VMError::AllocatorDeferred(original) = retained.into_vm_error() else {
             panic!("original action allocator transport")
         };
         if control {
@@ -2437,9 +2395,7 @@ fn prepared_parent_service_attempt_preserves_original_capacity_and_allocator_fie
         };
         assert_eq!(retained.reason(), ExecutionDeferral::AllocationUnavailable);
         assert!(retained.allocation_refusal().is_none());
-        let ivm::VMError::Deferred(VmDeferral::AllocatorDeferred(original)) =
-            retained.into_vm_error()
-        else {
+        let ivm::VMError::AllocatorDeferred(original) = retained.into_vm_error() else {
             panic!("typed allocator transport")
         };
         if control {

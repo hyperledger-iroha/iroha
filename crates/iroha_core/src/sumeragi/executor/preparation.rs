@@ -263,8 +263,7 @@ pub(super) fn validation_failure(
                 | EvidencePreparationError::DecodeResource(_),
             )
             | StateStorageAdmissionError::AmxDecode(_)
-            | StateStorageAdmissionError::RootScopeDecode(_)
-            | StateStorageAdmissionError::RuntimeSupportDecode(_) => {
+            | StateStorageAdmissionError::RootScopeDecode(_) => {
                 PublicationDeferral::StateStorage(original)
             }
         },

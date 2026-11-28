@@ -22,7 +22,7 @@ use iroha_data_model::{
     account::address::AccountAddress,
     asset::AssetDefinitionAlias,
     prelude::{AccountId, AssetDefinitionId, AssetId, InstructionBox, TransactionBuilder},
-    transaction::{SignedTransaction, TransactionPayload},
+    transaction::{SignedTransaction, TransactionPayload, error::TransactionRejectionReason},
 };
 use iroha_model_base::chain::ChainId;
 use iroha_model_base::metadata::Metadata;
@@ -915,6 +915,8 @@ const ISO_PACS008_CONTEXT: &str = "/v1/iso20022/pacs008";
 const ISO_PACS009_CONTEXT: &str = "/v1/iso20022/pacs009";
 const ISO_PERSISTED_RECORD_VERSION: u64 = 3;
 const ISO_PERSISTED_RECORD_DIGEST_FIELD: &str = "record_sha256";
+// Internal records, replay tombstones and lifecycle journals use compact Norito JSON.
+// Readers enforce limits on actual file bytes. Digests cover canonical object bodies.
 const ISO_PERSISTED_RECORD_MAX_BYTES: u64 = 1024 * 1024;
 // The independent runtime ceiling keeps hand-built `actual` configs fail-closed too.
 const ISO_PERSISTED_RECORD_MAX_COUNT_V1: u64 = 1_024;
@@ -1044,7 +1046,7 @@ enum IsoDurableStoreUsageError {
     AggregateBytes,
     Accounting,
 }
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct IsoDurableStoreUsage {
     message_bytes: HashMap<String, u64>,
     tombstone_bytes: HashMap<String, u64>,
@@ -1076,47 +1078,53 @@ impl IsoDurableStoreUsage {
             IsoDurableRecordKind::ReplayTombstone => &mut self.tombstone_bytes,
         }
     }
+    /// Project each write in materialization order. A lifecycle journal has at most
+    /// two writes, so only its own preceding replacements need to be inspected.
     fn replacement_total_bytes(
         &self,
-        kind: IsoDurableRecordKind,
-        message_id: &str,
-        bytes: u64,
+        replacements: &[(IsoDurableRecordKind, &str, u64)],
     ) -> Result<u64, IsoDurableStoreUsageError> {
-        if bytes > ISO_PERSISTED_RECORD_MAX_BYTES {
-            return Err(IsoDurableStoreUsageError::EntryBytes);
+        let mut messages = u64::try_from(self.message_bytes.len())
+            .map_err(|_| IsoDurableStoreUsageError::Accounting)?;
+        let mut tombstones = u64::try_from(self.tombstone_bytes.len())
+            .map_err(|_| IsoDurableStoreUsageError::Accounting)?;
+        let mut total = self.bytes;
+        for (index, &(kind, message_id, bytes)) in replacements.iter().enumerate() {
+            if bytes > ISO_PERSISTED_RECORD_MAX_BYTES {
+                return Err(IsoDurableStoreUsageError::EntryBytes);
+            }
+            let previous = replacements[..index]
+                .iter()
+                .rev()
+                .find(|&&(prior_kind, prior_id, _)| (prior_kind, prior_id) == (kind, message_id))
+                .map(|&(_, _, size)| size)
+                .or_else(|| self.entries(kind).get(message_id).copied());
+            let directory_entries = match kind {
+                IsoDurableRecordKind::Message => &mut messages,
+                IsoDurableRecordKind::ReplayTombstone => &mut tombstones,
+            };
+            *directory_entries = directory_entries
+                .checked_add(u64::from(previous.is_none()))
+                .ok_or(IsoDurableStoreUsageError::Accounting)?;
+            if *directory_entries > self.max_directory_entries {
+                return Err(IsoDurableStoreUsageError::DirectoryEntries);
+            }
+            if messages
+                .checked_add(tombstones)
+                .ok_or(IsoDurableStoreUsageError::Accounting)?
+                > self.max_entries
+            {
+                return Err(IsoDurableStoreUsageError::AggregateEntries);
+            }
+            total = total
+                .checked_sub(previous.unwrap_or(0))
+                .and_then(|retained| retained.checked_add(bytes))
+                .ok_or(IsoDurableStoreUsageError::Accounting)?;
+            if total > self.max_bytes {
+                return Err(IsoDurableStoreUsageError::AggregateBytes);
+            }
         }
-        let entries = self.entries(kind);
-        let previous_bytes = entries.get(message_id).copied().unwrap_or(0);
-        let is_new = !entries.contains_key(message_id);
-        let new_entries = u64::from(is_new);
-        let directory_entries = u64::try_from(entries.len())
-            .map_err(|_| IsoDurableStoreUsageError::Accounting)?
-            .checked_add(new_entries)
-            .ok_or(IsoDurableStoreUsageError::Accounting)?;
-        if directory_entries > self.max_directory_entries {
-            return Err(IsoDurableStoreUsageError::DirectoryEntries);
-        }
-        let aggregate_entries = u64::try_from(self.message_bytes.len())
-            .ok()
-            .and_then(|messages| {
-                u64::try_from(self.tombstone_bytes.len())
-                    .ok()
-                    .and_then(|tombstones| messages.checked_add(tombstones))
-            })
-            .and_then(|entries| entries.checked_add(new_entries))
-            .ok_or(IsoDurableStoreUsageError::Accounting)?;
-        if aggregate_entries > self.max_entries {
-            return Err(IsoDurableStoreUsageError::AggregateEntries);
-        }
-        let next_bytes = self
-            .bytes
-            .checked_sub(previous_bytes)
-            .and_then(|retained| retained.checked_add(bytes))
-            .ok_or(IsoDurableStoreUsageError::Accounting)?;
-        if next_bytes > self.max_bytes {
-            return Err(IsoDurableStoreUsageError::AggregateBytes);
-        }
-        Ok(next_bytes)
+        Ok(total)
     }
     fn record_replacement(
         &mut self,
@@ -1124,18 +1132,8 @@ impl IsoDurableStoreUsage {
         message_id: &str,
         bytes: u64,
     ) -> Result<(), IsoDurableStoreUsageError> {
-        let next_bytes = self.replacement_total_bytes(kind, message_id, bytes)?;
+        let next_bytes = self.replacement_total_bytes(&[(kind, message_id, bytes)])?;
         self.commit_replacement(kind, message_id, bytes, next_bytes);
-        Ok(())
-    }
-    fn replacements_fit(
-        &self,
-        replacements: &[(IsoDurableRecordKind, &str, u64)],
-    ) -> Result<(), IsoDurableStoreUsageError> {
-        let mut planned = self.clone();
-        for (kind, message_id, bytes) in replacements {
-            planned.record_replacement(*kind, message_id, *bytes)?;
-        }
         Ok(())
     }
     fn commit_replacement(
@@ -2935,10 +2933,10 @@ impl Iso20022BridgeRuntime {
     /// Mark the transaction identified by `tx_hash` as rejected.
     ///
     /// Returns `false` when no message is indexed or its exact history is exhausted.
-    pub(crate) fn mark_profiled_transaction_rejected(
+    pub fn mark_transaction_rejected(
         &self,
         tx_hash: &str,
-        reason: Option<iroha_data_model::block::execution_output::TransactionRejectionRef<'_>>,
+        reason: Option<&TransactionRejectionReason>,
     ) -> bool {
         let _state_guard = self.state_lock.lock();
         if let Some(message_id) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
@@ -3004,70 +3002,63 @@ impl Iso20022BridgeRuntime {
                 && record.transaction_hash.as_deref() == Some(tx_hash)
         })
     }
-    fn rejection_reason_metadata<'a>(
-        reason: impl Into<iroha_data_model::block::execution_output::TransactionRejectionRef<'a>>,
-    ) -> (String, String) {
-        use iroha_data_model::{
-            block::execution_output::TransactionRejectionRef::{Baseline, C10},
-            ivm_c10::{TransactionRejectionReasonC10V1 as C, ValidationFailC10V1 as V},
-            transaction::error::TransactionRejectionReason as B,
-        };
-        match reason.into() {
-            Baseline(B::AccountDoesNotExist(_)) | C10(C::AccountDoesNotExist(_)) => {
+    fn rejection_reason_metadata(reason: &TransactionRejectionReason) -> (String, String) {
+        match reason {
+            TransactionRejectionReason::AccountDoesNotExist(_) => {
                 ("AC01".to_owned(), "Account does not exist".to_owned())
             }
-            Baseline(B::LimitCheck(err)) | C10(C::LimitCheck(err)) => (
+            TransactionRejectionReason::LimitCheck(err) => (
                 "BE01".to_owned(),
                 format!("Transaction limit check failed: {}", err.reason),
             ),
-            Baseline(B::Validation(ValidationFail::AxtReject(ctx)))
-            | C10(C::Validation(V::AxtReject(ctx))) => {
-                let mut detail = format!("AXT rejection ({}): {}", ctx.reason.label(), ctx.detail);
-                if let Some(snapshot_version) = ctx.snapshot_version {
-                    let _ = FmtWrite::write_fmt(
-                        &mut detail,
-                        format_args!(" snapshot_version={snapshot_version}"),
-                    );
+            TransactionRejectionReason::Validation(fail) => match fail {
+                ValidationFail::AxtReject(ctx) => {
+                    let mut detail =
+                        format!("AXT rejection ({}): {}", ctx.reason.label(), ctx.detail);
+                    if let Some(snapshot_version) = ctx.snapshot_version {
+                        let _ = FmtWrite::write_fmt(
+                            &mut detail,
+                            format_args!(" snapshot_version={snapshot_version}"),
+                        );
+                    }
+                    if let Some(dsid) = ctx.dataspace {
+                        let _ = FmtWrite::write_fmt(
+                            &mut detail,
+                            format_args!(" dsid={}", dsid.as_u64()),
+                        );
+                    }
+                    if let Some(lane) = ctx.lane {
+                        let _ = FmtWrite::write_fmt(
+                            &mut detail,
+                            format_args!(" lane={}", lane.as_u32()),
+                        );
+                    }
+                    if let Some(era) = ctx.active_handle_era {
+                        let _ = FmtWrite::write_fmt(
+                            &mut detail,
+                            format_args!(" active_handle_era={era}"),
+                        );
+                    }
+                    if let Some(sub) = ctx.next_handle_counter {
+                        let _ = FmtWrite::write_fmt(
+                            &mut detail,
+                            format_args!(" next_handle_counter={sub}"),
+                        );
+                    }
+                    (format!("PRTRY:{}", ctx.reason.code()), detail)
                 }
-                if let Some(dsid) = ctx.dataspace {
-                    let _ =
-                        FmtWrite::write_fmt(&mut detail, format_args!(" dsid={}", dsid.as_u64()));
-                }
-                if let Some(lane) = ctx.lane {
-                    let _ =
-                        FmtWrite::write_fmt(&mut detail, format_args!(" lane={}", lane.as_u32()));
-                }
-                if let Some(era) = ctx.active_handle_era {
-                    let _ =
-                        FmtWrite::write_fmt(&mut detail, format_args!(" active_handle_era={era}"));
-                }
-                if let Some(sub) = ctx.next_handle_counter {
-                    let _ = FmtWrite::write_fmt(
-                        &mut detail,
-                        format_args!(" next_handle_counter={sub}"),
-                    );
-                }
-                (format!("PRTRY:{}", ctx.reason.code()), detail)
-            }
-            Baseline(B::Validation(ValidationFail::IvmFault(fault))) => {
-                ("PRTRY:IVM_EXEC".to_owned(), fault.to_string())
-            }
-            C10(C::Validation(V::IvmFault(fault))) => {
-                ("PRTRY:IVM_EXEC".to_owned(), fault.to_string())
-            }
-            Baseline(B::Validation(other)) => {
-                ("BE01".to_owned(), format!("Validation failed: {other}"))
-            }
-            C10(C::Validation(other)) => ("BE01".to_owned(), format!("Validation failed: {other}")),
-            Baseline(B::InstructionExecution(fail)) | C10(C::InstructionExecution(fail)) => (
+                ValidationFail::IvmFault(fault) => ("PRTRY:IVM_EXEC".to_owned(), fault.to_string()),
+                other => ("BE01".to_owned(), format!("Validation failed: {other}")),
+            },
+            TransactionRejectionReason::InstructionExecution(fail) => (
                 "PRTRY:INSTRUCTION_EXEC".to_owned(),
                 format!("Instruction execution failed: {}", fail.reason),
             ),
-            Baseline(B::AnonymousBallot(reason)) | C10(C::AnonymousBallot(reason)) => (
+            TransactionRejectionReason::AnonymousBallot(reason) => (
                 "PRTRY:ANONYMOUS_BALLOT".to_owned(),
                 format!("Anonymous ballot rejected: {reason}"),
             ),
-            Baseline(B::TriggerExecution(fail)) | C10(C::TriggerExecution(fail)) => (
+            TransactionRejectionReason::TriggerExecution(fail) => (
                 "PRTRY:TRIGGER_EXEC".to_owned(),
                 format!("Trigger execution failed: {fail}"),
             ),
@@ -4816,7 +4807,7 @@ impl Iso20022BridgeRuntime {
             .iter()
             .chain(core::iter::once(&journal.lifecycle))
         {
-            let Ok(json) = norito::json::to_string_pretty(&mutation.after_record) else {
+            let Ok(json) = norito::json::to_string(&mutation.after_record) else {
                 return false;
             };
             let Ok(bytes) = u64::try_from(json.len()) else {
@@ -4824,6 +4815,13 @@ impl Iso20022BridgeRuntime {
             };
             if bytes > ISO_PERSISTED_RECORD_MAX_BYTES {
                 return false;
+            }
+            // Replay keeps an already materialized file byte for byte. Its
+            // existing quota charge includes any indentation on disk.
+            if persisted_record_sha256(&mutation.after_record)
+                == Some(mutation.previous_record_sha256.as_str())
+            {
+                continue;
             }
             replacements.push((
                 IsoDurableRecordKind::Message,
@@ -4833,7 +4831,7 @@ impl Iso20022BridgeRuntime {
         }
         self.durable_store_usage
             .lock()
-            .replacements_fit(&replacements)
+            .replacement_total_bytes(&replacements)
             .is_ok()
     }
     fn persist_lifecycle_journal(&self, journal: &IsoLifecycleJournal) -> bool {
@@ -4929,14 +4927,16 @@ impl Iso20022BridgeRuntime {
         let after_digest = persisted_record_sha256(&mutation.after_record).ok_or_else(|| {
             "ISO lifecycle recovery after-image has no canonical digest".to_owned()
         })?;
-        let after_json = norito::json::to_string_pretty(&mutation.after_record)
+        let after_json = norito::json::to_string(&mutation.after_record)
             .map_err(|error| format!("failed to encode ISO lifecycle after-image: {error}"))?;
         if !persisted_json_fits_record_cap(&after_json) {
             return Err("ISO lifecycle recovery after-image exceeds the record cap".to_owned());
         }
         if current_digest == after_digest {
             if track_usage {
-                let bytes = u64::try_from(after_json.len())
+                // The bounded, verified file may contain JSON whitespace. Charge its
+                // actual length when replay observes an already materialized image.
+                let bytes = u64::try_from(current_text.len())
                     .map_err(|_| "ISO lifecycle after-image length overflowed".to_owned())?;
                 self.durable_store_usage
                     .lock()
@@ -5122,7 +5122,7 @@ impl Iso20022BridgeRuntime {
             return false;
         };
         let mut usage = self.durable_store_usage.lock();
-        let next_bytes = match usage.replacement_total_bytes(kind, message_id, byte_count) {
+        let next_bytes = match usage.replacement_total_bytes(&[(kind, message_id, byte_count)]) {
             Ok(next_bytes) => next_bytes,
             Err(error) => {
                 iroha_logger::error!(
@@ -5305,8 +5305,7 @@ impl Iso20022BridgeRuntime {
         if !is_real_directory(&tombstones_dir) {
             return false;
         }
-        let Ok(json) =
-            norito::json::to_string_pretty(&replay_tombstone_value(message_id, tombstone))
+        let Ok(json) = norito::json::to_string(&replay_tombstone_value(message_id, tombstone))
         else {
             return false;
         };
@@ -5825,16 +5824,13 @@ impl Iso20022BridgeRuntime {
     }
 }
 fn persisted_record_value(message_id: &str, record: &IsoMessageRecordV2) -> JsonValue {
-    let mut root = persisted_record_body_value(message_id, record);
-    let digest = persisted_record_digest(&JsonValue::Object(root.clone()));
-    root.insert(
-        ISO_PERSISTED_RECORD_DIGEST_FIELD.to_owned(),
-        JsonValue::from(digest.as_str()),
-    );
-    JsonValue::Object(root)
+    with_persisted_digest(
+        persisted_record_body_value(message_id, record),
+        ISO_PERSISTED_RECORD_DIGEST_FIELD,
+    )
 }
 fn persisted_record_json(message_id: &str, record: &IsoMessageRecordV2) -> Option<String> {
-    norito::json::to_string_pretty(&persisted_record_value(message_id, record)).ok()
+    norito::json::to_string(&persisted_record_value(message_id, record)).ok()
 }
 fn persisted_record_sha256(value: &JsonValue) -> Option<&str> {
     value
@@ -5889,15 +5885,10 @@ fn lifecycle_journal_value(journal: &IsoLifecycleJournal) -> JsonValue {
         "lifecycle".to_owned(),
         lifecycle_journal_mutation_value(&journal.lifecycle),
     );
-    let digest = persisted_record_digest(&JsonValue::Object(root.clone()));
-    root.insert(
-        ISO_PERSISTED_LIFECYCLE_OPERATION_DIGEST_FIELD.to_owned(),
-        JsonValue::from(digest),
-    );
-    JsonValue::Object(root)
+    with_persisted_digest(root, ISO_PERSISTED_LIFECYCLE_OPERATION_DIGEST_FIELD)
 }
 fn lifecycle_journal_json(journal: &IsoLifecycleJournal) -> Option<String> {
-    norito::json::to_string_pretty(&lifecycle_journal_value(journal)).ok()
+    norito::json::to_string(&lifecycle_journal_value(journal)).ok()
 }
 const PERSISTED_LIFECYCLE_JOURNAL_REQUIRED_KEYS: &[&str] = &[
     "version",
@@ -5982,12 +5973,7 @@ fn replay_tombstone_value(message_id: &str, tombstone: &IsoReplayTombstone) -> J
         string_or_null(tombstone.business_message_id.as_deref()),
     );
     map.insert("uetr".to_owned(), string_or_null(tombstone.uetr.as_deref()));
-    let digest = persisted_record_digest(&JsonValue::Object(map.clone()));
-    map.insert(
-        ISO_PERSISTED_REPLAY_TOMBSTONE_DIGEST_FIELD.to_owned(),
-        JsonValue::from(digest),
-    );
-    JsonValue::Object(map)
+    with_persisted_digest(map, ISO_PERSISTED_REPLAY_TOMBSTONE_DIGEST_FIELD)
 }
 const REPLAY_TOMBSTONE_REQUIRED_KEYS: &[&str] = &[
     "version",
@@ -6110,6 +6096,16 @@ fn persisted_record_body_value(message_id: &str, record: &IsoMessageRecordV2) ->
         ),
     );
     root
+}
+/// Hash the canonical body and attach its digest without copying the JSON tree.
+fn with_persisted_digest(body: norito::json::Map, field: &str) -> JsonValue {
+    let mut value = JsonValue::Object(body);
+    let digest = persisted_record_digest(&value);
+    value
+        .as_object_mut()
+        .expect("constructed a JSON object")
+        .insert(field.to_owned(), JsonValue::from(digest));
+    value
 }
 fn persisted_record_digest(value: &JsonValue) -> String {
     let json = norito::json::to_string(value).expect("ISO persisted record JSON must serialize");
@@ -6277,6 +6273,24 @@ fn required_nullable_time_ms(
             .ok_or(InvalidPersistedNullableField::InvalidValue),
     }
 }
+/// Validate one populated ISO journal payment using the same typed decoder as recovery.
+///
+/// The input is the JSON value of `context.native_payment`. This offline structural and
+/// intent/receipt consistency check does not consult ledger state.
+pub fn verify_iso_native_payment(input: impl std::io::Read) -> bool {
+    let mut bytes = Vec::new();
+    if input
+        .take(ISO_PERSISTED_RECORD_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > ISO_PERSISTED_RECORD_MAX_BYTES
+    {
+        return false;
+    }
+    norito::json::from_slice::<JsonValue>(&bytes)
+        .is_ok_and(|value| matches!(native_payment_from_value(&value), Ok(Some(_))))
+}
+
 fn persisted_record_from_value(value: &JsonValue) -> Option<(String, IsoMessageRecordV2)> {
     let obj = value.as_object()?;
     if !json_object_has_exact_keys(obj, PERSISTED_RECORD_REQUIRED_KEYS) {
@@ -6374,27 +6388,22 @@ fn persisted_audit_index_value(records: Vec<JsonValue>) -> JsonValue {
         JsonValue::from(u64::try_from(records.len()).unwrap_or(u64::MAX)),
     );
     root.insert("records".to_owned(), JsonValue::Array(records));
-    let digest = persisted_record_digest(&JsonValue::Object(root.clone()));
-    root.insert(
-        ISO_PERSISTED_AUDIT_INDEX_DIGEST_FIELD.to_owned(),
-        JsonValue::from(digest.as_str()),
-    );
-    JsonValue::Object(root)
+    with_persisted_digest(root, ISO_PERSISTED_AUDIT_INDEX_DIGEST_FIELD)
 }
 fn persisted_audit_index_entry_value(
     message_id: &str,
     record: &IsoMessageRecordV2,
 ) -> Option<JsonValue> {
-    let persisted_record = persisted_record_value(message_id, record);
-    let persisted_json = norito::json::to_string_pretty(&persisted_record).ok()?;
-    if !persisted_json_fits_record_cap(&persisted_json) {
+    let body = JsonValue::Object(persisted_record_body_value(message_id, record));
+    let body_json = norito::json::to_string(&body).ok()?;
+    // In a nonempty compact object the digest adds a comma, four quotes, a colon,
+    // the ASCII field name and 64 hex digits, regardless of the field's sorted position.
+    let digest_field_bytes = 6 + ISO_PERSISTED_RECORD_DIGEST_FIELD.len() + 64;
+    let record_bytes = body_json.len().checked_add(digest_field_bytes)?;
+    if u64::try_from(record_bytes).ok()? > ISO_PERSISTED_RECORD_MAX_BYTES {
         return None;
     }
-    let record_sha256 = persisted_record
-        .as_object()
-        .and_then(|obj| obj.get(ISO_PERSISTED_RECORD_DIGEST_FIELD))
-        .and_then(JsonValue::as_str)
-        .expect("persisted ISO record digest is always present");
+    let record_sha256 = sha256_hex(body_json.as_bytes());
     let mut entry = norito::json::Map::new();
     entry.insert("message_id".to_owned(), JsonValue::from(message_id));
     entry.insert(
@@ -6624,12 +6633,7 @@ fn audit_export_anchor_value(index: &JsonValue, store_dir: Option<&Path>) -> Jso
         }),
     );
     root.insert("audit_index".to_owned(), index.clone());
-    let digest = persisted_record_digest(&JsonValue::Object(root.clone()));
-    root.insert(
-        ISO_AUDIT_EXPORT_ANCHOR_DIGEST_FIELD.to_owned(),
-        JsonValue::from(digest.as_str()),
-    );
-    JsonValue::Object(root)
+    with_persisted_digest(root, ISO_AUDIT_EXPORT_ANCHOR_DIGEST_FIELD)
 }
 #[cfg(test)]
 fn audit_export_anchor_digest_matches(obj: &norito::json::Map) -> bool {

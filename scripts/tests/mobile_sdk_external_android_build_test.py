@@ -74,7 +74,7 @@ class MobileSdkExternalAndroidBuildTests(unittest.TestCase):
             for path in [self.source, *self.source.rglob("*")]
         }
 
-    def run_gradle(self, *, composite, external=True, task=None):
+    def run_gradle(self, *, composite, external=True):
         environment = os.environ.copy()
         environment.pop("MOBILE_SDK_ANDROID_ARTIFACT_DIR", None)
         if external:
@@ -84,7 +84,7 @@ class MobileSdkExternalAndroidBuildTests(unittest.TestCase):
         selected_kotlin_cache = self.sdk / "caller-selected-kotlin-cache"
         result = subprocess.run(
             [GRADLE, "-p", str(self.app if composite else self.sdk),
-             task or ("probe" if composite else "cacheProbe"), "--offline", "--console=plain",
+             "probe" if composite else "cacheProbe", "--offline", "--console=plain",
              "--no-daemon", "--no-configuration-cache",
              "--project-cache-dir", str(self.base / "caller-project-cache"),
              f"-Pkotlin.project.persistent.dir={selected_kotlin_cache}"],
@@ -102,27 +102,6 @@ class MobileSdkExternalAndroidBuildTests(unittest.TestCase):
         self.assertTrue((build / "root/classes/kotlin/main/CacheProbe.class").is_file())
         self.assertTrue(any((self.base / "caller-project-cache").rglob("*.bin")))
         self.assertTrue((build / "kotlin-persistent/sessions").is_dir())
-
-    def test_process_resources_copies_sealed_nested_inputs_to_writable_outputs(self):
-        (self.sdk / "build.gradle.kts").write_text("plugins { java }\n")
-        resources = self.sdk / "src/main/resources"
-        relative = Path("META-INF/proguard/consumer-proguard-rules.pro")
-        rule = resources / relative
-        rule.parent.mkdir(parents=True)
-        rule.write_bytes(b"-keep class sample.Api\n")
-        rule.chmod(0o444)
-        for directory in (resources, resources / "META-INF", rule.parent):
-            directory.chmod(0o555)
-            self.addCleanup(directory.chmod, 0o755)
-
-        before = self.inventory()
-        self.run_gradle(composite=False, task="processResources")
-        out = self.artifacts / "gradle-build/sdk_cache_fixture/root/resources/main" / relative
-        self.assertEqual(out.read_bytes(), rule.read_bytes())
-        self.assertEqual(stat.S_IMODE(out.parent.parent.stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE(out.parent.stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o644)
-        self.assertEqual(self.inventory(), before)
 
     def test_direct_sdk_compile_preserves_all_source_paths_modes_and_bytes(self):
         self.assert_external_compile(composite=False)

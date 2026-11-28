@@ -10,7 +10,7 @@ use crate::{
 };
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_primitives::erasure::rs16::compact::{
-    CodecAllocationError, encode_funded, reconstruct_funded,
+    CodecAllocationError, reconstruct_funded, verify_rows_funded,
 };
 use std::borrow::Borrow;
 
@@ -338,12 +338,18 @@ impl<Source: Borrow<AvailabilitySource>> BodyRestoration<Source> {
             .table
             .check_payload(self.payload.as_slice(), crypto)
             .map_err(RestorationError::Invalid)?;
-        let encoded = encode_funded(manifest.table.shape, self.payload.as_slice(), budget)
-            .map_err(RestorationError::Codec)?;
-        manifest
-            .table
-            .check_codeword(encoded.codeword(), crypto)
-            .map_err(RestorationError::Invalid)
+        let valid = verify_rows_funded(
+            manifest.table.shape,
+            self.payload.as_slice(),
+            budget,
+            |index, row| manifest.table.accepts_restored_row(index, row, crypto),
+        )
+        .map_err(RestorationError::Codec)?;
+        if valid {
+            Ok(())
+        } else {
+            Err(RestorationError::Invalid(AvailabilityError::Digest))
+        }
     }
 }
 
@@ -430,11 +436,15 @@ mod tests {
         ));
         assert_eq!(foreign.reserved_bytes(), 0);
         assert_eq!(f.budget.reserved_bytes(), reserved);
-        f.budget.set_limit_bytes(reserved);
+        // Two 2+1 stripes, widths 8 and 2. One terminal byte needs padding.
+        // The restored body needs an 8-byte parity row, a 2-byte terminal row and
+        // two u16 coefficients. A complete-codeword allocation would exceed this limit.
+        let scratch = 8 + 2 + 2 * size_of::<u16>();
+        f.budget.set_limit_bytes(reserved + scratch - 1);
         let (request, error) = request
             .complete(&f.budget, &f.keys.crypto)
             .err()
-            .expect("no scratch capacity");
+            .expect("one byte short of exact verification scratch");
         assert!(error.is_local_refusal());
         assert_eq!(request.source.token.as_slice().as_ptr(), token_pointer);
         assert_eq!(request.payload.as_slice().as_ptr(), payload_pointer);
@@ -445,7 +455,7 @@ mod tests {
         );
         assert_eq!(f.budget.reserved_bytes(), reserved);
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
-        f.budget.set_limit_bytes(1 << 20);
+        f.budget.set_limit_bytes(reserved + scratch);
         let body = request
             .complete(&f.budget, &f.keys.crypto)
             .unwrap_or_else(|(_, error)| panic!("original pool retry: {error:?}"));

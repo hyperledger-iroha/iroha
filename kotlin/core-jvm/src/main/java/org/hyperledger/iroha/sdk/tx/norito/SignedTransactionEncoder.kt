@@ -171,13 +171,13 @@ object SignedTransactionEncoder {
 
     private class MultisigSignatureNoritoAdapter : TypeAdapter<MultisigSignature> {
         override fun encode(encoder: NoritoEncoder, value: MultisigSignature) {
-            encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, value.publicKeyNoritoPayload())
-            encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, value.signature())
+            BYTE_VECTOR_ADAPTER.encode(encoder, value.publicKeyNoritoPayload())
+            BYTE_VECTOR_ADAPTER.encode(encoder, value.signature())
         }
 
         override fun decode(decoder: NoritoDecoder): MultisigSignature {
-            val publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER, "multisig.signer")
-            val signature = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER, "multisig.signature")
+            val publicKeyPayload = BYTE_VECTOR_ADAPTER.decode(decoder)
+            val signature = BYTE_VECTOR_ADAPTER.decode(decoder)
             val publicKey = decodeCompactPublicKeyPayload(publicKeyPayload)
                 ?: throw IllegalArgumentException("Invalid multisig public key payload")
             return MultisigSignature.fromCurveId(publicKey.curveId, publicKey.keyBytes, signature)
@@ -186,11 +186,11 @@ object SignedTransactionEncoder {
 
     private class MultisigSignaturesNoritoAdapter : TypeAdapter<MultisigSignatures> {
         override fun encode(encoder: NoritoEncoder, value: MultisigSignatures) {
-            encodeSizedField(encoder, MULTISIG_SIGNATURE_LIST_ADAPTER, value.signatures)
+            MULTISIG_SIGNATURE_LIST_ADAPTER.encode(encoder, value.signatures)
         }
 
         override fun decode(decoder: NoritoDecoder): MultisigSignatures {
-            return MultisigSignatures.of(decodeSizedField(decoder, MULTISIG_SIGNATURE_LIST_ADAPTER, "multisig.signatures"))
+            return MultisigSignatures.of(MULTISIG_SIGNATURE_LIST_ADAPTER.decode(decoder))
         }
     }
 

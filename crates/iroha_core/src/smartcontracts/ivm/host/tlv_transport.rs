@@ -3,14 +3,13 @@
 use super::{CoreHostImpl, QueryStateAccess};
 use iroha_crypto::Hash;
 use iroha_data_model::smart_contract::entrypoint::ENTRYPOINT_RETURN_TLV_ENVELOPE_BYTES_V1;
-use ivm::{PointerType, VMError};
-use ivm_abi::error::VmTrap;
+use ivm::{IVM, PointerType, VMError};
 
 fn envelope_bytes(payload_bytes: usize) -> Result<usize, VMError> {
-    u32::try_from(payload_bytes).map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
+    u32::try_from(payload_bytes).map_err(|_| VMError::NoritoInvalid)?;
     payload_bytes
         .checked_add(ENTRYPOINT_RETURN_TLV_ENVELOPE_BYTES_V1)
-        .ok_or(VMError::Trap(VmTrap::NoritoInvalid))
+        .ok_or(VMError::NoritoInvalid)
 }
 
 /// Emit the sole Core TLV layout directly into the caller's backing owner.
@@ -19,8 +18,7 @@ fn write_tlv_payload(
     payload: &[u8],
     mut append: impl FnMut(&[u8]) -> Result<(), VMError>,
 ) -> Result<(), VMError> {
-    let payload_len =
-        u32::try_from(payload.len()).map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
+    let payload_len = u32::try_from(payload.len()).map_err(|_| VMError::NoritoInvalid)?;
     let mut header = [0_u8; 7];
     header[..2].copy_from_slice(&(pointer_type as u16).to_be_bytes());
     header[2] = 1;
@@ -32,12 +30,12 @@ fn write_tlv_payload(
 
 impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     pub(super) fn alloc_tlv_payload(
-        vm: &mut dyn ivm::host::SyscallContext,
+        vm: &mut IVM,
         pointer_type: PointerType,
         payload: &[u8],
     ) -> Result<u64, VMError> {
         let out = Self::encode_tlv_payload(pointer_type, payload)?;
-        vm.alloc_encoded_host_tlv(&out)
+        vm.alloc_host_tlv(&out)
     }
 
     pub(super) fn encode_tlv_payload(
@@ -52,10 +50,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         Ok(out)
     }
 
-    pub(super) fn alloc_norito_bytes(
-        vm: &mut dyn ivm::host::SyscallContext,
-        payload: &[u8],
-    ) -> Result<u64, VMError> {
+    pub(super) fn alloc_norito_bytes(vm: &mut IVM, payload: &[u8]) -> Result<u64, VMError> {
         Self::alloc_tlv_payload(vm, PointerType::NoritoBytes, payload)
     }
 }

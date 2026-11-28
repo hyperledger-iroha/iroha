@@ -591,7 +591,7 @@ fn authenticate_parent_da(
             frame
                 .parent_da_pin_intents
                 .as_ref()
-                .map_or(0, |bundle| bundle.intents().len()),
+                .map_or(0, |bundle| bundle.intents.len()),
         )
         .ok_or_else(|| malformed("parent DA leaf count overflows"))?;
     // Existing Merkle functions own canonical leaf encodings, domain preimages and geometric

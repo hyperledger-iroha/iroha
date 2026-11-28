@@ -795,7 +795,7 @@ mod tests {
             (
                 "nexus.lane_catalog[index=5].proof_scheme",
                 NodeConfig,
-                "sorafs_por_blake3",
+                "merkle_sha256",
             ),
             (
                 "nexus.lane_catalog[index=5].manifest_policy",

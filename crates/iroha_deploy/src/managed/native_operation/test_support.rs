@@ -13,12 +13,21 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-// Retaining native authorization, observation and request-only wallet records involves real I/O.
-const EXPIRY_FIXTURE_WINDOW_MS: u64 = 15_000;
+/// One bounded fixture authorization for all 29 native operations of a complete bootstrap.
+pub(in crate::managed) const FULL_BOOTSTRAP_FIXTURE_BUDGET: Duration =
+    Duration::from_secs(29 * 120);
+
+/// Real UTC signing window for recording a native request before exercising expiry.
+pub(in crate::managed) const EXPIRY_FIXTURE_WINDOW_MS: u64 = 15_000;
 
 /// Select the single UTC authorization that the request-only fixture will retain and let expire.
 pub(in crate::managed) fn request_only_expiry_ms() -> u64 {
     now_ms().expect("fixture UTC") + EXPIRY_FIXTURE_WINDOW_MS
+}
+
+/// Bound a fixture whose short real UTC authorization is issued from its I/O deadline.
+pub(in crate::managed) fn request_only_expiry_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(EXPIRY_FIXTURE_WINDOW_MS)
 }
 
 /// Wait for the actual retained signing deadline before exercising unsigned recovery.

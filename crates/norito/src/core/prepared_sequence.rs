@@ -227,7 +227,6 @@ pub struct RetainedElementSequence {
     budget: iroha_allocation::AllocationBudget,
     source: Option<SequenceSource>,
     spans: Option<iroha_allocation::ChargedBuffer<SequenceSpan>>,
-    span_charge: iroha_allocation::PendingBufferCharge,
     used: Option<usize>,
 }
 
@@ -239,7 +238,6 @@ impl RetainedElementSequence {
             budget: budget.clone(),
             source: None,
             spans: None,
-            span_charge: Default::default(),
             used: None,
         }
     }
@@ -269,19 +267,11 @@ impl RetainedElementSequence {
         let (count, flags) =
             admit_charged_sequence_spans(bytes).map_err(SequenceAdmissionError::Codec)?;
         if self.spans.is_none() {
-            let backing = self.span_charge.allocate(count, &self.budget);
-            // Bind at the first physical admission, even when the allocator refused its backing.
-            if self.source.is_none() && (backing.is_ok() || self.span_charge.layout().is_some()) {
-                self.source = Some(SequenceSource::new(bytes, flags));
-            }
-            self.spans = Some(backing.map_err(|error| match error {
-                iroha_allocation::RetainedBufferError::Allocation(error) => {
-                    RetainedSequenceError::Admission(SequenceAdmissionError::Allocation(error))
-                }
-                iroha_allocation::RetainedBufferError::Destination => {
-                    RetainedSequenceError::SourceMismatch
-                }
-            })?);
+            self.spans = Some(
+                iroha_allocation::ChargedBuffer::new(count, &self.budget)
+                    .map_err(SequenceAdmissionError::Allocation)?,
+            );
+            self.source = Some(SequenceSource::new(bytes, flags));
         }
         let spans = self.spans.as_mut().expect("span storage admitted above");
         let used = fill_charged_sequence_spans(bytes, flags, count, spans)
@@ -325,7 +315,6 @@ impl RetainedElementSequence {
     #[must_use]
     pub fn belongs_to(&self, budget: &iroha_allocation::AllocationBudget) -> bool {
         self.budget.same_pool(budget)
-            && self.span_charge.belongs_to(budget)
             && self
                 .spans
                 .as_ref()
@@ -336,14 +325,11 @@ impl RetainedElementSequence {
     /// `None` represents unrepresentable layout geometry; no storage means zero.
     #[must_use]
     pub fn allocation_bytes(&self) -> Option<usize> {
-        self.spans.as_ref().map_or_else(
-            || Some(self.span_charge.layout().map_or(0, |layout| layout.size())),
-            |spans| {
-                std::alloc::Layout::array::<SequenceSpan>(spans.capacity())
-                    .ok()
-                    .map(|layout| layout.size())
-            },
-        )
+        self.spans.as_ref().map_or(Some(0), |spans| {
+            std::alloc::Layout::array::<SequenceSpan>(spans.capacity())
+                .ok()
+                .map(|layout| layout.size())
+        })
     }
 }
 

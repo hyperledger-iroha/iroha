@@ -1,7 +1,6 @@
 //! One-record sender/reader service over the authenticated ordered connection.
 //! Control records use the tenure's precharged cells, never data grants.
 use super::*;
-use bytes::BufMut;
 use record::Binding;
 use tokio::time::Instant;
 
@@ -9,13 +8,11 @@ use tokio::time::Instant;
 #[path = "benchmark.rs"]
 pub mod benchmark;
 
-struct Queued {
+struct Queued<E> {
     header: Header,
-    /// Canonical encoded payload. It is sealed into its single wire buffer
-    /// only when the grant arrives, so encoding and sealing a large post never
-    /// block this peer task back to back: the Request record (and any due
-    /// Ping/Pong) leaves in between, keeping the remote idle timer fed.
-    plaintext: Vec<u8>,
+    /// The granted send will encrypt this allocation in place. The Request
+    /// and any due Ping/Pong still leave between encoding and encryption.
+    record: record::PreparedRecord<E>,
     ownership: OutboundPostOwnership,
     bytes: SharedByteLease,
     requested: bool,
@@ -43,18 +40,14 @@ impl Writing {
             _bytes: None,
         })
     }
-    /// A granted Data record, sealed now into one wire buffer. The send charge
-    /// covers the plaintext and this sealed copy while both briefly coexist.
+    /// Seal the granted record in its existing allocation. Keep the original
+    /// send charge until the record is written and flushed.
     fn data<E: Enc>(
         crypto: &cryptographer::Cryptographer<E>,
-        queued: Queued,
+        queued: Queued<E>,
         class: Class,
     ) -> Result<Self, Error> {
-        let record = record::seal_record(
-            crypto,
-            &queued.header.with_kind(Kind::Data),
-            &queued.plaintext,
-        )?;
+        let record = queued.record.seal(crypto)?;
         Ok(Self {
             record,
             offset: 0,
@@ -92,24 +85,25 @@ impl Writing {
 }
 
 /// Largest receive buffer kept between records. It is part of the fixed
-/// per-tenure parser cells charged by `CONTROL_BYTES`. A larger allocation is
-/// released after decoding.
+/// per-tenure parser cells charged by `CONTROL_BYTES`; larger records use a
+/// fresh buffer that is released after decoding.
 const RETAINED_RECEIVE_BYTES: usize = 16 * 1024;
 
 /// Incremental reader of one record. Every completed offset is committed
 /// before another await, so a cancelled read resumes exactly.
 struct Reading {
-    payload_align: usize,
     prefix: [u8; 4],
     prefix_read: usize,
     header: [u8; record::HEADER_CAP],
     header_len: usize,
     header_read: usize,
     parsed: Option<Header>,
-    /// Alignment padding followed by exactly the sealed bytes read so far.
+    /// Sealed body storage, positioned so the decrypted payload is aligned
+    /// for zero-copy canonical decoding.
     body: Vec<u8>,
     body_start: usize,
-    body_end: usize,
+    body_len: usize,
+    body_read: usize,
     reservation: Option<Reservation>,
 }
 /// Position of a sealed body inside `buffer` whose plaintext, `nonce` bytes
@@ -119,15 +113,8 @@ pub(super) fn aligned_body_start(buffer: &[u8], nonce: usize, align: usize) -> u
     (align - misalignment) % align
 }
 impl Reading {
-    fn new(payload_align: usize, crypto_overhead: usize) -> Result<Self, Error> {
-        if crypto_overhead > MAX_CRYPTO_OVERHEAD
-            || !payload_align.is_power_of_two()
-            || payload_align - 1 > ENVELOPE_BYTES - crypto_overhead
-        {
-            return Err(Error::Format);
-        }
-        Ok(Self {
-            payload_align,
+    fn new() -> Self {
+        Self {
             prefix: [0; 4],
             prefix_read: 0,
             header: [0; record::HEADER_CAP],
@@ -136,9 +123,10 @@ impl Reading {
             parsed: None,
             body: Vec::new(),
             body_start: 0,
-            body_end: 0,
+            body_len: 0,
+            body_read: 0,
             reservation: None,
-        })
+        }
     }
     /// Read toward one complete record; `Ok(true)` once it is complete.
     async fn advance<E: Enc>(
@@ -146,9 +134,10 @@ impl Reading {
         read: &mut (dyn AsyncRead + Send + Unpin),
         ledger: &mut Ledger,
         binding: &Binding,
+        align: usize,
     ) -> Result<bool, Error> {
-        // Keep offsets across cancellation. A buffered record can finish in
-        // one turn, with at most one read of each prefix, header and body.
+        // Each await performs one cancellation-safe `read`. Every completed
+        // offset is committed before another await or return.
         if self.prefix_read < 4 {
             let n = read.read(&mut self.prefix[self.prefix_read..]).await?;
             if n == 0 {
@@ -163,6 +152,8 @@ impl Reading {
                 return Err(Error::Format);
             }
             self.header_len = length;
+            self.header_read = 0;
+            return Ok(false);
         }
         if self.parsed.is_none() {
             let n = read
@@ -182,51 +173,46 @@ impl Reading {
                 &binding.incoming
             };
             header.check(expected)?;
-            let (plaintext, align) = if header.kind()? == Kind::Data {
+            let plaintext = if header.kind()? == Kind::Data {
                 // This exact existing reservation is consumed before allocating
                 // any variable-size payload. No semaphore or byte wait follows.
                 self.reservation = Some(ledger.consume(&header)?);
-                (
-                    usize::try_from(header.plaintext).map_err(|_| Error::Format)?,
-                    self.payload_align,
-                )
+                usize::try_from(header.plaintext).map_err(|_| Error::Format)?
             } else {
-                (0, 1)
+                0
             };
             let encrypted = record::encrypted_len::<E>(plaintext)?;
-            let needed = encrypted
-                .checked_add(align - 1)
-                .ok_or(Error::FrameTooLarge)?;
-            if needed > self.body.capacity() {
-                // Small buffers grow in buckets within the tenure's fixed
-                // allowance. A larger grant funds exactly its own allocation.
-                let capacity = if needed <= RETAINED_RECEIVE_BYTES {
-                    needed.next_power_of_two()
-                } else {
-                    needed
-                };
-                self.body
-                    .try_reserve_exact(capacity)
-                    .map_err(|_| Error::FrameTooLarge)?;
+            let needed = encrypted.checked_add(align).ok_or(Error::FrameTooLarge)?;
+            if needed > self.body.capacity().max(RETAINED_RECEIVE_BYTES) {
+                // A large granted body gets its own zeroed allocation (lazily
+                // zeroed by the allocator), released after decoding.
+                self.body = vec![0; needed];
+            } else {
+                self.body.clear();
+                self.body.resize(needed, 0);
             }
             self.body_start =
                 aligned_body_start(&self.body, core::mem::size_of::<aead::Nonce<E>>(), align);
-            self.body.resize(self.body_start, 0);
-            self.body_end = self.body_start + encrypted;
+            self.body_len = encrypted;
+            self.body_read = 0;
             self.parsed = Some(header);
+            if encrypted != 0 {
+                return Ok(false);
+            }
         }
-        let remaining = self.body_end - self.body.len();
-        if remaining != 0 {
-            // The retained allocation can fit multiple small records. Expose
-            // only this body's remaining bytes to the transport.
-            let n = read
-                .read_buf(&mut (&mut self.body).limit(remaining))
-                .await?;
+        if self.body_read < self.body_len {
+            let from = self.body_start + self.body_read;
+            let to = self.body_start + self.body_len;
+            let n = read.read(&mut self.body[from..to]).await?;
             if n == 0 {
                 return Err(Error::ConnectionResetByPeer);
             }
+            self.body_read += n;
+            if self.body_read != self.body_len {
+                return Ok(false);
+            }
         }
-        Ok(self.body.len() == self.body_end)
+        Ok(true)
     }
     /// Release the completed record's state, keeping a small buffer.
     fn reset(&mut self) {
@@ -235,7 +221,8 @@ impl Reading {
         self.header_read = 0;
         self.parsed = None;
         self.body_start = 0;
-        self.body_end = 0;
+        self.body_len = 0;
+        self.body_read = 0;
         self.reservation = None;
         self.body.clear();
         if self.body.capacity() > RETAINED_RECEIVE_BYTES {
@@ -257,7 +244,7 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     reading: Reading,
     writing: Option<Writing>,
     ledger: Ledger,
-    queued: [Option<Queued>; CLASS_COUNT],
+    queued: [Option<Queued<E>>; CLASS_COUNT],
     send_bytes: [Arc<SharedByteBudget>; CLASS_COUNT],
     maximum: [usize; CLASS_COUNT],
     next: [u64; CLASS_COUNT],
@@ -314,10 +301,9 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if !peer_matches {
             return Err(Error::Format);
         }
-        let reading = Reading::new(
-            ncore::archived_payload_align::<T>(),
-            record::encrypted_len::<E>(0)?,
-        )?;
+        if record::encrypted_len::<E>(0)? > 64 {
+            return Err(Error::Format);
+        }
         let bytes = super::writer_partitions(maximum, limits)?;
         // Keep read/write/source in their ordered owner until every fallible
         // admission has passed. Rejection must close I/O before source reuse.
@@ -330,7 +316,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         Ok(Self {
             read,
             write,
-            reading,
+            reading: Reading::new(),
             writing: None,
             ledger: Ledger::new(source),
             queued: std::array::from_fn(|_| None),
@@ -412,24 +398,24 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let Some(bytes) = self.send_bytes[i].try_reserve(charge, false) else {
             return Err((Error::Format, post));
         };
-        let mut plaintext = Vec::with_capacity(length);
-        if let Err(e) = run::receive_credit_encode(payload, &mut plaintext) {
-            return Err((e, post));
-        }
-        if plaintext.len() != length {
-            return Err((Error::Format, post));
-        }
         let header = match Header::request(self.binding.outgoing, class, self.next[i], length) {
             Ok(h) => h,
             Err(e) => return Err((e, post)),
         };
+        let record =
+            match record::PreparedRecord::new(&header.with_kind(Kind::Data), length, |out| {
+                run::receive_credit_encode(payload, out)
+            }) {
+                Ok(record) => record,
+                Err(error) => return Err((error, post)),
+            };
         // Sealing waits for the grant (`Writing::data`): the Request leaves
         // between the two CPU-heavy steps, so a large post never stalls the
         // remote's liveness view for their combined duration.
         let (_, ownership) = post.into_parts();
         self.queued[i] = Some(Queued {
             header,
-            plaintext,
+            record,
             ownership,
             bytes,
             requested: false,
@@ -437,7 +423,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         });
         Ok(())
     }
-    fn schedule(&mut self, mut check_grants: bool) -> Result<(), Error> {
+    fn schedule(&mut self) -> Result<(), Error> {
         // Weighted fixed ranks include bounded Ping/Pong. Control chatter cannot
         // exclude an eligible application rank on an honest completing stream.
         const RANKS: usize = Class::SCHEDULE.len() * 3 + 2;
@@ -481,16 +467,12 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         let class = post.header.class()?;
                         Writing::data(&self.crypto, post, class)?
                     }
-                    _ if check_grants => {
-                        // Every grant rank shares the same ledger. A release
-                        // during this scan wakes the already registered stream.
-                        check_grants = false;
+                    _ => {
                         let Some(header) = self.ledger.next_grant()? else {
                             continue;
                         };
                         Writing::control(&self.crypto, header)?
                     }
-                    _ => continue,
                 }
             };
             self.writing = Some(writing);
@@ -505,13 +487,13 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let reservation = self.reading.reservation.take();
         let header_bytes = self.reading.header;
         let header_len = self.reading.header_len;
-        let start = self.reading.body_start;
+        let (start, len) = (self.reading.body_start, self.reading.body_len);
         let mut body = core::mem::take(&mut self.reading.body);
         let outcome = self.receive_sealed(
             header,
             reservation,
             &header_bytes[..header_len],
-            &mut body[start..],
+            &mut body[start..start + len],
         );
         self.reading.body = body;
         self.reading.reset();
@@ -618,9 +600,10 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if awaiting_capacity {
             changed.as_mut().enable();
         }
-        self.schedule(awaiting_capacity)?;
+        self.schedule()?;
+        let align = ncore::archived_payload_align::<T>().max(1);
         tokio::select! {
-            complete = self.reading.advance::<E>(&mut *self.read, &mut self.ledger, &self.binding) => {
+            complete = self.reading.advance::<E>(&mut *self.read, &mut self.ledger, &self.binding, align) => {
                 if complete? { self.receive() } else { Ok(None) }
             }
             done = async {
@@ -795,18 +778,27 @@ async fn data_record_is_sealed_when_granted_not_when_enqueued() {
     let queued = stream.queued[Class::Payload.index()]
         .as_mut()
         .expect("enqueued post");
+    let pending = queued.record.pending_wire();
+    let allocation = pending.as_ptr();
+    let data_header_len = u32::from_be_bytes(pending[..4].try_into().unwrap()) as usize;
+    let plaintext_start =
+        4 + data_header_len + core::mem::size_of::<aead::Nonce<ChaCha20Poly1305>>();
     assert_eq!(
-        queued.plaintext, expected,
-        "enqueue keeps the canonical plaintext; sealing waits for the grant"
+        &pending[plaintext_start..plaintext_start + expected.len()],
+        expected,
+        "enqueue keeps the canonical plaintext until the grant"
     );
     queued.requested = true;
     queued.granted = true;
-    stream
-        .schedule(stream.ledger.has_ungranted_request())
-        .unwrap();
+    stream.schedule().unwrap();
     let writing = stream.writing.as_ref().expect("granted data is scheduled");
     assert_eq!(writing.class, Some(Class::Payload));
     let record = &writing.record;
+    assert_eq!(
+        record.as_ptr(),
+        allocation,
+        "sealing reuses the enqueued allocation"
+    );
     let header_len = u32::from_be_bytes(record[..4].try_into().unwrap()) as usize;
     let header_bytes = &record[4..4 + header_len];
     assert_eq!(
@@ -920,9 +912,6 @@ async fn authenticated_health_burst_keeps_original_limit_and_cannot_refresh_idle
 
 #[cfg(test)]
 mod health_tests;
-
-#[cfg(test)]
-mod reading_tests;
 
 #[cfg(test)]
 mod constructor_tests {

@@ -109,7 +109,8 @@ impl PromoteOddTree {
         if index >= self.leaf_count() {
             return Err(MerkleError::IndexOutOfRange);
         }
-        let mut path = Vec::new();
+        let (_, path_len) = path_shape(index as u64, self.leaf_count() as u64);
+        let mut path = Vec::with_capacity(path_len);
         let mut position = index;
         for level in &self.levels[..self.levels.len() - 1] {
             if position % 2 == 1 {
@@ -129,7 +130,70 @@ impl PromoteOddTree {
 ///
 /// Returns [`MerkleError::Empty`] for an empty list.
 pub fn promote_odd_root(leaves: &[[u8; 32]]) -> Result<[u8; 32], MerkleError> {
-    Ok(PromoteOddTree::new(leaves)?.root())
+    if leaves.is_empty() {
+        return Err(MerkleError::Empty);
+    }
+    Ok(subtree_root(leaves))
+}
+
+// For two or more leaves the left child is the largest perfect subtree strictly
+// smaller than the range. The right child contains all remaining leaves (§3.5).
+fn split_subtrees(leaves: &[[u8; 32]]) -> (&[[u8; 32]], &[[u8; 32]]) {
+    leaves.split_at(1 << (leaves.len() - 1).ilog2())
+}
+
+// Borrow a nonempty subtree. Only one left root per recursion level is live.
+fn subtree_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    match leaves {
+        [leaf] => *leaf,
+        [left, right] => node(left, right),
+        _ => {
+            let (left, right) = split_subtrees(leaves);
+            node(&subtree_root(left), &subtree_root(right))
+        }
+    }
+}
+
+/// Construct one positional path over borrowed leaves, hashing only its sibling subtrees.
+///
+/// # Errors
+///
+/// Returns [`MerkleError::Empty`] for an empty list or [`MerkleError::IndexOutOfRange`]
+/// when the selected leaf is outside it.
+pub(super) fn promote_odd_path(
+    mut leaves: &[[u8; 32]],
+    mut index: usize,
+) -> Result<Vec<[u8; 32]>, MerkleError> {
+    if leaves.is_empty() {
+        return Err(MerkleError::Empty);
+    }
+    if index >= leaves.len() {
+        return Err(MerkleError::IndexOutOfRange);
+    }
+    let (_, path_len) = path_shape(index as u64, leaves.len() as u64);
+    let mut path = Vec::with_capacity(path_len);
+    while leaves.len() > 1 {
+        let (left, right) = split_subtrees(leaves);
+        if index < left.len() {
+            path.push(subtree_root(right));
+            leaves = left;
+        } else {
+            path.push(subtree_root(left));
+            index -= left.len();
+            leaves = right;
+        }
+    }
+    path.reverse();
+    Ok(path)
+}
+
+// index < count. Below the first common ancestor with the last leaf, a sibling
+// exists at every level. Above it we follow the right edge, where each set bit
+// of the remaining index contributes one left sibling and each zero is a promotion.
+fn path_shape(index: u64, count: u64) -> (usize, usize) {
+    let inner = u64::BITS - (index ^ (count - 1)).leading_zeros();
+    let border = index.unbounded_shr(inner).count_ones();
+    (inner as usize, (inner + border) as usize)
 }
 
 /// Root of a block commitment tree (1..=512 leaves).
@@ -138,7 +202,10 @@ pub fn promote_odd_root(leaves: &[[u8; 32]]) -> Result<[u8; 32], MerkleError> {
 ///
 /// Returns [`MerkleError::Empty`] or [`MerkleError::TooManyLeaves`].
 pub fn block_root(leaves: &[[u8; 32]]) -> Result<[u8; 32], MerkleError> {
-    Ok(PromoteOddTree::block(leaves)?.root())
+    if leaves.len() > MAX_BLOCK_LEAVES as usize {
+        return Err(MerkleError::TooManyLeaves);
+    }
+    promote_odd_root(leaves)
 }
 
 /// The positional verifier of §3.4: recompute the root from `leaf`, its `index`, the leaf
@@ -171,22 +238,25 @@ pub fn merkle_root(
     if index >= count {
         return Err(MerkleError::IndexOutOfRange);
     }
-    let (mut hash, mut index, mut count, mut used) = (*leaf, index, count, 0_usize);
-    while count > 1 {
-        if index % 2 == 1 {
-            let sibling = siblings.get(used).ok_or(MerkleError::PathTooShort)?;
-            hash = node(sibling, &hash);
-            used += 1;
-        } else if index + 1 < count {
-            let sibling = siblings.get(used).ok_or(MerkleError::PathTooShort)?;
-            hash = node(&hash, sibling);
-            used += 1;
-        }
-        index >>= 1;
-        count = count.div_ceil(2);
+    let (inner, path_len) = path_shape(index, count);
+    match siblings.len().cmp(&path_len) {
+        std::cmp::Ordering::Less => return Err(MerkleError::PathTooShort),
+        std::cmp::Ordering::Greater => return Err(MerkleError::PathTooLong),
+        std::cmp::Ordering::Equal => {}
     }
-    if used != siblings.len() {
-        return Err(MerkleError::PathTooLong);
+    let (inner, border) = siblings.split_at(inner);
+    let mut hash = *leaf;
+    let mut index = index;
+    for sibling in inner {
+        hash = if index & 1 == 1 {
+            node(sibling, &hash)
+        } else {
+            node(&hash, sibling)
+        };
+        index >>= 1;
+    }
+    for sibling in border {
+        hash = node(sibling, &hash);
     }
     Ok(hash)
 }
@@ -250,6 +320,7 @@ mod tests {
         for count in (1..=40).chain([511, 512]) {
             let l = leaves(count);
             let tree = PromoteOddTree::block(&l).unwrap();
+            assert_eq!(block_root(&l), Ok(tree.root()));
             for (index, leaf) in l.iter().enumerate() {
                 let path = tree.path(index).unwrap();
                 assert!(path.len() <= MAX_BLOCK_PATH);
@@ -282,6 +353,60 @@ mod tests {
         let tree = PromoteOddTree::block(&leaves(512)).unwrap();
         assert_eq!(tree.path(0).unwrap().len(), 9);
         assert_eq!(tree.path(511).unwrap().len(), 9);
+    }
+
+    #[test]
+    fn proof_shape_matches_the_positional_walk_at_every_block_coordinate() {
+        for count in 1..=u64::from(MAX_BLOCK_LEAVES) {
+            for index in 0..count {
+                let (mut width, mut position) = (count, index);
+                let mut sibling_count = 0;
+                while width > 1 {
+                    if position ^ 1 < width {
+                        sibling_count += 1;
+                    }
+                    width = width.div_ceil(2);
+                    position >>= 1;
+                }
+                assert_eq!(path_shape(index, count).1, sibling_count);
+            }
+        }
+    }
+
+    #[test]
+    fn proof_shape_and_hash_order_cover_full_width_u64_coordinates() {
+        let leaf = [99; 32];
+        let siblings: [[u8; 32]; 65] = std::array::from_fn(|i| [i as u8; 32]);
+        for count in [1 << 32, (1 << 63) - 1, 1 << 63, (1 << 63) + 1, u64::MAX] {
+            for index in [0, 1, count / 2, count - 2, count - 1] {
+                let (mut width, mut position) = (count, index);
+                let mut root = leaf;
+                let mut used = 0;
+                while width > 1 {
+                    if position & 1 == 1 {
+                        root = node(&siblings[used], &root);
+                        used += 1;
+                    } else if position + 1 < width {
+                        root = node(&root, &siblings[used]);
+                        used += 1;
+                    }
+                    width = width.div_ceil(2);
+                    position >>= 1;
+                }
+                assert_eq!(
+                    merkle_root(&leaf, index, count, &siblings[..used]),
+                    Ok(root)
+                );
+                assert_eq!(
+                    merkle_root(&leaf, index, count, &siblings[..used - 1]),
+                    Err(MerkleError::PathTooShort)
+                );
+                assert_eq!(
+                    merkle_root(&leaf, index, count, &siblings[..=used]),
+                    Err(MerkleError::PathTooLong)
+                );
+            }
+        }
     }
 
     #[test]
@@ -342,6 +467,7 @@ mod tests {
             PromoteOddTree::block(&leaves(513)),
             Err(MerkleError::TooManyLeaves)
         );
+        assert_eq!(block_root(&leaves(513)), Err(MerkleError::TooManyLeaves));
         assert_eq!(block_root(&[]), Err(MerkleError::Empty));
         let l = leaves(3);
         assert_eq!(block_root(&l), promote_odd_root(&l));

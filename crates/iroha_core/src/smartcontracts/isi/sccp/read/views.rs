@@ -709,6 +709,7 @@ pub fn history_path_view(
     if store::history_leaves::get(world, &commitment.history_index) != Some(&(height, expected)) {
         return Err(SccpHistoryReadError::Inconsistent);
     }
+    // The cache opens this same leaf against the authenticated root in the same World view.
     let acquired = cache.root_and_path(
         world,
         commitment.history_index,
@@ -716,14 +717,6 @@ pub fn history_path_view(
         cache_budget,
         request_budget,
     )?;
-    iroha_sccp::v1::history::verify_history_inclusion(
-        &expected,
-        commitment.history_index,
-        size,
-        acquired.path(),
-        &acquired.root(),
-    )
-    .map_err(|_| SccpHistoryReadError::Inconsistent)?;
     let history_root = acquired.root();
     // SAFETY: no fallible operation separates the exact graph and its retained charge.
     let (history_path, charge) = unsafe { acquired.into_buffer().into_allocation_parts() };
@@ -1681,5 +1674,19 @@ mod tests {
             history_path_view(world, 7, Some(41), &mut cache, &pool, &pool),
             Err(SccpHistoryReadError::SizeOutOfRange)
         ));
+        // Keep the height and leaf record consistent with each other while the
+        // committed history peaks still authenticate the original block.
+        let mut changed = *store::block_commitments::get(world, &7).unwrap();
+        changed.root[0] ^= 1;
+        let changed_leaf =
+            iroha_sccp::v1::hashes::history_leaf(7, &changed.root, changed.message_count);
+        store::block_commitments::insert(&mut stx, 7, changed).unwrap();
+        store::history_leaves::insert(&mut stx, 6, (7, changed_leaf)).unwrap();
+        for size in [None, Some(33)] {
+            assert!(matches!(
+                history_path_view(&*stx.world, 7, size, &mut cache, &pool, &pool),
+                Err(SccpHistoryReadError::Inconsistent)
+            ));
+        }
     }
 }

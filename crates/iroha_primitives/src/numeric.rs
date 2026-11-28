@@ -1463,6 +1463,18 @@ fn quantity_mantissa_from_canonical_le_bytes(bytes: &[u8]) -> Result<BigInt, jso
 const QUANTITY_SUM_RELATION_LIMBS: usize = 10;
 const _: () = assert!(MAX_MANTISSA_BITS == 512 && MAX_DECIMAL_SCALE == 28);
 
+// The narrow table keeps each multiply a native u64 by u64 operation.
+const LIMB_DECIMAL_DIGITS: u32 = u64::MAX.ilog10();
+const LIMB_DECIMAL_POWERS: [u64; LIMB_DECIMAL_DIGITS as usize + 1] = {
+    let mut powers = [1_u64; LIMB_DECIMAL_DIGITS as usize + 1];
+    let mut index = 1;
+    while index < powers.len() {
+        powers[index] = powers[index - 1] * 10;
+        index += 1;
+    }
+    powers
+};
+
 fn aligned_quantity_sum_limbs(
     quantity: &Quantity,
     common_scale: u32,
@@ -1480,19 +1492,33 @@ fn aligned_quantity_sum_limbs(
     {
         *limbs.get_mut(index)? = digit;
     }
-    for _ in quantity.scale()..common_scale {
+    align_quantity_limbs(limbs, common_scale - quantity.scale()).ok()
+}
+
+/// Scale a binary mantissa by up to 19 decimal places per carry pass.
+/// For factor F <= 10^19, the carry is below F, so a limb times F plus carry
+/// is at most 2^64 * F - 1 and fits exactly in u128.
+#[inline]
+fn align_quantity_limbs(
+    mut limbs: [u64; QUANTITY_SUM_RELATION_LIMBS],
+    mut decimal_places: u32,
+) -> Result<[u64; QUANTITY_SUM_RELATION_LIMBS], NumericOperationError> {
+    while decimal_places != 0 {
+        let chunk = decimal_places.min(LIMB_DECIMAL_DIGITS);
+        let factor = LIMB_DECIMAL_POWERS[chunk as usize];
         let mut carry = 0_u128;
         for limb in &mut limbs {
-            let product = u128::from(*limb) * 10 + carry;
+            let product = u128::from(*limb) * u128::from(factor) + carry;
             *limb = u64::try_from(product & u128::from(u64::MAX))
                 .expect("masked decimal limb fits u64");
             carry = product >> 64;
         }
         if carry != 0 {
-            return None;
+            return Err(NumericOperationError::MantissaOverflow);
         }
+        decimal_places -= chunk;
     }
-    Some(limbs)
+    Ok(limbs)
 }
 
 impl Quantity {

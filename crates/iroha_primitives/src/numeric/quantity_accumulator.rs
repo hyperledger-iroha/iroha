@@ -2,7 +2,7 @@
 
 use super::{
     BigInt, BigIntAdmissionCloneError, Numeric, NumericOperationError, QUANTITY_SUM_RELATION_LIMBS,
-    Quantity, aligned_quantity_sum_limbs,
+    Quantity, align_quantity_limbs, aligned_quantity_sum_limbs,
 };
 use std::alloc::Layout;
 
@@ -84,8 +84,8 @@ impl QuantityAccumulator {
     /// Preserves both operands on underflow or canonical-domain overflow.
     pub fn try_sub_accumulator(&mut self, other: &Self) -> Result<(), NumericOperationError> {
         let scale = self.scale.max(other.scale);
-        let mut difference = Self::align_limbs(self.limbs, self.scale, scale)?;
-        let rhs = Self::align_limbs(other.limbs, other.scale, scale)?;
+        let mut difference = align_quantity_limbs(self.limbs, scale - self.scale)?;
+        let rhs = align_quantity_limbs(other.limbs, scale - other.scale)?;
         let mut borrow = false;
         for (limb, rhs) in difference.iter_mut().zip(rhs) {
             let (value, first) = limb.overflowing_sub(rhs);
@@ -137,7 +137,7 @@ impl QuantityAccumulator {
     /// Refuses an unrepresentable canonical sum and preserves both operands.
     pub fn try_add_accumulator(&mut self, other: &Self) -> Result<(), NumericOperationError> {
         let scale = self.scale.max(other.scale);
-        let rhs = Self::align_limbs(other.limbs, other.scale, scale)?;
+        let rhs = align_quantity_limbs(other.limbs, scale - other.scale)?;
         self.add_aligned(rhs, scale)
     }
 
@@ -147,9 +147,9 @@ impl QuantityAccumulator {
         let scale = self.scale.max(other.scale);
         // A 511-bit canonical mantissa aligned through at most 28 decimal places
         // fits the same ten stack limbs used by the canonical sum relation.
-        let left = Self::align_limbs(self.limbs, self.scale, scale)
+        let left = align_quantity_limbs(self.limbs, scale - self.scale)
             .expect("canonical decimal alignment fits stack limbs");
-        let right = Self::align_limbs(other.limbs, other.scale, scale)
+        let right = align_quantity_limbs(other.limbs, scale - other.scale)
             .expect("canonical decimal alignment fits stack limbs");
         left.iter().rev().cmp(right.iter().rev())
     }
@@ -188,31 +188,12 @@ impl QuantityAccumulator {
         Ok(())
     }
 
-    fn align_limbs(
-        mut limbs: [u64; QUANTITY_SUM_RELATION_LIMBS],
-        from: u32,
-        to: u32,
-    ) -> Result<[u64; QUANTITY_SUM_RELATION_LIMBS], NumericOperationError> {
-        for _ in from..to {
-            let mut carry = 0_u128;
-            for limb in &mut limbs {
-                let product = u128::from(*limb) * 10 + carry;
-                *limb = u64::try_from(product & u128::from(u64::MAX)).expect("masked decimal limb");
-                carry = product >> 64;
-            }
-            if carry != 0 {
-                return Err(NumericOperationError::MantissaOverflow);
-            }
-        }
-        Ok(limbs)
-    }
-
     fn add_aligned(
         &mut self,
         rhs: [u64; QUANTITY_SUM_RELATION_LIMBS],
         scale: u32,
     ) -> Result<(), NumericOperationError> {
-        let mut sum = Self::align_limbs(self.limbs, self.scale, scale)?;
+        let mut sum = align_quantity_limbs(self.limbs, scale - self.scale)?;
         let mut carry = 0_u128;
         for (limb, rhs) in sum.iter_mut().zip(rhs) {
             let value = u128::from(*limb) + u128::from(rhs) + carry;

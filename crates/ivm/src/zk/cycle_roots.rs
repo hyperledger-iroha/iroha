@@ -4,7 +4,6 @@
 //! delta traces and host scratch have independent allocation boundaries.
 
 use super::StepEntry;
-use crate::error::VmDeferral;
 use crate::{
     VMError,
     cache_memory::{OwnedVec, OwnedVecGrowthError},
@@ -120,10 +119,10 @@ impl StepLog {
             .max(needed)
             .max(4);
         let plan = ExecutionMemoryPlan::array::<StepEntry>(capacity)
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+            .map_err(VMError::AllocationDeferred)?;
         let mut replacement = if let Some(original) = &self.original {
             let mut lease = ExecutionMemoryLease::reserve(original, plan)
-                .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+                .map_err(VMError::AllocationDeferred)?;
             #[cfg(test)]
             if REFUSE_NEXT_ALLOCATION.replace(false) {
                 return Err(unavailable());
@@ -168,7 +167,7 @@ impl StepLog {
     pub fn allocated_bytes(&self) -> Result<usize, VMError> {
         ExecutionMemoryPlan::array::<StepEntry>(self.rows.capacity())
             .map(|plan| plan.requested_bytes())
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))
+            .map_err(VMError::AllocationDeferred)
     }
 
     /// Erase initialized rows while preserving their original admitted backing.
@@ -196,14 +195,10 @@ impl StepLog {
 }
 
 fn overflow() -> VMError {
-    VMError::Deferred(VmDeferral::AllocationDeferred(
-        AllocationRefusal::DemandOverflow,
-    ))
+    VMError::AllocationDeferred(AllocationRefusal::DemandOverflow)
 }
 fn unavailable() -> VMError {
-    VMError::Deferred(VmDeferral::ExecutionDeferred(
-        ExecutionDeferral::AllocationUnavailable,
-    ))
+    VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable)
 }
 fn local_error(error: OwnedVecGrowthError) -> VMError {
     match error {
@@ -214,7 +209,7 @@ fn local_error(error: OwnedVecGrowthError) -> VMError {
 fn prepaid_error(error: PrepaidBufferError) -> VMError {
     match error {
         PrepaidBufferError::Allocation(ChargedBufferError::Admission(refusal)) => {
-            VMError::Deferred(VmDeferral::AllocationDeferred(refusal))
+            VMError::AllocationDeferred(refusal)
         }
         PrepaidBufferError::Allocation(ChargedBufferError::Allocator { .. })
         | PrepaidBufferError::Reservation(_) => unavailable(),

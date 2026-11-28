@@ -26,8 +26,10 @@ const INLINE: u8 = 0;
 const SHARED: u8 = 1;
 const INLINE_HEADER_LEN: usize = 1 + 4;
 const SHARED_HEADER_LEN: usize = 1 + 4 + 32;
-/// One filesystem block. A complete anchor piece never changes while its chunk keeps growing.
+/// Allocation unit used to estimate stored file sizes. Full anchor pieces use the same size.
 const ANCHOR_PIECE_LEN: usize = 4096;
+/// Stable prefixes of a growing final piece, each reused for about 15 successive 67-byte anchors.
+const ANCHOR_TAIL_QUANTUM: usize = 1024;
 /// Lane records smaller than one filesystem block stay inline.
 const LANES_SHARED_MIN: usize = 4096;
 /// The SCCP delta names each component by a little-endian `u64` length and the World field name.
@@ -43,7 +45,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    /// Locate the lane records and the complete open-anchor pieces of a canonical projection.
+    /// Locate the lane records and the shareable open-anchor prefix of a canonical projection.
     /// Anything unexpected leaves that region inline.
     pub(super) fn of(canonical: &[u8], height: u64, carrier: &[u8; 32]) -> Self {
         let Some((fields, flags)) = projection_fields(canonical, height, carrier) else {
@@ -56,7 +58,32 @@ impl Layout {
             .filter(|(start, end)| end - start >= LANES_SHARED_MIN);
         let anchors = anchor_pieces(canonical, fields[5])
             .filter(|&(start, _)| lanes.is_none_or(|(_, end)| end <= start));
-        Self { lanes, anchors }
+        let layout = Self { lanes, anchors };
+        let Some((start, end)) = anchors else {
+            return layout;
+        };
+        let full_end = end - (end - start) % ANCHOR_PIECE_LEN;
+        if full_end == end {
+            return layout;
+        }
+        let full_pieces = Self {
+            lanes,
+            anchors: (start < full_end).then_some((start, full_end)),
+        };
+        // A short shared piece costs a file of its own. Only publish it when even the
+        // first referencing record recovers a whole block, including its reference bytes.
+        // Subsequent records can then save a block apiece by reusing that same file.
+        let previous_len = if full_pieces.is_inline() {
+            canonical.len()
+        } else {
+            full_pieces.stored_geometry(canonical.len()).1
+        };
+        let (_, candidate_len) = layout.stored_geometry(canonical.len());
+        if candidate_len.div_ceil(ANCHOR_PIECE_LEN) < previous_len.div_ceil(ANCHOR_PIECE_LEN) {
+            layout
+        } else {
+            full_pieces
+        }
     }
 
     /// Whether the record has nothing to share and is stored in canonical form.
@@ -70,6 +97,31 @@ impl Layout {
             len,
             cursor: 0,
         }
+    }
+
+    /// Piece count and file length, without visiting each complete anchor piece.
+    fn stored_geometry(self, len: usize) -> (usize, usize) {
+        let mut cursor = 0;
+        let mut inline_runs = 0;
+        let mut references = 0;
+        let mut inline_bytes = len;
+        for (range, max_piece) in [(self.lanes, usize::MAX), (self.anchors, ANCHOR_PIECE_LEN)] {
+            if let Some((start, end)) = range {
+                inline_runs += usize::from(start > cursor);
+                let shared = end - start;
+                references += shared.div_ceil(max_piece);
+                inline_bytes -= shared;
+                cursor = end;
+            }
+        }
+        inline_runs += usize::from(cursor < len);
+        (
+            inline_runs + references,
+            HEADER_LEN
+                + inline_bytes
+                + inline_runs * INLINE_HEADER_LEN
+                + references * SHARED_HEADER_LEN,
+        )
     }
 }
 
@@ -133,8 +185,7 @@ fn leading_fields(
     Some(span)
 }
 
-/// Complete fixed-size pieces of the open anchor chunk inside the SCCP delta field.
-/// The chunk only grows at its end, so these pieces repeat unchanged in later records.
+/// Shareable prefix of the growing open anchor chunk, rounded down to a whole KiB.
 fn anchor_pieces(canonical: &[u8], (start, end): (usize, usize)) -> Option<(usize, usize)> {
     let name = canonical[start..end]
         .windows(ANCHOR_COMPONENT.len())
@@ -147,8 +198,9 @@ fn anchor_pieces(canonical: &[u8], (start, end): (usize, usize)) -> Option<(usiz
         .filter(|&value_end| value_end <= end)?;
     // The value starts with its anchor count; the anchors after it never move.
     let anchors = length_at + 8 + 8;
-    let pieces = value_end.checked_sub(anchors)? / ANCHOR_PIECE_LEN;
-    (pieces > 0).then(|| (anchors, anchors + pieces * ANCHOR_PIECE_LEN))
+    let length = value_end.checked_sub(anchors)?;
+    let shared = length - length % ANCHOR_TAIL_QUANTUM;
+    (shared > 0).then(|| (anchors, anchors + shared))
 }
 
 /// One canonical range, stored inline or as a shared piece.
@@ -210,11 +262,6 @@ pub(super) fn shared_pieces(canonical: &[u8], layout: Layout) -> impl Iterator<I
         .map(|piece| &canonical[piece.start..piece.end])
 }
 
-/// Content-addressed name of a shared piece.
-pub(super) fn piece_name(bytes: &[u8], staged: bool) -> RecordName {
-    RecordName::shared(&Hash::new(bytes).into(), staged)
-}
-
 /// Stored bytes of one packed record, written and compared without assembling a copy.
 pub(super) struct Stored<'a> {
     canonical: &'a [u8],
@@ -228,22 +275,12 @@ impl<'a> Stored<'a> {
 
     /// Length of the stored record, excluding its shared pieces.
     pub(super) fn len(&self) -> usize {
-        self.layout
-            .pieces(self.canonical.len())
-            .map(|piece| {
-                if piece.shared {
-                    SHARED_HEADER_LEN
-                } else {
-                    INLINE_HEADER_LEN + piece.end - piece.start
-                }
-            })
-            .sum::<usize>()
-            + HEADER_LEN
+        self.layout.stored_geometry(self.canonical.len()).1
     }
 
     /// Visit the stored bytes in order.
     fn chunks(&self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-        let pieces = self.layout.pieces(self.canonical.len()).count();
+        let (pieces, _) = self.layout.stored_geometry(self.canonical.len());
         let mut header = [0; HEADER_LEN];
         header[..4].copy_from_slice(&MAGIC);
         header[4..12].copy_from_slice(&(self.canonical.len() as u64).to_le_bytes());
@@ -335,8 +372,8 @@ pub(super) fn verify_original(
         && file.metadata()?.len() >= HEADER_LEN as u64
         && file.read_exact(&mut magic).is_ok()
         && magic == MAGIC;
-    file.rewind()?;
     if !packed {
+        file.rewind()?;
         return verify_bytes(file, original);
     }
     let stored = file.metadata()?.len();
@@ -352,7 +389,8 @@ pub(super) fn verify_original(
         offset = piece.end(offset + used);
         let end = position + piece.length;
         let expected = original.get(position..end).ok_or_else(differs)?;
-        let mut source = piece.open(directory, &file)?;
+        let mut shared = piece.open_shared(directory)?;
+        let source = shared.as_mut().unwrap_or(&mut file);
         for expected in expected.chunks(STEP) {
             source
                 .read_exact(&mut scratch[..expected.len()])
@@ -383,7 +421,8 @@ pub(super) fn rebuild(directory: &File, record: &mut File) -> io::Result<Vec<u8>
         if start + piece.length > header.length {
             return Err(differs());
         }
-        let mut source = piece.open(directory, record)?;
+        let mut shared = piece.open_shared(directory)?;
+        let source = shared.as_mut().unwrap_or(record);
         out.resize(start + piece.length, 0);
         source.read_exact(&mut out[start..])?;
     }
@@ -433,19 +472,17 @@ impl PieceHeader {
             .map_or(after_header, |start| start + self.length as u64)
     }
 
-    /// Open the piece's bytes for one blocking pass: the record descriptor at its inline run,
-    /// or the shared piece once its length matches.
-    fn open(&self, directory: &File, record: &File) -> io::Result<File> {
-        if let Some(start) = self.inline {
-            let mut source = record.try_clone()?;
-            source.seek(io::SeekFrom::Start(start))?;
-            return Ok(source);
+    /// Open a shared piece once its length matches. For an inline run, `read_piece`
+    /// has already positioned the record at the first byte.
+    fn open_shared(&self, directory: &File) -> io::Result<Option<File>> {
+        if self.inline.is_some() {
+            return Ok(None);
         }
         let shared = open_named_record(directory, &RecordName::shared(&self.hash, false))?;
         if shared.metadata()?.len() != self.length as u64 {
             return Err(differs());
         }
-        Ok(shared)
+        Ok(Some(shared))
     }
 }
 

@@ -563,6 +563,22 @@ mod tests {
     }
 
     #[test]
+    fn appended_outer_frame_preserves_embedded_frame_offsets() {
+        let value = Framed(Framed(vec![0x1234_u64; 257]));
+        for flags in layouts() {
+            let _layout = DecodeFlagsGuard::enter(flags);
+            let mut standalone = Vec::new();
+            crate::core::write_frame_to_writer(&value, &mut standalone).unwrap();
+            for prefix_len in [1, 7, 31] {
+                let mut prefixed = vec![0xea; prefix_len];
+                crate::core::append_frame(&value, &mut prefixed).unwrap();
+                assert!(prefixed[..prefix_len].iter().all(|byte| *byte == 0xea));
+                assert_eq!(&prefixed[prefix_len..], standalone);
+            }
+        }
+    }
+
+    #[test]
     fn frame_prefix_flags_belong_to_the_outer_encoding_context() {
         let _flags = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
         let expected_frame = to_bytes(&7_u8).unwrap();

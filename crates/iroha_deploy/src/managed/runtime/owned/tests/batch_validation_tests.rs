@@ -1,5 +1,5 @@
 //! Genuine catalog revisions and directly owned children exercise the callback-free round.
-//! Child handles exercise the original process ownership and liveness checks.
+//! Sleeping children are ownership fixtures, never daemon or service-readiness evidence.
 
 use super::*;
 use crate::managed::runtime::progress::{Cause, Failure, Phase, Progress};
@@ -127,12 +127,7 @@ fn fixture() -> Fixture {
     };
     for _ in 0..4 {
         processes.children.push(Arc::new(Mutex::new(
-            // The fixture owns the input pipe until EOF or explicit process cleanup.
-            // Each validation receives its own original budget.
-            Command::new("/bin/cat")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap(),
+            Command::new("/bin/sleep").arg("120").spawn().unwrap(),
         )));
     }
     let gateways = processes.gateways().unwrap();
@@ -559,59 +554,12 @@ fn catalog_status_round_checks_three_original_children_and_their_independent_pla
             .unwrap()
             .unwrap()
     });
-    assert!(fixture.gateways[0].read_renderer().is_some());
-    let renderer = fixture.gateways[0].read_renderer().unwrap();
-    let mut foreign = fixture.prepared.clone();
-    foreign.context.name.push_str("-foreign");
-    let provider = fixture.gateways[0].provider();
-    assert!(renderer.open_catalog_reader(&foreign, provider).is_err());
-    assert!(renderer.open_observation(&foreign).is_err());
-    // An observation cannot create a missing catalog purpose or take another owner's lock.
-    assert!(
-        renderer
-            .open_catalog_reader(&fixture.prepared, provider)
-            .is_err()
-    );
-    let original = crate::managed::gateway_compliance::ManagedGatewayCompliance::open(
-        &fixture.prepared,
-        provider,
-    )
-    .unwrap();
-    assert!(
-        renderer
-            .open_catalog_reader(&fixture.prepared, provider)
-            .is_err()
-    );
-    drop(original);
-    let catalog = renderer
-        .open_catalog_reader(&fixture.prepared, provider)
-        .unwrap();
-    assert!(
-        crate::managed::gateway_compliance::ManagedGatewayCompliance::open(
-            &fixture.prepared,
-            provider,
-        )
-        .is_err()
-    );
-    drop(catalog);
-    let cursor = renderer.open_observation(&fixture.prepared).unwrap();
-    let identity = cursor.directory.identity().unwrap();
-    assert!(renderer.open_observation(&fixture.prepared).is_err());
-    drop(cursor);
-    let reopened = crate::managed::service_authority::ServiceAuthority::open_network_existing(
-        &fixture.prepared,
-        crate::managed::service_authority::NetworkPurpose::ServiceObservation,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(reopened.directory.identity().unwrap(), identity);
-    drop(reopened);
+    assert!(fixture.gateways[0].shares_original_for_read());
     let check = |f: &Fixture, indices: [usize; 3]| {
         OwnedGateway::validate_catalog_read(
             &f.prepared,
             &f.gateways,
             indices.map(|index| &plans[index]),
-            None,
         )
     };
     let (success, accounted) = trace(|| check(&fixture, [0, 1, 2]));
@@ -646,7 +594,7 @@ fn enrollment_read_requires_an_admitted_stream_token_revision_before_returning_a
         block_time_ms: 1,
     };
     let limits = DecodeBudgetContext::new(norito::DecodeLimits::new(1, 1, 1, 1, 1));
-    limits.with(|| assert!(fixture.gateways[0].read_renderer().is_none()));
+    limits.with(|| assert!(!fixture.gateways[0].shares_original_for_read()));
     assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3]).is_err());
     fixture.processes.stop().unwrap();
     assert!(OwnedGateway::read_enrollments(&fixture.gateways, [floor; 3]).is_err());

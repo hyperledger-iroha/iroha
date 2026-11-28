@@ -6,9 +6,7 @@ use crate::localnet::service_authorities::{
 };
 use crate::managed::{
     gateway_compliance::LiveGatewayProcess,
-    generated_service_runtime::{
-        CatalogLaunchReads, GeneratedServiceRuntime, GeneratedServiceRuntimeRevision,
-    },
+    generated_service_runtime::{GeneratedServiceRuntime, GeneratedServiceRuntimeRevision},
     native_operation::{ManagedTransactionFinality, invalid},
     stream_token_custody::RetainedCustodyEnrollment,
 };
@@ -38,15 +36,10 @@ impl GeneratedLaunch {
     }
 
     fn validate(&self) -> Result<()> {
-        self.validate_with(None)
-    }
-
-    fn validate_with(&self, imports: Option<&mut CatalogLaunchReads<'_>>) -> Result<()> {
         #[cfg(all(test, unix))]
         tests::batch_validation_tests::revision();
         self.require_active()?;
-        self.owner
-            .validate_catalog_launch(&self.original, &self.revision, imports)?;
+        self.owner.validate_for(&self.original, &self.revision)?;
         self.require_active()
     }
 
@@ -57,13 +50,8 @@ impl GeneratedLaunch {
         Ok(())
     }
 
-    fn command(
-        &self,
-        daemon: &std::path::Path,
-        index: usize,
-        reads: Option<&mut CatalogLaunchReads<'_>>,
-    ) -> Result<Command> {
-        self.validate_with(reads)?;
+    fn command(&self, daemon: &std::path::Path, index: usize) -> Result<Command> {
+        self.validate()?;
         let peer = self.revision.peer(index)?;
         let mut command = Command::new(daemon);
         command
@@ -244,7 +232,7 @@ impl PeerProcesses {
         if !self.children.is_empty() || self.launch.is_some() {
             return Err(invalid("the owned generation must stop before restarting"));
         }
-        let mut reads = if let Some(launch) = &launch {
+        if let Some(launch) = &launch {
             if launch.original != retained.prepared
                 || !matches!(retained.root_kind, RootKind::Global)
             {
@@ -252,25 +240,19 @@ impl PeerProcesses {
                     "generated launch differs from its original global generation",
                 ));
             }
-            // Keep only immutable checkpoint imports through this start. Each command still
-            // reopens its custody and configuration after opening its peer log.
-            let mut reads = launch.owner.catalog_launch_reads();
-            launch.validate_with(Some(&mut reads))?;
-            Some(reads)
-        } else {
-            None
-        };
+            launch.validate()?;
+        }
         if daemon.path() != retained.daemon.path.as_path() {
             return Err(invalid("daemon differs from the retained runtime path"));
         }
         if daemon.pin()?.blake3 != retained.daemon.blake3 {
             return Err(invalid("daemon differs from the retained runtime contents"));
         }
-        self.launch.clone_from(&launch);
+        self.launch = launch;
         for (index, peer) in retained.prepared.peers.iter().enumerate() {
             let log = directory.open_append(&peer.log_name)?;
             let mut command = match &self.launch {
-                Some(launch) => launch.command(&retained.daemon.path, index, reads.as_mut())?,
+                Some(launch) => launch.command(&retained.daemon.path, index)?,
                 None => daemon_command(
                     &retained.daemon.path,
                     &peer.config_path,
@@ -328,7 +310,7 @@ impl PeerProcesses {
             )?;
         }
         if let Some(launch) = &self.launch {
-            launch.validate_with(reads.as_mut())?;
+            launch.validate()?;
         }
         Ok(())
     }
@@ -602,7 +584,6 @@ impl OwnedGateway {
     }
     /// This gateway's exact original plan, with fresh source checks and no serving authority.
     /// Active decode limits retain the renderer's standalone full-capture recipe.
-    #[cfg(all(test, unix))]
     pub(super) fn original_provider_plan(
         &self,
         prepared: &PreparedLocalnet,
@@ -630,50 +611,15 @@ impl OwnedGateway {
             .original_gateway_compliance_plan(prepared, self.provider)
     }
 
-    pub(super) fn open_catalog_writer(
-        &self,
-        prepared: &PreparedLocalnet,
-    ) -> Result<crate::managed::gateway_compliance::ManagedGatewayCompliance> {
-        self.launch
-            .owner
-            .open_catalog_writer(prepared, self.provider)
-    }
-
-    pub(super) fn open_provider_advert(
-        &self,
-        prepared: &PreparedLocalnet,
-    ) -> Result<crate::managed::ManagedProviderAdvertisement> {
-        self.launch
-            .owner
-            .open_provider_advert(prepared, self.provider)
-    }
-
-    pub(super) fn open_custody(
-        &self,
-        prepared: &PreparedLocalnet,
-    ) -> Result<crate::managed::ManagedStreamTokenCustody> {
-        self.launch.owner.open_custody(prepared, self.provider)
-    }
-
-    pub(super) fn publication_floor(
-        &self,
-        required: &[ManagedTransactionFinality],
-    ) -> Result<ManagedTransactionFinality> {
+    pub(super) fn required_transactions(&self) -> Result<&[ManagedTransactionFinality]> {
         self.require_running()?;
         self.launch.validate()?;
-        if self.launch.revision.required_transactions() != required {
-            return Err(invalid(
-                "restarted launch changed exact required transactions",
-            ));
-        }
-        // Retain the physical validation recipe in an inherited decode scope.
-        if norito::core::decode_limits_active() {
-            self.require_running()?;
-            self.launch.validate()?;
-        }
-        let floor = self.launch.revision.observation_floor()?;
+        Ok(self.launch.revision.required_transactions())
+    }
+    pub(super) fn observation_floor(&self) -> Result<ManagedTransactionFinality> {
         self.require_running()?;
-        Ok(floor)
+        self.launch.validate()?;
+        self.launch.revision.observation_floor()
     }
     /// Borrow only the enrollment retained by this actual launch's opaque renderer revision.
     /// The requested transaction must be exactly the one that the worker confirmed on all peers.
@@ -760,37 +706,17 @@ impl OwnedGateway {
         Ok(())
     }
 }
-impl OwnedGateway {
-    /// Provider-specific admission always brackets the selected launch check.
-    pub(in crate::managed::runtime) fn validate_with_launch(
-        &self,
-        prepared: &PreparedLocalnet,
-        plan: &RetainedGatewayCompliancePlan,
-        check: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        self.require_running()?;
-        self.require_original(prepared)?;
-        check()?;
-        self.validate_binding(prepared, plan)?;
-        self.require_running()
-    }
-
-    pub(in crate::managed::runtime) fn validate_launch(&self) -> Result<()> {
-        self.launch.validate()
-    }
-
-    pub(in crate::managed::runtime) fn same_launch(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.launch, &other.launch)
-    }
-}
-
 impl LiveGatewayProcess for OwnedGateway {
     fn validate(
         &mut self,
         prepared: &PreparedLocalnet,
         plan: &RetainedGatewayCompliancePlan,
     ) -> Result<()> {
-        self.validate_with_launch(prepared, plan, || self.validate_launch())
+        self.require_running()?;
+        self.require_original(prepared)?;
+        self.launch.validate()?;
+        self.validate_binding(prepared, plan)?;
+        self.require_running()
     }
 }
 

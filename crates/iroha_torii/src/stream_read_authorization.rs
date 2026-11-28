@@ -137,13 +137,35 @@ impl ToriiStreamReadAuthorization {
     ) -> EventHistoryResult<Option<EventBox>> {
         self.refresh_if_stale();
         let budget = self.context.app.state.ivm_execution_budget();
-        filter_event_for_visibility(
-            kura,
-            &budget,
-            &self.decision.visibility,
-            &mut self.transactions,
-            event,
-        )
+        let visibility = &self.decision.visibility;
+        let transactions = &mut self.transactions;
+        match event {
+            EventBox::PipelineBatch(events) => {
+                let mut visible = Vec::new();
+                for event in events {
+                    let scope = pipeline_event_scope(kura, &event, &budget, transactions)?;
+                    if scope.allows(visibility) {
+                        visible.push(event);
+                    }
+                }
+                Ok((!visible.is_empty()).then_some(EventBox::PipelineBatch(visible)))
+            }
+            EventBox::Pipeline(event) => {
+                let scope = pipeline_event_scope(kura, &event, &budget, transactions)?;
+                Ok(scope
+                    .allows(visibility)
+                    .then_some(EventBox::Pipeline(event)))
+            }
+            // Data, trigger, and clock events do not yet carry committed route
+            // provenance. The explicit scope fails them closed to a global
+            // reader instead of guessing scope from payload data.
+            other @ (EventBox::Data(_)
+            | EventBox::Time(_)
+            | EventBox::ExecuteTrigger(_)
+            | EventBox::TriggerCompleted(_)) => Ok(ScopedEventScope::GlobalReaderOnly
+                .allows(visibility)
+                .then_some(other)),
+        }
     }
 
     fn refresh_if_stale(&mut self) {
@@ -154,47 +176,6 @@ impl ToriiStreamReadAuthorization {
         {
             self.revalidate();
         }
-    }
-}
-
-/// Restrict one event to `visibility`, resolving transaction scopes from
-/// `kura` through the stream's block cache `transactions`.
-///
-/// # Errors
-/// See [`EventStreamScope::filter_event`].
-pub(crate) fn filter_event_for_visibility(
-    kura: &Kura,
-    budget: &AllocationBudget,
-    visibility: &DataspaceReadVisibility,
-    transactions: &mut Option<BlockTransactionScopes>,
-    event: EventBox,
-) -> EventHistoryResult<Option<EventBox>> {
-    match event {
-        EventBox::PipelineBatch(events) => {
-            let mut visible = Vec::new();
-            for event in events {
-                let scope = pipeline_event_scope(kura, &event, budget, transactions)?;
-                if scope.allows(visibility) {
-                    visible.push(event);
-                }
-            }
-            Ok((!visible.is_empty()).then_some(EventBox::PipelineBatch(visible)))
-        }
-        EventBox::Pipeline(event) => {
-            let scope = pipeline_event_scope(kura, &event, budget, transactions)?;
-            Ok(scope
-                .allows(visibility)
-                .then_some(EventBox::Pipeline(event)))
-        }
-        // Data, trigger, and clock events do not yet carry committed route
-        // provenance. The explicit scope fails them closed to a global
-        // reader instead of guessing scope from payload data.
-        other @ (EventBox::Data(_)
-        | EventBox::Time(_)
-        | EventBox::ExecuteTrigger(_)
-        | EventBox::TriggerCompleted(_)) => Ok(ScopedEventScope::GlobalReaderOnly
-            .allows(visibility)
-            .then_some(other)),
     }
 }
 
@@ -332,7 +313,7 @@ pub enum ScopedEventScope {
 }
 
 impl ScopedEventScope {
-    pub(crate) fn allows(&self, visibility: &DataspaceReadVisibility) -> bool {
+    fn allows(&self, visibility: &DataspaceReadVisibility) -> bool {
         match self {
             Self::Public => true,
             Self::Dataspaces(dataspaces) => dataspaces
@@ -409,7 +390,7 @@ pub struct BlockTransactionScopes {
 }
 
 impl BlockTransactionScopes {
-    pub(crate) fn from_block(height: NonZeroUsize, block: &SignedBlock) -> Self {
+    fn from_block(height: NonZeroUsize, block: &SignedBlock) -> Self {
         let count = block.external_entrypoint_count();
         let mut transactions = Vec::with_capacity(count);
         for index in 0..count {
@@ -435,7 +416,7 @@ impl BlockTransactionScopes {
     /// The scope of a transaction event: the union of the routes of every
     /// entrypoint carrying its hash. Absent, unscoped or malformed provenance
     /// is visible only to a global reader.
-    pub(crate) fn scope(&self, hash: &HashOf<SignedTransaction>) -> ScopedEventScope {
+    fn scope(&self, hash: &HashOf<SignedTransaction>) -> ScopedEventScope {
         let Some(transactions) = &self.transactions else {
             return ScopedEventScope::GlobalReaderOnly;
         };

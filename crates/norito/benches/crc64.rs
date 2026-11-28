@@ -59,9 +59,47 @@ fn bench_crc64(c: &mut Criterion) {
         });
     }
 }
+/// Checksum the payload slices in the checked-in transaction archive fixtures.
+fn bench_transaction_payloads(c: &mut Criterion) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/norito_rpc");
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "norito"))
+        .collect();
+    paths.sort();
+    let frames: Vec<_> = paths
+        .into_iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let payloads: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            let header = norito::core::Header::read(frame.as_slice()).unwrap();
+            assert_eq!(header.compression, norito::core::Compression::None);
+            let length = usize::try_from(header.length).unwrap();
+            let payload = &frame[frame.len() - length..];
+            assert_eq!(norito::hardware_crc64(payload), header.checksum);
+            payload
+        })
+        .collect();
+    assert!(!payloads.is_empty());
+    let mut group = c.benchmark_group("crc64_rpc");
+    group.throughput(criterion::Throughput::Elements(payloads.len() as u64));
+    group.bench_function("transaction_payloads", |b| {
+        b.iter(|| {
+            for payload in &payloads {
+                std::hint::black_box(norito::hardware_crc64(std::hint::black_box(payload)));
+            }
+        })
+    });
+    group.finish();
+}
+
 /// Entry point for the benchmark binary.
 fn main() {
     let mut c = Criterion::default().configure_from_args();
     bench_crc64(&mut c);
+    bench_transaction_payloads(&mut c);
     c.final_summary();
 }

@@ -67,135 +67,14 @@ impl Zeroize for Signature {
     }
 }
 const PUBLIC_KEY_FULL_CACHE_LIMIT: usize = 128;
-const ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE: usize = 16_384;
 struct PublicKeyFullCacheEntry {
     algorithm: u8,
     payload: Vec<u8>,
     full: PublicKeyFull,
 }
-#[derive(Clone, Copy)]
-struct Ed25519PublicKeyFullFastEntry {
-    payload: [u8; 32],
-    full: ed25519::PublicKey,
-}
-struct PublicKeyFullFastCache {
-    ed25519: Box<[Option<Ed25519PublicKeyFullFastEntry>]>,
-    #[cfg(test)]
-    ed25519_hits: usize,
-    #[cfg(test)]
-    ed25519_misses: usize,
-    #[cfg(test)]
-    ed25519_inserts: usize,
-}
-impl PublicKeyFullFastCache {
-    fn new() -> Self {
-        Self {
-            ed25519: vec![None; ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE].into_boxed_slice(),
-            #[cfg(test)]
-            ed25519_hits: 0,
-            #[cfg(test)]
-            ed25519_misses: 0,
-            #[cfg(test)]
-            ed25519_inserts: 0,
-        }
-    }
-    fn get_ed25519(&mut self, payload: &[u8]) -> Option<ed25519::PublicKey> {
-        let payload: [u8; 32] = payload.try_into().ok()?;
-        let slot = ed25519_public_key_full_fast_index(&payload);
-        if let Some(entry) = self.ed25519[slot]
-            && entry.payload == payload
-        {
-            #[cfg(test)]
-            {
-                self.ed25519_hits = self.ed25519_hits.saturating_add(1);
-            }
-            return Some(entry.full);
-        }
-        #[cfg(test)]
-        {
-            self.ed25519_misses = self.ed25519_misses.saturating_add(1);
-        }
-        None
-    }
-    fn insert_ed25519(&mut self, payload: [u8; 32], full: ed25519::PublicKey) {
-        let slot = ed25519_public_key_full_fast_index(&payload);
-        self.ed25519[slot] = Some(Ed25519PublicKeyFullFastEntry { payload, full });
-        #[cfg(test)]
-        {
-            self.ed25519_inserts = self.ed25519_inserts.saturating_add(1);
-        }
-    }
-    #[cfg(test)]
-    fn reset(&mut self) {
-        self.ed25519.fill(None);
-        self.ed25519_hits = 0;
-        self.ed25519_misses = 0;
-        self.ed25519_inserts = 0;
-    }
-    #[cfg(test)]
-    fn stats(&self) -> PublicKeyFullFastCacheStats {
-        PublicKeyFullFastCacheStats {
-            hits: self.ed25519_hits,
-            misses: self.ed25519_misses,
-            inserts: self.ed25519_inserts,
-        }
-    }
-}
-#[cfg(test)]
-#[derive(Debug, Default, PartialEq, Eq)]
-struct PublicKeyFullFastCacheStats {
-    hits: usize,
-    misses: usize,
-    inserts: usize,
-}
 thread_local! {
-    static PUBLIC_KEY_FULL_FAST_CACHE: RefCell<PublicKeyFullFastCache> =
-        RefCell::new(PublicKeyFullFastCache::new());
     static PUBLIC_KEY_FULL_CACHE: RefCell<Vec<PublicKeyFullCacheEntry>> =
         const { RefCell::new(Vec::new()) };
-}
-#[inline]
-fn ed25519_public_key_full_fast_index(payload: &[u8; 32]) -> usize {
-    ed25519_public_key_full_fast_index_for_size(payload, ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE)
-}
-#[inline]
-fn ed25519_public_key_full_fast_index_for_size(payload: &[u8; 32], cache_size: usize) -> usize {
-    let Some(a) = le_u64_chunk(payload, 0) else {
-        return 0;
-    };
-    let Some(b) = le_u64_chunk(payload, 8) else {
-        return 0;
-    };
-    let Some(c) = le_u64_chunk(payload, 16) else {
-        return 0;
-    };
-    let Some(d) = le_u64_chunk(payload, 24) else {
-        return 0;
-    };
-    let Some(mask) = cache_size
-        .checked_sub(1)
-        .and_then(|mask| u64::try_from(mask).ok())
-    else {
-        return 0;
-    };
-    let mixed = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47);
-    usize::try_from(mixed & mask).unwrap_or(0)
-}
-#[inline]
-fn le_u64_chunk(payload: &[u8; 32], start: usize) -> Option<u64> {
-    let end = start.checked_add(8)?;
-    let chunk = payload.get(start..end)?;
-    let mut bytes = [0_u8; 8];
-    bytes.copy_from_slice(chunk);
-    Some(u64::from_le_bytes(bytes))
-}
-#[cfg(test)]
-fn reset_public_key_full_fast_cache_for_tests() {
-    PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| cache.borrow_mut().reset());
-}
-#[cfg(test)]
-fn public_key_full_fast_cache_stats_for_tests() -> PublicKeyFullFastCacheStats {
-    PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| cache.borrow().stats())
 }
 #[cfg(all(test, feature = "bls"))]
 thread_local! {
@@ -232,18 +111,10 @@ fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMateria
         BLS_FULL_KEY_CACHE_ACCESSES.with(|count| count.set(count.get() + 1));
     }
     if algorithm == Algorithm::Ed25519 {
-        if let Some(full) =
-            PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| cache.borrow_mut().get_ed25519(payload))
-        {
-            return Ok(PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(full)));
-        }
-        let payload_bytes: [u8; 32] = payload
+        let payload_bytes: &[u8; 32] = payload
             .try_into()
             .map_err(|_| ParseError::Invalid("invalid Ed25519 public key length".to_owned()))?;
-        let full = ed25519::Ed25519Sha512::parse_public_key(&payload_bytes)?;
-        PUBLIC_KEY_FULL_FAST_CACHE.with(|cache| {
-            cache.borrow_mut().insert_ed25519(payload_bytes, full);
-        });
+        let full = crate::Ed25519ParsedPublicKey::parse_cached(payload_bytes)?;
         return Ok(PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(full)));
     }
     let algorithm_tag = algorithm as u8;
@@ -490,9 +361,7 @@ impl Signature {
             return Err(Error::BadSignature);
         }
         match &public_key_full {
-            PublicKeyFull::Ed25519(pk) => {
-                ed25519::Ed25519Sha512::verify(payload, &self.payload, pk)
-            }
+            PublicKeyFull::Ed25519(pk) => pk.verify(payload, &self.payload),
             PublicKeyFull::Secp256k1(pk) => {
                 secp256k1::EcdsaSecp256k1Sha256::verify(payload, &self.payload, pk)
             }
@@ -967,7 +836,7 @@ impl<T: norito::codec::Encode> SignatureOf<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Algorithm, KeyGenOption, KeyPair, PublicKeyCompact};
+    use crate::{Algorithm, KeyPair, PublicKeyCompact};
     #[cfg(feature = "rand")]
     fn checked_random_keypair(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm).expect("generate checked random keypair")
@@ -1147,47 +1016,6 @@ mod tests {
             "cache must not mix distinct public keys"
         );
         signature.verify(key_one.public_key(), message).unwrap();
-    }
-    #[test]
-    fn ed25519_public_key_full_fast_cache_hits_after_first_lookup() {
-        let (raw_public, _) = ed25519::Ed25519Sha512::keypair(KeyGenOption::UseSeed(vec![7u8; 32]));
-        let public_key = PublicKey::new(PublicKeyFull::Ed25519(raw_public));
-        reset_public_key_full_fast_cache_for_tests();
-        let first = public_key_material_cached(&public_key).expect("public key parses");
-        assert!(matches!(
-            first,
-            PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(_))
-        ));
-        assert_eq!(
-            public_key_full_fast_cache_stats_for_tests(),
-            PublicKeyFullFastCacheStats {
-                hits: 0,
-                misses: 1,
-                inserts: 1,
-            }
-        );
-        let second = public_key_material_cached(&public_key).expect("public key parses");
-        assert!(matches!(
-            second,
-            PublicKeyMaterial::Decoded(PublicKeyFull::Ed25519(_))
-        ));
-        assert_eq!(
-            public_key_full_fast_cache_stats_for_tests(),
-            PublicKeyFullFastCacheStats {
-                hits: 1,
-                misses: 1,
-                inserts: 1,
-            }
-        );
-    }
-    #[test]
-    fn ed25519_public_key_full_fast_index_is_total() {
-        let payload = [0xA5; 32];
-        assert_eq!(ed25519_public_key_full_fast_index_for_size(&payload, 0), 0);
-        assert_eq!(ed25519_public_key_full_fast_index_for_size(&payload, 1), 0);
-        let index = ed25519_public_key_full_fast_index(&payload);
-        assert!(index < ED25519_PUBLIC_KEY_FULL_FAST_CACHE_SIZE);
-        assert_eq!(index, ed25519_public_key_full_fast_index(&payload));
     }
     #[test]
     fn signature_verify_rejects_malformed_cached_ed25519_public_key_without_panic() {

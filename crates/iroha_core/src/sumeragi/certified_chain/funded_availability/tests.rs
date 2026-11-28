@@ -33,16 +33,16 @@ fn availability_scratch_exact_layouts_move_without_allocation_and_retire_on_unwi
     assert_eq!(allocations, 2, "only the two exact scratch backings");
     assert_eq!(original.remaining_bytes(), 0);
     let scratch = scratch.unwrap();
-    assert!(scratch.codeword.belongs_to(&budget) && scratch.workspace.belongs_to(&budget));
-    assert_eq!(scratch.codeword.as_slice(), &[0; 257]);
+    assert!(scratch.rows.belongs_to(&budget) && scratch.workspace.belongs_to(&budget));
+    assert_eq!(scratch.rows.as_slice(), &[0; 257]);
     assert_eq!(scratch.workspace.as_slice(), &[0; 131]);
-    let codeword = scratch.codeword.as_slice().as_ptr();
+    let rows = scratch.rows.as_slice().as_ptr();
     let workspace = scratch.workspace.as_slice().as_ptr();
     drop(original);
     assert_eq!(budget.reserved_bytes(), bytes);
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let moved = scratch;
-        assert_eq!(moved.codeword.as_slice().as_ptr(), codeword);
+        assert_eq!(moved.rows.as_slice().as_ptr(), rows);
         assert_eq!(moved.workspace.as_slice().as_ptr(), workspace);
         assert_eq!(budget.reserved_bytes(), bytes);
         panic!("controlled exact RS16 scratch unwind");
@@ -147,7 +147,11 @@ fn check_canonical_source(chain: &CertifiedTestChain) {
         .da_layout
         .shape(u64::from(header.payload_len))
         .unwrap();
-    let bytes = Scratch::demand(shape.encoded_bytes(), shape.workspace_words()).unwrap();
+    let bytes = Scratch::demand(
+        shape.verification_scratch_bytes(),
+        shape.verification_scratch_words(),
+    )
+    .unwrap();
     let retained = budget.reserved_bytes();
     let payload_pointer = payload.as_slice().as_ptr();
     let table_pointer = table.as_slice().as_ptr();
@@ -179,8 +183,8 @@ fn check_canonical_source(chain: &CertifiedTestChain) {
     .unwrap();
 
     for layout in [
-        Layout::array::<u8>(shape.encoded_bytes()).unwrap(),
-        Layout::array::<u16>(shape.workspace_words()).unwrap(),
+        Layout::array::<u8>(shape.verification_scratch_bytes()).unwrap(),
+        Layout::array::<u16>(shape.verification_scratch_words()).unwrap(),
     ] {
         let (result, refused) = refuse_one_layout_during(layout, || {
             verify(

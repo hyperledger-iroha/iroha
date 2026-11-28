@@ -274,6 +274,80 @@ fn combo_policy_can_force_dictionary() {
 }
 
 #[test]
+fn combo_names_choose_the_smaller_complete_block_and_offsets_on_ties() {
+    for name in ["", "a", "ab", "abc", "paid", "閉鎖", "repeated long name"] {
+        for count in 1..=18 {
+            let rows: Vec<_> = (0..count)
+                .map(|i| (i as u64, if i % 3 == 0 { "x" } else { name }, i, i % 2 == 0))
+                .collect();
+            let encode = |dict| {
+                encode_ncb_u64_str_u32_bool_with_policy(
+                    &rows,
+                    ComboPolicy::default().with_dictionary(dict),
+                )
+            };
+            let offsets = encode(false);
+            let dictionary = encode(true);
+            let expected = if dictionary.len() < offsets.len() {
+                dictionary
+            } else {
+                offsets
+            };
+            let actual = ncb::encode_ncb_u64_str_u32_bool(&rows);
+            assert_eq!(actual, expected, "{name:?}, {count} rows");
+            let owned: Vec<_> = rows
+                .iter()
+                .map(|&(id, s, v, f)| (id, s.to_owned(), v, f))
+                .collect();
+            assert_eq!(decode_ncb_str_u32_bool(&actual), owned);
+        }
+    }
+}
+
+#[test]
+fn combo_forced_id_delta_checks_signed_range_in_both_directions() {
+    for (first, second, fits) in [
+        (0, i64::MAX as u64, true),
+        (0, 1 << 63, false),
+        (1 << 63, 0, true),
+        ((1 << 63) + 1, 0, false),
+    ] {
+        let rows = [(first, "x", 1, false), (second, "y", 2, true)];
+        let block = encode_ncb_u64_str_u32_bool_with_policy(
+            &rows,
+            ComboPolicy::default().with_id_delta(true),
+        );
+        assert_eq!(block[4] & 0x40 != 0, fits);
+        let view = view_ncb_u64_str_u32_bool(&block).unwrap();
+        assert_eq!((view.id(0), view.id(1)), (first, second));
+    }
+}
+
+#[test]
+fn combo_names_respect_the_entry_cap_with_automatic_and_forced_dictionaries() {
+    let cap = norito::core::heuristics::get().combo_dict_max_entries;
+    let names: Vec<_> = (0..=cap)
+        .map(|i| format!("institution-account-label-{i}"))
+        .collect();
+    for distinct in [cap, cap + 1] {
+        let rows: Vec<_> = names[..distinct]
+            .iter()
+            .cycle()
+            .take(2 * distinct)
+            .enumerate()
+            .map(|(i, s)| (i as u64, s.as_str(), i as u32, false))
+            .collect();
+        let auto = ncb::encode_ncb_u64_str_u32_bool(&rows);
+        let forced = encode_ncb_u64_str_u32_bool_with_policy(
+            &rows,
+            ComboPolicy::default().with_dictionary(true),
+        );
+        assert_eq!(auto, forced);
+        assert_eq!(auto[4] & 0x80 != 0, distinct == cap);
+    }
+}
+
+#[test]
 fn combo_selects_the_shorter_complete_name_encoding() {
     let long = "x".repeat(256);
     let cases = [

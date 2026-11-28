@@ -23,19 +23,8 @@ pub fn activate(
         &activation.bootstrap,
     )?;
     let digest = activation.bootstrap.verify(&activation.credential)?.package;
-    activate_verified(tx, c.scheme_id, c.asset_digest, c.wallet_id, digest)
-}
-
-/// Record an independently authenticated Bootstrap, preserving the incarnation's permanent history.
-pub(super) fn activate_verified(
-    tx: &mut impl Transaction,
-    scheme: Digest,
-    asset: Digest,
-    wallet: Digest,
-    digest: Digest,
-) -> Result<()> {
-    if let Some(record) = tx.wallet(&scheme, &wallet)? {
-        if record.asset != asset || record.activation != digest {
+    if let Some(record) = tx.wallet(&c.scheme_id, &c.wallet_id)? {
+        if record.asset != c.asset_digest || record.activation != digest {
             return Err(Error::Conflict);
         }
         if record.phase == Phase::Abandoned {
@@ -44,11 +33,11 @@ pub(super) fn activate_verified(
         // An exact activation retry must not reopen a closed wallet.
         return Ok(());
     }
-    let mut batch = Batch::new(scheme, asset);
+    let mut batch = Batch::new(c.scheme_id, c.asset_digest);
     batch.wallet = Some((
-        wallet,
+        c.wallet_id,
         WalletRecord {
-            asset,
+            asset: c.asset_digest,
             phase: Phase::Active,
             activation: digest,
             next_load: 0,
@@ -258,53 +247,29 @@ pub fn pay_unload(
     registration.require(&c.scheme_id, &c.asset_digest)?;
     let paid = claim.verify(&registration.scheme)?;
     verifier.verify(&registration.scheme, &claim.credential, &claim.package)?;
-    settle_unload(
-        tx,
-        &registration,
-        paid.nullifier,
-        paid.package,
-        paid.amount,
-        &claim.account,
-        &claim.charge,
-    )
-}
-
-/// Commit the two authenticated destinations and the insert-only replay row in one batch.
-pub(super) fn settle_unload(
-    tx: &mut impl Transaction,
-    registration: &Registration,
-    nullifier: Digest,
-    source: Digest,
-    amount: u128,
-    account: &AccountId,
-    charge: &KagemushaWalletUnloadChargeV1,
-) -> Result<KagemushaWalletPayoutRecordV1> {
-    let scheme = registration.scheme.scheme_id();
-    let key = KagemushaWalletPayoutKeyV1::Unload(nullifier);
-    if let Some(prior) = prior_payout(tx, &scheme, key, source, amount)? {
+    let key = KagemushaWalletPayoutKeyV1::Unload(paid.nullifier);
+    if let Some(prior) = prior_payout(tx, &c.scheme_id, key, paid.package, paid.amount)? {
         return Ok(prior);
     }
     let payout = KagemushaWalletPayoutRecordV1 {
         key,
-        source,
-        amount,
+        source: paid.package,
+        amount: paid.amount,
         transaction: tx.transaction_hash(),
     };
-    let online_charge = charge.quote().map_or(0, |quote| quote.body.online_charge);
-    let account_payout = kagemusha_wallet_unload_account_payout_v1(amount, online_charge)?;
-    let mut batch = Batch::new(scheme, registration.asset.asset_digest());
-    if account_payout != 0 {
+    let mut batch = Batch::new(c.scheme_id, c.asset_digest);
+    if paid.account_payout != 0 {
         batch.transfers.push(Transfer {
             from: registration.reserve.clone(),
-            to: account.clone(),
-            amount: account_payout,
+            to: claim.account.clone(),
+            amount: paid.account_payout,
         });
     }
-    if let Some(beneficiary) = charge.beneficiary() {
+    if let KagemushaWalletUnloadChargeV1::Quoted { beneficiary, .. } = &claim.charge {
         batch.transfers.push(Transfer {
-            from: registration.reserve.clone(),
+            from: registration.reserve,
             to: beneficiary.clone(),
-            amount: online_charge,
+            amount: paid.online_charge,
         });
     }
     batch.payout = Some(payout);

@@ -7536,7 +7536,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc + Sync> NetworkBaseHandle<
             receive_maximum,
             outbound_frame_queue_limits,
         ).map_err(|error| invalid_transport_geometry(format!(
-            "network.p2p_outbound_frame_queue_max_high_bytes ({}) and network.p2p_outbound_frame_queue_max_low_bytes ({}) with high/low frame slots ({}/{}) cannot fund separate plaintext/encryption copies and envelopes for semantic frame maxima {receive_maximum:?}: {error}",
+            "network.p2p_outbound_frame_queue_max_high_bytes ({}) and network.p2p_outbound_frame_queue_max_low_bytes ({}) with high/low frame slots ({}/{}) cannot fund the writer admission margin and envelopes for semantic frame maxima {receive_maximum:?}: {error}",
             outbound_frame_queue_limits.high_max_bytes,
             outbound_frame_queue_limits.low_max_bytes,
             outbound_frame_queue_limits.high_max_frames,
@@ -10062,7 +10062,7 @@ mod accept_stream_tests {
         assert!(matches!(
             started, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
                 && error.to_string().contains("network.p2p_outbound_frame_queue_max_low_bytes (67108864)")
-                && error.to_string().contains("separate plaintext/encryption copies")
+                && error.to_string().contains("writer admission margin")
         ));
     }
     #[tokio::test(flavor = "current_thread")]
@@ -17412,19 +17412,21 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
     fn post_low(&mut self, Post { data, peer_id, .. }: Post<T>) {
         iroha_logger::trace!(peer=%peer_id, "Post message (low)");
         let topic = data.topic();
-        let relay_ttl = self.relay_ttl;
-        let origin = self.self_id.clone();
-        // Link-local frames; a forwarding hub hop is signed at hand-off.
-        let frame_for = |target: RelayTarget| {
-            RelayMessage::new_link(origin.clone(), target, relay_ttl, data.clone())
-        };
-        let send_with_throttle = |this: &mut Self, target_id: &PeerId, frame: RelayMessage<T>| {
+        let frame = RelayMessage::new_link(
+            self.self_id.clone(),
+            RelayTarget::Direct(peer_id.clone()),
+            self.relay_ttl,
+            data,
+        );
+        let allowed = |this: &mut Self, target_id: &PeerId, frame: &RelayMessage<T>| {
             if !this.low_allow(target_id) {
                 iroha_logger::debug!(peer=%target_id, "Low-priority post throttled by token bucket");
                 LOW_THROTTLED_POSTS.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            let Ok(size_bytes) = crate::peer::checked_data_message_wire_len(&frame) else {
+            // Reject encoding errors before a peer hand-off could treat them as
+            // queue overflow, even when the byte limiter is disabled.
+            let Ok(size_bytes) = crate::peer::checked_data_message_wire_len(frame) else {
                 iroha_logger::warn!(peer=%target_id, "Low-priority post frame size is not representable");
                 return false;
             };
@@ -17433,26 +17435,42 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 LOW_THROTTLED_POSTS.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            this.send_frame_to_peer(target_id, frame, topic)
+            true
         };
         if let Some(hub_id) = self.relay_route_for_unconnected_post_target(&peer_id) {
-            let _ = send_with_throttle(self, &hub_id, frame_for(RelayTarget::Direct(peer_id)));
+            if allowed(self, &hub_id, &frame) {
+                self.send_frame_to_peer(&hub_id, frame, topic);
+            }
             return;
         }
-        if send_with_throttle(
-            self,
-            &peer_id,
-            frame_for(RelayTarget::Direct(peer_id.clone())),
-        ) {
-            return;
-        }
-        if matches!(
+        let relay_fallback_enabled = matches!(
             self.relay_mode,
             iroha_config::parameters::actual::RelayMode::Spoke
                 | iroha_config::parameters::actual::RelayMode::Assist
-        ) {
+        );
+        let retry_frame = if allowed(self, &peer_id, &frame) {
+            // The hand-off consumes the original. A live selected hub is the
+            // only possible fallback during this synchronous direct attempt.
+            let retry = (relay_fallback_enabled
+                && self
+                    .relay_hub_peer
+                    .as_ref()
+                    .is_some_and(|hub| self.peers.contains_key(hub)))
+            .then(|| frame.clone());
+            if self.send_frame_to_peer(&peer_id, frame, topic) {
+                return;
+            }
+            retry
+        } else {
+            Some(frame)
+        };
+        if relay_fallback_enabled {
             if let Some(hub_id) = self.hub_handle().map(|(id, _)| id.clone()) {
-                let _ = send_with_throttle(self, &hub_id, frame_for(RelayTarget::Direct(peer_id)));
+                if let Some(frame) = retry_frame
+                    && allowed(self, &hub_id, &frame)
+                {
+                    self.send_frame_to_peer(&hub_id, frame, topic);
+                }
             } else {
                 iroha_logger::warn!(
                     peer=%peer_id,

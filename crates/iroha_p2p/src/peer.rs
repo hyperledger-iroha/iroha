@@ -4570,6 +4570,7 @@ mod run {
     pub fn data_message_wire_len_from_payload_len<T>(payload_len: usize) -> usize {
         checked_data_message_wire_len_from_payload_len::<T>(payload_len).unwrap_or(usize::MAX)
     }
+    #[cfg(test)]
     fn encode_wire_message<T: Pload>(msg: &T, out: &mut Vec<u8>) -> Result<(), ncore::Error> {
         let flags = ncore::default_encode_flags();
         let _guard = ncore::DecodeFlagsGuard::enter(flags);
@@ -4586,7 +4587,8 @@ mod run {
         message: &T,
         output: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        encode_wire_message(message, output).map_err(Error::NoritoCodec)
+        let _layout = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
+        ncore::append_frame(message, output).map_err(Error::NoritoCodec)
     }
     fn copy_to_aligned_scratch<'a>(scratch: &'a mut Vec<u8>, src: &[u8], align: usize) -> &'a [u8] {
         debug_assert!(align.is_power_of_two());

@@ -889,18 +889,28 @@ qualification, per-table mutations, four-validator agreement, F.4 configuration
 closure and checkpoint-floor retirement remain open.
 
 `cargo bench -p iroha_data_model --bench keyed_state` measures the commitment
-primitive using identical 32-byte keys and values and nine-run medians. In an optimized
-local run at 16,384 rows, LtHash and the keyed profile took 31.2 ms and 14.1 ms for
+primitive with 32-byte keys and values, a 4 KiB replacement workload and four-row
+range proofs, using nine-run medians. In an optimized local run before packing
+leaf openings, at 16,384 rows LtHash and the keyed profile took 31.2 ms and 14.1 ms for
 cold construction, 7.12 µs and 4.68 µs for a single update, and 5.33 µs and 3.75 µs
 for a deletion. A five-key read took 49.1 ms to build, check and encode the complete
 World snapshot and 75.8 µs to produce and encode the five openings. The encoded
 snapshot was 1,441,876 bytes before adding the target originals. The five individually
 encoded witnesses plus raw keys, table names and values used 7,218 bytes, excluding
 the HTTP envelope. Checking decoded evidence took 34.4 ms for the complete root and
-13.3 µs for the five keyed statements. The keyed tree retained 7,814,968 charged
-bytes beside the original State. The baseline accumulator has 2 KiB of lanes plus
-its metadata. These measurements exclude State row acquisition, consensus, Torii
-admission, transport and finality verification.
+13.3 µs for the five keyed statements. Packing the leaf openings with the row bytes
+reduces the same keyed tree from 7,814,968 to 6,766,456 charged bytes beside the
+original State on a 64-bit host. For `n > 0` rows, the full binary radix tree has
+`n - 1` branches, each saving two 32-byte digest slots. The baseline accumulator
+has 2 KiB of lanes plus its metadata. These measurements exclude State row
+acquisition, consensus, Torii admission, transport and finality verification.
+
+Range construction locates each interval endpoint in at most two trie descents.
+The first differing bit identifies a whole subtree on one side of the endpoint;
+the committed subtree counts give its exact insertion rank. Physical node
+specialization and indexing by discriminating bits are also explored in
+[SonicDB S6](https://arxiv.org/abs/2604.06579) and
+[MHOT](https://www.usenix.org/conference/usenixsecurity26/presentation/xie), respectively.
 
 ### G.4 Carried historical witnesses and committed bounds
 

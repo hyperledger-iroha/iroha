@@ -1390,15 +1390,6 @@ int main(void) {
 }
 CONSUMER_EOF
   echo "[+] Linking complete native archive into a C consumer: $target_triple" >&2
-  local -a consumer_frameworks=(
-    -framework Foundation -framework Security -framework Metal -framework CoreGraphics
-    -framework Accelerate
-  )
-  # iOS slices compile the LocalAuthentication-backed debit-key adapter
-  # (connect_norito_bridge/build.rs), which IrohaSwift links for iOS consumers.
-  if [[ "$target_triple" == *-apple-ios* ]]; then
-    consumer_frameworks+=(-framework LocalAuthentication)
-  fi
   env -i \
     MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG="${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" \
     HOME="$USER_HOME_DIR" \
@@ -1411,7 +1402,8 @@ CONSUMER_EOF
     -I "$ROOT_DIR/crates/connect_norito_bridge/include" \
     -I "$ROOT_DIR/crates/soranet_pq/include" "$consumer_dir/main.c" \
     -Wl,-all_load "$library" \
-    "${consumer_frameworks[@]}" \
+    -framework Foundation -framework Security -framework Metal -framework CoreGraphics \
+    -framework Accelerate \
     -lc++ -liconv -o "$consumer_dir/consumer" || return $?
   host_arch="$(/usr/bin/uname -m)"
   if [[ ( "$target_triple" == "$MACOS_ARM_TRIPLE" && "$host_arch" == "arm64" ) \
@@ -1974,9 +1966,6 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_encode_transfer_signed_transaction",
     "connect_norito_encode_governance_update_plain_conviction_signed_transaction_alg",
     "connect_norito_encode_transfer_instruction_box",
-    "connect_norito_decode_signed_transaction_json_v1",
-    "connect_norito_sign_transaction_payload_v1",
-    "connect_norito_transcode_instruction_v1",
     "connect_norito_detached_transaction_scaffold_inspect_v1",
     "connect_norito_detached_transaction_scaffold_finalize_ed25519_v1",
     "connect_norito_canonical_json_blake3_v1",
@@ -2009,14 +1998,6 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_kagemusha_spartan_begin_account_v1",
     "connect_norito_kagemusha_spartan_authorize_account_v1",
     "connect_norito_kagemusha_spartan_prepare_v1",
-    "connect_norito_kagemusha_spartan_credit_status_v1",
-    "connect_norito_kagemusha_spartan_epoch_v1",
-    "connect_norito_kagemusha_spartan_activation_settlement_v1",
-    "connect_norito_kagemusha_spartan_unload_settlement_v1",
-    "connect_norito_kagemusha_spartan_issue_open_request_v1",
-    "connect_norito_kagemusha_spartan_install_blacklist_v1",
-    "connect_norito_kagemusha_spartan_confirm_v1",
-    "connect_norito_kagemusha_spartan_time_v1",
     "connect_norito_kagemusha_spartan_execute_v1",
     "connect_norito_kagemusha_spartan_output_v1",
     "connect_norito_kagemusha_spartan_verify_payment_v1",
@@ -2059,7 +2040,6 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1"
   ],
   "forbidden_symbols": [
-    "connect_norito_decode_signed_transaction_json",
     "connect_norito_kagemusha_v1_payment_request_validate",
     "connect_norito_kagemusha_v1_payment_validate",
     "connect_norito_kagemusha_v1_acknowledgement_validate",

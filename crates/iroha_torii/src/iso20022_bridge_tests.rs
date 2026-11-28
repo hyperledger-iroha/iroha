@@ -8922,12 +8922,71 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
     };
     assert!(runtime.preflight_lifecycle_journal(&journal));
     assert!(runtime.persist_lifecycle_journal(&journal));
+    let journal_path = lifecycle_journal_path(store.path());
+    let journal_value = lifecycle_journal_value(&journal);
+    assert_eq!(
+        fs::read_to_string(&journal_path).expect("read journal"),
+        norito::json::to_string(&journal_value).expect("compact journal"),
+    );
+    let original_mutation = journal.original.as_ref().expect("original journal row");
     runtime
-        .materialize_lifecycle_journal_mutation(
-            journal.original.as_ref().expect("original journal row"),
-            true,
-        )
+        .materialize_lifecycle_journal_mutation(original_mutation, true)
         .expect("first record materializes before simulated crash");
+    let original_path = store
+        .path()
+        .join("messages")
+        .join(message_filename(original_id));
+    let tombstone_path = store
+        .path()
+        .join(ISO_PERSISTED_REPLAY_TOMBSTONE_DIR)
+        .join(message_filename(original_id));
+    for path in [&original_path, &tombstone_path] {
+        let written = fs::read_to_string(path).expect("read ISO identity");
+        let value = norito::json::from_json::<JsonValue>(&written).expect("decode identity");
+        assert_eq!(
+            written,
+            norito::json::to_string(&value).expect("compact identity")
+        );
+    }
+    // A restart can encounter a prior indented journal and an after-image already
+    // published with a different amount of insignificant whitespace.
+    let mut indented = norito::json::to_string_pretty(&original_mutation.after_record)
+        .expect("indented after-image");
+    indented.push('\n');
+    fs::write(&original_path, &indented).expect("write equivalent after-image");
+    runtime
+        .materialize_lifecycle_journal_mutation(original_mutation, true)
+        .expect("idempotent replay");
+    assert_eq!(
+        runtime.durable_store_usage.lock().message_bytes[original_id],
+        indented.len() as u64,
+    );
+    assert_eq!(
+        fs::read_to_string(&original_path).expect("retained file"),
+        indented
+    );
+    // A subsequent operation with an unchanged original cannot use its on-disk
+    // indentation as quota headroom for the second write.
+    let mut unchanged = journal.clone();
+    let original = unchanged.original.as_mut().unwrap();
+    original.previous_record_sha256 = persisted_record_sha256(&original.after_record)
+        .unwrap()
+        .to_owned();
+    let new_size = norito::json::to_string(&unchanged.lifecycle.after_record)
+        .unwrap()
+        .len() as u64;
+    let max_bytes = {
+        let mut usage = runtime.durable_store_usage.lock();
+        let expected = usage.bytes - usage.message_bytes[lifecycle_id] + new_size;
+        std::mem::replace(&mut usage.max_bytes, expected - 1)
+    };
+    assert!(!runtime.preflight_lifecycle_journal(&unchanged));
+    runtime.durable_store_usage.lock().max_bytes = max_bytes;
+    fs::write(
+        &journal_path,
+        norito::json::to_string_pretty(&journal_value).unwrap(),
+    )
+    .expect("write indented journal");
     drop(runtime);
 
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
@@ -8948,6 +9007,45 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
         "Accepted"
     );
     assert!(!lifecycle_journal_path(store.path()).exists());
+}
+#[test]
+fn digest_bound_iso_object_preserves_canonical_body_bytes() {
+    let mut body = norito::json::Map::new();
+    body.insert("z".to_owned(), norito::json!(["one", "two"]));
+    body.insert("a".to_owned(), JsonValue::from(7_u64));
+    let expected = sha256_hex(br#"{"a":7,"z":["one","two"]}"#);
+    let sealed = with_persisted_digest(body, ISO_PERSISTED_RECORD_DIGEST_FIELD);
+    assert_eq!(persisted_record_sha256(&sealed), Some(expected.as_str()));
+    assert!(persisted_record_digest_matches(sealed.as_object().unwrap()));
+}
+#[test]
+fn compact_audit_entry_matches_the_exact_record_digest_and_file_size_boundary() {
+    let mut record = IsoMessageRecordV2::pending(Instant::now());
+    let message_id = "audit-compact";
+    record.detail = Some("quoted \"Δ\"\n".to_owned());
+    let encoded = persisted_record_json(message_id, &record).expect("encode message");
+    let cap = usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).unwrap();
+    record
+        .detail
+        .as_mut()
+        .unwrap()
+        .push_str(&"x".repeat(cap - encoded.len()));
+
+    let encoded = persisted_record_json(message_id, &record).expect("encode exact-bound message");
+    assert_eq!(encoded.len(), cap);
+    let value = norito::json::from_json::<JsonValue>(&encoded).expect("decode message");
+    let entry = persisted_audit_index_entry_value(message_id, &record).expect("exact bound fits");
+    assert_eq!(
+        persisted_record_sha256(&entry).expect("audit entry digest"),
+        persisted_record_sha256(&value).expect("stored record digest")
+    );
+
+    record.detail.as_mut().unwrap().push('x');
+    assert_eq!(
+        persisted_record_json(message_id, &record).unwrap().len(),
+        cap + 1
+    );
+    assert!(persisted_audit_index_entry_value(message_id, &record).is_none());
 }
 #[test]
 fn context_update_preserves_previous_record_when_candidate_exceeds_byte_cap() {
@@ -9244,6 +9342,54 @@ fn durable_store_usage_enforces_runtime_count_and_byte_limits() {
         .remove(IsoDurableRecordKind::Message, "first")
         .expect("removal updates usage");
     assert_eq!(usage.bytes, 5);
+}
+#[test]
+fn journal_quota_projection_checks_every_write_in_order() {
+    use IsoDurableRecordKind::{Message, ReplayTombstone};
+    use IsoDurableStoreUsageError::{
+        AggregateBytes, AggregateEntries, DirectoryEntries, EntryBytes,
+    };
+    let mut usage = IsoDurableStoreUsage {
+        message_bytes: HashMap::from([("a".into(), 6)]),
+        tombstone_bytes: HashMap::from([("a".into(), 3)]),
+        bytes: 9,
+        max_directory_entries: 2,
+        max_entries: 3,
+        max_bytes: 12,
+    };
+    assert_eq!(usage.replacement_total_bytes(&[]), Ok(9));
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "a", 1), (Message, "b", 7)]),
+        Ok(11)
+    );
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "b", 7), (Message, "a", 1)]),
+        Err(AggregateBytes)
+    );
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "b", 0), (Message, "b", 3)]),
+        Ok(12)
+    );
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "a", 2), (ReplayTombstone, "a", 4)]),
+        Ok(6)
+    );
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "b", 0), (Message, "c", 0)]),
+        Err(DirectoryEntries)
+    );
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "b", 0), (ReplayTombstone, "b", 0)]),
+        Err(AggregateEntries)
+    );
+    assert_eq!(
+        usage.replacement_total_bytes(&[(Message, "a", ISO_PERSISTED_RECORD_MAX_BYTES + 1)]),
+        Err(EntryBytes)
+    );
+    assert_eq!(usage.bytes, 9);
+    usage.record_replacement(Message, "a", 1).unwrap();
+    usage.record_replacement(Message, "b", 7).unwrap();
+    assert_eq!(usage.bytes, 11);
 }
 #[test]
 fn runtime_refuses_writes_beyond_the_restart_byte_budget() {
@@ -13022,3 +13168,5 @@ include!("iso20022_bridge/tests/wrong_family_test.rs");
 include!("iso20022_bridge/tests/reported_returns.rs");
 
 include!("iso20022_bridge/tests/native_payments.rs");
+
+include!("iso20022_bridge/tests/persisted_record_fixtures.rs");

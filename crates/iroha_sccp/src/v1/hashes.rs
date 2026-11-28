@@ -81,7 +81,13 @@ pub fn to_hex(bytes: &[u8]) -> String {
 /// `node(l, r) = keccak256("SCCP/NODE/V1" ‖ l ‖ r)` (§3.4).
 #[must_use]
 pub fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    keccak256(&[NODE_TAG, left, right])
+    // A node fits in one Keccak rate block. Give the shared raw Keccak backend
+    // the complete preimage so it can use its native permutation on this CPU.
+    let mut preimage = [0; NODE_TAG.len() + 64];
+    preimage[..NODE_TAG.len()].copy_from_slice(NODE_TAG);
+    preimage[NODE_TAG.len()..NODE_TAG.len() + 32].copy_from_slice(left);
+    preimage[NODE_TAG.len() + 32..].copy_from_slice(right);
+    iroha_crypto::keccak256(preimage)
 }
 
 /// `history_leaf = keccak256("SCCP/HISTORY/V1" ‖ u64 height ‖ sccp_root ‖ u32 message_count)`.
@@ -141,6 +147,19 @@ mod tests {
         assert_eq!(transfer_leaf(&a, &b), keccak256(&[b"SCCP/LEAF/V1", &a, &b]));
         assert_eq!(node(&a, &b), keccak256(&[b"SCCP/NODE/V1", &a, &b]));
         assert_ne!(node(&a, &b), node(&b, &a));
+    }
+
+    #[test]
+    fn fixed_node_preimage_matches_streaming_keccak_at_every_child_byte() {
+        for index in 0..64 {
+            let mut children = [0_u8; 64];
+            children[index] = 0x80;
+            let (left, right) = children.split_at(32);
+            assert_eq!(
+                node(left.try_into().unwrap(), right.try_into().unwrap()),
+                keccak256(&[b"SCCP/NODE/V1", left, right]),
+            );
+        }
     }
 
     #[test]

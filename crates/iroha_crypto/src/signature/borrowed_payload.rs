@@ -3,8 +3,8 @@
 use crate::PreparedCryptoDecodeError;
 
 use super::{
-    Signature, ncore, signature_payload_geometry, validate_signature_payload_observation,
-    visit_signature_payload_elements,
+    Signature, ncore, signature_payload_geometry, validate_signature_payload,
+    validate_signature_payload_observation, visit_signature_payload_elements,
 };
 
 /// Original canonical failure or a local change to the borrowed source's layout.
@@ -114,24 +114,6 @@ impl<'a> BorrowedSignaturePayload<'a> {
         &self,
         destination: &mut [u8],
     ) -> Result<usize, BorrowedSignaturePayloadError> {
-        self.walk_payload(destination.len(), |i, byte| destination[i] = byte)
-    }
-
-    /// Reapply the canonical byte walk against already published immutable storage.
-    ///
-    /// # Errors
-    /// Reports the same advertised-layout, width and logical budget errors as a fill.
-    pub fn matches_payload(&self, original: &[u8]) -> Result<bool, BorrowedSignaturePayloadError> {
-        let mut equal = true;
-        self.walk_payload(original.len(), |i, byte| equal &= original[i] == byte)?;
-        Ok(equal)
-    }
-
-    fn walk_payload(
-        &self,
-        length: usize,
-        mut visit: impl FnMut(usize, u8),
-    ) -> Result<usize, BorrowedSignaturePayloadError> {
         let flags = ncore::effective_decode_flags().unwrap_or_else(ncore::default_encode_flags);
         if flags != self.flags {
             return Err(BorrowedSignaturePayloadError::LayoutChanged {
@@ -140,21 +122,16 @@ impl<'a> BorrowedSignaturePayload<'a> {
             });
         }
         let (count, offset) = signature_payload_geometry(self.encoded)?;
-        if length != count {
+        if destination.len() != count {
             return Err(PreparedCryptoDecodeError::Geometry {
-                expected: length,
+                expected: destination.len(),
                 offered: count,
             }
             .into());
         }
-        let mut nonzero = false;
-        visit_signature_payload_elements(self.encoded, offset, count, |i, byte| {
-            nonzero |= byte != 0;
-            visit(i, byte);
-        })?;
+        super::decode_signature_payload_elements(self.encoded, offset, destination)?;
         ncore::note_payload_access(self.encoded, self.encoded.len());
-        validate_signature_payload_observation(count, nonzero)
-            .map_err(PreparedCryptoDecodeError::Signature)?;
+        validate_signature_payload(destination).map_err(PreparedCryptoDecodeError::Signature)?;
         Ok(self.encoded.len())
     }
 }

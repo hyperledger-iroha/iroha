@@ -30,15 +30,6 @@ enum Failure {
     UnsupportedImplementation(UnsupportedImplementation),
 }
 
-impl Failure {
-    fn from_ed25519(error: ed25519::UncachedRejection) -> Self {
-        match error {
-            ed25519::UncachedRejection::Key(error) => Self::Ed25519(error),
-            ed25519::UncachedRejection::Signature => Self::Signature,
-        }
-    }
-}
-
 impl SignatureVerificationError {
     /// Borrow the missing-implementation diagnostic without formatting or consuming this error.
     pub fn unsupported_implementation(&self) -> Option<UnsupportedImplementation> {
@@ -136,8 +127,10 @@ pub fn verify_ed25519_signature_borrowed(
     signature: &[u8; 64],
     message: &[u8],
 ) -> Result<(), SignatureVerificationError> {
-    ed25519::Ed25519Sha512::verify_uncached_with_strict_key(message, signature, public_key)
-        .map_err(|error| SignatureVerificationError(Failure::from_ed25519(error)))
+    let key = ed25519::Ed25519Sha512::parse_public_key_uncached_for_decode(public_key)
+        .map_err(|error| SignatureVerificationError(Failure::Ed25519(error)))?;
+    key.verify_uncached(message, signature)
+        .map_err(|_| SignatureVerificationError(Failure::Signature))
 }
 
 /// Verify a borrowed BLS-normal proof of possession without retained caches.
@@ -186,14 +179,10 @@ fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(
     }
     match algorithm {
         Algorithm::Ed25519 => {
-            // The strict key relation runs first; the signature relation returns
-            // only BadSignature here and no public diagnostic is constructed.
-            ed25519::Ed25519Sha512::verify_uncached_with_strict_key(
-                message,
-                proof.payload(),
-                payload,
-            )
-            .map_err(Failure::from_ed25519)
+            let key = ed25519::Ed25519Sha512::parse_public_key_uncached_for_decode(payload)
+                .map_err(Failure::Ed25519)?;
+            key.verify_uncached(message, proof.payload())
+                .map_err(|_| Failure::Signature)
         }
         Algorithm::Secp256k1 => {
             let key = secp256k1::public_key::parse(payload).map_err(Failure::Secp256k1)?;

@@ -10,7 +10,10 @@
 //! Counts bind ranks, enabling complete interval checks under the same root.
 //! A point absence witness exposes digests of one terminal leaf without disclosing
 //! its key or value bytes. The root binds the schema, cardinality and tree digest.
-
+//!
+//! A row retains its two opening digests alongside its encoded key and value in
+//! one charged allocation. A tree with `n > 0` rows has `n - 1` branches,
+//! each of which avoids reserving 64 bytes for an opening.
 //!
 //! Each digest uses the 32 raw output bytes of BLAKE3 over the common domain,
 //! one tag byte and the ordered inputs below. Integers are little endian.
@@ -46,7 +49,7 @@ use norito::{
 mod build;
 pub use build::KeyedStateBuilderV1;
 mod range;
-pub use range::{StateRangeProofV1, StateTableVisitError};
+pub use range::StateRangeProofV1;
 
 type Digest = [u8; 32];
 const DOMAIN: &[u8] = b"iroha:keyed-state:radix:blake3:v1\0";
@@ -183,16 +186,25 @@ const EMPTY: Summary = Summary {
 impl Summary {
     fn branch(bit: u32, left: Self, right: Self) -> Option<Self> {
         let count = left.count.checked_add(right.count)?;
-        let digest = hash(
-            4,
-            &[
-                &bit.to_le_bytes(),
-                &left.count.to_le_bytes(),
-                &left.digest,
-                &right.count.to_le_bytes(),
-                &right.digest,
-            ],
-        );
+        // Every path copy hashes this fixed-size preimage. Give BLAKE3 the complete
+        // input in one call so it can use its short-input path.
+        let mut frame = [0; DOMAIN.len() + 1 + 4 + 2 * (8 + 32)];
+        let mut rest = frame.as_mut_slice();
+        for part in [
+            DOMAIN,
+            &[4],
+            &bit.to_le_bytes(),
+            &left.count.to_le_bytes(),
+            &left.digest,
+            &right.count.to_le_bytes(),
+            &right.digest,
+        ] {
+            let (field, tail) = rest.split_at_mut(part.len());
+            field.copy_from_slice(part);
+            rest = tail;
+        }
+        debug_assert!(rest.is_empty());
+        let digest = *blake3::hash(&frame).as_bytes();
         Some(Self { count, digest })
     }
     fn root(self, schema: &Digest) -> Digest {
@@ -351,14 +363,26 @@ pub enum KeyedStateError {
 type Owner = Shared<Node, AllocationCharge>;
 
 struct Leaf {
+    // [key digest | value digest | table | NUL | bare key | value].
+    // Putting the opening in the leaf's existing allocation saves two digests
+    // in each of the n - 1 branch nodes that share the same enum layout.
     bytes: ChargedBuffer<u8>,
     key_end: usize,
-    opening: Opening,
 }
 
 impl Leaf {
+    const OPENING_BYTES: usize = 2 * size_of::<Digest>();
+
+    fn opening(&self) -> Opening {
+        let (digests, _) = self.bytes.as_slice().as_chunks::<32>();
+        Opening {
+            key: digests[0],
+            value: digests[1],
+        }
+    }
+
     fn encoded_key(&self) -> &[u8] {
-        &self.bytes.as_slice()[..self.key_end]
+        &self.bytes.as_slice()[Self::OPENING_BYTES..self.key_end]
     }
     fn value(&self) -> &[u8] {
         &self.bytes.as_slice()[self.key_end..]
@@ -455,27 +479,28 @@ impl Node {
         value: &[u8],
         budget: &AllocationBudget,
     ) -> Result<Owner, KeyedStateError> {
-        let key_end = key.table.len() + 1 + key.key.len();
+        let key_end = Leaf::OPENING_BYTES + key.table.len() + 1 + key.key.len();
         let size = key_end
             .checked_add(value.len())
             .ok_or(AllocationRefusal::DemandOverflow)?;
         let mut bytes = ChargedBuffer::new(size, budget)?;
-        for b in key.bytes().chain(value.iter().copied()) {
-            bytes
-                .try_push(b)
-                .expect("exact canonical key and value layout");
-        }
         let digest = key.digest();
         let opening = Opening {
             key: digest,
             value: value_digest(&digest, value),
         };
+        for part in [
+            opening.key.as_slice(),
+            &opening.value,
+            key.table.as_bytes(),
+            &[0],
+            &key.key,
+            value,
+        ] {
+            bytes.append(part).expect("exact leaf allocation");
+        }
         Self::new(
-            Kind::Leaf(Leaf {
-                bytes,
-                key_end,
-                opening,
-            }),
+            Kind::Leaf(Leaf { bytes, key_end }),
             opening.summary(),
             budget,
         )
@@ -587,7 +612,7 @@ impl KeyedStateTreeV1 {
                     sibling: sib.summary,
                 })
             })
-            .map(|leaf| leaf.opening);
+            .map(Leaf::opening);
         Ok(StateLookupProofV1 { terminal, steps })
     }
 

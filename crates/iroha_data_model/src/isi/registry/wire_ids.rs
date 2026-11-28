@@ -123,9 +123,6 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::sorafs_authority::CreateSorafsAuthorityParliamentAttemptV1 => "iroha.sorafs.authority.attempt.create.v1", register, tolerant),
     built_in_wire_id!(RegisterBox => "iroha.register"),
     built_in_wire_id!(crate::isi::register_dataspace_asset_definition::RegisterDataspaceAssetDefinition => "iroha.asset_definition.dataspace.register.v1"),
-    built_in_wire_id!(crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1 => "iroha.kagemusha.spartan.programs.install.v1", tolerant),
-    built_in_wire_id!(crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1 => "iroha.kagemusha.spartan.activate.v1", tolerant),
-    built_in_wire_id!(crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1 => "iroha.kagemusha.spartan.unload.v1", tolerant),
     built_in_wire_id!(crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1 => "iroha.kagemusha.wallet.ledger.v1", register),
     built_in_wire_id!(UnregisterBox => "iroha.unregister"),
     built_in_wire_id!(MintBox => "iroha.mint"),
@@ -159,8 +156,6 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::game_partition::ImportGameUnitV1 => "iroha.game_partition.import.v1", register, tolerant),
     built_in_wire_id!(crate::isi::game_partition::ReserveGameUnitImportV1 => "iroha.game_partition.reserve_import.v1", register, tolerant),
     built_in_wire_id!(crate::isi::game_partition::RequestGameUnitExportV1 => "iroha.game_partition.request_export.v1", register, tolerant),
-    built_in_wire_id!(crate::ivm_c10::RegisterSmartContractCodeC10V1 => "iroha.smart_contract.code.c10.register.v1", register, tolerant),
-    built_in_wire_id!(crate::ivm_c10::RegisterTriggerC10V1 => "iroha.trigger.c10.register.v1", register, tolerant),
     built_in_wire_id!(crate::isi::runtime_retirement::RetireRuntimeDefinitionV1 => "iroha.runtime.retirement.finalize.v1", register, tolerant),
     built_in_wire_id!(crate::isi::game_partition::ExportReservedGameUnitV1 => "iroha.game_partition.export_reserved.v1", register, tolerant),
     built_in_wire_id!(crate::isi::game_partition::ImportReservedGameUnitV1 => "iroha.game_partition.import_reserved.v1", register, tolerant),
@@ -170,7 +165,6 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     // Added after the frozen baseline by the `iroha.account.signing_key.v1` addition.
     built_in_wire_id!(crate::isi::account_signing_key::SetAccountSigningKeyV1 => "iroha.account.signing_key.set.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.governance.parliament.anonymous.v1` addition.
-    built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1 => "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1", register, tolerant),
     built_in_wire_id!(crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1 => "iroha.governance.parliament.anonymous.attempt.create.v1", register, tolerant),
     built_in_wire_id!(crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1 => "iroha.governance.parliament.anonymous.transition.submit.v1", register, tolerant),
     built_in_wire_id!(crate::governance::anonymous_ballot::RegisterParliamentCredentialV1 => "iroha.governance.parliament.credential.register.v1", register, tolerant),
@@ -345,9 +339,6 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::sorafs_repair::ApplySorafsRepairV1 => "iroha.sorafs.bootstrap.repair.apply.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_activation::ScheduleTairaTimeIronwoodV1 => "iroha.runtime.taira_time_ironwood.schedule.v1", register, tolerant),
     built_in_wire_id!(crate::isi::taira_read_scope::ScheduleTairaReadScopeV1 => "iroha.runtime.taira_read_scope.schedule.v1", register, tolerant),
-    built_in_wire_id!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1 => "iroha.runtime.child_admin.authorize.v1", register, tolerant),
-    built_in_wire_id!(crate::isi::child_runtime::AttestChildRuntimeSupportV1 => "iroha.runtime.child_admin.attest.v1", register, tolerant),
-    built_in_wire_id!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1 => "iroha.runtime.generic_carrier.stage_artifact.v1", register, tolerant),
     built_in_wire_id!(endorsement::RegisterDomainCommittee => "nexus::RegisterDomainCommittee"),
     built_in_wire_id!(endorsement::SetDomainEndorsementPolicy => "nexus::SetDomainEndorsementPolicy"),
     built_in_wire_id!(endorsement::SubmitDomainEndorsement => "nexus::SubmitDomainEndorsement"),
@@ -577,6 +568,51 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(runtime_upgrade::AttestRuntimeSupportV1 => "iroha.runtime.support.attest.v1"),
     built_in_wire_id!(runtime_upgrade::ContainRuntimeV1 => "iroha.runtime.contain.v1"),
 ];
+// Keep the immutable wire-ID index at most half full. Zero is an empty slot;
+// other values are indices into the sole typed inventory plus one.
+const SLOT_COUNT: usize = (ALL.len() * 2).next_power_of_two();
+
+/// Most IDs share a namespace prefix and a version suffix. Sample the middle
+/// as well as both ends; only a complete string comparison can select a codec.
+const fn wire_id_slot(wire_id: &str) -> usize {
+    let bytes = wire_id.as_bytes();
+    let mut key = bytes.len() as u64;
+    if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        key ^= u64::from_le_bytes(*first).rotate_left(17) ^ u64::from_le_bytes(*last);
+        key ^= (bytes[bytes.len() / 2] as u64) << 32;
+    }
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> (u64::BITS - SLOT_COUNT.ilog2())) as usize
+}
+
+static WIRE_IDS: [u16; SLOT_COUNT] = {
+    assert!(ALL.len() <= u16::MAX as usize);
+    let mut slots = [0; SLOT_COUNT];
+    let mut count = 0_u16;
+    while (count as usize) < ALL.len() {
+        let mut slot = wire_id_slot(ALL[count as usize].wire_id);
+        while slots[slot] != 0 {
+            slot = (slot + 1) % SLOT_COUNT;
+        }
+        count += 1;
+        slots[slot] = count;
+    }
+    slots
+};
+
+/// Look up an exact built-in wire ID without constructing a decoder registry.
+pub(super) fn by_wire_id(wire_id: &str) -> Option<&'static BuiltInWireId> {
+    let mut slot = wire_id_slot(wire_id);
+    loop {
+        let index = WIRE_IDS[slot].checked_sub(1)?;
+        let entry = &ALL[usize::from(index)];
+        if entry.wire_id == wire_id {
+            return Some(entry);
+        }
+        slot = (slot + 1) % SLOT_COUNT;
+    }
+}
+
 /// Borrow encoding metadata from this same canonical registration inventory.
 pub(super) fn encoding_entry(
     type_name: &'static str,
@@ -601,6 +637,27 @@ pub(super) fn register_all() -> InstructionRegistry {
 mod tests {
     //! Registration forms of the built-in inventory (`specs/live_runtime_upgrades.md` §5.2).
     use super::*;
+
+    #[test]
+    fn indexed_wire_ids_match_the_typed_registry_for_hits_and_same_length_misses() {
+        let registry = register_all();
+        for entry in ALL {
+            assert_eq!(by_wire_id(entry.wire_id).unwrap().wire_id, entry.wire_id);
+            let mut unknown = entry.wire_id.to_owned();
+            if unknown.len() >= 18 {
+                unknown.replace_range(8..9, "@");
+                // This byte lies between the samples. Both strings start at the same slot.
+                assert_eq!(wire_id_slot(&unknown), wire_id_slot(entry.wire_id));
+            } else {
+                unknown.replace_range(..1, "@");
+            }
+            assert!(!registry.contains(&unknown));
+            assert!(by_wire_id(&unknown).is_none());
+        }
+        assert!(by_wire_id("").is_none());
+        assert!(by_wire_id("i").is_none());
+        assert!(by_wire_id(&"x".repeat(crate::isi::MAX_INSTRUCTION_WIRE_ID_BYTES + 1)).is_none());
+    }
 
     #[test]
     fn tolerant_forms_register_tolerantly_and_baseline_forms_do_not() {
@@ -670,12 +727,9 @@ pub(super) fn validate_lifecycle_frame(
     frame: &[u8],
     limits: norito::core::EncodeWorkLimits,
 ) -> Result<(), norito::Error> {
-    let entry =
-        ALL.iter()
-            .find(|entry| entry.wire_id == wire_id)
-            .ok_or(norito::Error::InvalidValue {
-                context: "instruction wire identifier",
-            })?;
+    let entry = by_wire_id(wire_id).ok_or(norito::Error::InvalidValue {
+        context: "instruction wire identifier",
+    })?;
     (entry.validate)(frame, limits)
 }
 
@@ -683,11 +737,8 @@ pub(super) fn decode_lifecycle_frame(
     wire_id: &str,
     frame: &[u8],
 ) -> Result<InstructionBox, norito::Error> {
-    let entry =
-        ALL.iter()
-            .find(|entry| entry.wire_id == wire_id)
-            .ok_or(norito::Error::InvalidValue {
-                context: "instruction wire identifier",
-            })?;
+    let entry = by_wire_id(wire_id).ok_or(norito::Error::InvalidValue {
+        context: "instruction wire identifier",
+    })?;
     (entry.decode)(frame)
 }

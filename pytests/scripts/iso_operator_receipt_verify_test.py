@@ -5247,7 +5247,7 @@ class IsoOperatorReceiptVerifyTest(unittest.TestCase):
                 ),
             )
 
-        def status_history_current_timestamp_mismatch(
+        def status_history_after_record_update(
             receipt,
             latest,
             digest_anchor,
@@ -5255,7 +5255,7 @@ class IsoOperatorReceiptVerifyTest(unittest.TestCase):
         ):
             def mutate(source):
                 source["status_history"][-1]["updated_at_ms"] = (
-                    source["updated_at_ms"] - 1
+                    source["updated_at_ms"] + 1
                 )
 
             rewrite_digest_correct_record_source(
@@ -5610,9 +5610,9 @@ class IsoOperatorReceiptVerifyTest(unittest.TestCase):
                 "metadata.message_type does not match audit index record",
             ),
             (
-                "status_history_current_timestamp_mismatch",
-                status_history_current_timestamp_mismatch,
-                "status_history does not end at current updated_at_ms",
+                "status_history_after_record_update",
+                status_history_after_record_update,
+                "status_history extends beyond the record updated_at_ms",
             ),
             (
                 "status_history_timestamp_moves_backwards",

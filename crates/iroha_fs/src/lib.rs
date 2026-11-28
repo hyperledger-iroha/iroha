@@ -25,8 +25,8 @@ mod private_durability;
 #[cfg(windows)]
 pub use private_durability::PrivateDurabilityFile;
 mod build_output;
-mod snapshot_removal;
-use snapshot_removal::Removal;
+mod removal_links;
+use removal_links::RemovalLinks;
 
 #[cfg(windows)]
 mod output_file;
@@ -163,7 +163,7 @@ struct AtomicWriteOptions {
 }
 
 /// Stable kernel identity of an opened file, independent of its pathname.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     volume: u64,
     object: [u8; 16],
@@ -1119,6 +1119,24 @@ impl PrivateDirectory {
             .map(|name| checked_name(OsStr::new(name)))
             .collect::<io::Result<Vec<_>>>()?;
         self.inner.clear_contents_preserving(&preserved)
+    }
+
+    /// Clear a stopped generation, including snapshot chunks shared within its removal tree.
+    ///
+    /// The caller must hold the operation and runtime locks. A bounded first walk checks
+    /// that every name of each multiply linked file is inside the removal set. The second
+    /// walk rechecks the parent, name, file identity and remaining link count before unlinking.
+    /// Preserved names must still be private single-link files.
+    ///
+    /// # Errors
+    /// Refuses external links, changed or unsafe entries, missing locks, bounds and I/O errors.
+    pub fn clear_contents_with_internal_links_preserving(&self, names: &[&str]) -> io::Result<()> {
+        let preserved = names
+            .iter()
+            .map(|name| checked_name(OsStr::new(name)))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.inner
+            .clear_contents_with_internal_links_preserving(&preserved)
     }
 
     /// Complete the native directory-publication durability boundary.

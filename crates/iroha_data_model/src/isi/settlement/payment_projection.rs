@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     NetworkId,
-    block::{BlockHeader, execution_output::TransactionResultRef},
-    transaction::{Executable, FeeChargeKind, TransactionEntrypoint},
+    block::BlockHeader,
+    transaction::{Executable, FeeChargeKind, TransactionEntrypoint, TransactionResult},
 };
 
 /// A structural or semantic mismatch in unverified native payment source material.
@@ -51,20 +51,19 @@ pub enum AtomicPaymentProjectionError {
 /// # Errors
 /// Refuses unsuccessful execution, foreign network/terms, composite or contract carriers,
 /// unsupported fee kinds and inconsistent Nexus fee outcomes.
-pub fn project_atomic_payment_receipt_unverified<'a>(
+pub fn project_atomic_payment_receipt_unverified(
     expected_network: NetworkId,
     expected_intent: &SettleAtomic,
     header: &BlockHeader,
     entrypoint: &TransactionEntrypoint,
-    result: impl Into<TransactionResultRef<'a>>,
+    result: &TransactionResult,
 ) -> Result<SettlementReceipt, AtomicPaymentProjectionError> {
     use AtomicPaymentProjectionError as Error;
     if expected_intent.network_id != expected_network {
         return Err(Error::NetworkMismatch);
     }
     expected_intent.validate().map_err(Error::InvalidIntent)?;
-    let result = result.into();
-    if result.is_err() {
+    if result.as_ref().is_err() {
         return Err(Error::RejectedExecution);
     }
     let TransactionEntrypoint::External(transaction) = entrypoint else {

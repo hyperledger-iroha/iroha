@@ -64,20 +64,13 @@ application delivery. Failed tags fence the reader; they cannot release an
 unspent grant early. Every transferred guard remains with subscriber and final
 consumer work, including retained gossip and supervised proxy work.
 
-The reader reserves space for the sealed body and its alignment padding only
-after matching the Data header to its grant. Each read appends the bytes received
-and stops at the current record boundary. A buffered record can complete in one
-scheduling turn. The parser retains at most 16 KiB of body storage between records.
-
 Request/Grant/Ping/Pong use fixed, independently precharged transport cells,
 not application Control or Low grants. Remote Ping requests retain a two-token
 burst and one-token refill per half idle interval. An exact authenticated Pong
 retires the sole outstanding local probe without spending remote Ping credit.
 Unknown, duplicate and substituted Pongs fail. Grant/control progress never waits
 on a data credit it must release. One bounded record scheduler gives each high
-class two ranks and each low class one rank. Each scheduling pass tries a blocked
-class at most once. The stream registers before that pass so a concurrently
-released grant or delivered-message guard wakes it for another attempt. FIFO remains within each semantic
+class two ranks and each low class one rank. FIFO remains within each semantic
 source/class; ordinary work is serviced after its retained predecessor releases.
 This removes application-backpressure blockage on an honest ordered stream. It
 cannot bypass earlier bytes that the sender/network never delivers.
@@ -97,6 +90,11 @@ strong PeerId ownership. Reconnect reuses that owner; closing a tenure reclaims
 only its unspent grants after I/O closes. Old delivered work keeps its original
 reservations until physical consumption. Outbound posts likewise reserve
 semantic `H`/`L`/`P` bytes before joining a peer FIFO and keep them through flush.
+The writer encodes a Data frame in its final record allocation before sending
+the Request. After the matching Grant, it authenticates the header and encrypts
+the payload in place. For a frame of `F` bytes, this eliminates a second
+`F`-byte allocation and copy at grant time. The writer reserves its configured
+two-frame allowance through flush.
 
 The network actor has four protected classes: Safety, Lane, Payload and BlockSync.
 The actor class derives from the actual payload, never caller priority. For each

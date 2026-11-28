@@ -6,14 +6,12 @@
 
 use super::*;
 use crate::managed::native_operation::attempts::metadata;
-use crate::managed::native_operation::test_support::{
-    request_only_expiry_ms, wait_for_original_expiry,
-};
 use crate::managed::{
     native_operation::{
         test_support::{
             UnavailablePeers,
             native_fixture::{NativeFixture, NativeReadHttp, balance, quote_instructions},
+            request_only_expiry_ms, wait_for_original_expiry,
         },
         verify_carrier,
     },
@@ -284,9 +282,9 @@ fn funded(prepared: &PreparedLocalnet) -> Funded {
     let economics = provider_economics::derive(&plan, &before).unwrap();
     assert_eq!(
         economics.target_reserve.as_quantity(),
-        &Quantity::from(48_u32)
+        &Quantity::from(24_u32)
     );
-    assert_eq!(economics.top_up.as_quantity(), &Quantity::from(47_u32));
+    assert_eq!(economics.top_up.as_quantity(), &Quantity::from(23_u32));
     let operator = coordinator.authority.issuer_operator_config().unwrap();
     let manager = coordinator.authority.config.clone();
     assert_ne!(operator.account, manager.account);
@@ -545,7 +543,7 @@ fn generated_capacity_uses_real_economics_and_exact_replacement_carrier_during_o
         &coordinator,
         &directory,
         &retained,
-        now_ms().unwrap() + 1_200_000,
+        || now_ms().unwrap() + 1_200_000,
         &options,
     );
     let original_bytes = directory
@@ -877,7 +875,7 @@ fn genuinely_expired_unprepared_capacity_never_renews_authorization_or_performs_
         &fixture.coordinator,
         &directory,
         &retained,
-        request_only_expiry_ms(),
+        request_only_expiry_ms,
         &options,
     );
     let original_bytes = directory

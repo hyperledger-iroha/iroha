@@ -18,7 +18,6 @@ use iroha_data_model::{
     parameter::{Parameter, system::SumeragiNposParameters},
 };
 use ivm::{IVM, IVMHost, syscalls as ivm_sys};
-use ivm_abi::error::VmTrap;
 
 /// Accounts in the fixture World; more than one `CREATE_NFTS_FOR_ALL_USERS` call reads.
 const FIXTURE_ACCOUNTS: u32 = 300;
@@ -85,16 +84,10 @@ fn create_nfts_recipient_prefix_reproduces_the_complete_account_snapshot() {
         let mut bounded_vm = IVM::new(u64::MAX);
         assert_eq!(
             eager
-                .prepare_syscall(
-                    ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
-                    eager_vm.syscall_quote()
-                )
+                .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &eager_vm)
                 .expect("quote the complete snapshot"),
             bounded
-                .prepare_syscall(
-                    ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
-                    bounded_vm.syscall_quote()
-                )
+                .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &bounded_vm)
                 .expect("quote the bounded snapshot"),
         );
         assert_eq!(
@@ -146,10 +139,7 @@ fn create_nfts_transfer_sources_match_effect_authority() {
         }
         let mut vm = IVM::new(1_000_000);
         let quote = host
-            .prepare_syscall(
-                ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS,
-                vm.syscall_quote(),
-            )
+            .prepare_syscall(ivm_sys::SYSCALL_CREATE_NFTS_FOR_ALL_USERS, &vm)
             .expect("quote complete NFT effects");
         let expected_gas = host.create_nfts_for_all_gas_quote();
         assert_eq!(quote, 1_000_000, "preparation reserves the available gas");
@@ -277,7 +267,7 @@ fn zk_root_snapshot_reads_trees_in_place_like_the_owned_projection() {
     owned
         .set_zk_roots_snapshot(&(BTreeMap::from([(asset.clone(), zk_state.clone())])))
         .expect("owned root snapshot");
-    assert_eq!(*borrowed.zk_roots, *owned.zk_roots);
+    assert_eq!(borrowed.zk_roots, owned.zk_roots);
     let snapshot = &borrowed.zk_roots[&asset];
     assert_eq!(snapshot.root_history, zk_state.root_history);
     assert_eq!(snapshot.commitment_count, zk_state.commitments.len());
@@ -479,7 +469,7 @@ fn read_vrf_epoch_seed<QS: QueryStateAccess + Default>(
     let mut vm = IVM::new(10_000);
     vm.set_register(10, epoch);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, vm.syscall_quote())
+        .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &vm)
         .expect("quote VRF epoch seed");
     let gas = host
         .syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &mut vm)
@@ -982,7 +972,7 @@ fn shared_election_hydration_preserves_tally_bytes_and_gas() {
         .set_zk_snapshots_from_state(&view)
         .expect("shared projection");
     assert!(Arc::ptr_eq(&cached.zk_elections, &sibling.zk_elections));
-    assert_eq!(*eager.zk_elections, *cached.zk_elections);
+    assert_eq!(eager.zk_elections, cached.zk_elections);
 
     for id in ["election-1", "missing"] {
         let read = |host: &mut CoreHost| {
@@ -994,7 +984,7 @@ fn shared_election_hydration_preserves_tally_bytes_and_gas() {
             let ptr = super::tests::store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
             vm.set_register(10, ptr);
             let quote = host
-                .prepare_syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, vm.syscall_quote())
+                .prepare_syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, &vm)
                 .unwrap();
             let gas = host
                 .syscall(ivm_sys::SYSCALL_ZK_VOTE_GET_TALLY, &mut vm)
@@ -1020,7 +1010,7 @@ fn read_roots(host: &mut CoreHost, asset_id: &str, max: u32) -> RootsRead {
     let ptr = super::tests::store_tlv(&mut vm, PointerType::NoritoBytes, &payload);
     vm.set_register(10, ptr);
     let quote = host
-        .prepare_syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, vm.syscall_quote())
+        .prepare_syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, &vm)
         .map_err(|error| format!("{error:?}"));
     let gas = host
         .syscall(ivm_sys::SYSCALL_ZK_ROOTS_GET, &mut vm)
@@ -1094,7 +1084,7 @@ fn shared_root_hydration_preserves_root_bytes_and_gas() {
         .set_zk_snapshots_from_state(&view)
         .expect("shared projection");
     assert!(Arc::ptr_eq(&cached.zk_roots, &sibling.zk_roots));
-    assert_eq!(*eager.zk_roots, *cached.zk_roots);
+    assert_eq!(eager.zk_roots, cached.zk_roots);
     assert_identical_root_reads(&mut eager, &mut cached);
     assert_identical_root_reads(&mut eager, &mut sibling);
     drop(view);
@@ -1130,7 +1120,7 @@ fn shared_root_hydration_preserves_root_bytes_and_gas() {
             .set_zk_snapshots_from_state(&transaction)
             .expect("edited projection");
         assert!(!Arc::ptr_eq(&baseline.zk_roots, &cached_edit.zk_roots));
-        assert_eq!(*eager_edit.zk_roots, *cached_edit.zk_roots);
+        assert_eq!(eager_edit.zk_roots, cached_edit.zk_roots);
         assert_identical_root_reads(&mut eager_edit, &mut cached_edit);
 
         // An invalid edit is rejected without replacing the installed snapshot.
@@ -1143,7 +1133,7 @@ fn shared_root_hydration_preserves_root_bytes_and_gas() {
         let installed = Arc::clone(&cached_edit.zk_roots);
         assert!(matches!(
             cached_edit.set_zk_snapshots_from_state(&transaction),
-            Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+            Err(ivm::VMError::NoritoInvalid)
         ));
         assert!(Arc::ptr_eq(&installed, &cached_edit.zk_roots));
         // Dropping the transaction rolls every tree edit back.

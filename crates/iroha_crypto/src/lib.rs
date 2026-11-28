@@ -133,7 +133,7 @@ pub use blake2;
 mod prepared_decode;
 pub use prepared_decode::{
     PreparedCryptoDecodeError, PreparedPublicKeyDecode, PreparedSignatureDecode,
-    PublicKeyDecodeAdmissionError, PublicKeyJsonAdmissionError, RetainedPublicKeyDecodeError,
+    PublicKeyDecodeAdmissionError, PublicKeyJsonAdmissionError,
 };
 mod public_key_allocation;
 mod public_key_decode;
@@ -745,7 +745,10 @@ impl From<PrivateKey> for KeyPair {
 impl From<(ed25519::PublicKey, ed25519::PrivateKey)> for KeyPair {
     fn from((public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey)) -> Self {
         Self {
-            public_key: PublicKey::new(PublicKeyFull::Ed25519(public_key)),
+            public_key: PublicKey(PublicKeyCompact::new(
+                Algorithm::Ed25519,
+                public_key.as_bytes(),
+            )),
             private_key: PrivateKey(Box::new(Secret::new(PrivateKeyInner::Ed25519(private_key)))),
         }
     }
@@ -822,7 +825,7 @@ impl PublicKeyMaterial<'_> {
 /// Used only for signature verification.
 #[derive(Clone)]
 enum PublicKeyFull {
-    Ed25519(ed25519::PublicKey),
+    Ed25519(Ed25519ParsedPublicKey),
     Secp256k1(secp256k1::PublicKey),
     #[cfg(feature = "bls")]
     BlsNormal {
@@ -843,7 +846,7 @@ fn parse_public_key_material(
     record_public_key_validation_call();
     match algorithm {
         Algorithm::Ed25519 => {
-            ed25519::Ed25519Sha512::parse_public_key(payload).map(PublicKeyFull::Ed25519)
+            Ed25519ParsedPublicKey::parse_cached(payload).map(PublicKeyFull::Ed25519)
         }
         Algorithm::Secp256k1 => {
             secp256k1::EcdsaSecp256k1Sha256::parse_public_key(payload).map(PublicKeyFull::Secp256k1)
@@ -968,9 +971,7 @@ impl Zeroize for PublicKeyCompact {
         self.algorithm_and_payload = ConstVec::from(bytes);
     }
 }
-/// Parsed Ed25519 public key for hot-path verification reuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ed25519ParsedPublicKey(signature::ed25519::PublicKey);
+pub use signature::ed25519::Ed25519ParsedPublicKey;
 /// Reusable scratch storage for Ed25519 batch verification.
 #[derive(Debug, Default)]
 pub struct Ed25519BatchScratch<'a> {
@@ -990,13 +991,6 @@ impl Ed25519BatchScratch<'_> {
         self.miss_original_indices.clear();
     }
 }
-impl Ed25519ParsedPublicKey {
-    /// Raw canonical Ed25519 public-key bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
-    }
-}
 // Batch verification helpers (deterministic), exposed for admission-time grouping
 // across transaction signatures.
 /// Parse an Ed25519 public key once for reuse in batch verification.
@@ -1004,9 +998,7 @@ impl Ed25519ParsedPublicKey {
 /// # Errors
 /// Returns [`Error::Parse`] if the key payload is not a canonical, non-weak Ed25519 public key.
 pub fn ed25519_parse_public_key(payload: &[u8]) -> Result<Ed25519ParsedPublicKey, Error> {
-    signature::ed25519::Ed25519Sha512::parse_public_key(payload)
-        .map(Ed25519ParsedPublicKey)
-        .map_err(Error::from)
+    Ed25519ParsedPublicKey::parse_cached(payload).map_err(Error::from)
 }
 /// Check a fixed Ed25519 public-key candidate against the canonical strict key relation.
 ///
@@ -1156,7 +1148,7 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
         .zip(public_keys.iter())
         .enumerate()
     {
-        if signature::ed25519::is_verify_ok_cached(&public_key.0, message, signature) {
+        if signature::ed25519::is_verify_ok_cached(public_key.as_dalek(), message, signature) {
             cached_hits = cached_hits.saturating_add(1);
             continue;
         }
@@ -1168,7 +1160,7 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
             .push(signature::ed25519::Ed25519Sha512::parse_signature(
                 signature,
             )?);
-        scratch.public_keys.push(public_key.0);
+        scratch.public_keys.push(*public_key.as_dalek());
     }
     if scratch.miss_original_indices.is_empty() {
         return Ok(());
@@ -2078,9 +2070,12 @@ impl PublicKey {
     pub fn from_private_key(private_key: &PrivateKey) -> Result<Self, Error> {
         use crate::secrecy::ExposeSecret;
         let inner = match private_key.0.expose_secret() {
-            PrivateKeyInner::Ed25519(secret) => PublicKeyFull::Ed25519(
-                ed25519::Ed25519Sha512::keypair(KeyGenOption::FromPrivateKey(secret.clone())).0,
-            ),
+            PrivateKeyInner::Ed25519(secret) => {
+                return Ok(Self(PublicKeyCompact::new(
+                    Algorithm::Ed25519,
+                    secret.verifying_key().as_bytes(),
+                )));
+            }
             PrivateKeyInner::Secp256k1(secret) => PublicKeyFull::Secp256k1(
                 secp256k1::EcdsaSecp256k1Sha256::keypair(KeyGenOption::FromPrivateKey(
                     secret.clone(),

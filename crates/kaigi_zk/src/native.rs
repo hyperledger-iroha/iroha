@@ -187,7 +187,7 @@ pub struct NativeVerifierV1 {
 impl NativeVerifierV1 {
     fn new(relation: NativeRelationV1) -> Result<Self, NativeVerifierInitError> {
         let k = relation.k();
-        let params = PinnedParams::<Eq>::derive(k).map_err(NativeVerifierInitError::Params)?;
+        let params = PinnedParams::<Eq>::for_domain(k).map_err(NativeVerifierInitError::Params)?;
         let (binding, vk) = match relation {
             NativeRelationV1::Authorization => keygen_vk_with_binding_v2(
                 &params,
@@ -390,6 +390,32 @@ mod tests {
             segment_index: 1,
             duration_ms: 1200,
             billed_gas: 34,
+        }
+    }
+    #[test]
+    fn registered_keys_and_descriptors_match_transparent_parameter_derivation() {
+        // Digests of the public material generated from independently derived Vesta parameters.
+        for (relation, key, descriptor) in [
+            (
+                NativeRelationV1::Authorization,
+                "ebf1263c074d9d3235d829e196e1076c09206dca7fd6b600f085e783c959becd",
+                "5796fdadb31dfaa104623f44a7f62bb63bf978460fc3fb4aa77c677771d97833",
+            ),
+            (
+                NativeRelationV1::Usage,
+                "15a27afca6ec571c555046d9526a3b339d0bec9fd16d17a120cf2bb9fe4d134b",
+                "0da4480e4e3daed97d149add298014ae6bd9d00c426273e502eb08395a1827a1",
+            ),
+        ] {
+            let verifier = relation.verifier().unwrap();
+            assert_eq!(
+                iroha_crypto::Hash::new(verifier.key_bytes()).to_string(),
+                key
+            );
+            assert_eq!(
+                iroha_crypto::Hash::new(verifier.descriptor_bytes()).to_string(),
+                descriptor
+            );
         }
     }
     #[test]

@@ -53,7 +53,6 @@ use iroha_model_base::{name::Name, state_path::StatePath};
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use ivm::host::IVMHost;
 use ivm::{VMError as IvmError, analysis::ProgramAnalysisError};
-use ivm_abi::error::{VmErrorRef, VmTrap};
 use mv::storage::StorageReadOnly;
 use norito::{codec::Encode as NoritoEncode, streaming::CapabilityFlags};
 #[cfg(test)]
@@ -524,6 +523,18 @@ fn authorize_and_prepare_raw_contract_dispatch<R: StateReadOnly>(
         entrypoint: selector,
     };
     Ok((call_context, runtime_context, authorization))
+}
+#[cfg(any(test, feature = "iroha-core-tests"))]
+fn validate_bound_contract_manifest(
+    manifest: &ContractManifest,
+    summary: &ProgramSummary,
+) -> Result<(), OverlayBuildError> {
+    crate::smartcontracts::ivm::validate_manifest_hashes(
+        manifest,
+        summary.code_hash,
+        summary.abi_hash,
+    )
+    .map_err(OverlayBuildError::HeaderPolicy)
 }
 fn map_program_analysis_error(err: ProgramAnalysisError) -> OverlayBuildError {
     match err {
@@ -1260,7 +1271,7 @@ impl OverlayEffect {
         match &self.payload {
             QueuedEffectPayload::Instruction(instruction) => Some(instruction),
             QueuedEffectPayload::AttachedX509(action) => Some(action.instruction()),
-            QueuedEffectPayload::Emission(_) | QueuedEffectPayload::CarrierWrite(_) => None,
+            QueuedEffectPayload::Emission(_) => None,
         }
     }
     fn plain_instruction(instruction: InstructionBox) -> Self {
@@ -1297,7 +1308,7 @@ pub struct TxOverlay {
     entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     lifecycle_completion: Option<OverlayLifecycleCompletion>,
     ivm_gas_used: Option<u64>,
-    completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    completed_axt: Vec<ivm::axt::HostAxtState>,
     durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     durable_state_authorizations:
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
@@ -1639,7 +1650,7 @@ impl TxOverlay {
         instructions: Vec<InstructionBox>,
         execution_contexts: Vec<OverlayInstructionExecutionContext>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<ivm::axt::HostAxtState>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
@@ -1701,7 +1712,7 @@ impl TxOverlay {
     fn from_queued_execution(
         queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<ivm::axt::HostAxtState>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
@@ -1736,7 +1747,7 @@ impl TxOverlay {
     fn from_ivm_proved_execution(
         queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<ivm::axt::HostAxtState>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
@@ -1793,9 +1804,7 @@ impl TxOverlay {
                     }
                     // TODO(I.3): independent overlay/replay roots do not own original
                     // signed attachment invocation custody and remain unsupported.
-                    QueuedEffectPayload::AttachedX509(_) | QueuedEffectPayload::CarrierWrite(_) => {
-                        usize::MAX
-                    }
+                    QueuedEffectPayload::AttachedX509(_) => usize::MAX,
                 })
                 .fold(0usize, usize::saturating_add)
         })
@@ -1925,15 +1934,6 @@ impl TxOverlay {
         if self
             .effects
             .iter()
-            .any(|effect| matches!(&effect.payload, QueuedEffectPayload::CarrierWrite(_)))
-        {
-            return Err(ValidationFail::NotPermitted(
-                "carrier writes require their original signed invocation".into(),
-            ));
-        }
-        if self
-            .effects
-            .iter()
             .any(|effect| matches!(&effect.payload, QueuedEffectPayload::AttachedX509(_)))
         {
             // TODO(I.3): bind replay roots to the original signed owner before
@@ -2050,11 +2050,6 @@ impl TxOverlay {
                 let effect_authority =
                     execution_context.map_or(authority, |context| &context.authority);
                 match effect.payload {
-                    QueuedEffectPayload::CarrierWrite(_) => {
-                        return Err(ValidationFail::NotPermitted(
-                            "carrier writes require their original signed invocation".into(),
-                        ));
-                    }
                     QueuedEffectPayload::AttachedX509(_) => {
                         return Err(ValidationFail::NotPermitted(
                             "X.509 original attachment custody cannot be applied through an independent overlay root".into(),
@@ -2262,7 +2257,7 @@ fn tx_overlay_from_host_queued<R: StateReadOnly>(
     state_ro: &R,
     queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
     ivm_gas_used: u64,
-    completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    completed_axt: Vec<ivm::axt::HostAxtState>,
     durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     durable_state_authorizations: BTreeMap<
         StatePath,
@@ -2494,14 +2489,16 @@ where
             let code_hash = identity.code_hash;
             let artifact_id = ContractArtifactId::for_address(&call.contract_address, code_hash)
                 .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let manifest =
-                code::registered_manifest::RegisteredManifest::get(state_ro.world(), &artifact_id)
-                    .ok_or_else(|| {
-                        OverlayBuildError::ContractCall(format!(
-                            "contract instance `{}` has no manifest",
-                            call.contract_address
-                        ))
-                    })?;
+            let manifest = state_ro
+                .world()
+                .contract_manifests()
+                .get(&artifact_id)
+                .ok_or_else(|| {
+                    OverlayBuildError::ContractCall(format!(
+                        "contract instance `{}` has no manifest",
+                        call.contract_address
+                    ))
+                })?;
             let code_bytes = state_ro
                 .world()
                 .contract_code()
@@ -2534,12 +2531,7 @@ where
                 state_ro.pipeline().ivm_max_cycles_upper_bound,
                 &meta,
             )?;
-            crate::smartcontracts::ivm::validate_manifest_hash_fields(
-                manifest.hashes(),
-                summary.code_hash,
-                summary.abi_hash,
-            )
-            .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_bound_contract_manifest(manifest, &summary)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, code_bytes.as_ref())?;
             let lifecycle_transition = crate::executor::validate_prepared_contract_lifecycle_call(
                 state_ro.world(),
@@ -3060,14 +3052,16 @@ where
             let code_hash = identity.code_hash;
             let artifact_id = ContractArtifactId::for_address(&call.contract_address, code_hash)
                 .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let manifest =
-                code::registered_manifest::RegisteredManifest::get(state_ro.world(), &artifact_id)
-                    .ok_or_else(|| {
-                        OverlayBuildError::ContractCall(format!(
-                            "contract instance `{}` has no manifest",
-                            call.contract_address
-                        ))
-                    })?;
+            let manifest = state_ro
+                .world()
+                .contract_manifests()
+                .get(&artifact_id)
+                .ok_or_else(|| {
+                    OverlayBuildError::ContractCall(format!(
+                        "contract instance `{}` has no manifest",
+                        call.contract_address
+                    ))
+                })?;
             let code_bytes = state_ro
                 .world()
                 .contract_code()
@@ -3099,12 +3093,7 @@ where
                 state_ro.pipeline().ivm_max_cycles_upper_bound,
                 &meta,
             )?;
-            crate::smartcontracts::ivm::validate_manifest_hash_fields(
-                manifest.hashes(),
-                summary.code_hash,
-                summary.abi_hash,
-            )
-            .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_bound_contract_manifest(manifest, &summary)?;
             let tx_gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, code_bytes.as_ref())?;
             let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
@@ -3572,14 +3561,16 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
             let code_hash = identity.code_hash;
             let artifact_id = ContractArtifactId::for_address(&call.contract_address, code_hash)
                 .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let manifest =
-                code::registered_manifest::RegisteredManifest::get(state_ro.world(), &artifact_id)
-                    .ok_or_else(|| {
-                        OverlayBuildError::ContractCall(format!(
-                            "contract instance `{}` has no manifest",
-                            call.contract_address
-                        ))
-                    })?;
+            let manifest = state_ro
+                .world()
+                .contract_manifests()
+                .get(&artifact_id)
+                .ok_or_else(|| {
+                    OverlayBuildError::ContractCall(format!(
+                        "contract instance `{}` has no manifest",
+                        call.contract_address
+                    ))
+                })?;
             let code_bytes = state_ro
                 .world()
                 .contract_code()
@@ -3614,12 +3605,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 require_ivm_gas_limit(tx.fee_payment_intent())?,
                 NonZeroU64::new(max_gas_cap).map(NonZeroU64::get),
             );
-            crate::smartcontracts::ivm::validate_manifest_hash_fields(
-                manifest.hashes(),
-                summary.code_hash,
-                summary.abi_hash,
-            )
-            .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_bound_contract_manifest(manifest, &summary)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, code_bytes.as_ref())?;
             let lifecycle_transition = crate::executor::validate_prepared_contract_lifecycle_call(
                 state_ro.world(),
@@ -4058,7 +4044,6 @@ mod tests_overlay_manifest {
     use iroha_primitives::json::Json;
     use iroha_primitives::nonzero;
     use iroha_test_samples::gen_account_in;
-    use ivm_abi::error::{VmDeferral, VmTrap};
     fn build_wonderland_account(authority: &AccountId) -> iroha_data_model::account::Account {
         iroha_data_model::account::Account::new(authority.clone()).build(authority)
     }
@@ -4261,8 +4246,7 @@ mod tests_overlay_manifest {
                 .may_change_with_live_state()
         );
         assert!(
-            OverlayBuildError::IvmRun(ivm::VMError::Trap(VmTrap::PermissionDenied))
-                .may_change_with_live_state()
+            OverlayBuildError::IvmRun(ivm::VMError::PermissionDenied).may_change_with_live_state()
         );
         assert!(!OverlayBuildError::IvmHeaderParse.may_change_with_live_state());
         assert!(
@@ -4270,8 +4254,7 @@ mod tests_overlay_manifest {
                 .may_change_with_live_state()
         );
         assert!(
-            !OverlayBuildError::IvmLoad(ivm::VMError::Trap(VmTrap::InvalidMetadata))
-                .may_change_with_live_state()
+            !OverlayBuildError::IvmLoad(ivm::VMError::InvalidMetadata).may_change_with_live_state()
         );
         assert!(
             !OverlayBuildError::StateRequiredSyscall(ivm::syscalls::SYSCALL_AXT_BEGIN)
@@ -4929,21 +4912,15 @@ mod tests_overlay_manifest {
                 .expect_err("state-free execution must apply the generic syscall profile");
             assert!(match (
                 &(error),
-                &(OverlayBuildError::IvmLoad(ivm::VMError::Trap(
-                    VmTrap::GenericSyscallNotAllowed { syscall }
-                )))
+                &(OverlayBuildError::IvmLoad(ivm::VMError::GenericSyscallNotAllowed { syscall }))
             ) {
                 (
-                    OverlayBuildError::IvmLoad(ivm::VMError::Trap(
-                        VmTrap::GenericSyscallNotAllowed {
-                            syscall: actual_field_0,
-                        },
-                    )),
-                    OverlayBuildError::IvmLoad(ivm::VMError::Trap(
-                        VmTrap::GenericSyscallNotAllowed {
-                            syscall: expected_field_0,
-                        },
-                    )),
+                    OverlayBuildError::IvmLoad(ivm::VMError::GenericSyscallNotAllowed {
+                        syscall: actual_field_0,
+                    }),
+                    OverlayBuildError::IvmLoad(ivm::VMError::GenericSyscallNotAllowed {
+                        syscall: expected_field_0,
+                    }),
                 ) => actual_field_0 == expected_field_0,
                 _ => false,
             });
@@ -6981,10 +6958,10 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
         let original = budget.try_reserve_bytes(1).unwrap_err();
         let error = map_artifact_admission_error(ivm::ContractArtifactError::preparation(
             "instruction admission",
-            ivm::VMError::Deferred(VmDeferral::AllocationDeferred(original.clone())),
+            ivm::VMError::AllocationDeferred(original.clone()),
         ));
         assert!(
-            matches!(error, OverlayBuildError::IvmLoad(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(ref retained))) if retained == &original)
+            matches!(error, OverlayBuildError::IvmLoad(ivm::VMError::AllocationDeferred(ref retained)) if retained == &original)
         );
         let invalid = ivm::ContractArtifactError::invalid("missing canonical instruction");
         let diagnostic = invalid.to_string();
@@ -7371,7 +7348,7 @@ fn validate_c10_header_policy(meta: &ivm::ProgramMetadata) -> Result<(), IvmAdmi
     match (meta.mode & ivm::ivm_mode::ZK != 0, meta.max_cycles) {
         (true, 0) => Err(IvmAdmissionError::MissingMaxCycles),
         (false, max_cycles) if max_cycles != 0 => Err(IvmAdmissionError::BytecodeDecodingFailed(
-            ivm::VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles }).to_string(),
+            ivm::VMError::MaxCyclesWithoutZk { max_cycles }.to_string(),
         )),
         _ => Ok(()),
     }
@@ -7418,15 +7395,15 @@ mod tests {
     fn ivm_proved_axt_only_replay_is_not_dropped() {
         use iroha_data_model::block::BlockHeader;
         use iroha_primitives::nonzero;
-        let (descriptor, binding) = ivm_abi::axt::AxtDescriptor::builder()
+        let (descriptor, binding) = ivm::axt::AxtDescriptor::builder()
             .dataspace(iroha_model_base::topology::DataSpaceId::UNIVERSAL)
             .build_with_binding()
             .expect("AXT descriptor");
-        let mut completed = ivm_abi::axt::HostAxtState::new(descriptor, binding);
+        let mut completed = ivm::axt::HostAxtState::new(descriptor, binding);
         completed
             .record_proof(
                 iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-                Some(ivm_abi::axt::ProofBlob {
+                Some(ivm::axt::ProofBlob {
                     payload: vec![1],
                     expiry_slot: None,
                 }),
@@ -8348,8 +8325,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
             transaction::Executable,
         };
         use iroha_model_base::topology::DataSpaceId;
-        use ivm::{pointer_abi::PointerType, syscalls as ivm_sys};
-        use ivm_abi::axt;
+        use ivm::{axt, pointer_abi::PointerType, syscalls as ivm_sys};
         use ivm_abi::baseline::encoding;
         use ivm_abi::baseline::instruction;
         use std::sync::Arc;
@@ -8902,12 +8878,12 @@ fn run_vm(vm: &mut ivm::IVM) -> Result<(), OverlayBuildError> {
     clear_axt_reject(vm);
     match vm.run() {
         Ok(()) => Ok(()),
-        Err(ivm::VMError::Trap(VmTrap::AmxBudgetExceeded {
+        Err(ivm::VMError::AmxBudgetExceeded {
             dataspace,
             stage,
             elapsed_ms,
             budget_ms,
-        })) => {
+        }) => {
             let violation = AmxBudgetViolation {
                 dataspace,
                 stage,
@@ -8921,7 +8897,7 @@ fn run_vm(vm: &mut ivm::IVM) -> Result<(), OverlayBuildError> {
         Err(err) => {
             if matches!(
                 err.as_unmetered(),
-                VmErrorRef::Trap(VmTrap::HostOutputBudgetExceeded { .. })
+                ivm::VMError::HostOutputBudgetExceeded { .. }
             ) {
                 return Err(OverlayBuildError::IvmRun(err));
             }
@@ -8953,12 +8929,12 @@ fn finish_vm_run_with_host<QS: crate::smartcontracts::ivm::host::QueryStateAcces
 ) -> Result<(), OverlayBuildError> {
     match result {
         Ok(()) => Ok(()),
-        Err(ivm::VMError::Trap(VmTrap::AmxBudgetExceeded {
+        Err(ivm::VMError::AmxBudgetExceeded {
             dataspace,
             stage,
             elapsed_ms,
             budget_ms,
-        })) => {
+        }) => {
             let violation = AmxBudgetViolation {
                 dataspace,
                 stage,
@@ -8972,7 +8948,7 @@ fn finish_vm_run_with_host<QS: crate::smartcontracts::ivm::host::QueryStateAcces
         Err(err) => {
             if matches!(
                 err.as_unmetered(),
-                VmErrorRef::Trap(VmTrap::HostOutputBudgetExceeded { .. })
+                ivm::VMError::HostOutputBudgetExceeded { .. }
             ) {
                 return Err(OverlayBuildError::IvmRun(err));
             }
@@ -9284,7 +9260,7 @@ pub(crate) fn validate_ivm_proved_durable_authorizations(
 #[derive(Debug)]
 pub(crate) struct IvmProvedReplay {
     pub(crate) queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
-    pub(crate) completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    pub(crate) completed_axt: Vec<ivm::axt::HostAxtState>,
     pub(crate) durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     pub(crate) durable_state_authorizations:
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,

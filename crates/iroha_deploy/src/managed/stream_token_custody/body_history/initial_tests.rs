@@ -7,7 +7,7 @@ use crate::managed::{
     native_operation::{
         authorization::DispatchAuthorization,
         test_support::{
-            UnavailablePeers,
+            EXPIRY_FIXTURE_WINDOW_MS, UnavailablePeers,
             native_fixture::{NativeFixture, NativeReadHttp, quote_instructions},
             provider_id,
         },
@@ -231,8 +231,8 @@ fn prepare_expired_initial(temporary: &tempfile::TempDir) -> ExpiredInitial {
     let now = now_ms().unwrap();
     let short = ManagedCustodyEnrollmentInterval {
         issued_at_unix_ms: now,
-        expires_at_unix_ms: now + 6_000,
-        deadline_unix_ms: now + 3_000,
+        expires_at_unix_ms: now + 2 * EXPIRY_FIXTURE_WINDOW_MS,
+        deadline_unix_ms: now + EXPIRY_FIXTURE_WINDOW_MS,
     };
     assert!(short.expires_at_unix_ms - short.issued_at_unix_ms < policy.max_validity_ms);
     let unsigned = owner
@@ -277,7 +277,10 @@ fn prepare_expired_initial(temporary: &tempfile::TempDir) -> ExpiredInitial {
     );
     assert!(!old_wallet.join("payload.json").exists());
     assert!(!old_wallet.join("operation.json").exists());
-    wait_until(short.expires_at_unix_ms, Duration::from_secs(8));
+    wait_until(
+        short.expires_at_unix_ms,
+        Duration::from_millis(2 * EXPIRY_FIXTURE_WINDOW_MS) + Duration::from_secs(2),
+    );
     let peers = UnavailablePeers::start(&prepared);
     let expired = owner
         .recover_enroll_selected_if_present(

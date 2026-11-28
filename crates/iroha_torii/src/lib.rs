@@ -71,9 +71,6 @@ mod response_memory_custody;
 mod sccp;
 mod sns_lease;
 mod staking_preparation;
-#[cfg(all(feature = "app_api", feature = "bench"))]
-#[doc(hidden)]
-pub mod stream_bench_support;
 mod stream_control;
 mod stream_read_authorization;
 mod stream_token_custody_proof;
@@ -303,7 +300,9 @@ use iroha_data_model::{
         EventBox,
         pipeline::{BlockStatus, PipelineEventBox, TransactionStatus},
     },
-    transaction::{SignedTransaction, signed::TransactionEntrypoint},
+    transaction::{
+        SignedTransaction, error::TransactionRejectionReason, signed::TransactionEntrypoint,
+    },
 };
 use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanResolveAccountAlias,
@@ -1228,6 +1227,7 @@ mod frame_test_support;
 #[cfg(feature = "app_api")]
 mod gov;
 mod iso20022_bridge;
+pub use iso20022_bridge::verify_iso_native_payment;
 mod limits;
 mod mcp;
 #[cfg(feature = "app_api")]
@@ -2600,7 +2600,6 @@ struct AppState {
     recipient_lookup_rate_limiter: limits::RateLimiter,
     da_ingest: iroha_config::parameters::actual::DaIngest,
     da_ingest_compute_inflight: Arc<tokio::sync::Semaphore>,
-    da_upload_finishes: Arc<tokio::sync::Semaphore>,
     da_spooler: Option<Arc<da::DaSpooler>>,
     sumeragi: Option<iroha_core::sumeragi::node::NodeHandle>,
     #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -3160,7 +3159,7 @@ impl PipelineStatusCache {
         kind: PipelineStatusKind,
         observed_at: Instant,
         entrypoint: &TransactionEntrypoint,
-        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+        result: &iroha_data_model::transaction::TransactionResult,
     ) {
         let (entry_kind, rejection) = match result.as_ref() {
             Ok(_) => (kind, None),
@@ -3559,10 +3558,8 @@ fn reconcile_iso_bridge_transactions(
                 )?;
             }
             CanonicalTransactionOutcome::Rejected { reason, .. } => {
-                let transitioned = runtime.mark_profiled_transaction_rejected(
-                    &transaction_hash,
-                    Some(reason.as_borrowed()),
-                );
+                let transitioned =
+                    runtime.mark_transaction_rejected(&transaction_hash, Some(&reason));
                 iso_bridge_transition_completed(
                     runtime,
                     &transaction_hash,
@@ -5519,11 +5516,6 @@ async fn capture_response_format(
     let (format, deferred_native_negotiation) =
         match utils::negotiate_response_format(accept.as_ref()) {
             Ok(format) => (format, false),
-            // The vendor representation has its own exact preference even when the
-            // client explicitly excludes the baseline JSON representation.
-            Err(_) if safe_method && req.extensions().get::<MatchedRouteMetadata>().is_some_and(|route|
-                route.stable_route_id() == route_catalog::contracts_and_verification_keys::CONTRACTS_ARTIFACTS_BY_DATASPACE_ID_BY_CODE_HASH_GET.stable_route_id()
-            ) && utils::prefers_c10_manifest(accept.as_ref()) => (ResponseFormat::Json, true),
             Err(mut response) if !safe_method || !allows_native_response => {
                 append_vary_accept(response.headers_mut());
                 return Ok(response);
@@ -24850,16 +24842,6 @@ fn validate_norito_websocket_handshake(
     headers: &axum::http::HeaderMap,
     raw_query: Option<&str>,
 ) -> Result<(), Error> {
-    select_norito_websocket_protocol(headers, raw_query, false).map(|_| ())
-}
-
-#[cfg(feature = "app_api")]
-fn select_norito_websocket_protocol(
-    headers: &axum::http::HeaderMap,
-    raw_query: Option<&str>,
-    c10_event_stream: bool,
-) -> Result<&'static str, Error> {
-    use iroha_data_model::ivm_c10::events::C10_EVENT_SUBPROTOCOL;
     if headers.contains_key("last-event-id") {
         return Err(Error::AppQueryValidation {
             code: "stream_resume_unsupported",
@@ -24896,18 +24878,7 @@ fn select_norito_websocket_protocol(
             code: "websocket_subprotocol_required",
             message: format!("Sec-WebSocket-Protocol must be `{NORITO_V1_WEBSOCKET_SUBPROTOCOL}`."),
         }),
-        [protocol] if *protocol == NORITO_V1_WEBSOCKET_SUBPROTOCOL => {
-            Ok(NORITO_V1_WEBSOCKET_SUBPROTOCOL)
-        }
-        [protocol] if c10_event_stream && *protocol == C10_EVENT_SUBPROTOCOL => {
-            Ok(C10_EVENT_SUBPROTOCOL)
-        }
-        _ if c10_event_stream => Err(Error::AppQueryValidation {
-            code: "websocket_subprotocol_unsupported",
-            message: format!(
-                "Offer exactly one event subprotocol: `{NORITO_V1_WEBSOCKET_SUBPROTOCOL}` or `{C10_EVENT_SUBPROTOCOL}`."
-            ),
-        }),
+        [protocol] if *protocol == NORITO_V1_WEBSOCKET_SUBPROTOCOL => Ok(()),
         _ => Err(Error::AppQueryValidation {
             code: "websocket_subprotocol_unsupported",
             message: format!(
@@ -25183,17 +25154,13 @@ async fn handler_subscription_ws(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Error> {
-    let protocol = select_norito_websocket_protocol(&headers, raw_query.as_deref(), true)?;
+    validate_norito_websocket_handshake(&headers, raw_query.as_deref())?;
     let visibility =
         torii_dataspace_context_from_headers(&app, &headers, &method, &uri, "v1/events/ws").await?;
     // Subscribe before upgrade to buffer events emitted during the WS handshake.
-    let events_rx = if protocol == iroha_data_model::ivm_c10::events::C10_EVENT_SUBPROTOCOL {
-        routing::event::EventReceiver::C10(app.state.subscribe_c10_event_blocks())
-    } else {
-        routing::event::EventReceiver::Baseline(app.events.subscribe())
-    };
+    let events_rx = app.events.subscribe();
     let ws = ws
-        .protocols([protocol])
+        .protocols([NORITO_V1_WEBSOCKET_SUBPROTOCOL])
         .max_message_size(STREAM_SUBSCRIPTION_MAX_MESSAGE_BYTES)
         .max_frame_size(STREAM_SUBSCRIPTION_MAX_MESSAGE_BYTES);
     let preauth_guard = take_preauth_upgrade_guard(preauth_guard);
@@ -25201,7 +25168,7 @@ async fn handler_subscription_ws(
     Ok(core::future::ready(ws.on_upgrade(move |ws| async move {
         let _ = Box::pin(crate::panic_recovery::catch_async_recoverable(async move {
             let _preauth_guard = preauth_guard;
-            let stream = routing::event::handle_negotiated_event_stream(
+            let stream = routing::event::handle_events_stream_with_receiver_visible(
                 events_rx,
                 ws,
                 app.ws_message_timeout,
@@ -25405,9 +25372,6 @@ async fn handler_get_contract_code(
 ) -> Result<AxResponse, Error> {
     let artifact_id = routing::parse_contract_artifact_path(&dataspace_id, &code_hash)?;
     admit_contract_artifact_read(&app, &headers, remote, &verified.account, artifact_id).await?;
-    if utils::prefers_c10_manifest(headers.get(axum::http::header::ACCEPT)) {
-        return routing::handle_get_c10_contract_code(&app.state, artifact_id);
-    }
     routing::handle_get_contract_code(app.state.clone(), artifact_id)
         .await
         .map(IntoResponse::into_response)
@@ -38703,12 +38667,9 @@ impl Torii {
         #[cfg(feature = "app_api")]
         {
             let body_limit = self.transaction_max_content_len;
-            let part_limit =
-                body_limit.min(iroha_torii_shared::da::upload::DA_UPLOAD_REQUEST_MAX_BYTES);
             mount_catalog_route_rows!(
                 builder, data_availability;
                 INGEST => limited_canonical_account_post(da::handler_post_da_ingest, app_state, body_limit, body_limit);
-                INGEST_PARTS => limited_canonical_account_post(da::handler_post_da_parts, app_state, part_limit, part_limit);
                 MANIFEST => public_get(da::handler_get_da_manifest);
             );
         }
@@ -39900,9 +39861,6 @@ impl Torii {
                 GOV_PARLIAMENT_ATTEMPT_READ => canonical_account_get(handler_gov_parliament_attempt_read, app_state, 0);
                 GOV_PARLIAMENT_ATTEMPT_PLAN => canonical_account_get(handler_gov_parliament_attempt_plan, app_state, 0);
                 GOV_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(handler_gov_parliament_transition_draft, app_state, runtime_governance_body_limit);
-                GOV_ANONYMOUS_PARLIAMENT_ATTEMPT_DRAFT => canonical_account_post(gov::anonymous_drafts::attempt, app_state, runtime_governance_body_limit);
-                GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(gov::anonymous_drafts::transition, app_state, runtime_governance_body_limit);
-                GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT => canonical_account_post(gov::anonymous_drafts::credential, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_BALLOT_SUBMIT => limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);
                 GOV_ANONYMOUS_BALLOT_BOARD_READ => public_get(handler_gov_anonymous_ballot_board_read);
                 GOV_ANONYMOUS_BALLOT_ATTEMPT_READ => public_get(handler_gov_anonymous_parliament_attempt_read);
@@ -42496,9 +42454,6 @@ ingress,
             "da_ingest.max_concurrent_compute_jobs",
             self.da_ingest.max_concurrent_compute_jobs.get(),
         )?;
-        let da_upload_finishes = Arc::new(tokio::sync::Semaphore::new(
-            da_ingest_max_concurrent_compute_jobs,
-        ));
         let da_ingest_compute_inflight = Arc::new(tokio::sync::Semaphore::new(
             da_ingest_max_concurrent_compute_jobs,
         ));
@@ -42674,7 +42629,6 @@ ingress,
             recipient_lookup_rate_limiter: self.recipient_lookup_rate_limiter.clone(),
             da_ingest: self.da_ingest.clone(),
             da_ingest_compute_inflight,
-            da_upload_finishes,
             da_spooler: da_runtime.spooler,
             sumeragi: self.sumeragi.clone(),
             #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -42933,147 +42887,136 @@ ingress,
             )
         })?;
         let route_index = mounted_manifest.route_index();
-        // Every global middleware below wraps each mounted route and the fallback
-        // exactly as a chain of `Router::layer` calls would, in the same order
-        // (the first `ServiceBuilder` layer is the outermost). Composing them into
-        // one stack and applying it with a single `Router::layer` boxes each route
-        // once instead of once per middleware. Axum's `Route` deep-clones its boxed
-        // service on every call and `from_fn` clones its inner service per request,
-        // so one box per middleware made every request re-clone and re-allocate the
-        // remainder of the stack at each of the ~22 levels.
-        //
-        // The onboarding gate sits outside media parsing but inside the listener-wide
-        // API-token gate: exact onboarding authentication wins over malformed
-        // Accept/Content-Type and body input without changing the precedence of the
-        // deployment-wide credential.
+        let router = router
+            .fallback(handler_route_not_found_or_sorafs_site)
+            .layer(axum::middleware::from_fn(enforce_route_timeout));
+        // App admission stays inside authentication but outside body extractors.
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            enforce_app_routed_read_http_admission,
+        ));
+        // Strict media negotiation belongs inside pre-auth and API-token
+        // admission. An unauthenticated or over-capacity caller must receive
+        // that primary rejection without first exercising header grammar or
+        // representation parsing.
+        let mut router = router
+            .layer(axum::middleware::from_fn(capture_response_format))
+            .layer(axum::middleware::from_fn(coalesce_accept_headers));
         #[cfg(feature = "app_api")]
-        let onboarding_api_token =
-            axum::middleware::from_fn_with_state(app_state.clone(), enforce_onboarding_api_token);
-        #[cfg(not(feature = "app_api"))]
-        let onboarding_api_token = tower::layer::util::Identity::new();
-        let cors_layer = cors_layer.map_or_else(
-            || tower::util::Either::Right(tower::layer::util::Identity::new()),
-            tower::util::Either::Left,
-        );
-        let global_layers = tower::ServiceBuilder::new()
-            // The deployment-wide API-token policy is runtime configuration rather
-            // than catalog metadata, so this outer boundary must overwrite cache
-            // directives on every protected response, including failures returned
-            // before the authentication middleware runs. The exact public SoraFS
-            // local-gateway allowlist remains anonymously cacheable.
+        {
+            // Added outside media parsing but inside the listener-wide API
+            // token gate. Exact onboarding authentication therefore wins over
+            // malformed Accept/Content-Type and body input without changing
+            // the precedence of the deployment-wide credential.
+            router = router.layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                enforce_onboarding_api_token,
+            ));
+        }
+        let mut router = router
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
-                enforce_required_api_token_private_no_store,
+                enforce_api_token,
             ))
-            // Correlation IDs wrap every response, including CORS, pre-authentication,
-            // request-size, rate-limit, timeout, and panic failures.
-            .layer(axum::middleware::from_fn(attach_request_id))
-            // Catalog-derived cache enforcement wraps matched-route attachment so it can
-            // overwrite every inner response, including early middleware failures and
-            // every catalog-marked credential response.
-            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
-            // Host-selected SoraFS sites are virtual routes rather than broad
-            // path-catalog wildcards. Install their bounded marker outside route
-            // metadata attachment so authentication and observability see the
-            // selected public operation before the fallback handler runs.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                mark_host_selected_sorafs_route,
-            ))
-            // Matched-route metadata must wrap metrics and tracing so neither ever
-            // needs to use a raw URL as a fallback label.
-            .layer(axum::middleware::from_fn_with_state(
-                route_index,
-                attach_matched_route_metadata,
-            ))
-            // Fast restores no derived World indexes and has no mutable runtime.
-            // Keep its HTTP surface diagnostic-only before authentication, body
-            // extraction, query execution, or optional service code can run.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_emergency_fast_surface,
-            ))
-            // The trace span wraps every inner middleware and carries the request ID
-            // and route metadata installed by the outer layers above.
-            .layer(TraceLayer::new_for_http().make_span_with(
-                |request: &axum::http::Request<Body>| {
-                    let request_id = request
-                        .extensions()
-                        .get::<RequestCorrelationId>()
-                        .map_or("missing", |request_id| request_id.0.as_str());
-                    let route = request
-                        .extensions()
-                        .get::<MatchedRouteMetadata>();
-                    iroha_logger::debug_span!(
-                        "http_request",
-                        request_id,
-                        method = %request.method(),
-                        route_id = route.map_or("http.route_not_found", MatchedRouteMetadata::stable_route_id),
-                        route_template = route.map_or("unmatched", MatchedRouteMetadata::path_template),
-                        surface = route.map_or("unmatched", route_surface_label),
-                        listener = route.and_then(MatchedRouteMetadata::listener).map_or("unmatched", |_| "torii"),
-                        expose_in_openapi = route.is_some_and(|route| route.projections().openapi()),
-                        expose_in_sdk = route.is_some_and(|route| route.projections().sdk()),
-                        expose_in_mcp = route.is_some_and(|route| route.projections().mcp()),
-                    )
-                },
-            ))
-            // Metrics wrap every response-producing layer, including CORS,
-            // malformed headers, authentication, request-size, rate-limit,
-            // timeout, and panic paths.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                record_http_metrics,
-            ))
-            // Normalize every JSON response, including errors returned before
-            // handler selection, to the required UTF-8 media type.
-            .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
-            // Enforce the finite ErrorEnvelope contract after every ordinary
-            // response-producing layer, including strict-target and Accept-header
-            // failures. A handler cannot leak a bare status or ad-hoc error body.
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract))
-            // Reject paths whose interpretation could change across proxies or
-            // routers before any selected handler is invoked.
-            .layer(axum::middleware::from_fn(enforce_strict_request_target))
-            // This boundary catches failures from CORS, route-local command guards,
-            // authentication, rate/size limits, timeout, and handlers.
-            .layer(axum::middleware::from_fn(catch_handler_panics))
-            // A global CORS layer must not manufacture OPTIONS routes which the
-            // descriptor explicitly excluded from the mounted projection.
-            .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
-            .layer(cors_layer)
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                inject_remote_addr_header,
-            ))
-            // Inside the remote-address normalization and outside authentication,
-            // so Tower executes this gate first: unauthenticated handshakes must
-            // consume the same bounded admission capacity as authenticated
-            // connections.
+            // Added after authentication so Tower executes this gate first:
+            // unauthenticated handshakes must consume the same bounded
+            // admission capacity as authenticated connections.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
                 enforce_preauth,
             ))
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
-                enforce_api_token,
-            ))
-            .layer(onboarding_api_token)
-            // Strict media negotiation belongs inside pre-auth and API-token
-            // admission. An unauthenticated or over-capacity caller must receive
-            // that primary rejection without first exercising header grammar or
-            // representation parsing.
-            .layer(axum::middleware::from_fn(coalesce_accept_headers))
-            .layer(axum::middleware::from_fn(capture_response_format))
-            // App admission stays inside authentication but outside body extractors.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_app_routed_read_http_admission,
-            ))
-            .layer(axum::middleware::from_fn(enforce_route_timeout));
-        let router = router
-            .fallback(handler_route_not_found_or_sorafs_site)
-            .layer(global_layers);
+                inject_remote_addr_header,
+            ));
+        if let Some(cors_layer) = cors_layer {
+            router = router.layer(cors_layer);
+        }
+        // A global CORS layer must not manufacture OPTIONS routes which the
+        // descriptor explicitly excluded from the mounted projection.
+        let router = router.layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight));
+        // This boundary catches failures from CORS, route-local command guards,
+        // authentication, rate/size limits, timeout, and handlers.
+        let router = router.layer(axum::middleware::from_fn(catch_handler_panics));
+        // Reject paths whose interpretation could change across proxies or
+        // routers before any selected handler is invoked.
+        let router = router.layer(axum::middleware::from_fn(enforce_strict_request_target));
+        // Enforce the finite ErrorEnvelope contract after every ordinary
+        // response-producing layer, including strict-target and Accept-header
+        // failures. A handler cannot leak a bare status or ad-hoc error body.
+        let router = router.layer(axum::middleware::from_fn(enforce_typed_error_contract));
+        // Normalize every JSON response, including errors returned before
+        // handler selection, to the required UTF-8 media type.
+        let router = router.layer(axum::middleware::from_fn(enforce_json_utf8_charset));
+        // Metrics wrap every response-producing layer, including CORS,
+        // malformed headers, authentication, request-size, rate-limit,
+        // timeout, and panic paths.
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            record_http_metrics,
+        ));
+        // The trace span wraps every inner middleware and carries the request ID
+        // and route metadata installed by the outer layers below.
+        let router = router.layer(TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<Body>| {
+                let request_id = request
+                    .extensions()
+                    .get::<RequestCorrelationId>()
+                    .map_or("missing", |request_id| request_id.0.as_str());
+                let route = request
+                    .extensions()
+                    .get::<MatchedRouteMetadata>();
+                iroha_logger::debug_span!(
+                    "http_request",
+                    request_id,
+                    method = %request.method(),
+                    route_id = route.map_or("http.route_not_found", MatchedRouteMetadata::stable_route_id),
+                    route_template = route.map_or("unmatched", MatchedRouteMetadata::path_template),
+                    surface = route.map_or("unmatched", route_surface_label),
+                    listener = route.and_then(MatchedRouteMetadata::listener).map_or("unmatched", |_| "torii"),
+                    expose_in_openapi = route.is_some_and(|route| route.projections().openapi()),
+                    expose_in_sdk = route.is_some_and(|route| route.projections().sdk()),
+                    expose_in_mcp = route.is_some_and(|route| route.projections().mcp()),
+                )
+            },
+        ));
+        // Fast restores no derived World indexes and has no mutable runtime.
+        // Keep its HTTP surface diagnostic-only before authentication, body
+        // extraction, query execution, or optional service code can run.
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            enforce_emergency_fast_surface,
+        ));
+        // Matched-route metadata must wrap metrics and tracing so neither ever
+        // needs to use a raw URL as a fallback label.
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            route_index,
+            attach_matched_route_metadata,
+        ));
+        // Host-selected SoraFS sites are virtual routes rather than broad
+        // path-catalog wildcards. Install their bounded marker outside route
+        // metadata attachment so authentication and observability see the
+        // selected public operation before the fallback handler runs.
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            mark_host_selected_sorafs_route,
+        ));
+        // Catalog-derived cache enforcement wraps matched-route attachment so it can overwrite
+        // every inner response, including early middleware failures and every catalog-marked
+        // credential response.
+        let router = router.layer(axum::middleware::from_fn(enforce_catalog_private_no_store));
+        // Correlation IDs wrap every response, including CORS, pre-authentication,
+        // request-size, rate-limit, timeout, and panic failures.
+        let router = router.layer(axum::middleware::from_fn(attach_request_id));
+        // The deployment-wide API-token policy is runtime configuration rather
+        // than catalog metadata, so this outer boundary must overwrite cache
+        // directives on every protected response, including failures returned
+        // before the authentication middleware runs. The exact public SoraFS
+        // local-gateway allowlist remains anonymously cacheable.
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            enforce_required_api_token_private_no_store,
+        ));
         let router = router.with_state(app_state.clone());
         let mcp_dispatch_router_owner = app_state.mcp_dispatch_router.install(router.clone());
         Ok(router.layer(Extension(mcp_dispatch_router_owner)))
@@ -45581,247 +45524,5 @@ mod runtime_fault_tests {
         let envelope = public_validation_fail_envelope(&native, Error::query_status_code(&native));
         assert_eq!(envelope.code, "query_validation_failed");
         assert!(envelope.details.is_none());
-    }
-}
-
-#[cfg(test)]
-mod global_layer_stack_tests {
-    //! The global middleware applied as one `ServiceBuilder` stack must answer every
-    //! request exactly like the equivalent chain of `Router::layer` calls.
-    use super::*;
-    use axum::{
-        Router,
-        http::{Method, Request},
-        routing::get,
-    };
-    use http_body_util::BodyExt as _;
-
-    fn routes() -> Router {
-        Router::new()
-            .route(
-                "/v1/probe/json",
-                get(|| async {
-                    utils::respond_with_status_and_format(
-                        StatusCode::OK,
-                        &ErrorEnvelope::new("probe_ok", "Probe response."),
-                        utils::current_response_format(),
-                    )
-                })
-                .post(|| async { StatusCode::NO_CONTENT }),
-            )
-            .route("/v1/probe/text", get(|| async { "ok" }))
-            .route(
-                "/v1/probe/failure",
-                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
-            )
-            .route(
-                "/v1/probe/panic",
-                get(|| async {
-                    assert!(
-                        !std::hint::black_box(true),
-                        "probe handler panics inside the panic boundary"
-                    );
-                    StatusCode::OK
-                }),
-            )
-            .fallback(handler_route_not_found)
-    }
-
-    fn cors() -> CorsLayer {
-        CorsLayer::new()
-            .allow_origin(axum::http::HeaderValue::from_static(
-                "https://allowed.example",
-            ))
-            .allow_methods([Method::GET, Method::POST])
-            .max_age(std::time::Duration::from_secs(60))
-    }
-
-    /// The former composition: one `Router::layer`, and so one boxed route, per middleware.
-    fn chained(cors_layer: Option<CorsLayer>) -> Router {
-        let mut router = routes()
-            .layer(axum::middleware::from_fn(enforce_route_timeout))
-            .layer(axum::middleware::from_fn(capture_response_format))
-            .layer(axum::middleware::from_fn(coalesce_accept_headers));
-        if let Some(cors_layer) = cors_layer {
-            router = router.layer(cors_layer);
-        }
-        router
-            .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
-            .layer(axum::middleware::from_fn(catch_handler_panics))
-            .layer(axum::middleware::from_fn(enforce_strict_request_target))
-            .layer(axum::middleware::from_fn(enforce_typed_error_contract))
-            .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
-            .layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(|_: &Request<Body>| iroha_logger::debug_span!("http_request")),
-            )
-            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
-            .layer(axum::middleware::from_fn(attach_request_id))
-    }
-
-    /// The composition `compose_api_router` uses: the same middleware, outermost first,
-    /// in one `ServiceBuilder` applied by a single `Router::layer`.
-    fn stacked(cors_layer: Option<CorsLayer>) -> Router {
-        let cors_layer = cors_layer.map_or_else(
-            || tower::util::Either::Right(tower::layer::util::Identity::new()),
-            tower::util::Either::Left,
-        );
-        routes().layer(
-            tower::ServiceBuilder::new()
-                .layer(axum::middleware::from_fn(attach_request_id))
-                .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
-                .layer(
-                    TraceLayer::new_for_http().make_span_with(|_: &Request<Body>| {
-                        iroha_logger::debug_span!("http_request")
-                    }),
-                )
-                .layer(axum::middleware::from_fn(enforce_json_utf8_charset))
-                .layer(axum::middleware::from_fn(enforce_typed_error_contract))
-                .layer(axum::middleware::from_fn(enforce_strict_request_target))
-                .layer(axum::middleware::from_fn(catch_handler_panics))
-                .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
-                .layer(cors_layer)
-                .layer(axum::middleware::from_fn(coalesce_accept_headers))
-                .layer(axum::middleware::from_fn(capture_response_format))
-                .layer(axum::middleware::from_fn(enforce_route_timeout)),
-        )
-    }
-
-    fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request<Body> {
-        let mut builder = Request::builder()
-            .method(Method::from_bytes(method.as_bytes()).expect("probe method"))
-            .uri(path);
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        builder.body(Body::empty()).expect("probe request")
-    }
-
-    /// Status, every header (a generated request ID only by its length) and the body bytes.
-    /// A supplied ID that the server echoes is compared exactly; an invalid supplied ID is
-    /// replaced by a generated one.
-    async fn observed(
-        router: Router,
-        request: Request<Body>,
-    ) -> (u16, Vec<(String, Vec<u8>)>, Vec<u8>) {
-        let supplied_request_id = request.headers().get(REQUEST_ID_HEADER).cloned();
-        let response = router.oneshot(request).await.expect("infallible router");
-        let (parts, body) = response.into_parts();
-        let headers = parts
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                let value = if name.as_str() == REQUEST_ID_HEADER
-                    && supplied_request_id.as_ref() != Some(value)
-                {
-                    value.as_bytes().len().to_string().into_bytes()
-                } else {
-                    value.as_bytes().to_vec()
-                };
-                (name.as_str().to_owned(), value)
-            })
-            .collect();
-        let body = body
-            .collect()
-            .await
-            .expect("probe body")
-            .to_bytes()
-            .to_vec();
-        (parts.status.as_u16(), headers, body)
-    }
-
-    #[tokio::test]
-    async fn single_stack_matches_layer_chain_byte_for_byte() {
-        let probes: &[(&str, &str, &[(&str, &str)])] = &[
-            ("GET", "/v1/probe/json", &[]),
-            ("GET", "/v1/probe/json", &[("accept", "application/json")]),
-            (
-                "GET",
-                "/v1/probe/json",
-                &[("accept", "application/x-norito")],
-            ),
-            ("GET", "/v1/probe/json", &[("accept", "*/*")]),
-            ("GET", "/v1/probe/json", &[("accept", "text/csv")]),
-            (
-                "GET",
-                "/v1/probe/json",
-                &[("accept", "text/csv"), ("accept", "application/json")],
-            ),
-            ("GET", "/v1/probe/json", &[("x-request-id", "probe-1")]),
-            ("GET", "/v1/probe/json", &[("x-request-id", "not valid!")]),
-            (
-                "GET",
-                "/v1/probe/json",
-                &[("content-type", "a/b"), ("content-type", "c/d")],
-            ),
-            ("HEAD", "/v1/probe/json", &[]),
-            ("HEAD", "/v1/probe/json", &[("accept", "text/csv")]),
-            ("HEAD", "/v1/probe/failure", &[]),
-            ("HEAD", "/v1/probe/panic", &[]),
-            ("HEAD", "/v1/probe/missing", &[]),
-            ("HEAD", "//v1/probe/json", &[]),
-            (
-                "POST",
-                "/v1/probe/json",
-                &[("accept", "application/x-norito")],
-            ),
-            ("DELETE", "/v1/probe/json", &[]),
-            ("CONNECT", "/v1/probe/json", &[]),
-            ("GET", "/v1/probe/text", &[]),
-            ("GET", "/v1/probe/text", &[("accept", "application/json")]),
-            ("GET", "/v1/probe/failure", &[]),
-            (
-                "GET",
-                "/v1/probe/failure",
-                &[("accept", "application/x-norito")],
-            ),
-            ("GET", "/v1/probe/panic", &[]),
-            ("GET", "/v1/probe/missing", &[]),
-            ("GET", "/v1/probe/json/", &[]),
-            ("GET", "//v1/probe/json", &[]),
-            ("GET", "/v1/probe/%2Fjson", &[]),
-            ("GET", "/v1/../probe/json", &[]),
-            (
-                "OPTIONS",
-                "/v1/probe/json",
-                &[
-                    ("origin", "https://allowed.example"),
-                    ("access-control-request-method", "POST"),
-                ],
-            ),
-            (
-                "OPTIONS",
-                "/v1/probe/missing",
-                &[
-                    ("origin", "https://allowed.example"),
-                    ("access-control-request-method", "GET"),
-                ],
-            ),
-            ("OPTIONS", "/v1/probe/json", &[]),
-            (
-                "GET",
-                "/v1/probe/json",
-                &[("origin", "https://allowed.example")],
-            ),
-            (
-                "GET",
-                "/v1/probe/json",
-                &[("origin", "https://other.example")],
-            ),
-        ];
-        for cors_layer in [None, Some(cors())] {
-            let chained = chained(cors_layer.clone());
-            let stacked = stacked(cors_layer.clone());
-            for (method, path, headers) in probes {
-                let expected = observed(chained.clone(), request(method, path, headers)).await;
-                let actual = observed(stacked.clone(), request(method, path, headers)).await;
-                assert_eq!(
-                    actual,
-                    expected,
-                    "{method} {path} {headers:?} (cors: {})",
-                    cors_layer.is_some()
-                );
-            }
-        }
     }
 }

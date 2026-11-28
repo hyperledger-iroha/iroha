@@ -429,6 +429,22 @@ fn merkle_root(leaf, index, count, siblings) -> bytes32:
     return h
 ```
 
+The Rust verifier checks the exact sibling count before the first Keccak call.
+For index `i < n`, let `b = bit_width(i XOR (n − 1))`. The first `b`
+levels each have a sibling. Above them the path follows the right edge, where
+only the set bits of `i >> b` contribute a left sibling. The required count
+is therefore `b + popcount(i >> b)`, including zero for a singleton.
+This is the inclusion-path decomposition in [the November 2026 Merkle Tree
+Certificates draft, Appendix B.3](https://www.ietf.org/archive/id/draft-ietf-plants-merkle-tree-certs-08.html#appendix-B.3).
+
+For a root or one history path over a borrowed leaf list, the Rust primitives
+split each non-singleton range at the largest power of two below its length.
+This gives exactly the two children of the promote-odd root. Traversing those
+ranges depth first uses logarithmic stack space. A proof of length `p` over
+`n` leaves needs only the roots of its disjoint sibling subtrees, totaling
+`n − 1 − p` node hashes. The only heap allocation for that proof holds its
+`p` output hashes. [RFC 9162, §2.1.3.1](https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.3.1)
+
 ### 3.5 History accumulator
 
 Taira keeps an append-only list of every SCCP-bearing block (message count > 0,
@@ -1881,6 +1897,28 @@ separately.
 **Node-local.** The rotation archive and anchor witnesses are node-local (§6).
 Old messages remain finalizable through the history root of any later
 certificate (§3.5).
+
+Torii's in-memory history proof cache retains complete binary subtree roots at
+32, 128, 512, … leaves. For `c` complete 32-leaf chunks it stores
+`c + ⌊c/4⌋ + ⌊c/16⌋ + … = (4c − s₄(c))/3` hashes in postorder, where
+`s₄(c)` is the sum of the base-four digits of `c`. An intervening binary level
+costs one hash of two cached children and zero reads from the history table.
+After the first chunk, capacity grows to cover 3, 5, 9, 17, … chunks, capped
+at the protocol maximum. These are the same growth boundaries as the previous
+all-level buffer, so an append that previously fit also avoids reallocation in
+the smaller buffer. A 4,096-leaf history retains 170 hashes in 171 reserved
+slots (5,472 B), compared with 256 slots (8,192 B) for the all-level cache.
+Each request separately owns its scratch space and response path.
+
+For a historical prefix without a certificate, Torii authenticates the prefix
+against the current history peaks before serving the selected leaf's path.
+The prefix shares every complete peak before its last leaf. If it ends inside
+a peak, Torii reconstructs that entire peak from the subtrees on either side
+of the cut and compares it with the stored peak. This is the shared-subtree
+property of [Merkle consistency proofs](https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.4).
+The check takes logarithmic time and uses the request's existing scratch space.
+The history endpoint also checks
+that the requested height and its block commitment identify the selected leaf.
 
 ### 4.12 Inbound: prove, then settle
 
@@ -5189,7 +5227,7 @@ service refusal, never an empty list or a claim that source data was pruned.
 | `sccp.outbound.by_nonce` | `GET /v1/sccp/outbound/{network}/{revision}?from_nonce&limit≤256` | `next_outbound_nonce` and the records from `from_nonce`, ascending, with state and deadline (finding a just-recorded transfer, void and refund planning) |
 | `sccp.controls` | `GET /v1/sccp/controls/{network}/{revision}?after_nonce&limit≤64` | `next_control_nonce` and the control records (§4.14.6) above `after_nonce`: nonce, track, full pause state, certificate id, effect hash, height, commitment index and `provable` from the original committed native tip |
 | `sccp.control.proof` | `GET /v1/sccp/controls/{network}/{revision}/{control_nonce}/proof?at=record\|latest\|<H>` | `SccpControlProofBundleV1`, ready for one `applyControl*` or `sccp_apply_control*`. Immutable per explicit `H` (ETag) |
-| `sccp.history.proof` | `GET /v1/sccp/history/{height}?size=S` | the block's history leaf index, `history_root(S)` and the path within it (`S` defaults to the current size; an explicit `S` is immutable, ETag). Served in `O(log n)`: Torii caches the roots of complete perfect subtrees, validated against the stored peaks before each use, and hashes only subtrees below 32 leaves |
+| `sccp.history.proof` | `GET /v1/sccp/history/{height}?size=S` | The block's history leaf index, `history_root(S)` and its path. `S` defaults to the current size. An explicit `S` is immutable and carries an ETag. A warm read takes `O(log n)` time using the subtree cache in §4.11. Each read validates the stored peaks and opens the selected source leaf against the requested root. |
 | `sccp.finality` | `GET /v1/sccp/finality/{height}`, `/latest` | `SccpCertificateV1` of that height |
 | `sccp.committees` | `GET /v1/sccp/committees/current`, `/{generation}` | `SccpGenerationV1`, including `liable` |
 | `sccp.committees.rotations` | `GET /v1/sccp/committees/rotations?after_generation=G&limit≤16` | the ordered `[SccpRotationV1]` catch-up chain, ready for one `submitCheckpoints` call; `410 sccp_rotation_pruned` beyond retention |
@@ -6213,6 +6251,11 @@ them, and every file has a generator with a drift check:
   `crates/iroha_sccp` vector tests, and the Python reference re-derives the
   payload, commitment-tree and history vectors among them. The TON StateInit
   vectors come from the contracts themselves.
+
+The native Merkle microbenchmark runs with
+`cargo bench --locked -p iroha_sccp --bench merkle_proofs`. It times the
+512-leaf block root, one proof over 4,097 history leaves, and valid and
+truncated proof verification.
 
 The Rust drift tests run in CI with the crate tests of `iroha_sccp`,
 `iroha_core` and `iroha_crypto` (`scripts/rust_ci.py`). `.github/workflows/sccp.yml` also runs

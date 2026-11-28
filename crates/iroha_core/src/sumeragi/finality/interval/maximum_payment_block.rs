@@ -316,10 +316,7 @@ fn check_independent_selected_receipts(
             intent(original),
             &finalized.header(),
             evidence.entrypoint(),
-            evidence
-                .result()
-                .baseline()
-                .expect("baseline maximum payment evidence"),
+            evidence.result(),
         )
         .unwrap();
         assert_eq!(
@@ -335,10 +332,7 @@ fn check_independent_selected_receipts(
                 intent(&originals[1 - index]),
                 &finalized.header(),
                 evidence.entrypoint(),
-                evidence
-                    .result()
-                    .baseline()
-                    .expect("baseline maximum payment evidence")
+                evidence.result()
             )
             .is_err()
         );

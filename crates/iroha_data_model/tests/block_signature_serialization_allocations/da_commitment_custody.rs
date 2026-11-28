@@ -25,8 +25,8 @@ fn record(lane: u32, tag: String, signature: Signature) -> DaCommitmentRecord {
         sequence: 17,
         client_blob_id: BlobDigest::new([0x11; 32]),
         manifest_hash: ManifestDigest::new([0x22; 32]),
-        proof_scheme: DaProofScheme::SorafsPorBlake3,
-        chunk_root: BlobDigest::new([0x33; 32]),
+        proof_scheme: DaProofScheme::MerkleSha256,
+        chunk_root: Hash::new([0x33; 32]),
         proof_digest: Some(Hash::new([0x44; 32])),
         retention_class: RetentionPolicy {
             governance_tag: GovernanceTag::new(tag),
@@ -83,6 +83,26 @@ fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
     let count = ALLOCATIONS.with(Cell::get);
     drop(guard);
     (value, count)
+}
+fn refused<T>(layout: Layout, skip_matches: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFUSE.with(|next| next.set(None));
+            REFUSE_SKIP_MATCHES.with(|skip| skip.set(0));
+        }
+    }
+    REFUSE_SKIP_MATCHES.with(|skip| assert_eq!(skip.replace(skip_matches), 0));
+    REFUSE.with(|next| assert!(next.replace(Some(layout)).is_none()));
+    let guard = Restore;
+    let value = run();
+    assert!(
+        REFUSE.with(|next| next.get().is_none()),
+        "exact original allocator request was not reached"
+    );
+    assert_eq!(REFUSE_SKIP_MATCHES.with(Cell::get), 0);
+    drop(guard);
+    value
 }
 fn child_layouts(original: &DaCommitmentBundle) -> Vec<[Layout; 2]> {
     original

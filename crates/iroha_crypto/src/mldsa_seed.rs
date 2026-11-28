@@ -219,8 +219,32 @@ pub mod mldsa65 {
             context: &[u8],
             message: &[u8],
             signature: &[u8],
-        ) -> Result<(), soranet_pq::MlDsaError> {
-            soranet_pq::verify_mldsa(suite, public_key, context, message, signature)
+        ) -> Result<(), ml_dsa::Error> {
+            fn verify<P: ml_dsa::MlDsaParams>(
+                public_key: &[u8],
+                context: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), ml_dsa::Error> {
+                let encoded = ml_dsa::EncodedVerifyingKey::<P>::try_from(public_key)
+                    .map_err(|_| ml_dsa::Error::new())?;
+                let signature = ml_dsa::Signature::<P>::try_from(signature)?;
+                ml_dsa::VerifyingKey::<P>::decode(&encoded)
+                    .verify_with_context(message, context, &signature)
+                    .then_some(())
+                    .ok_or_else(ml_dsa::Error::new)
+            }
+            match suite {
+                MlDsaSuite::MlDsa44 => {
+                    verify::<ml_dsa::MlDsa44>(public_key, context, message, signature)
+                }
+                MlDsaSuite::MlDsa65 => {
+                    verify::<ml_dsa::MlDsa65>(public_key, context, message, signature)
+                }
+                MlDsaSuite::MlDsa87 => {
+                    verify::<ml_dsa::MlDsa87>(public_key, context, message, signature)
+                }
+            }
         }
         fn rustcrypto_sign(
             suite: MlDsaSuite,

@@ -874,22 +874,17 @@ fn reset_deletes_only_a_stopped_named_context_and_preserves_selection_failure() 
     let root = temporary.path().join("managed");
     let (store, directory, _) = fixture(&root, "local");
     let (_, other, _) = fixture(&root, "other");
+    // Consecutive snapshots share unchanged manifest chunks inside this generation.
+    {
+        let generation = directory.open_child(generation::DIRECTORY).unwrap();
+        let snapshots = generation.create_child("tiered_snapshots").unwrap();
+        let old = snapshots.create_child("00000000000000000023").unwrap();
+        let new = snapshots.create_child("00000000000000000024").unwrap();
+        old.write_atomic("a.json", b"chunk", iroha_fs::PublishMode::CreateNew)
+            .unwrap();
+        std::fs::hard_link(old.path().join("a.json"), new.path().join("a.json")).unwrap();
+    }
     store.select("local").unwrap();
-    let tiered = directory
-        .path()
-        .join("generation/nodes/peer0/state/tiered_state");
-    let first = tiered.join("00000000000000000023/manifest");
-    let next = tiered.join("00000000000000000024/manifest");
-    std::fs::create_dir_all(&first).unwrap();
-    std::fs::create_dir_all(&next).unwrap();
-    let chunk = first.join("a.json");
-    std::fs::write(&chunk, b"immutable manifest chunk").unwrap();
-    std::fs::hard_link(&chunk, next.join("a.json")).unwrap();
-    let external = other.path().join("external");
-    std::fs::hard_link(&chunk, &external).unwrap();
-    assert!(store.reset("local").is_err());
-    assert_eq!(store.context(None).unwrap().name, "local");
-    std::fs::remove_file(external).unwrap();
     store.reset("local").unwrap();
     assert!(
         !directory

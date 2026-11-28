@@ -10,7 +10,6 @@ use ivm::{
     numeric::NumericFaultV1,
     syscalls,
 };
-use ivm_abi::error::VmTrap;
 use ivm_abi::state_value::StateValueKindV1;
 use kotodama_lang::compiler::Compiler;
 
@@ -87,8 +86,9 @@ fn run(program: &[u8], host: &mut dyn IVMHost) -> (IVM, Result<(), VMError>) {
     (vm, result)
 }
 fn fault(error: &VMError) -> Option<NumericFaultV1> {
-    match error.unmetered_trap() {
-        Some(VmTrap::NumericFault(fault)) => Some(*fault),
+    match error {
+        VMError::NumericFault(fault) => Some(*fault),
+        VMError::Metered { source, .. } => fault(source),
         _ => None,
     }
 }
@@ -221,7 +221,7 @@ fn borrowed_heap_state_payload_is_copied_and_invalid_envelopes_cannot_mutate_it(
     vm.set_register(11, value_ptr);
     let mut host = CoreHost::new();
     assert!(
-        host.prepare_syscall(syscalls::SYSCALL_STATE_SET, vm.syscall_quote())
+        host.prepare_syscall(syscalls::SYSCALL_STATE_SET, &vm)
             .unwrap()
             > 0
     );
@@ -232,7 +232,7 @@ fn borrowed_heap_state_payload_is_copied_and_invalid_envelopes_cannot_mutate_it(
     vm.memory.store_bytes(value_ptr, &damaged).unwrap();
     assert!(matches!(
         host.syscall(syscalls::SYSCALL_STATE_SET, &mut vm),
-        Err(VMError::Trap(VmTrap::NoritoInvalid))
+        Err(VMError::NoritoInvalid)
     ));
     assert_eq!(host.state_bytes("Counter"), Some(value.clone()));
     // A well-formed envelope for a different declared state schema is also invalid.
@@ -248,13 +248,13 @@ fn borrowed_heap_state_payload_is_copied_and_invalid_envelopes_cannot_mutate_it(
     vm.set_register(11, wrong_ptr);
     assert!(matches!(
         host.syscall(syscalls::SYSCALL_STATE_SET, &mut vm),
-        Err(VMError::Trap(VmTrap::DecodeError))
+        Err(VMError::DecodeError)
     ));
     assert_eq!(host.state_bytes("Counter"), Some(value.clone()));
     vm.set_register(10, Memory::STACK_START);
     assert!(matches!(
-        host.prepare_syscall(syscalls::SYSCALL_STATE_SET, vm.syscall_quote()),
-        Err(VMError::Trap(VmTrap::NoritoInvalid))
+        host.prepare_syscall(syscalls::SYSCALL_STATE_SET, &vm),
+        Err(VMError::NoritoInvalid)
     ));
     assert_eq!(host.state_bytes("Counter"), Some(value.clone()));
     drop(vm);

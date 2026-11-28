@@ -18,24 +18,22 @@ use super::{ChainReadError, VerificationReadError, retained_query_authority::inv
 use crate::execution_attempt::ExecutionDeferred;
 
 struct Scratch {
-    codeword: ChargedBuffer<u8>,
+    rows: ChargedBuffer<u8>,
     workspace: ChargedBuffer<u16>,
 }
 
 impl Scratch {
-    fn demand(codeword: usize, workspace: usize) -> Result<usize, AllocationRefusal> {
-        let codeword =
-            Layout::array::<u8>(codeword).map_err(|_| AllocationRefusal::DemandOverflow)?;
+    fn demand(rows: usize, workspace: usize) -> Result<usize, AllocationRefusal> {
+        let rows = Layout::array::<u8>(rows).map_err(|_| AllocationRefusal::DemandOverflow)?;
         let workspace =
             Layout::array::<u16>(workspace).map_err(|_| AllocationRefusal::DemandOverflow)?;
-        codeword
-            .size()
+        rows.size()
             .checked_add(workspace.size())
             .ok_or(AllocationRefusal::DemandOverflow)
     }
 
     fn from_reservation(
-        codeword: usize,
+        rows: usize,
         workspace: usize,
         budget: &AllocationBudget,
         original: &mut AllocationReservation,
@@ -44,9 +42,9 @@ impl Scratch {
         if !original.belongs_to(budget) {
             return Err(invariant());
         }
-        Self::demand(codeword, workspace)?;
+        Self::demand(rows, workspace)?;
         Ok(Self {
-            codeword: zeroed(codeword, original)?,
+            rows: zeroed(rows, original)?,
             workspace: zeroed(workspace, original)?,
         })
     }
@@ -107,7 +105,9 @@ pub(super) fn verify(
     )
     .map_err(|error| malformed(format!("signed availability: {error:?}")))?;
     let shape = verified.shape();
-    let bytes = Scratch::demand(shape.encoded_bytes(), shape.workspace_words())
+    let row_bytes = shape.verification_scratch_bytes();
+    let coefficient_words = shape.verification_scratch_words();
+    let bytes = Scratch::demand(row_bytes, coefficient_words)
         .map_err(|_| malformed("availability scratch length overflow".into()))?;
     if bytes > MAX_FINALITY_AVAILABILITY_SCRATCH_BYTES {
         return Err(VerificationReadError::Deferred(
@@ -122,18 +122,14 @@ pub(super) fn verify(
     let mut original = budget
         .try_reserve_bytes(bytes)
         .map_err(|error| VerificationReadError::Deferred(error.into()))?;
-    let mut scratch = Scratch::from_reservation(
-        shape.encoded_bytes(),
-        shape.workspace_words(),
-        budget,
-        &mut original,
-    )
-    .map_err(VerificationReadError::Deferred)?;
+    let mut scratch =
+        Scratch::from_reservation(row_bytes, coefficient_words, budget, &mut original)
+            .map_err(VerificationReadError::Deferred)?;
     debug_assert_eq!(original.remaining_bytes(), 0);
     verified
-        .verify_payload(
+        .verify_payload_rows(
             payload,
-            scratch.codeword.as_mut_slice(),
+            scratch.rows.as_mut_slice(),
             scratch.workspace.as_mut_slice(),
             crypto,
         )

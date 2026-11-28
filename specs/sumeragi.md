@@ -197,12 +197,13 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
 2. **Demotion set `D_h` (skipped leaders only).** Window `J_h = [max(g+1, h−1−W), h−2]` of
    committed headers; `W = demotion_window`, a per-instance constant fixed at genesis
    (`Init.demotion_window`; it is not a chain parameter and never changes, so every node uses the
-   same window). The core holds every header of `J_h` when it enters `h`: entry requires
-   `applied ≥ h − 2`, `BlockApplied` events arrive in height order and carry the applied header
-   (§6.13), and `Init` carries the last `W + 2` headers. A member `m ∈ C_h` is a *candidate*
-   if `m ∈ skipped_leaders_j` (§3.2: the leaders of views of height `j` that ended without a
-   commit) for some `j ∈ J_h`; `last(m)` = the highest such `j`. `D_h` = the candidates sorted by
-   (`last` descending, canonical index ascending), truncated to the first `f_h`. Only headers up
+   same window). When the core enters `h`, its window retains the height and skipped-leader
+   keys of every header of `J_h`. Entry requires `applied ≥ h − 2`, `BlockApplied` events arrive
+   in height order and carry the applied header (§6.13), and `Init` carries the last `W + 2`
+   headers. A member `m ∈ C_h` is a *candidate* if `m ∈ skipped_leaders_j` (§3.2: the leaders
+   of views of height `j` that ended without a commit) for some `j ∈ J_h`. The highest such `j`
+   is `last(m)`. To form `D_h`, sort candidates by `last` descending, then canonical index
+   ascending, and take the first `f_h`. Only headers up
    to `h − 2` are used because a node enters `h` before it necessarily holds block `h − 1` (§6.8).
    Nothing else demotes a member: silent or slow set-A members and proxy tails are handled by the
    stage ladder alone (§5.2).
@@ -1225,7 +1226,7 @@ struct Core {
                                          //  (§6.8 step 2, §6.3 step 0; prev = (bh, R) of tip.height − 1, §7.6)
     applied: u64,                        // highest height acknowledged by BlockApplied (durable)
     configs: BTreeMap<u64, HeightConfig>,// {committee, chain params} for tip.height−1 ..= applied+2
-    recent_headers: VecDeque<BlockHeader>, // committed headers, the last W + 2 up to `applied`
+    recent_headers: VecDeque<(u64, Vec<PublicKey>)>, // height and skipped leaders of the last W + 2 applied headers
     pending_apply: VecDeque<PendingApply>, // {height, commit_qc, parent_hash, parent_result}: committed,
                                          //   CommitBlock not yet emitted (≤ 2), strictly increasing height
     awaiting: bool,                      // committed `tip.height`, config of tip.height+1 not yet known
@@ -2912,12 +2913,15 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   stored as an exact partition of its canonical bytes into inline runs and content-addressed
   `piece-<hash>.ncs` files shared between records: the lane records and signer custody (not the
   autoscale load samples) when they fill a 4 KiB block, and the complete 4 KiB pieces of the open
-  SCCP anchor chunk, which each SCCP delta rewrites in full. A new record publishes its pieces
-  before itself; an existing record of either form is only rechecked, restoring a missing piece
-  it references. The record keeps the canonical length and hash; every read rebuilds the
-  canonical bytes and checks both before returning them, so the storage form grants no authority
-  and readers see unchanged bytes. Canonical records written by earlier releases stay readable,
-  and publication accepts either form for an existing record.
+  SCCP anchor chunk, which each SCCP delta rewrites in full. Between full pieces the writer can
+  share one prefix of 1, 2 or 3 KiB when its reference reduces the record's estimated allocation
+  by at least one 4 KiB block.
+  Each prefix remains identical across successive carriers as anchors accumulate.
+  The writer publishes shared pieces before the record that references them. On replay it rechecks
+  the existing record and restores any missing piece it references. Each record keeps the canonical
+  length and hash. Every read rebuilds the canonical bytes and checks both before returning them,
+  so the storage form grants no authority and readers see unchanged bytes. Canonical records
+  written by earlier releases stay readable, and publication accepts either form for an existing record.
   `kagami advanced kura pack-native-contexts` rewrites a stopped node's records in either direction.
 - *Tracker* (`AmxForeignInstanceV1`, item 7): the complete authenticated contexts `C_{J,e}` and
   `C_{J,e−1}`. A certified block verifies only if its header's epoch is one of them and contains
@@ -3593,11 +3597,14 @@ rows; flat indices are stripe-major. Only the terminal data padding is zero-fill
 `N = s·(d+p)` and encoded bytes are `(s−1)c(d+p) + ell(d+p)`. All products are checked.
 RS16 operates on little-endian GF(2^16) symbols with bit-identical scalar/SIMD outputs.
 Small payloads use the compact terminal stripe, not a full maximum-size stripe.
-Rows are coded in place. Shared codec geometry reserves exactly `dp + 3d`
-`u16` scratch words for the systematic parity coefficients, selected field points,
-interpolation weights and one reconstruction coefficient row,
-independent of row size. Native codec and verification admissions derive their
-scratch demand from that geometry; there is no separate row-staging allocation.
+The encoder and decoder write rows in place. Both reserve exactly `dp + 2d`
+`u16` scratch words for the systematic parity coefficients, selected evaluation
+points and their interpolation weights, independent of row size. To verify a complete stored
+or portable payload, the verifier borrows full systematic rows and reuses one parity row
+of the largest actual width (`c` for multiple stripes, `ell` for one stripe). It stages a
+second row of `ell` bytes exactly when the terminal payload ends partway through a row
+(`r mod ell ≠ 0`). Entirely zero terminal data rows must still match their signed commitments
+and contribute zero to every parity sum. This verification uses `dp` coefficient words.
 
 **One canonical evidence format.** `AvailabilityFrame` is the existing semantic Norito
 ByteSequence with a declared frame identity, carrying this exact opaque signed table:
@@ -3636,8 +3643,16 @@ custody**. `PayloadAcquisition` counts only distinct actual row bodies that pass
 signature/hash/length checks and original-pool admission. Any `d` rows per stripe reconstruct;
 all received rows, terminal zero padding, payload hash/length, and every derived data/parity
 row commitment must match. Only that exact verified reconstruction can become immutable
-`AvailableBody`. A portable proof reader may use `verify_availability` and `verify_payload`
-with caller-owned scratch; those borrowed checks cannot manufacture native custody.
+`AvailableBody`. A portable proof reader authenticates the table with `verify_availability` and
+uses `verify_payload_rows` with caller-owned row scratch. Callers that also need the complete
+ordered codeword can obtain it with `verify_payload`. Both borrowed checks verify the same
+signed row commitments. Native custody comes from original authoring, source-bound acquisition
+or stored-body restoration.
+
+During acquisition the worker tracks the first stripe with fewer than `d` distinct rows.
+When that stripe fills, it advances over any later stripes that already filled out of order.
+Each stripe's slots are counted at most once during advancement, and a completion poll
+can check readiness in constant time. Reconstruction still checks every original commitment.
 
 **Worker and persistence contract.**
 
@@ -3916,7 +3931,7 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS20b | `AvailabilitySource::check_header`: independent instance/height/epoch/block-hash bindings skipped, retaining structural bounds | `source_bound_storage_job_never_confuses_refusal_with_absence_or_rebinds_source`: the same stored bytes cannot be rebound to another requested source after local resource recovery | — | O-VAL |
 | MS20c | `VerifiedAvailability::check_payload`: payload hash equality skipped, retaining length | `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: valid original row signatures cannot authorize a reconstructed payload with another signed payload hash | — | O-VAL |
 | MS20d | `VerifiedManifest::reconstruct`: regenerated row commitments skipped, retaining codec and row shape checks | `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: k correct received rows cannot authorize a signed inconsistent withheld parity row | — | O-VAL |
-| MS20e | `VerifiedAvailability::check_codeword`: complete re-encoded row commitments skipped, retaining codeword shape | `stored_body_restoration_checks_actual_codeword_without_resigning_or_copying_payload`, `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: stored and portable payloads must match every original signed row commitment, including withheld rows | — | O-VAL |
+| MS20e | `VerifiedAvailability::accepts_restored_row`: complete re-encoded row commitments skipped, retaining codeword shape | `stored_body_restoration_checks_actual_codeword_without_resigning_or_copying_payload`, `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: stored and portable payloads must match every original signed row commitment, including withheld rows | — | O-VAL |
 | MS21 | `commit_height` step 1 — no verification when the CommitQC came from a `Status` or a proposal's `parent_qc` | `det_s21_forged_commitqc_via_status`, `det_s21_forged_commitqc_via_parent_qc`: forged CommitQC for h → no commit | Byzantine Status/proposal with a forged CommitQC | O-CERT, O-AGR |
 | MS22 | `on_sync_response` — `block_hash(header) == c.block_hash` and the parent checks deleted | `det_s22_sync_forged_block`: a genuine CommitQC paired with a forged block → rejected, no commit | F17 Byzantine responder | O-VAL, O-AGR |
 | MS23 | `try_prepare` — `route(vote)` emitted before `persist()` | `det_s23_crash_between_persist_and_durable`: equivocating leader (twins B, B′); X Prepares B; crash before the record is durable; restart; B′ delivered → the network never carries Prepares of X for both B and B′ | F13 targeted | O-PBS, O-SIGN |
@@ -4348,7 +4363,6 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC234 | Native cursor successor: discard its original output, acquisition and verification slots after a later refusal | `sumeragi::finality::cursor::tests::native_cursor_successor_result_slot_refusal_retains_original_source_until_release` | A successor's actual result-slot refusal cannot refund its earlier output/source/receipt owners or advance the native prefix. Original release resumes the same source into genuine native QC and portable finality; cancellation refunds its original backing. |
 | HC235 | Native cursor final projection: discard original output, raw carrier and decoder custody after late refusal | `sumeragi::finality::cursor::tests::native_cursor_output_shell_refusal_retains_projection_and_observes_new_tip` | The genuine final carrier shell refusal parks on the original pool without refunding earlier slots or rereading raw bytes. A later committed tip resumes the old projection before authenticating the new current result; cancellation and the last output reader refund exact custody. |
 | HC236 | Native cursor checkpoint preparation: discard its partial proof, original decoder envelope and exported checkpoint after refusal | `sumeragi::finality::cursor::tests::native_cursor_pending_last_key_refusal_retains_original_graph_and_release`, `sumeragi::finality::cursor::tests::native_cursor_pending_envelope_refusal_retains_original_graph_and_release`, `sumeragi::finality::cursor::tests::native_cursor_pending_checkpoint_refusal_retains_original_graph_and_release` | Each real late admission retains preceding wire/key/PoP/checkpoint allocations and the original release generation. Retry borrows the same graph and independently verifies genuine native progress before publishing the canonical checkpoint; cancellation refunds all original charges. |
-| HC986 | Native cursor typed coherence: report a captured cut as superseded without joining its tip to Kura's durable hash journal | `sumeragi::finality::cursor::tests::superseded_cut_requires_the_durable_journal_tip_beneath_a_strictly_newer_count` | Only the typed call classifies a refused cut, and only when its tip is the durable journal block at the same height beneath a strictly newer exact durable count. A different or absent journal hash, a durable count beneath the cut and an empty cut stay `Source`; no superseded cut yields a result. |
 | HC237 | SCCP control cause: replace the authenticated certificate ID with its proposal ID | `smartcontracts::isi::world::isi::tests::sccp_enactment_component_binds_exact_certificate_and_complete_pause_state` | The SCCP component receives the certificate id and effect hash derived on the Parliament side plus explicit test-only casting-open data; the recorded leaf/event retains that exact cause, distinct from the proposal ID. The legacy adapter separately fails closed without genuine casting-open provenance. |
 | HC238 | SCCP control recorder: omit the actual active destination fast-pause expiry | `smartcontracts::isi::world::isi::tests::sccp_enactment_component_binds_exact_certificate_and_complete_pause_state` | The SCCP Parliament-effect component changes only its own flag; the current 199-byte control records the actual active independent expiry, exact cause, hash and event, preserving the original pause record. |
 | HC239 | Native epoch construction: forget the original charge ledger after partial payload unwind | `sumeragi::epoch_election::owned::tests::partial_epoch_committee_unwind_refunds_retired_nested_backing` | A real nested committee construction unwinds after admitted backing exists. Destroyed payloads must refund their exact original pool; an existing retained schedule keeps its bytes and key identity, retry succeeds, and its final reader releases the remaining credit. |

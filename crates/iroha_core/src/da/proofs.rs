@@ -283,14 +283,14 @@ pub fn build_da_pin_intent_proof(
     block_height: u64,
     index: usize,
 ) -> Option<DaPinIntentProof> {
-    if bundle.version() != DaPinIntentBundle::VERSION_V1
-        || bundle.is_empty()
-        || index >= bundle.intents().len()
+    if bundle.version != DaPinIntentBundle::VERSION_V1
+        || bundle.intents.is_empty()
+        || index >= bundle.intents.len()
     {
         return None;
     }
-    let bundle_len = u32::try_from(bundle.intents().len()).ok()?;
-    let mut layer: Vec<Hash> = bundle.intents().iter().map(pin_intent_leaf_hash).collect();
+    let bundle_len = u32::try_from(bundle.intents.len()).ok()?;
+    let mut layer: Vec<Hash> = bundle.intents.iter().map(pin_intent_leaf_hash).collect();
     let mut path = Vec::new();
     let mut idx = index;
     while layer.len() > 1 {
@@ -327,12 +327,12 @@ pub fn build_da_pin_intent_proof(
     }
     let root = layer.pop()?;
     Some(DaPinIntentProof {
-        intent: bundle.intents()[index].clone(),
+        intent: bundle.intents[index].clone(),
         location: DaCommitmentLocation {
             block_height,
             index_in_bundle: u32::try_from(index).ok()?,
         },
-        bundle_hash: pin_intent_merkle_commitment(bundle.version(), bundle_len, &root),
+        bundle_hash: pin_intent_merkle_commitment(bundle.version, bundle_len, &root),
         bundle_len,
         root,
         path,
@@ -466,8 +466,8 @@ mod tests {
             1,
             BlobDigest::new([lane_byte; 32]),
             iroha_data_model::sorafs::pin_registry::ManifestDigest::new([manifest_tag; 32]),
-            DaProofScheme::SorafsPorBlake3,
-            BlobDigest::new([manifest_tag; 32]),
+            DaProofScheme::MerkleSha256,
+            Hash::prehashed([manifest_tag; 32]),
             None,
             RetentionClass::default(),
             StorageTicketId::new([manifest_tag; 32]),
@@ -480,7 +480,7 @@ mod tests {
             lane_id: LaneId::new(1),
             dataspace_id: DataSpaceId::UNIVERSAL,
             alias: "lane-1".to_owned(),
-            proof_scheme: DaProofScheme::SorafsPorBlake3,
+            proof_scheme: DaProofScheme::MerkleSha256,
         }])
     }
     fn header_with_hash(height: u64, da_hash: HashOf<DaCommitmentBundle>) -> BlockHeader {
@@ -592,7 +592,7 @@ mod tests {
             );
             let header =
                 header_with_pin_intent_hash(4, bundle.merkle_commitment().expect("commitment"));
-            for index in 0..bundle.intents().len() {
+            for index in 0..bundle.intents.len() {
                 let proof = build_da_pin_intent_proof(&bundle, 4, index).expect("membership proof");
                 verify_da_pin_intent_proof(&proof, &header)
                     .unwrap_or_else(|error| panic!("width {width}, index {index}: {error}"));
@@ -795,7 +795,7 @@ mod tests {
             lane_id: LaneId::new(1),
             dataspace_id: DataSpaceId::UNIVERSAL,
             alias: "substituted".to_owned(),
-            proof_scheme: DaProofScheme::SorafsPorBlake3,
+            proof_scheme: DaProofScheme::MerkleSha256,
         }]);
         assert!(matches!(
             verify_da_commitment_proof(&proof, &header, &supplied),
@@ -843,10 +843,8 @@ mod tests {
             vec![sample_record(1, 1)],
         );
         assert!(build_da_commitment_proof(&commitments, 3, 0).is_none());
-        let intents = DaPinIntentBundle::from_untrusted_parts(
-            DaPinIntentBundle::VERSION_V1 + 1,
-            vec![sample_pin_intent(1, 1)],
-        );
+        let mut intents = DaPinIntentBundle::new(vec![sample_pin_intent(1, 1)]);
+        intents.version = DaPinIntentBundle::VERSION_V1 + 1;
         assert!(build_da_pin_intent_proof(&intents, 3, 0).is_none());
     }
     #[test]

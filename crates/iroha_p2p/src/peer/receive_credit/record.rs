@@ -207,49 +207,83 @@ pub(in crate::peer) fn seal<E: Enc>(
     encoded.drain(..4);
     Ok((encoded, ciphertext))
 }
-/// Seal one complete wire record into a single buffer:
-/// `u32 header length || header || nonce || ciphertext || tag`.
-///
-/// The plaintext is copied once into its final position and encrypted in
-/// place, so the writer emits the whole record with one buffer and no further
-/// allocation or copy. The bytes are identical to sending the length prefix,
-/// the header and the sealed envelope separately.
+/// A wire record whose canonical plaintext already occupies its final position.
+pub(super) struct PreparedRecord<E> {
+    bytes: Vec<u8>,
+    sealed_start: usize,
+    cipher: core::marker::PhantomData<fn() -> E>,
+}
+impl<E: Enc> PreparedRecord<E> {
+    /// Reserve the complete envelope, then append the payload directly after the nonce.
+    pub(super) fn new(
+        header: &Header,
+        plaintext_len: usize,
+        append: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let expected = if header.kind()? == Kind::Data {
+            usize::try_from(header.plaintext).map_err(|_| Error::Format)?
+        } else {
+            0
+        };
+        if plaintext_len != expected {
+            return Err(Error::Format);
+        }
+        let header = header.bytes()?;
+        let sealed_start = 4 + header.len();
+        let total = sealed_start
+            .checked_add(encrypted_len::<E>(plaintext_len)?)
+            .ok_or(Error::FrameTooLarge)?;
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(
+            &u32::try_from(header.len())
+                .map_err(|_| Error::Format)?
+                .to_be_bytes(),
+        );
+        bytes.extend_from_slice(&header);
+        let plaintext_start = sealed_start + core::mem::size_of::<aead::Nonce<E>>();
+        bytes.resize(plaintext_start, 0);
+        append(&mut bytes)?;
+        if bytes.len() != plaintext_start + plaintext_len {
+            return Err(Error::Format);
+        }
+        bytes.resize(total, 0);
+        Ok(Self {
+            bytes,
+            sealed_start,
+            cipher: core::marker::PhantomData,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_wire(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Seal the prepared record in place, authenticating its exact wire header.
+    pub(super) fn seal(
+        mut self,
+        crypto: &cryptographer::Cryptographer<E>,
+    ) -> Result<Vec<u8>, Error> {
+        let (prefix, sealed) = self.bytes.split_at_mut(self.sealed_start);
+        with_aad(&prefix[4..], |aad| {
+            crypto.encryptor.encrypt_easy_in_place(aad, sealed)
+        })?;
+        Ok(self.bytes)
+    }
+}
+/// Seal a record whose payload bytes have already been supplied.
 pub(in crate::peer) fn seal_record<E: Enc>(
     crypto: &cryptographer::Cryptographer<E>,
     header: &Header,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    if (header.kind()? == Kind::Data
-        && plaintext.len() != usize::try_from(header.plaintext).map_err(|_| Error::Format)?)
-        || (header.kind()? != Kind::Data && !plaintext.is_empty())
-    {
-        return Err(Error::Format);
-    }
-    let bytes = header.bytes()?;
-    let nonce = core::mem::size_of::<aead::Nonce<E>>();
-    let sealed_len = encrypted_len::<E>(plaintext.len())?;
-    let total = 4usize
-        .checked_add(bytes.len())
-        .and_then(|n| n.checked_add(sealed_len))
-        .ok_or(Error::FrameTooLarge)?;
-    let mut record = Vec::with_capacity(total);
-    record.extend_from_slice(
-        &u32::try_from(bytes.len())
-            .map_err(|_| Error::Format)?
-            .to_be_bytes(),
-    );
-    record.extend_from_slice(&bytes);
-    let sealed_start = record.len();
-    record.resize(sealed_start + nonce, 0);
-    record.extend_from_slice(plaintext);
-    record.resize(total, 0);
-    with_aad(&bytes, |aad| {
-        crypto
-            .encryptor
-            .encrypt_easy_in_place(aad, &mut record[sealed_start..])
-    })?;
-    Ok(record)
+    PreparedRecord::new(header, plaintext.len(), |record| {
+        record.extend_from_slice(plaintext);
+        Ok(())
+    })?
+    .seal(crypto)
 }
+
 /// Length of the header carried by a sealed record.
 #[cfg(test)]
 fn header_len_prefix(record: &[u8]) -> Result<usize, Error> {

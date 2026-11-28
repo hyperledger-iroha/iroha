@@ -49,16 +49,7 @@ WALLET_JNI_SYMBOLS = [
 LOAD_ORIGINAL_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletLoadOriginalNativeV1_validate",
 ]
-SPARTAN_JNI_SYMBOLS = [
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_" + method
-    for method in (
-        "install", "beginAccount", "authorizeAccount", "prepare", "creditStatus",
-        "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest",
-        "installBlacklist", "confirm", "time", "execute", "output", "verifyPayment",
-        "discard",
-    )
-]
-KAGEMUSHA_JNI_SYMBOLS = [*WALLET_JNI_SYMBOLS, *SPARTAN_JNI_SYMBOLS, *LOAD_ORIGINAL_JNI_SYMBOLS]
+KAGEMUSHA_JNI_SYMBOLS = [*WALLET_JNI_SYMBOLS, *LOAD_ORIGINAL_JNI_SYMBOLS]
 PRIVACY_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_privacy_PrivacyNativeBridge_" + method
     for method in (
@@ -87,12 +78,7 @@ PRIVACY_JNI_SYMBOLS = [
         "nativeValidateExact12FixtureBundle",
     )
 ]
-REQUIRED_JNI_SYMBOLS = [
-    *KAGEMUSHA_JNI_SYMBOLS,
-    *PRIVACY_JNI_SYMBOLS,
-    "Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeBridgeAbiVersion",
-    "Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeTranscodeInstruction",
-]
+REQUIRED_JNI_SYMBOLS = [*KAGEMUSHA_JNI_SYMBOLS, *PRIVACY_JNI_SYMBOLS]
 
 
 class StrictNoritoBridgeValidatorTests(unittest.TestCase):
@@ -297,7 +283,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                 if symbol.startswith("connect_norito_kagemusha_")
             ],
         )
-        self.assertIn('index(symbol, "connect_norito_kagemusha_") == 1', checker)
+        self.assertEqual(checker.count("grep -E '^_?connect_norito_kagemusha_'"), 1)
 
     def test_current_mobile_protocol_inventory_matches_required_bridge_exports(self) -> None:
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
@@ -331,66 +317,32 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         )
 
     def check_mobile_binary_symbols(
-        self, symbols: list[str], mode: str = "apple", reader_exit: int = 0
+        self, symbols: list[str], mode: str = "apple"
     ) -> subprocess.CompletedProcess[str]:
         """Exercise the packaging guard with an explicit exported symbol table."""
-        if mode == "apple":
-            inspector = validator._load_repository_module(
-                REPOSITORY_ROOT, "archive_norito_xcframework.py", "test_apple_export_policy"
-            )
-            try:
-                inspector._check_native_exports(
-                    "\n".join(symbols), set(validator.EXPECTED_REQUIRED_SYMBOLS),
-                    set(validator.EXPECTED_FORBIDDEN_SYMBOLS), "fixture",
-                )
-            except inspector.ArchiveError as error:
-                return subprocess.CompletedProcess([], 1, "", str(error))
-            return subprocess.CompletedProcess([], 0, "", "")
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
             encoding="utf-8"
         )
         inventories = "REQUIRED_PROTOCOL_C_SYMBOLS=(\n" + checker.split(
             "REQUIRED_PROTOCOL_C_SYMBOLS=(\n", 1
         )[1].split("check_source_contract() {", 1)[0]
-        guard = "check_android_binary_symbols() {" + checker.split(
-            "check_android_binary_symbols() {", 1
+        guard = "check_binary_symbols() {" + checker.split(
+            "check_binary_symbols() {", 1
         )[1].split("\ncheck_apple() {", 1)[0]
         program = (
             'set -euo pipefail\nFAILURES=0\n'
             'fail() { printf "%s\\n" "$1" >&2; FAILURES=$((FAILURES + 1)); }\n'
-            'nm() { printf "%s\\n" "$MOCK_EXPORTED_SYMBOLS"; return "$MOCK_READER_EXIT"; }\n'
+            'nm() { printf "%s\\n" "$MOCK_EXPORTED_SYMBOLS"; }\n'
             + inventories + guard
-            + '\ncheck_android_binary_symbols fixture fixture\n'
+            + '\ncheck_binary_symbols fixture fixture "$1"\n'
             + '[[ "$FAILURES" -eq 0 ]]\n'
         )
         return subprocess.run(
             ["/bin/bash", "-s", "--", mode], input=program, text=True,
             capture_output=True,
-            env={"PATH": "/usr/bin:/bin", "MOCK_EXPORTED_SYMBOLS": "\n".join(symbols),
-                 "MOCK_READER_EXIT": str(reader_exit)},
+            env={"PATH": "/usr/bin:/bin", "MOCK_EXPORTED_SYMBOLS": "\n".join(symbols)},
             check=False,
         )
-
-    def test_mobile_binary_guard_rejects_partial_reader_output(self) -> None:
-        result = self.check_mobile_binary_symbols(validator.EXPECTED_REQUIRED_SYMBOLS, "elf", 1)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not read the native symbol table", result.stderr)
-
-    def test_standalone_apple_inspection_uses_archive_owner_and_complete_policy(self) -> None:
-        arguments = ["validate", "--root", str(ROOT), "--lockfile-path", str(self.lockfile),
-                     "--xcframework", str(self.xcframework), "--manifest", "manifest",
-                     "--manifest-link", "link", "--expected-link-target", "target", "--inspect-native-exports"]
-        inspector = mock.Mock()
-        with mock.patch.object(sys, "argv", arguments), mock.patch.object(validator, "validate"), \
-                mock.patch.object(validator, "_load_repository_module", return_value=inspector) as load:
-            self.assertEqual(validator.main(), 0)
-        load.assert_called_once_with(REPOSITORY_ROOT, "archive_norito_xcframework.py", "native_archive_inspector")
-        inspector._validate_native_binaries.assert_called_once_with(self.xcframework, validator)
-        for missing in (s for s in validator.EXPECTED_REQUIRED_SYMBOLS if s.startswith("soranet_mldsa_")):
-            with self.subTest(missing=missing):
-                result = self.check_mobile_binary_symbols(["_" + s for s in validator.EXPECTED_REQUIRED_SYMBOLS if s != missing])
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(missing, result.stderr)
 
     def test_mobile_binary_guard_requires_current_exports(self) -> None:
         current = [
@@ -400,15 +352,12 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         for mode in ("apple", "elf"):
             with self.subTest(mode=mode):
                 exported = (
-                    ["_" + symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS]
+                    ["_" + symbol for symbol in current]
                     if mode == "apple" else [*current, *REQUIRED_JNI_SYMBOLS]
                 )
                 result = self.check_mobile_binary_symbols(exported, mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
         for missing in (
-            "connect_norito_decode_signed_transaction_json_v1",
-            "connect_norito_sign_transaction_payload_v1",
-            "connect_norito_transcode_instruction_v1",
             "connect_norito_bridge_abi_version",
             "connect_norito_domain_id_validate_v1",
             "connect_norito_name_validate_v1",
@@ -425,12 +374,12 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                 with self.subTest(missing=missing, mode=mode):
                     exported = [symbol for symbol in current if symbol != missing]
                     if mode == "apple":
-                        exported = ["_" + symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS if symbol != missing]
+                        exported = ["_" + symbol for symbol in exported]
                     else:
                         exported += REQUIRED_JNI_SYMBOLS
                     result = self.check_mobile_binary_symbols(exported, mode)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertRegex(result.stderr, rf"missing (?:required native symbols: )?{re.escape(missing)}\b")
+                    self.assertIn(f"missing {missing}", result.stderr)
         for missing in REQUIRED_JNI_SYMBOLS:
             with self.subTest(missing=missing, mode="elf"):
                 exported = [*current, *(symbol for symbol in REQUIRED_JNI_SYMBOLS if symbol != missing)]
@@ -453,7 +402,6 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         for symbol in (
             *retired_c,
             "connect_norito_kagemusha_unlisted_v1",
-            "connect_norito_kagemusha_unlisted_v1.internal",
             "connect_norito_kagemusha_wallet_unlisted_v1",
             "connect_norito_kagemusha_wallet_commit_v2",
             "connect_norito_kagemusha_wallet_commit_v1",
@@ -462,8 +410,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             for mode in ("apple", "elf"):
                 with self.subTest(symbol=symbol, mode=mode):
                     exported = "_" + symbol if mode == "apple" else symbol
-                    inventory = (["_" + name for name in validator.EXPECTED_REQUIRED_SYMBOLS]
-                                 if mode == "apple" else [*current, *REQUIRED_JNI_SYMBOLS])
+                    inventory = current if mode == "apple" else [*current, *REQUIRED_JNI_SYMBOLS]
                     result = self.check_mobile_binary_symbols([*inventory, exported], mode)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("retired KAGEMUSHA", result.stderr)

@@ -6,7 +6,8 @@
 //! generation at such a height, it keeps that generation's five canonical artifacts under
 //! `checkpoints/<height>-<committed_ms>` as private independent files, beside the rolling
 //! generations that a restart restores from. The rolling GC never touches this directory.
-//! Bounded copying preserves each artifact's exact bytes and single-link custody.
+//! Supported filesystems share data extents using copy-on-write. The bounded stream path
+//! serves other filesystems, with the same digest checks and single-link custody.
 //!
 //! After each new checkpoint the store keeps what the policy retains (the floor's own
 //! checkpoint, the newest one, every one younger than `retain_all_ms` and one per
@@ -36,6 +37,8 @@ use super::{
     SNAPSHOT_GENERATION_GC_MAX_ENTRIES, SNAPSHOT_MERKLE_FILE_NAME, SNAPSHOT_SIGNATURE_FILE_NAME,
     SnapshotMaker,
 };
+
+mod artifact_copy;
 
 /// How often the snapshot maker drains original checkpoint captures.
 pub(crate) const CHECKPOINT_POLL: Duration = Duration::from_millis(500);
@@ -485,52 +488,69 @@ fn bind_copy_source(path: &Path, maximum: u64) -> std::io::Result<super::BoundSn
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHECKPOINT_STREAMED_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Copy one pre-bound artifact with fixed scratch, exact length/digest, and private custody.
 fn copy_artifact(source: &super::BoundSnapshotFile, destination: &Path) -> std::io::Result<()> {
     use sha2::{Digest as _, Sha256};
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut output = options.open(destination)?;
-    let mut input = source.handle.as_ref();
-    input.seek(std::io::SeekFrom::Start(0))?;
-    let mut remaining = source.len;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 8 * 1024];
-    while remaining != 0 {
-        let requested = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-        let read = input.read(&mut buffer[..requested])?;
-        if read == 0 {
+    let check_source = || {
+        super::verify_bound_snapshot_file_metadata_at(&source.path, source).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })
+    };
+    check_source()?;
+    let output = artifact_copy::copy(&source.handle, destination, |mut input, output| {
+        #[cfg(test)]
+        CHECKPOINT_STREAMED_COPIES.with(|count| count.set(count.get() + 1));
+        input.seek(std::io::SeekFrom::Start(0))?;
+        let mut remaining = source.len;
+        let mut digest = Sha256::new();
+        let mut buffer = [0_u8; 8 * 1024];
+        while remaining != 0 {
+            let requested = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+            let read = input.read(&mut buffer[..requested])?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "checkpoint artifact shortened during copying",
+                ));
+            }
+            output.write_all(&buffer[..read])?;
+            digest.update(&buffer[..read]);
+            remaining -= read as u64;
+        }
+        let mut excess = [0_u8; 1];
+        let actual: [u8; 32] = digest.finalize().into();
+        if input.read(&mut excess)? != 0 || source.bytes_sha256 != Some(actual) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "checkpoint artifact shortened during copying",
+                "checkpoint artifact changed during copying",
             ));
         }
-        output.write_all(&buffer[..read])?;
-        digest.update(&buffer[..read]);
-        remaining -= read as u64;
-    }
-    let mut excess = [0_u8; 1];
-    let actual: [u8; 32] = digest.finalize().into();
-    if input.read(&mut excess)? != 0 || source.bytes_sha256 != Some(actual) {
+        Ok(())
+    })?;
+    check_source()?;
+    let output_metadata = super::secure_file_metadata::from_file(&output)?;
+    if output_metadata.len() != source.len {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "checkpoint artifact changed during copying",
+            "checkpoint copy length changed",
         ));
     }
-    super::verify_bound_snapshot_file_metadata_at(&source.path, source)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     output.sync_all()?;
-    let retained = bind_copy_source(destination, source.max_bytes)?;
-    if retained.len != source.len || retained.bytes_sha256 != Some(actual) {
+    let retained = bind_copy_source(destination, source.len)?;
+    if retained.len != source.len
+        || retained.bytes_sha256 != source.bytes_sha256
+        || retained.identity != super::stable_file_identity(&output_metadata)
+        || retained.identity == source.identity
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "checkpoint copy differs from its source",
+            "checkpoint copy differs from its source or shares its inode",
         ));
     }
     Ok(())
@@ -750,11 +770,65 @@ mod tests {
         assert!(!checkpoints_dir(store.path()).join(".staging-40-1").exists());
     }
 
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(target_arch = "sparc", target_arch = "sparc64"))
+        )
+    ))]
+    #[test]
+    fn checkpoint_copy_shares_extents_when_the_filesystem_supports_it() {
+        let root = tempfile::tempdir().unwrap();
+        let source_path = root.path().join("source");
+        let mut original = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        original.write_all(&[0x7d; 16 * 1024 + 7]).unwrap();
+        original.persist(&source_path).unwrap();
+        let source = bind_copy_source(&source_path, 16 * 1024 + 7).unwrap();
+
+        // Independently probe the test filesystem. A streaming-only implementation
+        // must fail this regression on a host able to clone the private fixture.
+        let probe = root.path().join("probe");
+        #[cfg(target_vendor = "apple")]
+        let supported = rustix::fs::fclonefileat(
+            source.handle.as_ref(),
+            rustix::fs::CWD,
+            &probe,
+            rustix::fs::CloneFlags::NOOWNERCOPY,
+        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let supported = rustix::fs::ioctl_ficlone(
+            std::fs::File::create_new(&probe).unwrap(),
+            source.handle.as_ref(),
+        );
+        if supported.is_err() {
+            return;
+        }
+
+        let streamed = CHECKPOINT_STREAMED_COPIES.get();
+        let copy_path = root.path().join("checkpoint");
+        copy_artifact(&source, &copy_path).unwrap();
+        assert_eq!(CHECKPOINT_STREAMED_COPIES.get(), streamed);
+        let retained = bind_copy_source(&copy_path, source.len).unwrap();
+        assert_ne!(retained.identity, source.identity);
+        assert_eq!(retained.bytes_sha256, source.bytes_sha256);
+        std::fs::write(&source_path, b"changed").unwrap();
+        assert_eq!(std::fs::metadata(&copy_path).unwrap().len(), source.len);
+        assert_eq!(
+            bind_copy_source(&copy_path, source.len)
+                .unwrap()
+                .bytes_sha256,
+            retained.bytes_sha256
+        );
+    }
+
     #[test]
     fn checkpoint_copy_refuses_oversized_or_changed_source_artifacts() {
         let root = tempfile::tempdir().unwrap();
         let source_path = root.path().join("source");
-        std::fs::write(&source_path, b"original").unwrap();
+        let mut original = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        original.write_all(b"original").unwrap();
+        original.persist(&source_path).unwrap();
         assert!(bind_copy_source(&source_path, 7).is_err());
         let source = bind_copy_source(&source_path, 8).unwrap();
         std::fs::write(&source_path, b"tampered").unwrap();

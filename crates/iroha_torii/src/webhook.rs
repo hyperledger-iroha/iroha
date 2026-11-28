@@ -2055,14 +2055,6 @@ pub fn enqueue_event_for_matching_webhooks(
         iroha_logger::warn!("dropping webhook event with an invalid content type");
         return;
     }
-    // Select the active registrations that take this event before touching
-    // storage or encoding it: when none does there is no delivery to persist,
-    // and the ingest worker must not pay queue-directory and serialization
-    // work for every event the node publishes.
-    let entries = matching_webhooks(event);
-    if entries.is_empty() {
-        return;
-    }
     if let Err(error) = ensure_dirs() {
         iroha_logger::warn!(%error, "failed to prepare webhook queue storage");
         return;
@@ -2082,6 +2074,12 @@ pub fn enqueue_event_for_matching_webhooks(
             .as_millis(),
     )
     .unwrap_or(u64::MAX);
+    // Snapshot registry to minimize lock duration
+    let entries: Vec<(u64, RegisteredWebhook)> = lock_registry()
+        .items
+        .iter()
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
     let json_val = crate::routing::event_to_json_value(event);
     let body = match norito::json::to_json(&json_val) {
         Ok(s) => s.into_bytes(),
@@ -2098,6 +2096,7 @@ pub fn enqueue_event_for_matching_webhooks(
         );
         return;
     }
+    let event_rows = webhook_event_rows(event);
     let policy = webhook_policy();
     let mut admission = match QueueAdmission::begin(policy) {
         Ok(admission) => admission,
@@ -2108,12 +2107,20 @@ pub fn enqueue_event_for_matching_webhooks(
     };
     for (id, registered) in entries {
         let w = registered.entry;
+        if !w.active {
+            continue;
+        }
         if admission.is_full() {
             iroha_logger::warn!(
                 capacity = effective_queue_capacity(policy),
                 "webhook queue at capacity; dropping new deliveries"
             );
             break;
+        }
+        if let Some(ref expr) = w.filter
+            && !event_rows_match_filter(&event_rows, expr)
+        {
+            continue;
         }
         let delivery_id = match new_delivery_id(id, now) {
             Ok(delivery_id) => delivery_id,
@@ -2148,34 +2155,6 @@ pub fn enqueue_event_for_matching_webhooks(
             iroha_logger::warn!(%err, "failed to persist webhook payload");
         }
     }
-}
-/// Snapshot of the active registrations whose filter accepts `event`, in the
-/// registry's iteration order. The snapshot keeps the registry lock short, and
-/// the event's filter rows are built only when a registration has a filter.
-fn matching_webhooks(event: &iroha_data_model::events::EventBox) -> Vec<(u64, RegisteredWebhook)> {
-    let entries: Vec<(u64, RegisteredWebhook)> = lock_registry()
-        .items
-        .iter()
-        .filter(|(_, registered)| registered.entry.active)
-        .map(|(id, registered)| (*id, registered.clone()))
-        .collect();
-    if entries
-        .iter()
-        .all(|(_, registered)| registered.entry.filter.is_none())
-    {
-        return entries;
-    }
-    let event_rows = webhook_event_rows(event);
-    entries
-        .into_iter()
-        .filter(|(_, registered)| {
-            registered
-                .entry
-                .filter
-                .as_ref()
-                .is_none_or(|expr| event_rows_match_filter(&event_rows, expr))
-        })
-        .collect()
 }
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 enum WebhookFilterValidationError {

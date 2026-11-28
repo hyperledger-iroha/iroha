@@ -613,9 +613,6 @@ mod da_policy_tests;
 #[path = "tests/da_commitment_tests.rs"]
 mod da_commitment_tests;
 
-#[path = "tests/pin_intent_tests.rs"]
-mod pin_intent_tests;
-
 #[path = "tests/pulse_inline_tests.rs"]
 mod pulse_inline_tests;
 

@@ -14,7 +14,7 @@
 use super::{
     constants::{MAX_HISTORY_PATH, MAX_HISTORY_SIZE},
     hashes::node,
-    merkle::{MerkleError, PromoteOddTree, merkle_root},
+    merkle::{MerkleError, merkle_root, promote_odd_path, promote_odd_root},
 };
 
 unit_error! {
@@ -147,7 +147,7 @@ pub fn history_root(leaves: &[[u8; 32]]) -> Result<[u8; 32], HistoryError> {
     if leaves.len() as u64 > MAX_HISTORY_SIZE {
         return Err(HistoryError::SizeTooLarge);
     }
-    Ok(PromoteOddTree::new(leaves).map_or([0; 32], |tree| tree.root()))
+    Ok(promote_odd_root(leaves).unwrap_or([0; 32]))
 }
 
 /// The history path of leaf `index` in the history of `leaves` (all leaves up to the size the
@@ -162,7 +162,7 @@ pub fn history_path(leaves: &[[u8; 32]], index: u64) -> Result<Vec<[u8; 32]>, Me
         return Err(MerkleError::TooManyLeaves);
     }
     let index = usize::try_from(index).map_err(|_| MerkleError::IndexOutOfRange)?;
-    PromoteOddTree::new(leaves)?.path(index)
+    promote_odd_path(leaves, index)
 }
 
 /// Verify that `leaf` is history leaf `index` of the history whose root is `history_root` at
@@ -196,7 +196,7 @@ pub fn verify_history_inclusion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::hashes::history_leaf;
+    use crate::v1::{hashes::history_leaf, merkle::PromoteOddTree};
 
     fn leaves(count: u64) -> Vec<[u8; 32]> {
         (0..count)
@@ -214,6 +214,8 @@ mod tests {
             let len = usize::try_from(size).unwrap();
             accumulator.append(&all[len - 1]).unwrap();
             let prefix = &all[..len];
+            let tree = PromoteOddTree::new(prefix).unwrap();
+            assert_eq!(history_root(prefix), Ok(tree.root()));
             assert_eq!(accumulator.size(), size);
             assert_eq!(accumulator.peaks().len(), size.count_ones() as usize);
             assert_eq!(
@@ -223,6 +225,7 @@ mod tests {
             );
             for index in 0..size {
                 let path = history_path(prefix, index).unwrap();
+                assert_eq!(path, tree.path(usize::try_from(index).unwrap()).unwrap());
                 assert!(path.len() <= MAX_HISTORY_PATH);
                 verify_history_inclusion(
                     &prefix[usize::try_from(index).unwrap()],
@@ -233,6 +236,23 @@ mod tests {
                 )
                 .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn single_proofs_across_large_irregular_subtrees_match_materialized_levels() {
+        let all = leaves(4097);
+        for size in [511, 512, 513, 4095, 4096, 4097] {
+            let prefix = &all[..size];
+            let tree = PromoteOddTree::new(prefix).unwrap();
+            assert_eq!(history_root(prefix), Ok(tree.root()));
+            for index in [0, 1, size / 2 - 1, size / 2, size - 2, size - 1] {
+                assert_eq!(history_path(prefix, index as u64), tree.path(index));
+            }
+            assert_eq!(
+                history_path(prefix, u64::MAX),
+                Err(MerkleError::IndexOutOfRange)
+            );
         }
     }
 

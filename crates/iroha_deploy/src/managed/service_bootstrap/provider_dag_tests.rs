@@ -8,7 +8,7 @@ use crate::managed::{
         attempts::metadata,
         now_ms,
         test_support::{
-            UnavailablePeers,
+            FULL_BOOTSTRAP_FIXTURE_BUDGET, UnavailablePeers,
             native_fixture::{NativeFixture, quote_instructions},
         },
         verify_carrier,
@@ -62,7 +62,7 @@ fn native_provider_dag_recovers_interleaved_and_same_block_originals() {
     )
     .unwrap();
     let mut parent = ManagedServiceBootstrap::open(&prepared).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(600);
+    let deadline = Instant::now() + FULL_BOOTSTRAP_FIXTURE_BUDGET;
     let options = generated_fees(deadline).unwrap().options(deadline);
     let authorization = parent.authorize_test_startup(&options).unwrap().unwrap();
     let utc = authorization.test_terms().signing_deadline_unix_ms;

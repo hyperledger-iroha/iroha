@@ -106,13 +106,8 @@ fn rejected_genesis_outputs_fail_before_schedule_finalization() {
         panic!("expected the actual retained output rejection: {error:?}");
     };
     assert_eq!(rejection.output_index, expected_index, "{rejection:?}");
-    let iroha_data_model::block::execution_output::ProfiledTransactionRejection::Baseline(original) =
-        rejection.reason.as_ref()
-    else {
-        panic!("baseline genesis rejection expected");
-    };
     assert!(matches!(
-        original,
+        rejection.reason.as_ref(),
         TransactionRejectionReason::Validation(
             iroha_data_model::ValidationFail::InstructionFailed(
                 InstructionExecutionError::Repetition(_)
@@ -124,7 +119,7 @@ fn rejected_genesis_outputs_fail_before_schedule_finalization() {
             .source()
             .unwrap()
             .downcast_ref::<TransactionRejectionReason>(),
-        Some(original),
+        Some(rejection.reason.as_ref()),
     );
     assert!(
         !source.has_results(),

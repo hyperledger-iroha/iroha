@@ -1352,42 +1352,11 @@ mod tests {
     fn generated_authority_and_observers_survive_desktop_close_but_reject_reset() {
         let temporary = tempfile::tempdir().unwrap();
         let project = temporary.path().join("project");
-        let bin = temporary.path().join("bin");
         std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(&bin).unwrap();
-        // The native harness does not implement Kagami's worker entry point. Canonical
-        // preparation is real; listener handoff detects its exit before adoption.
-        std::fs::copy(
-            std::env::current_exe().unwrap(),
-            bin.join(format!("kagami{}", std::env::consts::EXE_SUFFIX)),
-        )
-        .unwrap();
-        // The daemon is a native program that accepts the generated configuration in the
-        // pre-start `--check-config --json` probe, so startup reaches the worker's listener
-        // handoff. Installed programs must be native executables, so it is compiled here.
-        let probe = temporary.path().join("accepting_daemon.rs");
-        std::fs::write(
-            &probe,
-            "fn main() {\n    if std::env::args().any(|arg| arg == \"--check-config\") {\n        println!(\"{{\\\"status\\\":\\\"ready\\\"}}\");\n        return;\n    }\n    std::process::exit(1);\n}\n",
-        )
-        .unwrap();
-        let compiled =
-            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-                .args(["--edition=2024", "-C", "debuginfo=0"])
-                .arg(&probe)
-                .arg("-o")
-                .arg(bin.join(format!("iroha3d{}", std::env::consts::EXE_SUFFIX)))
-                .output()
-                .unwrap();
-        assert!(
-            compiled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
         let desktop = DeveloperWorkspace::with_runtime(
             &temporary.path().join("state"),
             &project,
-            InstalledRuntime::from_directory(&bin).unwrap(),
+            crate::test_support::listener_handoff_runtime(temporary.path()),
         )
         .unwrap();
         // Canonical preparation runs inside this budget; an unoptimized test build prepares

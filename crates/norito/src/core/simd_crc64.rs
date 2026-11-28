@@ -582,7 +582,7 @@ fn detect_best_impl() -> UpdateFn {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn crc64_candidate_matches_reference(candidate: UpdateFn) -> bool {
-    /// Fixed alignment so the samples cover aligned and unaligned vector loads.
+    /// Fixed alignment, so the samples exercise both aligned and unaligned SIMD loads.
     #[repr(align(16))]
     struct Aligned([u8; 8192]);
     // Stack storage: the one-time selection runs inside the first checksum
@@ -599,6 +599,7 @@ fn crc64_candidate_matches_reference(candidate: UpdateFn) -> bool {
         &b""[..],
         &b"123456789"[..],
         &b"norito-crc64-simd-startup-check"[..],
+        &large.0[3..116],
         &large.0[3..19],
         &large.0[3..130],
         &large.0[3..131],
@@ -901,15 +902,16 @@ mod simd {
     unsafe fn make_simd(high: u64, low: u64) -> Simd {
         unsafe { <Simd as SimdOps>::new(high, low) }
     }
-    // A block is exactly one register. Loading the byte array by value permits
-    // an unaligned vector load without aligning or reading past the input.
+    /// Load a complete 16-byte polynomial from a possibly unaligned byte array.
     #[inline(always)]
-    fn load(block: &[u8; 16]) -> Simd {
-        // SAFETY: the vector wrappers are transparent and accept every bit pattern.
-        unsafe { mem::transmute::<[u8; 16], Simd>(*block) }
+    fn load(bytes: &[u8; 16]) -> Simd {
+        // SAFETY: Simd transparently wraps a 128-bit vector with no invalid bit patterns.
+        unsafe { mem::transmute(*bytes) }
     }
 
-    /// Fold complete 16-byte polynomials, then update the remaining 0–15 bytes.
+    /// Fold eight independent lanes on long inputs, then fold each remaining complete
+    /// 16-byte polynomial before reducing the result. A final 8-byte word uses a half fold,
+    /// leaving at most seven table lookups.
     ///
     /// # Safety
     /// The CPU must support the features proven by `has_x86_accel` / `has_aarch64_accel`.
@@ -922,40 +924,45 @@ mod simd {
         target_feature(enable = "aes", enable = "neon")
     )]
     pub(super) unsafe fn update(state: u64, bytes: &[u8]) -> u64 {
-        let (blocks, tail) = bytes.as_chunks::<16>();
-        let (groups, remainder) = blocks.as_chunks::<8>();
-        let (mut acc, remainder) = if let Some((first, rest)) = groups.split_first() {
-            (unsafe { fold_groups(state, first, rest) }, remainder)
-        } else if let Some((first, rest)) = remainder.split_first() {
+        let (words, tail) = bytes.as_chunks::<16>();
+        let (blocks, remaining) = words.as_chunks::<8>();
+        let (mut acc, remaining) = if let Some((first, rest)) = blocks.split_first() {
+            (fold_blocks(state, first, rest), remaining)
+        } else if let Some((first, rest)) = remaining.split_first() {
             (load(first) ^ make_simd(0, state), rest)
         } else {
-            return update_table(state, tail);
+            return if let Some((word, tail)) = tail.split_first_chunk::<8>() {
+                let acc = make_simd(0, state ^ u64::from_le_bytes(*word));
+                update_table(acc.barrett(BARRETT_POLY, MU), tail)
+            } else {
+                update_table(state, tail)
+            };
         };
-        // Advance the lane by x^128 (mod P) for each additional full block.
-        let coeff = make_simd(K_127, K_191);
-        for block in remainder {
-            acc = acc.fold_16(coeff) ^ load(block);
+        let stride = make_simd(K_127, K_191);
+        for word in remaining {
+            acc = load(word) ^ acc.fold_16(stride);
         }
-        let state = acc.fold_8(K_127).barrett(BARRETT_POLY, MU);
-        update_table(state, tail)
+        // After the first half fold, Barrett reduction alone would yield the CRC.
+        // To append an eight-byte word, advance that polynomial by another 64 bits
+        // and XOR the word into the low half before the single final reduction.
+        acc = acc.fold_8(K_127);
+        let tail = if let Some((word, tail)) = tail.split_first_chunk::<8>() {
+            acc = acc.fold_8(K_127) ^ make_simd(0, u64::from_le_bytes(*word));
+            tail
+        } else {
+            tail
+        };
+        update_table(acc.barrett(BARRETT_POLY, MU), tail)
     }
 
-    #[cfg_attr(
-        target_arch = "x86_64",
-        target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")
-    )]
-    #[cfg_attr(
-        target_arch = "aarch64",
-        target_feature(enable = "aes", enable = "neon")
-    )]
-    #[inline]
-    unsafe fn fold_groups(state: u64, first: &[[u8; 16]; 8], rest: &[[[u8; 16]; 8]]) -> Simd {
+    #[inline(always)]
+    unsafe fn fold_blocks(state: u64, first: &[[u8; 16]; 8], rest: &[[[u8; 16]; 8]]) -> Simd {
         let mut lanes = first.each_ref().map(load);
         lanes[0] ^= make_simd(0, state);
-        let coeff = make_simd(K_1023, K_1087);
-        for chunk in rest {
-            for (dst, src) in lanes.iter_mut().zip(chunk.iter()) {
-                *dst = load(src) ^ dst.fold_16(coeff);
+        let stride = make_simd(K_1023, K_1087);
+        for block in rest {
+            for (dst, src) in lanes.iter_mut().zip(block) {
+                *dst = load(src) ^ dst.fold_16(stride);
             }
         }
         let coeffs = [
@@ -1262,6 +1269,36 @@ mod tests {
                         "offset {offset} len {len}"
                     );
                 }
+            }
+        }
+    }
+    #[cfg(all(
+        feature = "simd-accel",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn half_fold_matches_reference_for_each_state_and_tail_bit() {
+        #[cfg(target_arch = "x86_64")]
+        let supported = has_x86_accel();
+        #[cfg(target_arch = "aarch64")]
+        let supported = has_aarch64_accel();
+        if !supported {
+            return;
+        }
+        let check = |state, bytes: &[u8]| {
+            // SAFETY: the runtime feature check above admits the kernel.
+            assert_eq!(
+                unsafe { simd::update(state, bytes) },
+                update_table(state, bytes)
+            );
+        };
+        for prefix in [0, 16, 112, 128, 144, 256] {
+            let mut data = vec![0; prefix + 8];
+            for bit in 0..64 {
+                check(1_u64 << bit, &data);
+                data[prefix + bit / 8] = 1 << (bit % 8);
+                check(0, &data);
+                data[prefix + bit / 8] = 0;
             }
         }
     }

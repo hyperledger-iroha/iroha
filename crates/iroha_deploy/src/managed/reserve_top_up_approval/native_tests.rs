@@ -6,13 +6,11 @@
 
 use super::*;
 use crate::managed::native_operation::attempts::metadata;
-use crate::managed::native_operation::test_support::{
-    request_only_expiry_ms, wait_for_original_expiry,
-};
 use crate::managed::{
     native_operation::test_support::{
         UnavailablePeers,
         native_fixture::{NativeFixture, NativeReadHttp, balance, quote_instructions},
+        request_only_expiry_ms, wait_for_original_expiry,
     },
     reserve_top_up::native_tests::native_requested_top_up,
 };
@@ -260,7 +258,7 @@ fn generated_native_approval_joins_exact_request_and_manager_decision_with_separ
         &coordinator,
         &stale_directory,
         &stale_original,
-        now_ms().unwrap() + 1_200_000,
+        || now_ms().unwrap() + 1_200_000,
         &options,
     );
     let (stale_signed, _) = prepare_wallet(
@@ -373,7 +371,7 @@ fn generated_native_approval_joins_exact_request_and_manager_decision_with_separ
         &coordinator,
         &directory,
         &retained,
-        now_ms().unwrap() + 1_200_000,
+        || now_ms().unwrap() + 1_200_000,
         &options,
     );
     let original_bytes = directory
@@ -772,7 +770,7 @@ fn genuinely_expired_unprepared_approval_recovers_without_http_or_new_authorizat
         &coordinator,
         &directory,
         &retained,
-        request_only_expiry_ms(),
+        request_only_expiry_ms,
         &options,
     );
     let original_bytes = directory

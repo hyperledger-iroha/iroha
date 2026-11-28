@@ -390,10 +390,10 @@ fn terminal_amx_original_scratch_admission(rs16_only: bool) {
     .unwrap();
     let shape = authenticated.shape();
     let scratch = shape
-        .encoded_bytes()
+        .verification_scratch_bytes()
         .checked_add(
             shape
-                .workspace_words()
+                .verification_scratch_words()
                 .checked_mul(size_of::<u16>())
                 .unwrap(),
         )

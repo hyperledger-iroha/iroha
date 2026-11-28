@@ -1864,7 +1864,7 @@ fn should_use_u32_delta_bytes_u32_with(
     true
 }
 
-struct ComboNameDictionary<'a> {
+struct NameDictionary<'a> {
     names: Vec<&'a str>,
     blob_len: u32,
     /// The dictionary code for every row, already in little-endian wire order.
@@ -1877,7 +1877,7 @@ fn combo_plain_blob_len(rows: &[(u64, &str, u32, bool)]) -> Option<u32> {
     })
 }
 
-impl<'a> ComboNameDictionary<'a> {
+impl<'a> NameDictionary<'a> {
     fn insert_name(
         &mut self,
         name: &'a str,
@@ -1906,29 +1906,41 @@ fn build_dict_str_u32<'a>(
     rows: &[(u64, &'a str, u32, bool)],
     plain_blob_len: Option<u32>,
     policy: Option<bool>,
-) -> Option<ComboNameDictionary<'a>> {
-    use std::collections::{HashMap, hash_map::Entry};
-
+) -> Option<NameDictionary<'a>> {
     let h = crate::core::heuristics::get();
     if rows.is_empty() || !policy.unwrap_or(h.combo_enable_name_dict) {
         return None;
     }
-    let initial_capacity = rows.len().min(1024);
-    let mut dict = ComboNameDictionary {
+    let plain_words = plain_blob_len
+        .filter(|_| policy.is_none())
+        .map(|len| len.div_ceil(4) as usize);
+    build_name_dictionary(
+        rows.iter().map(|row| row.1),
+        h.combo_dict_max_entries,
+        plain_words,
+    )
+}
+
+fn build_name_dictionary<'a>(
+    names: impl ExactSizeIterator<Item = &'a str>,
+    max_entries: usize,
+    plain_blob_words: Option<usize>,
+) -> Option<NameDictionary<'a>> {
+    use std::collections::{HashMap, hash_map::Entry};
+    if plain_blob_words == Some(0) {
+        return None;
+    }
+    let initial_capacity = names.len().min(1024);
+    let mut dict = NameDictionary {
         names: Vec::new(),
         blob_len: 0,
         codes: Vec::with_capacity(4 * initial_capacity),
     };
-    // Forced dictionaries and overflowing plain offsets have no plain cost bound.
-    let plain_blob_words = plain_blob_len
-        .filter(|_| policy.is_none())
-        .map(|len| len.div_ceil(4) as usize);
-
     // Scan at most four short labels without allocating a hash table. On the
     // first longer label or fifth distinct one, promote the existing entries
     // and continue at that row, preserving first-occurrence code order.
-    let mut remaining = rows;
-    while let Some((&(_, name, _, _), tail)) = remaining.split_first() {
+    let mut remaining = names.peekable();
+    while let Some(&name) = remaining.peek() {
         if name.len() > 8 {
             break;
         }
@@ -1940,12 +1952,12 @@ fn build_dict_str_u32<'a>(
         {
             Some(id) => id as u32,
             None if dict.names.len() == 4 => break,
-            None => dict.insert_name(name, h.combo_dict_max_entries, plain_blob_words)?,
+            None => dict.insert_name(name, max_entries, plain_blob_words)?,
         };
         dict.codes.extend_from_slice(&id.to_le_bytes());
-        remaining = tail;
+        remaining.next();
     }
-    if !remaining.is_empty() {
+    if remaining.peek().is_some() {
         let mut ids = HashMap::with_capacity(initial_capacity);
         ids.extend(
             dict.names
@@ -1953,14 +1965,12 @@ fn build_dict_str_u32<'a>(
                 .enumerate()
                 .map(|(id, &name)| (name, id as u32)),
         );
-        for &(_, name, _, _) in remaining {
+        for name in remaining {
             let id = match ids.entry(name) {
                 Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => *entry.insert(dict.insert_name(
-                    name,
-                    h.combo_dict_max_entries,
-                    plain_blob_words,
-                )?),
+                Entry::Vacant(entry) => {
+                    *entry.insert(dict.insert_name(name, max_entries, plain_blob_words)?)
+                }
             };
             dict.codes.extend_from_slice(&id.to_le_bytes());
         }
@@ -1968,10 +1978,16 @@ fn build_dict_str_u32<'a>(
     Some(dict)
 }
 
-fn write_name_offsets_and_blob<'a>(
-    sink: &mut ByteSink,
-    names: impl Iterator<Item = &'a str> + Clone,
-) {
+impl NameDictionary<'_> {
+    fn write_to(self, sink: &mut ByteSink) {
+        sink.write_u32_le(self.names.len() as u32);
+        write_offset_names(sink, self.names.iter().copied());
+        sink.align_to(4);
+        sink.write_bytes(&self.codes);
+    }
+}
+
+fn write_offset_names<'a>(sink: &mut ByteSink, names: impl Iterator<Item = &'a str> + Clone) {
     let mut offset = 0u32;
     sink.write_u32_le(offset);
     for name in names.clone() {
@@ -2056,12 +2072,9 @@ fn try_encode_ncb_str_u32(
     write_id_column(&mut sink, row_columns, use_id_delta);
     sink.align_to(4);
     if let Some(dict) = dictionary {
-        sink.write_u32_le(dict.names.len() as u32);
-        write_name_offsets_and_blob(&mut sink, dict.names.iter().copied());
-        sink.align_to(4);
-        sink.write_bytes(&dict.codes);
+        dict.write_to(&mut sink);
     } else {
-        write_name_offsets_and_blob(&mut sink, rows.iter().map(|row| row.1));
+        write_offset_names(&mut sink, rows.iter().map(|row| row.1));
     }
     sink.align_to(4);
     if use_u32_delta && n > 0 {
@@ -2975,32 +2988,26 @@ pub enum RowEnumOwned {
 /// Encode `(u64, enum{Name(String)|Code(u32)}, bool)` rows using an adaptive payload.
 /// Rows are provided with borrowed enum payloads.
 pub fn encode_rows_u64_enum_bool_adaptive(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8> {
-    let small_n = small_smart_n();
-    if rows.len() <= small_n {
-        let use_delta_ids = should_use_id_delta_enum(rows);
-        let use_name_dict = should_use_name_dict_enum(rows);
-        let use_code_delta = should_use_code_delta_enum(rows);
-        let timer = probe_start();
-        let ncb = encode_ncb_u64_enum_bool(rows, use_delta_ids, use_name_dict, use_code_delta);
+    let use_delta_ids = should_use_id_delta_enum(rows);
+    let use_code_delta = should_use_code_delta_enum(rows);
+    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let Some((ncb, plain_blob_len)) =
+        try_encode_enum_columns(rows, use_delta_ids, None, use_code_delta)
+    else {
+        return tagged_payload(ADAPTIVE_ENUM_TAG_AOS, aos::encode_rows_u64_enum_bool(rows));
+    };
+    if let Some(timer) = timer {
+        // AoS repeats every name. A block that fits u32 beats a plain blob that exceeds it.
+        if plain_blob_len.is_none() && u32::try_from(ncb.len()).is_ok() {
+            return tagged_payload(ADAPTIVE_ENUM_TAG_NCB, ncb);
+        }
         let ncb_ns = probe_elapsed(timer);
-
         let timer = probe_start();
         let aos = aos::encode_rows_u64_enum_bool(rows);
         let aos_ns = probe_elapsed(timer);
         return finish_two_pass("u64_enum_bool", aos, ncb, aos_ns, ncb_ns);
     }
-    let (tag, payload) = if should_use_columnar(rows.len()) {
-        let use_delta_ids = should_use_id_delta_enum(rows);
-        let use_name_dict = should_use_name_dict_enum(rows);
-        let use_code_delta = should_use_code_delta_enum(rows);
-        (
-            ADAPTIVE_ENUM_TAG_NCB,
-            encode_ncb_u64_enum_bool(rows, use_delta_ids, use_name_dict, use_code_delta),
-        )
-    } else {
-        (ADAPTIVE_ENUM_TAG_AOS, aos::encode_rows_u64_enum_bool(rows))
-    };
-    tagged_payload(tag, payload)
+    tagged_payload(ADAPTIVE_ENUM_TAG_NCB, ncb)
 }
 
 #[inline]
@@ -3163,6 +3170,16 @@ mod tests {
     }
 
     #[test]
+    fn enum_offsets_reject_unrepresentable_plain_blob() {
+        // The same 64 KiB allocation backs all four GiB of logical name bytes.
+        let name = "x".repeat(1 << 16);
+        let rows: Vec<_> = (0..1 << 16)
+            .map(|id| (id, super::EnumBorrow::Name(name.as_str()), false))
+            .collect();
+        assert!(super::try_encode_enum_columns(&rows, false, Some(false), false).is_none());
+    }
+
+    #[test]
     fn should_use_columnar_respects_heuristics_threshold() {
         let h = crate::core::heuristics::get();
         let t = h.aos_ncb_small_n;
@@ -3251,31 +3268,6 @@ fn should_use_id_delta_enum(rows: &[(u64, EnumBorrow<'_>, bool)]) -> bool {
         }
     }
     true
-}
-
-fn should_use_name_dict_enum(rows: &[(u64, EnumBorrow<'_>, bool)]) -> bool {
-    // Heuristic: when Name variants are sufficiently repetitive and average length is moderate/large,
-    // dictionary coding reduces size vs offsets+blob.
-    let mut total_len = 0usize;
-    let mut names: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
-    let mut name_count = 0usize;
-    for (_, e, _) in rows.iter() {
-        if let EnumBorrow::Name(s) = e {
-            total_len += s.len();
-            name_count += 1;
-            if !names.contains_key(s) {
-                let id = names.len() as u32;
-                names.insert(s, id);
-            }
-        }
-    }
-    if name_count == 0 {
-        return false;
-    }
-    let ratio = names.len() as f64 / name_count as f64;
-    let avg = total_len as f64 / name_count as f64;
-    // Thresholds chosen to avoid regressions on short/unique strings
-    ratio <= 0.40 && avg >= 8.0
 }
 
 fn should_use_code_delta_enum(rows: &[(u64, EnumBorrow<'_>, bool)]) -> bool {
@@ -5413,28 +5405,65 @@ impl<'a> NcbU64EnumBoolView<'a> {
 /// - names subcolumn: aligned 4, `[u32; n_name+1]` + utf8 blob
 /// - codes subcolumn: aligned 4, `[u32; n_code]`
 /// - flags bitset: ceil(n/8)
+///
+/// # Panics
+/// Panics if the row count or the name offsets for the requested layout exceed `u32`.
 pub fn encode_ncb_u64_enum_bool(
     rows: &[(u64, EnumBorrow<'_>, bool)],
     use_delta_ids: bool,
     use_name_dict: bool,
     use_code_delta: bool,
 ) -> Vec<u8> {
+    let use_delta_ids = use_delta_ids
+        && rows
+            .windows(2)
+            .all(|pair| i64::try_from(i128::from(pair[1].0) - i128::from(pair[0].0)).is_ok());
+    try_encode_enum_columns(rows, use_delta_ids, Some(use_name_dict), use_code_delta)
+        .expect("NCB row count or name offsets exceed u32")
+        .0
+}
+
+fn try_encode_enum_columns(
+    rows: &[(u64, EnumBorrow<'_>, bool)],
+    use_delta_ids: bool,
+    force_name_dict: Option<bool>,
+    use_code_delta: bool,
+) -> Option<(Vec<u8>, Option<u32>)> {
     let n = rows.len();
-    let mut use_delta_ids = use_delta_ids;
-    if use_delta_ids && n >= 2 {
-        let mut prev = rows[0].0 as i128;
-        for &(id, _, _) in &rows[1..] {
-            let d = (id as i128) - prev;
-            if d < i64::MIN as i128 || d > i64::MAX as i128 {
-                use_delta_ids = false;
-                break;
+    let row_count = u32::try_from(n).ok()?;
+    let mut names = Vec::new();
+    let mut codes = Vec::new();
+    let mut tags = Vec::with_capacity(n);
+    let mut name_bytes = 0u64;
+    for (_, variant, _) in rows {
+        match variant {
+            EnumBorrow::Name(name) => {
+                tags.push(TAG_NAME);
+                names.push(*name);
+                name_bytes = name_bytes.saturating_add(name.len() as u64);
             }
-            prev = id as i128;
+            EnumBorrow::Code(code) => {
+                tags.push(TAG_CODE);
+                codes.push(*code);
+            }
         }
     }
-    let mut sink = ByteSink::with_headroom(4 + 1 + n * (8 + 1 + 4) + 64, 0);
-    sink.write_bytes(&(n as u32).to_le_bytes());
-    let desc = match (use_delta_ids, use_name_dict, use_code_delta) {
+    let plain_blob_len = u32::try_from(name_bytes).ok();
+    let dictionary = if force_name_dict == Some(false) {
+        None
+    } else {
+        let limit = plain_blob_len
+            .filter(|_| force_name_dict.is_none())
+            .map(|len| len.div_ceil(4) as usize);
+        build_name_dictionary(names.iter().copied(), 0, limit)
+    };
+    let blob_bytes = dictionary
+        .as_ref()
+        .map(|dict| dict.blob_len)
+        .or(plain_blob_len)? as usize;
+    let mut sink = ByteSink::with_headroom(4 + 1 + n * (8 + 1 + 4) + blob_bytes + 64, 0);
+    sink.write_u32_le(row_count);
+    let desc = match (use_delta_ids, dictionary.is_some(), use_code_delta) {
         (false, false, false) => DESC_U64_ENUM_BOOL,
         (true, false, false) => DESC_U64_DELTA_ENUM_BOOL,
         (false, false, true) => DESC_U64_ENUM_BOOL_CODEDELTA,
@@ -5449,75 +5478,12 @@ pub fn encode_ncb_u64_enum_bool(
     let row_columns = IdFlagRows::Enum(rows);
     write_id_column(&mut sink, row_columns, use_delta_ids);
 
-    // tags and gather variant-specific payloads
-    let mut tags = vec![0u8; n];
-    let mut names: Vec<&str> = Vec::new();
-    let mut codes: Vec<u32> = Vec::new();
-    for (i, (_, e, _)) in rows.iter().enumerate() {
-        match e {
-            EnumBorrow::Name(s) => {
-                tags[i] = TAG_NAME;
-                names.push(s);
-            }
-            EnumBorrow::Code(v) => {
-                tags[i] = TAG_CODE;
-                codes.push(*v);
-            }
-        }
-    }
     sink.write_bytes(&tags);
-
-    // names subcolumn
     sink.align_to(4);
-    if use_name_dict {
-        // Simple dictionary: unique names + offsets/blob + codes (u32 index)
-        use std::collections::HashMap;
-        let mut dict: HashMap<&str, u32> = HashMap::new();
-        let mut dict_vec: Vec<&str> = Vec::new();
-        for &s in &names {
-            if !dict.contains_key(s) {
-                let id = dict_vec.len() as u32;
-                dict.insert(s, id);
-                dict_vec.push(s);
-            }
-        }
-        let dict_len = dict_vec.len() as u32;
-        sink.write_u32_le(dict_len);
-        let mut acc: u32 = 0;
-        let mut offs = Vec::with_capacity(dict_vec.len() + 1);
-        offs.push(0);
-        let mut blob = Vec::new();
-        for s in &dict_vec {
-            let b = s.as_bytes();
-            acc = acc.wrapping_add(b.len() as u32);
-            offs.push(acc);
-            blob.extend_from_slice(b);
-        }
-        for v in offs.iter() {
-            sink.write_u32_le(*v);
-        }
-        sink.write_bytes(&blob);
-        // Align before writing per-Name codes to ensure u32 alignment
-        sink.align_to(4);
-        for &s in &names {
-            let code = *dict.get(s).unwrap();
-            sink.write_u32_le(code);
-        }
+    if let Some(dict) = dictionary {
+        dict.write_to(&mut sink);
     } else {
-        let mut acc: u32 = 0;
-        let mut offs = Vec::with_capacity(names.len() + 1);
-        offs.push(0);
-        let mut blob = Vec::new();
-        for s in &names {
-            let b = s.as_bytes();
-            acc = acc.wrapping_add(b.len() as u32);
-            offs.push(acc);
-            blob.extend_from_slice(b);
-        }
-        for v in offs.iter() {
-            sink.write_u32_le(*v);
-        }
-        sink.write_bytes(&blob);
+        write_offset_names(&mut sink, names.iter().copied());
     }
 
     // codes subcolumn
@@ -5539,7 +5505,7 @@ pub fn encode_ncb_u64_enum_bool(
     }
 
     write_flag_column(&mut sink, row_columns);
-    sink.into_inner()
+    Some((sink.into_inner(), plain_blob_len))
 }
 
 /// Parse a byte slice into an enum NCB view.

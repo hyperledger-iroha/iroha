@@ -1,11 +1,10 @@
 //! GF(2^16) row kernels: `destination = sum(coefficient * source)` over little-endian symbols.
 //!
-//! Multiplication by a constant is linear over GF(2), so `c * s` is the XOR of `c * (n << 4i)`
-//! for the four nibbles `n` of `s`. Every kernel call tabulates each coefficient's products
-//! once, outside its symbol loops: four 16-entry tables per result byte drive NEON `TBL` and
-//! AVX2 `VPSHUFB` lookups, and two 256-entry tables drive the scalar fallback. All backends
-//! therefore compute the same exact field products, independent of the host's hardware.
-//! Rows are read and written directly as little-endian byte pairs; nothing is staged.
+//! Multiplication is bilinear over GF(2). Splitting both operands into nibbles lets the
+//! encoder assemble each coefficient's tables from 3.5 KiB of shared, read-only products.
+//! Four 16-entry tables per output byte drive NEON `TBL` and AVX2 `VPSHUFB`. The portable
+//! long-row kernel combines pairs into 256-entry tables. All backends operate directly on
+//! the same little-endian symbols.
 use super::Backend;
 
 /// Sources one pass accumulates in registers before writing its destination once.
@@ -17,26 +16,42 @@ const fn xtime(value: u16) -> u16 {
     (value << 1) ^ if value & 0x8000 != 0 { 0x100B } else { 0 }
 }
 
-/// `coefficient * x^bit` for every bit position of a symbol.
-fn basis(coefficient: u16) -> [u16; 16] {
-    let mut basis = [0; 16];
-    let mut value = coefficient;
-    for slot in &mut basis {
-        *slot = value;
-        value = xtime(value);
+/// Nibble-by-nibble products in the polynomial basis. Entry `[i+j][a][b]` is
+/// `a*b*x^(4*(i+j))` modulo the field polynomial. The nibble positions `i` and `j`
+/// run from 0 to 3, so seven shifts cover all pairs of nibble values in 3584 bytes.
+static NIBBLE_PRODUCTS: [[[u16; 16]; 16]; 7] = {
+    let mut shifts = [[[0; 16]; 16]; 7];
+    let mut a = 1u16;
+    while a < 16 {
+        let row = a as usize;
+        let mut b = 1;
+        while b < 16 {
+            // b = 2*(b/2) + (b mod 2) in the polynomial basis.
+            let mut product = xtime(shifts[0][row][b / 2]) ^ if b & 1 != 0 { a } else { 0 };
+            let mut shift = 0;
+            while shift < 7 {
+                shifts[shift][row][b] = product;
+                product = xtime(xtime(xtime(xtime(product))));
+                shift += 1;
+            }
+            b += 1;
+        }
+        a += 1;
     }
-    basis
-}
+    shifts
+};
 
-/// Products of the `log2(N)` basis entries from `offset` with every value below `N`, built
-/// by linearity: each value adds its lowest set bit's basis product to an earlier entry.
-fn products<const N: usize>(basis: &[u16; 16], offset: usize) -> [u16; N] {
-    let mut products = [0u16; N];
-    for value in 1..N {
-        products[value] =
-            products[value & (value - 1)] ^ basis[offset + value.trailing_zeros() as usize];
-    }
-    products
+/// All sixteen products of a fixed coefficient with a nibble in each input position.
+/// Bilinearity lets four lookups and three vector XORs assemble a whole nibble table.
+fn nibble_products(coefficient: u16) -> [[u16; 16]; 4] {
+    let digits = [0, 4, 8, 12].map(|shift| usize::from((coefficient >> shift) & 15u16));
+    std::array::from_fn(|position| {
+        let a = &NIBBLE_PRODUCTS[position][digits[0]];
+        let b = &NIBBLE_PRODUCTS[position + 1][digits[1]];
+        let c = &NIBBLE_PRODUCTS[position + 2][digits[2]];
+        let d = &NIBBLE_PRODUCTS[position + 3][digits[3]];
+        std::array::from_fn(|i| a[i] ^ b[i] ^ c[i] ^ d[i])
+    })
 }
 
 /// One coefficient's products with each nibble value at each nibble position of a symbol.
@@ -50,10 +65,8 @@ impl NibbleTables {
     const ZERO: Self = Self([[0; 16]; 8]);
 
     pub(super) fn new(coefficient: u16) -> Self {
-        let basis = basis(coefficient);
         let mut tables = Self::ZERO;
-        for position in 0..4 {
-            let products = products::<16>(&basis, 4 * position);
+        for (position, products) in nibble_products(coefficient).iter().enumerate() {
             for (value, product) in products.iter().enumerate() {
                 let [low, high] = product.to_le_bytes();
                 tables.0[position][value] = low;
@@ -89,10 +102,10 @@ pub(super) struct ByteTables {
 
 impl ByteTables {
     pub(super) fn new(coefficient: u16) -> Self {
-        let basis = basis(coefficient);
+        let [n0, n1, n2, n3] = nibble_products(coefficient);
         Self {
-            low: products::<256>(&basis, 0),
-            high: products::<256>(&basis, 8),
+            low: std::array::from_fn(|byte| n0[byte & 15] ^ n1[byte >> 4]),
+            high: std::array::from_fn(|byte| n2[byte & 15] ^ n3[byte >> 4]),
         }
     }
 
@@ -221,6 +234,88 @@ fn scalar(coefficients: &[u16], sources: &[&[u8]], destination: &mut [u8], accum
                 let product = tables.mul(u16::from_le_bytes(*input)) ^ u16::from_le_bytes(*output);
                 *output = product.to_le_bytes();
             }
+        }
+    }
+}
+
+/// Products by two interpolation coefficients, one field element in each half-word.
+struct PairTables {
+    low: [u32; 256],
+    high: [u32; 256],
+}
+
+impl PairTables {
+    fn new((a, b): (u16, u16)) -> Self {
+        let a = nibble_products(a);
+        let b = nibble_products(b);
+        let packed: [[u32; 16]; 4] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| u32::from(a[i][j]) | (u32::from(b[i][j]) << 16))
+        });
+        Self {
+            low: std::array::from_fn(|v| packed[0][v & 15] ^ packed[1][v >> 4]),
+            high: std::array::from_fn(|v| packed[2][v & 15] ^ packed[3][v >> 4]),
+        }
+    }
+
+    fn product(&self, [lo, hi]: [u8; 2]) -> u32 {
+        self.low[usize::from(lo)] ^ self.high[usize::from(hi)]
+    }
+}
+
+/// Overwrite two missing data rows using their interpolation coefficients for each of the
+/// same k known samples. XOR adds the two halves independently. Two samples per pass
+/// share destination stores and bound the live product tables to 4 KiB.
+#[allow(single_use_lifetimes)]
+pub(super) fn interpolate_scalar_pair<'a>(
+    mut terms: impl Iterator<Item = ((u16, u16), &'a [u8])>,
+    first: &mut [u8],
+    second: &mut [u8],
+) {
+    debug_assert_eq!(first.len(), second.len());
+    debug_assert!(first.len().is_multiple_of(2));
+    let mut accumulate = false;
+    while let Some((coefficients, source)) = terms.next() {
+        debug_assert_eq!(source.len(), first.len());
+        let a = PairTables::new(coefficients);
+        let inputs = source.as_chunks::<2>().0.iter();
+        if let Some((next, other)) = terms.next() {
+            debug_assert_eq!(other.len(), first.len());
+            let b = PairTables::new(next);
+            let products = inputs
+                .zip(other.as_chunks::<2>().0)
+                .map(|(x, y)| a.product(*x) ^ b.product(*y));
+            store_pair(first, second, products, accumulate);
+        } else {
+            store_pair(first, second, inputs.map(|x| a.product(*x)), accumulate);
+        }
+        accumulate = true;
+    }
+}
+
+/// Split each packed sum into the corresponding little-endian symbols of two target rows.
+fn store_pair(
+    first: &mut [u8],
+    second: &mut [u8],
+    products: impl Iterator<Item = u32>,
+    accumulate: bool,
+) {
+    let pairs = first
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(second.as_chunks_mut::<2>().0)
+        .zip(products);
+    if accumulate {
+        for ((a, b), value) in pairs {
+            let [a0, a1, b0, b1] = value.to_le_bytes();
+            *a = (u16::from_le_bytes(*a) ^ u16::from_le_bytes([a0, a1])).to_le_bytes();
+            *b = (u16::from_le_bytes(*b) ^ u16::from_le_bytes([b0, b1])).to_le_bytes();
+        }
+    } else {
+        for ((a, b), value) in pairs {
+            let [a0, a1, b0, b1] = value.to_le_bytes();
+            *a = [a0, a1];
+            *b = [b0, b1];
         }
     }
 }
@@ -524,6 +619,32 @@ mod tests {
     ];
 
     #[test]
+    fn split_products_cover_every_coefficient_and_symbol_basis_bit() {
+        for coefficient in 0..=u16::MAX {
+            let products = nibble_products(coefficient);
+            for bit in 0..16 {
+                assert_eq!(
+                    products[bit / 4][1 << (bit % 4)],
+                    reference::mul(coefficient, 1 << bit),
+                    "coefficient {coefficient:#x}, bit {bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paired_tables_apply_both_coefficients_to_every_symbol() {
+        for coefficients in [(0, 1), (1, 0), (0x8000, 0xBEEF)] {
+            let table = PairTables::new(coefficients);
+            for symbol in 0..=u16::MAX {
+                let expected = u32::from(reference::mul(coefficients.0, symbol))
+                    | (u32::from(reference::mul(coefficients.1, symbol)) << 16);
+                assert_eq!(table.product(symbol.to_le_bytes()), expected);
+            }
+        }
+    }
+
+    #[test]
     fn product_tables_match_bit_serial_multiply_for_every_symbol() {
         let mut state = 0x2545_F491_u32;
         let random = std::iter::from_fn(|| {
@@ -549,7 +670,7 @@ mod tests {
         assert!((0..=u16::MAX).all(|symbol| zero_nibbles.mul(symbol) == 0));
         assert!((0..=u16::MAX).all(|symbol| zero_bytes.mul(symbol) == 0));
         assert_eq!(xtime(0x8000), 0x100B);
-        assert_eq!(basis(1)[15], 0x8000);
+        assert_eq!(nibble_products(1)[3][8], 0x8000);
     }
 
     fn row(seed: u64, symbols: usize) -> Vec<u8> {

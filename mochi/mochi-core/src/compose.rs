@@ -536,7 +536,7 @@ impl TransactionPreview {
 }
 impl TransactionPreview {
     fn new(signed: SignedTransaction) -> Self {
-        let encoded_hex = encode_hex(&signed.encode_versioned());
+        let encoded_hex = crate::encode_lower_hex(&signed.encode_versioned());
         let hash = signed.hash().to_string();
         let authority = account_literal(signed.authority());
         let instructions = match signed.instructions() {
@@ -1429,15 +1429,6 @@ fn format_admission_policy_summary(policy: &AccountAdmissionPolicy) -> String {
         return mode.to_owned();
     }
     format!("{mode}, {}", details.join(", "))
-}
-fn encode_hex(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(TABLE[(byte >> 4) as usize] as char);
-        out.push(TABLE[(byte & 0x0F) as usize] as char);
-    }
-    out
 }
 fn account_literal(account_id: &AccountId) -> String {
     account_id.to_string()

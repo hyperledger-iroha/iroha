@@ -1,40 +1,38 @@
 //! Attachment failure selection and completed-evidence regressions.
 
 use super::*;
-use iroha_deploy::managed::{InstalledRuntime, ManagedStore};
+use iroha_deploy::managed::Error as ManagedError;
 
-fn workspace() -> (tempfile::TempDir, DeveloperWorkspace, InstalledRuntime) {
+fn workspace() -> (tempfile::TempDir, DeveloperWorkspace) {
     let temporary = tempfile::tempdir().unwrap();
     let project = temporary.path().join("project");
-    let bin = temporary.path().join("bin");
     std::fs::create_dir(&project).unwrap();
-    std::fs::create_dir(&bin).unwrap();
-    for program in ["kagami", "iroha3d"] {
-        std::fs::copy(
-            std::env::current_exe().unwrap(),
-            bin.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)),
-        )
-        .unwrap();
-    }
-    let runtime = InstalledRuntime::from_directory(&bin).unwrap();
     let workspace = DeveloperWorkspace::with_runtime(
         &temporary.path().join("state"),
         &project,
-        runtime.clone(),
+        mochi_core::test_support::listener_handoff_runtime(temporary.path()),
     )
     .unwrap();
-    (temporary, workspace, runtime)
+    (temporary, workspace)
 }
 
-fn prepare_selected(workspace: &DeveloperWorkspace, runtime: &InstalledRuntime) -> ManagedNetwork {
-    let store = ManagedStore::open(workspace.state_root()).unwrap();
-    let request = runtime.localnet_request("original", Duration::from_secs(30));
-    let prepared = store.prepare_stopped_fixture(&request).unwrap();
-    assert_eq!(
-        store.status("original").unwrap().phase,
-        ManagedPhase::Stopped
+fn prepare_selected(workspace: &DeveloperWorkspace) -> ManagedNetwork {
+    // As in mochi-core's workspace tests, the native test executable is not Kagami's
+    // worker. Genuine preparation reaches an owned-child exit during listener handoff; this
+    // fixture never reports a ready localnet or an authenticated remote attachment.
+    let failure = workspace.create_localnet("original").unwrap_err();
+    let expected = format!(
+        "listener handoff failed: owned child exited before listener adoption completed; startup cleanup is unconfirmed: {}",
+        ManagedError::Timeout(Duration::from_secs(30))
     );
-    assert_eq!(workspace.select("original").unwrap(), prepared.context);
+    assert!(
+        matches!(
+            failure.downcast_ref::<ManagedError>(),
+            Some(ManagedError::Invalid(message)) if message == &expected
+        ),
+        "genuine preparation must retain the owned worker's listener handoff failure: {failure}"
+    );
+    workspace.select("original").unwrap();
     workspace.network(None).unwrap()
 }
 
@@ -122,7 +120,7 @@ fn fail_invalid_alias(desktop: &mut Desktop, replaced: bool) {
 
 #[test]
 fn attachment_failure_preserves_exact_selection_and_refuses_replacement() {
-    let (_temporary, workspace, runtime) = workspace();
+    let (_temporary, workspace) = workspace();
     let mut desktop = Desktop::model(workspace.resolve_path(std::path::Path::new(".")));
     desktop.workspace = Some(workspace.clone());
     seed_completed_evidence(&mut desktop);
@@ -132,7 +130,7 @@ fn attachment_failure_preserves_exact_selection_and_refuses_replacement() {
     assert!(workspace.contexts().unwrap().is_empty());
     assert_eq!(workspace.selected_name().unwrap(), None);
 
-    let original = prepare_selected(&workspace, &runtime);
+    let original = prepare_selected(&workspace);
     // A current store default is not authority to select it after an uncaptured failure.
     fail_invalid_alias(&mut desktop, false);
     assert!(desktop.selected.is_none());
@@ -190,7 +188,7 @@ fn attachment_failure_preserves_exact_selection_and_refuses_replacement() {
     // Keep the original UI capture while another frontend resets and recreates its name.
     // Name-based recovery would adopt this genuine replacement and fail the assertions.
     workspace.reset(&original).unwrap();
-    let replacement = prepare_selected(&workspace, &runtime);
+    let replacement = prepare_selected(&workspace);
     assert_ne!(replacement.prepared(), original.prepared());
     seed_completed_evidence(&mut desktop);
     fail_invalid_alias(&mut desktop, true);

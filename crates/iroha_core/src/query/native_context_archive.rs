@@ -907,8 +907,9 @@ fn publish_record(
 /// Publish a content-addressed piece, or recheck one that an earlier record already published.
 #[cfg(unix)]
 fn publish_shared_piece(directory: &File, bytes: &[u8]) -> io::Result<()> {
-    let target = packed::piece_name(bytes, false);
-    let staged = packed::piece_name(bytes, true);
+    let digest = Hash::new(bytes).into();
+    let target = RecordName::shared(&digest, false);
+    let staged = RecordName::shared(&digest, true);
     match open_named_record(directory, &target) {
         Ok(file) => {
             verify_bytes(file, bytes)?;

@@ -60,40 +60,6 @@ class NoritoBridgeVendoredOriginalManifestTests(unittest.TestCase):
                     seal._public_source_relative(relative)
 
 
-class NoritoBridgeAppleDebitKeyTests(unittest.TestCase):
-    def test_only_the_compiled_security_adapter_has_this_source_role(self) -> None:
-        source = "crates/connect_norito_bridge/src/kagemusha_wallet_ffi/apple_debit_key.m"
-        self.assertEqual(seal._public_source_relative(source).as_posix(), source)
-        for other in (source + ".bak", source.replace("debit_key", "secrets"), "private/" + source):
-            with self.assertRaisesRegex(RuntimeError, "not an admitted public filename|prohibited"):
-                seal._public_source_relative(other)
-
-
-class NoritoBridgeKaigiRegistryInputTests(unittest.TestCase):
-    INPUTS = tuple(
-        f"crates/iroha_core_zk/src/kaigi_registry_v1/{name}"
-        for name in ("authorization.descriptor", "authorization.vk", "usage.descriptor", "usage.vk")
-    )
-
-    def test_embedded_kaigi_verifying_keys_are_admitted_exactly(self) -> None:
-        native = (Path(__file__).parents[2] / "crates/iroha_core_zk/src/native_pipa_r.rs").read_text(encoding="utf-8")
-        for relative in self.INPUTS:
-            with self.subTest(relative=relative):
-                self.assertIn(f'include_bytes!("kaigi_registry_v1/{Path(relative).name}")', native)
-                self.assertEqual(seal._public_source_relative(relative).as_posix(), relative)
-
-    def test_admission_does_not_extend_to_other_verifying_keys(self) -> None:
-        for relative in (
-            "crates/iroha_core_zk/src/kaigi_registry_v1/other.vk",
-            "crates/iroha_core_zk/src/kaigi_registry_v2/usage.vk",
-            "crates/iroha_core_zk/src/kaigi_registry_v1/usage.descriptor.bak",
-            "private/crates/iroha_core_zk/src/kaigi_registry_v1/usage.vk",
-        ):
-            with self.subTest(relative=relative):
-                with self.assertRaisesRegex(RuntimeError, "not an admitted public filename|prohibited"):
-                    seal._public_source_relative(relative)
-
-
 class NoritoBridgeAppleFixtureDescriptorTests(unittest.TestCase):
     INPUTS = (
         "experiments/kagemusha-spartan/device/ios/NativeFixture/module.modulemap",
@@ -697,14 +663,14 @@ class NoritoBridgeSourceSealTests(unittest.TestCase):
                     self.assertTrue(self.public_role_original(source))
 
     def test_public_required_roles_are_exact_without_suffix_widening(self) -> None:
-        self.assertEqual(len(self.public_role_inputs()), 108)
+        self.assertEqual(len(self.public_role_inputs()), 104)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_SOURCE_FOLDER_INPUTS), 9)
-        self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 49)
+        self.assertEqual(len(seal._REVIEWED_PUBLIC_FIXTURE_INPUTS), 45)
         self.assertEqual(len(seal._REVIEWED_PUBLIC_NONOPERATIONAL_FIXTURE_PINS), 6)
         for relative in self.public_role_inputs():
             self.assertEqual(seal._public_source_relative(relative).as_posix(), relative)
         for suffix in (".to", ".env", ".digest", ".tape", ".metallib", ".lex", ".m",
-                       ".norito", ".message", ".proof", ".xz", ".vk", ".descriptor"):
+                       ".norito", ".message", ".proof", ".xz"):
             self.assertNotIn(suffix, seal._PUBLIC_SOURCE_SUFFIXES)
         for relative in (
             "crates/ivm/docs/examples/unowned.to",

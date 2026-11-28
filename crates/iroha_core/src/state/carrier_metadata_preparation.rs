@@ -72,7 +72,7 @@ impl StateBlock<'_> {
         }
         if let Some(bundle) = signed_block.da_pin_intents() {
             let height = signed_block.header().height().get();
-            self.stage_da_pin_intent_bundle(height, bundle.intents().to_vec())?;
+            self.stage_da_pin_intent_bundle(height, bundle.intents.clone())?;
         }
         let current_slot =
             current_axt_slot_from_block(&signed_block.header(), self.nexus.axt.slot_length_ms);

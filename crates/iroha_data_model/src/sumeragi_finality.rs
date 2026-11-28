@@ -76,7 +76,7 @@ pub use portable_prefix::{
 mod page;
 pub use page::{VerifiedFinalityPage, certified_block_context_id, verify_checkpoint_page};
 pub mod keyed_schema;
-pub use keyed_schema::{CarrierStateSchemaError, SelectedStateSchemaV1};
+pub use keyed_schema::SelectedStateSchemaV1;
 mod keyed_rows;
 pub use keyed_rows::{
     KeyedStateRowV1, KeyedStateRowsV1, MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_ROWS_V1,
@@ -133,7 +133,7 @@ use iroha_sumeragi::preimage::{InstanceKind, instance_id};
 
 /// Maximum canonical certified block accepted by a portable proof reader.
 pub const MAX_FINALITY_BLOCK_BYTES: usize = 32 * 1024 * 1024;
-/// Finite portable-reader scratch bound for availability codewords and field workspace.
+/// Finite portable-reader scratch bound for availability row and coefficient workspace.
 /// Exceeding this local reader bound is not a native consensus invalidity verdict.
 pub const MAX_FINALITY_AVAILABILITY_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Domain of current node finality statements.
@@ -461,7 +461,7 @@ pub fn verify_payload_availability(
 
 /// Verify signed availability after the caller admits exact scratch bytes.
 ///
-/// The shared verifier derives the codeword and field-workspace sizes from the
+/// The shared verifier derives the row and coefficient scratch sizes from the
 /// authenticated row table and calls admission before either allocation. A local
 /// refusal cannot turn the original signed source into invalid evidence. This
 /// callback does not grant native body custody or a different allocation pool.
@@ -486,38 +486,37 @@ pub fn verify_payload_availability_with_admission<E>(
     )
     .map_err(|error| FinalityError(format!("signed availability: {error:?}")))?;
     let shape = verified.shape();
-    let scratch = shape
-        .workspace_words()
+    let row_bytes = shape.verification_scratch_bytes();
+    let coefficient_words = shape.verification_scratch_words();
+    let scratch = coefficient_words
         .checked_mul(std::mem::size_of::<u16>())
-        .and_then(|bytes| bytes.checked_add(shape.encoded_bytes()))
+        .and_then(|bytes| bytes.checked_add(row_bytes))
         .ok_or_else(|| FinalityError("availability scratch length overflow".into()))?;
     check_portable_scratch_limit(scratch).map_err(PayloadAvailabilityError::Limit)?;
     admit(scratch).map_err(PayloadAvailabilityError::Admission)?;
     // The checked aggregate is bounded above; both empty-vector layouts are representable.
-    let codeword_layout = std::alloc::Layout::array::<u8>(shape.encoded_bytes())
-        .expect("bounded availability codeword layout");
-    let workspace_layout = std::alloc::Layout::array::<u16>(shape.workspace_words())
+    let row_layout = std::alloc::Layout::array::<u8>(row_bytes)
+        .expect("bounded availability row scratch layout");
+    let workspace_layout = std::alloc::Layout::array::<u16>(coefficient_words)
         .expect("bounded availability field workspace layout");
-    let mut codeword = Vec::new();
-    codeword
-        .try_reserve_exact(shape.encoded_bytes())
-        .map_err(|original| {
-            PayloadAvailabilityError::Allocator(
-                iroha_allocation::AllocatorRefusal::from_vec_reserve(original, codeword_layout),
-            )
-        })?;
-    codeword.resize(shape.encoded_bytes(), 0);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(row_bytes).map_err(|original| {
+        PayloadAvailabilityError::Allocator(iroha_allocation::AllocatorRefusal::from_vec_reserve(
+            original, row_layout,
+        ))
+    })?;
+    rows.resize(row_bytes, 0);
     let mut workspace = Vec::new();
     workspace
-        .try_reserve_exact(shape.workspace_words())
+        .try_reserve_exact(coefficient_words)
         .map_err(|original| {
             PayloadAvailabilityError::Allocator(
                 iroha_allocation::AllocatorRefusal::from_vec_reserve(original, workspace_layout),
             )
         })?;
-    workspace.resize(shape.workspace_words(), 0);
+    workspace.resize(coefficient_words, 0);
     verified
-        .verify_payload(payload, &mut codeword, &mut workspace, crypto)
+        .verify_payload_rows(payload, &mut rows, &mut workspace, crypto)
         .map_err(|error| FinalityError(format!("availability payload: {error:?}")).into())
 }
 
@@ -1081,28 +1080,6 @@ fn authenticated_genesis_instance(
         .map_err(malformed)
 }
 
-/// One native proof and its own authenticated graph from the same verification.
-#[derive(Debug, Clone)]
-pub struct SumeragiCheckpointWitness {
-    tip: SumeragiFinalityProof,
-    verified: VerifiedSumeragiBlock,
-}
-
-impl SumeragiCheckpointWitness {
-    /// Exact immutable proof that produced this result.
-    pub fn proof(&self) -> &SumeragiFinalityProof {
-        &self.tip
-    }
-    /// Native decision authenticated from that original proof.
-    pub fn verified(&self) -> &VerifiedSumeragiBlock {
-        &self.verified
-    }
-    /// Move the native result out after the observer closes.
-    pub fn into_verified(self) -> VerifiedSumeragiBlock {
-        self.verified
-    }
-}
-
 /// Independent current-certificate verifier retaining only authenticated prefix decisions.
 #[derive(Debug, Clone)]
 pub struct SumeragiFinalityVerifier {
@@ -1114,7 +1091,6 @@ pub struct SumeragiFinalityVerifier {
     genesis_epoch: crate::sumeragi::epoch::ValidatorEpochContextV1,
     genesis_metadata: crate::parameter::system::ConsensusHandshakeMetadata,
     decisions: BTreeMap<u64, Decision>,
-    export_witness: std::sync::Weak<SumeragiCheckpointWitness>,
 }
 impl SumeragiFinalityVerifier {
     /// Begin with a caller-authenticated signed genesis and its independently selected roster.
@@ -1161,7 +1137,6 @@ impl SumeragiFinalityVerifier {
             instance,
             genesis_committee_digest: chain_hash(&committee_digest_preimage(&committee)).0,
             decisions: BTreeMap::new(),
-            export_witness: std::sync::Weak::new(),
         })
     }
     /// Exact chain label selected with this owner's authenticated signed genesis.
@@ -1278,30 +1253,6 @@ impl SumeragiFinalityVerifier {
         self.decisions.insert(next, Self::decision(&decoded));
         Ok(VerifiedSumeragiBlock(decoded, self.root_scope()))
     }
-    /// Verify the next original proof and retain its exact witness for checkpoint export.
-    /// The mutable prefix owns admission; an observer can only borrow the authenticated
-    /// proof and decision. Every independently supplied proof keeps full verification.
-    ///
-    /// # Errors
-    /// Returns the ordinary contiguous native verification refusal.
-    pub fn verify_checkpoint_witness(
-        &mut self,
-        proof: &SumeragiFinalityProof,
-    ) -> Result<std::sync::Arc<SumeragiCheckpointWitness>, FinalityReadError> {
-        let active = norito::core::decode_limits_active();
-        let verified = self.verify(proof)?;
-        let witness = std::sync::Arc::new(SumeragiCheckpointWitness {
-            tip: proof.clone(),
-            verified,
-        });
-        self.export_witness = if active {
-            std::sync::Weak::new()
-        } else {
-            std::sync::Arc::downgrade(&witness)
-        };
-        Ok(witness)
-    }
-
     /// Re-verify an alternate certificate witness for a decision already in this prefix.
     /// Equal inputs still undergo cryptographic verification and prefix-membership checks.
     ///
@@ -1780,9 +1731,6 @@ impl Crypto for ProofCrypto {
         let Some(digest) = ConsensusDigest::from_preimage(msg) else {
             return false;
         };
-        if let Some(admitted) = self.keys.get(pk) {
-            return consensus::verify(admitted, &digest, &signature.0);
-        }
         let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
             return false;
         };

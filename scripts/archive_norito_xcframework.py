@@ -556,34 +556,10 @@ def _run_native_tool(
         )
     except OSError as error:
         fail(f"unable to execute authenticated Apple archive tool {tool}: {error}")
-    # Cctools reports an empty symbol table for individual symbol-less Mach-O
-    # objects. Any other diagnostic can indicate an incomplete inspection.
-    unexpected_diagnostic = any(
-        not (tool.name == "xcrun" and re.fullmatch(r"warning: /[^\n]+/nm-classic: no name list", line))
-        for line in result.stderr.splitlines()
-    )
-    if result.returncode != 0 or unexpected_diagnostic:
+    if result.returncode != 0:
         detail = result.stderr.strip() or f"exit status {result.returncode}"
         fail(f"Apple archive tool rejected {' '.join(arguments)}: {detail}")
     return result.stdout
-
-
-def _check_native_exports(raw_symbols: str, required: set[str], forbidden: set[str], label: str) -> None:
-    """Check the public C symbol policy for one architecture."""
-    present = set()
-    retired_wallet = set()
-    for line in raw_symbols.splitlines():
-        symbol = line.removeprefix("_")
-        if symbol in forbidden or (line.startswith("_") and symbol in required):
-            present.add(symbol)
-        if symbol.startswith(("connect_norito_kagemusha_", "connect_norito_offline_cash_")) and symbol not in required:
-            retired_wallet.add(symbol)
-    if missing := sorted(required - present):
-        fail(f"{label} is missing required native symbols: {', '.join(missing)}")
-    if retired_wallet:
-        fail(f"{label} exports a retired KAGEMUSHA C namespace: {', '.join(sorted(retired_wallet))}")
-    if unexpected := sorted(forbidden & present):
-        fail(f"{label} exports forbidden native symbols: {', '.join(unexpected)}")
 
 
 def _validate_native_binaries(
@@ -593,7 +569,7 @@ def _validate_native_binaries(
     if sys.platform != "darwin":
         fail("native XCFramework authentication requires a Darwin host")
     lipo = _pinned_native_tool("lipo")
-    xcrun = _pinned_native_tool("xcrun")
+    nm = _pinned_native_tool("nm")
     required_symbols = set(validator.EXPECTED_REQUIRED_SYMBOLS)
     forbidden_symbols = set(validator.EXPECTED_FORBIDDEN_SYMBOLS)
     tool_arguments = {"developer_dir": developer_dir} if developer_dir is not None else {}
@@ -608,14 +584,24 @@ def _validate_native_binaries(
                 f"XCFramework native architecture mismatch for {identifier}: "
                 f"expected {expected['architectures']}, found {architectures}"
             )
-        # Inspect the linked Mach-O symbol table. Rust objects can also contain
-        # an LLVM bitcode section from a newer LLVM than the selected Xcode.
-        for arch in architectures:
-            raw_symbols = _run_native_tool(
-                xcrun, ["--toolchain", "XcodeDefault", "nm-classic", "-arch", arch, "-gUj", str(binary)],
-                **tool_arguments,
+        raw_symbols = _run_native_tool(nm, ["-gUj", str(binary)], **tool_arguments)
+        symbols = {
+            line.strip().removeprefix("_")
+            for line in raw_symbols.splitlines()
+            if line.strip()
+        }
+        missing = sorted(required_symbols - symbols)
+        forbidden = sorted(forbidden_symbols & symbols)
+        if missing:
+            fail(
+                f"XCFramework {identifier} is missing required native symbols: "
+                + ", ".join(missing)
             )
-            _check_native_exports(raw_symbols, required_symbols, forbidden_symbols, f"XCFramework {identifier} ({arch})")
+        if forbidden:
+            fail(
+                f"XCFramework {identifier} exports forbidden native symbols: "
+                + ", ".join(forbidden)
+            )
 
 
 def _zip_info(

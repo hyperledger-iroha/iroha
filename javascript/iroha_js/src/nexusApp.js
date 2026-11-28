@@ -15,7 +15,6 @@ import {
   validateBrowserTransferSignable,
 } from "./transactionCodec.js";
 import { networkIdBytes } from "./networkId.js";
-import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   KotodamaQuantity,
   NumericV1,
@@ -502,14 +501,12 @@ const APPROVAL_FIELDS = new Set([
 ]);
 const BROWSER_CONNECT_APPROVAL_FIELDS = new Set([
   "accountId",
-  "networkId",
-  "nativeIdentity",
   "signingPublicKey",
   "walletPublicKey",
   "signature",
 ]);
 
-function projectBrowserConnectApproval(value, preview, config) {
+function projectBrowserConnectApproval(value) {
   // Browser Connect verifies the approval proof; the facade keeps only the
   // account identity and never treats the X25519 wallet key as a signing key.
   let approval;
@@ -520,25 +517,10 @@ function projectBrowserConnectApproval(value, preview, config) {
       "browser Connect approval",
       "invalid_wallet_approval",
     );
-    networkIdBytes(approval.networkId, "browser Connect approval.networkId");
-    const previewNetwork = preview == null ? undefined : ownDataDescriptor(
-      preview, "networkId", "Connect preview", "invalid_wallet_approval",
-    )?.value;
-    const expectedNetwork = previewNetwork ?? config.networkId;
-    if (expectedNetwork !== undefined && !approval.networkId.equals(expectedNetwork)) {
-      throw new TypeError("browser Connect approval belongs to another network");
-    }
-    if (Object.hasOwn(approval, "nativeIdentity")) {
-      requireToriiNativeIdentity(approval.nativeIdentity, {
-        accountId: approval.accountId,
-        networkId: approval.networkId,
-        baseUrl: config.connectBaseUrl ?? config.toriiBaseUrl ?? config.baseUrl,
-      });
-    }
   } catch (error) {
     throw new NexusAppError(
       "invalid_wallet_approval",
-      "browser Connect approval must be an exact data-only proof envelope for this session",
+      "browser Connect approval must be an exact data-only proof envelope",
       error,
     );
   }
@@ -2218,7 +2200,7 @@ export class NexusAppClient {
           error,
         );
       }
-      approved = projectBrowserConnectApproval(browserApproval, normalized.preview, this.config);
+      approved = projectBrowserConnectApproval(browserApproval);
     }
     approved = snapshotDataFields(
       approved,

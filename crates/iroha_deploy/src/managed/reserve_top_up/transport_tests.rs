@@ -206,7 +206,7 @@ fn unproved_top_up_checkpoint_cannot_advance_recover_or_mint_historical_authorit
         &coordinator,
         &directory,
         &original,
-        now_ms().unwrap() + 600_000,
+        || now_ms().unwrap() + 600_000,
         &options(),
     );
     let bytes = directory.read("original.nrt", 256 * 1024).unwrap();
@@ -269,7 +269,7 @@ fn top_up_wallet503_reopen_preserves_original_wire_and_single_dispatch() {
         &coordinator,
         &directory,
         &original,
-        now_ms().unwrap() + 600_000,
+        || now_ms().unwrap() + 600_000,
         &options,
     );
     let original_bytes = directory.read("original.nrt", 256 * 1024).unwrap();

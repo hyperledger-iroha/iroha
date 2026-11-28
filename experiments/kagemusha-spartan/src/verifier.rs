@@ -789,7 +789,7 @@ pub fn trace<C: PastaCurve>(
     claims: &[Claim<C>],
     link: &Link,
 ) -> Trace<C> {
-    trace_with(shape, gens, inst, proof, claims, link, None, &[])
+    trace_with(shape, gens, inst, proof, claims, link, None)
 }
 
 /// The trace of a circuit proof (uniform or sparse): its second phase, late io
@@ -812,37 +812,6 @@ pub fn trace_circuit<C: PastaCurve>(
         claims,
         link,
         Some((circuit, fixed)),
-        &[],
-    )
-}
-
-/// A circuit proof's trace with `extra` values written into its io after the
-/// link's and the late values (`io_full`), every later value recomputed: the
-/// verification an in-circuit verifier would perform if its io fold leaves at
-/// those slots were free. The program-authenticated link and late slots stay
-/// as the circuit gives them.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn trace_circuit_with_io<C: PastaCurve>(
-    shape: &Shape,
-    gens: &Gens<C>,
-    inst: &Instance<F<C>>,
-    proof: &Proof<C>,
-    claims: &[Claim<C>],
-    link: &Link,
-    circuit: &dyn r1cs::Circuit<F<C>>,
-    fixed: &[Aff<C>],
-    extra: &[(usize, F<C>)],
-) -> Trace<C> {
-    trace_with(
-        shape,
-        gens,
-        inst,
-        proof,
-        claims,
-        link,
-        Some((circuit, fixed)),
-        extra,
     )
 }
 
@@ -855,7 +824,6 @@ fn trace_with<C: PastaCurve>(
     claims: &[Claim<C>],
     link: &Link,
     circuit: Option<(&dyn r1cs::Circuit<F<C>>, &[Aff<C>])>,
-    extra: &[(usize, F<C>)],
 ) -> Trace<C> {
     let mut t = Transcript::<C>::new(shape.label.as_bytes());
     for value in [
@@ -924,7 +892,7 @@ fn trace_with<C: PastaCurve>(
                 t.point(b"row", row);
             }
             let phase2: Vec<F<C>> = (0..c.phase2_challenges())
-                .map(|_| ch(&mut t, Kind::Full))
+                .map(|_| ch(&mut t, Kind::Raw))
                 .collect();
             rel = Some(c.instantiate(shape, &phase2, None));
             let late_digest = (!proof.late.is_empty()).then(|| io_digest(&proof.late));
@@ -936,12 +904,6 @@ fn trace_with<C: PastaCurve>(
                 &c.late_slots(),
                 &proof.late,
             );
-            for &(slot, value) in extra {
-                if io_full.len() <= slot {
-                    io_full.resize(slot + 1, F::<C>::ZERO);
-                }
-                io_full[slot] = value;
-            }
             for row in &rows[p1 + pl..] {
                 t.point(b"row", row);
             }
@@ -1026,24 +988,12 @@ fn trace_with<C: PastaCurve>(
         alpha,
         gamma,
     };
-    let opening = match &rel {
+    let (weights, kappa, eq_row, coefficient, r_col) = match &rel {
         Some(r) => spartan::relation(shape, &chs, &io_full, r.as_ref()),
         None => spartan::relation(shape, &chs, &inst.io, &r1cs::Toy),
     };
-    // Framed proofs have exactly col_bits rounds. Also reject manually supplied
-    // proof or claim vectors of a different dimension without expanding them.
-    let dimensions_match =
-        proof.ipa.lr.len() == shape.col_bits && claims.iter().all(|c| c.us.len() == shape.col_bits);
-    let folded_weight = |us: &[F<C>]| {
-        if dimensions_match {
-            opening.folded_weight(shape, &chs, us)
-        } else {
-            F::<C>::ZERO
-        }
-    };
-    let kappa = opening.kappa;
     let rounds: Vec<Aff<C>> = proof.outer.iter().chain(&proof.inner).copied().collect();
-    let p = spartan::combined_commitment::<C>(&rows, &rounds, &opening.eq_row, gamma);
+    let p = spartan::combined_commitment::<C>(&rows, &rounds, &eq_row, gamma);
     // Inherited claims, folded in clear.
     let (mut p_claims, mut kappa_claims, mut xi) = (p, kappa, F::<C>::ZERO);
     let mut claim_values = Vec::new();
@@ -1055,7 +1005,8 @@ fn trace_with<C: PastaCurve>(
         let mut power = F::<C>::ONE;
         for claim in claims {
             power *= xi;
-            let value = folded_weight(&claim.us);
+            let s = s_vector(&claim.us);
+            let value: F<C> = s.iter().zip(&weights).map(|(a, b)| *a * b).sum();
             claim_values.push(value);
             kappa_claims += power * value;
             p_claims += C::from(claim.g) * power;
@@ -1076,15 +1027,14 @@ fn trace_with<C: PastaCurve>(
         trail.push(folded);
         us.push(u);
     }
-    let b_final = folded_weight(&us);
+    let b_final = spartan::b_final_slots(shape, &chs, coefficient, &r_col, &us);
     t.point(b"ipa/G", &proof.ipa.g_final);
     t.point(b"ipa/A", &proof.ipa.a);
     let c = ch(&mut t, Kind::Endo);
     let lhs = (C::from(proof.ipa.g_final) + u_point * b_final) * proof.ipa.z1
         + C::from(gens.h) * proof.ipa.z2;
-    let accepts = dimensions_match
-        && !bool::from(C::from(proof.ipa.a).is_identity())
-        && lhs == C::from(proof.ipa.a) + folded * c;
+    let accepts =
+        !bool::from(C::from(proof.ipa.a).is_identity()) && lhs == C::from(proof.ipa.a) + folded * c;
     Trace {
         challenges: log,
         header,
@@ -1106,8 +1056,8 @@ fn trace_with<C: PastaCurve>(
         us,
         c,
         b_final,
-        coefficient: opening.coefficient,
-        r_col: opening.r_col,
+        coefficient,
+        r_col,
         accepts,
         link: link_words,
         circuit: ctrace,
@@ -2162,8 +2112,7 @@ pub fn shared_values<C: PastaCurve>(
 // squeezes its phase-1 digest d, S absorbs d and its rows and squeezes rho, P
 // absorbs rho; both then absorb R. Whoever verifies the pair (the next
 // operation's circuits, or the payee natively) replays both transcripts with
-// one R. Differing copies give differing R except with probability n / p
-// (rho is S's whole squeezed Fp word, embedded into Fq);
+// one R. Differing copies give differing R except with probability n / q;
 // a rho known before the copies are committed lets a forger fix two copies
 // with a short lattice vector (shown in the tests).
 

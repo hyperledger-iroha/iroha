@@ -159,6 +159,27 @@ fn report(n: usize) {
     );
     changes("update", false);
     changes("delete", true);
+    let large_value = [0x71; 4_096];
+    let large_update = median(
+        || {
+            seq = (seq + 7919) % n;
+            let mut changed = tree.clone();
+            changed.replace(&rows[seq].0, Some(&large_value)).unwrap();
+            black_box(changed.root());
+        },
+        256,
+    );
+    println!("{n} keyed update to 4096-byte value: {large_update} ns");
+    let range = median(
+        || {
+            seq = (seq + 7919) % (n - 4);
+            let lower = &rows[seq].0.key;
+            let upper = &rows[seq + 4].0.key;
+            black_box(tree.prove_range(TABLE, lower, Some(upper), 4).unwrap());
+        },
+        256,
+    );
+    println!("{n} keyed four-row range proof: {range} ns");
     let selected = [n / 7, n / 3, n / 2, 2 * n / 3, n - 1];
     let mut old_wire = 0;
     let mut new_wire = 0;

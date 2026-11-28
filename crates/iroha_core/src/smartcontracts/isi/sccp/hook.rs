@@ -1068,11 +1068,7 @@ mod tests {
         };
         let iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
             iroha_data_model::executor::ValidationFail::NotPermitted(reason),
-        ) = rejection
-            .reason
-            .as_borrowed()
-            .baseline()
-            .expect("baseline genesis fixture")
+        ) = rejection.reason.as_ref()
         else {
             panic!("expected original SCCP physical-route refusal: {rejection:?}");
         };

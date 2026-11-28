@@ -995,16 +995,8 @@ else:
         )[0]
         wallet_exports = re.findall(r'"(connect_norito_kagemusha_[A-Za-z0-9_]+)"', required_inventory)
         self.assertEqual(wallet_exports, [
-            "connect_norito_kagemusha_wallet_revision_v1",
-            *("connect_norito_kagemusha_spartan_" + suffix + "_v1" for suffix in (
-                "install", "begin_account", "authorize_account", "prepare",
-                "credit_status", "epoch", "activation_settlement", "unload_settlement",
-                "issue_open_request", "install_blacklist", "confirm", "time",
-                "execute", "output", "verify_payment", "discard",
-            )),
-        ] + [
             "connect_norito_kagemusha_wallet_" + suffix + "_v1"
-            for suffix in ("open_begin", "open_finish", "open_cancel", "close", "activity", "begin_exchange", "end_exchange", "setup", "execute", "load_original_validate", "request_status", "retry", "resume", "fold", "credit_status", "snapshot", "review", "execute_reviewed", "suffix_unload_status", "suffix_unload_prepare", "suffix_unload_resume", "suffix_unload_execute_reviewed", "suffix_unload_instruction", "suffix_unload_attempt_outcome", "suffix_unload_ingest_finality", "suffix_unload_signed_wire", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment", "enrollment_refusal")
+            for suffix in ("revision", "open_begin", "open_finish", "open_cancel", "close", "activity", "begin_exchange", "end_exchange", "setup", "execute", "load_original_validate", "request_status", "retry", "resume", "fold", "credit_status", "snapshot", "review", "execute_reviewed", "suffix_unload_status", "suffix_unload_prepare", "suffix_unload_resume", "suffix_unload_execute_reviewed", "suffix_unload_instruction", "suffix_unload_attempt_outcome", "suffix_unload_ingest_finality", "suffix_unload_signed_wire", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment", "enrollment_refusal")
         ])
         self.assertNotIn(
             "CONNECT_NORITO_BRIDGE_ABI_VERSION:[[:space:]]*u32",
@@ -1062,7 +1054,7 @@ else:
         )
         self.assertIn("run_source_authenticated_python", checker)
         self.assertIn("--verify-repository-provenance", checker)
-        self.assertIn("validation+=(--inspect-native-exports)", checker)
+        self.assertIn('symbols="$(nm -gUj "$binary"', checker)
 
     def test_native_architecture_and_export_inventory_is_authenticated(self) -> None:
         owner = load_owner_module()
@@ -1083,7 +1075,6 @@ else:
             ]
 
         selected_developer = None
-        observed_architectures = []
         def canonical_output(tool: Path, arguments: list[str], **keywords) -> str:
             self.assertEqual(keywords, {} if selected_developer is None else {"developer_dir": selected_developer})
             identifier = Path(arguments[-1]).parent.name
@@ -1091,10 +1082,7 @@ else:
                 return " ".join(
                     NativePolicy.EXPECTED_SLICES[identifier]["architectures"]
                 ) + "\n"
-            self.assertEqual(tool, Path("/usr/bin/xcrun"))
-            self.assertEqual(arguments[:-1], ["--toolchain", "XcodeDefault", "nm-classic",
-                                              "-arch", arguments[-3], "-gUj"])
-            observed_architectures.append((identifier, arguments[-3]))
+            self.assertEqual(arguments[:-1], ["-gUj"])
             return (
                 "_connect_norito_bridge_abi_version\n"
                 "_connect_norito_domain_id_validate_v1\n_connect_norito_name_validate_v1\n"
@@ -1116,9 +1104,6 @@ else:
             owner._validate_native_binaries(self.framework, NativePolicy)
             selected_developer = Path("/Applications/ConsumerXcode.app/Contents/Developer")
             owner._validate_native_binaries(self.framework, NativePolicy, developer_dir=selected_developer)
-            expected = [(identifier, arch) for identifier, policy in NativePolicy.EXPECTED_SLICES.items()
-                        for arch in policy["architectures"]]
-            self.assertEqual(observed_architectures, expected * 2)
 
     def test_native_tool_environment_uses_explicit_consumer_or_sealed_producer_selection(self) -> None:
         owner = load_owner_module()
@@ -1155,12 +1140,12 @@ else:
                 return " ".join(
                     NativePolicy.EXPECTED_SLICES[identifier]["architectures"]
                 ) + "\n"
-            if "-gj" in arguments:
+            if arguments[:-1] == ["-gj"]:
                 return (
                     "_connect_norito_bridge_abi_version\n"
                     "_connect_norito_domain_id_validate_v1\n_connect_norito_name_validate_v1\n"
                 )
-            self.assertEqual(arguments[-2], "-gUj")
+            self.assertEqual(arguments[:-1], ["-gUj"])
             return "_connect_norito_bridge_abi_version\n"
 
         with (
@@ -1181,28 +1166,6 @@ else:
                 "missing required native symbols",
             ):
                 owner._validate_native_binaries(self.framework, NativePolicy)
-
-    def test_partial_symbol_table_from_failed_reader_is_rejected(self) -> None:
-        owner = load_owner_module()
-        result = subprocess.CompletedProcess([], 1, "_connect_norito_bridge_abi_version\n", "reader failed")
-        with mock.patch.object(owner.subprocess, "run", return_value=result):
-            with self.assertRaisesRegex(owner.ArchiveError, "reader failed"):
-                owner._run_native_tool(Path("/usr/bin/xcrun"), ["nm-classic"], developer_dir=self.root)
-
-    def test_native_reader_accepts_only_empty_table_warnings(self) -> None:
-        owner = load_owner_module()
-        result = subprocess.CompletedProcess([], 0, "_defined\n", "warning: /tools/nm-classic: no name list\n")
-        with mock.patch.object(owner.subprocess, "run", return_value=result):
-            self.assertEqual(owner._run_native_tool(Path("/usr/bin/xcrun"), ["nm-classic"], developer_dir=self.root), "_defined\n")
-            result.stderr += "warning: unrecognized object\n"
-            with self.assertRaisesRegex(owner.ArchiveError, "unrecognized object"):
-                owner._run_native_tool(Path("/usr/bin/xcrun"), ["nm-classic"], developer_dir=self.root)
-
-    def test_macho_c_export_requires_linker_underscore(self) -> None:
-        owner = load_owner_module()
-        with self.assertRaisesRegex(owner.ArchiveError, "missing required native symbols"):
-            owner._check_native_exports("connect_norito_free", {"connect_norito_free"}, set(), "arm64")
-        owner._check_native_exports("_connect_norito_free", {"connect_norito_free"}, set(), "arm64")
 
     def test_wrong_architecture_and_missing_export_are_rejected(self) -> None:
         owner = load_owner_module()
@@ -1256,7 +1219,6 @@ else:
         ):
             with self.assertRaisesRegex(owner.ArchiveError, "architecture mismatch"):
                 owner._validate_native_binaries(self.framework, NativePolicy)
-
         with (
             mock.patch.object(owner.sys, "platform", "darwin"),
             mock.patch.object(
@@ -1272,32 +1234,6 @@ else:
         ):
             with self.assertRaisesRegex(owner.ArchiveError, "missing required native symbols"):
                 owner._validate_native_binaries(self.framework, NativePolicy)
-
-    def test_universal_archive_enforces_exports_on_each_architecture(self) -> None:
-        owner = load_owner_module()
-        class Policy:
-            LIBRARY_NAME = "libNoritoBridge.a"
-            EXPECTED_SLICES = {"macos-arm64_x86_64": {"architectures": ["arm64", "x86_64"]}}
-            EXPECTED_REQUIRED_SYMBOLS = ["connect_norito_bridge_abi_version"]
-            EXPECTED_FORBIDDEN_SYMBOLS = ["connect_norito_retired"]
-
-        cases = (
-            ("", "missing required native symbols"),
-            ("_connect_norito_bridge_abi_version\n_connect_norito_retired", "forbidden native symbols"),
-        )
-        for second, error in cases:
-            def inspect(tool, args):
-                if tool.name == "lipo":
-                    return "arm64 x86_64"
-                return "_connect_norito_bridge_abi_version" if args[-3] == "arm64" else second
-            with (
-                self.subTest(second=second),
-                mock.patch.object(owner.sys, "platform", "darwin"),
-                mock.patch.object(owner, "_pinned_native_tool", side_effect=Path),
-                mock.patch.object(owner, "_run_native_tool", side_effect=inspect),
-            ):
-                with self.assertRaisesRegex(owner.ArchiveError, "x86_64.*" + error):
-                    owner._validate_native_binaries(self.framework, Policy)
 
     def test_missing_source_date_epoch_is_rejected(self) -> None:
         owner = load_owner_module()

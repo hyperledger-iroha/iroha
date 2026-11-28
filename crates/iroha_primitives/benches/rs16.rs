@@ -1,23 +1,29 @@
 //! Criterion benchmarks for the compact RS16 payload-availability codec.
 //!
 //! Measures the recommended consensus layout (4 data rows, 2 parity rows, 256 KiB rows) for
-//! 1 MiB and 16 MiB payloads on the host SIMD backend and on the scalar fallback. Reconstruction
-//! erases the first two data rows of every stripe, so each stripe interpolates from the surviving points and
-//! decodes two rows, and uses an accept-all row predicate so only codec work is measured. The
-//! owned-row `encode_parity` API used by Torii data-availability ingest is measured on one full
+//! 1 MiB and 16 MiB payloads, plus short 4+2 and 16+4 stripes to expose coefficient setup
+//! costs on the host SIMD backend and scalar fallback. Reconstruction erases the first two
+//! data rows of every stripe and uses an accept-all row predicate to isolate codec work. The
+//! verification cases compare each row byte-for-byte with the same retained reference and
+//! exclude hashing and signatures. The owned-row `encode_parity` API used by Torii data-availability ingest is measured on one full
 //! stripe of the same layout.
 use criterion::{BenchmarkId, Criterion, Throughput};
 use iroha_allocation::AllocationBudget;
 use iroha_primitives::erasure::rs16::{
     self,
-    compact::{CompactShape, encode_funded, reconstruct_funded},
+    compact::{CompactShape, encode_funded, reconstruct_funded, verify_rows_funded},
 };
 use std::{hint::black_box, time::Duration};
 
 const DATA_ROWS: usize = 4;
 const PARITY_ROWS: usize = 2;
 const MAXIMUM_ROW: usize = 256 * 1024;
-const SIZES: [(usize, &str); 2] = [(1 << 20, "1MiB"), (16 << 20, "16MiB")];
+const CASES: [(usize, usize, usize, &str); 4] = [
+    (4, 2, 256, "4+2_256B"),
+    (16, 4, 1024, "16+4_1KiB"),
+    (DATA_ROWS, PARITY_ROWS, 1 << 20, "1MiB"),
+    (DATA_ROWS, PARITY_ROWS, 16 << 20, "16MiB"),
+];
 
 /// Deterministic xorshift64* payload bytes.
 fn payload(len: usize) -> Vec<u8> {
@@ -44,9 +50,9 @@ fn bench_backend(c: &mut Criterion, simd: bool) {
         .sample_size(20)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(4));
-    for (len, label) in SIZES {
+    for (k, m, len, label) in CASES {
         let data = payload(len);
-        let shape = CompactShape::new(len, DATA_ROWS, PARITY_ROWS, MAXIMUM_ROW).expect("shape");
+        let shape = CompactShape::new(len, k, m, MAXIMUM_ROW).expect("shape");
         let mut workspace = vec![0; shape.workspace_words()];
         let mut encoded = vec![0; shape.encoded_bytes()];
         shape
@@ -54,8 +60,7 @@ fn bench_backend(c: &mut Criterion, simd: bool) {
             .expect("encode");
         let received = (0..shape.chunk_count())
             .map(|index| {
-                (index % (DATA_ROWS + PARITY_ROWS) >= PARITY_ROWS)
-                    .then(|| &encoded[shape.chunk_range(index).expect("row")])
+                (index % (k + m) >= 2).then(|| &encoded[shape.chunk_range(index).expect("row")])
             })
             .collect::<Vec<_>>();
         let mut output = vec![0; shape.encoded_bytes()];
@@ -94,6 +99,29 @@ fn bench_backend(c: &mut Criterion, simd: bool) {
         });
         group.bench_function(BenchmarkId::new("encode_funded", label), |b| {
             b.iter(|| black_box(encode_funded(shape, black_box(&data), &budget).expect("encode")));
+        });
+        let matches_original = |index: usize, row: &[u8]| {
+            row == &encoded[shape.chunk_range(index).expect("reference row")]
+        };
+        group.bench_function(BenchmarkId::new("verify_materialized_rows", label), |b| {
+            b.iter(|| {
+                let word = encode_funded(shape, black_box(&data), &budget).expect("encode");
+                let matches = (0..shape.chunk_count()).all(|index| {
+                    matches_original(
+                        index,
+                        &word.codeword()[shape.chunk_range(index).expect("row")],
+                    )
+                });
+                assert!(black_box(matches));
+            });
+        });
+        group.bench_function(BenchmarkId::new("verify_streamed_rows", label), |b| {
+            b.iter(|| {
+                let matches =
+                    verify_rows_funded(shape, black_box(&data), &budget, matches_original)
+                        .expect("stream rows");
+                assert!(black_box(matches));
+            });
         });
         group.bench_function(BenchmarkId::new("reconstruct_funded", label), |b| {
             b.iter(|| {

@@ -7,30 +7,6 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
-fn schema_directed_depth_scope_preserves_original_refusal_and_restores_depth() {
-    let limits = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 1);
-    with_decode_limits_scope(limits, || {
-        let refused = classify_decode_attempt(|| {
-            with_decode_depth_scope(|| with_decode_depth_scope(|| Ok(())))
-        })
-        .unwrap_err();
-        assert_eq!(refused.kind(), DecodeAttemptErrorKind::EnclosingLimit);
-        assert_eq!(
-            refused.error().decode_resource_error(),
-            Some(DecodeResourceError::NestingDepthExceeded {
-                depth: 2,
-                limit: 1,
-                context: "decode budget",
-            })
-        );
-        assert!(with_decode_depth_scope(|| Ok(())).is_ok());
-        assert!(with_decode_depth_scope::<()>(|| Err(Error::LengthMismatch)).is_err());
-        assert!(with_decode_depth_scope(|| Ok(())).is_ok());
-    });
-    assert!(with_decode_depth_scope(|| with_decode_depth_scope(|| Ok(()))).is_ok());
-}
-
-#[test]
 fn active_decode_depth_requires_exact_narrower_surviving_caller() {
     let bytes = crate::to_bytes(&vec![vec![7_u64]]).unwrap();
     let narrow = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 0);
@@ -1230,13 +1206,56 @@ fn to_bytes_in_matches_to_bytes() {
     assert!(out.capacity() >= cap);
 }
 #[test]
+fn appended_frame_has_standalone_bytes_after_any_prefix() {
+    let value = vec![vec![0x1234_u64; 327], vec![], vec![u64::MAX]];
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let standalone = to_bytes(&value).unwrap();
+        for prefix in [1, 2, 7, 16, 73] {
+            let mut out = Vec::with_capacity(prefix + standalone.len());
+            out.resize(prefix, 0xab);
+            let allocation = out.as_ptr();
+            append_frame(&value, &mut out).unwrap();
+            assert_eq!(out.as_ptr(), allocation);
+            assert!(out[..prefix].iter().all(|byte| *byte == 0xab));
+            let appended = &out[prefix..];
+            assert_eq!(appended, standalone);
+            assert_eq!(decode_from_bytes::<Vec<Vec<u64>>>(appended).unwrap(), value);
+        }
+    }
+}
+#[test]
+fn appended_frame_preserves_prefix_on_serialization_failure() {
+    #[derive(crate::NoritoSchema)]
+    #[norito_schema(name = "norito.test.core.tests.Incomplete")]
+    struct Incomplete;
+    impl crate::SerializePayload for Incomplete {
+        fn serialize(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+            17_u8.serialize(encoder)?;
+            Err(Error::LengthMismatch)
+        }
+    }
+    let mut buf = vec![42; 23];
+    assert!(matches!(
+        append_frame(&Incomplete, &mut buf),
+        Err(Error::LengthMismatch)
+    ));
+    assert_eq!(buf, vec![42; 23]);
+}
+#[test]
 fn byte_sink_with_headroom_from_preserves_capacity() {
     let mut buf = Vec::with_capacity(2048);
     buf.extend_from_slice(&[1u8, 2, 3, 4]);
     let cap = buf.capacity();
-    let sink = ByteSink::with_headroom_from(buf, 16, Header::SIZE);
+    let sink = ByteSink::with_headroom_from(buf, 0, Header::SIZE);
     assert_eq!(sink.buf.len(), Header::SIZE);
     assert!(sink.buf.capacity() >= cap);
+    let small = Vec::with_capacity(Header::SIZE + 32);
+    let allocation = small.as_ptr();
+    let small = ByteSink::with_headroom_from(small, 0, Header::SIZE);
+    assert_eq!(small.buf.as_ptr(), allocation);
+    let fresh = ByteSink::with_headroom_from(Vec::new(), 0, Header::SIZE);
+    assert!(fresh.buf.capacity() >= Header::SIZE + 1024);
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]

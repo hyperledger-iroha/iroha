@@ -31,7 +31,6 @@ fn ironwood_retained_host_proposal_artifacts_refuse_before_any_effect() {
             (path.clone(), Some(bytes)),
         ]);
         let artifacts = HostExecutionArtifacts {
-            carrier_queue_backing: None,
             x509_queue_backing: None,
             queued: vec![QueuedEffect {
                 payload: QueuedEffectPayload::Instruction(
@@ -106,7 +105,6 @@ fn ironwood_host_proposal_publication_preserves_old_and_opaque_rows() {
             // Native multisig proposals change only through their own instructions; a
             // contract durable-state artifact can neither replace nor delete them.
             let artifacts = HostExecutionArtifacts {
-                carrier_queue_backing: None,
                 x509_queue_backing: None,
                 queued: Vec::new(),
                 entrypoint_authorization: None,
@@ -131,14 +129,11 @@ fn ironwood_host_proposal_publication_preserves_old_and_opaque_rows() {
 
 #[test]
 fn ironwood_opaque_host_decoders_preserve_predecessor_vm_errors() {
-    use iroha_data_model::isi::privacy::SchedulePrivacyIronwoodLimitsUpdateV1;
+    use iroha_data_model::{
+        isi::privacy::SchedulePrivacyIronwoodLimitsUpdateV1,
+    };
     let authority = fixture_account("alice");
-    let instruction: InstructionBox = SchedulePrivacyIronwoodLimitsUpdateV1::new(
-        100,
-        iroha_data_model::privacy::OrchardLimitsV1 {
-            max_action_count: iroha_data_model::privacy::ORCHARD_MAX_ACTIONS_V1,
-        },
-    )
+    let instruction: InstructionBox = SchedulePrivacyIronwoodLimitsUpdateV1::new(100, iroha_data_model::privacy::OrchardLimitsV1 { max_action_count: iroha_data_model::privacy::ORCHARD_MAX_ACTIONS_V1 })
     .into();
     for activated in [false, true] {
         let mut world = World::default();
@@ -162,12 +157,12 @@ fn ironwood_opaque_host_decoders_preserve_predecessor_vm_errors() {
         let result = host.syscall(ivm_sys::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION, &mut vm);
         if activated {
             assert!(
-                matches!(result, Err(ivm::VMError::Trap(VmTrap::PermissionDenied))),
+                matches!(result, Err(ivm::VMError::PermissionDenied)),
                 "{result:?}"
             );
         } else {
             assert!(
-                matches!(result, Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))),
+                matches!(result, Err(ivm::VMError::NoritoInvalid)),
                 "{result:?}"
             );
         }
@@ -191,7 +186,7 @@ fn ironwood_opaque_host_decoders_preserve_predecessor_vm_errors() {
             assert_eq!(host.queued.len(), 1);
         } else {
             assert!(
-                matches!(result, Err(ivm::VMError::Trap(VmTrap::DecodeError))),
+                matches!(result, Err(ivm::VMError::DecodeError)),
                 "{result:?}"
             );
             assert!(host.queued.is_empty());
@@ -211,7 +206,7 @@ fn ironwood_host_without_committed_selection_refuses_instead_of_assuming_baselin
     vm.set_register(10, ptr);
     assert!(matches!(
         host.decode_opaque_instruction(&vm),
-        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        Err(ivm::VMError::PermissionDenied)
     ));
     let trigger = Trigger::new(
         "ironwood_requires_selection".parse().unwrap(),
@@ -228,7 +223,7 @@ fn ironwood_host_without_committed_selection_refuses_instead_of_assuming_baselin
     vm.set_register(10, ptr);
     assert!(matches!(
         host.syscall(ivm_sys::SYSCALL_CREATE_TRIGGER, &mut vm),
-        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        Err(ivm::VMError::PermissionDenied)
     ));
     assert!(host.queued.is_empty());
 }
@@ -300,7 +295,7 @@ fn ironwood_custom_trigger_sccp_preflight_uses_compiled_grammar_without_state() 
                 assert_eq!(host.queued.len(), 1);
             } else {
                 assert!(
-                    matches!(result, Err(ivm::VMError::Trap(VmTrap::PermissionDenied))),
+                    matches!(result, Err(ivm::VMError::PermissionDenied)),
                     "selection {selected:?}: {result:?}"
                 );
                 assert!(host.queued.is_empty());

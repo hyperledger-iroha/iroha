@@ -7,7 +7,6 @@
 //! explicit local owner and never creates a replacement State pool.
 
 use super::RegEvent;
-use crate::error::VmDeferral;
 use crate::{
     VMError,
     cache_memory::{OwnedVec, OwnedVecGrowthError},
@@ -135,7 +134,7 @@ impl RegLog {
         match (&self.original, scope) {
             (Some(original), Some(scope)) if scope.belongs_to(original) => Ok(()),
             (None, None) => Ok(()),
-            _ => Err(VMError::Deferred(VmDeferral::HostUnavailable)),
+            _ => Err(VMError::HostUnavailable),
         }
     }
 
@@ -165,10 +164,10 @@ impl RegLog {
             .max(needed)
             .max(4);
         let plan = ExecutionMemoryPlan::array::<RegEvent>(capacity)
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+            .map_err(VMError::AllocationDeferred)?;
         let mut replacement = if let Some(original) = &self.original {
             let mut lease = ExecutionMemoryLease::reserve(original, plan)
-                .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+                .map_err(VMError::AllocationDeferred)?;
             #[cfg(test)]
             if REFUSE_NEXT_ALLOCATION.replace(false) {
                 return Err(unavailable());
@@ -214,7 +213,7 @@ impl RegLog {
     pub(crate) fn allocated_bytes(&self) -> Result<usize, VMError> {
         ExecutionMemoryPlan::array::<RegEvent>(self.capacity())
             .map(|plan| plan.requested_bytes())
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))
+            .map_err(VMError::AllocationDeferred)
     }
 
     /// Erase every initialized field while keeping the same prepaid backing.
@@ -248,14 +247,10 @@ impl RegLog {
 }
 
 fn overflow() -> VMError {
-    VMError::Deferred(VmDeferral::AllocationDeferred(
-        AllocationRefusal::DemandOverflow,
-    ))
+    VMError::AllocationDeferred(AllocationRefusal::DemandOverflow)
 }
 fn unavailable() -> VMError {
-    VMError::Deferred(VmDeferral::ExecutionDeferred(
-        ExecutionDeferral::AllocationUnavailable,
-    ))
+    VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable)
 }
 fn local_error(error: OwnedVecGrowthError) -> VMError {
     match error {
@@ -266,7 +261,7 @@ fn local_error(error: OwnedVecGrowthError) -> VMError {
 fn prepaid_error(error: PrepaidBufferError) -> VMError {
     match error {
         PrepaidBufferError::Allocation(ChargedBufferError::Admission(refusal)) => {
-            VMError::Deferred(VmDeferral::AllocationDeferred(refusal))
+            VMError::AllocationDeferred(refusal)
         }
         PrepaidBufferError::Allocation(ChargedBufferError::Allocator { .. })
         | PrepaidBufferError::Reservation(_) => unavailable(),

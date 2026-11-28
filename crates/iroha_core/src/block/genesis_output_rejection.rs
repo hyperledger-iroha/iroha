@@ -1,6 +1,8 @@
 //! Typed first rejection retained after a failed genesis output owner is poisoned.
 
-use iroha_data_model::block::execution_output::{ExecutionOutputV1, ProfiledTransactionRejection};
+use iroha_data_model::{
+    block::execution_output::ExecutionOutputV1, transaction::error::TransactionRejectionReason,
+};
 
 /// The first rejected row in the complete canonical genesis execution-output order.
 ///
@@ -11,7 +13,7 @@ pub struct GenesisOutputRejection {
     /// Zero-based position in the ordered complete execution outputs.
     pub output_index: usize,
     /// Original typed rejection cause, retained independently of discarded output storage.
-    pub reason: Box<ProfiledTransactionRejection>,
+    pub reason: Box<TransactionRejectionReason>,
 }
 
 impl std::fmt::Display for GenesisOutputRejection {
@@ -22,10 +24,7 @@ impl std::fmt::Display for GenesisOutputRejection {
 
 impl std::error::Error for GenesisOutputRejection {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(match self.reason.as_ref() {
-            ProfiledTransactionRejection::Baseline(r) => r,
-            ProfiledTransactionRejection::C10(r) => r,
-        })
+        Some(self.reason.as_ref())
     }
 }
 
@@ -35,7 +34,7 @@ impl GenesisOutputRejection {
         outputs.iter().enumerate().find_map(|(output_index, row)| {
             row.result().as_ref().err().map(|reason| Self {
                 output_index,
-                reason: Box::new(reason.into_owned()),
+                reason: Box::new(reason.clone()),
             })
         })
     }

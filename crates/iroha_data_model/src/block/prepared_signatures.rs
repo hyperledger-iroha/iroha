@@ -23,9 +23,6 @@ use crate::da::commitment::{
     DaCommitmentBundle, DaCommitmentCustodyError, DaProofPolicyBundle, DaProofPolicyCustodyError,
     PreparedDaCommitmentBundle, PreparedDaProofPolicyBundle,
 };
-use crate::da::pin_intent::{
-    DaPinIntentBundle, DaPinIntentCustodyError, PreparedDaPinIntentBundle,
-};
 use crate::inline_fields::DecodedField;
 use iroha_allocation::{
     AllocationBudget, ChargedBuffer, ChargedBufferError, SharedFromChargeError,
@@ -68,9 +65,6 @@ pub enum PreparedSignatureBlockError {
     /// Original DA commitment children refused; their exact source/owners remain retained.
     #[error(transparent)]
     Commitments(#[from] DaCommitmentCustodyError),
-    /// Original DA pin intent, controller, alias or witness refused.
-    #[error(transparent)]
-    PinIntents(#[from] DaPinIntentCustodyError),
     /// Original opaque parent-service byte custody refusal.
     #[error(transparent)]
     ParentService(#[from] ParentServiceCustodyError),
@@ -124,7 +118,7 @@ pub struct ProposalCustody {
 /// preserves original signature/certificate preparation. Success shares those exact immutable
 /// owners with `SignedBlock` while this decoder retains them through validation refusal.
 /// Explicit retirement leaves the original block holding the same custody for publication/recovery.
-/// TODO: prepare the remaining transaction, result and authority graph children.
+/// TODO: prepare every other transaction, result, DA and authority graph child.
 pub struct PreparedSignedBlockSignaturesDecode {
     parent_absent: bool,
     parent_pending: Option<PreparedParentServiceCommitQc>,
@@ -133,7 +127,6 @@ pub struct PreparedSignedBlockSignaturesDecode {
     penalty_pending: Option<PreparedNposPenaltyActions>,
     penalty_completed: Option<NposPenaltyActions>,
     commitments_pending: Option<PreparedDaCommitmentBundle>,
-    pin_intents_destination: Option<PreparedDaPinIntentBundle>,
     commitments_completed: Option<DaCommitmentBundle>,
     policy_pending: Option<PreparedDaProofPolicyBundle>,
     policy_completed: Option<DaProofPolicyBundle>,
@@ -172,7 +165,6 @@ impl PreparedSignedBlockSignaturesDecode {
             penalty_pending: None,
             penalty_completed: None,
             commitments_pending: None,
-            pin_intents_destination: None,
             commitments_completed: None,
             policy_pending: None,
             policy_completed: None,
@@ -213,10 +205,6 @@ impl PreparedSignedBlockSignaturesDecode {
                 .commitments_completed
                 .as_ref()
                 .is_none_or(|owner| owner.admitted_to(budget))
-            && self
-                .pin_intents_destination
-                .as_ref()
-                .is_none_or(|owner| owner.belongs_to(budget))
             && self
                 .policy_pending
                 .as_ref()
@@ -260,7 +248,6 @@ impl PreparedSignedBlockSignaturesDecode {
         self.penalty_pending = None;
         self.penalty_completed = None;
         self.commitments_pending = None;
-        self.pin_intents_destination = None;
         self.commitments_completed = None;
         self.policy_pending = None;
         self.policy_completed = None;
@@ -373,31 +360,6 @@ impl PreparedSignedBlockSignaturesDecode {
             return Err(PreparedSignatureBlockError::SourceChanged);
         }
         Ok(self.commitments_completed.as_ref())
-    }
-    /// Borrow the same original admitted DA pin intents for this unchanged complete source.
-    /// This proves allocation custody only; whole-frame validation and protocol checks
-    /// remain mandatory, as do all other payload/result/DA funding obligations.
-    ///
-    /// # Errors
-    /// Rejects a foreign pool, changed allocation or changed complete input bytes.
-    pub fn retained_da_pin_intents<'a>(
-        &'a self,
-        input: &ChargedBuffer<u8>,
-    ) -> Result<Option<&'a DaPinIntentBundle>, PreparedSignatureBlockError> {
-        if !input.belongs_to(&self.budget) {
-            return Err(PreparedSignatureBlockError::Source);
-        }
-        if self
-            .source
-            .as_ref()
-            .is_some_and(|source| !source.matches(input.as_slice(), source.span))
-        {
-            return Err(PreparedSignatureBlockError::SourceChanged);
-        }
-        Ok(self
-            .pin_intents_destination
-            .as_ref()
-            .and_then(PreparedDaPinIntentBundle::published))
     }
     /// Borrow the same original admitted penalty actions for this unchanged complete source.
     /// This proves only action allocation custody, never parent-QC/evidence or protocol authority.
@@ -583,7 +545,6 @@ impl PreparedSignedBlockSignaturesDecode {
             completed: &mut self.completed,
             signature_ready: false,
             commitments_pending: &mut self.commitments_pending,
-            pin_intents_destination: &mut self.pin_intents_destination,
             commitments_completed: &mut self.commitments_completed,
             policy_pending: &mut self.policy_pending,
             policy_completed: &mut self.policy_completed,
@@ -636,7 +597,6 @@ struct Fields<'a> {
     completed: &'a mut Option<BlockSignatures>,
     signature_ready: bool,
     commitments_pending: &'a mut Option<PreparedDaCommitmentBundle>,
-    pin_intents_destination: &'a mut Option<PreparedDaPinIntentBundle>,
     commitments_completed: &'a mut Option<DaCommitmentBundle>,
     policy_pending: &'a mut Option<PreparedDaProofPolicyBundle>,
     policy_completed: &'a mut Option<DaProofPolicyBundle>,
@@ -735,7 +695,6 @@ impl DecodeField<1, BlockPayload> for Fields<'_> {
                 input: self.input,
                 budget: self.budget,
                 commitments_pending: self.commitments_pending,
-                pin_intents_destination: self.pin_intents_destination,
                 commitments_completed: self.commitments_completed,
                 pending: self.policy_pending,
                 completed: self.policy_completed,
@@ -757,7 +716,9 @@ impl DecodeField<1, BlockPayload> for Fields<'_> {
         })
     }
 }
-// TODO: fund the remaining transaction, NPoS evidence and execution-context children.
+// TODO: prepare the remaining payload fields' real transaction,
+// pin authorization, NPoS evidence and execution-context child graphs. Their owning
+// canonical leaves below do not gain physical funding from either immutable DA child.
 struct PayloadFields<'a> {
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
@@ -768,7 +729,6 @@ struct PayloadFields<'a> {
     input: &'a ChargedBuffer<u8>,
     budget: &'a AllocationBudget,
     commitments_pending: &'a mut Option<PreparedDaCommitmentBundle>,
-    pin_intents_destination: &'a mut Option<PreparedDaPinIntentBundle>,
     commitments_completed: &'a mut Option<DaCommitmentBundle>,
     pending: &'a mut Option<PreparedDaProofPolicyBundle>,
     completed: &'a mut Option<DaProofPolicyBundle>,
@@ -816,7 +776,11 @@ payload_owned_field!(
     Vec<crate::transaction::signed::TransactionEntrypoint>,
     external_entrypoints
 );
-
+payload_owned_field!(
+    4,
+    Option<crate::da::pin_intent::DaPinIntentBundle>,
+    da_pin_intents
+);
 impl DecodeField<5, Option<NposConsensusEffects>> for PayloadFields<'_> {
     type Value = ();
     fn decode_field(
@@ -1160,56 +1124,6 @@ impl DecodeField<2, Option<DaCommitmentBundle>> for PayloadFields<'_> {
         Ok(())
     }
 }
-fn pin_intents_failure(error: DaPinIntentCustodyError) -> DecodeIntoError<FieldFailure> {
-    match error {
-        DaPinIntentCustodyError::Decode(original) => DecodeIntoError::Codec(original.into_error()),
-        original => DecodeIntoError::Destination(FieldFailure::PinIntents(original)),
-    }
-}
-impl DecodeField<4, Option<DaPinIntentBundle>> for PayloadFields<'_> {
-    type Value = ();
-    fn decode_field(
-        &mut self,
-        field: CanonicalField<'_, Option<DaPinIntentBundle>>,
-    ) -> Result<(), DecodeIntoError<Self::Error>> {
-        let present = field.decode_optional(|field| {
-            field.with_payload(|bytes| {
-                if self.pin_intents_destination.is_none() {
-                    // The enclosing decoder has already authenticated the original input.
-                    // Only a new destination needs to bind this field to its absolute extent.
-                    let start = bytes
-                        .as_ptr()
-                        .addr()
-                        .checked_sub(self.input.as_slice().as_ptr().addr())
-                        .ok_or(norito::Error::LengthMismatch)?;
-                    let end = start
-                        .checked_add(bytes.len())
-                        .ok_or(norito::Error::LengthMismatch)?;
-                    *self.pin_intents_destination = Some(
-                        PreparedDaPinIntentBundle::from_source(
-                            self.input,
-                            SequenceSpan { start, end },
-                            self.budget,
-                        )
-                        .map_err(pin_intents_failure)?,
-                    );
-                }
-                let plan = self
-                    .pin_intents_destination
-                    .as_mut()
-                    .expect("source-bound pin intent destination");
-                plan.prepare(self.input).map_err(pin_intents_failure)?;
-                let owner = plan.publish(self.input).map_err(pin_intents_failure)?;
-                self.da_pin_intents = DecodedField::Decoded(Some(owner.clone()));
-                Ok(())
-            })
-        })?;
-        if present.is_none() {
-            self.da_pin_intents = DecodedField::Decoded(None);
-        }
-        Ok(())
-    }
-}
 impl PayloadFields<'_> {
     fn finish(self) -> Result<BlockPayload, norito::Error> {
         Ok(BlockPayload {
@@ -1263,8 +1177,6 @@ enum FieldFailure {
     Policy(DaProofPolicyCustodyError),
     #[error(transparent)]
     Commitments(DaCommitmentCustodyError),
-    #[error(transparent)]
-    PinIntents(DaPinIntentCustodyError),
 }
 fn retain_field_failure(error: PreparedDecodeError<FieldFailure>) -> PreparedSignatureBlockError {
     match error {
@@ -1291,9 +1203,6 @@ fn retain_field_failure(error: PreparedDecodeError<FieldFailure>) -> PreparedSig
         }
         PreparedDecodeError::Destination(FieldFailure::Commitments(original)) => {
             PreparedSignatureBlockError::Commitments(original)
-        }
-        PreparedDecodeError::Destination(FieldFailure::PinIntents(original)) => {
-            PreparedSignatureBlockError::PinIntents(original)
         }
     }
 }

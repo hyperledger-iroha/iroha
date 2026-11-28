@@ -1,13 +1,12 @@
 //! Fixed entrypoint indexes and bounded reusable reachability scratch.
 
 use super::PreparedControlFlow;
-use crate::error::{VmDeferral, VmTrap};
 use crate::{
     VMError,
     cache_memory::OwnedAllocation,
     error::ExecutionDeferral,
     execution_memory::{ExecutionBuffer, ExecutionMemoryLease, ExecutionMemoryPlan},
-    ivm_cache::ValidatedInstructions,
+    ivm_cache::DecodedOp,
     metadata::EmbeddedEntrypointDescriptor,
 };
 use iroha_allocation::{AllocationBudget, ChargedBufferError, PrepaidBufferError};
@@ -21,18 +20,17 @@ impl<T: Copy + Default> Fixed<T> {
         let Some(budget) = budget else {
             return OwnedAllocation::try_filled_copy(len, T::default()).map(Self::Local);
         };
-        let plan = ExecutionMemoryPlan::array::<T>(len)
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
-        let mut lease = ExecutionMemoryLease::reserve(budget, plan)
-            .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
+        let plan = ExecutionMemoryPlan::array::<T>(len).map_err(VMError::AllocationDeferred)?;
+        let mut lease =
+            ExecutionMemoryLease::reserve(budget, plan).map_err(VMError::AllocationDeferred)?;
         let mut values = ExecutionBuffer::new(len, &mut lease).map_err(|error| match error {
             PrepaidBufferError::Allocation(ChargedBufferError::Admission(error)) => {
-                VMError::Deferred(VmDeferral::AllocationDeferred(error))
+                VMError::AllocationDeferred(error)
             }
             PrepaidBufferError::Allocation(ChargedBufferError::Allocator { .. })
-            | PrepaidBufferError::Reservation(_) => VMError::Deferred(
-                VmDeferral::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable),
-            ),
+            | PrepaidBufferError::Reservation(_) => {
+                VMError::ExecutionDeferred(ExecutionDeferral::AllocationUnavailable)
+            }
         })?;
         for _ in 0..len {
             values.push_reserved(T::default());
@@ -72,7 +70,7 @@ pub(super) struct Entrypoints(Fixed<EntrypointIndex>);
 impl Entrypoints {
     pub(super) fn prepare(
         descriptors: &[EmbeddedEntrypointDescriptor],
-        instructions: ValidatedInstructions<'_>,
+        decoded: &[DecodedOp],
         graph: &PreparedControlFlow,
         instruction_entry_pc: u64,
         budget: Option<&AllocationBudget>,
@@ -83,7 +81,7 @@ impl Entrypoints {
             if descriptors.is_empty() {
                 0
             } else {
-                instructions.len()
+                decoded.len()
             },
             budget,
         )?;
@@ -92,9 +90,9 @@ impl Entrypoints {
                 descriptor_index: index,
                 absolute_pc: instruction_entry_pc
                     .checked_add(descriptor.entry_pc)
-                    .ok_or(VMError::Trap(VmTrap::DecodeError))?,
+                    .ok_or(VMError::DecodeError)?,
                 requires_private_inputs: scratch.reaches_private_input(
-                    instructions,
+                    decoded,
                     graph,
                     descriptor.entry_pc,
                     engine,
@@ -111,7 +109,7 @@ impl Entrypoints {
         if entries.values().windows(2).any(|pair| {
             descriptors[pair[0].descriptor_index].name == descriptors[pair[1].descriptor_index].name
         }) {
-            return Err(VMError::Trap(VmTrap::DecodeError));
+            return Err(VMError::DecodeError);
         }
         Ok(Self(entries))
     }
@@ -148,47 +146,38 @@ impl Reachability {
     }
     fn reaches_private_input(
         &mut self,
-        instructions: ValidatedInstructions<'_>,
+        decoded: &[DecodedOp],
         graph: &PreparedControlFlow,
         entry_pc: u64,
         engine: crate::IvmEngine,
     ) -> Result<bool, VMError> {
         let slots = self.0.values_mut();
         slots.fill(Visit::default());
-        let entry = instructions
-            .index_of(entry_pc)
-            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-        slots
-            .get_mut(entry)
-            .ok_or(VMError::Trap(VmTrap::DecodeError))?
-            .discovered = true;
+        let entry = decoded
+            .binary_search_by_key(&entry_pc, |op| op.pc)
+            .map_err(|_| VMError::DecodeError)?;
+        slots.get_mut(entry).ok_or(VMError::DecodeError)?.discovered = true;
         slots[0].queued_index = entry;
         let (mut head, mut tail) = (0, 1);
         while head < tail {
             let index = slots[head].queued_index;
             head += 1;
-            let op = instructions
-                .get(index)
-                .ok_or(VMError::Trap(VmTrap::DecodeError))?;
+            let op = decoded.get(index).ok_or(VMError::DecodeError)?;
             let syscall = engine.syscall_number(op.inst);
             if syscall == Some(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT) {
                 return Ok(true);
             }
-            for pc in graph
-                .node(op.pc)
-                .ok_or(VMError::Trap(VmTrap::DecodeError))?
-                .successors()
-            {
-                let next = instructions
-                    .index_of(*pc)
-                    .ok_or(VMError::Trap(VmTrap::DecodeError))?;
+            for pc in graph.node(op.pc).ok_or(VMError::DecodeError)?.successors() {
+                let next = decoded
+                    .binary_search_by_key(pc, |op| op.pc)
+                    .map_err(|_| VMError::DecodeError)?;
                 if !slots[next].discovered {
                     // Mark on enqueue: every instruction enters the queue once,
                     // even for loops, shared joins and duplicate successors.
                     slots[next].discovered = true;
                     slots
                         .get_mut(tail)
-                        .ok_or(VMError::Trap(VmTrap::DecodeError))?
+                        .ok_or(VMError::DecodeError)?
                         .queued_index = next;
                     tail += 1;
                 }

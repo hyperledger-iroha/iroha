@@ -198,7 +198,7 @@ fn unproved_initial_credit_checkpoint_cannot_advance_or_recover_a_wallet() {
         &coordinator,
         &directory,
         &original,
-        now_ms().unwrap() + 600_000,
+        || now_ms().unwrap() + 600_000,
         &options(),
     );
     let bytes = directory.read("original.nrt", 256 * 1024).unwrap();
@@ -270,7 +270,7 @@ fn initial_credit_wallet503_reopen_preserves_original_wire_and_single_dispatch()
         &coordinator,
         &directory,
         &original,
-        now_ms().unwrap() + 600_000,
+        || now_ms().unwrap() + 600_000,
         &options,
     );
     let original_bytes = directory.read("original.nrt", 256 * 1024).unwrap();

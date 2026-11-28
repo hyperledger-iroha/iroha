@@ -298,15 +298,14 @@ impl VerifiedAvailability<'_> {
     pub fn row_commitment(&self, index: usize) -> Option<Hash32> {
         self.authorization(index).map(|(hash, _)| hash)
     }
-    /// Exact public geometry, after signed layout and protocol-cap validation. The caller owns
-    /// `shape.encoded_bytes()` bytes and `shape.workspace_words()` u16 scratch elements.
+    /// Exact public geometry after signed layout and protocol-cap validation.
     pub fn shape(&self) -> CompactShape {
         self.shape
     }
-    /// Verify an actual complete portable payload using caller-owned scratch. Re-encoding
-    /// creates the single canonical codeword with terminal zero padding and checks EVERY row
-    /// commitment. No payload/table copy, allocation pool or custody capability is created.
-    /// Scratch contents on failure are not authenticated output.
+    /// Verify a complete portable payload and write its canonical codeword to the caller's
+    /// output. The output requires `shape.encoded_bytes()` bytes and the field workspace
+    /// requires `shape.workspace_words()` words. For a verification verdict with bounded
+    /// row scratch, use [`Self::verify_payload_rows`]. Scratch on failure is unverified.
     ///
     /// # Errors
     /// Rejects an incorrect payload length or digest, incorrectly sized scratch, codec
@@ -323,6 +322,34 @@ impl VerifiedAvailability<'_> {
             .encode_into(payload, codeword, workspace)
             .map_err(|_| AvailabilityError::Shape)?;
         self.check_codeword(codeword, crypto)
+    }
+    /// Verify a complete payload and all original commitments with bounded row scratch.
+    /// The shape supplies `verification_scratch_bytes()` and `verification_scratch_words()`.
+    ///
+    /// # Errors
+    /// Rejects an incorrect payload length, insufficient scratch, and any mismatched digest.
+    pub fn verify_payload_rows(
+        &self,
+        payload: &[u8],
+        rows: &mut [u8],
+        coefficients: &mut [u16],
+        crypto: &dyn Crypto,
+    ) -> Result<(), AvailabilityError> {
+        self.check_payload(payload, crypto)?;
+        let valid = self
+            .shape
+            .verify_encoded_rows(payload, rows, coefficients, |index, row| {
+                self.accepts_restored_row(index, row, crypto)
+            })
+            .map_err(|_| AvailabilityError::Shape)?;
+        if valid {
+            Ok(())
+        } else {
+            Err(AvailabilityError::Digest)
+        }
+    }
+    fn accepts_restored_row(&self, index: usize, row: &[u8], crypto: &dyn Crypto) -> bool {
+        cfg!(sumeragi_mutation = "MS20e") || self.accepts_row(index, row, crypto)
     }
     fn check_payload(&self, payload: &[u8], crypto: &dyn Crypto) -> Result<(), AvailabilityError> {
         if payload.len() != self.shape.payload_bytes()
@@ -343,9 +370,7 @@ impl VerifiedAvailability<'_> {
         }
         for index in 0..self.shape.chunk_count() {
             let range = self.shape.chunk_range(index).expect("bounded index");
-            if !cfg!(sumeragi_mutation = "MS20e")
-                && !self.accepts_row(index, &codeword[range], crypto)
-            {
+            if !self.accepts_restored_row(index, &codeword[range], crypto) {
                 return Err(AvailabilityError::Digest);
             }
         }
@@ -864,6 +889,12 @@ mod tests {
             Ok(())
         );
         assert_eq!(&codeword, f.encoded.codeword());
+        let mut rows = vec![0; proof.shape().verification_scratch_bytes()];
+        let mut coefficients = vec![0; proof.shape().verification_scratch_words()];
+        assert_eq!(
+            proof.verify_payload_rows(&f.payload, &mut rows, &mut coefficients, &f.keys.crypto),
+            Ok(())
+        );
         assert!(matches!(
             verify_manifest(
                 INSTANCE,
@@ -934,6 +965,12 @@ mod tests {
         let mut scratch = vec![0; shape.workspace_words()];
         assert_eq!(
             portable.verify_payload(&f.payload, &mut codeword, &mut scratch, &f.keys.crypto),
+            Err(AvailabilityError::Digest)
+        );
+        let mut rows = vec![0; shape.verification_scratch_bytes()];
+        let mut coefficients = vec![0; shape.verification_scratch_words()];
+        assert_eq!(
+            portable.verify_payload_rows(&f.payload, &mut rows, &mut coefficients, &f.keys.crypto),
             Err(AvailabilityError::Digest)
         );
         let mut header = f.header.clone();

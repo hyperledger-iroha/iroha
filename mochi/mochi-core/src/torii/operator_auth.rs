@@ -142,15 +142,6 @@ fn canonical_query_string(raw: Option<&str>) -> String {
     }
     serializer.finish()
 }
-fn encode_hex(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(TABLE[(byte >> 4) as usize] as char);
-        output.push(TABLE[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
 fn operator_request_message(
     url: &Url,
     network_id: NetworkId,
@@ -162,7 +153,7 @@ fn operator_request_message(
         Method::GET.as_str(),
         url.path(),
         canonical_query_string(url.query()),
-        encode_hex(&sha256(b""))
+        crate::encode_lower_hex(&sha256(b""))
     );
     let mut message = Vec::with_capacity(
         OPERATOR_SIGNATURE_DOMAIN_V1.len()

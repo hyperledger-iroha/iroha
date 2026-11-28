@@ -285,11 +285,162 @@ fn funded_history_rejects_invalid_shape_bounds_and_overflow_before_admission() {
     assert_eq!(source.reads.get(), 0);
     assert_eq!(pool.reserved_bytes(), 0);
     // Maximum protocol geometry is representable without constructing its history graph.
+    let chunks = MAX_HISTORY_SIZE / CHUNK;
+    let maximum_nodes = 178_956_970;
+    assert_eq!(node_count(chunks).unwrap(), maximum_nodes);
+    assert_eq!(cache_capacity(chunks).unwrap(), maximum_nodes);
+    assert_eq!(node_index(26, 1), Some(maximum_nodes - 1));
+    assert_eq!(node_index(0, chunks - 1), Some(maximum_nodes - 14));
+    assert_eq!(node_index(27, 0), None, "the top binary root is recomputed");
+    assert_eq!(node_index(64, 0), None);
+    assert_eq!(node_index(2, u64::MAX / 4), None);
     assert_eq!(
-        node_count(MAX_HISTORY_SIZE / CHUNK).unwrap(),
-        usize::try_from(MAX_HISTORY_SIZE / CHUNK * 2 - 1).expect("fixture value fits usize")
+        node_count(0).unwrap(),
+        0,
+        "an unfinished base chunk needs no backing"
     );
     assert_eq!(path_len(0, MAX_HISTORY_SIZE), 32);
+}
+
+#[test]
+fn cache_growth_boundaries_match_binary_postorder_through_the_history_limit() {
+    let limit = MAX_HISTORY_SIZE / CHUNK;
+    assert_eq!(cache_capacity(0).unwrap(), 0);
+    assert_eq!(cache_capacity(1).unwrap(), 1);
+    for exponent in 1..=limit.ilog2() {
+        let power = 1_u64 << exponent;
+        for chunks in (power - 1)..=(power + 2).min(limit) {
+            let binary_used = 2 * chunks - u64::from(chunks.count_ones());
+            let binary_capacity = binary_used.next_power_of_two();
+            let horizon = if chunks == 1 {
+                1
+            } else {
+                (binary_capacity / 2 + 1).min(limit)
+            };
+            let capacity = cache_capacity(chunks).unwrap();
+            assert_eq!(capacity, node_count(horizon).unwrap(), "chunk {chunks}");
+            assert!(capacity as u64 <= binary_capacity);
+        }
+    }
+}
+
+#[test]
+fn four_way_carries_keep_exact_funded_backing_and_reconstruct_omitted_roots() {
+    let durable = AllocationBudget::new(1 << 20);
+    let request = AllocationBudget::new(1 << 20);
+    let mut cache = SccpHistoryNodeCache::new();
+    let mut source = Source::new(0, 0);
+    let mut reservation = request
+        .try_reserve_bytes(CHUNK_LEN * size_of::<Hash>())
+        .unwrap();
+    let mut scratch = ChargedBuffer::from_reservation(CHUNK_LEN, &mut reservation).unwrap();
+    let nodes_at = |mut chunks: usize| {
+        let mut total = 0;
+        while chunks > 0 {
+            total += chunks;
+            chunks /= 4;
+        }
+        total
+    };
+    let (mut previous_capacity, mut previous_binary_capacity) = (0, 0);
+    for chunks in 1..=65_usize {
+        for index in 0..CHUNK_LEN {
+            let mut leaf = [chunks as u8; 32];
+            leaf[0] = index as u8;
+            source.leaves.push(leaf);
+            source.accumulator.append(&leaf).unwrap();
+        }
+        let canonical = PromoteOddTree::new(&source.leaves).unwrap();
+        let index = source.leaves.len() - 1;
+        let result = path(
+            &mut cache,
+            &source,
+            index as u64,
+            source.size(),
+            &durable,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(result.root(), canonical.root());
+        assert_eq!(result.path(), canonical.path(index).unwrap());
+        let nodes = cache.nodes.as_ref().unwrap();
+        let used = nodes_at(chunks);
+        assert_eq!(nodes.as_slice().len(), used);
+        let binary_nodes = chunks * 2 - chunks.count_ones() as usize;
+        let binary_capacity = binary_nodes.next_power_of_two();
+        let horizon = if chunks == 1 {
+            1
+        } else {
+            binary_capacity / 2 + 1
+        };
+        assert_eq!(nodes.capacity(), nodes_at(horizon));
+        assert_eq!(
+            nodes.capacity() > previous_capacity,
+            binary_capacity > previous_binary_capacity,
+            "both caches grow at the same chunk"
+        );
+        if nodes.capacity() > previous_capacity {
+            assert!(
+                previous_capacity + nodes.capacity() <= previous_binary_capacity + binary_capacity
+            );
+        }
+        previous_capacity = nodes.capacity();
+        previous_binary_capacity = binary_capacity;
+        assert_eq!(
+            durable.reserved_bytes(),
+            nodes.capacity() * size_of::<Hash>()
+        );
+        let reads = source.reads.get();
+        for relative in 0..=chunks.ilog2() {
+            let level = MIN_LEVEL + relative;
+            // The last complete subtree at this level changes on every carry.
+            let position = (chunks >> relative) - 1;
+            assert_eq!(
+                cache
+                    .perfect(&source, level, position as u64, &mut scratch)
+                    .unwrap(),
+                canonical.levels()[level as usize][position]
+            );
+        }
+        assert_eq!(
+            source.reads.get(),
+            reads,
+            "cached binary levels need no source leaves"
+        );
+    }
+    drop((cache, scratch, reservation));
+    assert_eq!(durable.reserved_bytes(), 0);
+    assert_eq!(request.reserved_bytes(), 0);
+}
+
+#[test]
+fn growth_reserves_old_and_new_backing_only_at_a_binary_growth_boundary() {
+    let old = cache_capacity(3).unwrap() * size_of::<Hash>();
+    let replacement = cache_capacity(4).unwrap() * size_of::<Hash>();
+    let durable = AllocationBudget::new(old + replacement);
+    let request = AllocationBudget::new(1 << 16);
+    let mut cache = SccpHistoryNodeCache::new();
+    let short = Source::new(3 * CHUNK_LEN, 7);
+    drop(path(&mut cache, &short, 0, short.size(), &durable, &request).unwrap());
+    assert_eq!(durable.reserved_bytes(), old);
+    let one_byte = durable.try_reserve_bytes(1).unwrap();
+    let growing = Source::new(4 * CHUNK_LEN, 7);
+    assert!(matches!(
+        path(&mut cache, &growing, 0, growing.size(), &durable, &request),
+        Err(SccpHistoryReadError::Admission(
+            AllocationRefusal::Capacity { .. }
+        ))
+    ));
+    assert_eq!(cache.covered, short.size());
+    assert_eq!(growing.reads.get(), 0);
+    drop(one_byte);
+    drop(path(&mut cache, &growing, 0, growing.size(), &durable, &request).unwrap());
+    assert_eq!(durable.reserved_bytes(), replacement);
+    let _occupy = durable.try_reserve_bytes(old).unwrap();
+    let next = Source::new(5 * CHUNK_LEN, 7);
+    let result = path(&mut cache, &next, 0, next.size(), &durable, &request).unwrap();
+    assert_eq!(result.root(), next.accumulator.root());
+    assert_eq!(cache.covered, next.size());
 }
 
 #[test]
@@ -370,4 +521,71 @@ fn funded_history_unchanged_peaks_cannot_publish_a_changed_selected_leaf() {
     drop((retained, retry, cache));
     assert_eq!(durable.reserved_bytes(), 0);
     assert_eq!(request.reserved_bytes(), 0);
+}
+
+#[test]
+fn a_corrupt_child_of_an_omitted_level_refuses_then_rebuilds() {
+    let durable = AllocationBudget::new(1 << 16);
+    let request = AllocationBudget::new(1 << 16);
+    let source = Source::new(128, 19);
+    let mut cache = SccpHistoryNodeCache::new();
+    let original = path(&mut cache, &source, 0, 128, &durable, &request).unwrap();
+    // The 128-leaf peak remains intact. The proof for leaf zero needs the
+    // omitted 64-leaf right sibling, whose first child is the third chunk.
+    let child_index = node_index(0, 2).unwrap();
+    cache.nodes.as_mut().unwrap().as_mut_slice()[child_index][0] ^= 1;
+    assert!(matches!(
+        path(&mut cache, &source, 0, 128, &durable, &request),
+        Err(SccpHistoryReadError::Inconsistent)
+    ));
+    assert_eq!(cache.covered, 0);
+    assert!(cache.nodes.as_ref().unwrap().as_slice().is_empty());
+    let rebuilt = path(&mut cache, &source, 0, 128, &durable, &request).unwrap();
+    assert_eq!(rebuilt.path(), original.path());
+    assert_eq!(rebuilt.root(), original.root());
+}
+
+#[test]
+fn uncertified_prefix_cannot_use_the_same_damaged_subtree_for_root_and_proof() {
+    let durable = AllocationBudget::new(1 << 16);
+    let request = AllocationBudget::new(1 << 16);
+    let source = Source::new(128, 19);
+    let mut cache = SccpHistoryNodeCache::new();
+    let original = path(&mut cache, &source, 0, 96, &durable, &request).unwrap();
+    // The current 128-leaf peak still matches. Both the 96-leaf prefix root and
+    // the proof for leaf zero use the third chunk as their rightmost subtree.
+    let third_chunk = node_index(0, 2).unwrap();
+    cache.nodes.as_mut().unwrap().as_mut_slice()[third_chunk][0] ^= 1;
+    assert!(matches!(
+        path(&mut cache, &source, 0, 96, &durable, &request),
+        Err(SccpHistoryReadError::Inconsistent)
+    ));
+    assert_eq!(cache.covered, 0);
+    assert!(cache.nodes.as_ref().unwrap().as_slice().is_empty());
+    let rebuilt = path(&mut cache, &source, 0, 96, &durable, &request).unwrap();
+    assert_eq!(rebuilt.root(), original.root());
+    assert_eq!(rebuilt.path(), original.path());
+}
+
+#[test]
+fn uncertified_prefixes_match_across_each_cut_of_a_multi_peak_history() {
+    let durable = AllocationBudget::new(1 << 16);
+    let request = AllocationBudget::new(1 << 16);
+    let source = Source::new(231, 5);
+    let mut cache = SccpHistoryNodeCache::new();
+    for size in 1..source.leaves.len() {
+        let tree = PromoteOddTree::new(&source.leaves[..size]).unwrap();
+        let index = size / 3;
+        let proof = path(
+            &mut cache,
+            &source,
+            index as u64,
+            size as u64,
+            &durable,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(proof.root(), tree.root());
+        assert_eq!(proof.path(), tree.path(index).unwrap());
+    }
 }

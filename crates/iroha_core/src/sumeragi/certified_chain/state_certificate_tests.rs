@@ -2,7 +2,6 @@
 
 use super::*;
 use iroha_data_model::query::error::QueryExecutionFail;
-use ivm_abi::error::VmDeferral;
 
 #[test]
 fn ascending_native_continuation_charges_one_reverse_and_one_forward_source_pass() {
@@ -815,7 +814,8 @@ fn state_certificate_signed_availability_scratch_uses_original_query_allowance()
     )
     .unwrap();
     let shape = verified.shape();
-    let scratch = shape.encoded_bytes() + shape.workspace_words() * size_of::<u16>();
+    let scratch =
+        shape.verification_scratch_bytes() + shape.verification_scratch_words() * size_of::<u16>();
     let check = |limit, bytes: &PayloadBytes| {
         norito::core::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, limit, 128),
@@ -862,8 +862,8 @@ fn state_certificate_signed_availability_scratch_uses_original_query_allowance()
     // Deny only the real empty-vector backing, after the signed table has been prepared.
     // These are actual verifier operations, not lower failures inserted into wrappers.
     for layout in [
-        std::alloc::Layout::array::<u8>(shape.encoded_bytes()).unwrap(),
-        std::alloc::Layout::array::<u16>(shape.workspace_words()).unwrap(),
+        std::alloc::Layout::array::<u8>(shape.verification_scratch_bytes()).unwrap(),
+        std::alloc::Layout::array::<u16>(shape.verification_scratch_words()).unwrap(),
     ] {
         let (result, denied) = crate::test_allocations::refuse_one_layout_during(layout, || {
             check(usize::MAX, &payload)
@@ -910,9 +910,7 @@ fn state_certificate_signed_availability_scratch_uses_original_query_allowance()
             .vec_reserve_error()
             .unwrap();
         assert_eq!(returned_layout, layout);
-        let ivm::error::VMError::Deferred(VmDeferral::AllocatorDeferred(owner)) =
-            returned.into_vm_error()
-        else {
+        let ivm::error::VMError::AllocatorDeferred(owner) = returned.into_vm_error() else {
             panic!("same allocator owner");
         };
         let owner = owner.into_buffer_error().unwrap_err();

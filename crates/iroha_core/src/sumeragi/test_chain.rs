@@ -1439,8 +1439,8 @@ impl CertifiedTestChain {
             .map(|index| {
                 stored
                     .block()
-                    .network_execution_output_at(u32::try_from(index).expect("index fits"))
-                    .is_some_and(|(_, output)| output.result().is_ok())
+                    .network_output_at(u32::try_from(index).expect("index fits"))
+                    .is_some_and(|(_, output)| output.result.is_ok())
             })
             .collect()
     }
@@ -1537,11 +1537,15 @@ impl CertifiedTestChain {
     /// schedule and the production entrypoint admission and payload owners.
     ///
     /// # Panics
-    /// No transaction or lane work exists, or admission or assembly fails.
+    /// The input is empty, fails original admission, or cannot be assembled.
     pub fn proposal_entrypoints(
         &self,
         entrypoints: Vec<iroha_data_model::transaction::TransactionEntrypoint>,
     ) -> SignedBlock {
+        assert!(
+            !entrypoints.is_empty(),
+            "native proposals require original work"
+        );
         let view = self.state.view();
         let parent = view
             .latest_block()

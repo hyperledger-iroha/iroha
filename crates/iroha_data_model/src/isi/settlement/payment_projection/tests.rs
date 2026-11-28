@@ -8,7 +8,7 @@ use crate::{
         AtomicSettlementEscrows, AtomicSettlementMovement, AtomicSettlementMovements, SettlementId,
     },
     transaction::{
-        FeeChargeLimit, FeePaymentIntent, TransactionBuilder, TransactionResult,
+        FeeChargeLimit, FeePaymentIntent, TransactionBuilder,
         error::{TransactionLimitError, TransactionRejectionReason},
     },
 };

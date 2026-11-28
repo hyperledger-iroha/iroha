@@ -907,38 +907,3 @@ fn retained_sequence_admits_only_exact_spans_for_each_layout_and_empty_input() {
         }
     }
 }
-
-#[test]
-fn retained_sequence_binds_source_and_prepaid_span_charge_on_physical_refusal() {
-    use iroha_allocation::ChargedBufferError;
-    use norito::core::{RetainedElementSequence, RetainedSequenceError, SequenceAdmissionError};
-
-    let flags = header_flags::COMPACT_LEN;
-    let _guard = DecodeFlagsGuard::enter(flags);
-    let bytes = super::bare_bytes(&vec![1_u64, 3, 7, 9], flags);
-    let other = bytes.clone();
-    let exact = std::alloc::Layout::array::<SequenceSpan>(4).unwrap().size();
-    let pool = AllocationBudget::new(exact);
-    let mut owner = RetainedElementSequence::new(&pool);
-    let size = super::REFUSE_SIZE.with(|value| value.replace(exact));
-    let matches = super::MATCHES_BEFORE_REFUSAL.with(|value| value.replace(0));
-    let result = owner.prepare(&bytes);
-    super::REFUSE_SIZE.with(|value| value.set(size));
-    super::MATCHES_BEFORE_REFUSAL.with(|value| value.set(matches));
-    assert!(
-        matches!(result, Err(RetainedSequenceError::Admission(SequenceAdmissionError::Allocation(ChargedBufferError::Allocator {requested_bytes}))) if requested_bytes == exact)
-    );
-    assert_eq!(owner.allocation_bytes(), Some(exact));
-    assert!(owner.belongs_to(&pool));
-    assert!(matches!(
-        owner.prepare(&other),
-        Err(RetainedSequenceError::SourceMismatch)
-    ));
-    assert_eq!(pool.reserved_bytes(), exact);
-    pool.set_limit_bytes(0);
-    owner.prepare(&bytes).unwrap();
-    assert_eq!(owner.as_prepared(&bytes).unwrap().len(), 4);
-    assert_eq!(pool.reserved_bytes(), exact);
-    drop(owner);
-    assert_eq!(pool.reserved_bytes(), 0);
-}

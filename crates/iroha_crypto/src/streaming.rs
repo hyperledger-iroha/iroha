@@ -6,7 +6,7 @@
 //! the monotonic counter and suite invariants mandated by the spec.
 use crate::{
     Algorithm, KeyPair, PrivateKey, PublicKey, SessionKey, Signature,
-    kex::is_x25519_low_order_public_key, signature::ed25519::Ed25519Sha512,
+    kex::is_x25519_low_order_public_key,
 };
 use norito::{
     NoritoDeserialize, NoritoSerialize,
@@ -1644,8 +1644,9 @@ impl StreamingSession {
             return Err(HandshakeError::UnsupportedAlgorithm(algorithm));
         }
         let verifying_key =
-            Ed25519Sha512::parse_public_key(pk_bytes).map_err(|_| HandshakeError::BadSignature)?;
-        Ed25519Sha512::verify(&message, frame.signature.as_slice(), &verifying_key)
+            crate::ed25519_parse_public_key(pk_bytes).map_err(|_| HandshakeError::BadSignature)?;
+        verifying_key
+            .verify(&message, frame.signature.as_slice())
             .map_err(|_| HandshakeError::BadSignature)?;
         let session_changed = self.session_id != Some(frame.session_id);
         let suite = frame.suite;

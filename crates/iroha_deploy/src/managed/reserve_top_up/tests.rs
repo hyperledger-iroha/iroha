@@ -473,13 +473,14 @@ pub(super) fn retain_explicit_request(
     coordinator: &ManagedReserveTopUpRequest,
     directory: &PrivateDirectory,
     original: &Original,
-    utc: u64,
+    select_utc: impl FnOnce() -> u64,
     options: &BoundedTransactionOptions,
 ) -> Selected<Original> {
     journal::publish_intent(directory, original).unwrap();
     let account =
         AccountService::new(coordinator.authority.issuer_operator_config().unwrap()).unwrap();
-    journal::explicit(directory, original, utc, options, &account).unwrap();
+    // Publish the intent and open its account before issuing the real signing window.
+    journal::explicit(directory, original, select_utc(), options, &account).unwrap();
     let selected = journal::required_original(directory).unwrap();
     assert_eq!(
         account

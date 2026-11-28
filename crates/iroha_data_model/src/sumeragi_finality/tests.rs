@@ -1420,7 +1420,8 @@ fn availability_scratch_refusal_preserves_signed_source_for_retry() {
     )
     .unwrap();
     let shape = verified.shape();
-    let scratch = shape.encoded_bytes() + shape.workspace_words() * size_of::<u16>();
+    let scratch =
+        shape.verification_scratch_bytes() + shape.verification_scratch_words() * size_of::<u16>();
     let check = |budget| {
         norito::core::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, budget, 128),

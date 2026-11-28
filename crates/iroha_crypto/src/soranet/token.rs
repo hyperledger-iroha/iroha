@@ -22,7 +22,7 @@ use norito::{
     derive::{NoritoDeserialize, NoritoSerialize},
 };
 use rand_core::TryCryptoRng;
-use soranet_pq::{MlDsaError, MlDsaSuite, sign_mldsa_from_os, verify_mldsa};
+use soranet_pq::{MlDsaError, MlDsaPreparedVerifyingKey, MlDsaSuite, sign_mldsa_from_os};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -414,8 +414,7 @@ fn read_token_signature(
 /// Admission token verifier configured with an issuer key and replay store.
 #[derive(Clone, Debug)]
 pub struct AdmissionTokenVerifier {
-    suite: MlDsaSuite,
-    public_key: Vec<u8>,
+    issuer_key: Arc<MlDsaPreparedVerifyingKey>,
     issuer_fingerprint: [u8; 32],
     max_ttl: Duration,
     clock_skew: Duration,
@@ -435,13 +434,11 @@ impl AdmissionTokenVerifier {
         clock_skew: Duration,
         replay_store: Arc<Mutex<dyn TokenStore + Send>>,
     ) -> Result<Self, VerifierConfigError> {
-        suite
-            .validate_public_key(&public_key)
+        let issuer_key = MlDsaPreparedVerifyingKey::new(suite, &public_key)
             .map_err(VerifierConfigError::PublicKey)?;
         let issuer_fingerprint = compute_issuer_fingerprint(&public_key);
         Ok(Self {
-            suite,
-            public_key,
+            issuer_key: Arc::new(issuer_key),
             issuer_fingerprint,
             max_ttl,
             clock_skew,
@@ -504,22 +501,13 @@ impl AdmissionTokenVerifier {
             });
         }
         let reservation_id = self.reserve_replay(token, now)?;
-        if let Err(error) = self.preflight_crypto_material(token) {
-            self.release_replay(reservation_id);
-            return Err(error);
-        }
         let body = token.body_bytes();
-        let signature_result = verify_mldsa(
-            self.suite,
-            &self.public_key,
-            &[],
-            &body[..],
-            token.signature(),
-        )
-        .map_err(VerifyError::Signature);
-        if let Err(error) = signature_result {
+        if let Err(error) = self.issuer_key.verify(&[], &body, token.signature()) {
             self.release_replay(reservation_id);
-            return Err(error);
+            return Err(match error {
+                MlDsaError::InertKeyMaterial { .. } => VerifyError::InertSignature,
+                other => VerifyError::Signature(other),
+            });
         }
         let consumed = self.consume_replay(token, reservation_id, now);
         if consumed.is_err() {
@@ -617,12 +605,6 @@ impl AdmissionTokenVerifier {
         if let Ok(mut pending) = self.pending_replays.lock() {
             pending.remove(&token_id);
         }
-    }
-    fn preflight_crypto_material(&self, token: &AdmissionToken) -> Result<(), VerifyError> {
-        self.suite
-            .validate_public_key(&self.public_key)
-            .map_err(VerifyError::Signature)?;
-        validate_token_signature_material(self.suite, token.signature())
     }
 }
 /// Errors surfaced while constructing an admission-token verifier.
@@ -1257,19 +1239,6 @@ fn encode_body(
 }
 fn unix_time_from_secs(secs: u64) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_secs(secs))
-}
-fn validate_token_signature_material(
-    suite: MlDsaSuite,
-    signature: &[u8],
-) -> Result<(), VerifyError> {
-    let expected = suite.signature_len();
-    if signature.len() == expected && signature.iter().all(|&byte| byte == 0) {
-        return Err(VerifyError::InertSignature);
-    }
-    suite
-        .validate_signature(signature)
-        .map_err(VerifyError::Signature)?;
-    Ok(())
 }
 fn fill_random<R: TryCryptoRng>(
     rng: &mut R,
@@ -2552,9 +2521,15 @@ mod tests {
         verifier
             .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect("first use");
-        // Make crypto preflight impossible. The exact replay must still be
-        // rejected from durable state before the verifier inspects the key.
-        verifier.public_key.clear();
+        // A different parameter set would reject the signature's length if
+        // verification ran. A known replay must be rejected from durable state first.
+        verifier.issuer_key = Arc::new(
+            MlDsaPreparedVerifyingKey::new(
+                MlDsaSuite::MlDsa65,
+                &[1; crate::ML_DSA_65_PUBLIC_KEY_BYTES],
+            )
+            .unwrap(),
+        );
         let err = verifier
             .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("persisted replay must short-circuit ML-DSA preflight");

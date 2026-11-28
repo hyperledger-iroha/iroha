@@ -4,17 +4,16 @@
 //! Rows are encoded and decoded in place as little-endian byte rows of the caller's buffers.
 #[path = "compact/funded.rs"]
 mod funded;
-#[path = "compact/line.rs"]
-mod line;
+#[path = "compact/verification.rs"]
+mod verification;
 pub use funded::{
     CodecAllocationError, Encoded, Reconstructed, encode_funded, reconstruct_funded,
-    required_backing_bytes,
+    required_backing_bytes, verify_rows_funded,
 };
-pub use line::repair_line_into;
 
 use super::{
-    Backend, Rs16Error, choose_backend, gf_inv, gf_mul, gf_pow, interpolation_row, kernel, prepare,
-    systematic_weights,
+    Backend, Rs16Error, choose_backend, gf_pow, interpolation_weights, kernel,
+    missing_row_coefficients, prepare,
 };
 use std::ops::Range;
 
@@ -59,9 +58,8 @@ impl CompactShape {
             .and_then(|v| v.checked_add(terminal_row))
             .and_then(|v| v.checked_mul(n))
             .ok_or(Rs16Error)?;
-        // k*m parity coefficients and three k-word interpolation vectors. Row bytes
-        // already belong to the codeword, including when only a parity row survived.
-        let workspace = k.checked_mul(m + 3).ok_or(Rs16Error)?;
+        // Parity coefficients, selected evaluation points, and their interpolation weights.
+        let workspace = k.checked_mul(m + 2).ok_or(Rs16Error)?;
         Ok(Self {
             payload,
             k,
@@ -94,7 +92,7 @@ impl CompactShape {
     pub fn chunk_count(self) -> usize {
         self.chunks
     }
-    /// Exact caller-owned u16 coefficient/index workspace elements, independent of row size.
+    /// Exact caller-owned u16 coefficient and interpolation workspace elements, independent of row size.
     pub fn workspace_words(self) -> usize {
         self.workspace
     }
@@ -126,7 +124,7 @@ impl CompactShape {
     ///
     /// # Errors
     /// Returns [`Rs16Error`] when input or output lengths differ from this shape,
-    /// workspace is too short, or the evaluation points are invalid.
+    /// workspace is too short, or the parity coefficients are undefined.
     pub fn encode_into(
         self,
         payload: &[u8],
@@ -149,7 +147,7 @@ impl CompactShape {
             return Err(Rs16Error);
         }
         let work = Work::new(self, workspace);
-        prepare(work.weights, work.parity)?;
+        prepare(self.k, work.parity)?;
         for stripe in 0..self.stripes {
             let row_bytes = self.row_bytes(stripe);
             let (data, parity) =
@@ -170,7 +168,7 @@ impl CompactShape {
     ///
     /// # Errors
     /// Returns [`Rs16Error`] for incorrect buffer or row lengths, insufficient or
-    /// inconsistent received rows, invalid interpolation points, nonzero padding,
+    /// inconsistent received rows, undefined interpolation weights, nonzero padding,
     /// or a regenerated row rejected by `verify_original_row`.
     pub fn reconstruct_into(
         self,
@@ -206,35 +204,65 @@ impl CompactShape {
             return Err(Rs16Error);
         }
         let work = Work::new(self, workspace);
-        prepare(work.weights, work.parity)?;
+        prepare(self.k, work.parity)?;
         let n = self.k + self.m;
+        let mut weights_ready = false;
         for stripe in 0..self.stripes {
             let row_bytes = self.row_bytes(stripe);
             let rows = &received[stripe * n..(stripe + 1) * n];
-            let mut selected_parity =
-                line::select_basis(rows, row_bytes, work.nodes, work.weights, work.coefficients)?;
-            let stripe_range = self.stripe_range(stripe);
-            let (data, parity) = codeword[stripe_range.clone()].split_at_mut(self.k * row_bytes);
-            for (row, output) in data.chunks_exact_mut(row_bytes).enumerate() {
-                if let Some(present) = rows[row] {
-                    output.copy_from_slice(present);
-                } else {
-                    interpolation_row(
-                        gf_pow(row),
-                        work.nodes.iter().copied(),
-                        work.weights,
-                        work.coefficients,
-                    )?;
-                    kernel::combine(
-                        work.coefficients
-                            .iter()
-                            .copied()
-                            .zip(rows.iter().flatten().copied()),
-                        output,
-                        backend,
-                    );
+            if rows.iter().flatten().any(|row| row.len() != row_bytes) {
+                return Err(Rs16Error);
+            }
+            // Selected samples determine the unique degree < k message polynomial.
+            // Interpolate only absent data rows. Every additional sample is checked below.
+            let present_data = rows[..self.k].iter().filter(|row| row.is_some()).count();
+            if present_data < self.k {
+                let mut selected = rows.iter().enumerate().filter(|(_, row)| row.is_some());
+                // Consecutive stripes can lose the same rows. The weights depend only on
+                // the selected points, even when the terminal stripe has shorter rows.
+                let mut reuse = weights_ready;
+                for point in &mut *work.points {
+                    let (index, _) = selected.next().ok_or(Rs16Error)?;
+                    let next = gf_pow(index);
+                    reuse &= *point == next;
+                    *point = next;
+                }
+                if !reuse {
+                    interpolation_weights(work.points, work.weights)?;
+                    weights_ready = true;
                 }
             }
+            let stripe_range = self.stripe_range(stripe);
+            let (data, parity) = codeword[stripe_range.clone()].split_at_mut(self.k * row_bytes);
+            let mut missing =
+                data.chunks_exact_mut(row_bytes)
+                    .enumerate()
+                    .filter_map(|(row, output)| {
+                        if let Some(present) = rows[row] {
+                            output.copy_from_slice(present);
+                            None
+                        } else {
+                            Some((row, output))
+                        }
+                    });
+            while let Some((row, output)) = missing.next() {
+                let coefficients = missing_row_coefficients(gf_pow(row), work.points, work.weights);
+                let sources = rows.iter().flatten().copied();
+                if backend == Backend::Scalar
+                    && row_bytes >= PAIR_INTERPOLATION_MIN_BYTES
+                    && let Some((other, destination)) = missing.next()
+                {
+                    let next = missing_row_coefficients(gf_pow(other), work.points, work.weights);
+                    kernel::interpolate_scalar_pair(
+                        coefficients.zip(next).zip(sources),
+                        output,
+                        destination,
+                    );
+                } else {
+                    kernel::combine(coefficients.zip(sources), output, backend);
+                }
+            }
+            let mut selected_parity = self.k - present_data;
             for (row, (output, coefficients)) in parity
                 .chunks_exact_mut(row_bytes)
                 .zip(work.parity.chunks_exact(self.k))
@@ -274,60 +302,23 @@ impl CompactShape {
         Ok(())
     }
 }
-/// Weights for the selected nodes after replacing t erased data points with parity points.
-/// For a retained data point, remove the t old factors and insert the t new factors in
-/// its inverse denominator. Only the t selected parity points need a fresh k-factor
-/// product. Including the systematic seed, this costs O(k + k*t) field operations.
-fn selected_weights(
-    data: &[Option<&[u8]>],
-    nodes: &[u16],
-    missing: &[u16],
-    weights: &mut [u16],
-) -> Result<(), Rs16Error> {
-    systematic_weights(weights)?;
-    let present = data.len() - missing.len();
-    let parity_nodes = &nodes[present..];
-    for (slot, index) in (0..data.len()).filter(|&i| data[i].is_some()).enumerate() {
-        let x = nodes[slot];
-        let removed = missing
-            .iter()
-            .fold(1, |product, node| gf_mul(product, x ^ node));
-        let added = parity_nodes
-            .iter()
-            .fold(1, |product, node| gf_mul(product, x ^ node));
-        // slot <= index, so compaction never overwrites an unread systematic weight.
-        weights[slot] = gf_mul(
-            weights[index],
-            gf_mul(removed, gf_inv(added).ok_or(Rs16Error)?),
-        );
-    }
-    for (slot, &x) in nodes.iter().enumerate().skip(present) {
-        let denominator = nodes
-            .iter()
-            .filter(|&&node| node != x)
-            .fold(1, |product, node| gf_mul(product, x ^ node));
-        weights[slot] = gf_inv(denominator).ok_or(Rs16Error)?;
-    }
-    Ok(())
-}
+/// Amortize table setup for two scalar outputs over at least 2048 little-endian symbols.
+const PAIR_INTERPOLATION_MIN_BYTES: usize = 4096;
 
-/// The three k-word slices hold field points, inverse denominators and one output row of coefficients.
+/// Coefficient scratch carved from the front of the caller's workspace.
 struct Work<'a> {
-    nodes: &'a mut [u16],
-    weights: &'a mut [u16],
-    coefficients: &'a mut [u16],
     parity: &'a mut [u16],
+    points: &'a mut [u16],
+    weights: &'a mut [u16],
 }
 impl<'a> Work<'a> {
     fn new(shape: CompactShape, workspace: &'a mut [u16]) -> Self {
-        let (nodes, rest) = workspace.split_at_mut(shape.k);
-        let (weights, rest) = rest.split_at_mut(shape.k);
-        let (coefficients, rest) = rest.split_at_mut(shape.k);
+        let (parity, rest) = workspace.split_at_mut(shape.k * shape.m);
+        let (points, rest) = rest.split_at_mut(shape.k);
         Self {
-            nodes,
-            weights,
-            coefficients,
-            parity: &mut rest[..shape.k * shape.m],
+            parity,
+            points,
+            weights: &mut rest[..shape.k],
         }
     }
 }
@@ -415,11 +406,11 @@ mod tests {
             ^ (row as u64).rotate_left(32);
         reference::bytes(seed, len)
     }
-    /// In-place coding requires only coefficient/index scratch, even for full and
+    /// In-place coding requires only coefficient and interpolation scratch, even for full and
     /// multiple maximum-size stripes. Row bytes already belong to the codeword.
     #[test]
     fn workspace_excludes_retired_row_staging() {
-        for (k, m, words) in [(1, 1, 4), (4, 2, 20), (16, 16, 304), (4096, 2, 20480)] {
+        for (k, m, words) in [(1, 1, 3), (4, 2, 16), (16, 16, 288)] {
             for row in [2, 64, ROW] {
                 for len in [1, k * row - 1, k * row, k * row + 1, 16 * MIB] {
                     let shape = CompactShape::new(len, k, m, row).unwrap();
@@ -432,36 +423,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn sparse_and_all_parity_selections_have_direct_lagrange_denominators() {
-        for k in 1..=7 {
-            for mask in 1..(1_usize << k) {
-                let available: Vec<_> = (0..k)
-                    .map(|i| (mask & (1 << i) == 0).then_some(&[][..]))
-                    .collect();
-                let known = (0..k).filter(|&i| available[i].is_some());
-                let erased: Vec<_> = (0..k)
-                    .filter(|&i| available[i].is_none())
-                    .map(gf_pow)
-                    .collect();
-                let nodes: Vec<_> = known
-                    .chain((0..erased.len()).map(|i| k + 2 * i + 1))
-                    .map(gf_pow)
-                    .collect();
-                let mut weights = vec![0x55a3; k];
-                selected_weights(&available, &nodes, &erased, &mut weights).unwrap();
-                for (&node, weight) in nodes.iter().zip(weights) {
-                    let denominator = nodes
-                        .iter()
-                        .copied()
-                        .filter(|&other| other != node)
-                        .fold(1, |product, other| reference::mul(product, node ^ other));
-                    assert_eq!(reference::mul(weight, denominator), 1, "k={k}, mask={mask}");
-                }
-            }
-        }
-    }
-
     /// Every backend writes exactly the reference codeword, whose digest is pinned, over
     /// dirty output and scratch buffers.
     #[test]
@@ -799,6 +760,82 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn scalar_interpolates_nonadjacent_rows_across_the_packed_table_threshold() {
+        // Five known samples exercise an odd source tail. Three missing data rows
+        // exercise two packed outputs followed by an ordinary single output.
+        for row_bytes in [
+            PAIR_INTERPOLATION_MIN_BYTES - 2,
+            PAIR_INTERPOLATION_MIN_BYTES,
+        ] {
+            let payload = reference::bytes(0xDA53, 5 * row_bytes + 41);
+            let shape = CompactShape::new(payload.len(), 5, 3, row_bytes).unwrap();
+            let word = reference::compact_encode(&payload, 5, 3, row_bytes);
+            let row = |i| &word[shape.chunk_range(i).unwrap()];
+            let received = (0..shape.chunk_count())
+                .map(|i| (!matches!(i % 8, 0 | 2 | 4)).then(|| row(i)))
+                .collect::<Vec<_>>();
+            let mut output = vec![0xA5; shape.encoded_bytes()];
+            let mut recovered = vec![0x5A; payload.len()];
+            let mut work = vec![0xA5A5; shape.workspace_words()];
+            shape
+                .reconstruct_with_backend(
+                    &received,
+                    &mut recovered,
+                    &mut output,
+                    &mut work,
+                    |i, bytes| bytes == row(i),
+                    Backend::Scalar,
+                )
+                .unwrap();
+            assert!(output == word && recovered == payload);
+            assert!(
+                shape
+                    .reconstruct_with_backend(
+                        &received,
+                        &mut recovered,
+                        &mut output,
+                        &mut work,
+                        |i, bytes| i != 2 && bytes == row(i),
+                        Backend::Scalar
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_recovers_two_missing_data_rows_from_a_full_mib_stripe() {
+        let row_bytes = 256 * 1024;
+        let payload = reference::bytes(0xDA16, 4 * row_bytes);
+        let shape = CompactShape::new(payload.len(), 4, 2, row_bytes).unwrap();
+        let codeword = reference::compact_encode(&payload, 4, 2, row_bytes);
+        let row = |index| &codeword[shape.chunk_range(index).unwrap()];
+        let received = [
+            None,
+            None,
+            Some(row(2)),
+            Some(row(3)),
+            Some(row(4)),
+            Some(row(5)),
+        ];
+        let mut recovered = vec![0xA5; payload.len()];
+        let mut regenerated = vec![0x5A; shape.encoded_bytes()];
+        let mut work = vec![0xA5A5; shape.workspace_words()];
+        shape
+            .reconstruct_with_backend(
+                &received,
+                &mut recovered,
+                &mut regenerated,
+                &mut work,
+                |index, output| output == row(index),
+                Backend::Scalar,
+            )
+            .unwrap();
+        assert!(recovered == payload);
+        assert!(regenerated == codeword);
+    }
+
     #[test]
     fn scalar_and_host_accelerated_boundaries_match_with_erasure_recovery() {
         let accelerated = choose_backend();

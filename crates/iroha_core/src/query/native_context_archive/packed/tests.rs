@@ -144,6 +144,33 @@ fn no_stages(root: &Path) -> bool {
 }
 
 #[test]
+fn stored_geometry_matches_the_emitted_piece_count_and_file_length() {
+    let canonical = vec![0x71; 3 * ANCHOR_PIECE_LEN];
+    let len = canonical.len();
+    for lanes in [None, Some((0, 32)), Some((7, 32)), Some((32, len))] {
+        for anchors in [None, Some((32, 1024)), Some((33, 8193)), Some((32, len))] {
+            if lanes
+                .zip(anchors)
+                .is_some_and(|((_, end), (start, _))| end > start)
+            {
+                continue;
+            }
+            let layout = Layout { lanes, anchors };
+            let (count, length) = layout.stored_geometry(len);
+            let mut emitted = Vec::new();
+            Stored::new(&canonical, layout)
+                .chunks(|chunk| {
+                    emitted.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, layout.pieces(len).count());
+            assert_eq!(length, emitted.len());
+        }
+    }
+}
+
+#[test]
 fn layout_shares_the_lane_records_and_complete_anchor_pieces() {
     let dir = tempfile::tempdir().unwrap();
     let writer = archive(dir.path(), AllocationBudget::new(1 << 20));
@@ -270,6 +297,137 @@ fn consecutive_records_reuse_unchanged_pieces() {
             .unwrap();
         assert_eq!(bytes.as_slice(), original.canonical_bytes());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn growing_anchor_tails_share_a_file_only_when_the_record_saves_a_block() {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Count the records and all distinct content-addressed files, including their allocation slack.
+    fn file_totals(path: &Path) -> (u64, u64) {
+        fs::read_dir(path)
+            .unwrap()
+            .fold((0, 0), |(bytes, allocated), entry| {
+                let metadata = entry.unwrap().metadata().unwrap();
+                (bytes + metadata.len(), allocated + metadata.blocks() * 512)
+            })
+    }
+
+    let baseline = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let writer = archive(dir.path(), AllocationBudget::new(1 << 20));
+    let lanes = SumeragiLaneState::default();
+    let writes = vec![ExecKv {
+        key: b"ordinary-write".to_vec(),
+        value: vec![0x51; 2048],
+    }];
+    let mut tail_files = BTreeSet::new();
+    let mut saved_blocks = 0;
+    let mut kept_inline = 0;
+    for count in 1..=128 {
+        let height = count as u64;
+        let delta = delta(count);
+        let original = writer
+            .encode_projection(&Projection {
+                carrier_height: height,
+                carrier_hash: carrier(height),
+                lanes: LaneStateRef(&lanes),
+                ordinary_writes: OrdinaryWritesRef(&writes),
+                casting_bindings: CastingBindingsRef(&EMPTY_CASTING),
+                sccp_delta: &delta,
+            })
+            .unwrap();
+        let bytes = original.canonical_bytes();
+        let (fields, _) = projection_fields(bytes, height, carrier(height).as_ref()).unwrap();
+        let layout = Layout::of(bytes, height, carrier(height).as_ref());
+        let anchors = anchor_pieces(bytes, fields[5]);
+        let full = Layout {
+            lanes: None,
+            anchors: anchors.and_then(|(start, end)| {
+                let length = (end - start) / ANCHOR_PIECE_LEN * ANCHOR_PIECE_LEN;
+                (length > 0).then_some((start, start + length))
+            }),
+        };
+        let mut file = File::create(baseline.path().join(height.to_string())).unwrap();
+        let baseline_len = if full.is_inline() {
+            file.write_all(bytes).unwrap();
+            bytes.len()
+        } else {
+            for piece in shared_pieces(bytes, full) {
+                let name = RecordName::shared(&Hash::new(piece).into(), false);
+                let path = baseline.path().join(name.as_str());
+                if !path.exists() {
+                    fs::write(path, piece).unwrap();
+                }
+            }
+            let stored = Stored::new(bytes, full);
+            stored.write_to(&mut file).unwrap();
+            stored.len()
+        };
+        writer.publish(&original).unwrap();
+        assert_eq!(
+            writer
+                .read_exact(height, carrier(height))
+                .unwrap()
+                .as_slice(),
+            bytes
+        );
+        if layout == full {
+            if anchors != full.anchors {
+                let candidate = Stored::new(
+                    bytes,
+                    Layout {
+                        lanes: None,
+                        anchors,
+                    },
+                );
+                assert!(candidate.len().div_ceil(4096) >= baseline_len.div_ceil(4096));
+                kept_inline += 1;
+            }
+        } else {
+            let stored = Stored::new(bytes, layout);
+            assert!(stored.len().div_ceil(4096) < baseline_len.div_ceil(4096));
+            saved_blocks += baseline_len.div_ceil(4096) - stored.len().div_ceil(4096);
+            let tail = shared_pieces(bytes, layout).last().unwrap();
+            assert!((1..ANCHOR_PIECE_LEN).contains(&tail.len()));
+            tail_files.insert(Hash::new(tail));
+        }
+    }
+    let before = file_totals(baseline.path());
+    let after = file_totals(&dir.path().join("native-contexts"));
+    eprintln!("128 native contexts (file bytes, allocated bytes): {before:?} -> {after:?}");
+    assert!(after.0 < before.0);
+    assert!(kept_inline > 0);
+    // Each short piece occupies one block. Include every distinct piece file in the comparison.
+    assert!(!tail_files.is_empty() && saved_blocks > tail_files.len());
+}
+
+#[test]
+fn republishing_repairs_a_complete_piece_when_the_current_layout_also_shares_a_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = archive(dir.path(), AllocationBudget::new(1 << 20));
+    let original = record(&writer, 2, &SumeragiLaneState::default(), &delta(122));
+    let bytes = original.canonical_bytes();
+    let current = Layout::of(bytes, 2, carrier(2).as_ref());
+    let (start, end) = current.anchors.unwrap();
+    assert!(end - start > ANCHOR_PIECE_LEN && end - start < 2 * ANCHOR_PIECE_LEN);
+    let complete = Layout {
+        lanes: None,
+        anchors: Some((start, start + ANCHOR_PIECE_LEN)),
+    };
+    let path = record_path(dir.path(), 2, false);
+    Stored::new(bytes, complete)
+        .write_to(&mut File::create(&path).unwrap())
+        .unwrap();
+    let published = fs::read(&path).unwrap();
+    // The published record names a single, currently missing piece. Replay has the original.
+    assert!(writer.read_exact(2, carrier(2)).is_err());
+    writer.publish(&original).unwrap();
+    writer.publish(&original).unwrap();
+    assert_eq!(writer.read_exact(2, carrier(2)).unwrap().as_slice(), bytes);
+    assert_eq!(fs::read(&path).unwrap(), published);
 }
 
 #[test]

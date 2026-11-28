@@ -1,7 +1,8 @@
 //! Tests for adaptive enum-shaped rows AoS/columnar Norito encoding.
 use norito::columnar::{
     ADAPTIVE_ENUM_TAG_AOS, ADAPTIVE_ENUM_TAG_NCB, EnumBorrow, RowEnumOwned,
-    decode_rows_u64_enum_bool_adaptive, encode_rows_u64_enum_bool_adaptive, should_use_columnar,
+    decode_rows_u64_enum_bool_adaptive, encode_ncb_u64_enum_bool,
+    encode_rows_u64_enum_bool_adaptive, should_use_columnar,
 };
 #[test]
 fn adaptive_enum_small_roundtrip() {
@@ -67,4 +68,95 @@ fn adaptive_enum_large_prefers_columnar() {
     assert_eq!(bytes[0], expected_tag);
     let decoded = decode_rows_u64_enum_bool_adaptive(&bytes).expect("decode");
     assert_eq!(decoded, rows_owned);
+}
+
+#[test]
+fn adaptive_enum_dictionary_accounts_for_padded_name_and_code_columns() {
+    use std::cmp::Ordering;
+
+    // With one distinct one-byte name, the dictionary overhead past the common
+    // offsets/code words is 12 bytes. Plain names occupy a multiple of four.
+    for (names, dict_vs_plain) in [
+        (8, Ordering::Greater),
+        (11, Ordering::Equal),
+        (13, Ordering::Less),
+    ] {
+        let rows: Vec<_> = (0..128u32)
+            .map(|i| {
+                let payload = if i % 2 == 0 && i / 2 < names {
+                    EnumBorrow::Name("x")
+                } else {
+                    EnumBorrow::Code(i)
+                };
+                (u64::from(i), payload, i % 3 == 0)
+            })
+            .collect();
+        let plain = encode_ncb_u64_enum_bool(&rows, true, false, true);
+        let dict = encode_ncb_u64_enum_bool(&rows, true, true, true);
+        assert_eq!(dict.len().cmp(&plain.len()), dict_vs_plain);
+        let adaptive = encode_rows_u64_enum_bool_adaptive(&rows);
+        let expected = if dict.len() < plain.len() {
+            dict
+        } else {
+            plain
+        };
+        assert_eq!(adaptive[0], ADAPTIVE_ENUM_TAG_NCB);
+        assert_eq!(&adaptive[1..], expected.as_slice());
+    }
+}
+
+#[test]
+fn adaptive_enum_short_repeated_names_preserve_raw_ids_and_codes() {
+    let names = ["待機", "paid", "open", "é"];
+    let rows: Vec<_> = (0..256usize)
+        .map(|i| {
+            let id = if i % 2 == 0 { 0 } else { u64::MAX };
+            let payload = if i % 2 == 0 {
+                EnumBorrow::Name(names[(i / 2) % names.len()])
+            } else {
+                EnumBorrow::Code(if i % 4 == 1 { 0 } else { u32::MAX })
+            };
+            (id, payload, i % 3 == 0)
+        })
+        .collect();
+    let dict = encode_ncb_u64_enum_bool(&rows, false, true, false);
+    let plain = encode_ncb_u64_enum_bool(&rows, false, false, false);
+    assert!(dict.len() < plain.len());
+    let adaptive = encode_rows_u64_enum_bool_adaptive(&rows);
+    assert_eq!(adaptive[0], ADAPTIVE_ENUM_TAG_NCB);
+    assert_eq!(&adaptive[1..], dict.as_slice());
+    assert_enum_roundtrip(&rows, &adaptive);
+}
+
+#[test]
+fn forced_enum_dictionary_handles_zero_or_many_distinct_names() {
+    let unique: Vec<_> = (0..1025).map(|i| format!("name-{i}")).collect();
+    let names: Vec<_> = unique
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (i as u64, EnumBorrow::Name(name.as_str()), i % 2 == 0))
+        .collect();
+    let codes = [(0, EnumBorrow::Code(42), true)];
+    for rows in [codes.as_slice(), names.as_slice()] {
+        let dict = encode_ncb_u64_enum_bool(rows, false, true, false);
+        assert_eq!(dict[4], 0xe1, "forced dictionary descriptor");
+        let mut adaptive = vec![ADAPTIVE_ENUM_TAG_NCB];
+        adaptive.extend_from_slice(&dict);
+        assert_enum_roundtrip(rows, &adaptive);
+    }
+}
+
+fn assert_enum_roundtrip(rows: &[(u64, EnumBorrow<'_>, bool)], bytes: &[u8]) {
+    let decoded = decode_rows_u64_enum_bool_adaptive(bytes).expect("decode enum rows");
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(id, payload, flag)| {
+            let value = match payload {
+                EnumBorrow::Name(name) => RowEnumOwned::Name((*name).to_owned()),
+                EnumBorrow::Code(code) => RowEnumOwned::Code(*code),
+            };
+            (*id, value, *flag)
+        })
+        .collect();
+    assert_eq!(decoded, expected);
 }

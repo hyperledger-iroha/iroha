@@ -1322,18 +1322,6 @@ impl Drop for DecodeDepthGuard {
         DECODE_NESTING_DEPTH.with(|slot| slot.set(self.previous_depth));
     }
 }
-/// Run one schema-directed nested value decode under the original depth budgets.
-///
-/// Dynamic codecs use this scope for containers whose shape comes from an authenticated
-/// schema instead of a Rust type. It neither resets counters nor supplies allocation or
-/// schema authority. Ordinary typed field decoders already enter their own depth scope.
-///
-/// # Errors
-/// Returns the original enclosing depth refusal or the decoder's unchanged error.
-pub fn with_decode_depth_scope<T>(decode: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-    let _depth = DecodeDepthGuard::enter()?;
-    decode()
-}
 /// Guard one nested encode or encoded-length operation.
 ///
 /// Derive-generated implementations enter this guard before evaluating fields. This makes
@@ -6940,12 +6928,13 @@ impl ByteSink {
         buf.resize(headroom, 0); // reserve header space
         Self { buf, headroom }
     }
-    /// Reuse an existing buffer while reserving headroom and payload capacity.
-    fn with_headroom_from(mut buf: Vec<u8>, payload_capacity: usize, headroom: usize) -> Self {
-        buf.clear();
-        let min_capacity = headroom + payload_capacity.max(1024);
-        if buf.capacity() < min_capacity {
-            buf.reserve(min_capacity - buf.capacity());
+    /// Reuse an existing buffer and keep the bytes before the new frame.
+    fn with_headroom_from(mut buf: Vec<u8>, frame_start: usize, headroom: usize) -> Self {
+        buf.truncate(frame_start);
+        if frame_start == 0 && buf.capacity() == 0 {
+            // New standalone frames start with room for small writes. A caller
+            // that already reserved an output buffer supplies its own size hint.
+            buf.reserve(headroom + 1024);
         }
         buf.resize(headroom, 0);
         Self { buf, headroom }
@@ -7222,7 +7211,7 @@ pub fn to_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
 /// The output buffer will be overwritten with a Norito-framed payload containing
 /// the header, alignment padding, and archived bytes.
 pub fn to_bytes_in<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
-    to_bytes_in_with_prefix(value, out, &[])
+    encode_frame_at(value, out, 0, &[])
 }
 
 pub(crate) fn to_bytes_in_with_prefix<T: NoritoSerialize>(
@@ -7230,41 +7219,58 @@ pub(crate) fn to_bytes_in_with_prefix<T: NoritoSerialize>(
     out: &mut Vec<u8>,
     prefix: &[u8],
 ) -> Result<(), Error> {
+    encode_frame_at(value, out, 0, prefix)
+}
+/// Append one standalone Norito frame after the existing bytes in `out`.
+///
+/// Frame padding, payload length, and checksum are relative to the appended
+/// frame. On a serialization error the preceding bytes are preserved.
+pub fn append_frame<T: NoritoSerialize>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
+    encode_frame_at(value, out, out.len(), &[])
+}
+fn encode_frame_at<T: NoritoSerialize>(
+    value: &T,
+    out: &mut Vec<u8>,
+    frame_start: usize,
+    prefix: &[u8],
+) -> Result<(), Error> {
     let encode_guard = EncodeContextGuard::enter();
-    let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
-    validate_layout_code(base_flags)?;
-    let flags = base_flags;
-    let padding = payload_padding_for::<T>(flags);
-    let headroom = prefix
-        .len()
-        .checked_add(Header::SIZE + padding)
+    let flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
+    validate_layout_code(flags)?;
+    let header_start = frame_start
+        .checked_add(prefix.len())
         .ok_or(Error::LengthMismatch)?;
-    let mut sink = ByteSink::with_headroom_from(std::mem::take(out), 0, headroom);
-    {
+    let headroom = header_start
+        .checked_add(Header::SIZE + payload_padding_for::<T>(flags))
+        .ok_or(Error::LengthMismatch)?;
+    let mut sink = ByteSink::with_headroom_from(std::mem::take(out), frame_start, headroom);
+    let serialization = {
         let _guard = DecodeFlagsGuard::enter(flags);
-        let mut encoder = Encoder::for_byte_sink(&mut sink);
-        value.serialize(&mut encoder)?;
-    }
-    let payload_len = sink.payload().len() as u64;
-    // One accelerated pass over the finished payload replaces per-write digest updates.
-    let checksum = sink.checksum();
-    let compact_len_used = compact_len_used();
-    drop(encode_guard);
-    let header = Header::for_layout_code(
-        crate::schema::identity::frame_hash::<T>(),
-        payload_len,
-        checksum,
-        flags,
-        compact_len_used,
-    );
-    {
-        let (prefix_out, frame) = sink.buf.split_at_mut(prefix.len());
-        prefix_out.copy_from_slice(prefix);
-        let mut header_slice = &mut frame[..Header::SIZE];
-        header.write(&mut header_slice)?;
+        value.serialize(&mut Encoder::for_byte_sink(&mut sink))
+    };
+    let result = serialization.and_then(|()| {
+        let payload_len = sink.payload().len() as u64;
+        let checksum = sink.checksum();
+        let compact_len_used = compact_len_used();
+        drop(encode_guard);
+        let header = Header::for_layout_code(
+            crate::schema::identity::frame_hash::<T>(),
+            payload_len,
+            checksum,
+            flags,
+            compact_len_used,
+        );
+        sink.buf[frame_start..header_start].copy_from_slice(prefix);
+        header.write(&mut sink.buf[header_start..header_start + Header::SIZE])
+    });
+    if result.is_err() {
+        if frame_start == 0 {
+            return result;
+        }
+        sink.buf.truncate(frame_start);
     }
     *out = sink.into_inner();
-    Ok(())
+    result
 }
 /// Serialize an object with a Norito header directly into a seekable writer.
 ///
@@ -7774,7 +7780,7 @@ pub fn compression_metrics_delta_json(
     Value::Object(out)
 }
 /// Serialize an object and adaptively choose compression based on payload size
-/// and hardware availability.
+/// and hardware availability, keeping zstd only when it makes the complete frame smaller.
 ///
 /// Emit zstd only if its body is smaller than the plain payload plus frame padding.
 /// The header identifies the selected compression and payload layout.

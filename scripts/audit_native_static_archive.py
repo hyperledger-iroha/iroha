@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Audit an unchanged Apple static archive and its RustCrypto Cargo provenance.
 
-The RustCrypto ML-DSA/ML-KEM implementation has no PQClean C archives to rewrite.
-Reject retired providers and duplicate objects instead of repairing the archive.
+SoraNet's Rust ML-DSA implementation and RustCrypto ML-KEM build directly into
+the archive. The audit rejects retired providers and duplicate objects.
 The owning packager still authenticates compiler inputs, indexes the archive,
 links every object, and exercises the public cryptographic ABI.
 """
@@ -105,7 +105,7 @@ def read_regular(path: Path) -> bytes:
 
 
 def cargo_references(build_dir: Path, target: str, messages_path: Path, lock_path: Path):
-    """Bind both pure-Rust providers to artifacts from this completed target build."""
+    """Bind both locked RustCrypto packages to artifacts from this completed target build."""
     if not re.fullmatch(r"(?:aarch64|x86_64)-apple-(?:darwin|ios(?:-sim)?)", target):
         raise ValueError("archive audit requires a supported Apple target")
     if not build_dir.is_absolute() or build_dir.resolve(strict=True) != build_dir or not build_dir.is_dir():

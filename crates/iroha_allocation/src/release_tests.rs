@@ -53,31 +53,6 @@ fn release_before_registration_is_retained_and_other_sources_do_not_wake() {
 }
 
 #[test]
-fn unobserved_release_retains_poison_and_the_distinct_native_capacity_cut() {
-    let budget = AllocationBudget::new(2 * ReleaseRegistration::allocation_layout().size());
-    let [mut callback, mut native] = registrations(&budget);
-    native.bind_thread(std::thread::current());
-    let cx = &mut Context::from_waker(Waker::noop());
-    for (source, capacity) in [
-        (ReleaseNotification::default(), false),
-        (ReleaseNotification::for_capacity(), true),
-    ] {
-        let before = source.observe();
-        let poisoned = AtomicBool::new(true);
-        drop(source.observed_guard((), &poisoned));
-        drop(source.guard(()));
-        assert!(before.is_poisoned());
-        assert!(source.observe().is_poisoned());
-        assert!(callback.poll_wait(&before, cx).is_ready());
-        if capacity {
-            assert!(native.poll_wait(&before, cx).is_pending());
-            source.capacity_returned();
-        }
-        assert!(native.poll_wait(&before, cx).is_ready());
-    }
-}
-
-#[test]
 fn first_registered_wake_reenters_unlocked_source_after_original_node_is_detached() {
     struct FirstWake {
         source: Arc<ReleaseNotification>,

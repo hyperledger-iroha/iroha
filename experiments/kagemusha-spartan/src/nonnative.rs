@@ -179,7 +179,7 @@ impl Port {
                     cell: first + k,
                     map: map.clone(),
                 },
-                coef: coef.clone().into(),
+                coef: coef.clone(),
             });
         }
         if self.consts[k]
@@ -188,7 +188,7 @@ impl Port {
         {
             out.push(Term {
                 src: USrc::One,
-                coef: self.consts[k].clone().into(),
+                coef: self.consts[k].clone(),
             });
         }
         compact(out)
@@ -1021,11 +1021,7 @@ pub const WALLET_ROWS: usize = 512;
 /// The wallet table's values, cell-major (`WALLET_CELLS` vectors of
 /// `WALLET_ROWS`): the wallet key's two comb tables (m = 16).
 pub fn wallet_table_values(q: &Point) -> Vec<Vec<Fp>> {
-    comb_table_values(&crate::operation::comb_tables(q, 16))
-}
-
-/// `wallet_table_values` of already derived m = 16 comb tables.
-fn comb_table_values(qt: &[Vec<Point>]) -> Vec<Vec<Fp>> {
+    let qt = crate::operation::comb_tables(q, 16);
     let mut vals = vec![vec![Fp::from(0u64); WALLET_ROWS]; WALLET_CELLS];
     for (t, entries) in qt.iter().enumerate() {
         for (idx, pt) in entries.iter().enumerate() {
@@ -1125,7 +1121,7 @@ pub fn comb_with_key_table(
         &moduli[..1],
     );
     let slots = 1usize << pi;
-    let gt = crate::operation::g_comb_tables(m);
+    let gt = crate::operation::comb_tables(&p256::generator(), m);
     let qt = crate::operation::comb_tables(&inputs[0].0, m);
     for (q, _, _, _) in inputs {
         assert_eq!(q, &inputs[0].0, "one public key per comb family");
@@ -1150,7 +1146,19 @@ pub fn comb_with_key_table(
     let lim = |x: &BigUint| -> [BigInt; 3] { limbs(x).map(BigInt::from) };
     let all_ones = limbs(&(pow2(256) - 1u32));
     for (sig, (q, z, r, s)) in inputs.iter().enumerate() {
-        let (u1, u2, expected_point) = p256::verified_point(q, z, r, s).expect("a valid signature");
+        assert!(
+            p256::verify(
+                q,
+                z,
+                &p256::Signature {
+                    r: r.clone(),
+                    s: s.clone()
+                }
+            ),
+            "a valid signature"
+        );
+        let w = p256::inv(s, &nn);
+        let (u1, u2) = (z * &w % &nn, r * &w % &nn);
         // Digits: bit t = 16 K + i of u at (scalar, step = 15 - i), cell K,
         // and the Horner limbs acc(step) = 2 acc(step - 1) + sum_K b 2^(..).
         let mut uacc: Vec<[BigUint; 3]> = Vec::new();
@@ -1274,7 +1282,8 @@ pub fn comb_with_key_table(
         let lam = slope(&accp, &cpt);
         let pt =
             p256::add_any(Some(accp.clone()), Some(cpt.clone())).expect("P is not the identity");
-        assert_eq!(pt, expected_point, "comb computes u1 G + u2 Q");
+        let expect = p256::add_any(p256::mul(&p256::generator(), &u1), p256::mul(q, &u2)).unwrap();
+        assert_eq!(pt, expect, "comb computes u1 G + u2 Q");
         assert_eq!(&pt.x % &nn, *r, "x(P) = r (mod n)");
         let t2 = &accp.x * ((&accp.x + &cpt.x) % &p) % &p;
         let extra: [BigUint; 10] = [
@@ -1500,7 +1509,7 @@ pub fn comb_with_key_table(
                     cell: k,
                     map,
                 },
-                coef: vec![Fp::from(1u64 << (k % 8)); ns].into(),
+                coef: vec![Fp::from(1u64 << (k % 8)); ns],
             });
         }
         let mut t = vec![plus(
@@ -1531,7 +1540,7 @@ pub fn comb_with_key_table(
                         cell: 16 + l,
                         map: prev.clone(),
                     },
-                    coef: vec![-Fp::from(2u64); nd].into(),
+                    coef: vec![-Fp::from(2u64); nd],
                 }],
             );
             for k in (0..16).filter(|k| acc_limb(*k) == l) {
@@ -1560,7 +1569,7 @@ pub fn comb_with_key_table(
                     cell: k,
                     map,
                 },
-                coef: vec![one; na].into(),
+                coef: vec![one; na],
             }]
         };
         let (nl, pl) = (limbs(&(&nn - 1u32)), limbs(&(&p - 1u32)));
@@ -1576,8 +1585,7 @@ pub fn comb_with_key_table(
                         Fp::from(0u64),
                         Fp::from(0u64),
                         fp_u(&nlimbs[k]),
-                    ]
-                    .into(),
+                    ],
                 }],
             );
             let c = plus(
@@ -1610,7 +1618,18 @@ pub fn comb_with_key_table(
         rows
     };
     // G's table: rows 256 t + index for G's two tables.
-    let table_vals = comb_table_values(&gt);
+    let mut table_vals = vec![vec![Fp::from(0u64); WALLET_ROWS]; WALLET_CELLS];
+    for (t, entries) in tables[2..].iter().enumerate() {
+        for (idx, pt) in entries.iter().enumerate() {
+            let row = t * 256 + idx;
+            table_vals[0][row] = Fp::from(row as u64);
+            let (xl, yl) = (limbs(&pt.x), limbs(&pt.y));
+            for k in 0..3 {
+                table_vals[1 + k][row] = fp_u(&xl[k]);
+                table_vals[4 + k][row] = fp_u(&yl[k]);
+            }
+        }
+    }
     let arrays = vec![
         Array {
             name: "comb value",
@@ -1724,7 +1743,7 @@ pub fn comb_with_key_table(
             lookups: Vec::new(),
             widths: vec![9, 88, 88, 80, 88, 88, 80],
             rows: Vec::new(),
-            values: comb_table_values(&qt),
+            values: wallet_table_values(&inputs[0].0),
         },
     ];
     Comb {
@@ -2158,7 +2177,7 @@ pub fn binding_chain_linked(
             plus(
                 &vec![Term {
                     src: USrc::Own(k),
-                    coef: at0.clone().into(),
+                    coef: at0.clone(),
                 }],
                 &link(
                     mu_a,

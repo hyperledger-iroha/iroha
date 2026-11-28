@@ -64,6 +64,13 @@ fn bench_enum_encode(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("AoS_Norito", n), &n, |b, _| {
             b.iter(|| std::hint::black_box(aos.encode()))
         });
+        group.bench_with_input(
+            BenchmarkId::new("adaptive_enum", n),
+            &borrowed,
+            |b, rows| {
+                b.iter(|| ncb::encode_rows_u64_enum_bool_adaptive(std::hint::black_box(rows)))
+            },
+        );
         group.bench_with_input(BenchmarkId::new("NCB_enum_offsets", n), &n, |b, _| {
             b.iter(|| {
                 std::hint::black_box(ncb::encode_ncb_u64_enum_bool(

@@ -61,6 +61,10 @@ harness = false
 name = "base32"
 harness = false
 
+[[bench]]
+name = "quantity_alignment"
+harness = false
+
 [[test]]
 name = "addr_parsing"
 path = "tests/addr_parsing.rs"

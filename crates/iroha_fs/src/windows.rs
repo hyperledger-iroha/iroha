@@ -458,7 +458,8 @@ pub(super) fn snapshot_file(file: &File, private: bool) -> io::Result<FileSnapsh
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkPolicy {
     Single,
-    Counted,
+    BuildInput,
+    InternalRemoval,
 }
 
 fn snapshot(file: &File, private: bool, directory: bool) -> io::Result<Snapshot> {
@@ -504,6 +505,23 @@ fn named_file_matches(
     links: LinkPolicy,
 ) -> bool {
     named.id == expected && (links == LinkPolicy::Single || named == after)
+}
+
+fn validate_file_disposition(file: &File, before: Snapshot) -> io::Result<()> {
+    // NTFS removes one link when disposition is set on the retained original.
+    let basic: FILE_BASIC_INFO = info(file, FileBasicInfo)?;
+    let standard: FILE_STANDARD_INFO = info(file, FileStandardInfo)?;
+    if !standard.DeletePending
+        || standard.Directory
+        || standard.NumberOfLinks != before.links.checked_sub(1).ok_or_else(changed)?
+        || identity(file)? != before.id
+        || u64::try_from(standard.EndOfFile).ok() != Some(before.length)
+        || basic.LastWriteTime != before.modified
+        || basic.FileAttributes != before.attributes
+    {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 fn open_file(
@@ -1663,7 +1681,7 @@ impl Directory {
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::Counted)
+        self.remove_file_native(name, false, None, LinkPolicy::BuildInput)
     }
 
     fn remove_file_native(
@@ -1694,7 +1712,7 @@ impl Directory {
             Err(error) => return Err(error),
         };
         let before = snapshot(&file)?;
-        let build_security = if links == LinkPolicy::Counted {
+        let build_security = if links == LinkPolicy::BuildInput {
             Some(directory_move::SecuritySnapshot::of(&file)?)
         } else {
             None
@@ -1703,7 +1721,7 @@ impl Directory {
             return Err(changed());
         }
         #[cfg(test)]
-        if links == LinkPolicy::Counted {
+        if links == LinkPolicy::BuildInput {
             crate::build_output::before_named_removal(name);
         }
         self.revalidate()?;
@@ -1739,19 +1757,8 @@ impl Directory {
             ))?;
         }
         if let Some(security) = &build_security {
-            // NTFS decrements the admitted link count when disposition is set,
-            // while the exact original handle remains retained and delete-pending.
-            let basic: FILE_BASIC_INFO = info(&file, FileBasicInfo)?;
-            let standard: FILE_STANDARD_INFO = info(&file, FileStandardInfo)?;
-            if !standard.DeletePending
-                || standard.Directory
-                || standard.NumberOfLinks != before.0.links.checked_sub(1).ok_or_else(changed)?
-                || identity(&file)? != before.0.id
-                || u64::try_from(standard.EndOfFile).ok() != Some(before.0.length)
-                || basic.LastWriteTime != before.0.modified
-                || basic.FileAttributes != before.0.attributes
-                || *security != directory_move::SecuritySnapshot::of(&file)?
-            {
+            validate_file_disposition(&file, before.0)?;
+            if *security != directory_move::SecuritySnapshot::of(&file)? {
                 return Err(changed());
             }
         }
@@ -1832,6 +1839,27 @@ impl Directory {
     }
 
     pub(super) fn clear_contents_preserving(&self, preserved: &[&OsStr]) -> io::Result<()> {
+        self.clear_contents_pass(preserved, None)?;
+        self.sync()
+    }
+
+    pub(super) fn clear_contents_with_internal_links_preserving(
+        &self,
+        preserved: &[&OsStr],
+    ) -> io::Result<()> {
+        let mut links = RemovalLinks::default();
+        self.clear_contents_pass(preserved, Some(&mut links))?;
+        links.begin_removal()?;
+        self.clear_contents_pass(preserved, Some(&mut links))?;
+        links.finish()?;
+        self.sync()
+    }
+
+    fn clear_contents_pass(
+        &self,
+        preserved: &[&OsStr],
+        links: Option<&mut RemovalLinks>,
+    ) -> io::Result<()> {
         self.revalidate()?;
         for name in preserved {
             let file = open_file(
@@ -1850,19 +1878,7 @@ impl Directory {
             preserved,
             0,
             &mut 100_000,
-            &mut Removal::SingleLink,
-        )?;
-        self.sync()
-    }
-
-    pub(super) fn walk_snapshot(&self, pass: &mut Removal<'_>) -> io::Result<()> {
-        self.clear(
-            &self.current().file,
-            self.path(),
-            &[],
-            0,
-            &mut 100_000,
-            pass,
+            links,
         )
     }
 
@@ -1873,13 +1889,18 @@ impl Directory {
         preserved: &[&OsStr],
         depth: usize,
         remaining: &mut usize,
-        pass: &mut Removal<'_>,
+        mut links: Option<&mut RemovalLinks>,
     ) -> io::Result<()> {
         if depth >= 128 {
             return Err(invalid("private removal depth bound exceeded"));
         }
         let parent_id = identity(parent)?;
-        pass.visit_directory(parent_id)?;
+        let removing = links.as_ref().is_none_or(|links| links.removing());
+        let policy = if links.is_some() {
+            LinkPolicy::InternalRemoval
+        } else {
+            LinkPolicy::Single
+        };
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1904,22 +1925,30 @@ impl Directory {
             )?;
             let standard: FILE_STANDARD_INFO = info(&file, FileStandardInfo)?;
             let directory = standard.Directory;
-            let policy = if matches!(pass, Removal::SingleLink) {
-                LinkPolicy::Single
-            } else {
-                LinkPolicy::Counted
-            };
-            let observed = snapshot_with_links(&file, false, directory, policy)?;
+            let original = snapshot_with_links(&file, false, directory, policy)?;
             validate_current_owner(&file)?;
             if directory {
-                self.clear(&file, &path.join(&name), &[], depth + 1, remaining, pass)?;
-            } else {
-                pass.admit_file(observed.id, u64::from(observed.links))?;
-            }
-            if pass.inspecting() {
-                continue;
+                self.clear(
+                    &file,
+                    &path.join(&name),
+                    &[],
+                    depth + 1,
+                    remaining,
+                    links.as_deref_mut(),
+                )?;
             }
             self.revalidate()?;
+            if !directory && let Some(links) = links.as_deref_mut() {
+                // Keep the opened file pinned without delete sharing from its final
+                // link-count observation through disposition of this exact name.
+                if snapshot_with_links(&file, false, false, policy)? != original {
+                    return Err(changed());
+                }
+                links.observe(parent_id, &name, original.id, u64::from(original.links))?;
+            }
+            if !removing {
+                continue;
+            }
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
             // SAFETY: the opened no-reparse object retains DELETE authority and excludes
             // delete sharing. Deletion targets this retained identity, never a reopened path.
@@ -1931,13 +1960,15 @@ impl Directory {
                     native_size::<FILE_DISPOSITION_INFO>()?,
                 ))?;
             }
+            if !directory && links.is_some() {
+                validate_file_disposition(&file, original)?;
+            }
             drop(file);
         }
-        if pass.inspecting() {
-            self.revalidate()
-        } else {
-            sync_directory_metadata(parent)
+        if removing {
+            sync_directory_metadata(parent)?;
         }
+        Ok(())
     }
 }
 
@@ -1982,7 +2013,7 @@ impl<D: Borrow<Directory>, N: AsRef<OsStr>> RetainedFile<D, N> {
     }
 
     fn open_build_input(directory: D, name: N) -> io::Result<Self> {
-        Self::open_with_links(directory, name, false, false, LinkPolicy::Counted)
+        Self::open_with_links(directory, name, false, false, LinkPolicy::BuildInput)
     }
 
     fn open_with_links(
@@ -2506,7 +2537,7 @@ mod build_input_snapshot_tests {
             after,
             after,
             after.id,
-            LinkPolicy::Counted
+            LinkPolicy::BuildInput
         ));
         let mut late_link = after;
         late_link.links += 1;
@@ -2514,7 +2545,7 @@ mod build_input_snapshot_tests {
             late_link,
             after,
             after.id,
-            LinkPolicy::Counted
+            LinkPolicy::BuildInput
         ));
         let mut late_content = after;
         late_content.length += 1;
@@ -2522,7 +2553,7 @@ mod build_input_snapshot_tests {
             late_content,
             after,
             after.id,
-            LinkPolicy::Counted
+            LinkPolicy::BuildInput
         ));
         let mut late_metadata = after;
         late_metadata.changed += 1;
@@ -2530,11 +2561,11 @@ mod build_input_snapshot_tests {
             late_metadata,
             after,
             after.id,
-            LinkPolicy::Counted
+            LinkPolicy::BuildInput
         ));
         let mut replaced = after;
         replaced.id.object[0] ^= 1;
-        for policy in [LinkPolicy::Single, LinkPolicy::Counted] {
+        for policy in [LinkPolicy::Single, LinkPolicy::BuildInput] {
             assert!(!named_file_matches(replaced, after, after.id, policy));
         }
         // Strict owners keep their prior final ID join after their separate single-link

@@ -225,10 +225,6 @@ _REVIEWED_PUBLIC_ANDROID_RESOURCE_INPUTS = frozenset({
     "java/iroha_android/core/src/main/resources/META-INF/proguard/iroha3.pro",
     "kotlin/core-jvm/src/main/resources/META-INF/proguard/consumer-proguard-rules.pro",
 })
-# Reviewed Objective-C Security.framework adapter compiled by connect_norito_bridge.
-_REVIEWED_PUBLIC_APPLE_BRIDGE_SOURCES = frozenset({
-    "crates/connect_norito_bridge/src/kagemusha_wallet_ffi/apple_debit_key.m",
-})
 # Exact public build descriptors for the isolated Apple runtime fixture. Their
 # contents remain fingerprinted; this does not admit arbitrary module maps,
 # signing material, provisioning profiles, or generated Xcode projects.
@@ -702,13 +698,6 @@ _REVIEWED_PUBLIC_FIXTURE_INPUTS = frozenset({
     "crates/fastpq_prover/metal/compiled/aarch64-apple-darwin/fastpq.metallib",
     "crates/iroha_core/tests/fixtures/repo_lifecycle_proof.digest",
     "crates/iroha_core_privacy/src/privacy_engines/fcmp_plus_plus/test_vectors/SHA256SUMS",
-    # Public Kaigi registry v1 verifying keys and circuit descriptors embedded with
-    # include_bytes! by iroha_core_zk/src/native_pipa_r.rs. Their full bytes remain
-    # sealed; this does not admit other .vk or .descriptor files.
-    "crates/iroha_core_zk/src/kaigi_registry_v1/authorization.descriptor",
-    "crates/iroha_core_zk/src/kaigi_registry_v1/authorization.vk",
-    "crates/iroha_core_zk/src/kaigi_registry_v1/usage.descriptor",
-    "crates/iroha_core_zk/src/kaigi_registry_v1/usage.vk",
     # Public deterministic ballot test vectors and retained parser corpus; owners
     # and reproduction are documented in this crate's tests/{fixtures,reference}
     # and fuzz READMEs. Admit these exact names, never arbitrary proof/archive files.
@@ -1012,7 +1001,6 @@ def _public_source_relative(
             or relative in _REVIEWED_PUBLIC_NEARBY_SOURCE_PINS
             or relative in _REVIEWED_PUBLIC_ANDROID_RESOURCE_INPUTS
             or relative in _REVIEWED_PUBLIC_APPLE_FIXTURE_INPUTS
-            or relative in _REVIEWED_PUBLIC_APPLE_BRIDGE_SOURCES
             or relative in _REVIEWED_PUBLIC_RUST_DIAGNOSTIC_INPUTS
             or relative in _REVIEWED_PUBLIC_IVM_ARTIFACT_INPUTS
             or relative in _REVIEWED_PUBLIC_IVM_BASELINE_V1_FIXTURE_INPUTS

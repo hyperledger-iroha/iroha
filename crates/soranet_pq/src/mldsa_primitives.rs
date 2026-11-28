@@ -13,13 +13,18 @@
     clippy::similar_names,
     clippy::unreadable_literal
 )]
-use core::array;
+use core::{array, borrow::Borrow};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use shake::{Shake128, Shake256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[path = "mldsa_matrix_pair.rs"]
+mod matrix_pair;
+
 const N: usize = 256;
 const Q: i32 = 8_380_417;
 const D: u32 = 13;
+pub(super) const T1_PACKED_BYTES: usize = N * 10 / 8;
 const QINV: u64 = 58_728_449;
 const ZETAS: [i32; N] = [
     0, 25847, -2608894, -518909, 237124, -777960, -876248, 466468, 1826347, 2353451, -359251,
@@ -154,20 +159,57 @@ fn shake256_reader(seed: &[u8], nonce: u16) -> impl XofReader {
     state.update(&nonce.to_le_bytes());
     state.finalize_xof()
 }
+/// Accept RejNTTPoly candidates in stream order, stopping when the polynomial is full.
+#[inline]
+fn read_uniform_coefficients(block: impl Iterator<Item = [u64; 3]>, out: &mut [i32]) -> usize {
+    let mut written = 0;
+    for [a, b, c] in block {
+        // Eight 24-bit encodings fit in three words. The high bit of each is unused.
+        let candidates = [
+            a,
+            a >> 24,
+            (a >> 48) | (b << 16),
+            b >> 8,
+            b >> 32,
+            (b >> 56) | (c << 8),
+            c >> 16,
+            c >> 40,
+        ]
+        .map(|word| (word & 0x7f_ffff) as i32);
+        if out.len() - written >= 8 && candidates.iter().all(|&value| value < Q) {
+            out[written..written + 8].copy_from_slice(&candidates);
+            written += 8;
+        } else {
+            for value in candidates {
+                if written == out.len() {
+                    return written;
+                }
+                if value < Q {
+                    out[written] = value;
+                    written += 1;
+                }
+            }
+        }
+    }
+    written
+}
+
+/// View each 24-byte group of the SHAKE128 rate as three little-endian words.
+fn rate_words(block: &[u8; 168]) -> impl Iterator<Item = [u64; 3]> {
+    block.as_chunks::<24>().0.iter().map(|chunk| {
+        let words = chunk.as_chunks::<8>().0;
+        [0, 1, 2].map(|i| u64::from_le_bytes(words[i]))
+    })
+}
+
 fn poly_uniform(seed: &[u8; 32], nonce: u16) -> Poly {
     let mut reader = shake128_reader(seed, nonce);
     let mut result = Poly::default();
-    let mut encoded = [0_u8; 3];
+    let mut block = [0_u8; 168];
     let mut count = 0;
     while count < N {
-        reader.read(&mut encoded);
-        let candidate =
-            (u32::from(encoded[0]) | (u32::from(encoded[1]) << 8) | (u32::from(encoded[2]) << 16))
-                & 0x7f_ffff;
-        if candidate < Q as u32 {
-            result.coeffs[count] = candidate as i32;
-            count += 1;
-        }
+        reader.read(&mut block);
+        count += read_uniform_coefficients(rate_words(&block), &mut result.coeffs[count..]);
     }
     result
 }
@@ -175,41 +217,41 @@ fn poly_uniform_eta(eta: i32, seed: &[u8; 64], nonce: u16) -> Poly {
     debug_assert!(eta == 2 || eta == 4);
     let mut reader = shake256_reader(seed, nonce);
     let mut result = Poly::default();
+    let mut block = Zeroizing::new([0_u8; 136]);
     let mut count = 0;
-    while count < N {
-        let mut encoded = [0_u8; 1];
-        reader.read(&mut encoded);
-        for mut candidate in [encoded[0] & 0x0f, encoded[0] >> 4] {
-            let accepted = if eta == 2 {
-                if candidate >= 15 {
-                    false
+    loop {
+        reader.read(block.as_mut());
+        for &byte in block.iter() {
+            for nibble in [byte & 0x0f, byte >> 4] {
+                let candidate = if eta == 2 && nibble < 15 {
+                    nibble % 5
+                } else if eta == 4 && nibble < 9 {
+                    nibble
                 } else {
-                    candidate %= 5;
-                    true
-                }
-            } else {
-                candidate < 9
-            };
-            if accepted {
+                    continue;
+                };
                 result.coeffs[count] = eta - i32::from(candidate);
                 count += 1;
                 if count == N {
-                    break;
+                    return result;
                 }
             }
         }
     }
-    result
 }
 fn poly_uniform_gamma1(gamma1: i32, seed: &[u8; 64], nonce: u16) -> Poly {
     let bits = gamma1_bits(gamma1);
-    let mut encoded = vec![0_u8; N * bits / 8];
-    shake256_reader(seed, nonce).read(&mut encoded);
-    unpack_poly(&encoded, bits, |value| gamma1 - value as i32).0
+    let mut buffer = Zeroizing::new([0_u8; N * 20 / 8]);
+    let encoded = &mut buffer[..N * bits / 8];
+    shake256_reader(seed, nonce).read(encoded);
+    unpack_poly(encoded, bits, |value| gamma1 - value as i32).0
+}
+fn matrix_entry(rho: &[u8; 32], row: usize, column: usize) -> Poly {
+    poly_uniform(rho, ((row as u16) << 8) | column as u16)
 }
 pub(super) fn matrix_expand<const K: usize, const L: usize>(rho: &[u8; 32]) -> [PolyVec<L>; K] {
     array::from_fn(|row| PolyVec {
-        polys: array::from_fn(|column| poly_uniform(rho, ((row as u16) << 8) | column as u16)),
+        polys: array::from_fn(|column| matrix_entry(rho, row, column)),
     })
 }
 pub(super) fn vec_uniform_eta<const M: usize>(eta: i32, seed: &[u8; 64], nonce: u16) -> PolyVec<M> {
@@ -275,15 +317,49 @@ pub(super) fn matrix_pointwise<const K: usize, const L: usize>(
     matrix: &[PolyVec<L>; K],
     value: &PolyVec<L>,
 ) -> PolyVec<K> {
+    matrix_product(value, |row, column| &matrix[row].polys[column])
+}
+/// Expand each public matrix entry once and consume it immediately.
+pub(super) fn matrix_pointwise_from_seed<const K: usize, const L: usize>(
+    rho: &[u8; 32],
+    value: &PolyVec<L>,
+) -> PolyVec<K> {
+    matrix_product(value, |row, column| matrix_entry(rho, row, column))
+}
+/// Multiply the verification response by its public matrix directly from rho.
+pub(super) fn verification_matrix_product<const K: usize, const L: usize>(
+    rho: &[u8; 32],
+    response: &PolyVec<L>,
+) -> PolyVec<K> {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if std::arch::is_aarch64_feature_detected!("sha3") {
+        return matrix_pair::multiply(rho, response);
+    }
+    matrix_pointwise_from_seed(rho, response)
+}
+
+fn matrix_product<const K: usize, const L: usize, Entry: Borrow<Poly>>(
+    value: &PolyVec<L>,
+    entry: impl Fn(usize, usize) -> Entry,
+) -> PolyVec<K> {
+    // Montgomery reduction is linear modulo q. Each row has at most seven
+    // terms, with |A_ij| < 2^23 and |v_j| <= 2^31. Even after the signed
+    // 32-bit Montgomery correction times q, the numerator has magnitude
+    // below 2^57; shifting by 32 fits the result in i32.
+    const { assert!(L <= 7) };
     PolyVec {
         polys: array::from_fn(|row| {
-            let mut result = poly_pointwise_montgomery(&matrix[row].polys[0], &value.polys[0]);
-            for column in 1..L {
-                let product =
-                    poly_pointwise_montgomery(&matrix[row].polys[column], &value.polys[column]);
-                result = poly_add(&result, &product);
+            let mut products = Zeroizing::new([0_i64; N]);
+            for (column, vector_poly) in value.polys.iter().enumerate() {
+                let matrix_poly = entry(row, column);
+                let coefficients = &matrix_poly.borrow().coeffs;
+                for i in 0..N {
+                    products[i] += i64::from(coefficients[i]) * i64::from(vector_poly.coeffs[i]);
+                }
             }
-            result
+            Poly {
+                coeffs: array::from_fn(|i| montgomery_reduce(products[i])),
+            }
         }),
     }
 }
@@ -337,27 +413,28 @@ pub(super) fn vec_decompose<const M: usize>(
     }
     (high, low)
 }
-pub(super) fn vec_make_hint<const M: usize>(
+// MakeHint for the signer's decomposed high and adjusted low coefficients.
+#[inline]
+fn make_hint(gamma2: i32, low: i32, high: i32) -> bool {
+    (low > gamma2) | (low < -gamma2) | ((low == -gamma2) & (high != 0))
+}
+pub(super) fn hint_weight<const K: usize>(
     gamma2: i32,
-    low: &PolyVec<M>,
-    high: &PolyVec<M>,
-) -> (PolyVec<M>, usize) {
-    let mut hint = PolyVec::default();
-    let mut count = 0;
-    for i in 0..M {
-        for j in 0..N {
-            let low_coeff = low.polys[i].coeffs[j];
-            let high_coeff = high.polys[i].coeffs[j];
-            let bit = i32::from(
-                low_coeff > gamma2
-                    || low_coeff < -gamma2
-                    || (low_coeff == -gamma2 && high_coeff != 0),
-            );
-            hint.polys[i].coeffs[j] = bit;
-            count += bit as usize;
-        }
-    }
-    (hint, count)
+    low: &PolyVec<K>,
+    high: &PolyVec<K>,
+) -> usize {
+    // Count the complete candidate before writing any data-dependent indices.
+    low.polys
+        .iter()
+        .zip(&high.polys)
+        .map(|(low, high)| {
+            low.coeffs
+                .iter()
+                .zip(&high.coeffs)
+                .map(|(&lo, &hi)| usize::from(make_hint(gamma2, lo, hi)))
+                .sum::<usize>()
+        })
+        .sum()
 }
 pub(super) fn poly_challenge(tau: usize, seed: &[u8]) -> Poly {
     let mut state = Shake256::default();
@@ -396,7 +473,7 @@ pub(super) fn eta_packed_bytes(eta: i32) -> usize {
 pub(super) fn z_packed_bytes(gamma1: i32) -> usize {
     N * gamma1_bits(gamma1) / 8
 }
-pub(super) fn w1_packed_bytes(gamma2: i32) -> usize {
+pub(super) const fn w1_packed_bytes(gamma2: i32) -> usize {
     let bits = if gamma2 == (Q - 1) / 88 { 6 } else { 4 };
     N * bits / 8
 }
@@ -445,6 +522,95 @@ fn unpack_poly(input: &[u8], bits: usize, decode: impl Fn(u32) -> i32) -> (Poly,
 fn pack_t1(output: &mut [u8], value: &Poly) {
     pack_poly(output, value, 10, |coeff| coeff as u32);
 }
+fn load_le40([a, b, c, d, e]: [u8; 5]) -> u64 {
+    u64::from_le_bytes([a, b, c, d, e, 0, 0, 0])
+}
+/// Decode public t1 directly at its FIPS 204 scale, ready for the NTT.
+pub(super) fn unpack_t1_shifted(input: &[u8]) -> Poly {
+    assert_eq!(input.len(), T1_PACKED_BYTES);
+    let mut poly = Poly::default();
+    for (out, &bytes) in poly
+        .coeffs
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(input.as_chunks::<5>().0)
+    {
+        let bits = load_le40(bytes);
+        *out = array::from_fn(|i| (((bits >> (10 * i)) & 1023) as i32) << D);
+    }
+    poly
+}
+pub(super) fn unpack_z(input: &[u8], gamma1: i32) -> Poly {
+    assert_eq!(input.len(), z_packed_bytes(gamma1));
+    let mut poly = Poly::default();
+    if gamma1 == 1 << 17 {
+        const MASK: u64 = (1 << 18) - 1;
+        // Four 18-bit fields span nine bytes. The last crosses the 64-bit boundary.
+        for (out, &[a, b, c, d, e, f, g, h, i]) in poly
+            .coeffs
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(input.as_chunks::<9>().0)
+        {
+            let bits = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+            *out = [
+                gamma1 - (bits & MASK) as i32,
+                gamma1 - ((bits >> 18) & MASK) as i32,
+                gamma1 - ((bits >> 36) & MASK) as i32,
+                gamma1 - ((bits >> 54) as i32 | (i32::from(i) << 10)),
+            ];
+        }
+    } else {
+        for (out, &bytes) in poly
+            .coeffs
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(input.as_chunks::<5>().0)
+        {
+            let bits = load_le40(bytes);
+            *out = [
+                gamma1 - (bits & ((1 << 20) - 1)) as i32,
+                gamma1 - (bits >> 20) as i32,
+            ];
+        }
+    }
+    poly
+}
+/// Recover one row of w' and encode its hinted high bits (FIPS 204 Algorithm 8).
+pub(super) fn pack_verified_w1(
+    output: &mut [u8],
+    az: &mut Poly,
+    challenge: &Poly,
+    t1_hat: &Poly,
+    hints: &[u8],
+    gamma2: i32,
+) {
+    for ((az, &c), &t1) in az
+        .coeffs
+        .iter_mut()
+        .zip(&challenge.coeffs)
+        .zip(&t1_hat.coeffs)
+    {
+        // Both products carry the same inverse Montgomery factor. Reduce before INTT.
+        *az = reduce32(*az - montgomery_reduce(i64::from(c) * i64::from(t1)));
+    }
+    invntt_tomont(az);
+    let mut high = Poly::default();
+    for (high, &r) in high.coeffs.iter_mut().zip(&az.coeffs) {
+        *high = decompose(gamma2, caddq(r)).0;
+    }
+    let modulus = (Q - 1) / (2 * gamma2);
+    for &index in hints {
+        let i = usize::from(index);
+        let (hi, lo) = decompose(gamma2, caddq(az.coeffs[i]));
+        high.coeffs[i] = if lo > 0 { hi + 1 } else { hi - 1 }.rem_euclid(modulus);
+    }
+    let bits = if gamma2 == (Q - 1) / 88 { 6 } else { 4 };
+    pack_poly(output, &high, bits, |coeff| coeff as u32);
+}
 fn pack_t0(output: &mut [u8], value: &Poly) {
     pack_poly(output, value, 13, |coeff| ((1 << (D - 1)) - coeff) as u32);
 }
@@ -477,7 +643,6 @@ pub(super) fn pack_w1<const K: usize>(output: &mut [u8], gamma2: i32, value: &Po
     }
 }
 pub(super) fn pack_pk<const K: usize>(output: &mut [u8], rho: &[u8; 32], t1: &PolyVec<K>) {
-    const T1_PACKED_BYTES: usize = N * 10 / 8;
     debug_assert_eq!(output.len(), 32 + K * T1_PACKED_BYTES);
     output[..32].copy_from_slice(rho);
     for i in 0..K {
@@ -557,38 +722,131 @@ pub(super) fn unpack_sk<const K: usize, const L: usize>(
     debug_assert_eq!(offset, input.len());
     canonical
 }
-pub(super) fn pack_sig<const K: usize, const L: usize>(
+pub(super) fn pack_sig_response<const L: usize>(
     output: &mut [u8],
     c_tilde: &[u8],
     gamma1: i32,
-    omega: usize,
     z: &PolyVec<L>,
-    hint: &PolyVec<K>,
 ) {
     let z_bytes = z_packed_bytes(gamma1);
-    debug_assert_eq!(output.len(), c_tilde.len() + L * z_bytes + omega + K);
-    output[..c_tilde.len()].copy_from_slice(c_tilde);
-    let mut offset = c_tilde.len();
-    for poly in &z.polys {
-        pack_z(&mut output[offset..offset + z_bytes], gamma1, poly);
-        offset += z_bytes;
+    debug_assert_eq!(output.len(), c_tilde.len() + L * z_bytes);
+    let (commitment, response) = output.split_at_mut(c_tilde.len());
+    commitment.copy_from_slice(c_tilde);
+    for (encoded, poly) in response.chunks_exact_mut(z_bytes).zip(&z.polys) {
+        pack_z(encoded, gamma1, poly);
     }
-    output[offset..].fill(0);
-    let mut hint_count = 0;
-    for i in 0..K {
-        for j in 0..N {
-            if hint.polys[i].coeffs[j] != 0 {
-                debug_assert!(hint_count < omega);
-                output[offset + hint_count] = j as u8;
-                hint_count += 1;
+}
+/// Write an accepted hint directly in its FIPS 204 sparse encoding.
+pub(super) fn pack_hint<const K: usize>(
+    output: &mut [u8],
+    gamma2: i32,
+    low: &PolyVec<K>,
+    high: &PolyVec<K>,
+) {
+    let (indices, row_ends) = output.split_at_mut(output.len() - K);
+    let mut count = 0;
+    for ((low, high), end) in low.polys.iter().zip(&high.polys).zip(row_ends) {
+        for (i, (&lo, &hi)) in low.coeffs.iter().zip(&high.coeffs).enumerate() {
+            if make_hint(gamma2, lo, hi) {
+                indices[count] = i as u8;
+                count += 1;
             }
         }
-        output[offset + omega + i] = hint_count as u8;
+        *end = count as u8;
     }
+    indices[count..].fill(0);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_polynomials_match_the_three_byte_shake_sampler() {
+        for nonce in [0, 0x0100, 0x0302, 0x0706] {
+            let seed = array::from_fn(|i| (i as u8).wrapping_mul(31));
+            let mut reader = shake128_reader(&seed, nonce);
+            let expected: [i32; N] = array::from_fn(|_| {
+                loop {
+                    let mut bytes = [0; 3];
+                    reader.read(&mut bytes);
+                    let value = i32::from_le_bytes([bytes[0], bytes[1], bytes[2] & 0x7f, 0]);
+                    if value < Q {
+                        break value;
+                    }
+                }
+            });
+            assert_eq!(poly_uniform(&seed, nonce).coeffs, expected);
+        }
+    }
+
+    #[test]
+    fn rate_decoder_preserves_order_at_q_and_stops_at_requested_length() {
+        let raw: [u32; 56] = core::array::from_fn(|i| match i % 9 {
+            0 => Q as u32,
+            1 => Q as u32 - 1,
+            4 => 0xff_ffff,
+            5 => 0x80_0000 | i as u32,
+            _ => (i as u32 * 0x185ab) & 0x7f_ffff,
+        });
+        let mut bytes = [0; 168];
+        for (dst, value) in bytes.chunks_exact_mut(3).zip(raw) {
+            dst.copy_from_slice(&value.to_le_bytes()[..3]);
+        }
+        let reference: Vec<_> = raw
+            .iter()
+            .map(|&v| (v & 0x7f_ffff) as i32)
+            .filter(|v| *v < Q)
+            .collect();
+        for len in 0..=57 {
+            let mut out = [-1; 57];
+            let used = read_uniform_coefficients(rate_words(&bytes), &mut out[..len]);
+            assert_eq!(used, reference.len().min(len));
+            assert_eq!(out[..used], reference[..used]);
+            assert!(out[used..].iter().all(|&v| v == -1));
+        }
+    }
+    #[test]
+    fn streamed_and_cached_matrix_products_match_termwise_montgomery_reduction() {
+        fn check<const K: usize, const L: usize>() {
+            let rho = [0xa6; 32];
+            let matrix = matrix_expand::<K, L>(&rho);
+            let input = PolyVec {
+                polys: array::from_fn(|column| Poly {
+                    coeffs: array::from_fn(|i| match i % 4 {
+                        0 => i32::MIN,
+                        1 => i32::MAX,
+                        2 => 0,
+                        _ => (15 * column as i32 - i as i32) * Q,
+                    }),
+                }),
+            };
+            let streamed = matrix_pointwise_from_seed::<K, L>(&rho, &input);
+            let cached = matrix_pointwise(&matrix, &input);
+            assert!(streamed == cached);
+            assert!(verification_matrix_product::<K, L>(&rho, &input) == cached);
+            for (row, row_product) in matrix.iter().zip(&cached.polys) {
+                for i in 0..N {
+                    let expected: i64 = row
+                        .polys
+                        .iter()
+                        .zip(&input.polys)
+                        .map(|(a, b)| {
+                            i64::from(montgomery_reduce(
+                                i64::from(a.coeffs[i]) * i64::from(b.coeffs[i]),
+                            ))
+                        })
+                        .sum();
+                    assert_eq!(
+                        i64::from(row_product.coeffs[i].rem_euclid(Q)),
+                        expected.rem_euclid(i64::from(Q))
+                    );
+                }
+            }
+        }
+        check::<4, 4>();
+        check::<6, 5>();
+        check::<8, 7>();
+    }
     #[test]
     fn bit_packing_is_little_endian_and_roundtrips() {
         let poly = Poly {
@@ -600,12 +858,172 @@ mod tests {
         let (decoded, maximum) = unpack_poly(&encoded, 10, |value| value as i32);
         assert!(decoded == poly);
         assert_eq!(maximum, 255);
+        assert_eq!(
+            unpack_t1_shifted(&encoded).coeffs,
+            poly.coeffs.map(|c| c << D)
+        );
+        let ones = [0xff; T1_PACKED_BYTES];
+        assert_eq!(unpack_t1_shifted(&ones).coeffs, [1023 << D; N]);
+    }
+    #[test]
+    fn verification_decoders_match_bitstream_at_every_field_boundary() {
+        for (bits, gamma1, group_bytes) in [(10, 0, 5), (18, 1 << 17, 9), (20, 1 << 19, 5)] {
+            let compare = |input: &[u8]| {
+                let expected = unpack_poly(input, bits, |v| {
+                    if bits == 10 {
+                        (v << D) as i32
+                    } else {
+                        gamma1 - v as i32
+                    }
+                })
+                .0;
+                let actual = if bits == 10 {
+                    unpack_t1_shifted(input)
+                } else {
+                    unpack_z(input, gamma1)
+                };
+                assert_eq!(actual.coeffs, expected.coeffs, "{bits}-bit encoding");
+            };
+            let mut input = vec![0; N * bits / 8];
+            for fill in [0, 0xff, 0x55, 0xaa] {
+                input.fill(fill);
+                compare(&input);
+            }
+            // Walk each bit of each group, offsetting adjacent groups to detect reordering.
+            for phase in 0..8 * group_bytes {
+                input.fill(0);
+                for (index, group) in input.chunks_exact_mut(group_bytes).enumerate() {
+                    let bit = (phase + index) % (8 * group_bytes);
+                    group[bit / 8] = 1 << (bit % 8);
+                }
+                compare(&input);
+            }
+        }
+    }
+    #[test]
+    fn verification_butterflies_fit_i32_even_for_extreme_public_coefficients() {
+        let q = i64::from(Q);
+        let zeta = ZETAS.iter().map(|v| i64::from(v.abs())).max().unwrap();
+        // |(a - t*q)/2^32| where the Montgomery correction t is a signed i32.
+        let mont_bound = |abs_a: i64| (abs_a + (1_i64 << 31) * q) >> 32;
+        let forward_bound = |mut bound: i64| {
+            for _ in 0..N.ilog2() {
+                bound += mont_bound(zeta * bound);
+            }
+            bound
+        };
+        let z = forward_bound(1 << 19);
+        let c = forward_bound(1);
+        let t1 = forward_bound(1023 << D);
+        assert!(z.max(c).max(t1) <= i64::from(i32::MAX));
+        let difference = mont_bound(7 * (q - 1) * z) + mont_bound(c * t1);
+        // reduce32 rounds to multiples of 2^23, then subtracts multiples of q.
+        let rounded = (difference + (1 << 22)) >> 23;
+        let mut bound = (1 << 22) + rounded * ((1 << 23) - q);
+        assert!(difference + (1 << 22) <= i64::from(i32::MAX));
+        for _ in 0..N.ilog2() {
+            let sum_or_difference = 2 * bound;
+            assert!(sum_or_difference <= i64::from(i32::MAX));
+            bound = sum_or_difference.max(mont_bound(zeta * sum_or_difference));
+        }
+        assert!(mont_bound(41_978 * bound) < q, "one caddq must suffice");
+    }
+    #[test]
+    fn verified_high_bits_match_fips_hint_rounding_at_wraps_and_ties() {
+        for gamma2 in [(Q - 1) / 88, (Q - 1) / 32] {
+            let alpha = 2 * gamma2;
+            let modulus = (Q - 1) / alpha;
+            let values = [
+                0,
+                1,
+                gamma2,
+                gamma2 + 1,
+                alpha,
+                Q - gamma2 - 1,
+                Q - gamma2,
+                Q - 1,
+            ];
+            let values: [i32; N] = array::from_fn(|i| values[(i / 2) % values.len()]);
+            // Build the matrix-product representation consumed by INTT-to-Montgomery.
+            let mut az = Poly { coeffs: values };
+            ntt(&mut az);
+            for coefficient in &mut az.coeffs {
+                *coefficient = montgomery_reduce(i64::from(*coefficient));
+            }
+            let hints: Vec<_> = (1..=u8::MAX).step_by(2).collect();
+            let mut encoded = vec![0; w1_packed_bytes(gamma2)];
+            pack_verified_w1(
+                &mut encoded,
+                &mut az,
+                &Poly::default(),
+                &Poly::default(),
+                &hints,
+                gamma2,
+            );
+            let bits = encoded.len() * 8 / N;
+            let (high_bits, _) = unpack_poly(&encoded, bits, |v| v as i32);
+            for (i, &value) in values.iter().enumerate() {
+                // FIPS 204 Decompose chooses the positive half at an exact tie.
+                let unwrapped = (value + gamma2 - 1) / alpha;
+                let hi = unwrapped % modulus;
+                let mut low = value - hi * alpha;
+                if low > (Q - 1) / 2 {
+                    low -= Q;
+                }
+                let expected = if i % 2 == 0 {
+                    hi
+                } else if low > 0 {
+                    hi + 1
+                } else {
+                    hi - 1
+                };
+                assert_eq!(
+                    high_bits.coeffs[i],
+                    expected.rem_euclid(modulus),
+                    "gamma2={gamma2}, i={i}"
+                );
+            }
+        }
     }
     #[test]
     fn eta_decoding_rejects_unused_encodings() {
         let encoded = [0xff_u8; N * 3 / 8];
         let (_, canonical) = unpack_eta(&encoded, 2);
         assert!(!canonical);
+    }
+    #[test]
+    fn hint_weight_and_packing_cover_rounding_ties_and_the_weight_limit() {
+        fn check<const K: usize>(gamma2: i32, omega: usize) {
+            let mut low = PolyVec::<K>::default();
+            let mut high = PolyVec::<K>::default();
+            low.polys[0].coeffs[0] = gamma2;
+            low.polys[0].coeffs[1] = -gamma2;
+            assert_eq!(hint_weight(gamma2, &low, &high), 0);
+            // At the negative tie only a nonzero high coefficient sets the hint.
+            high.polys[0].coeffs[1] = 1;
+            for i in 2..omega {
+                low.polys[0].coeffs[i] = gamma2 + 1;
+            }
+            low.polys[K - 1].coeffs[255] = -gamma2 - 1;
+            assert_eq!(hint_weight(gamma2, &low, &high), omega);
+            let mut encoded = vec![0xff; omega + K];
+            pack_hint(&mut encoded, gamma2, &low, &high);
+            let (indices, ends) = encoded.split_at(omega);
+            assert!(indices[..omega - 1].iter().copied().eq(1..omega as u8));
+            assert_eq!(indices[omega - 1], 255);
+            assert_eq!(&ends[..K - 1], vec![(omega - 1) as u8; K - 1]);
+            assert_eq!(ends[K - 1], omega as u8);
+            low.polys[K - 1].coeffs[0] = gamma2 + 1;
+            assert_eq!(hint_weight(gamma2, &low, &high), omega + 1);
+            low.polys[0] = Poly::default();
+            pack_hint(&mut encoded, gamma2, &low, &high);
+            assert_eq!(&encoded[..2], &[0, 255]);
+            assert!(encoded[2..omega + K - 1].iter().all(|&byte| byte == 0));
+            assert_eq!(encoded[omega + K - 1], 2);
+        }
+        check::<4>((Q - 1) / 88, 80);
+        check::<6>((Q - 1) / 32, 55);
+        check::<8>((Q - 1) / 32, 75);
     }
     #[test]
     fn samplers_obey_parameter_bounds() {

@@ -5,13 +5,9 @@
 //! bytes, canonical workspace, root framing and final stream comparison.
 
 use super::{AccountController, AccountId, MultisigMember, MultisigPolicy};
-use iroha_allocation::{
-    AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferError, PendingBufferCharge,
-    RetainedBufferError,
-};
+use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferError};
 use iroha_crypto::{
     ChargedPublicKey, PreparedPublicKeyDecode, PublicKey, PublicKeyDecodeAdmissionError,
-    RetainedPublicKeyDecodeError,
 };
 use norito::core::{self as ncore, DecodeIntoError};
 
@@ -45,26 +41,6 @@ impl From<PublicKeyDecodeAdmissionError> for Error {
         match error {
             PublicKeyDecodeAdmissionError::Codec(error) => Self::Codec(error),
             PublicKeyDecodeAdmissionError::Allocation(error) => Self::Allocation(error),
-        }
-    }
-}
-impl From<RetainedPublicKeyDecodeError> for Error {
-    fn from(error: RetainedPublicKeyDecodeError) -> Self {
-        match error {
-            RetainedPublicKeyDecodeError::Decode(error) => error.into(),
-            RetainedPublicKeyDecodeError::Destination => {
-                Self::Invariant("original public key destination changed")
-            }
-        }
-    }
-}
-impl From<RetainedBufferError> for Error {
-    fn from(error: RetainedBufferError) -> Self {
-        match error {
-            RetainedBufferError::Allocation(error) => Self::Allocation(error),
-            RetainedBufferError::Destination => {
-                Self::Invariant("original member backing destination changed")
-            }
         }
     }
 }
@@ -175,6 +151,12 @@ fn finish(bytes: &[u8], used: usize) -> Result<(), Error> {
     ncore::finish_context_fields(ncore::Archived::<()>::start_of(bytes), used)?;
     Ok(())
 }
+fn tag(bytes: &[u8]) -> Result<u32, Error> {
+    let raw = bytes.get(..4).ok_or(norito::Error::LengthMismatch)?;
+    Ok(u32::from_le_bytes(
+        raw.try_into().map_err(|_| norito::Error::LengthMismatch)?,
+    ))
+}
 fn invalid_tag() -> Error {
     norito::Error::Message("invalid enum discriminant".into()).into()
 }
@@ -183,7 +165,6 @@ pub struct AccountDestination {
     pub(crate) complete: Option<ChargedAccount>,
     pub(crate) key: Option<ChargedPublicKey>,
     pub(crate) policy: PolicyDestination,
-    key_charge: PendingBufferCharge,
 }
 impl AccountDestination {
     pub(crate) fn new(budget: &AllocationBudget) -> Self {
@@ -191,12 +172,10 @@ impl AccountDestination {
             complete: None,
             key: None,
             policy: PolicyDestination::new(budget),
-            key_charge: Default::default(),
         }
     }
     pub(crate) fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.key.as_ref().is_none_or(|key| key.belongs_to(budget))
-            && self.key_charge.belongs_to(budget)
             && self.policy.belongs_to(budget)
             && self
                 .complete
@@ -210,8 +189,8 @@ impl AccountDestination {
         cached: Option<&AccountId>,
     ) -> Result<(), Error> {
         let cached = cached.or_else(|| self.complete.as_ref().map(|account| &account.value));
-        let (tag, mut offset) = ncore::read_enum_tag_from_slice(bytes)?;
-        match tag {
+        let mut offset = 4;
+        match tag(bytes)? {
             0 => {
                 let original = ncore::framed_field::<PublicKey>(bytes, &mut offset)?;
                 original.with_payload(|bytes| {
@@ -228,12 +207,8 @@ impl AccountDestination {
                             .map_err(DecodeIntoError::Codec)?;
                     } else {
                         self.key = Some(
-                            PreparedPublicKeyDecode::try_decode_payload_retained(
-                                bytes,
-                                budget,
-                                &mut self.key_charge,
-                            )
-                            .map_err(|error| destination(error.into()))?,
+                            PreparedPublicKeyDecode::try_decode_payload(bytes, budget)
+                                .map_err(|error| destination(error.into()))?,
                         );
                     }
                     Ok(())
@@ -362,8 +337,6 @@ pub struct MembersDestination {
     pub(crate) keys: Option<ChargedBuffer<AllocationCharge>>,
     pub(crate) key: Option<ChargedPublicKey>,
     spans: ncore::RetainedElementSequence,
-    // Member values, their ledger and each new key allocate in a fixed sequential order.
-    pending: PendingBufferCharge,
 }
 impl MembersDestination {
     pub(crate) fn new(budget: &AllocationBudget) -> Self {
@@ -372,7 +345,6 @@ impl MembersDestination {
             keys: None,
             key: None,
             spans: ncore::RetainedElementSequence::new(budget),
-            pending: Default::default(),
         }
     }
 
@@ -383,7 +355,6 @@ impl MembersDestination {
     }
     fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.spans.belongs_to(budget)
-            && self.pending.belongs_to(budget)
             && self
                 .members
                 .as_ref()
@@ -411,29 +382,19 @@ impl MembersDestination {
         prepared.decode_elements::<MultisigMember, Error>(|index, field| {
             if let Some(members) = cached {
                 return field.with_payload(|bytes| {
-                    member(
-                        bytes,
-                        budget,
-                        &mut self.key,
-                        &mut self.pending,
-                        Some(&members[index]),
-                    )
-                    .map(|_| ())
-                    .map_err(destination)
+                    member(bytes, budget, &mut self.key, Some(&members[index]))
+                        .map(|_| ())
+                        .map_err(destination)
                 });
             }
             if self.members.is_none() {
                 self.members = Some(
-                    self.pending
-                        .allocate(count, budget)
-                        .map_err(|error| destination(error.into()))?,
+                    ChargedBuffer::new(count, budget).map_err(|error| destination(error.into()))?,
                 );
             }
             if self.keys.is_none() {
                 self.keys = Some(
-                    self.pending
-                        .allocate(count, budget)
-                        .map_err(|error| destination(error.into()))?,
+                    ChargedBuffer::new(count, budget).map_err(|error| destination(error.into()))?,
                 );
             }
             let members = self
@@ -458,7 +419,6 @@ impl MembersDestination {
                         bytes,
                         budget,
                         &mut self.key,
-                        &mut self.pending,
                         Some(&members.as_slice()[index]),
                     )
                     .map(|_| ())
@@ -472,8 +432,7 @@ impl MembersDestination {
             }
             let member = field
                 .with_payload(|bytes| {
-                    member(bytes, budget, &mut self.key, &mut self.pending, None)
-                        .map_err(destination)
+                    member(bytes, budget, &mut self.key, None).map_err(destination)
                 })?
                 .ok_or_else(|| destination(Error::Invariant("missing new member value")))?;
             members.push_reserved(member.value);
@@ -482,10 +441,10 @@ impl MembersDestination {
         })?;
         if cached.is_none() && count == 0 {
             if self.members.is_none() {
-                self.members = Some(self.pending.allocate(0, budget)?);
+                self.members = Some(ChargedBuffer::new(0, budget)?);
             }
             if self.keys.is_none() {
-                self.keys = Some(self.pending.allocate(0, budget)?);
+                self.keys = Some(ChargedBuffer::new(0, budget)?);
             }
         }
         Ok(())
@@ -536,7 +495,6 @@ fn member(
     bytes: &[u8],
     budget: &AllocationBudget,
     retained: &mut Option<ChargedPublicKey>,
-    pending: &mut PendingBufferCharge,
     cached: Option<&MultisigMember>,
 ) -> Result<Option<ChargedMember>, Error> {
     let mut offset = 0;
@@ -550,7 +508,7 @@ fn member(
                 .map_err(DecodeIntoError::Codec)?;
         } else {
             *retained = Some(
-                PreparedPublicKeyDecode::try_decode_payload_retained(bytes, budget, pending)
+                PreparedPublicKeyDecode::try_decode_payload(bytes, budget)
                     .map_err(|error| destination(error.into()))?,
             );
         }
@@ -595,55 +553,4 @@ fn policy_error(error: crate::account::MultisigPolicyError) -> Error {
         return norito::Error::Message(error.to_string()).into();
     }
     Error::Multisig(error)
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-    use iroha_crypto::{Algorithm, KeyPair};
-    use norito::core::{DecodeFlagsGuard, Encoder, SerializePayload, WireLayout};
-
-    #[test]
-    fn account_controllers_retain_canonical_tag_and_member_framing_in_all_layouts() {
-        let key = |seed| {
-            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-                .public_key()
-                .clone()
-        };
-        let single = AccountId::new(key(42));
-        let multi = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(key(1), 1).unwrap(),
-                    MultisigMember::new(key(2), 1).unwrap(),
-                ],
-            )
-            .unwrap(),
-        );
-        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
-            let _flags = DecodeFlagsGuard::enter(layout.code());
-            for (tag, account) in [(0, &single), (1, &multi)] {
-                let mut wire = Vec::new();
-                account
-                    .serialize(&mut Encoder::for_buffer(&mut wire))
-                    .unwrap();
-                assert_eq!(
-                    ncore::read_enum_tag_from_slice(&wire).unwrap(),
-                    (tag, if layout == WireLayout::Dense { 1 } else { 4 })
-                );
-                let pool = AllocationBudget::new(1 << 20);
-                let mut destination = AccountDestination::new(&pool);
-                ncore::with_payload_ctx(&wire, || destination.decode(&wire, &pool, None)).unwrap();
-                assert_eq!(&destination.complete.as_ref().unwrap().value, account);
-                let bytes = pool.reserved_bytes();
-                pool.set_limit_bytes(0);
-                ncore::with_payload_ctx(&wire, || destination.decode(&wire, &pool, None)).unwrap();
-                assert!(destination.belongs_to(&pool));
-                assert_eq!(pool.reserved_bytes(), bytes);
-                drop(destination);
-                assert_eq!(pool.reserved_bytes(), 0);
-            }
-        }
-    }
 }

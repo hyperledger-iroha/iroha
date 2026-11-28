@@ -17,7 +17,7 @@ use crate::{
         native_operation::{
             MAX_CHECKPOINT_BYTES, now_ms,
             test_support::{
-                UnavailablePeers,
+                FULL_BOOTSTRAP_FIXTURE_BUDGET, UnavailablePeers,
                 native_fixture::{NativeFixture, quote_instructions},
             },
             verify_carrier,
@@ -910,8 +910,6 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
             view.nexus().fees.per_gas_unit_fee
         );
     }
-    // One generated startup's complete budget; each startup epoch takes its own.
-    const STARTUP_BUDGET: Duration = Duration::from_secs(600);
     let _guard = crate::managed::native_test_guard();
     let temporary = tempfile::tempdir().unwrap();
     let ports = crate::managed::LocalnetPorts::reserve().unwrap();
@@ -938,7 +936,7 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
     );
     native.bootstrap_commit(&owner.authority, &log);
     drop(ports);
-    let deadline = Instant::now() + STARTUP_BUDGET;
+    let deadline = Instant::now() + FULL_BOOTSTRAP_FIXTURE_BUDGET;
     // Exercise the supported generated native-only intent. Exact quote charge maxima and the
     // immutable parent fee ceiling still apply; gateway's three ISIs meter 320 gas.
     let options = generated_fees(deadline).unwrap().options(deadline);
@@ -968,7 +966,7 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
     let previous_terms = authorization.test_terms().clone();
     // Epoch 2 is a separate startup: it takes its own budget of the same length when it
     // starts, and every remaining child signs under that epoch's authorization.
-    let deadline = Instant::now() + STARTUP_BUDGET;
+    let deadline = Instant::now() + FULL_BOOTSTRAP_FIXTURE_BUDGET;
     let options = generated_fees(deadline).unwrap().options(deadline);
     authorization = owner.authorize_test_startup(&options).unwrap().unwrap();
     assert_eq!(authorization.test_ordinal(), 2);

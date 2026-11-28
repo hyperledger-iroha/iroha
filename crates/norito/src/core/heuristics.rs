@@ -278,6 +278,18 @@ mod tests {
             (Compression::Zstd, compressed)
         );
     }
+    #[cfg(feature = "compression")]
+    #[test]
+    fn equal_complete_frame_sizes_keep_the_original_allocation() {
+        let payload: Vec<u8> = (0..=255).collect();
+        let compressed = compress_cpu(&payload, get().zstd_level_small).unwrap();
+        let padding = compressed.len().checked_sub(payload.len()).unwrap();
+        let original = payload.as_ptr();
+        let (algorithm, body) = compress_auto_with_padding(payload, padding).unwrap();
+        assert_eq!(algorithm, Compression::None);
+        assert_eq!(body.as_ptr(), original);
+    }
+
     #[test]
     fn canonical_gpu_cutoff_stays_above_measured_cuda_window() {
         let h = get();

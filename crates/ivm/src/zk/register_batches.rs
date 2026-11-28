@@ -12,7 +12,6 @@
 
 use super::{RegEvent, SharedRegLog};
 use crate::VMError;
-use crate::error::VmDeferral;
 use std::{
     cell::RefCell,
     marker::PhantomData,
@@ -280,16 +279,16 @@ impl RegEventBatch {
                 return Ok(None);
             };
             match state.quota {
-                Quota::Preparing(_) => return Err(VMError::Deferred(VmDeferral::HostUnavailable)),
+                Quota::Preparing(_) => return Err(VMError::HostUnavailable),
                 Quota::Ready { remaining, .. } if rows > remaining => {
-                    return Err(VMError::Deferred(VmDeferral::HostUnavailable));
+                    return Err(VMError::HostUnavailable);
                 }
                 _ => {}
             }
             let id = local
                 .next_batch
                 .checked_add(1)
-                .ok_or(VMError::Deferred(VmDeferral::HostUnavailable))?;
+                .ok_or(VMError::HostUnavailable)?;
             local.next_batch = id;
             let state = local.state.as_mut().expect("original enabled scope");
             let parent = match std::mem::take(&mut state.quota) {

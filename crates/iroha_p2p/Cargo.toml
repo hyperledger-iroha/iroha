@@ -49,6 +49,8 @@ rustls = { workspace = true, features = ["ring"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 
 [features]
+default = ["native-transport-aead"]
+native-transport-aead = ["iroha_crypto/native-transport-aead"]
 # Non-shipping adapters for Criterion measurements of the production record path.
 bench = []
 # Test-only Sumeragi §13.4 mutations; refused in ordinary dependency builds.

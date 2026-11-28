@@ -1009,6 +1009,63 @@ fn clear_preserves_locked_files_and_directory_identity() {
 }
 
 #[test]
+fn clear_internal_snapshot_links_keeps_the_original_ownership_lock() {
+    let (_temporary, store) = store();
+    let lock = store.open_lock("owner.lock").unwrap();
+    lock.try_lock().unwrap();
+    let previous = store.create_child("previous").unwrap();
+    let current = store.create_child("current").unwrap();
+    previous
+        .write_atomic("chunk", b"snapshot", PublishMode::CreateNew)
+        .unwrap();
+    std::fs::hard_link(previous.path().join("chunk"), current.path().join("chunk")).unwrap();
+    drop((previous, current));
+
+    store
+        .clear_contents_with_internal_links_preserving(&["owner.lock"])
+        .unwrap();
+    assert_eq!(
+        store.entries(3).unwrap(),
+        [std::ffi::OsString::from("owner.lock")]
+    );
+    assert_eq!(
+        FileIdentity::of(&store.open_read("owner.lock").unwrap()).unwrap(),
+        FileIdentity::of(&lock).unwrap()
+    );
+}
+
+#[test]
+fn clear_internal_snapshot_links_refuses_external_or_preserved_aliases_before_deleting() {
+    let (temporary, store) = store();
+    let lock = store.open_lock("owner.lock").unwrap();
+    lock.try_lock().unwrap();
+    store
+        .write_atomic("context", b"original", PublishMode::CreateNew)
+        .unwrap();
+    let child = store.create_child("snapshot").unwrap();
+    child
+        .write_atomic("chunk", b"bytes", PublishMode::CreateNew)
+        .unwrap();
+    let outside = temporary.path().join("external-alias");
+    std::fs::hard_link(child.path().join("chunk"), &outside).unwrap();
+    assert!(
+        store
+            .clear_contents_with_internal_links_preserving(&["owner.lock"])
+            .is_err()
+    );
+    assert_eq!(store.read("context", 8).unwrap().as_slice(), b"original");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"bytes");
+    std::fs::remove_file(outside).unwrap();
+    std::fs::hard_link(store.path().join("owner.lock"), child.path().join("alias")).unwrap();
+    assert!(
+        store
+            .clear_contents_with_internal_links_preserving(&["owner.lock"])
+            .is_err()
+    );
+    assert_eq!(child.read("chunk", 5).unwrap().as_slice(), b"bytes");
+}
+
+#[test]
 fn clear_rejects_shared_entries_and_missing_preserved_files() {
     let (_temporary, store) = store();
     store

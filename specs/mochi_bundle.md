@@ -108,6 +108,17 @@ The inventory is sorted by relative path; its hashes need authenticated release
 provenance before they establish download trust.
 macOS archive creation omits AppleDouble records and host extended attributes so
 extraction installs only the inventoried file content and manifest.
+The packager streams native tar output into a single gzip member. It compresses
+up to four 1 MiB chunks concurrently. Each chunk can reference the preceding
+32 KiB, and the packager combines chunk CRCs in stream order.
+To measure compression on an existing native package, use its bundle name in
+this example from the repository root.
+
+```sh
+tar -cf target/mochi-bench.tar -C target/mochi-bundle mochi-macos-aarch64-release
+MOCHI_BENCH_TAR="$PWD/target/mochi-bench.tar" cargo test --locked -p xtask --features dev-tools \
+  --bin xtask measure_archive_compression -- --ignored --nocapture
+```
 
 `--smoke` first checks the exact retained profile image and packaged Kagami network-name
 projection. It then runs the packaged Kagami from an empty workspace with an empty `PATH`.

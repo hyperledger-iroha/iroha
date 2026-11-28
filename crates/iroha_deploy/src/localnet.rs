@@ -363,8 +363,7 @@ pub(crate) fn prepare_localnet_at(
 }
 
 /// Committee size of managed developer networks.
-/// Number of validators in a managed local generation.
-pub(crate) const MANAGED_PEERS: u16 = 4;
+const MANAGED_PEERS: u16 = 4;
 
 /// Where and how a generation is published.
 #[derive(Clone, Copy)]

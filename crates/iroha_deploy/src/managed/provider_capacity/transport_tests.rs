@@ -130,7 +130,7 @@ fn unproved_capacity_checkpoint_refuses_before_http_and_preserves_original() {
         &coordinator,
         &directory,
         &original,
-        now_ms().unwrap() + 600_000,
+        || now_ms().unwrap() + 600_000,
         &options(),
     );
     let bytes = directory.read("original.nrt", 512 * 1024).unwrap();
@@ -173,7 +173,7 @@ fn capacity_wallet503_reopen_preserves_original_wire_and_single_dispatch() {
         &coordinator,
         &directory,
         &original,
-        now_ms().unwrap() + 600_000,
+        || now_ms().unwrap() + 600_000,
         &options,
     );
     let original_bytes = directory.read("original.nrt", 256 * 1024).unwrap();

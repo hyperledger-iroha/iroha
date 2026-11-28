@@ -218,22 +218,7 @@ name = "status_tail"
 harness = false
 
 [[bench]]
-name = "torii_http_stack"
-harness = false
-required-features = ["app_api", "telemetry", "test-fixtures"]
-
-[[bench]]
 name = "torii_hot_paths"
-harness = false
-required-features = ["app_api", "bench"]
-
-[[bench]]
-name = "signed_query_paging"
-harness = false
-required-features = ["node-api", "bench", "test-fixtures"]
-
-[[bench]]
-name = "stream_fanout"
 harness = false
 required-features = ["app_api", "bench"]
 
@@ -241,11 +226,6 @@ required-features = ["app_api", "bench"]
 name = "collection_metadata"
 harness = false
 required-features = ["app_api", "bench"]
-
-[[bench]]
-name = "collection_http_pages"
-harness = false
-required-features = ["app_api", "bench", "test-fixtures"]
 
 [[test]]
 name = "taira_app_contracts"

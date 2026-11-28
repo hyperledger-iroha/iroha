@@ -1174,8 +1174,8 @@ pub mod network {
         nonzero!(128 * 1024 * 1024_usize);
     /// Maximum low-priority stream wire bytes retained per peer, including frame prefixes; the
     /// inbound transport mirrors this as separate process-wide source and alignment-scratch pools.
-    /// This funds plaintext and encryption copies for both 17 MiB `BlockSync` and gossip
-    /// classes, plus their bounded envelopes, without sharing either class's reservation.
+    /// Each 17 MiB `BlockSync` and gossip class has a separate writer reservation for
+    /// twice its maximum plaintext plus its bounded envelope.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES: NonZeroUsize =
         nonzero!(72 * 1024 * 1024_usize);
     /// Maximum encrypted high-priority outbound frames retained per peer.
@@ -3031,8 +3031,6 @@ pub mod torii {
     pub const DA_REPLAY_CACHE_MAX_SEQUENCE_LAG: u64 = 4_096;
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     pub const DA_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(1usize);
-    /// Total retained DA shard custody charge per manifest spool (4 GiB).
-    pub const DA_SOURCE_STORAGE_BUDGET_BYTES: std::num::NonZeroU64 = nonzero!(4_294_967_296u64);
     /// Maximum number of DA spool batches queued for async disk persistence.
     pub const DA_SPOOL_QUEUE_CAPACITY: NonZeroUsize = nonzero!(1024usize);
     /// Maximum number of DA spool batches flushed by one worker write pass.

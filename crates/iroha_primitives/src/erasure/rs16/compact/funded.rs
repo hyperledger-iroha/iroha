@@ -151,7 +151,7 @@ fn fill_zeroed<T: Copy>(buffer: &mut ChargedBuffer<T>, zeros: &[T; ZERO_BLOCK]) 
 /// # Errors
 /// Returns a resource error when the exact backing cannot be reserved or allocated,
 /// or [`CodecAllocationError::Codec`] when the payload does not fit the shape or
-/// the encoding matrix cannot be inverted.
+/// the parity coefficients are undefined.
 pub fn encode_funded(
     shape: CompactShape,
     payload: &[u8],
@@ -163,6 +163,40 @@ pub fn encode_funded(
         .map_err(CodecAllocationError::Codec)?;
     Ok(Encoded { shape, codeword })
 }
+/// Verify every canonical row from a complete payload using one original-pool reservation.
+/// The callback may stop verification at the first mismatch by returning false.
+///
+/// # Errors
+/// Returns a resource error when either scratch allocation is refused, or a codec
+/// error when the payload does not fit the shape or the coefficients are undefined.
+pub fn verify_rows_funded(
+    shape: CompactShape,
+    payload: &[u8],
+    budget: &AllocationBudget,
+    accept: impl FnMut(usize, &[u8]) -> bool,
+) -> Result<bool, CodecAllocationError> {
+    let rows = shape.verification_scratch_bytes();
+    let words = shape.verification_scratch_words();
+    let bytes = layout::<u8>(rows)?
+        .size()
+        .checked_add(layout::<u16>(words)?.size())
+        .ok_or(CodecAllocationError::Admission(
+            AllocationRefusal::DemandOverflow,
+        ))?;
+    let mut reservation = budget
+        .try_reserve_bytes(bytes)
+        .map_err(CodecAllocationError::Admission)?;
+    let mut rows = ChargedBuffer::from_reservation(rows, &mut reservation)
+        .map_err(CodecAllocationError::Allocation)?;
+    let mut words = ChargedBuffer::from_reservation(words, &mut reservation)
+        .map_err(CodecAllocationError::Allocation)?;
+    fill_zeroed(&mut rows, &ZERO_BYTES);
+    fill_zeroed(&mut words, &ZERO_WORDS);
+    shape
+        .verify_encoded_rows(payload, rows.as_mut_slice(), words.as_mut_slice(), accept)
+        .map_err(CodecAllocationError::Codec)
+}
+
 /// Recover, compare all original chunk commitments and canonical padding before exposing owners.
 ///
 /// # Errors
@@ -229,14 +263,47 @@ mod tests {
         }
     }
 
+    /// The full 16 MiB layout needs only one 256 KiB row and eight field coefficients.
+    #[test]
+    fn streamed_verification_prepays_exact_row_scratch_and_refunds_every_exit() {
+        let shape = CompactShape::new(16 << 20, 4, 2, 256 << 10).unwrap();
+        assert_eq!(shape.verification_scratch_bytes(), 256 << 10);
+        assert_eq!(shape.verification_scratch_words(), 8);
+        let shape = CompactShape::new(259, 4, 2, 64).unwrap();
+        // Terminal row width is two bytes and the final data byte needs padding.
+        assert_eq!(shape.verification_scratch_bytes(), 66);
+        let exact = 66 + 8 * 2;
+        let payload = reference::bytes(1234, 259);
+        let expected = reference::compact_encode(&payload, 4, 2, 64);
+        let budget = AllocationBudget::new(exact);
+        assert!(
+            verify_rows_funded(shape, &payload, &budget, |index, row| {
+                assert_eq!(budget.reserved_bytes(), exact);
+                row == &expected[shape.chunk_range(index).unwrap()]
+            })
+            .unwrap()
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert!(!verify_rows_funded(shape, &payload, &budget, |_, _| false).unwrap());
+        assert_eq!(budget.reserved_bytes(), 0);
+        budget.set_limit_bytes(exact - 1);
+        assert!(matches!(
+            verify_rows_funded(shape, &payload, &budget, |_, _| panic!(
+                "short admission must precede verification"
+            )),
+            Err(CodecAllocationError::Admission(_))
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
     /// Funded jobs reserve exactly the shape's backing once, retain only their outputs'
     /// charges, refund everything on codec rejection, and match the reference codeword.
     #[test]
     fn funded_jobs_charge_exact_backing_and_match_reference() {
         for (k, m, row, len, scratch_bytes) in [
-            (4, 2, 256 * 1024, 1_048_579, 40),
-            (3, 3, 64, 1000, 36),
-            (1, 1, 2, 1, 8),
+            (4, 2, 256 * 1024, 1_048_579, 32),
+            (3, 3, 64, 1000, 30),
+            (1, 1, 2, 1, 6),
         ] {
             let payload = reference::bytes(0xF00D ^ len as u64, len);
             let shape = CompactShape::new(len, k, m, row).unwrap();

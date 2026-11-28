@@ -899,7 +899,7 @@ impl LiveQueryStoreHandle {
         Ok(request)
     }
     /// Decode an ordinary cursor's archived Start under explicit schema limits
-    /// and verify that it re-encodes to exactly the retained canonical bytes.
+    /// and verify canonicality with one bounded re-encode buffer.
     ///
     /// The lookup neither advances the cursor nor refreshes its idle timer.
     /// Torii uses it to route and authorize a continuation by the Start that
@@ -927,12 +927,13 @@ impl LiveQueryStoreHandle {
         if !matches!(request, QueryRequest::Start(_)) {
             return Err(QueryExecutionFail::Expired);
         }
-        // Stream the canonical V1 re-encoding over the retained bytes instead of
-        // materializing a second frame. Any differing byte, a longer or shorter
-        // canonical frame, or a suffix fails exactly as the byte comparison did;
-        // the length ceiling was enforced on the archive above.
-        norito::verify_exact_canonical_frame(&request, archive.as_ref())
+        let _canonical_flags =
+            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        let canonical = norito::core::to_bytes_bounded(&request, max_archive_bytes)
             .map_err(|_| QueryExecutionFail::Expired)?;
+        if canonical.as_slice() != archive.as_ref() {
+            return Err(QueryExecutionFail::Expired);
+        }
         Ok(request)
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -1235,125 +1236,6 @@ mod tests {
         );
         drop(response_lease);
         assert_eq!(released.load(Ordering::SeqCst), total);
-    }
-    /// The buffered canonical check that streaming verification replaced: one
-    /// bounded canonical re-encode compared byte for byte with the archive.
-    fn buffered_canonical_revalidation(
-        archive: &[u8],
-        max_archive_bytes: usize,
-        decode_limits: norito::DecodeLimits,
-    ) -> Result<QueryRequest, QueryExecutionFail> {
-        if archive.len() > max_archive_bytes {
-            return Err(QueryExecutionFail::Expired);
-        }
-        let request: QueryRequest = norito::decode_from_bytes_with_limits(archive, decode_limits)
-            .map_err(|_| QueryExecutionFail::Expired)?;
-        if !matches!(request, QueryRequest::Start(_)) {
-            return Err(QueryExecutionFail::Expired);
-        }
-        let _canonical_flags =
-            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        let canonical = norito::core::to_bytes_bounded(&request, max_archive_bytes)
-            .map_err(|_| QueryExecutionFail::Expired)?;
-        if canonical.as_slice() != archive {
-            return Err(QueryExecutionFail::Expired);
-        }
-        Ok(request)
-    }
-    fn canonical_revalidation_outcome(
-        outcome: Result<QueryRequest, QueryExecutionFail>,
-    ) -> Result<Vec<u8>, QueryExecutionFail> {
-        outcome.map(|request| norito::encode_canonical(&request).expect("encode accepted Start"))
-    }
-    #[test]
-    fn bounded_revalidation_streams_the_buffered_canonical_decision() {
-        let limits = ordinary_test_limits();
-        let max_archive_bytes = usize::try_from(limits.max_revalidation_archive_bytes())
-            .expect("test archive ceiling fits usize");
-        let decode_limits = limits.revalidation_decode_limits();
-        let start = QueryRequest::Start(iroha_data_model::query::QueryWithParams {
-            query: (),
-            query_payload: vec![1, 2, 3],
-            item: iroha_data_model::query::QueryItemKind::RoleId,
-            predicate_bytes: vec![7; 24],
-            selector_bytes: vec![9; 4],
-            params: QueryParams {
-                fetch_size: FetchSize::new(Some(nonzero!(8_u64))),
-                ..QueryParams::default()
-            },
-        });
-        let canonical = norito::encode_canonical(&start).expect("canonical Start archive");
-        let mut trailing = canonical.clone();
-        trailing.push(0);
-        let truncated = canonical[..canonical.len() - 1].to_vec();
-        let fixed = norito::encode_canonical_with_layout(&start, norito::core::WireLayout::Fixed)
-            .expect("fixed-width Start frame");
-        let dense = norito::encode_canonical_with_layout(&start, norito::core::WireLayout::Dense)
-            .expect("dense Start frame");
-        assert_ne!(fixed, canonical);
-        assert_ne!(dense, canonical);
-        let continuation = norito::encode_canonical(&QueryRequest::Continue(ForwardCursor {
-            query: "ab".repeat(32),
-            cursor: nonzero!(8_u64),
-            gas_budget: None,
-        }))
-        .expect("canonical Continue frame");
-        let cases = [
-            ("canonical", canonical.clone(), max_archive_bytes, true),
-            (
-                "canonical at the ceiling",
-                canonical.clone(),
-                canonical.len(),
-                true,
-            ),
-            (
-                "canonical over the ceiling",
-                canonical.clone(),
-                canonical.len() - 1,
-                false,
-            ),
-            ("trailing byte", trailing, max_archive_bytes, false),
-            ("truncated", truncated, max_archive_bytes, false),
-            ("fixed-width layout", fixed, max_archive_bytes, false),
-            ("dense layout", dense, max_archive_bytes, false),
-            ("continuation", continuation, max_archive_bytes, false),
-        ];
-        let handle = LiveQueryStore::start_test();
-        for (label, archive, ceiling, accepted) in cases {
-            let (_, _, cursor) = handle
-                .handle_iter_start(two_item_permission_iterator(), &ALICE_ID, None)
-                .expect("store cursor")
-                .into_parts();
-            let cursor = cursor.expect("continuation");
-            handle
-                .bind_revalidation_request(&cursor, &ALICE_ID, archive.clone())
-                .expect("bind archive");
-            let streamed =
-                canonical_revalidation_outcome(handle.ordinary_revalidation_request_bounded(
-                    &cursor,
-                    &ALICE_ID,
-                    u64::try_from(ceiling).expect("ceiling fits u64"),
-                    decode_limits,
-                ));
-            let buffered = canonical_revalidation_outcome(buffered_canonical_revalidation(
-                &archive,
-                ceiling,
-                decode_limits,
-            ));
-            assert_eq!(
-                streamed, buffered,
-                "{label}: same decision as the buffered check"
-            );
-            if accepted {
-                assert_eq!(streamed.as_deref(), Ok(canonical.as_slice()), "{label}");
-            } else {
-                assert_eq!(streamed, Err(QueryExecutionFail::Expired), "{label}");
-            }
-            let next = handle
-                .handle_iter_continue(cursor, &ALICE_ID)
-                .expect("revalidation must not consume the cursor");
-            assert_eq!(next.batch.len(), 1, "{label}");
-        }
     }
     #[test]
     fn bounded_revalidation_rejects_hostile_field_before_cursor_mutation() {

@@ -4,16 +4,9 @@ use super::*;
 
 const MAX_RANGE_ROWS: usize = 8_192;
 
-/// A read-only original table visit refused its bound or retained the consumer's error.
-/// This local outcome has no codec and grants no authority to a reconstructed tree.
-#[derive(Debug, thiserror::Error)]
-pub enum StateTableVisitError<E> {
-    /// Invalid table identity or a complete table above the caller's bound.
-    #[error(transparent)]
-    Tree(#[from] KeyedStateError),
-    /// Original consumer refusal, returned unchanged before visiting another row.
-    #[error("original State table consumer: {0}")]
-    Consumer(E),
+enum RankBound {
+    BeforeKey,
+    AfterTable,
 }
 
 #[derive(
@@ -61,36 +54,6 @@ pub struct StateRangeProofV1 {
 }
 
 impl KeyedStateTreeV1 {
-    /// Visit every original row of one exact table, in canonical bare-key order.
-    /// The visitor borrows the immutable tree's retained bytes; this method allocates
-    /// nothing, creates no proof, and changes no tree or allocation owner. It checks
-    /// the complete row count before invoking the consumer. A missing table is empty.
-    /// Authority must come from the independently authenticated owner of this tree.
-    /// # Errors
-    /// Invalid table identity, too many rows, or the unchanged original consumer error.
-    pub fn visit_table<E>(
-        &self,
-        table: &str,
-        max_rows: u64,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
-    ) -> Result<u64, StateTableVisitError<E>> {
-        if !StateKeyV1::valid_table_id(table) || table.len() >= u32::MAX as usize / 9 {
-            return Err(KeyedStateError::InvalidKey.into());
-        }
-        let start = self.partition(|leaf| leaf.table() < table.as_bytes());
-        let end = self.partition(|leaf| leaf.table() <= table.as_bytes());
-        let count = end - start;
-        if count > max_rows {
-            return Err(KeyedStateError::Capacity.into());
-        }
-        for rank in start..end {
-            let leaf = self.at_rank(rank).ok_or(KeyedStateError::Count)?;
-            visit(&leaf.encoded_key()[table.len() + 1..], leaf.value())
-                .map_err(StateTableVisitError::Consumer)?;
-        }
-        Ok(count)
-    }
-
     fn at_rank(&self, mut rank: u64) -> Option<&Leaf> {
         if rank >= self.len() {
             return None;
@@ -113,18 +76,49 @@ impl KeyedStateTreeV1 {
         }
     }
 
-    fn partition(&self, mut less: impl FnMut(&Leaf) -> bool) -> u64 {
-        let mut lo = 0;
-        let mut hi = self.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if less(self.at_rank(mid).expect("rank is within map")) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+    /// Count rows below a fence in at most two descents of the compressed trie.
+    fn bound_rank(&self, key: &StateKeyV1, bound: RankBound) -> u64 {
+        let mut rank = 0;
+        let Some(terminal) = self.seek(key, |_, right, sibling| {
+            if right {
+                rank += sibling.summary.count;
             }
+        }) else {
+            return 0;
+        };
+        let after_table =
+            matches!(bound, RankBound::AfterTable) && terminal.table() == key.table.as_bytes();
+        let (split, after) = if after_table {
+            // All leaves sharing table + NUL form one subtree. Include it whole.
+            (((key.table.len() + 1) * 9) as u32, true)
+        } else if let Some(bit) = key.first_diff(terminal.encoded_key()) {
+            // Before the first differing bit, each right turn skips a whole
+            // left subtree. At that bit every remaining leaf agrees with the
+            // terminal, so the query sorts before or after the entire subtree.
+            // If the terminal has a different table, the requested table is
+            // absent, so its end and the key have the same insertion rank.
+            (bit, key.right(bit))
+        } else {
+            return rank;
+        };
+
+        rank = 0;
+        let mut node = self.top.as_ref().expect("seek found a terminal");
+        while let Kind::Branch { bit, children } = &node.kind {
+            if *bit >= split {
+                break;
+            }
+            let right = key.right(*bit);
+            if right {
+                rank += children[0].summary.count;
+            }
+            node = &children[usize::from(right)];
         }
-        lo
+        if after {
+            rank + node.summary.count
+        } else {
+            rank
+        }
     }
 
     fn boundary(&self, rank: u64) -> Result<Boundary, KeyedStateError> {
@@ -156,17 +150,16 @@ impl KeyedStateTreeV1 {
             key: lower.to_vec(),
         };
         lo.validate()?;
-        let start =
-            self.partition(|leaf| leaf.encoded_key().iter().copied().cmp(lo.bytes()).is_lt());
+        let start = self.bound_rank(&lo, RankBound::BeforeKey);
         let end = if let Some(end) = upper {
             let hi = StateKeyV1 {
                 table: table.into(),
                 key: end.to_vec(),
             };
             hi.validate()?;
-            self.partition(|leaf| leaf.encoded_key().iter().copied().cmp(hi.bytes()).is_lt())
+            self.bound_rank(&hi, RankBound::BeforeKey)
         } else {
-            self.partition(|leaf| leaf.table() <= table.as_bytes())
+            self.bound_rank(&lo, RankBound::AfterTable)
         };
         let count = usize::try_from(end - start).map_err(|_| KeyedStateError::Capacity)?;
         if count > max_rows.min(MAX_RANGE_ROWS) {

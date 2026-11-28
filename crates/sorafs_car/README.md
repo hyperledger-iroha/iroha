@@ -33,6 +33,9 @@ Right now it exposes:
   `ingest_bytes`, plan-based ingestion, proof construction, and deterministic
   sampling all return structured errors; allocation, source-I/O, and digest
   failures are never represented as a successful empty result.
+- The Unix directory sink stores long runs of zero pages, including those between
+  data extents, as holes on supporting filesystems. The minimum run is 64 KiB.
+  Digest checks, file lengths, and provider capacity accounting cover all logical bytes.
 - With the `manifest` feature, `musubi::MusubiBundleVerifierV1` revalidates a
   bounded plan and exact canonical CAR against `MusubiArchiveCommitmentV1`,
   parses the mandatory descriptor, semantic manifest, and verification lock,

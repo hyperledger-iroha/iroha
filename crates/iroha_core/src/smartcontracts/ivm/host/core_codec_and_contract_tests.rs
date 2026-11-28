@@ -56,12 +56,9 @@ fn host_codec_bytes_hash_gas_and_lengths_ignore_ambient_layout() {
     assert!(matches!(
         (
             &(CoreHost::decode_name_payload(&alternate_name)),
-            &(ivm::VMError::Trap(VmTrap::DecodeError))
+            &(ivm::VMError::DecodeError)
         ),
-        (
-            Err(ivm::VMError::Trap(VmTrap::DecodeError)),
-            ivm::VMError::Trap(VmTrap::DecodeError)
-        )
+        (Err(ivm::VMError::DecodeError), ivm::VMError::DecodeError)
     ));
     assert_eq!(
         decode_canonical_norito::<StatePath>(&canonical_path)
@@ -367,19 +364,11 @@ fn authenticated_test_probe_setup_gas_matches_real_root_and_staging_work() {
         fn as_any(&mut self) -> &mut dyn std::any::Any {
             self
         }
-        fn prepare_syscall(
-            &self,
-            _number: u32,
-            _vm: ivm::host::SyscallQuote<'_>,
-        ) -> Result<u64, ivm::VMError> {
+        fn prepare_syscall(&self, _number: u32, _vm: &IVM) -> Result<u64, ivm::VMError> {
             Ok(0)
         }
-        fn syscall(
-            &mut self,
-            _number: u32,
-            vm: &mut dyn ivm::host::SyscallContext,
-        ) -> Result<u64, ivm::VMError> {
-            self.0 = Some(vm.quote().remaining_gas());
+        fn syscall(&mut self, _number: u32, vm: &mut IVM) -> Result<u64, ivm::VMError> {
+            self.0 = Some(vm.remaining_gas());
             Ok(0)
         }
     }
@@ -464,11 +453,11 @@ fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scop
     assert!(matches!(
         (
             &(host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm)),
-            &(ivm::VMError::Trap(VmTrap::PermissionDenied))
+            &(ivm::VMError::PermissionDenied)
         ),
         (
-            Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
-            ivm::VMError::Trap(VmTrap::PermissionDenied)
+            Err(ivm::VMError::PermissionDenied),
+            ivm::VMError::PermissionDenied
         )
     ));
 }
@@ -1211,7 +1200,7 @@ seiyaku ProtectedPages { permission ReadState; permission WriteState;
         let error = result.expect_err("cursor possession cannot grant ReadState");
         assert!(matches!(
             error.as_unmetered(),
-            VmErrorRef::Trap(VmTrap::PermissionDenied)
+            ivm::VMError::PermissionDenied
         ));
         assert_eq!(
             vm.register(10),
@@ -1291,10 +1280,10 @@ seiyaku GrantPolicy {
             let result = host.syscall(syscall, &mut vm);
             if declaration != "Admin" {
                 assert!(matches!(
-                    (&(result), &(ivm::VMError::Trap(VmTrap::PermissionDenied))),
+                    (&(result), &(ivm::VMError::PermissionDenied)),
                     (
-                        Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
-                        ivm::VMError::Trap(VmTrap::PermissionDenied)
+                        Err(ivm::VMError::PermissionDenied),
+                        ivm::VMError::PermissionDenied
                     )
                 ));
                 assert!(host.queued.is_empty());

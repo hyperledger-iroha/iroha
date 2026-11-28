@@ -13,8 +13,9 @@
 //! with the same `key`.
 //!
 //! [`crate::encryption::SymmetricEncryptor`] accepts the algorithms that implement
-//! [`crate::encryption::Cipher`]. [`crate::encryption::ChaCha20Poly1305`] is the only one,
-//! as it is the only one used by the Iroha p2p transport protocol.
+//! [`crate::encryption::Cipher`]. P2P uses [`TransportChaCha20Poly1305`] for its RFC 8439 records.
+//! On x86-64 and AArch64 Linux and macOS, the `native-transport-aead` feature selects AWS-LC's
+//! CPU-dispatched kernels. Other builds use [`ChaCha20Poly1305`], the RustCrypto implementation.
 //!
 //! Every encryptor method runs the cipher through the two [`crate::encryption::Cipher`]
 //! kernels. They are monomorphic functions of this crate, so a consumer executes the code
@@ -25,10 +26,26 @@
 use crate::SessionKey;
 use aead::{AeadCore, AeadInOut, KeyInit, TagPosition};
 pub use chacha20poly1305::ChaCha20Poly1305;
+#[cfg(all(
+    feature = "native-transport-aead",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "transport_native.rs"]
+mod transport;
+#[cfg(not(all(
+    feature = "native-transport-aead",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+mod transport {
+    pub use super::ChaCha20Poly1305 as TransportChaCha20Poly1305;
+}
 use rand::rngs::SysError;
 use rand::rngs::SysRng;
 use rand_core::TryRng;
 use std::{convert::TryFrom, mem, vec::Vec};
+pub use transport::TransportChaCha20Poly1305;
 /// An error that can occur during encryption or decryption
 #[derive(thiserror::Error, Debug, Clone, Copy)]
 pub enum Error {
@@ -584,3 +601,6 @@ mod initialized_tests;
 
 #[cfg(test)]
 mod kernel_tests;
+
+#[cfg(test)]
+mod transport_tests;

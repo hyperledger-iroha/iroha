@@ -790,10 +790,7 @@ fn paid_payload_and_signed_body_refuse_semantic_replacement_without_changing_ori
 fn same_body_retired_wallet_prefix_finishes_before_outer_terminal_closure() {
     use crate::managed::native_operation::authorization::DispatchAuthorization;
     let _guard = crate::managed::native_test_guard();
-    // The same signed body must outlive two real reads and request reservations
-    // before its expiry is allowed to close the outer body.
-    let fixture = Fixture::predecessor_with_renewal_validity(30_000);
-    fixture.wait_renewable();
+    let fixture = ready();
     let history = retain_body(&fixture);
     let first = retain_request(&fixture, &history, 3_000);
     let account = fixture.owner.wallet().unwrap();
@@ -822,7 +819,7 @@ fn same_body_retired_wallet_prefix_finishes_before_outer_terminal_closure() {
             .is_none()
     );
     assert!(!second.wallet_path().exists());
-    wait_until(expiry(&history), Duration::from_secs(32));
+    wait_until(expiry(&history), Duration::from_secs(10));
     let mut body_turn = fixture.renewal_turn();
     let retained = reopen(&fixture);
     let live = body_turn
@@ -995,9 +992,13 @@ fn body_ordinal_and_cumulative_frame_bounds_refuse_without_wrapping_or_mutating_
 #[test]
 fn expired_reserved_successor_keeps_one_claim_per_turn_and_later_fresh_turn_progresses() {
     let _guard = crate::managed::native_test_guard();
-    let fixture = ready();
+    // Preserve enough time to retain the genuine predecessor and both original reservations.
+    let validity_ms = 2 * crate::managed::native_operation::test_support::EXPIRY_FIXTURE_WINDOW_MS;
+    let expiry_wait = Duration::from_millis(validity_ms) + Duration::from_secs(2);
+    let fixture = Fixture::predecessor_with_renewal_validity(validity_ms);
+    fixture.wait_renewable();
     let first = retain_body(&fixture);
-    wait_until(expiry(&first), Duration::from_secs(10));
+    wait_until(expiry(&first), expiry_wait);
     let (_, current) = fixture.current();
     let mut original_turn = fixture.renewal_turn();
     let live = original_turn
@@ -1026,7 +1027,7 @@ fn expired_reserved_successor_keeps_one_claim_per_turn_and_later_fresh_turn_prog
             .unsigned
             .statement
             .expires_at_unix_ms,
-        Duration::from_secs(10),
+        expiry_wait,
     );
     // A fresh invocation may complete this exact prior selection but owns only one replacement
     // claim. It may not silently issue another epoch or redraw a second target in this turn.

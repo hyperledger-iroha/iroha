@@ -1,12 +1,9 @@
-//! Eight-validator attachment checks through the installed CLI and native macOS window.
+//! Eight-validator attachment checks through the installed native CLI.
 //!
 //! All authority material is independently generated in owner-private temporary
 //! custody. The parent is a disposable native Global root, never public Taira. This fixture
 //! establishes no release, native-platform matrix or reference-host latency qualification.
 
-#[cfg(target_os = "macos")]
-#[path = "attachment_installed_tests/desktop.rs"]
-mod desktop;
 #[path = "attachment_installed_tests/parent.rs"]
 mod parent;
 #[path = "attachment_installed_tests/timing.rs"]

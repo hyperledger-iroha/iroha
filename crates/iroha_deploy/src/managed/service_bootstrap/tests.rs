@@ -1,7 +1,10 @@
 //! Parent intent custody and real HTTP refusal; these tests never stand in for native completion.
 
 use super::*;
-use crate::managed::native_operation::{now_ms, test_support::UnavailablePeers};
+use crate::managed::native_operation::{
+    now_ms,
+    test_support::{UnavailablePeers, request_only_expiry_deadline, wait_for_original_expiry},
+};
 use iroha_data_model::transaction::FeePaymentIntent;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::{collections::BTreeMap, io, time::Duration};
@@ -474,7 +477,9 @@ fn readonly_and_expired_bootstrap_never_create_child_transactions_or_renew_origi
     let (_temporary, prepared) = fixture("bootstrap-readonly");
     let mut owner = ManagedServiceBootstrap::open(&prepared).unwrap();
     let mut opts = options();
-    opts.deadline = Instant::now() + Duration::from_secs(2);
+    // Authorization runs the real dependency graph and census before it issues the epoch whose
+    // UTC deadline comes from this I/O bound. Give that work the shared expiry fixture window.
+    opts.deadline = request_only_expiry_deadline();
     let authorization = owner.authorize_test_startup(&opts).unwrap().unwrap();
     let directory = owner.authority.directory.open_child("initial").unwrap();
     let original = read_original(&directory, &owner.authority)
@@ -504,19 +509,7 @@ fn readonly_and_expired_bootstrap_never_create_child_transactions_or_renew_origi
 
     // Let the actually issued epoch expire. Neither recovery nor an advance with the old
     // capability may mint another epoch, rewrite UTC, or fabricate an enrollment body.
-    let utc = authorization.test_terms().signing_deadline_unix_ms;
-    let wait_limit = Instant::now() + Duration::from_secs(3);
-    loop {
-        let now = now_ms().unwrap();
-        if now >= utc {
-            break;
-        }
-        assert!(
-            Instant::now() < wait_limit,
-            "original UTC did not elapse within bounded wait"
-        );
-        std::thread::sleep(Duration::from_millis((utc - now).min(20)));
-    }
+    wait_for_original_expiry(authorization.test_terms().signing_deadline_unix_ms);
     assert!(matches!(
         owner.recover(options().deadline).unwrap(),
         ServiceBootstrapProgress::Pending {

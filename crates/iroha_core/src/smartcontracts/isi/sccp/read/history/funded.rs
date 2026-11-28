@@ -42,11 +42,11 @@ pub enum SccpHistoryReadError {
     Backing(#[from] PrepaidBufferError),
 }
 
-/// Explicit cache of every complete perfect subtree of at least 32 leaves.
+/// Explicit cache of completed subtrees of 32, 128, 512, … leaves.
 ///
 /// Backing is prepaid and retained in its original pool. No global singleton or request
-/// lease is created here. Nodes use append-only postorder; doubling physical capacity gives
-/// amortized constant-time append without a separately allocated level/offset graph.
+/// lease is created here. Nodes use append-only postorder over groups of four children.
+/// Intermediate binary roots cost one ordinary SCCP node hash and no leaf reads.
 #[derive(Default)]
 pub struct SccpHistoryNodeCache {
     covered: u64,
@@ -74,6 +74,7 @@ impl RetainedSccpHistoryPath {
     }
 }
 
+/// Immutable view of one history, including the canonical peaks for its size.
 pub trait BorrowedHistorySource {
     fn size(&self) -> u64;
     fn peaks(&self) -> &[Hash];
@@ -97,6 +98,7 @@ pub struct HistoryDraft<'a> {
     source: &'a dyn BorrowedHistorySource,
     index: u64,
     size: u64,
+    latest_root: Option<Hash>,
     new_capacity: Option<usize>,
     path_len: usize,
 }
@@ -118,23 +120,39 @@ fn array_bytes(count: usize) -> Result<usize, AllocationRefusal> {
         .size())
 }
 fn node_count(chunks: u64) -> Result<usize, SccpHistoryReadError> {
-    usize::try_from(
-        chunks
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_sub(u64::from(chunks.count_ones())))
-            .ok_or(SccpHistoryReadError::Inconsistent)?,
-    )
-    .map_err(|_| AllocationRefusal::DemandOverflow.into())
+    // Sum floor(chunks / 4^k) over k >= 0. In base four this is
+    // (4 * chunks - sum of digits) / 3. Each digit has a low and a high bit.
+    let low_bits = 0x5555_5555_5555_5555_u64;
+    let digit_sum = (chunks & low_bits).count_ones() + 2 * (chunks & !low_bits).count_ones();
+    let count = chunks
+        .checked_mul(4)
+        .ok_or(SccpHistoryReadError::Inconsistent)?;
+    usize::try_from((count - u64::from(digit_sum)) / 3)
+        .map_err(|_| AllocationRefusal::DemandOverflow.into())
 }
-// Postorder position of one completed chunk-tree subtree. Its completion appends this
-// root, then any larger carries; subtract only those larger carries from the final length.
+// Keep the binary cache's allocation boundaries. A binary postorder buffer of
+// 2^k slots (k >= 2) holds up to 2^(k-1) + 1 chunks. At that last chunk it
+// contains exactly 2^k nodes. Reserve only the retained nodes for that horizon.
+fn cache_capacity(chunks: u64) -> Result<usize, SccpHistoryReadError> {
+    let horizon = match chunks {
+        0 | 1 => chunks,
+        2 => 3,
+        _ => ((chunks - 1).next_power_of_two() + 1).min(MAX_HISTORY_SIZE / CHUNK),
+    };
+    node_count(horizon)
+}
+// A completing chunk appends its own root, then its newly completed ancestors
+// in order. Each pair of binary levels accounts for one retained ancestor.
 fn node_index(level: u32, position: u64) -> Option<usize> {
-    let completed = position.checked_add(1)?.checked_shl(level)?;
-    let count = completed
-        .checked_mul(2)?
-        .checked_sub(u64::from(completed.count_ones()))?;
-    let later_carries = completed.trailing_zeros().checked_sub(level)?;
-    usize::try_from(count.checked_sub(1 + u64::from(later_carries))?).ok()
+    if level % 2 != 0 {
+        return None;
+    }
+    let completed = position
+        .checked_add(1)?
+        .checked_mul(1_u64.checked_shl(level)?)?;
+    node_count(completed - 1)
+        .ok()?
+        .checked_add((level / 2) as usize)
 }
 
 impl SccpHistoryNodeCache {
@@ -174,16 +192,17 @@ impl SccpHistoryNodeCache {
         size: u64,
         budget: &AllocationBudget,
     ) -> Result<HistoryDraft<'a>, SccpHistoryReadError> {
-        if size > source.size() {
+        let source_size = source.size();
+        if size > source_size {
             return Err(SccpHistoryReadError::SizeOutOfRange);
         }
         if index >= size {
             return Err(SccpHistoryReadError::IndexOutOfRange);
         }
-        if source.size() > MAX_HISTORY_SIZE {
+        if source_size > MAX_HISTORY_SIZE {
             return Err(SccpHistoryReadError::Inconsistent);
         }
-        HistoryAccumulatorV1::root_from_parts(source.size(), source.peaks())
+        let source_root = HistoryAccumulatorV1::root_from_parts(source_size, source.peaks())
             .map_err(|_| SccpHistoryReadError::Inconsistent)?;
         if self
             .nodes
@@ -192,14 +211,11 @@ impl SccpHistoryNodeCache {
         {
             return Err(SccpHistoryReadError::ForeignPool);
         }
-        let needed = node_count(source.size() / CHUNK)?;
+        let chunks = source_size / CHUNK;
+        let needed = node_count(chunks)?;
         let capacity = self.nodes.as_ref().map_or(0, ChargedBuffer::capacity);
         let new_capacity = if needed > capacity {
-            Some(
-                needed
-                    .checked_next_power_of_two()
-                    .ok_or(AllocationRefusal::DemandOverflow)?,
-            )
+            Some(cache_capacity(chunks)?)
         } else {
             None
         };
@@ -208,6 +224,7 @@ impl SccpHistoryNodeCache {
             source,
             index,
             size,
+            latest_root: (size == source_size).then_some(source_root),
             new_capacity,
             path_len: path_len(index, size),
         })
@@ -219,9 +236,8 @@ impl SccpHistoryNodeCache {
             nodes.truncate(0);
         }
     }
-    fn cached(&self, level: u32, position: u64) -> Result<Hash, SccpHistoryReadError> {
-        let index =
-            node_index(level - MIN_LEVEL, position).ok_or(SccpHistoryReadError::Inconsistent)?;
+    fn retained(&self, chunk_level: u32, position: u64) -> Result<Hash, SccpHistoryReadError> {
+        let index = node_index(chunk_level, position).ok_or(SccpHistoryReadError::Inconsistent)?;
         self.nodes
             .as_ref()
             .and_then(|nodes| nodes.as_slice().get(index))
@@ -278,14 +294,18 @@ impl SccpHistoryNodeCache {
                 .as_mut()
                 .ok_or(SccpHistoryReadError::Inconsistent)?
                 .push_reserved(carry);
-            while (chunk >> level) & 1 == 1 {
-                let left = self.cached(MIN_LEVEL + level, (chunk >> level) - 1)?;
-                carry = node(&left, &carry);
+            let mut position = chunk;
+            while position & 3 == 3 {
+                let first = self.retained(level, position - 3)?;
+                let second = self.retained(level, position - 2)?;
+                let third = self.retained(level, position - 1)?;
+                carry = node(&node(&first, &second), &node(&third, &carry));
                 self.nodes
                     .as_mut()
                     .ok_or(SccpHistoryReadError::Inconsistent)?
                     .push_reserved(carry);
-                level += 1;
+                level += 2;
+                position >>= 2;
             }
             self.covered += CHUNK;
         }
@@ -299,7 +319,13 @@ impl SccpHistoryNodeCache {
         scratch: &mut ChargedBuffer<Hash>,
     ) -> Result<Hash, SccpHistoryReadError> {
         if level >= MIN_LEVEL {
-            return self.cached(level, position);
+            let chunk_level = level - MIN_LEVEL;
+            if chunk_level % 2 == 0 {
+                return self.retained(chunk_level, position);
+            }
+            let left = self.retained(chunk_level - 1, position * 2)?;
+            let right = self.retained(chunk_level - 1, position * 2 + 1)?;
+            return Ok(node(&left, &right));
         }
         let start = position << level;
         Self::small_root(source, start, start + (1 << level), scratch)
@@ -311,26 +337,71 @@ impl SccpHistoryNodeCache {
         end: u64,
         scratch: &mut ChargedBuffer<Hash>,
     ) -> Result<Hash, SccpHistoryReadError> {
-        let length = end
+        let mut remaining = end
             .checked_sub(start)
+            .filter(|length| *length > 0)
             .ok_or(SccpHistoryReadError::Inconsistent)?;
-        let mut peaks = [[0; 32]; 33];
-        let mut used = 0;
-        let mut offset = start;
-        for level in (0..=32).rev() {
-            if (length >> level) & 1 != 0 {
-                peaks[used] = self.perfect(source, level, offset >> level, scratch)?;
-                offset += 1 << level;
-                used += 1;
+        // Bag the peaks from right to left. The lowest set bit is the size of
+        // the rightmost perfect subtree, so no list of intermediate peaks is needed.
+        let mut level = remaining.trailing_zeros();
+        remaining &= remaining - 1;
+        let mut root = self.perfect(source, level, (start + remaining) >> level, scratch)?;
+        while remaining != 0 {
+            level = remaining.trailing_zeros();
+            remaining &= remaining - 1;
+            let left = self.perfect(source, level, (start + remaining) >> level, scratch)?;
+            root = node(&left, &root);
+        }
+        Ok(root)
+    }
+
+    // Bind an uncertified prefix to this view's peaks. All peaks before the last
+    // included leaf are shared. Only the peak containing that leaf can be partial.
+    fn authenticated_prefix_root(
+        &self,
+        source: &dyn BorrowedHistorySource,
+        size: u64,
+        scratch: &mut ChargedBuffer<Hash>,
+    ) -> Result<Hash, SccpHistoryReadError> {
+        let last = size - 1;
+        // At their highest differing bit the size has a one and the leaf index
+        // a zero. Higher set bits identify the preceding, complete peaks.
+        let peak_level = (last ^ source.size()).ilog2();
+        let peak_position = last >> peak_level;
+        let preceding = peak_position.count_ones() as usize;
+        let peaks = source.peaks();
+        let peak = peaks
+            .get(preceding)
+            .ok_or(SccpHistoryReadError::Inconsistent)?;
+        let included = size - (peak_position << peak_level);
+        let mut level = included.trailing_zeros();
+        let mut prefix = *peak;
+        if level < peak_level {
+            // Start with the rightmost perfect subtree of the prefix. Its left
+            // siblings complete the prefix; both its left and right siblings
+            // reconstruct the independently stored full peak.
+            let mut position = last >> level;
+            prefix = self.perfect(source, level, position, scratch)?;
+            let mut full = prefix;
+            while level < peak_level {
+                let sibling = self.perfect(source, level, position ^ 1, scratch)?;
+                if position & 1 == 1 {
+                    prefix = node(&sibling, &prefix);
+                    full = node(&sibling, &full);
+                } else {
+                    full = node(&full, &sibling);
+                }
+                position >>= 1;
+                level += 1;
+            }
+            if &full != peak {
+                return Err(SccpHistoryReadError::Inconsistent);
             }
         }
-        let (last, prefix) = peaks[..used]
-            .split_last()
-            .ok_or(SccpHistoryReadError::Inconsistent)?;
-        Ok(prefix
+        Ok(peaks[..preceding]
             .iter()
             .rev()
-            .fold(*last, |right, left| node(left, &right)))
+            .fold(prefix, |right, left| node(left, &right)))
     }
     fn matches_peaks(
         &self,
@@ -446,9 +517,21 @@ impl HistoryDraft<'_> {
                     return Err(SccpHistoryReadError::Inconsistent);
                 }
             }
-            let root = mutation
-                .cache
-                .range_root(self.source, 0, self.size, &mut scratch)?;
+            // A prefix without a certified root must also authenticate the cut
+            // through its enclosing current peak before checking the selected path.
+            let root = match (self.latest_root, expected) {
+                (Some(root), _) => root,
+                (None, Some(_)) => {
+                    mutation
+                        .cache
+                        .range_root(self.source, 0, self.size, &mut scratch)?
+                }
+                (None, None) => mutation.cache.authenticated_prefix_root(
+                    self.source,
+                    self.size,
+                    &mut scratch,
+                )?,
+            };
             let (mut level, mut position, mut count) = (0, self.index, self.size);
             while count > 1 {
                 if position % 2 == 1 {
@@ -487,18 +570,10 @@ impl HistoryDraft<'_> {
                 &root,
             )
             .map_err(|_| SccpHistoryReadError::Inconsistent)?;
-            if let Some((expected_root, expected_leaf)) = expected {
-                if root != expected_root {
-                    return Err(SccpHistoryReadError::Inconsistent);
-                }
-                iroha_sccp::v1::history::verify_history_inclusion(
-                    &expected_leaf,
-                    self.index,
-                    self.size,
-                    path.as_slice(),
-                    &expected_root,
-                )
-                .map_err(|_| SccpHistoryReadError::Inconsistent)?;
+            if let Some((expected_root, expected_leaf)) = expected
+                && (root != expected_root || selected_leaf != expected_leaf)
+            {
+                return Err(SccpHistoryReadError::Inconsistent);
             }
             Ok(RetainedSccpHistoryPath { root, path })
         })();

@@ -589,8 +589,9 @@ fn raw_ed25519_admission_matches_strict_relation_without_allocations() {
                     let expected =
                         ed25519::Ed25519Sha512::parse_public_key_uncached_for_decode(&key)
                             .is_ok_and(|parsed| {
-                                ed25519::Ed25519Sha512::verify_uncached(input, signature, &parsed)
-                                    .is_ok()
+                                ed25519::Ed25519Sha512::parse_signature(signature).is_ok_and(
+                                    |sig| parsed.as_dalek().verify_strict(input, &sig).is_ok(),
+                                )
                             });
                     let observed = without_allocations(|| {
                         verify_ed25519_signature_borrowed(&key, signature, input)

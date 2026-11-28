@@ -349,6 +349,89 @@ fn best_effort_post_to_its_own_target_stays_link_local() {
 }
 
 #[test]
+fn low_posts_move_payloads_to_the_direct_peer_or_selected_hub() {
+    std::thread_local! {
+        static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    #[derive(Debug, Decode, Encode, norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_p2p::network::tests::CountedLowPost")]
+    struct CountedLowPost(Vec<u8>);
+    impl Clone for CountedLowPost {
+        fn clone(&self) -> Self {
+            CLONES.set(CLONES.get() + 1);
+            Self(self.0.clone())
+        }
+    }
+    impl message::ClassifyTopic for CountedLowPost {
+        fn topic(&self) -> message::Topic {
+            message::Topic::TrustGossip
+        }
+    }
+    impl_decode_from_slice_via_codec!(CountedLowPost);
+
+    let_test_network!(network, CountedLowPost);
+    network.trust_gossip = true;
+    let post = |network: &mut NetworkBase<CountedLowPost, ChaCha20Poly1305>, target: &PeerId| {
+        CLONES.set(0);
+        network.post_low(Post {
+            data: CountedLowPost(vec![0xA5; 128]),
+            peer_id: target.clone(),
+            priority: Priority::Low,
+        });
+        CLONES.get()
+    };
+    let direct = test_peer(socket_addr!(127.0.0.1:47_018));
+    let mut direct_rx = connect_link_test_peer(&mut network, &direct, 47_018, RelayRole::Spoke);
+    network.current_topology.insert(direct.id().clone());
+    assert_eq!(post(&mut network, direct.id()), 0);
+    let frame = direct_rx
+        .try_recv_any()
+        .expect("direct peer receives the post");
+    assert!(!frame.is_relay_signed());
+    assert!(matches!(&frame.target, RelayTarget::Direct(target) if target == direct.id()));
+
+    network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
+    let hub = test_peer(socket_addr!(127.0.0.1:47_019));
+    let mut hub_rx = connect_link_test_peer(&mut network, &hub, 47_019, RelayRole::Hub);
+    network.relay_trusted_peers.insert(hub.id().clone());
+    network.current_topology.insert(hub.id().clone());
+    network.relay_hub_peer = Some(hub.id().clone());
+    let unconnected = random_peer_id();
+    assert_eq!(post(&mut network, &unconnected), 0);
+    let frame = hub_rx
+        .try_recv_any()
+        .expect("the selected hub receives the post");
+    assert!(matches!(&frame.target, RelayTarget::Direct(target) if target == &unconnected));
+    frame
+        .verify_origin_signature()
+        .expect("valid forwarding proof");
+
+    // A direct peer can refuse this topic after the frame has passed both
+    // token buckets. The selected hub must then receive the retained copy.
+    network.peers.get_mut(direct.id()).unwrap().trust_gossip = false;
+    assert_eq!(post(&mut network, direct.id()), 1);
+    let frame = hub_rx.try_recv_any().expect("hub retries the refused post");
+    assert!(matches!(&frame.target, RelayTarget::Direct(target) if target == direct.id()));
+    frame.verify_origin_signature().expect("valid retry proof");
+    network.peers.get_mut(direct.id()).unwrap().trust_gossip = true;
+
+    // A message throttle refuses the direct hop before consuming the frame.
+    // The distinct hub bucket then admits the original payload.
+    network.low_rate_per_sec = Some(0.0);
+    network.low_burst = Some(1.0);
+    assert!(network.low_allow(direct.id()));
+    assert_eq!(post(&mut network, direct.id()), 0);
+    let frame = hub_rx
+        .try_recv_any()
+        .expect("hub receives the throttled direct post");
+    assert!(matches!(&frame.target, RelayTarget::Direct(target) if target == direct.id()));
+    frame
+        .verify_origin_signature()
+        .expect("valid fallback proof");
+    assert!(direct_rx.try_recv_any().is_err());
+}
+
+#[test]
 fn broadcast_signs_once_only_when_a_relay_hub_receives_it() {
     for with_hub in [false, true] {
         let_test_network!(network, DummyMsg);

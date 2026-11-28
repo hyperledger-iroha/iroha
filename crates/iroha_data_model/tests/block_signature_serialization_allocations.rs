@@ -14,8 +14,6 @@ struct TrackingAllocator;
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static CAPTURE_NEXT: Cell<bool> = const { Cell::new(false) };
-    static CAPTURED: Cell<Option<Layout>> = const { Cell::new(None) };
     static REFUSE: Cell<Option<Layout>> = const { Cell::new(None) };
     static REFUSE_SKIP_MATCHES: Cell<usize> = const { Cell::new(0) };
 }
@@ -31,11 +29,6 @@ fn record_allocation() {
 unsafe impl GlobalAlloc for TrackingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_allocation();
-        let _ = CAPTURE_NEXT.try_with(|next| {
-            if next.replace(false) {
-                CAPTURED.with(|value| value.set(Some(layout)));
-            }
-        });
         if REFUSE
             .try_with(|next| {
                 if next.get() == Some(layout) {
@@ -81,26 +74,6 @@ fn allocations_during(operation: impl FnOnce()) -> usize {
     operation();
     TRACKING.with(|tracking| tracking.set(false));
     ALLOCATIONS.with(Cell::get)
-}
-fn refused<T>(layout: Layout, skip_matches: usize, run: impl FnOnce() -> T) -> T {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            REFUSE.with(|next| next.set(None));
-            REFUSE_SKIP_MATCHES.with(|skip| skip.set(0));
-        }
-    }
-    REFUSE_SKIP_MATCHES.with(|skip| assert_eq!(skip.replace(skip_matches), 0));
-    REFUSE.with(|next| assert!(next.replace(Some(layout)).is_none()));
-    let guard = Restore;
-    let value = run();
-    assert!(
-        REFUSE.with(|next| next.get().is_none()),
-        "exact original allocator request was not reached"
-    );
-    assert_eq!(REFUSE_SKIP_MATCHES.with(Cell::get), 0);
-    drop(guard);
-    value
 }
 fn bare_bytes(value: &dyn SerializePayload, flags: u8) -> Vec<u8> {
     let _guard = DecodeFlagsGuard::enter(flags);
@@ -198,6 +171,3 @@ mod header_inline_custody;
 
 #[path = "block_signature_serialization_allocations/evidence_codec_custody.rs"]
 mod evidence_codec_custody;
-
-#[path = "block_signature_serialization_allocations/da_pin_intent_custody.rs"]
-mod da_pin_intent_custody;

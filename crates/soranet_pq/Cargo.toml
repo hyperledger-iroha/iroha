@@ -12,8 +12,9 @@ license.workspace = true
 crate-type = ["rlib"]
 
 [features]
-default = ["pqc"]
+default = ["pqc", "simd"]
 pqc = ["dep:ml-dsa", "dep:ml-kem"]
+simd = ["dep:keccak"]
 
 [lints]
 workspace = true
@@ -31,6 +32,9 @@ sha3 = { version = "0.12.0", default-features = false, features = ["zeroize", "a
 thiserror = { workspace = true }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "derive"] }
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+keccak = { version = "0.2.2", default-features = false, features = ["parallel"], optional = true }
+
 [dev-dependencies]
 hex = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["base-codec"] }
@@ -38,3 +42,16 @@ norito = { workspace = true, default-features = false, features = ["base-codec"]
 [[test]]
 name = "kat_vectors"
 path = "tests/kat_vectors.rs"
+
+[[bench]]
+name = "mldsa"
+harness = false
+required-features = ["pqc"]
+
+[[bench]]
+name = "mldsa_verify"
+harness = false
+required-features = ["pqc"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+libc = "0.2"

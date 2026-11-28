@@ -206,5 +206,30 @@ fn bench_combo(c: &mut Criterion) {
     }
     g2.finish();
 }
-criterion_group!(benches, bench_combo);
+fn bench_name_distributions(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ncb_name_distribution");
+    for (case, count, distinct) in [
+        ("short_status", 1024, 4),
+        ("long_half_distinct", 1024, 512),
+        ("unique_over_cap", 4096, 4096),
+    ] {
+        let names: Vec<_> = (0..distinct)
+            .map(|i| match case {
+                "short_status" => ["open", "closed", "held", "paid"][i].to_owned(),
+                _ => format!("institution-account-label-{i:04}"),
+            })
+            .collect();
+        let rows: Vec<_> = (0..count)
+            .map(|i| (i as u64, names[i % distinct].as_str(), i as u32, i % 2 == 0))
+            .collect();
+        let bytes = ncb::encode_ncb_u64_str_u32_bool(&rows).len();
+        eprintln!("{case}: {count} rows, {bytes} encoded bytes");
+        group.throughput(criterion::Throughput::Elements(count as u64));
+        group.bench_function(BenchmarkId::new(case, count), |b| {
+            b.iter(|| ncb::encode_ncb_u64_str_u32_bool(std::hint::black_box(&rows)))
+        });
+    }
+    group.finish();
+}
+criterion_group!(benches, bench_combo, bench_name_distributions);
 criterion_main!(benches);

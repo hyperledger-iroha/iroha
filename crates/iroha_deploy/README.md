@@ -36,8 +36,6 @@ What exists so far:
   profile, including numeric-loopback HTTP for a local parent network.
 - `managed`: workspace-scoped private contexts, four-validator process ownership,
   authenticated native control IPC, durable stop/restart/reset and signed readiness.
-  Reset checks that every hard link to a shared tiered snapshot file is inside the
-  same stopped peer store before removing its generation metadata.
   `ManagedStore::up` retains the same generation and signer across starts; readiness
   requires one signed transaction to be applied by every validator. Kagami and
   Mochi call this owner directly. Fresh environments use the `Standard` profile;
@@ -94,7 +92,9 @@ What exists so far:
   These changes still require matching installed-runtime and native-platform validation.
   Unix sockets stay under the private managed store when the complete pathname fits the
   native limit; longer paths use the short owner-bound namespace. Reset removes a validated
-  stale socket only while holding both environment locks. Windows uses owner-restricted native named pipes;
+  stale socket only while holding both environment locks. Reset counts hard-linked snapshot
+  chunks before deleting files and refuses a chunk with any link outside the stopped generation.
+  Windows uses owner-restricted native named pipes;
   native Windows lifecycle execution still requires qualification.
   A new generation renders its final paths in private staging, then publishes its
   complete keys, configuration and immutable manifest in one native directory rename.

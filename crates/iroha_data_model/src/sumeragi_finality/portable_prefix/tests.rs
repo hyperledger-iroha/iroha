@@ -176,8 +176,8 @@ fn portable_prefix_authenticates_exact_parent_da_bundles_and_refuses_substitutio
         1,
         BlobDigest::new([0x11; 32]),
         manifest,
-        DaProofScheme::SorafsPorBlake3,
-        BlobDigest::new([0x33; 32]),
+        DaProofScheme::MerkleSha256,
+        Hash::prehashed([0x33; 32]),
         Some(Hash::prehashed([0x55; 32])),
         RetentionPolicy::default(),
         ticket,
@@ -199,10 +199,9 @@ fn portable_prefix_authenticates_exact_parent_da_bundles_and_refuses_substitutio
         signature: Signature::try_new(key.private_key(), &authorization.signing_digest()).unwrap(),
     });
     let scope = DaPinScopeV1::new(&authorization, ticket, manifest, Some("portable-da".into()));
-    let paired_commitment = commitments.commitments()[0].pin_scope_digest();
     let pins = DaPinIntentBundle::new(vec![DaPinIntent::new(
         authorization,
-        DaPinScopeAuthorizationV1::try_sign(scope, &paired_commitment, &key).unwrap(),
+        DaPinScopeAuthorizationV1::try_sign(scope, &key).unwrap(),
     )]);
     let mut parent = fixture.block_with_submitted_work(fixture.next_header());
     parent.set_da_commitments(Some(commitments.clone()));
@@ -225,19 +224,10 @@ fn portable_prefix_authenticates_exact_parent_da_bundles_and_refuses_substitutio
             1 => changed.parent_da_pin_intents = None,
             2 => changed.parent_da_commitments = Some(DaCommitmentBundle::default()),
             3 => {
-                let mut intents = pins.intents().to_vec();
-                intents[0].alias = Some("foreign".into());
-                changed.parent_da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
-                    pins.version(),
-                    intents,
-                ));
+                changed.parent_da_pin_intents.as_mut().unwrap().intents[0].alias =
+                    Some("foreign".into())
             }
-            4 => {
-                changed.parent_da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
-                    pins.version() + 1,
-                    pins.intents().to_vec(),
-                ));
-            }
+            4 => changed.parent_da_pin_intents.as_mut().unwrap().version += 1,
             5 => {
                 let mut records = commitments.commitments().to_vec();
                 records[0].client_blob_id = BlobDigest::new([0xAB; 32]);

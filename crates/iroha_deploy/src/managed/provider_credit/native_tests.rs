@@ -6,14 +6,12 @@
 
 use super::*;
 use crate::managed::native_operation::attempts::metadata;
-use crate::managed::native_operation::test_support::{
-    request_only_expiry_ms, wait_for_original_expiry,
-};
 use crate::managed::{
     native_operation::{
         test_support::{
             UnavailablePeers,
             native_fixture::{NativeFixture, NativeReadHttp, balance, quote_instructions},
+            request_only_expiry_ms, wait_for_original_expiry,
         },
         verify_carrier,
     },
@@ -355,7 +353,7 @@ fn generated_native_initial_credit_preserves_funding_and_original_carrier_during
         &coordinator,
         &directory,
         &retained,
-        now_ms().unwrap() + 1_200_000,
+        || now_ms().unwrap() + 1_200_000,
         &options,
     );
     let original_bytes = directory
@@ -638,7 +636,7 @@ fn native_concurrent_initial_credit_cannot_replace_original_absence_guard() {
         &coordinator,
         &directory,
         &retained,
-        now_ms().unwrap() + 1_200_000,
+        || now_ms().unwrap() + 1_200_000,
         &options,
     );
     let original_bytes = directory
@@ -840,7 +838,7 @@ fn genuinely_expired_unprepared_initial_credit_retains_original_without_http() {
         &coordinator,
         &directory,
         &retained,
-        request_only_expiry_ms(),
+        request_only_expiry_ms,
         &options,
     );
     let original_bytes = directory

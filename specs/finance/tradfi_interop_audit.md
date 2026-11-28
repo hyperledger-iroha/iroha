@@ -262,6 +262,10 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   global read-only access. Outbound ISO documents are signed. Prunable record
   details are separated from durable replay tombstones, so message ID, payload
   hash, business message ID, and UETR remain reserved for the full dedupe TTL.
+  Torii writes message records, replay tombstones, and lifecycle journals as
+  compact Norito JSON. The digest covers the canonical body with its digest
+  field omitted. Storage quotas count the actual bytes of each retained file,
+  including whitespace in an existing record encountered during recovery.
 - The exact append-only `status_history` is bounded in V1 to 256 entries and
   256 KiB of canonical compact JSON. Live lifecycle updates build a bounded
   candidate and reject the whole transition before changing memory, indexes, or
@@ -309,6 +313,20 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   `anchors/{index_sha256}.notary.json` preimage plus `latest.notary.json`, each
   binding the exported `index_sha256`, record count, source `store_dir`, and
   embedded audit manifest with its own `anchor_sha256`.
+- The notary adapter and receipt verifier require both nullable V3 journal fields
+  `context.reported_return` and `context.native_payment`. They check a reported
+  return against its original identifiers, amount, currency, and lifecycle state.
+  A populated native payment additionally requires `iroha-verify-iso-native-payment`
+  from the matching Torii revision on `PATH`. Install it with
+  `cargo install --locked --path crates/iroha_torii --bin iroha-verify-iso-native-payment`.
+  It reads the payment from standard input and checks its typed Norito projections
+  with the journal recovery decoder. A context update can advance the record time
+  while the last status transition retains its original timestamp, status, detail,
+  and reason. Ledger reauthentication remains a node operation.
+  The interoperability tests publish the Rust writer's anchor to a local notary
+  and verify the receipt against the writer's index and all four source records.
+  Run them with
+  `cargo test -p iroha_torii --features test-fixtures --lib --test torii_protocols -- persisted_record_writer_fixtures iso_notary_writer_contract`.
 - Added `scripts/iso_audit_notary_adapter.py`, an operator-side archival/notary
   adapter for the exported preimages. It verifies canonical nonzero anchor and
   embedded audit-index self-digests, the top-level `index_sha256`, and
@@ -861,7 +879,7 @@ does not claim direct live SWIFT, Fedwire, SEPA, or CSD network connectivity.
   audit record filenames to `sha256(message_id).json`, binds each indexed
   `record_sha256` to the persisted `store_dir/messages` body when source files
   are required or locally available, rejects row/source metadata drift and
-  persisted-state-derived `pacs002_code` or status-history timestamp drift,
+  persisted-state-derived `pacs002_code` or status history extending beyond the record update,
   binds recorded endpoint digests to the recorded endpoint URLs, requires
   timezone-aware adapter timestamps that do not require trimming, enforces
   `ok`/`status_code` consistency, requires HTTP response body digests for HTTP

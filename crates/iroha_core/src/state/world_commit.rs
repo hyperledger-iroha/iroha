@@ -337,9 +337,9 @@ impl<'state> PreparedWorldCommit<'state> {
         // later validation/reset filter removes an earlier element.
         let bundle =
             iroha_data_model::da::pin_intent::DaPinIntentBundle::new(pending.intents.clone());
-        let positions = State::pin_intent_bundle_positions(bundle.intents());
+        let positions = State::pin_intent_bundle_positions(&bundle.intents);
         let (intents, rejected) = crate::da::sanitize_pin_intents_against_nexus_at_height(
-            bundle.into_untrusted_intents(),
+            bundle.intents,
             &effective_nexus,
             pending.block_height,
             |account| world.accounts.get(account).is_some(),

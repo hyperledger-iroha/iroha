@@ -15,6 +15,20 @@ fn records(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("seal", bytes), &bytes, |b, _| {
             b.iter(|| black_box(fixture.seal()));
         });
+        group.bench_with_input(
+            BenchmarkId::new("encode_separately_and_seal", bytes),
+            &bytes,
+            |b, _| {
+                b.iter(|| black_box(fixture.encode_separately_and_seal()));
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("encode_in_place_and_seal", bytes),
+            &bytes,
+            |b, _| {
+                b.iter(|| black_box(fixture.encode_in_place_and_seal()));
+            },
+        );
         for (name, chunk) in [("write_contiguous", usize::MAX), ("write_4k", 4096)] {
             group.bench_with_input(BenchmarkId::new(name, bytes), &bytes, |b, _| {
                 b.iter_batched(

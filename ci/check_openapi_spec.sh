@@ -562,14 +562,6 @@ for (const relativeManifest of [
 NODE
 }
 
-copy_replay_baseline() {
-  local output_dir="$1"
-  cp -R "${REPLAY_BASELINE}/." "${output_dir}/"
-  # cp preserves read-only modes from the sealed mirror. The generator and
-  # version sync need writable files and directories in this private copy.
-  find "${output_dir}" \( -type d -o -type f \) -exec chmod u+rwX {} +
-}
-
 build_unsigned_replay_bundle() {
   local source_root="$1"
   local target_root="$2"
@@ -595,7 +587,7 @@ build_unsigned_replay_bundle() {
   python3 -I -S "${source_root}/scripts/seal_workspace_source.py" \
     --verify --root "${source_root}" --no-writable-paths
   verify_replay_source_identity "${source_root}"
-  copy_replay_baseline "${output_dir}"
+  cp -R "${REPLAY_BASELINE}/." "${output_dir}/"
   cp "${generated_dir}/torii.json" "${output_dir}/torii.json"
   cp "${generated_dir}/manifest.json" "${output_dir}/manifest.json"
   sync_unsigned_replay_bundle \
@@ -648,8 +640,7 @@ replay the authority to refresh the canonical manifest and current alias:
                  --version=current --latest \
                  --allowed-signers=<absolute-operator-allowlist-path> \
                  --output-dir=<absolute-private-tmp>/openapi
-Copy the five reviewed outputs from staging to artifacts/openapi/ and sign
-the output-only Git commit on the candidate branch before running this gate.
+The V1 release policy requires signing_provider=authenticated_external_signer.
 Verification authenticates the exact manifest signature against the governed
 public-key allowlist. Signer implementation and key storage are operator choices;
 the release contract does not claim to observe software or hardware custody.
