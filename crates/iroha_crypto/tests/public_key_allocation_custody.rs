@@ -338,6 +338,65 @@ fn sm2_text_import_allocates_one_decode_buffer_and_one_compact_key() {
 
 #[cfg(feature = "sm")]
 #[test]
+fn sm2_private_text_export_only_allocates_the_returned_string() {
+    use iroha_crypto::{
+        ExposedPrivateKey, PrivateKey, Sm2PublicKey, sm::encode_sm2_private_key_payload,
+    };
+    let _serial = SERIAL.lock().unwrap();
+    for id in [
+        "",
+        Sm2PublicKey::DEFAULT_DISTID,
+        "署名者-é",
+        &"z".repeat(8191),
+    ] {
+        let payload = encode_sm2_private_key_payload(id, &[0x52; 32]).unwrap();
+        let key = ExposedPrivateKey(PrivateKey::from_bytes(Algorithm::Sm2, &payload).unwrap());
+        for prefixed in [false, true] {
+            let (text, calls) = observe_allocations(|| {
+                if prefixed {
+                    key.try_to_prefixed_string().unwrap()
+                } else {
+                    key.try_to_multihash_string().unwrap()
+                }
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(text.capacity(), text.len());
+            assert_eq!(text.starts_with("sm2:"), prefixed);
+            let decoded: PrivateKey = text.parse().unwrap();
+            assert_eq!(decoded.try_payload().unwrap(), payload);
+            drop(text);
+            assert_eq!(FREES.load(SeqCst), 1);
+        }
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn sm2_hex_signature_parsing_uses_fixed_storage_and_preserves_errors() {
+    use iroha_crypto::Sm2Signature;
+    let _serial = SERIAL.lock().unwrap();
+    let raw = [0x2a; Sm2Signature::LENGTH];
+    for text in [hex::encode(raw), hex::encode_upper(raw), "2a2A".repeat(32)] {
+        let (signature, calls) = observe_allocations(|| Sm2Signature::from_hex(&text).unwrap());
+        assert_eq!(calls, 0);
+        assert_eq!(signature.as_bytes(), raw);
+    }
+    for text in ["", "00", &"0".repeat(130), "!", "00x!", &"!0".repeat(65)] {
+        let expected = match hex::decode(text) {
+            Ok(_) => "expected 64 bytes for SM2 signature".to_owned(),
+            Err(err) => format!("invalid hex: {err}"),
+        };
+        assert_eq!(
+            Sm2Signature::from_hex(text).unwrap_err(),
+            iroha_crypto::error::ParseError::Invalid(expected)
+        );
+    }
+    assert!(Sm2Signature::from_hex("00".repeat(64)).is_err());
+    assert!(Sm2Signature::from_hex("ff".repeat(64)).is_err());
+}
+
+#[cfg(feature = "sm")]
+#[test]
 fn sm2_der_export_allocates_only_the_encoded_signature() {
     let _serial = SERIAL.lock().unwrap();
     for (r, s) in [([0x81; 32], [0x82; 32]), ([0; 32], [1; 32])] {

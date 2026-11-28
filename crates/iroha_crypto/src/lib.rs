@@ -2179,22 +2179,7 @@ impl PublicKey {
         // invariant. Formatting can therefore use the retained canonical
         // bytes directly without consulting algorithm-specific parse caches.
         let (algorithm, payload) = self.structural_components()?;
-        let digest_function = multihash::public_key_digest_function(algorithm);
-        let output_len = canonical_public_key_multihash_hex_len(digest_function, payload.len())
-            .ok_or_else(|| {
-                ParseError::Invalid("public-key multihash length overflow".to_owned())
-            })?;
-        let mut output = String::new();
-        output.try_reserve_exact(output_len).map_err(|_| {
-            ParseError::Invalid("failed to allocate public-key multihash".to_owned())
-        })?;
-        push_lower_varint_hex(digest_function, &mut output);
-        push_lower_varint_hex(payload.len() as u64, &mut output);
-        for byte in payload {
-            push_string_hex_byte(*byte, b"0123456789ABCDEF", &mut output);
-        }
-        debug_assert_eq!(output.len(), output_len);
-        Ok(output)
+        multihash::encode_public_key_parts(algorithm, false, [payload])
     }
     fn malformed_compact_marker(&self) -> String {
         format!(
@@ -2214,7 +2199,7 @@ impl PublicKey {
     /// canonical multihash string.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
         let (algorithm, payload) = self.structural_components()?;
-        Ok(multihash::encode_public_key_prefixed(algorithm, payload))
+        multihash::encode_public_key_parts(algorithm, true, [payload])
     }
     /// Format as an algorithm-prefixed multihash string (e.g., "ed25519:...").
     pub fn to_prefixed_string(&self) -> String {
@@ -2223,44 +2208,6 @@ impl PublicKey {
     }
 }
 
-fn canonical_public_key_multihash_hex_len(
-    mut digest_function: u64,
-    payload_len: usize,
-) -> Option<usize> {
-    let mut header_bytes = 1_usize;
-    while digest_function >= 0x80 {
-        digest_function >>= 7;
-        header_bytes = header_bytes.checked_add(1)?;
-    }
-    let mut encoded_len = u64::try_from(payload_len).ok()?;
-    header_bytes = header_bytes.checked_add(1)?;
-    while encoded_len >= 0x80 {
-        encoded_len >>= 7;
-        header_bytes = header_bytes.checked_add(1)?;
-    }
-    header_bytes
-        .checked_add(payload_len)
-        .and_then(|bytes| bytes.checked_mul(2))
-}
-
-fn push_lower_varint_hex(mut value: u64, output: &mut String) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        push_string_hex_byte(byte, b"0123456789abcdef", output);
-        if value == 0 {
-            return;
-        }
-    }
-}
-
-fn push_string_hex_byte(byte: u8, alphabet: &[u8; 16], output: &mut String) {
-    output.push(char::from(alphabet[usize::from(byte >> 4)]));
-    output.push(char::from(alphabet[usize::from(byte & 0x0f)]));
-}
 impl core::hash::Hash for PublicKey {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         match self.try_to_bytes() {
@@ -2334,10 +2281,7 @@ impl fmt::Display for PublicKey {
         if let Ok((algorithm, payload)) = self.structural_components() {
             fmt_lower_varint_hex(multihash::public_key_digest_function(algorithm), f)?;
             fmt_lower_varint_hex(payload.len() as u64, f)?;
-            for byte in payload {
-                write!(f, "{byte:02X}")?;
-            }
-            Ok(())
+            multihash::fmt_upper_hex(payload, f)
         } else {
             f.write_str("invalid-public-key:")?;
             for byte in self.0.algorithm_and_payload.as_ref() {
@@ -3017,22 +2961,34 @@ impl FromStr for ExposedPrivateKey {
     }
 }
 impl ExposedPrivateKey {
+    fn encode_text(&self, prefixed: bool) -> Result<String, ParseError> {
+        #[cfg(feature = "sm")]
+        {
+            use crate::secrecy::ExposeSecret as _;
+            let private = &self.0;
+            if let PrivateKeyInner::Sm2(key) = private.0.expose_secret() {
+                return key.encode_private_multihash(prefixed);
+            }
+        }
+        let (algorithm, payload) = self.0.try_to_bytes()?;
+        let payload = Zeroizing::new(payload);
+        multihash::encode_private_key_parts(algorithm, prefixed, [payload.as_slice()])
+    }
+
     fn malformed_private_key_marker(&self) -> String {
         format!("invalid-private-key:{}", self.0.algorithm().as_static_str())
     }
     /// Format as a canonical bare private-key multihash hex string.
+    ///
+    /// For SM2 the encoder borrows the identifier and private scalar and
+    /// writes them directly into the returned string.
     ///
     /// # Errors
     ///
     /// Returns [`ParseError`] if the private-key payload cannot be encoded as a
     /// canonical multihash string.
     pub fn try_to_multihash_string(&self) -> Result<String, ParseError> {
-        let (algorithm, payload) = self.0.try_to_bytes()?;
-        let payload = Zeroizing::new(payload);
-        Ok(multihash::encode_private_key_string(
-            algorithm,
-            payload.as_slice(),
-        ))
+        self.encode_text(false)
     }
     fn normalize(&self) -> String {
         self.try_to_multihash_string()
@@ -3045,12 +3001,7 @@ impl ExposedPrivateKey {
     /// Returns [`ParseError`] if the private-key payload cannot be encoded as a
     /// canonical multihash string.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
-        let (algorithm, payload) = self.0.try_to_bytes()?;
-        let payload = Zeroizing::new(payload);
-        Ok(multihash::encode_private_key_prefixed(
-            algorithm,
-            payload.as_slice(),
-        ))
+        self.encode_text(true)
     }
     /// Format as an algorithm-prefixed multihash string (e.g., "ml-dsa:...").
     pub fn to_prefixed_string(&self) -> String {

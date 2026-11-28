@@ -81,12 +81,47 @@ fn apply_keystream(
     counter.apply_keystream_partial(buffer.into());
 }
 
+// The short path uses all four lanes for H, the tag mask and the two
+// payload blocks. Keep the portable expanded cipher out of this path.
+#[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+fn short_record(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    len: usize,
+) -> Option<zeroize::Zeroizing<[[u8; 16]; 4]>> {
+    if len > 32 {
+        return None;
+    }
+    super::sm_accel::gcm_initial_blocks(key, nonce).map(zeroize::Zeroizing::new)
+}
+
+#[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+fn xor_short_payload(blocks: &[[u8; 16]; 4], input: &[u8]) -> Vec<u8> {
+    let mask = &blocks[2..].as_flattened()[..input.len()];
+    input
+        .iter()
+        .zip(mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect()
+}
+
 pub(super) fn encrypt(
     key: &[u8; 16],
     nonce: &[u8; 12],
     aad: &[u8],
     plaintext: &[u8],
 ) -> (Vec<u8>, [u8; 16]) {
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    if let Some(stream) = short_record(key, nonce, plaintext.len()) {
+        let ciphertext = xor_short_payload(&stream, plaintext);
+        let tag = tag(
+            GHash::new((&stream[0]).into()),
+            stream[1].into(),
+            aad,
+            &ciphertext,
+        );
+        return (ciphertext, tag);
+    }
     let (hash, mask, counter) = initialize(key, nonce);
     let mut ciphertext = plaintext.to_vec();
     apply_keystream(counter, key, nonce, &mut ciphertext);
@@ -101,13 +136,36 @@ pub(super) fn decrypt(
     ciphertext: &[u8],
     supplied_tag: &[u8; 16],
 ) -> Result<Vec<u8>, Error> {
-    let (hash, mask, counter) = initialize(key, nonce);
-    if !bool::from(tag(hash, mask, aad, ciphertext).ct_eq(supplied_tag)) {
-        return Err(Error::Other("SM4-GCM decryption failed".into()));
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    if let Some(stream) = short_record(key, nonce, ciphertext.len()) {
+        authenticate(
+            GHash::new((&stream[0]).into()),
+            stream[1].into(),
+            aad,
+            ciphertext,
+            supplied_tag,
+        )?;
+        return Ok(xor_short_payload(&stream, ciphertext));
     }
+    let (hash, mask, counter) = initialize(key, nonce);
+    authenticate(hash, mask, aad, ciphertext, supplied_tag)?;
     let mut plaintext = ciphertext.to_vec();
     apply_keystream(counter, key, nonce, &mut plaintext);
     Ok(plaintext)
+}
+
+fn authenticate(
+    hash: GHash,
+    mask: Block,
+    aad: &[u8],
+    ciphertext: &[u8],
+    supplied_tag: &[u8; 16],
+) -> Result<(), Error> {
+    if bool::from(tag(hash, mask, aad, ciphertext).ct_eq(supplied_tag)) {
+        Ok(())
+    } else {
+        Err(Error::Other("SM4-GCM decryption failed".into()))
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +191,32 @@ mod tests {
                     &expected[..len],
                     "{groups} groups, {tail} tail bytes"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn short_records_match_portable_authentication_and_keystream() {
+        let key = core::array::from_fn(|i| (i * 17 + 5) as u8);
+        let nonce = core::array::from_fn(|i| (i * 53 + 7) as u8);
+        let input: [u8; 65] = core::array::from_fn(|i| (19 * i) as u8);
+        for len in 0..=input.len() {
+            for aad_len in [0, 1, 15, 16, 17, 32] {
+                let aad = &input[..aad_len];
+                let (hash, mask, counter) = initialize(&key, &nonce);
+                let mut expected = input[..len].to_vec();
+                counter.apply_keystream_partial(expected.as_mut_slice().into());
+                let expected_tag = tag(hash, mask, aad, &expected);
+                let actual = encrypt(&key, &nonce, aad, &input[..len]);
+                assert_eq!(actual.0, expected);
+                assert_eq!(actual.1, expected_tag);
+                assert_eq!(
+                    decrypt(&key, &nonce, aad, &expected, &expected_tag).unwrap(),
+                    input[..len]
+                );
+                let mut invalid = expected_tag;
+                invalid[15] ^= 1;
+                assert!(decrypt(&key, &nonce, aad, &expected, &invalid).is_err());
             }
         }
     }

@@ -186,10 +186,11 @@ impl Sm2PublicKey {
         let distid = self.distid();
         let prefix = distid_len_prefix(distid)?;
         let sec1 = self.0.to_sec1_point(false);
-        Ok(crate::multihash::encode_public_key_prefixed_parts(
+        crate::multihash::encode_public_key_parts(
             Algorithm::Sm2,
+            true,
             [&prefix, distid.as_bytes(), sec1.as_bytes()],
-        ))
+        )
     }
     /// Format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
     /// embedding the distinguishing identifier alongside the SEC1 payload.
@@ -360,6 +361,20 @@ impl Sm2PrivateKey {
             }
         }
     }
+    pub(super) fn encode_private_multihash(&self, prefixed: bool) -> Result<String, ParseError> {
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        crate::multihash::encode_private_key_parts(
+            Algorithm::Sm2,
+            prefixed,
+            [
+                &prefix,
+                distid.as_bytes(),
+                self.secret.expose_secret().as_ref(),
+            ],
+        )
+    }
+
     /// Return the canonical 32-byte representation of the private scalar.
     pub fn secret_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -617,14 +632,22 @@ impl Sm2Signature {
     }
     /// Construct a signature from a hex string (canonical r∥s).
     ///
+    /// Both letter cases are accepted. Valid input is decoded into a fixed
+    /// 64-byte buffer without a heap allocation.
+    ///
     /// # Errors
     /// Returns [`ParseError`] when the string is not valid hex or the signature is malformed.
     pub fn from_hex(hex_str: impl AsRef<str>) -> Result<Self, ParseError> {
-        let bytes = hex::decode(hex_str.as_ref())
+        let pairs = crate::multihash::checked_hex_pairs(hex_str.as_ref().as_bytes())
             .map_err(|err| ParseError::Invalid(format!("invalid hex: {err}")))?;
-        let bytes: [u8; Self::LENGTH] = bytes.try_into().map_err(|_| {
-            ParseError::Invalid(format!("expected {} bytes for SM2 signature", Self::LENGTH))
-        })?;
+        if pairs.len() != Self::LENGTH {
+            return Err(ParseError::Invalid(format!(
+                "expected {} bytes for SM2 signature",
+                Self::LENGTH
+            )));
+        }
+        let mut bytes = [0; Self::LENGTH];
+        crate::multihash::decode_hex_pairs(pairs, &mut bytes);
         Self::from_bytes(&bytes)
     }
     /// Construct from an existing `sm2::Signature`.
@@ -1034,6 +1057,13 @@ mod sm_accel {
         ForceDisable,
         #[cfg(not(all(feature = "sm-neon", target_arch = "aarch64")))]
         Unsupported,
+    }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn gcm_initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::gcm_initial_blocks(key, nonce)
     }
     #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
     pub(super) fn xor_ctr32_groups(

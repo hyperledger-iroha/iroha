@@ -23,6 +23,9 @@ Overview
   `TBL` lookups each cover 64 bytes of the published S-box. Exactly one
   quarter contains each byte index, and out-of-range lookups yield zero,
   so XOR combines the four results. The scalar key schedule uses the same S-box.
+- For GCM records of at most 32 bytes, one set of four lanes encrypts the
+  zero block, the tag counter and the first two payload counters. The short
+  path generates its round keys as it goes.
 - For GCM and CCM, each NEON lane encrypts a different counter. Two sets of four
   counters run independent round chains using a shared 128-byte round-key
   schedule that is zeroized after the pairs. A final group of four counters
