@@ -93,6 +93,27 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
     });
     export.finish();
 
+    let mut import = c.benchmark_group("sm2_key_import");
+    for (label, key) in [("default_id", &sm2_public), ("max_id", &long_id_key)] {
+        let encoded = key.try_to_prefixed_string().unwrap();
+        import.bench_function(BenchmarkId::new("public", label), |b| {
+            b.iter(|| black_box(encoded.as_str()).parse::<PublicKey>().unwrap())
+        });
+        let payload = iroha_crypto::sm::encode_sm2_private_key_payload(
+            key.distid(),
+            &sm2_private.secret_bytes(),
+        )
+        .unwrap();
+        let private = PrivateKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
+        let encoded = iroha_crypto::ExposedPrivateKey(private)
+            .try_to_prefixed_string()
+            .unwrap();
+        import.bench_function(BenchmarkId::new("private", label), |b| {
+            b.iter(|| black_box(encoded.as_str()).parse::<PrivateKey>().unwrap())
+        });
+    }
+    import.finish();
+
     let mut identity_group = c.benchmark_group("sm2_identity");
     let sec1 = sm2_public.to_sec1_bytes(false);
     for (label, distid) in [
