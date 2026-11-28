@@ -281,6 +281,35 @@ fn sm2_derives_directly_into_one_compact_key_allocation() {
 
 #[cfg(feature = "sm")]
 #[test]
+fn sm2_text_export_allocates_only_the_returned_string() {
+    use iroha_crypto::{Sm2PrivateKey, Sm2PublicKey, sm::encode_sm2_public_key_payload};
+    let _serial = SERIAL.lock().unwrap();
+    let key = Sm2PrivateKey::from_seed("export", b"SM2 export allocations")
+        .unwrap()
+        .public_key();
+    let sec1 = key.to_sec1_bytes(false);
+    for id in [
+        "",
+        Sm2PublicKey::DEFAULT_DISTID,
+        "署名者-é",
+        &"a".repeat(8191),
+    ] {
+        let public = Sm2PublicKey::from_sec1_bytes(id, &sec1).unwrap();
+        let (text, calls) = observe_allocations(|| public.try_to_prefixed_string().unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(text.capacity(), text.len());
+        let compact = text.parse::<PublicKey>().unwrap();
+        assert_eq!(
+            compact.to_bytes().1,
+            encode_sm2_public_key_payload(id, &sec1).unwrap()
+        );
+        drop(text);
+        assert_eq!(FREES.load(SeqCst), 1);
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
 fn sm2_der_export_allocates_only_the_encoded_signature() {
     let _serial = SERIAL.lock().unwrap();
     for (r, s) in [([0x81; 32], [0x82; 32]), ([0; 32], [1; 32])] {

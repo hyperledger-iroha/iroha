@@ -7,7 +7,7 @@ use chacha20poly1305::{
 use criterion::{BenchmarkId, Criterion, Throughput};
 use iroha_crypto::{
     Algorithm, KeyPair, PrivateKey, PublicKey, Signature,
-    sm::{Sm2PrivateKey, Sm3Digest, Sm4Key, SmIntrinsicPolicy},
+    sm::{Sm2PrivateKey, Sm2PublicKey, Sm3Digest, Sm4Key, SmIntrinsicPolicy},
 };
 use sha2::{Digest, Sha256};
 use std::{hint::black_box, time::Duration};
@@ -75,6 +75,23 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
     c.bench_function("sm2_signature_der", |b| {
         b.iter(|| black_box(&sm2_signature).try_as_der().unwrap());
     });
+
+    let mut export = c.benchmark_group("sm2_key_export");
+    export.bench_function("prefixed_text", |b| {
+        b.iter(|| black_box(&sm2_public).try_to_prefixed_string().unwrap())
+    });
+    let long_id_key =
+        Sm2PublicKey::from_sec1_bytes("z".repeat(8191), &sm2_public.to_sec1_bytes(false)).unwrap();
+    export.bench_function("prefixed_text_max_id", |b| {
+        b.iter(|| black_box(&long_id_key).try_to_prefixed_string().unwrap())
+    });
+    export.bench_function("public_der", |b| {
+        b.iter(|| black_box(&sm2_public).to_public_key_der().unwrap())
+    });
+    export.bench_function("public_pem", |b| {
+        b.iter(|| black_box(&sm2_public).to_public_key_pem().unwrap())
+    });
+    export.finish();
 
     let mut identity_group = c.benchmark_group("sm2_identity");
     let sec1 = sm2_public.to_sec1_bytes(false);

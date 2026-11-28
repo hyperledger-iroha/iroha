@@ -1,8 +1,10 @@
 # SM2 verification ownership
 
 Compact SM2 keys contain the exact UTF-8 distinguishing identifier and canonical
-uncompressed SEC1 point. `verification::BorrowedKey` borrows that envelope and
-its validated identifier and keeps the parsed point inline. It computes ZA
+uncompressed SEC1 point. The SEC1 decoder checks that each coordinate is
+in the base field and that the point satisfies the curve equation.
+`verification::BorrowedKey` keeps the parsed point inline and borrows the
+original envelope. Its fixed 65-byte suffix locates the validated identifier. It computes ZA
 from the canonical coordinate bytes when verifying a signature. Operations
 that only validate or store the compact key skip this hash. Compact verification,
 including typed signatures and admission, never copies the identifier into an
