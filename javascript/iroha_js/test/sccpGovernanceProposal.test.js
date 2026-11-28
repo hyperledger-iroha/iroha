@@ -165,8 +165,10 @@ function actionPayload(action, network = "bsc_mainnet") {
   }
 }
 
+const tonNetworks = new Set(["ton_mainnet", "ton_testnet"]);
+
 function deployment(network) {
-  if (network !== "ton_mainnet") {
+  if (!tonNetworks.has(network)) {
     return { family: "evm", deployment: { address: Array(20).fill(1), runtime_code_hash: Array(32).fill(0) } };
   }
   return { family: "ton", deployment: {
@@ -180,11 +182,11 @@ function deployment(network) {
 function lightClientParameters(network) {
   return {
     network: external(network),
-    ws_bound_ms: network === "ton_mainnet" ? 0 : network === "bsc_mainnet" ? 432_000_000 : 1_209_600_000,
-    set_retention_ms: 15_552_000_000, checkpoint_stride: network === "ton_mainnet" ? 0 : 8192,
+    ws_bound_ms: tonNetworks.has(network) ? 0 : network === "bsc_mainnet" ? 432_000_000 : 1_209_600_000,
+    set_retention_ms: 15_552_000_000, checkpoint_stride: tonNetworks.has(network) ? 0 : 8192,
     checkpoint_prune_after_ms: 2_592_000_000, max_updates_per_advance: 16,
-    max_segment_headers: network === "ton_mainnet" ? 32 : 256,
-    max_ancestry_headers: network === "ton_mainnet" ? 32 : 256,
+    max_segment_headers: tonNetworks.has(network) ? 32 : 256,
+    max_ancestry_headers: tonNetworks.has(network) ? 32 : 256,
     max_backfill_headers: 256, max_advance_bytes: 1_048_576, max_proof_bytes: 1_048_576,
   };
 }
@@ -240,7 +242,7 @@ test("SCCP permits sixteen distinct subjects only in canonical order", () => {
     ["fast_pause_control", "set_fast_pause_suspended"],
   ]) {
     for (const network of tag === "parameters" ? [null] : [
-      "ethereum_mainnet", "bsc_mainnet", "ton_mainnet",
+      "ethereum_mainnet", "bsc_mainnet", "ton_testnet",
     ]) {
       proposal.actions.push({ action, payload: actionPayload(action, network) });
       proposal.base_revisions.push({ subject: subject(tag, network), revision: 0 });
@@ -386,10 +388,10 @@ for (const action of ["activate_light_client_profile", "attest_deployment_progre
 }
 
 test("SCCP trusted checkpoints support EVM networks and exact u64 bounds", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet"]) {
+  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const value = actionFixture("install_trusted_checkpoint", actionPayload("install_trusted_checkpoint", network));
     value.payload.proposal.base_revisions[0].subject = subject("light_client", network);
-    if (network === "ton_mainnet") {
+    if (tonNetworks.has(network)) {
       assert.throws(() => normalizeGovernanceProposalWireV1(value), /TON/u);
     } else {
       for (const number of [0, Number.MAX_SAFE_INTEGER]) {
@@ -554,10 +556,10 @@ test("SCCP valid parameter endpoints remain independent of live enactment bounds
 });
 
 test("SCCP route registration binds each network to its deployment and exact supply cap", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet"]) {
+  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const value = actionFixture("register_route", actionPayload("register_route", network));
     value.payload.proposal.base_revisions[0].subject = subject("route", network);
-    const maximum = (1n << (network === "ton_mainnet" ? 96n : 128n)) - 1n;
+    const maximum = (1n << (tonNetworks.has(network) ? 96n : 128n)) - 1n;
     const payload = value.payload.proposal.actions[0].payload;
     for (const amount of ["1", maximum.toString()]) {
       payload.max_wrapped_supply = amount;
@@ -568,7 +570,7 @@ test("SCCP route registration binds each network to its deployment and exact sup
       assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
     }
     payload.max_wrapped_supply = "1";
-    payload.deployment = deployment(network === "ton_mainnet" ? "bsc_mainnet" : "ton_mainnet");
+    payload.deployment = deployment(tonNetworks.has(network) ? "bsc_mainnet" : "ton_mainnet");
     assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
   }
 });
@@ -606,11 +608,11 @@ test("SCCP committee pins require exact fields and a nonzero dense root", () => 
 });
 
 test("SCCP deployment records reject unknown, missing and malformed fields", () => {
-  for (const network of ["bsc_mainnet", "ton_mainnet"]) {
+  for (const network of ["bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const value = actionFixture("register_route", actionPayload("register_route", network));
     value.payload.proposal.base_revisions[0].subject = subject("route", network);
     const paths = [[], ["deployment"]];
-    if (network === "ton_mainnet") paths.push(...["minter_code", "wallet_code", "bucket_code"].map((name) => ["deployment", name]));
+    if (tonNetworks.has(network)) paths.push(...["minter_code", "wallet_code", "bucket_code"].map((name) => ["deployment", name]));
     for (const path of paths) {
       const recordAt = (copy) => path.reduce((record, field) => record[field], copy.payload.proposal.actions[0].payload.deployment);
       for (const field of Object.keys(recordAt(value))) {
@@ -623,8 +625,8 @@ test("SCCP deployment records reject unknown, missing and malformed fields", () 
       assert.throws(() => normalizeGovernanceProposalWireV1(extra), TypeError);
     }
     const record = value.payload.proposal.actions[0].payload.deployment;
-    const address = network === "ton_mainnet" ? "master_account" : "address";
-    const width = network === "ton_mainnet" ? 32 : 20;
+    const address = tonNetworks.has(network) ? "master_account" : "address";
+    const width = tonNetworks.has(network) ? 32 : 20;
     for (const bad of [Array(width).fill(0), Array(width - 1).fill(1), Array(width), Array(width).fill(256)]) {
       record.deployment[address] = bad;
       assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
@@ -635,13 +637,13 @@ test("SCCP deployment records reject unknown, missing and malformed fields", () 
 });
 
 test("SCCP deployment code hashes may be zero while TON code depths must fit u16", () => {
-  for (const network of ["bsc_mainnet", "ton_mainnet"]) {
+  for (const network of ["bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const value = actionFixture("register_route", actionPayload("register_route", network));
     value.payload.proposal.base_revisions[0].subject = subject("route", network);
     const record = value.payload.proposal.actions[0].payload.deployment.deployment;
-    const codes = network === "ton_mainnet" ? [record.minter_code, record.wallet_code, record.bucket_code] : [record];
+    const codes = tonNetworks.has(network) ? [record.minter_code, record.wallet_code, record.bucket_code] : [record];
     for (const code of codes) {
-      const hashField = network === "ton_mainnet" ? "hash" : "runtime_code_hash";
+      const hashField = tonNetworks.has(network) ? "hash" : "runtime_code_hash";
       for (const hash of [Array(32).fill(0), Array(32).fill(255)]) {
         code[hashField] = hash;
         assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
@@ -651,7 +653,7 @@ test("SCCP deployment code hashes may be zero while TON code depths must fit u16
         assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
       }
       code[hashField] = Array(32).fill(0);
-      if (network === "ton_mainnet") {
+      if (tonNetworks.has(network)) {
         for (const depth of [0, 65535, -1, 65536, "1", 0.5]) {
           code.depth = depth;
           if (depth === 0 || depth === 65535) assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
@@ -666,20 +668,20 @@ test("SCCP deployment code hashes may be zero while TON code depths must fit u16
 test("SCCP registrations require distinct destination words even across networks and families", () => {
   const value = actionFixture("register_route", actionPayload("register_route", "ethereum_mainnet"));
   const proposal = value.payload.proposal;
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet"]) {
+  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const second = actionPayload("register_route", network);
-    if (network === "ton_mainnet") second.deployment.deployment.master_account = [...Array(12).fill(0), ...Array(20).fill(1)];
+    if (tonNetworks.has(network)) second.deployment.deployment.master_account = [...Array(12).fill(0), ...Array(20).fill(1)];
     proposal.actions = [proposal.actions[0], { action: "register_route", payload: second }];
     proposal.base_revisions = [{ subject: subject("route", "ethereum_mainnet"), revision: 0 }];
     if (network !== "ethereum_mainnet") proposal.base_revisions.push({ subject: subject("route", network), revision: 0 });
     assert.throws(() => normalizeGovernanceProposalWireV1(value), /destination/u);
-    second.deployment.deployment[network === "ton_mainnet" ? "master_account" : "address"][19] = 2;
+    second.deployment.deployment[tonNetworks.has(network) ? "master_account" : "address"][19] = 2;
     assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
   }
 });
 
 test("SCCP initialization preserves both expected states on each external network", () => {
-  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet"]) {
+  for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const value = actionFixture("initialize_light_client", actionPayload("initialize_light_client", network));
     value.payload.proposal.base_revisions[0].subject = subject("light_client", network);
     for (const expected of ["absent", "unusable"]) {

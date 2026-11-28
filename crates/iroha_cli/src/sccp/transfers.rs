@@ -254,7 +254,7 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
     let recipient = AccountAddress::from_account_id(&recipient)?.canonical_bytes()?;
     let amount = iroha_sccp::v1::amount::taira_units(&args.amount)?;
     ensure!(amount > 0, "burn amount must be positive");
-    let owner = if network == SccpNetworkV1::TonMainnet {
+    let owner = if network.is_ton() {
         hex::encode(ton::parse_account(
             args.ton_wallet
                 .as_deref()
@@ -278,7 +278,7 @@ pub(super) fn burn(context: &mut impl RunContext, args: &BurnArgs) -> Result<()>
     )?;
     let client = blocking(context)?;
     let original = origin::authenticate_origin(context, &client, &args.origin)?;
-    if network == SccpNetworkV1::TonMainnet {
+    if network.is_ton() {
         let (iroha::data_model::sccp::deployment::SccpDeploymentV1::Ton(deployment), _) =
             route_deployment(&client, &original, network, Some(args.revision))?
         else {
@@ -421,7 +421,7 @@ pub(super) fn void(context: &mut impl RunContext, args: &VoidArgs) -> Result<()>
         .outbound()
         .ok_or_else(|| eyre!("the message is not outbound"))?
         .record;
-    if record.network == SccpNetworkV1::TonMainnet {
+    if record.network.is_ton() {
         let (destination, wallet) = ton_destination(
             &context.sccp_config()?,
             &client,

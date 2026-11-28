@@ -1,6 +1,6 @@
 //! `iroha sccp governance`: SCCP proposals to the SORA Parliament (`specs/sccp.md` §4.14.3).
 //!
-//! The Parliament is the only SCCP governance authority. `propose` builds an
+//! The Parliament governs production SCCP routes. `propose` builds an
 //! `SccpGovernanceProposalV1` whose `base_revisions` are Taira's current per-subject revisions,
 //! runs the static checks and submits `ProposeSccpRouteGovernance`; attempts and lifecycle
 //! transitions are permissionless (`iroha gov parliament`).
@@ -12,6 +12,9 @@
 //! Several drivers are harmless: a duplicate transition fails and pays its fee.
 //!
 //! `show` returns the proposal body, current-revision verdict, deployment checks and attempts.
+//!
+//! On a test network whose genesis fixed `sccp_test_network_operator` (§4.14.8), the same `propose`
+//! signed by that operator is enacted at once instead of being put before the Parliament.
 
 use std::{
     collections::BTreeMap,

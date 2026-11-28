@@ -42,8 +42,17 @@ where
         SccpLcBootstrapDataV1::Bsc(value) => {
             bsc::verify_bootstrap_into(&profiles.bsc, params, value, now, memory, output)?
         }
-        SccpLcBootstrapDataV1::Ton(value) => {
-            ton::verify_bootstrap_into(&profiles.ton, params, value, now, memory, output)?
+        SccpLcBootstrapDataV1::Ton(value) | SccpLcBootstrapDataV1::TonTestnet(value) => {
+            ton::verify_bootstrap_into(
+                profiles
+                    .ton_for(network)
+                    .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                params,
+                value,
+                now,
+                memory,
+                output,
+            )?
         }
     };
     Ok(InitialMetadata {
@@ -93,9 +102,11 @@ where
                     ethereum::is_aged(&profiles.ethereum, &installed, now)
                 }
                 SccpNetworkV1::BscMainnet => bsc::is_aged(&installed, now),
-                SccpNetworkV1::TonMainnet => {
+                SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
                     ton::weak_subjectivity_deadline_ms_native(
-                        &profiles.ton,
+                        profiles
+                            .ton_for(network)
+                            .ok_or(SccpLcError::UnsupportedNetwork(network))?,
                         view,
                         &installed,
                         memory,
@@ -118,7 +129,9 @@ where
                 ethereum::aged_supersession(&profiles.ethereum, view, &installed)?
             }
             SccpNetworkV1::BscMainnet => bsc::aged_supersession(view, &installed),
-            SccpNetworkV1::TonMainnet => ton::aged_supersession_native(view, &installed, memory)?,
+            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+                ton::aged_supersession_native(view, &installed, memory)?
+            }
             SccpNetworkV1::SoraTaira => None,
         };
         if let Some(row) = supersession {

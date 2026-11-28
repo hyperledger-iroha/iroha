@@ -150,7 +150,10 @@ pub fn check_control_constraints(leaf: &ControlLeafV1) -> Result<(), ControlLeaf
 const fn is_control_target(target: SccpNetworkV1) -> bool {
     matches!(
         target,
-        SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet | SccpNetworkV1::TonMainnet
+        SccpNetworkV1::EthereumMainnet
+            | SccpNetworkV1::BscMainnet
+            | SccpNetworkV1::TonMainnet
+            | SccpNetworkV1::TonTestnet
     )
 }
 
@@ -314,6 +317,7 @@ mod tests {
             "ethereum-mainnet" => SccpNetworkV1::EthereumMainnet,
             "bsc-mainnet" => SccpNetworkV1::BscMainnet,
             "ton-mainnet" => SccpNetworkV1::TonMainnet,
+            "ton-testnet" => SccpNetworkV1::TonTestnet,
             other => panic!("unknown reference target `{other}`"),
         }
     }
@@ -663,8 +667,11 @@ mod tests {
                 checked += 1;
             }
         }
-        // Four spec examples and 3 targets × 2 (revision, nonce) pairs × 6 pause states.
-        assert_eq!(checked, 4 + 36);
+        // Four spec examples, then two (revision, nonce) pairs and six pause states per target.
+        assert_eq!(
+            checked,
+            4 + crate::v1::network::EXTERNAL_NETWORKS.len() * 2 * 6
+        );
     }
 
     /// The `rejected` rows: Taira's recording answer and, where the fields still have a

@@ -20,7 +20,7 @@ and native-certificate calldata against the current Rust verifier.
 
 | File | Content |
 |---|---|
-| `payload_v1.json` | All four profiles, six directions, amount/codec bounds and malformed payload refusals. |
+| `payload_v1.json` | All five profiles, eight directions, amount/codec bounds and malformed payload refusals. |
 | `commitment_tree_v1.json` | 512 mixed transfer and 199-byte control leaves, exact preimages, every path for 1–17 and 512 leaves, and node/leaf/index/count/path confusion refusals. |
 | `history_v1.json` | 40 history leaves, every prefix root, right-bagged peaks and paths. |
 | `evm_calldata_v1.json` | Genuine BLS certificates, exact committee handoff, direct/historical/stored-checkpoint proofs, current calldata and views, source logs and malformed burn/void calldata. |
@@ -35,9 +35,11 @@ wrong-signer and retry controls in `signature.rs` and the wallet EIP-1559 tests.
 
 Common inputs: the Taira `NetworkId` is `0x11…11` (the §3.4 example value),
 the base time is `1 800 000 000 000` ms and outbound deadlines are one day
-later, and the native BLS fixture derives each committee from its fixed generation and seat. Codec-3 (`taira_account`) fields
-are opaque byte strings; contracts check only their length (§3.1). The EVM
-destination word is `word(0x22…22)`.
+later, and the native BLS fixture derives each committee from its fixed generation and seat.
+Contracts check the length of codec-3 (`taira_account`) fields (§3.1). The Taira-to-TON-testnet
+sender is a deterministic Ed25519 account so the Core settlement test can fund that account
+and record the same transfer the TON minter verifies. The EVM destination word is
+`word(0x22…22)`.
 
 Regenerate after a reviewed layout change, then review the diff:
 
@@ -49,7 +51,7 @@ scripts/cargo_fast.sh --target-slot sccp --stable-local-metadata --incremental -
 `native_transfer_event_v1.json` holds the inbound transfer and void vectors
 of every source: the `SccpTransferToTaira` and `SccpVoided` logs (Ethereum,
 BSC) and the `sccp_transfer_to_taira` external-out body `BoC` with its minter
-(TON), each with the normalized event Taira derives.
+(TON mainnet and testnet), each with the normalized event Taira derives.
 `crates/iroha_sccp/tests/ethereum_light_client.rs` regenerates it with
 `--ignored regenerate_native_transfer_event_v1` and runs the Ethereum, BSC and TON
 vectors through their light clients.
@@ -265,7 +267,10 @@ the Python launcher checks their source evidence ids before replay.
 `scripts/generate_ton_sccp_stateinit_golden.py` (§5.3.1). It pins the
 canonical minter initial data, the minter, bucket (canonical, not activated)
 and wallet addresses and the code cell hashes and depths, for the committees
-`n4` and `n31` of `finality_v1.json`. `scripts/sccp_ton_contract_build.sh`
+`n4` and `n31` of `finality_v1.json` bound to `ton-mainnet` (`global_id`
+−239) and for `n4` bound to `ton-testnet` (`n4_testnet`, `global_id` −3). The
+bound id is the first field of `minter_config`; the two `n4` vectors differ in
+it alone and have different addresses. `scripts/sccp_ton_contract_build.sh`
 fails when it differs from the compiled contracts. The Rust
 `iroha_sccp::v1::ton_cell` unit tests recompute every vector from the recorded
 code references and authenticate the native committee root, canonical BLS key

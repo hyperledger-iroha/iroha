@@ -63,6 +63,7 @@ use iroha::{
     },
 };
 use iroha_primitives::numeric::Numeric;
+use iroha_sccp::light_client::profile::SccpLcProfileCatalogV1;
 use iroha_sccp_rpc::builders::{
     AdvanceBudgetV1, BuildError, LightClientReplayV1, SourceChainBuilder, SourceEventRefV1,
     SourceEvidenceV1, TairaLightClientView,
@@ -157,7 +158,7 @@ pub struct ClaimArgs {
     /// Original authority and complete certified World snapshot for the source route.
     #[command(flatten)]
     origin: origin::OriginArgs,
-    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     pub network: String,
     /// Burn transaction: EVM `transferToTaira` tx hash, or TON `<lt>:<hash>` of the minter
@@ -184,7 +185,7 @@ pub struct ClaimArgs {
 /// Arguments of `iroha sccp light-client advance`.
 #[derive(clap::Args, Debug)]
 pub struct LcAdvanceArgs {
-    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     pub network: String,
     /// Comma-separated source endpoints (EVM) or liteservers (TON); omit for the configured list.
@@ -198,7 +199,7 @@ pub struct LcAdvanceArgs {
 /// Arguments of `iroha sccp light-client bootstrap build`.
 #[derive(clap::Args, Debug)]
 pub struct LcBootstrapArgs {
-    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     pub network: String,
     /// Comma-separated source endpoints (EVM) or liteservers (TON); omit for the configured list.
@@ -215,7 +216,7 @@ pub struct LcBootstrapArgs {
 /// Arguments of `iroha sccp lc-profile`.
 #[derive(clap::Args, Debug)]
 pub struct LcProfileArgs {
-    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// Source network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     pub network: String,
     /// Compiled profile version to activate (default: the newest compiled version).
@@ -232,7 +233,7 @@ pub struct DeployArgs {
     /// Original authority and complete certified World snapshot for the deployment pin.
     #[command(flatten)]
     origin: origin::OriginArgs,
-    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// Destination network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     pub network: String,
     /// Route revision the deployment serves (the route's next revision).
@@ -261,7 +262,8 @@ pub struct DeployArgs {
     #[arg(long)]
     pub key_file: std::path::PathBuf,
     /// TON: the raw `0:<hex>` address of the deployed `v5r1` wallet the key file controls. It
-    /// funds the minter with `MINTER_FLOOR` at mainnet storage prices plus 25% and initialization headroom.
+    /// funds the minter with `MINTER_FLOOR` at the selected network's current `ConfigParam 18`
+    /// storage prices plus 25% and initialization headroom.
     #[arg(long)]
     pub ton_wallet: Option<String>,
 }
@@ -377,14 +379,14 @@ pub struct SendArgs {
     /// Durable transfer identity and exact-byte recovery choice.
     #[command(flatten)]
     flow: flows::FlowArgs,
-    /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).
+    /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
     #[arg(long)]
     pub network: String,
     /// XOR amount, for example `1.5`.
     #[arg(long)]
     pub amount: String,
     /// Recipient on the target: `0x`-hex (EVM, 20 bytes; mixed case must pass EIP-55), or a TON
-    /// raw `0:<64 hex>` or user-friendly address (checksum, mainnet flags and workchain 0 checked).
+    /// raw `0:<64 hex>` or user-friendly address (checksum, profile-appropriate flags and workchain 0 checked).
     #[arg(long)]
     pub recipient: String,
     /// Route revision to record on; defaults to the route's `Bidirectional` revision.
@@ -485,9 +487,9 @@ pub fn parse_proof_height(text: &str) -> Result<SccpProofHeightV1> {
 
 /// Encode `text` as the target network's recipient bytes (§3.1).
 pub fn parse_recipient(network: SccpNetworkV1, text: &str) -> Result<Vec<u8>> {
-    let bytes = if network == SccpNetworkV1::TonMainnet {
-        // A user-friendly address must carry a valid checksum, mainnet flags and workchain 0.
-        let id = iroha_sccp_wallet::pure::ton_address::parse_ton_account(text)?;
+    let bytes = if network.is_ton() {
+        // A user-friendly address must carry a valid checksum, profile-appropriate flags and workchain 0.
+        let id = iroha_sccp_wallet::pure::ton_address::parse_ton_account(network, text)?;
         let mut bytes = vec![0_u8; 4];
         bytes.extend(id);
         bytes
@@ -629,7 +631,11 @@ impl Run for Command {
             Self::Claim(args) => claim(context, &args),
             Self::LightClient(command) => command.run(context),
             Self::LcProfile(args) => {
-                let action = lc_profile_action(parse_network(&args.network)?, args.version)?;
+                let action = lc_profile_action(
+                    &SccpLcProfileCatalogV1::compiled(),
+                    parse_network(&args.network)?,
+                    args.version,
+                )?;
                 context.print_data(&vec![action])
             }
         }
@@ -793,9 +799,11 @@ fn source_builder(
             profiles.bsc,
             evm::connect_chain_config(config, rpc_url, network)?,
         )),
-        SccpNetworkV1::TonMainnet => Box::new(TonBuilder::new(
-            profiles.ton,
-            ton::connect_config(config, rpc_url)?,
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Box::new(TonBuilder::new(
+            *profiles
+                .ton_for(network)
+                .ok_or_else(|| eyre!("missing TON profile"))?,
+            ton::connect_config(network, config, rpc_url)?,
         )),
         SccpNetworkV1::SoraTaira => {
             return Err(eyre!("{} is not a source chain", network.profile_key()));
@@ -979,7 +987,8 @@ fn require_ton_reference(event: &SourceEventRefV1, evidence: &SourceEvidenceV1) 
         message_index,
     } = event
     {
-        let iroha_sccp::light_client::proof::SccpSourceProofV1::Ton(proof) =
+        use iroha_sccp::light_client::proof::SccpSourceProofV1;
+        let (SccpSourceProofV1::Ton(proof) | SccpSourceProofV1::TonTestnet(proof)) =
             iroha_sccp::light_client::proof::SccpSourceProofV1::from_frame(
                 evidence.proof.as_bytes(),
             )?
@@ -1003,6 +1012,7 @@ fn require_ton_reference(event: &SourceEventRefV1, evidence: &SourceEvidenceV1) 
 /// masterchain block, or from a back link of the newest stored epoch once the burn's epoch is
 /// stale.
 fn ton_claim(
+    network: SccpNetworkV1,
     config: &iroha_sccp_wallet::config::SccpClientConfig,
     client: &BlockingClient,
     original: &origin::AuthenticatedOrigin,
@@ -1020,13 +1030,18 @@ fn ton_claim(
         .map_err(|_| eyre!("the transaction lt is not a number"))?;
     let hash = parse_word(hash)?;
     let (SccpDeploymentV1::Ton(deployment), destination) =
-        route_deployment(client, original, SccpNetworkV1::TonMainnet, None)?
+        route_deployment(client, original, network, None)?
     else {
         return Err(eyre!("the TON route has no TON deployment"));
     };
     let minter = deployment.master_account;
     let profiles = original.light_client_profiles(client)?;
-    let builder = TonBuilder::new(profiles.ton, ton::connect_config(config, &args.rpc_url)?);
+    let builder = TonBuilder::new(
+        *profiles
+            .ton_for(network)
+            .ok_or_else(|| eyre!("missing TON profile"))?,
+        ton::connect_config(network, config, &args.rpc_url)?,
+    );
     let payload = builder
         .transfer_payload(minter, lt, hash, 0)
         .map_err(|error| eyre!("reading the burn: {error}"))?;
@@ -1044,7 +1059,7 @@ fn ton_claim(
         &profiles,
         client,
         original,
-        SccpNetworkV1::TonMainnet,
+        network,
         &builder,
         (&event, &payload),
         if args.self_claim {
@@ -1182,8 +1197,8 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
         return Ok(());
     }
     let config = context.sccp_config()?;
-    let (revision, payload, evidence) = if network == SccpNetworkV1::TonMainnet {
-        ton_claim(&config, &client, &original, args)?
+    let (revision, payload, evidence) = if network.is_ton() {
+        ton_claim(network, &config, &client, &original, args)?
     } else {
         evm_claim(&config, &client, &original, network, args)?
     };
@@ -1338,28 +1353,27 @@ fn lc_bootstrap<C: RunContext>(context: &mut C, args: &LcBootstrapArgs) -> Resul
 /// this release compiles, for `iroha sccp governance propose --actions` (§4.13.2). Reviewers
 /// rebuild it with their own release before the vote.
 fn lc_profile_action(
+    catalog: &SccpLcProfileCatalogV1<'_>,
     network: SccpNetworkV1,
     version: Option<u32>,
 ) -> Result<iroha::data_model::sccp::governance::SccpGovernanceActionV1> {
     use iroha::data_model::sccp::governance::{
         SccpActivateLightClientProfileActionV1, SccpGovernanceActionV1,
     };
-    use iroha_sccp::light_client::profile::{GENESIS_PROFILE_VERSION, SccpLcProfileCatalogV1};
-    let catalog = SccpLcProfileCatalogV1::compiled();
+    use iroha_sccp::light_client::profile::GENESIS_PROFILE_VERSION;
     let version = version.unwrap_or_else(|| catalog.latest_version(network));
-    if version <= GENESIS_PROFILE_VERSION {
-        return Err(eyre!(
-            "{} light-client profile version {version} is active from genesis; this release \
-             compiles no later version to activate",
-            network.profile_key()
-        ));
-    }
     let profile_hash = catalog.profile_hash(network, version).ok_or_else(|| {
         eyre!(
             "this release does not compile {} light-client profile version {version}",
             network.profile_key()
         )
     })?;
+    if version == GENESIS_PROFILE_VERSION {
+        return Err(eyre!(
+            "{} light-client profile v1 is active from genesis and requires no activation",
+            network.profile_key()
+        ));
+    }
     Ok(SccpGovernanceActionV1::ActivateLightClientProfile(
         SccpActivateLightClientProfileActionV1 {
             network,
@@ -1551,14 +1565,50 @@ mod tests {
 
     #[test]
     fn profile_activations_name_only_compiled_later_versions() {
-        let error = lc_profile_action(SccpNetworkV1::EthereumMainnet, None)
+        let catalog = SccpLcProfileCatalogV1::compiled();
+        let error = lc_profile_action(&catalog, SccpNetworkV1::EthereumMainnet, None)
             .expect_err("this release compiles only version 1");
         assert!(error.to_string().contains("active from genesis"), "{error}");
-        let error = lc_profile_action(SccpNetworkV1::TonMainnet, Some(1)).expect_err("genesis");
-        assert!(error.to_string().contains("active from genesis"), "{error}");
-        let error = lc_profile_action(SccpNetworkV1::BscMainnet, Some(2)).expect_err("unknown");
+        for network in [SccpNetworkV1::TonMainnet, SccpNetworkV1::TonTestnet] {
+            let error = lc_profile_action(&catalog, network, Some(1)).expect_err("genesis");
+            assert!(error.to_string().contains("active from genesis"), "{error}");
+        }
+        let error =
+            lc_profile_action(&catalog, SccpNetworkV1::BscMainnet, Some(2)).expect_err("unknown");
         assert!(error.to_string().contains("does not compile"), "{error}");
-        drop(lc_profile_action(SccpNetworkV1::SoraTaira, Some(2)).expect_err("Taira has none"));
+        drop(
+            lc_profile_action(&catalog, SccpNetworkV1::SoraTaira, Some(2))
+                .expect_err("Taira has none"),
+        );
+    }
+
+    #[test]
+    fn testnet_profile_activation_uses_the_selected_versions_hash() {
+        use iroha::data_model::sccp::governance::{
+            SccpActivateLightClientProfileActionV1, SccpGovernanceActionV1,
+        };
+        use iroha_sccp::light_client::profile::TON_TESTNET;
+
+        let next = TON_TESTNET.with_supported_until_ms(TON_TESTNET.supported_until_ms + 1);
+        let versions = [TON_TESTNET, next];
+        let catalog = SccpLcProfileCatalogV1 {
+            ton_testnet: &versions,
+            ..SccpLcProfileCatalogV1::compiled()
+        };
+        for version in [None, Some(2)] {
+            let network = SccpNetworkV1::TonTestnet;
+            assert_eq!(
+                lc_profile_action(&catalog, network, version).unwrap(),
+                SccpGovernanceActionV1::ActivateLightClientProfile(
+                    SccpActivateLightClientProfileActionV1 {
+                        network,
+                        version: 2,
+                        profile_hash: next.profile_hash(),
+                    }
+                )
+            );
+        }
+        assert!(lc_profile_action(&catalog, SccpNetworkV1::TonMainnet, Some(2)).is_err());
     }
 
     #[test]
@@ -1608,6 +1658,13 @@ mod tests {
             parse_recipient(SccpNetworkV1::TonMainnet, friendly).expect("user-friendly"),
             expected
         );
+        let testnet_friendly = "kQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqKYH";
+        assert_eq!(
+            parse_recipient(SccpNetworkV1::TonTestnet, testnet_friendly)
+                .expect("testnet-only address"),
+            expected
+        );
+        assert!(parse_recipient(SccpNetworkV1::TonMainnet, testnet_friendly).is_err());
         let flipped = friendly.replacen('D', "E", 1);
         let error = parse_recipient(SccpNetworkV1::TonMainnet, &flipped)
             .expect_err("one flipped character fails the checksum");
@@ -1627,6 +1684,10 @@ mod tests {
 
     #[test]
     fn networks_words_and_current_proof_heights_parse() {
+        assert_eq!(
+            parse_network("ton-testnet").expect("ton testnet"),
+            SccpNetworkV1::TonTestnet
+        );
         assert_eq!(
             parse_network("bsc-mainnet").expect("bsc"),
             SccpNetworkV1::BscMainnet

@@ -4,10 +4,12 @@
 //! recipient is either the raw `0:<64 hex>` form or the 48-character user-friendly form:
 //! base64 or base64url of `flags ‖ workchain ‖ account id ‖ CRC-16/XMODEM` (36 bytes, the
 //! checksum big-endian over the first 34). The user-friendly form is accepted only with a valid
-//! checksum, mainnet bounceable (`0x11`) or non-bounceable (`0x51`) flags and workchain 0. The
+//! checksum, bounceable (`0x11`) or non-bounceable (`0x51`) flags and workchain 0. A
+//! testnet-only flag (`0x80`) is accepted only on TON testnet. The
 //! bounce flag does not reach the SCCP payload, which carries the workchain and account id only.
 
 use core::fmt;
+use iroha_data_model::bridge::SccpNetworkV1;
 
 /// Length of a user-friendly address in base64 characters.
 pub const FRIENDLY_ADDRESS_CHARS: usize = 48;
@@ -21,6 +23,8 @@ pub const FLAG_TESTNET_ONLY: u8 = 0x80;
 /// Why a TON address literal is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TonAddressError {
+    /// Selected profile is outside the TON family.
+    Network,
     /// Neither a raw `<workchain>:<64 hex>` nor a 48-character user-friendly address.
     Malformed,
     /// The user-friendly address fails its CRC-16 checksum.
@@ -36,6 +40,7 @@ pub enum TonAddressError {
 impl fmt::Display for TonAddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Network => f.write_str("expected a TON network"),
             Self::Malformed => f.write_str(
                 "a TON address is raw `0:<64 hex>` or a 48-character user-friendly address",
             ),
@@ -59,7 +64,10 @@ impl std::error::Error for TonAddressError {}
 /// # Errors
 /// Returns the [`TonAddressError`] of a malformed literal, a failed checksum, testnet-only or
 /// unknown flags, or another workchain.
-pub fn parse_ton_account(text: &str) -> Result<[u8; 32], TonAddressError> {
+pub fn parse_ton_account(network: SccpNetworkV1, text: &str) -> Result<[u8; 32], TonAddressError> {
+    if !network.is_ton() {
+        return Err(TonAddressError::Network);
+    }
     if let Some((workchain, account)) = text.split_once(':') {
         if workchain != "0" {
             return Err(workchain
@@ -78,9 +86,10 @@ pub fn parse_ton_account(text: &str) -> Result<[u8; 32], TonAddressError> {
         return Err(TonAddressError::Checksum);
     }
     let flags = bytes[0];
-    if flags & FLAG_TESTNET_ONLY != 0 {
+    if flags & FLAG_TESTNET_ONLY != 0 && network != SccpNetworkV1::TonTestnet {
         return Err(TonAddressError::TestnetOnly);
     }
+    let flags = flags & !FLAG_TESTNET_ONLY;
     if flags != FLAGS_BOUNCEABLE && flags != FLAGS_NON_BOUNCEABLE {
         return Err(TonAddressError::Flags(flags));
     }
@@ -158,25 +167,61 @@ mod tests {
     }
 
     #[test]
+    fn testnet_flag_is_allowed_on_ton_testnet() {
+        assert_eq!(
+            parse_ton_account(
+                SccpNetworkV1::TonTestnet,
+                "kQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqKYH"
+            ),
+            Ok(account())
+        );
+        assert_eq!(
+            parse_ton_account(SccpNetworkV1::BscMainnet, BOUNCEABLE),
+            Err(TonAddressError::Network)
+        );
+    }
+    #[test]
     fn crc16_xmodem_matches_its_check_value() {
         assert_eq!(crc16_xmodem(b"123456789"), 0x31c3);
     }
 
     #[test]
     fn raw_and_user_friendly_forms_name_the_same_account() {
-        assert_eq!(parse_ton_account(&format!("0:{ACCOUNT}")), Ok(account()));
         assert_eq!(
-            parse_ton_account(&format!("0:{}", ACCOUNT.to_ascii_uppercase())),
+            parse_ton_account(SccpNetworkV1::TonMainnet, &format!("0:{ACCOUNT}")),
             Ok(account())
         );
-        assert_eq!(parse_ton_account(BOUNCEABLE), Ok(account()));
-        assert_eq!(parse_ton_account(NON_BOUNCEABLE), Ok(account()));
+        assert_eq!(
+            parse_ton_account(
+                SccpNetworkV1::TonMainnet,
+                &format!("0:{}", ACCOUNT.to_ascii_uppercase())
+            ),
+            Ok(account())
+        );
+        assert_eq!(
+            parse_ton_account(SccpNetworkV1::TonMainnet, BOUNCEABLE),
+            Ok(account())
+        );
+        assert_eq!(
+            parse_ton_account(SccpNetworkV1::TonMainnet, NON_BOUNCEABLE),
+            Ok(account())
+        );
         // The standard and URL-safe alphabets decode alike.
         let account = [0xfb, 0xff].repeat(16);
         let url = "UQD7__v_-__7__v_-__7__v_-__7__v_-__7__v_-__7_8u3";
         let standard = "UQD7//v/+//7//v/+//7//v/+//7//v/+//7//v/+//7/8u3";
-        assert_eq!(parse_ton_account(url).unwrap().as_slice(), account);
-        assert_eq!(parse_ton_account(standard).unwrap().as_slice(), account);
+        assert_eq!(
+            parse_ton_account(SccpNetworkV1::TonMainnet, url)
+                .unwrap()
+                .as_slice(),
+            account
+        );
+        assert_eq!(
+            parse_ton_account(SccpNetworkV1::TonMainnet, standard)
+                .unwrap()
+                .as_slice(),
+            account
+        );
     }
 
     #[test]
@@ -187,32 +232,44 @@ mod tests {
             flipped[index] = if flipped[index] == b'A' { b'B' } else { b'A' };
             let flipped = String::from_utf8(flipped).unwrap();
             assert_eq!(
-                parse_ton_account(&flipped),
+                parse_ton_account(SccpNetworkV1::TonMainnet, &flipped),
                 Err(TonAddressError::Checksum),
                 "character {index} was flipped"
             );
         }
         let mut last = BOUNCEABLE.to_owned();
         last.replace_range(47.., "O");
-        assert_eq!(parse_ton_account(&last), Err(TonAddressError::Checksum));
+        assert_eq!(
+            parse_ton_account(SccpNetworkV1::TonMainnet, &last),
+            Err(TonAddressError::Checksum)
+        );
     }
 
     #[test]
     fn testnet_unknown_flags_other_workchains_and_malformed_literals_are_refused() {
         assert_eq!(
-            parse_ton_account("kQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqKYH"),
+            parse_ton_account(
+                SccpNetworkV1::TonMainnet,
+                "kQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqKYH"
+            ),
             Err(TonAddressError::TestnetOnly)
         );
         assert_eq!(
-            parse_ton_account("EgCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqKnD"),
+            parse_ton_account(
+                SccpNetworkV1::TonMainnet,
+                "EgCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqKnD"
+            ),
             Err(TonAddressError::Flags(0x12))
         );
         assert_eq!(
-            parse_ton_account("Ef-D39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqOLF"),
+            parse_ton_account(
+                SccpNetworkV1::TonMainnet,
+                "Ef-D39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqOLF"
+            ),
             Err(TonAddressError::Workchain(-1))
         );
         assert_eq!(
-            parse_ton_account(&format!("-1:{ACCOUNT}")),
+            parse_ton_account(SccpNetworkV1::TonMainnet, &format!("-1:{ACCOUNT}")),
             Err(TonAddressError::Workchain(-1))
         );
         for malformed in [
@@ -229,7 +286,7 @@ mod tests {
             BOUNCEABLE.replace('Q', "="),
         ] {
             assert_eq!(
-                parse_ton_account(&malformed),
+                parse_ton_account(SccpNetworkV1::TonMainnet, &malformed),
                 Err(TonAddressError::Malformed),
                 "{malformed}"
             );

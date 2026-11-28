@@ -407,17 +407,13 @@ pub fn compiled_supported_until_ms(network: SccpNetworkV1) -> Option<u64> {
 /// (`GET /v1/sccp/capabilities`).
 #[must_use]
 pub fn compiled_profiles() -> Vec<SccpChainProfileViewV1> {
-    [
-        SccpNetworkV1::EthereumMainnet,
-        SccpNetworkV1::BscMainnet,
-        SccpNetworkV1::TonMainnet,
-    ]
-    .into_iter()
-    .map(|network| SccpChainProfileViewV1 {
-        network,
-        supported_until_ms: compiled_supported_until_ms(network),
-    })
-    .collect()
+    iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1
+        .into_iter()
+        .map(|network| SccpChainProfileViewV1 {
+            network,
+            supported_until_ms: compiled_supported_until_ms(network),
+        })
+        .collect()
 }
 
 /// Lowest checkpoint height of the stride bucket of `height`, if indexed.
@@ -1552,7 +1548,12 @@ mod tests {
                 .iter()
                 .map(|profile| profile.network)
                 .collect::<Vec<_>>(),
-            [ETH, SccpNetworkV1::BscMainnet, SccpNetworkV1::TonMainnet]
+            [
+                ETH,
+                SccpNetworkV1::BscMainnet,
+                SccpNetworkV1::TonMainnet,
+                SccpNetworkV1::TonTestnet
+            ]
         );
         assert_eq!(compiled_supported_until_ms(SccpNetworkV1::SoraTaira), None);
         // Once the next block runs a version this release does not compile, the light client is

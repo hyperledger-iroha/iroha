@@ -647,7 +647,7 @@ get fun `test void expired requires the ton mainnet global id`() {
     // chain identity comes before the range
     expectOutcome(sendVoidFrozen(env, 0, 0, REPLAY_VALUE), SccpErrors.WrongChain);
     expect(env.minter.getSccpState().opCount).toEqual(0);
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     expect(
         sendVoidFrozen(env, 0, 1, env.minter.voidFrozenRequiredValue(0)),
     ).toHaveSuccessfulTx<SccpRecoveryAck>({ to: env.minter.address });

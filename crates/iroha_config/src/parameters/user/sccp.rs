@@ -216,6 +216,9 @@ pub struct SccpLightClientKeeperEndpoints {
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
+    /// TON testnet endpoints as `<ipv4>:<port>:<base64 Ed25519 public key>`.
+    #[config(default)]
+    pub ton_testnet_liteservers: Vec<String>,
 }
 
 impl SccpLightClientKeeperEndpoints {
@@ -243,6 +246,18 @@ impl SccpLightClientKeeperEndpoints {
                 &self.ton_liteservers,
                 "ton_liteservers",
                 || actual::compiled_ton_liteservers(defaults::sccp::endpoints::TON_LITESERVERS),
+                str::parse::<actual::SccpTonLiteserver>,
+                |server: &actual::SccpTonLiteserver| server.address,
+                emitter,
+            ),
+            ton_testnet_liteservers: parse_endpoint_list(
+                &self.ton_testnet_liteservers,
+                "ton_testnet_liteservers",
+                || {
+                    actual::compiled_ton_liteservers(
+                        defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
+                    )
+                },
                 str::parse::<actual::SccpTonLiteserver>,
                 |server: &actual::SccpTonLiteserver| server.address,
                 emitter,
@@ -531,6 +546,10 @@ mod tests {
             (
                 "ton_liteservers = [\"1.2.3.4:5\"]",
                 "endpoints.ton_liteservers[0]: a TON liteserver must be",
+            ),
+            (
+                "ton_testnet_liteservers = [\"1.2.3.4:5\"]",
+                "endpoints.ton_testnet_liteservers[0]: a TON liteserver must be",
             ),
         ] {
             let error =

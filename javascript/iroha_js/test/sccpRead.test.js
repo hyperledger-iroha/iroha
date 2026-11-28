@@ -95,6 +95,21 @@ test("browser exposes credential-free capabilities without native account reads"
   }).getSccpCapabilitiesV1());
 });
 
+test("browser reads the four compiled profiles and their light-client activations", async () => {
+  const fixture = capabilities();
+  const names = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"];
+  fixture.profiles = names.map(network => ({ ...fixture.profiles[0], network: { network, profile: null } }));
+  fixture.light_client_profiles = names.map(network => ({
+    ...fixture.light_client_profiles[0], network: { network, profile: null },
+  }));
+  const client = new ToriiBrowserClient("https://torii.example", { fetchImpl: async () => response(fixture) });
+  const result = await client.getSccpCapabilitiesV1();
+  assert.deepEqual(result.profiles.map(row => row.network.network), names);
+  assert.deepEqual(result.light_client_profiles.map(row => row.network.network), names);
+  fixture.profiles[3] = fixture.profiles[2];
+  await assert.rejects(() => client.getSccpCapabilitiesV1());
+});
+
 for (const Client of [ToriiClient]) {
   const name = Client.name;
   function client(fetchImpl, extra = {}) {
@@ -125,6 +140,26 @@ for (const Client of [ToriiClient]) {
     assert.deepEqual(result[0].network, Object.assign(Object.create(null), NETWORK));
     assert.equal(result[0].revisions["1"].activation.activation, "paused");
   });
+  test(`${name} accepts a full four-route registry and keeps the TON profiles distinct`, async () => {
+    const profiles = [
+      ["ethereum_mainnet", "taira_eth_xor"], ["bsc_mainnet", "taira_bsc_xor"],
+      ["ton_mainnet", "taira_ton_xor"], ["ton_testnet", "taira_ton_testnet_xor"],
+    ];
+    const rows = profiles.map(([network, route_id]) => {
+      const [row] = registry();
+      if (network.startsWith("ton_")) {
+        const code = { hash: HASH, depth: 1 };
+        row.revisions["1"].deployment = {
+          family: "ton", deployment: { master_account: HASH, minter_code: code, wallet_code: code, bucket_code: code },
+        };
+      }
+      return { ...row, network: { network, profile: null }, route_id };
+    });
+    const result = await client(async () => response(rows)).getSccpRegistryV1();
+    assert.deepEqual(result.map((row) => row.route_id), profiles.map(([, route]) => route));
+    rows[3].route_id = rows[2].route_id;
+    await assert.rejects(() => client(async () => response(rows)).getSccpRegistryV1());
+  });
   for (const direction of ["inbound", "outbound"]) {
     test(`${name} bounds and encodes ${direction} cursor pages and preserves integers`, async () => {
       let url;
@@ -140,6 +175,19 @@ for (const Client of [ToriiClient]) {
       assert.equal(direction === "outbound" ? record.nonce : record.status.detail.payout, direction === "outbound" ? U64_MAX : U128_MAX);
     });
   }
+  test(`${name} binds recent inbound messages to the selected TON network`, async () => {
+    const fixture = page("inbound");
+    fixture.messages[0].detail.record.network = { network: "ton_testnet", profile: null };
+    const subject = client(async (url) => {
+      assert.equal(new URL(url).searchParams.get("network"), "ton-testnet");
+      return response(fixture);
+    });
+    const options = { direction: "inbound", network: "ton-testnet" };
+    const first = await subject.listSccpRecentMessagesV1(options);
+    assert.equal(first.messages[0].detail.record.network.network, "ton_testnet");
+    fixture.messages[0].detail.record.network.network = "ton_mainnet";
+    await assert.rejects(() => subject.listSccpRecentMessagesV1(options));
+  });
   test(`${name} admits an empty native scan page with a continuation cursor`, async () => {
     const result = await client(async () => response({ messages: [], next_before: "5:6" })).listSccpRecentMessagesV1();
     assert.equal(result.next_before, "5:6");

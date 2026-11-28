@@ -207,7 +207,8 @@ pub(super) fn capabilities(
         .and_then(|size| size.checked_add(size_of::<SccpCapabilitiesV1>()))
         .and_then(|size| {
             size.checked_add(
-                3 * (size_of::<SccpLcProfileStatusV1>() + size_of::<SccpChainProfileViewV1>()),
+                SCCP_LC_PROFILE_NETWORKS_V1.len()
+                    * (size_of::<SccpLcProfileStatusV1>() + size_of::<SccpChainProfileViewV1>()),
             )
         })
         .ok_or(SccpNativeReadError::PhysicalAllocation)?;
@@ -223,10 +224,10 @@ pub(super) fn capabilities(
     let mut profiles = Vec::new();
     let mut statuses = Vec::new();
     profiles
-        .try_reserve_exact(3)
+        .try_reserve_exact(SCCP_LC_PROFILE_NETWORKS_V1.len())
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     statuses
-        .try_reserve_exact(3)
+        .try_reserve_exact(SCCP_LC_PROFILE_NETWORKS_V1.len())
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     let catalog = SccpLcProfileCatalogV1::compiled();
     let active = active_profiles(view, control)?;

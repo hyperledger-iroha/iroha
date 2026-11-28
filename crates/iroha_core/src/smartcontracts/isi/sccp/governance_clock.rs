@@ -20,8 +20,8 @@ use super::{
 };
 use crate::state::{StateBlock, StateBlockStartError, WorldReadOnly as _};
 
-/// At most two panels for each of the three external networks.
-const PANELS: usize = 6;
+/// At most two panels for each of the external networks.
+const PANELS: usize = 2 * iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1.len();
 
 /// SCCP's owner of its items in one block-start pass.
 pub(crate) struct SccpPassOwnerV1<E> {

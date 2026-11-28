@@ -1032,7 +1032,7 @@ impl SccpGovernanceActionV1 {
                 if register.max_wrapped_supply == 0 {
                     return Err(SccpGovernanceStaticError::ZeroMaxWrappedSupply { action });
                 }
-                if register.network == SccpNetworkV1::TonMainnet
+                if register.network.is_ton()
                     && register.max_wrapped_supply >= SCCP_TON_MAX_WRAPPED_SUPPLY_EXCLUSIVE_V1
                 {
                     return Err(SccpGovernanceStaticError::TonMaxWrappedSupplyTooLarge { action });
@@ -1122,7 +1122,7 @@ impl SccpGovernanceActionV1 {
                 Ok(())
             }
             Self::InstallTrustedCheckpoint(install) => {
-                if install.network == SccpNetworkV1::TonMainnet {
+                if install.network.is_ton() {
                     return Err(SccpGovernanceStaticError::TonTrustedCheckpoint { action });
                 }
                 Ok(())

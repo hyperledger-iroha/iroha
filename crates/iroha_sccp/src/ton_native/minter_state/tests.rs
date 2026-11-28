@@ -24,6 +24,7 @@ fn init() -> TonMinterInitV1 {
         })
         .collect();
     TonMinterInitV1 {
+        network: iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
         taira_network_id: [1; 32],
         consensus_instance: [2; 32],
         route_revision: 3,
@@ -177,7 +178,13 @@ fn open(data: Cell, code: SccpTonCodeRefV1) -> Result<TonMinterStateV1, TonNativ
     );
     let _cells = wallet_state::open_account_state(&wire, &root, &[9; 32], &Memory::detached())
         .expect("fixture Account opener");
-    parse_minter_state(&wire, &root, &[9; 32], &Memory::detached())
+    parse_minter_state(
+        SccpNetworkV1::TonMainnet,
+        &wire,
+        &root,
+        &[9; 32],
+        &Memory::detached(),
+    )
 }
 
 fn root(
@@ -319,6 +326,22 @@ fn book(first: Cell, second: Cell, count: u16, next: u64) -> Cell {
 }
 
 #[test]
+fn minter_storage_binds_the_global_id_in_its_config() {
+    let mut init = init();
+    init.network = SccpNetworkV1::TonTestnet;
+    let data = minter_initial_data(&init).unwrap();
+    let account = account(data.root, locked_code_refs()[0]);
+    let hash = *account.hash();
+    let wire = proof_boc(account);
+    let open = |network| parse_minter_state(network, &wire, &hash, &[9; 32], &Memory::detached());
+    assert_eq!(
+        open(SccpNetworkV1::TonTestnet).unwrap().revision,
+        init.route_revision
+    );
+    assert!(open(SccpNetworkV1::TonMainnet).is_err());
+}
+
+#[test]
 fn minter_storage_opens_exact_original_account_and_locked_code_references() {
     let init = init();
     let data = minter_initial_data(&init).unwrap();
@@ -359,8 +382,26 @@ fn minter_storage_opens_exact_original_account_and_locked_code_references() {
     let account = account(data.root.clone(), locked_code_refs()[0]);
     let hash = *account.hash();
     let wire = proof_boc(account);
-    assert!(parse_minter_state(&wire, &[0; 32], &[9; 32], &Memory::detached()).is_err());
-    assert!(parse_minter_state(&wire, &hash, &[8; 32], &Memory::detached()).is_err());
+    assert!(
+        parse_minter_state(
+            SccpNetworkV1::TonMainnet,
+            &wire,
+            &[0; 32],
+            &[9; 32],
+            &Memory::detached()
+        )
+        .is_err()
+    );
+    assert!(
+        parse_minter_state(
+            SccpNetworkV1::TonMainnet,
+            &wire,
+            &hash,
+            &[8; 32],
+            &Memory::detached()
+        )
+        .is_err()
+    );
     assert!(
         open(
             root(

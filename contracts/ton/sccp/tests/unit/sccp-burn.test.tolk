@@ -58,6 +58,7 @@ fun expectedBurn(env: Env, nonce: int, amount: int, owner: address, recipient: c
         SccpErrors.BadRecipient,
     );
     val payload = sccpBuildOutboundPayload(
+        mainnetProfile(),
         nonce,
         TEST_REVISION,
         amount,
@@ -65,7 +66,10 @@ fun expectedBurn(env: Env, nonce: int, amount: int, owner: address, recipient: c
         chunks,
         len,
     );
-    return (payload.cell.hash(), sccpOutboundMessageId(env.networkId, payload.payloadHash));
+    return (
+        payload.cell.hash(),
+        sccpOutboundMessageId(mainnetProfile(), env.networkId, payload.payloadHash),
+    );
 }
 
 get fun `test burn emits the transfer event with a sequential nonce`() {
@@ -168,6 +172,7 @@ get fun `test the TON to Taira payload vector of the fixture is what a burn emit
         instance: VEC_CONSENSUS_INSTANCE,
         generation: TEST_GENERATION,
         committee,
+        profile: mainnetProfile(),
     };
     val owner = address.fromWorkchainAndHash(BASECHAIN, VEC_OUTBOUND_SENDER);
     // the owner holds the amount: a mint under the same revision
@@ -179,12 +184,13 @@ get fun `test the TON to Taira payload vector of the fixture is what a burn emit
         VEC_OUTBOUND_SENDER,
     );
     val parsed = sccpParseInboundPayload(
+        mainnetProfile(),
         minted,
         VEC_OUTBOUND_REVISION,
         env.minter.address.accountId(),
     );
     val leaf = sccpTransferLeaf(
-        sccpInboundMessageId(env.networkId, parsed.payloadHash),
+        sccpInboundMessageId(mainnetProfile(), env.networkId, parsed.payloadHash),
         env.minter.address.accountId(),
     );
     val x = blockX(env.networkId, env.generation, committee.root(), TEST_START_HEIGHT + 10, [leaf]);
@@ -224,6 +230,103 @@ get fun `test the TON to Taira payload vector of the fixture is what a burn emit
     expect(jettonBalanceOf(env, owner)).toEqual(0);
     val state = env.minter.getSccpState();
     expect(state.outboundNonce).toEqual(VEC_OUTBOUND_NONCE + 1);
+    expect(state.totalSupply).toEqual(0);
+    replayed += 1;
+    expect(replayed).toEqual(PINNED_OUTBOUND_PAYLOAD_VECTORS);
+}
+
+get fun `test the ton-testnet to Taira payload vector of the fixture is what a ton-testnet burn emits`() {
+    // the ton-testnet row of `directions` in `payload_v1.json`: a burn of the
+    // largest amount by the owner `VEC_TESTNET_OUTBOUND_SENDER` on the
+    // ton-testnet minter of revision 2, with source nonce 6
+    var replayed = 0;
+    val env = setupEnvOn(
+        testnetProfile(),
+        VEC_TESTNET_OUTBOUND_REVISION,
+        4,
+        SCCP_TON_AMOUNT_LIMIT - 1,
+        grams("10"),
+    );
+    val owner = address.fromWorkchainAndHash(BASECHAIN, VEC_TESTNET_OUTBOUND_SENDER);
+    // the owner holds the amount: a mint of the ton-testnet lane under the same revision
+    val minted = inboundPayloadFor(
+        testnetProfile(),
+        0,
+        VEC_TESTNET_OUTBOUND_REVISION,
+        T0 * 1000 + DAY_MS,
+        VEC_TESTNET_OUTBOUND_AMOUNT,
+        VEC_TESTNET_OUTBOUND_SENDER,
+        TEST_SENDER_LEN,
+    );
+    val parsed = sccpParseInboundPayload(
+        testnetProfile(),
+        minted,
+        VEC_TESTNET_OUTBOUND_REVISION,
+        env.minter.address.accountId(),
+    );
+    val leaf = sccpTransferLeaf(
+        sccpInboundMessageId(testnetProfile(), env.networkId, parsed.payloadHash),
+        env.minter.address.accountId(),
+    );
+    val x = blockX(
+        env.networkId,
+        env.generation,
+        env.committee.root(),
+        TEST_START_HEIGHT + 10,
+        [leaf],
+    );
+    val mint = sendFinalizeCells(
+        env,
+        env.deployer,
+        certifyFor(env, env.committee, x),
+        null,
+        messageProofCell(0, [], minted, ownBlockRef(x)),
+        finalizeValue(env, 0),
+    );
+    expect(mint).toHaveSuccessfulTx<SccpRecoveryAck>({ to: env.minter.address });
+    expect(jettonBalanceOf(env, owner)).toEqual(VEC_TESTNET_OUTBOUND_AMOUNT);
+    // the source nonce of the row (storage injection)
+    var st = minterStorage(env);
+    st.outboundNonce = VEC_TESTNET_OUTBOUND_NONCE;
+    setMinterStorage(env, st);
+
+    val recipient = snakeFromPieces(vecTestnetOutboundRecipientPieces());
+    val res = sendBurn(env, owner, VEC_TESTNET_OUTBOUND_AMOUNT, recipient, burnValue(env, owner));
+    expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
+    val event = res
+        .findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address })!
+        .loadBody();
+    // the lane (ton-testnet, sora-taira): tag 0x45 and identity word int256(−3)
+    expect(event.messageId).toEqual(VEC_TESTNET_OUTBOUND_MESSAGE_ID);
+    expect(event.nonce).toEqual(VEC_TESTNET_OUTBOUND_NONCE);
+    expect(event.sender).toEqual(owner);
+    expect(event.amount).toEqual(VEC_TESTNET_OUTBOUND_AMOUNT);
+    // the payload cell is the snake of the fixture's bytes: source domain 6
+    // and route id `taira_ton_testnet_xor`
+    expect(event.payload.hash()).toEqual(snakeFromPieces(vecTestnetOutboundPayloadPieces()).hash());
+    val (chunks, total) = sccpParseSnakeBytes(
+        event.payload,
+        SCCP_MAX_PAYLOAD_BYTES,
+        SccpErrors.BadPayload,
+    );
+    expect(sccpPayloadHash(chunks as tuple)).toEqual(VEC_TESTNET_OUTBOUND_PAYLOAD_HASH);
+    var head = chunks.get(0);
+    head.skipBits(16);
+    expect(head.loadUint(32)).toEqual(SCCP_DOMAIN_TON_TESTNET);
+    expect(head.loadUint(32)).toEqual(SCCP_DOMAIN_TAIRA);
+    var tail = chunks.get(chunks.size() - 1);
+    tail.skipBits(tail.remainingBitsCount() - SCCP_ROUTE_ID_TON_TESTNET_LEN * 8);
+    expect(tail.loadUint(SCCP_ROUTE_ID_TON_TESTNET_LEN * 8)).toEqual(SCCP_ROUTE_ID_TON_TESTNET);
+    // 8 bytes longer than the ton-mainnet payload of the same sender and recipient
+    expect(total).toEqual(98 + 35 + 3 + SCCP_ROUTE_ID_TON_TESTNET_LEN);
+    // the same payload hash on the ton-mainnet lane is another message id
+    expect(
+        sccpOutboundMessageId(mainnetProfile(), env.networkId, VEC_TESTNET_OUTBOUND_PAYLOAD_HASH) ==
+            VEC_TESTNET_OUTBOUND_MESSAGE_ID,
+    ).toBeFalse();
+    expect(jettonBalanceOf(env, owner)).toEqual(0);
+    val state = env.minter.getSccpState();
+    expect(state.outboundNonce).toEqual(VEC_TESTNET_OUTBOUND_NONCE + 1);
     expect(state.totalSupply).toEqual(0);
     replayed += 1;
     expect(replayed).toEqual(PINNED_OUTBOUND_PAYLOAD_VECTORS);
@@ -502,6 +605,7 @@ get fun `test a burn of 2^96 or more is refused by the minter`() {
         instance: VEC_CONSENSUS_INSTANCE,
         generation: TEST_GENERATION,
         committee,
+        profile: mainnetProfile(),
     };
     val alice = testing.treasury("alice").address;
     // two mints of the largest amount: the wallet holds more than one burn may carry
@@ -554,7 +658,7 @@ get fun `test a burn notification requires the ton mainnet global id`() {
         to: env.minter.address,
         exitCode: SccpErrors.WrongChain as int,
     });
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     val ok = sendBurn(env, alice, 30, snakeOfLength(8), burnValue(env, alice));
     expect(ok).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     state = env.minter.getSccpState();

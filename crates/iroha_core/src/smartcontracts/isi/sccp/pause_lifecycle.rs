@@ -9,16 +9,11 @@ use super::store;
 use crate::state::{StateBlock, StateStorageAdmissionError};
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,
-    bridge::SccpNetworkV1,
     sccp::events::{SccpEvent, SccpFastPauseLapsedV1},
 };
 
 // Closed external network tags, in protocol order. No collected key or record graph.
-const EXTERNAL_NETWORKS: [SccpNetworkV1; 3] = [
-    SccpNetworkV1::EthereumMainnet,
-    SccpNetworkV1::BscMainnet,
-    SccpNetworkV1::TonMainnet,
-];
+use iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1 as EXTERNAL_NETWORKS;
 
 /// Apply only G4 to this exact native Global overlay, after Parliament enactments.
 /// No subject head, control nonce, leaf or independent Parliament flag changes.

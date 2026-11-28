@@ -816,12 +816,15 @@ fn ton_step(
     let (step, retained) = if let Some(step) = previous {
         (step, true)
     } else {
-        (prepare_ton_original(flow, action, items, prepare)?, false)
+        (
+            prepare_ton_original(flow, lite.network(), action, items, prepare)?,
+            false,
+        )
     };
     check_flow(flow, &step)?;
     ensure!(
-        step.record().chain == SccpNetworkV1::TonMainnet,
-        "original step is not TON"
+        step.record().chain == lite.network(),
+        "original step belongs to a different network"
     );
     let hash = iroha_sccp::ton_boc_single_root_hash_v1(&step.record().submission)
         .ok_or_else(|| eyre!("original TON envelope is not a single-root BoC"))?;
@@ -863,6 +866,7 @@ fn ton_step(
 
 fn prepare_ton_original(
     flow: &Flow,
+    network: SccpNetworkV1,
     action: SccpFlowActionV1,
     mut items: Vec<SccpEvidenceItemV1>,
     prepare: impl FnOnce(&mut Vec<SccpEvidenceItemV1>) -> Result<Vec<u8>>,
@@ -873,7 +877,7 @@ fn prepare_ton_original(
     );
     let submission = prepare(&mut items)?;
     bind_flow(flow, &mut items);
-    Ok(flow.prepare(action, SccpNetworkV1::TonMainnet, submission, items)?)
+    Ok(flow.prepare(action, network, submission, items)?)
 }
 
 /// Another relayer's effect cannot free an original envelope that still owns its wallet nonce.
@@ -975,14 +979,19 @@ mod tests {
         )
         .unwrap();
         assert!(
-            prepare_ton_original(&flow, SccpFlowActionV1::Burn, Vec::new(), |_| {
-                Err(eyre!("stale original light client"))
-            })
+            prepare_ton_original(
+                &flow,
+                SccpNetworkV1::TonMainnet,
+                SccpFlowActionV1::Burn,
+                Vec::new(),
+                |_| { Err(eyre!("stale original light client")) }
+            )
             .is_err()
         );
         assert!(flow.latest(SccpFlowActionV1::Burn).unwrap().is_none());
         let step = prepare_ton_original(
             &flow,
+            SccpNetworkV1::TonMainnet,
             SccpFlowActionV1::Burn,
             vec![evidence("verified.burn_intent", &norito::json!({"amount": "15"})).unwrap()],
             |items| {
@@ -998,9 +1007,13 @@ mod tests {
         step.begin_submission().unwrap();
         drop(step);
         assert!(
-            prepare_ton_original(&flow, SccpFlowActionV1::Burn, Vec::new(), |_| {
-                panic!("recovery cannot refresh preflight or sign replacement bytes")
-            })
+            prepare_ton_original(
+                &flow,
+                SccpNetworkV1::TonMainnet,
+                SccpFlowActionV1::Burn,
+                Vec::new(),
+                |_| { panic!("recovery cannot refresh preflight or sign replacement bytes") }
+            )
             .is_err()
         );
         let retained = flow.latest(SccpFlowActionV1::Burn).unwrap().unwrap();

@@ -191,7 +191,7 @@ impl Run for ControlCommand {
             super::flows::check_flow(&flow, &step)?;
             nonce = retained_control_nonce(&step, network, revision)?;
         }
-        if network == SccpNetworkV1::TonMainnet {
+        if network.is_ton() {
             let (destination, wallet) = super::ton_destination(
                 &context.sccp_config()?,
                 &client,

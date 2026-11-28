@@ -184,8 +184,10 @@ pub struct SccpLightClientKeeperEndpoints {
     pub ethereum_beacon: Vec<Url>,
     /// BNB Smart Chain JSON-RPC endpoints.
     pub bsc: Vec<Url>,
-    /// TON liteservers reached over ADNL-TCP.
+    /// TON mainnet liteservers reached over ADNL-TCP.
     pub ton_liteservers: Vec<SccpTonLiteserver>,
+    /// TON testnet liteservers reached over ADNL-TCP.
+    pub ton_testnet_liteservers: Vec<SccpTonLiteserver>,
 }
 
 impl SccpLightClientKeeperEndpoints {
@@ -198,6 +200,9 @@ impl SccpLightClientKeeperEndpoints {
             ethereum_beacon: compiled_http_endpoints(defaults::sccp::endpoints::ETHEREUM_BEACON),
             bsc: compiled_http_endpoints(defaults::sccp::endpoints::BSC),
             ton_liteservers: compiled_ton_liteservers(defaults::sccp::endpoints::TON_LITESERVERS),
+            ton_testnet_liteservers: compiled_ton_liteservers(
+                defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
+            ),
         }
     }
 }
@@ -219,6 +224,7 @@ impl fmt::Debug for SccpLightClientKeeperEndpoints {
             .field("ethereum_beacon", &urls(&self.ethereum_beacon))
             .field("bsc", &urls(&self.bsc))
             .field("ton_liteservers", &self.ton_liteservers)
+            .field("ton_testnet_liteservers", &self.ton_testnet_liteservers)
             .finish()
     }
 }
@@ -535,6 +541,13 @@ mod tests {
         assert_eq!(
             endpoints.ton_liteservers.len(),
             defaults::sccp::endpoints::TON_LITESERVERS.len()
+        );
+        assert_eq!(endpoints.ton_testnet_liteservers.len(), 8);
+        assert!(
+            endpoints
+                .ton_testnet_liteservers
+                .iter()
+                .all(|peer| !endpoints.ton_liteservers.contains(peer))
         );
         for (server, entry) in endpoints
             .ton_liteservers

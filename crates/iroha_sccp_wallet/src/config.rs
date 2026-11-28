@@ -12,6 +12,7 @@
 //! ethereum_beacon = []
 //! bsc = []
 //! ton_liteservers = []
+//! ton_testnet_liteservers = []
 //!
 //! [sccp.fee_caps]                     # refuse EIP-1559 quotes above these (wei, nonzero)
 //! ethereum_max_fee_per_gas_wei = 200000000000         # 200 gwei
@@ -332,6 +333,16 @@ fn parse_endpoints(
             errors,
         )
     };
+    let ton = |entries: &[String], name: &str, compiled: &[&str], errors: &mut Vec<String>| {
+        parse_list(
+            entries,
+            name,
+            || compiled_ton_liteservers(compiled),
+            |raw| SccpTonLiteserver::from_str(raw).map_err(|error| error.to_string()),
+            |server: &SccpTonLiteserver| server.address.to_string(),
+            errors,
+        )
+    };
     SccpLightClientKeeperEndpoints {
         ethereum_execution: http(
             &user.ethereum_execution,
@@ -346,12 +357,16 @@ fn parse_endpoints(
             errors,
         ),
         bsc: http(&user.bsc, "bsc", endpoints::BSC, errors),
-        ton_liteservers: parse_list(
+        ton_liteservers: ton(
             &user.ton_liteservers,
             "ton_liteservers",
-            || compiled_ton_liteservers(endpoints::TON_LITESERVERS),
-            |raw| SccpTonLiteserver::from_str(raw).map_err(|error| error.to_string()),
-            |server: &SccpTonLiteserver| server.address.to_string(),
+            endpoints::TON_LITESERVERS,
+            errors,
+        ),
+        ton_testnet_liteservers: ton(
+            &user.ton_testnet_liteservers,
+            "ton_testnet_liteservers",
+            endpoints::TON_TESTNET_LITESERVERS,
             errors,
         ),
     }
@@ -448,7 +463,7 @@ fn parse_hex_fixed<const N: usize>(field: &str, text: &str) -> Result<[u8; N], S
 }
 
 fn ton_code(field: &str, entry: Option<&SccpTonCodeEntry>) -> Result<SccpTonCodeRefV1, String> {
-    let entry = entry.ok_or_else(|| format!("{field} is required for ton-mainnet"))?;
+    let entry = entry.ok_or_else(|| format!("{field} is required for TON"))?;
     Ok(SccpTonCodeRefV1 {
         hash: parse_hex_fixed::<32>(&format!("{field}.hash"), &entry.hash)?,
         depth: entry.depth,
@@ -475,14 +490,14 @@ fn entry_deployment(
         || entry.minter_code.is_some()
         || entry.wallet_code.is_some()
         || entry.bucket_code.is_some();
-    let deployment = if network == SccpNetworkV1::TonMainnet {
+    let deployment = if network.is_ton() {
         if evm_fields {
-            return Err("address and runtime_code_hash are not ton-mainnet fields".to_owned());
+            return Err("address and runtime_code_hash are not TON fields".to_owned());
         }
         let master = entry
             .master_account
             .as_deref()
-            .ok_or("master_account is required for ton-mainnet")?;
+            .ok_or("master_account is required for TON")?;
         SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
             master_account: parse_hex_fixed::<32>("master_account", master)?,
             minter_code: ton_code("minter_code", entry.minter_code.as_ref())?,
@@ -705,6 +720,7 @@ journal_dir = "journal"
 [sccp.endpoints]
 ethereum_execution = ["https://rpc.example/key", "http://127.0.0.1:8545"]
 ton_liteservers = ["5.9.10.47:19949:n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk="]
+ton_testnet_liteservers = ["49.12.147.32:27842:sU7QavX2F964iI9oToP9gffQpCQIoOLppeqL/pdPvpM="]
 
 [sccp.fee_caps]
 ethereum_max_fee_per_gas_wei = 50_000_000_000
@@ -737,10 +753,20 @@ master_account = "0x{m}"
 minter_code = {{ hash = "0x{h}", depth = 7 }}
 wallet_code = {{ hash = "0x{h}", depth = 5 }}
 bucket_code = {{ hash = "0x{h}", depth = 3 }}
+
+[[sccp.deployments]]
+network_id = "{network_id}"
+network = "ton-testnet"
+revision = 1
+master_account = "0x{t}"
+minter_code = {{ hash = "0x{h}", depth = 7 }}
+wallet_code = {{ hash = "0x{h}", depth = 5 }}
+bucket_code = {{ hash = "0x{h}", depth = 3 }}
 "#,
             a = "22".repeat(20),
             b = "33".repeat(20),
             m = "44".repeat(32),
+            t = "45".repeat(32),
             h = "AB".repeat(32),
         );
         load_fixture(&write_config(dir, &body)).expect("loads")
@@ -758,6 +784,11 @@ bucket_code = {{ hash = "0x{h}", depth = 3 }}
             compiled_http_endpoints(node_defaults::sccp::endpoints::BSC)
         );
         assert_eq!(config.endpoints.ton_liteservers.len(), 1);
+        assert_eq!(config.endpoints.ton_testnet_liteservers.len(), 1);
+        assert_ne!(
+            config.endpoints.ton_liteservers,
+            config.endpoints.ton_testnet_liteservers
+        );
         assert_eq!(config.secret_headers.len(), 1);
         assert_eq!(config.secret_headers[0].header, "x-api-key");
         assert_eq!(
@@ -813,6 +844,10 @@ bucket_code = {{ hash = "0x{h}", depth = 3 }}
             Some(SccpDeploymentV1::Ton(_))
         ));
         assert!(config.knows_network(&id));
+        assert!(matches!(
+            config.pinned_deployment(&id, SccpNetworkV1::TonTestnet, 1),
+            Some(SccpDeploymentV1::Ton(_))
+        ));
         assert_eq!(
             config.check_deployment(&id, SccpNetworkV1::EthereumMainnet, 1, evm),
             Ok(())

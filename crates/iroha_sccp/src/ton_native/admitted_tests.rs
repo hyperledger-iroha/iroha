@@ -66,6 +66,7 @@ fn captured_masterchain_config_and_signature_use_one_original_pool() {
     let memory = Memory::admitted(&budget);
     let (header, _) = memory
         .finish(ton_open_masterchain_block_with(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
             config.block,
             &config.state_proof,
             None,
@@ -79,6 +80,7 @@ fn captured_masterchain_config_and_signature_use_one_original_pool() {
     );
     let epoch = memory
         .finish(ton_open_state_config_with(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
             &header.new_state_hash.unwrap(),
             &config.config_proof,
             &memory,
@@ -91,6 +93,7 @@ fn captured_masterchain_config_and_signature_use_one_original_pool() {
     );
     let (block, _) = memory
         .finish(ton_open_masterchain_block_with(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
             link.to,
             &link.dest_proof,
             None,
@@ -117,6 +120,7 @@ fn captured_masterchain_config_and_signature_use_one_original_pool() {
     let refusal = Memory::admitted(&empty);
     assert!(matches!(
         refusal.finish(ton_open_masterchain_block_with(
+            iroha_data_model::bridge::SccpNetworkV1::TonMainnet,
             config.block,
             &config.state_proof,
             None,

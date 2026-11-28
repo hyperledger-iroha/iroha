@@ -6,14 +6,17 @@ import "@acton/io"
 import "@acton/emulation/network"
 import "@acton/emulation/testing"
 import "@acton/testing/expect"
+import "@contracts/sccp-addresses"
 import "@contracts/sccp-cells"
 import "@contracts/sccp-constants"
 import "@contracts/sccp-crypto"
 import "@contracts/sccp-errors"
 import "@contracts/sccp-finality"
 import "@contracts/sccp-messages"
+import "@contracts/sccp-profile"
 import "@contracts/sccp-storage"
 import "@contracts/sccp-verify"
+import "@wrappers/SccpTairaXorMinter.gen"
 import "sccp-test-helpers"
 import "sccp-test-vectors.gen"
 
@@ -232,19 +235,31 @@ get fun `test every shared tree confusion and structural negative`() {
 }
 
 get fun `test every raw refused payload has its exact TON destination error`() {
-    expect(VEC_ALL_PAYLOAD_DIRECTIONS).toEqual(2);
+    // both directions of the two TON profiles
+    expect(VEC_ALL_PAYLOAD_DIRECTIONS).toEqual(4);
     expect(VEC_ALL_PAYLOAD_REJECTIONS).toEqual(33);
     var row = 0;
     repeat (VEC_ALL_PAYLOAD_REJECTIONS) {
         val n = vecRejectedPayload(row);
+        val payload = (n.pieces.size() == 0) ? createEmptyCell() : snakeFromPieces(n.pieces);
         var exit = 0;
         try {
-            val payload = (n.pieces.size() == 0) ? createEmptyCell() : snakeFromPieces(n.pieces);
-            sccpParseInboundPayload(payload, 1, VEC_MINTER_ACCOUNT_ID);
+            sccpParseInboundPayload(mainnetProfile(), payload, 1, VEC_MINTER_ACCOUNT_ID);
         } catch (code) {
             exit = code;
         }
         expect(exit).toEqual(n.exit);
+        // No row is a payload of the ton-testnet lane: there every one is a
+        // malformed snake or a foreign payload, whatever its recipient.
+        var testnetExit = 0;
+        try {
+            sccpParseInboundPayload(testnetProfile(), payload, 1, VEC_MINTER_ACCOUNT_ID);
+        } catch (code) {
+            testnetExit = code;
+        }
+        expect(testnetExit).toEqual(
+            (n.pieces.size() == 0) ? SccpErrors.BadSnake as int : SccpErrors.BadPayload as int,
+        );
         row += 1;
     }
     expect(row).toEqual(33);
@@ -316,48 +331,56 @@ get fun `test every POP signature and fast aggregate fixture through the TON opc
     expect(executed).toEqual(expected);
 }
 
-get fun `test every TON native event matches the actual minter ext out body`() {
-    expect(VEC_ALL_NATIVE_TRANSFERS).toEqual(1);
-    var row = 0;
-    repeat (VEC_ALL_NATIVE_TRANSFERS) {
-        val n = vecNativeTransfer(row);
-        testing.setNow(T0);
-        val deployer = testing.treasury("native-event-deployer").address;
-        val committee = testCommittee(4, 0);
-        val env: Env = {
-            minter: deployPinned(
-                canonicalStorage(
-                    n.networkId,
-                    VEC_CONSENSUS_INSTANCE,
-                    n.revision,
-                    n.amount * 2,
-                    defaultPin(committee),
-                    committee.keys,
-                ),
-                deployer,
-                grams("10"),
+/// Replay the exact native transfer body and its source minter on the fixture's TON profile.
+fun replayNativeTransfer(row: int, profile: SccpTonProfile) {
+    expect(VEC_ALL_NATIVE_TRANSFERS).toEqual(2);
+    val n = vecNativeTransfer(row);
+    expect(n.globalId).toEqual(profile.globalId);
+    testing.setNow(T0);
+    setChainGlobalId(profile.globalId);
+    val deployer = testing.treasury("native-event-deployer").address;
+    val committee = testCommittee(4, 0);
+    val env: Env = {
+        minter: deployPinned(
+            canonicalStorageOn(
+                profile.globalId,
+                n.networkId,
+                VEC_CONSENSUS_INSTANCE,
+                n.revision,
+                n.amount * 2,
+                defaultPin(committee),
+                committee.keys,
             ),
             deployer,
-            networkId: n.networkId,
-            instance: VEC_CONSENSUS_INSTANCE,
-            generation: TEST_GENERATION,
-            committee,
-        };
-        val owner = address.fromWorkchainAndHash(BASECHAIN, n.owner);
-        finalizeOk(env, 0, n.amount, owner);
-        var st = minterStorage(env);
-        st.outboundNonce = n.nonce;
-        setMinterStorage(env, st);
-        val res = sendBurn(
-            env,
-            owner,
-            n.amount,
-            snakeFromPieces(n.recipient),
-            burnValue(env, owner),
-        );
-        expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
-        expectEvents(res, [n.body]);
-        row += 1;
-    }
-    expect(row).toEqual(1);
+            grams("10"),
+            n.minter,
+        ),
+        deployer,
+        networkId: n.networkId,
+        instance: VEC_CONSENSUS_INSTANCE,
+        generation: TEST_GENERATION,
+        committee,
+        profile,
+    };
+    expect(env.minter.address.accountId()).toEqual(n.minter);
+    val owner = address.fromWorkchainAndHash(BASECHAIN, n.owner);
+    finalizeOk(env, 0, n.amount, owner);
+    expect(jettonBalanceOf(env, owner)).toEqual(n.amount);
+    expect(env.minter.getSccpState().totalSupply).toEqual(n.amount);
+    var st = minterStorage(env);
+    st.outboundNonce = n.nonce;
+    setMinterStorage(env, st);
+    val res = sendBurn(env, owner, n.amount, snakeFromPieces(n.recipient), burnValue(env, owner));
+    expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
+    expectEvents(res, [n.body]);
+    expect(jettonBalanceOf(env, owner)).toEqual(0);
+    expect(env.minter.getSccpState().totalSupply).toEqual(0);
+}
+
+get fun `test the TON mainnet native transfer matches the minter ext out body`() {
+    replayNativeTransfer(0, mainnetProfile());
+}
+
+get fun `test the TON testnet native transfer matches the minter ext out body`() {
+    replayNativeTransfer(1, testnetProfile());
 }

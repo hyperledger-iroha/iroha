@@ -121,6 +121,7 @@ fn account_seqno(
 /// # Errors
 /// Refuses malformed bounded cell proofs, mismatched roots and nonstandard wallet code.
 pub fn open_wallet_state(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header: &[u8],
     state_proof: &[u8],
@@ -129,7 +130,7 @@ pub fn open_wallet_state(
     wallet_id: u32,
     memory: &Memory<'_>,
 ) -> Result<u32, TonNativeSourceError> {
-    let hash = authenticated_account_hash(block_id, header, state_proof, account, memory)?;
+    let hash = authenticated_account_hash(network, block_id, header, state_proof, account, memory)?;
     account_seqno(account_state, &hash, account, wallet_id, memory)
         .ok_or(TonNativeSourceError::InvalidBoc)
 }
@@ -139,6 +140,7 @@ pub fn open_wallet_state(
 /// # Errors
 /// Refuses malformed proofs and mismatched block/state/account commitments.
 pub fn authenticated_account_hash(
+    network: SccpNetworkV1,
     block_id: TonBlockIdExtV1,
     header: &[u8],
     state_proof: &[u8],
@@ -146,7 +148,7 @@ pub fn authenticated_account_hash(
     memory: &Memory<'_>,
 ) -> Result<H256, TonNativeSourceError> {
     let invalid = TonNativeSourceError::InvalidBoc;
-    ton_open_shard_block_with(block_id, header, memory)?;
+    ton_open_shard_block_with(network, block_id, header, memory)?;
     let (header_boc, header_hashes, header_root) =
         ton_open_canonical_with(header, &block_id.root_hash, memory)?;
     let state_hash = ton_parse_block(&header_boc, &header_hashes, header_root)
@@ -170,7 +172,10 @@ pub fn authenticated_account_hash(
     let root = ton_virtual_root_index(&boc, root).ok_or(invalid)?;
     let mut reader = TonBitReader::new(boc.cells.get(root).ok_or(invalid)?).ok_or(invalid)?;
     if reader.read_u64(32) != Some(u64::from(TON_SHARD_STATE_CONSTRUCTOR))
-        || reader.read_i32(32) != Some(TON_MAINNET_GLOBAL_ID)
+        || reader.read_i32(32).ok_or(invalid)?
+            != network
+                .ton_global_id()
+                .ok_or(TonNativeSourceError::WrongNetwork)?
         || ton_read_shard_ident(&mut reader) != Some((block_id.workchain, block_id.shard))
         || reader.read_u64(32) != Some(u64::from(block_id.seqno))
     {

@@ -269,8 +269,9 @@ const SCCP_SUBJECTS = Object.freeze([
   "route", "route_control", "light_client", "parameters", "forgery_hold",
   "fast_hold", "fast_pause_control",
 ]);
+const isTonNetwork = (network) => network === "ton_mainnet" || network === "ton_testnet";
 const SCCP_EXTERNAL_NETWORKS = Object.freeze([
-  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet",
+  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet",
 ]);
 const SCCP_ACTION_SUBJECTS = Object.freeze({
   register_route: "route",
@@ -438,7 +439,7 @@ function normalizeSccpActionPayload(action, value, network, context) {
       result.deployment = normalizeSccpDeployment(record.deployment, network, `${context}.deployment`);
       result.initial_committee = normalizeSccpCommitteePin(record.initial_committee, `${context}.initial_committee`);
       result.max_wrapped_supply = sccpAmount(record.max_wrapped_supply, 1n,
-        (1n << (network.network === "ton_mainnet" ? 96n : 128n)) - 1n, `${context}.max_wrapped_supply`);
+        (1n << (isTonNetwork(network.network) ? 96n : 128n)) - 1n, `${context}.max_wrapped_supply`);
       break;
     case "initialize_light_client": {
       const expected = exactRecord(record.expected, ["expected", "detail"], `${context}.expected`);
@@ -476,7 +477,7 @@ function normalizeSccpActionPayload(action, value, network, context) {
       });
       break;
     case "install_trusted_checkpoint":
-      if (network.network === "ton_mainnet") {
+      if (isTonNetwork(network.network)) {
         throw new TypeError(`${context}.network cannot be TON; its light client reads no checkpoints`);
       }
       result.checkpoint = normalizeSccpCheckpoint(record.checkpoint, `${context}.checkpoint`);
@@ -502,14 +503,14 @@ function normalizeSccpActionPayload(action, value, network, context) {
 function normalizeSccpDeployment(value, network, context) {
   const record = exactRecord(value, ["family", "deployment"], context);
   const label = `${context}.deployment`;
-  if (record.family === "evm" && network.network !== "ton_mainnet") {
+  if (record.family === "evm" && !isTonNetwork(network.network)) {
     const deployed = exactRecord(record.deployment, ["address", "runtime_code_hash"], label);
     return { family: "evm", deployment: {
       address: byteArray(deployed.address, 20, `${label}.address`, { nonZero: true }),
       runtime_code_hash: byteArray(deployed.runtime_code_hash, 32, `${label}.runtime_code_hash`),
     } };
   }
-  if (record.family === "ton" && network.network === "ton_mainnet") {
+  if (record.family === "ton" && isTonNetwork(network.network)) {
     const deployed = exactRecord(record.deployment, ["master_account", "minter_code", "wallet_code", "bucket_code"], label);
     return { family: "ton", deployment: {
       master_account: byteArray(deployed.master_account, 32, `${label}.master_account`, { nonZero: true }),
@@ -547,7 +548,7 @@ function normalizeSccpLightClientParams(value, network, context) {
     throw new TypeError(`${context}.network must match the action network`);
   }
   for (const field of jsonFields) {
-    const tonDerived = network.network === "ton_mainnet" && ["ws_bound_ms", "checkpoint_stride"].includes(field);
+    const tonDerived = isTonNetwork(network.network) && ["ws_bound_ms", "checkpoint_stride"].includes(field);
     result[field] = jsonUint(record[field], `${context}.${field}`, { allowZero: tonDerived });
     if (tonDerived && result[field] !== 0) {
       throw new TypeError(`${context}.${field} must be zero for TON`);
@@ -694,7 +695,7 @@ function normalizeSccpNetwork(value, context) {
 }
 
 function sccpSubjectOrder({ subject, key }) {
-  return SCCP_SUBJECTS.indexOf(subject) * 4
+  return SCCP_SUBJECTS.indexOf(subject) * (SCCP_EXTERNAL_NETWORKS.length + 1)
     + (key === null ? 0 : SCCP_EXTERNAL_NETWORKS.indexOf(key.network) + 1);
 }
 

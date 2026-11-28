@@ -34,7 +34,7 @@ use norito::codec::{Decode, Encode};
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::bridge::sccp::SccpNetworkV1")]
 pub enum SccpNetworkV1 {
-    /// The sole production SORA endpoint admitted by SCCP V1.
+    /// The SORA Taira endpoint.
     #[codec(index = 64)]
     #[norito(rename = "sora_taira")]
     SoraTaira,
@@ -50,6 +50,10 @@ pub enum SccpNetworkV1 {
     #[codec(index = 68)]
     #[norito(rename = "ton_mainnet")]
     TonMainnet,
+    /// TON testnet (global id −3).
+    #[codec(index = 69)]
+    #[norito(rename = "ton_testnet")]
+    TonTestnet,
 }
 impl SccpNetworkV1 {
     /// Return the SCCP protocol domain carried by messages for this profile.
@@ -60,6 +64,7 @@ impl SccpNetworkV1 {
             Self::EthereumMainnet => 1,
             Self::BscMainnet => 2,
             Self::TonMainnet => 4,
+            Self::TonTestnet => 6,
         }
     }
     /// Return the canonical, stable textual key for this exact profile.
@@ -70,6 +75,7 @@ impl SccpNetworkV1 {
             Self::EthereumMainnet => "ethereum-mainnet",
             Self::BscMainnet => "bsc-mainnet",
             Self::TonMainnet => "ton-mainnet",
+            Self::TonTestnet => "ton-testnet",
         }
     }
     /// Parse an exact canonical profile key.
@@ -84,8 +90,23 @@ impl SccpNetworkV1 {
             "ethereum-mainnet" => Some(Self::EthereumMainnet),
             "bsc-mainnet" => Some(Self::BscMainnet),
             "ton-mainnet" => Some(Self::TonMainnet),
+            "ton-testnet" => Some(Self::TonTestnet),
             _ => None,
         }
+    }
+    /// Return the signed TON global id committed by this profile.
+    #[must_use]
+    pub const fn ton_global_id(self) -> Option<i32> {
+        match self {
+            Self::TonMainnet => Some(-239),
+            Self::TonTestnet => Some(-3),
+            Self::EthereumMainnet | Self::BscMainnet | Self::SoraTaira => None,
+        }
+    }
+    /// Return whether this profile uses TON contracts and finality.
+    #[must_use]
+    pub const fn is_ton(self) -> bool {
+        self.ton_global_id().is_some()
     }
     /// Return whether this profile belongs to the SORA domain.
     #[must_use]
@@ -102,15 +123,16 @@ impl SccpNetworkV1 {
 mod tests {
     use super::*;
     use norito::codec::DecodeAll as _;
-    const NETWORKS: [SccpNetworkV1; 4] = [
+    const NETWORKS: [SccpNetworkV1; 5] = [
         SccpNetworkV1::SoraTaira,
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
     ];
     #[test]
     fn network_inventory_and_profile_keys_are_exact() {
-        assert_eq!(NETWORKS.len(), 4);
+        assert_eq!(NETWORKS.len(), 5);
         for network in NETWORKS {
             assert_eq!(
                 SccpNetworkV1::from_profile_key(network.profile_key()),
@@ -133,7 +155,7 @@ mod tests {
             "solana-testnet",
             "solana_testnet",
             "ton",
-            "ton-testnet",
+            "ton_testnet",
             "TON-MAINNET",
             "ton_mainnet",
         ] {
@@ -143,6 +165,9 @@ mod tests {
         assert_eq!(SccpNetworkV1::EthereumMainnet.domain_id(), 1);
         assert_eq!(SccpNetworkV1::BscMainnet.domain_id(), 2);
         assert_eq!(SccpNetworkV1::TonMainnet.domain_id(), 4);
+        assert_eq!(SccpNetworkV1::TonTestnet.domain_id(), 6);
+        assert_eq!(SccpNetworkV1::TonTestnet.ton_global_id(), Some(-3));
+        assert_eq!(SccpNetworkV1::TonMainnet.ton_global_id(), Some(-239));
     }
     #[test]
     fn retired_tron_tag_0x43_and_profile_keys_do_not_decode() {
@@ -182,7 +207,7 @@ mod tests {
             15,
             63,
             0x43,
-            69,
+            70,
             u32::MAX,
         ] {
             let encoded = unsupported_tag.encode();
@@ -199,6 +224,7 @@ mod tests {
             (SccpNetworkV1::EthereumMainnet, 0x41),
             (SccpNetworkV1::BscMainnet, 0x42),
             (SccpNetworkV1::TonMainnet, 0x44),
+            (SccpNetworkV1::TonTestnet, 0x45),
         ];
         for (network, tag) in expected {
             assert_eq!(
@@ -218,7 +244,6 @@ mod tests {
             "tron_nile",
             "tron_shasta",
             "solana_testnet",
-            "ton_testnet",
             "unknown_network",
         ] {
             let json = format!(r#"{{"network":"{profile}","profile":null}}"#);
@@ -241,6 +266,13 @@ mod tests {
     #[test]
     fn sora_and_external_partition_the_inventory() {
         for network in NETWORKS {
+            assert_eq!(
+                network.is_ton(),
+                matches!(
+                    network,
+                    SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet
+                )
+            );
             assert_eq!(network.is_external(), !network.is_sora());
             assert_eq!(network.is_sora(), network == SccpNetworkV1::SoraTaira);
         }

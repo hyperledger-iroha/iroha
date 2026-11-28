@@ -43500,7 +43500,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpLcProfileStatusV1"
             },
-            "maxItems": 3,
+            "maxItems": 4,
             "minItems": 0,
             "type": "array"
           },
@@ -43547,7 +43547,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpChainProfileViewV1"
             },
-            "maxItems": 3,
+            "maxItems": 4,
             "minItems": 0,
             "type": "array"
           },
@@ -44036,7 +44036,8 @@
             "enum": [
               "ethereum_mainnet",
               "bsc_mainnet",
-              "ton_mainnet"
+              "ton_mainnet",
+              "ton_testnet"
             ],
             "type": "string"
           },
@@ -44268,7 +44269,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseActiveViewV1"
             },
-            "maxItems": 3,
+            "maxItems": 4,
             "minItems": 0,
             "type": "array"
           },
@@ -44289,7 +44290,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseRoundViewV1"
             },
-            "maxItems": 6,
+            "maxItems": 8,
             "minItems": 0,
             "type": "array"
           },
@@ -44307,7 +44308,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseSuspendedViewV1"
             },
-            "maxItems": 3,
+            "maxItems": 4,
             "minItems": 0,
             "type": "array"
           }
@@ -105828,7 +105829,7 @@
         "operationId": "sccpControlsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -105836,7 +105837,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -105947,7 +105949,7 @@
         "operationId": "sccpControlProofV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -105955,7 +105957,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -106725,7 +106728,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -106751,7 +106755,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -107289,7 +107294,7 @@
         "operationId": "sccpLightClientV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -107297,7 +107302,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -107377,7 +107383,7 @@
         "operationId": "sccpLightClientCheckpointsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -107385,7 +107391,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -107485,7 +107492,7 @@
         "operationId": "sccpLightClientSetsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -107493,7 +107500,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -107584,7 +107592,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
@@ -107907,7 +107916,7 @@
         "operationId": "sccpOutboundByNonceV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -107915,7 +107924,8 @@
               "enum": [
                 "ethereum-mainnet",
                 "bsc-mainnet",
-                "ton-mainnet"
+                "ton-mainnet",
+                "ton-testnet"
               ],
               "type": "string"
             }
