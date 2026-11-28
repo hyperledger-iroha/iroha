@@ -298,6 +298,86 @@ fn wide_objects_dispatch_exact_names_before_decoding_the_value() {
 }
 
 #[test]
+fn indexed_fields_resume_after_unknown_missing_and_out_of_order_names() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    struct Wide {
+        #[norito(rename = "π")]
+        first: u8,
+        #[norito(rename = "π", default)]
+        shadowed: u8,
+        b: u8,
+        c: u8,
+        #[norito(default)]
+        d: u8,
+        e: u8,
+        f: u8,
+        g: u8,
+    }
+    let expected = Wide {
+        first: 1,
+        shadowed: 0,
+        b: 2,
+        c: 3,
+        d: 0,
+        e: 5,
+        f: 6,
+        g: 7,
+    };
+    for input in [
+        r#"{"π":1,"future":{"π":99},"b":2,"c":3,"e":5,"f":6,"g":7}"#,
+        r#"{"g":7,"e":5,"f":6,"future":[],"\u03c0":1,"b":2,"c":3}"#,
+    ] {
+        assert_eq!(json::from_json::<Wide>(input).unwrap(), expected);
+    }
+    let mut parser = json::Parser::new(r#"{"π":1,"future":[],"\u03c0":false}"#);
+    assert_duplicate_field(Wide::json_deserialize(&mut parser).unwrap_err(), "π");
+    assert_eq!(parser.input_from_pos(), "false}");
+}
+
+#[test]
+fn unit_enum_validates_payload_after_resolving_the_tag() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        Alpha,
+        #[norito(rename = "β")]
+        Beta,
+    }
+    assert_eq!(
+        json::from_json::<Unit>(r#"{"kind":"Alpha","payload":null}"#).unwrap(),
+        Unit::Alpha
+    );
+    assert_eq!(
+        json::from_json::<Unit>(r#"{"payload": null ,"kind":"\u03b2"}"#).unwrap(),
+        Unit::Beta
+    );
+    assert!(matches!(
+        json::from_json::<Unit>(r#"{"kind":"β","payload":true}"#),
+        Err(Error::ExpectedNull { .. })
+    ));
+    assert!(
+        matches!(json::from_json::<Unit>(r#"{"kind":"other","payload":true}"#),
+        Err(Error::Message(text)) if text == "unknown JSON enum variant")
+    );
+}
+
+#[test]
+fn plain_unicode_key_borrows_the_original_utf8_after_a_nonzero_start() {
+    let text = r#"π"long field λ name" : 0"#;
+    let (key, suffix) = {
+        let mut parser = json::Parser::new_at(text, "π".len());
+        let key = parser.parse_key().unwrap();
+        (key, parser.input_from_pos())
+    };
+    let json::KeyRef::Borrowed(key) = key else {
+        panic!("unescaped key should be borrowed");
+    };
+    assert_eq!(key, "long field λ name");
+    assert_eq!(key.as_ptr(), text["π\"".len()..].as_ptr());
+    assert_eq!(suffix, " 0");
+}
+
+#[test]
 fn strict_empty_objects_preflight_before_reporting_the_first_unknown_field() {
     use norito::core::{DecodeLimits, DecodeResourceError, with_decode_limits_scope};
 

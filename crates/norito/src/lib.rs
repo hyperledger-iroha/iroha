@@ -931,19 +931,22 @@ pub mod json {
     }
 
     impl Error {
-        #[inline]
+        #[cold]
+        #[inline(never)]
         pub fn missing_field(field: impl Into<String>) -> Self {
             Self::MissingField {
                 field: field.into(),
             }
         }
-        #[inline]
+        #[cold]
+        #[inline(never)]
         pub fn duplicate_field(field: impl Into<String>) -> Self {
             Self::DuplicateField {
                 field: field.into(),
             }
         }
-        #[inline]
+        #[cold]
+        #[inline(never)]
         pub fn unknown_field(field: impl Into<String>) -> Self {
             Self::UnknownField {
                 field: field.into(),
@@ -4835,6 +4838,45 @@ pub mod json {
                 }
             }
         }
+        /// Dispatch known fields to their declaration indices after object preflight.
+        ///
+        /// Entry `i` holds the end of name `i` in `names` and the declaration
+        /// index of the `i`th name in lexical order. The derive supplies distinct
+        /// names and valid UTF-8 boundaries.
+        ///
+        /// # Errors
+        /// Propagates the original preflight, field, unknown-key or delimiter error.
+        #[doc(hidden)]
+        pub fn visit_indexed_object_fields(
+            &mut self,
+            names: &str,
+            entries: &[(u16, u16)],
+            deny_unknown_fields: bool,
+            read: &mut dyn FnMut(&mut Self, u16) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            let name_at = |index: usize| {
+                let start = if index == 0 { 0 } else { entries[index - 1].0 };
+                &names.as_bytes()[usize::from(start)..usize::from(entries[index].0)]
+            };
+            let mut next = 0;
+            self.visit_object_fields(&mut |parser, key| {
+                let key = key.as_str();
+                let index = if next < entries.len() && name_at(next) == key.as_bytes() {
+                    next as u16
+                } else {
+                    match entries.binary_search_by(|&(_, index)| {
+                        name_at(usize::from(index)).cmp(key.as_bytes())
+                    }) {
+                        Ok(position) => entries[position].1,
+                        Err(_) if deny_unknown_fields => return Err(Error::unknown_field(key)),
+                        Err(_) => return parser.skip_value_lexical(),
+                    }
+                };
+                next = usize::from(index) + 1;
+                read(parser, index)
+            })
+        }
+
         /// Borrow the exact source spelling of the next JSON value.
         ///
         /// The value boundary is found with the allocation-free bounded lexical scanner. This is
@@ -5141,37 +5183,24 @@ pub mod json {
             let pre = self.i;
             self.expect(b'"')?;
             let start = self.i;
-            let bytes = self.s;
-            let mut i = start;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'"' {
-                    // No escapes encountered; borrow directly from input
-                    let slice = &bytes[start..i];
-                    self.i = i + 1;
-                    // Consume the mandatory colon after the key
-                    self.skip_ws();
-                    match self.bump() {
-                        Some(b':') => {}
-                        _ => {
-                            let (byte, line, col) = self.pos_meta(self.i);
-                            return Err(Error::WithPos {
-                                msg: "expected :",
-                                byte,
-                                line,
-                                col,
-                            }
-                            .into());
-                        }
+            let end = start + preflight::plain_string_prefix(&self.s[start..]);
+            if self.s.get(end) == Some(&b'"') {
+                self.i = end + 1;
+                self.skip_ws();
+                if self.bump() != Some(b':') {
+                    let (byte, line, col) = self.pos_meta(self.i);
+                    return Err(Error::WithPos {
+                        msg: "expected :",
+                        byte,
+                        line,
+                        col,
                     }
-                    let st = std::str::from_utf8(slice).map_err(|_| Error::InvalidUtf8)?;
-                    check_json_string_length(st.len())?;
-                    return Ok(KeyRef::Borrowed(st));
+                    .into());
                 }
-                if b == b'\\' || b < 0x20 {
-                    break;
-                }
-                i += 1;
+                // Both endpoints adjoin ASCII quotes in the original UTF-8 input.
+                let key = &self.input()[start..end];
+                check_json_string_length(key.len())?;
+                return Ok(KeyRef::Borrowed(key));
             }
             // Slow path: re-parse from the opening quote using the general string parser
             let mut tmp = Parser::new_at(
@@ -9268,18 +9297,6 @@ pub mod json {
         Owned(B),
     }
     impl<'a> KeyRef<'a> {
-        /// Find this decoded key in the derive's sorted list of distinct field names.
-        #[doc(hidden)]
-        pub fn index_in_sorted_fields(&self, names: &str, ranges: &[(u16, u16)]) -> Option<usize> {
-            let key = self.as_str().as_bytes();
-            let bytes = names.as_bytes();
-            ranges
-                .binary_search_by(|&(start, end)| {
-                    bytes[usize::from(start)..usize::from(end)].cmp(key)
-                })
-                .ok()
-        }
-
         #[inline]
         pub fn as_str(&self) -> &str {
             match self {

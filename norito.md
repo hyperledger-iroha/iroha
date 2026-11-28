@@ -1871,10 +1871,16 @@ requires a deliberately specified and tested wire-format change.
 
 For named structs without flattened fields, `JsonDeserialize` checks the
 object's resource limits before visiting its keys in input order. With at least
-eight decoded fields and at most 65,535 total UTF-8 bytes of field names, the
-derive sorts the names at compile time and stores them in one string with
-16-bit byte ranges. The reader binary-searches those ranges using the decoded
-key. Other named structs without flattened fields use direct string comparisons.
+eight decoded fields, the derive stores distinct names in declaration order in
+one UTF-8 string. Each table entry holds a 16-bit end offset and a 16-bit index
+into declaration order for lexical lookup. The reader first compares the decoded
+key to the next declared name, then uses binary search on a miss. This accepts
+arbitrary input order, including escaped names. Smaller records and records
+exceeding 65,535 fields or total name bytes use direct string comparisons.
+
+Lexical preflight and unescaped key reads scan ordinary string content eight
+bytes at a time. Preflight limits each scan to the first byte that could exceed
+the decoded string budget, preserving the exact refusal offset and byte count.
 
 Named enum fields honor `#[norito(json = "module")]` and
 `#[norito(with = "module")]` in both `JsonDeserialize` and explicit `FastJson`

@@ -2775,13 +2775,13 @@ fn derive_struct_json_deserialize(
             let unknown_field_arm = if container_attrs.deny_unknown_fields {
                 quote! {
                     _ => {
-                        return Err(norito::json::Error::unknown_field(key.as_str()));
+                        Err(norito::json::Error::unknown_field(key.as_str()))
                     }
                 }
             } else {
                 quote! {
                     _ => {
-                        parser.skip_value_lexical()?;
+                        parser.skip_value_lexical()
                     }
                 }
             };
@@ -2817,9 +2817,10 @@ fn derive_struct_json_deserialize(
                         }
                         let value = #deserialize_call;
                         #var_ident = ::core::option::Option::Some(value);
+                        Ok(())
                     }
                 } else {
-                    quote! { parser.parse_named_field(&mut #var_ident, #key_lit)?; }
+                    quote! { parser.parse_named_field(&mut #var_ident, #key_lit) }
                 };
                 arms.push((key, read_field));
                 let default_expr = if let Some(path) = &attrs.default_fn {
@@ -2844,48 +2845,49 @@ fn derive_struct_json_deserialize(
                     });
                 }
             }
+            let name_bytes: usize = arms.iter().map(|(key, _)| key.len()).sum();
             let field_loop = if arms.is_empty() && container_attrs.deny_unknown_fields {
                 quote! {
                     parser.visit_object_fields(&mut |_, key| {
                         Err(norito::json::Error::unknown_field(key.as_str()))
                     })?;
                 }
-            } else {
-                // Share the string search for wider records. Small records keep
-                // their direct comparisons without a separate lookup table.
-                let name_bytes: usize = arms.iter().map(|(key, _)| key.len()).sum();
-                let dispatch = if arms.len() < 8 || name_bytes > usize::from(u16::MAX) {
-                    let cases = arms.iter().map(|(key, read)| quote!(#key => { #read }));
-                    quote! { match key.as_str() { #(#cases,)* #unknown_field_arm } }
-                } else {
-                    arms.sort_by(|a, b| a.0.cmp(&b.0));
-                    // The first declared arm handles a repeated wire name.
-                    arms.dedup_by(|a, b| a.0 == b.0);
-                    // Contiguous UTF-8 and byte ranges need no pointer relocation per key.
-                    let mut names = String::with_capacity(name_bytes);
-                    let ranges: Vec<_> = arms
-                        .iter()
-                        .map(|(key, _)| {
-                            let start = names.len() as u16;
-                            names.push_str(key);
-                            let end = names.len() as u16;
-                            quote!((#start, #end))
-                        })
-                        .collect();
-                    let cases = arms.iter().enumerate().map(|(index, (_, read))| {
-                        quote!(::core::option::Option::Some(#index) => { #read })
-                    });
-                    quote! {
-                        match key.index_in_sorted_fields(#names, &[#(#ranges),*]) {
-                            #(#cases,)*
-                            #unknown_field_arm
-                        }
+            } else if arms.len() >= 8
+                && arms.len() <= usize::from(u16::MAX)
+                && name_bytes <= usize::from(u16::MAX)
+            {
+                let mut by_name = std::collections::BTreeMap::new();
+                let mut names = String::with_capacity(name_bytes);
+                let mut ends = Vec::with_capacity(arms.len());
+                let mut cases = Vec::with_capacity(arms.len());
+                for (key, read) in &arms {
+                    // As in a string match, the first field with a given wire name wins.
+                    if let std::collections::btree_map::Entry::Vacant(entry) = by_name.entry(key) {
+                        let index = ends.len() as u16;
+                        entry.insert(index);
+                        names.push_str(key);
+                        ends.push(names.len() as u16);
+                        cases.push(quote!(#index => { #read }));
                     }
-                };
+                }
+                let entries = ends
+                    .into_iter()
+                    .zip(by_name.into_values())
+                    .map(|(end, index)| quote!((#end, #index)));
+                let deny_unknown_fields = container_attrs.deny_unknown_fields;
+                quote! {
+                    parser.visit_indexed_object_fields(#names, &[#(#entries),*], #deny_unknown_fields, &mut |parser, key| {
+                        match key {
+                            #(#cases,)*
+                            _ => ::core::unreachable!("invalid derived JSON field index"),
+                        }
+                    })?;
+                }
+            } else {
+                let cases = arms.iter().map(|(key, read)| quote!(#key => { #read }));
                 quote! {
                     parser.visit_object_fields(&mut |parser, key| {
-                        #dispatch
-                        Ok(())
+                        match key.as_str() { #(#cases,)* #unknown_field_arm }
                     })?;
                 }
             };
@@ -3100,12 +3102,20 @@ fn derive_enum_json_deserialize(
     let mut r#gen = generics.clone();
     let mut arms = Vec::new();
 
+    let unit_only = !data.variants.is_empty()
+        && data
+            .variants
+            .iter()
+            .all(|variant| matches!(variant.fields, Fields::Unit));
     for variant in data.variants.iter() {
         let v_ident = &variant.ident;
         let v_attr = VariantAttr::parse(&variant.attrs)?;
         let variant_name = container_attrs.rename_variant(v_ident, &v_attr);
         let variant_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
         match &variant.fields {
+            Fields::Unit if unit_only => {
+                arms.push(quote!(#variant_lit => Self::#v_ident));
+            }
             Fields::Unit => {
                 arms.push(quote! {
                     #variant_lit => {
@@ -3301,6 +3311,21 @@ fn derive_enum_json_deserialize(
 
     let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
     let deny_unknown_fields = container_attrs.deny_unknown_fields;
+    let unknown = quote!(norito::json::Error::Message(
+        "unknown JSON enum variant".into()
+    ));
+    let dispatch = if unit_only {
+        quote! {
+            let tag = (match tag.as_str() {
+                #(#arms,)*
+                _ => return Err(#unknown),
+            }, tag.as_str());
+            norito::json::Parser::parse_unit_variant(__norito_content_str, tag.1)?;
+            Ok(tag.0)
+        }
+    } else {
+        quote! { match tag.as_str() { #(#arms,)* _ => Err(#unknown) } }
+    };
     let result = quote! {
         #[automatically_derived]
         impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
@@ -3308,12 +3333,7 @@ fn derive_enum_json_deserialize(
             fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
                 let (tag, __norito_content_str) =
                     parser.parse_tagged_fields(#tag_lit, #content_lit, #deny_unknown_fields)?;
-                match tag.as_str() {
-                    #( #arms ),*,
-                    _ => Err(norito::json::Error::Message(
-                        "unknown JSON enum variant".into(),
-                    )),
-                }
+                #dispatch
             }
         }
     };
