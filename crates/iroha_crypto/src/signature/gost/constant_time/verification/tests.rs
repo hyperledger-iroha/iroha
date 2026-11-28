@@ -52,6 +52,50 @@ fn signed_mixed_add_handles_nonunit_z_and_both_signs() {
 }
 
 #[test]
+fn merged_512_step_matches_separate_group_operations() {
+    for algorithm in [
+        Algorithm::Gost3410_2012_512ParamSetA,
+        Algorithm::Gost3410_2012_512ParamSetB,
+    ] {
+        let CurveSelection::Bits512(curve) = curve_for_algorithm(algorithm).unwrap() else {
+            unreachable!()
+        };
+        let g = curve.affine_generator();
+        let two_g = curve.generator().double();
+        let affine_two_g = two_g.as_affine().unwrap();
+        let z = FieldElement::from_uint(Uint::from_u8(17), curve.field_params());
+        let zz = z.square();
+        let scaled_g = JacobianPoint {
+            x: g.x.mul(&zz),
+            y: g.y.mul(&zz.mul(&z)),
+            z,
+        };
+        let infinity = JacobianPoint::infinity(curve.field_params());
+        let coordinates = |point: JacobianPoint<{ crypto_bigint::U512::LIMBS }>| {
+            point.as_affine().map(|p| (p.x.as_uint(), p.y.as_uint()))
+        };
+        // Covers P = O, P = ±Q, 2P = ±Q, and a nonunit Jacobian scale.
+        for p in [infinity, scaled_g, two_g] {
+            for (point, q) in [
+                (Addend::Generator(curve), g),
+                (Addend::Public(&g), g),
+                (Addend::Public(&affine_two_g), affine_two_g),
+            ] {
+                for negative in [false, true] {
+                    let mut q = JacobianPoint::from_affine(&q, curve.field_params());
+                    if negative {
+                        q.y = q.y.negate();
+                    }
+                    let expected = p.double().add(&q, curve);
+                    let actual = signed_step(&p, point, negative, MixedStep::DoubleAndAdd);
+                    assert_eq!(coordinates(actual), coordinates(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn public_512_lincomb_handles_top_carries_and_signed_point_collisions() {
     use super::super::uint_to_biguint;
     use crypto_bigint::U512;
@@ -178,31 +222,48 @@ fn compare_scalar<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &g
         &[0x5a; 64],
         &[0xc3; 65],
     ] {
-        let actual = super::super::uint_to_biguint(&message_scalar(curve, message).as_uint());
+        let actual = super::super::uint_to_biguint(&message_scalar(curve, message));
         assert_eq!(
             actual,
             gost::hash_to_scalar(params, message),
             "{} digest byte order",
             params.name
         );
+        let inverse = gost::mod_inv(&actual, &params.q).unwrap();
+        for (r, s) in [
+            (BigUint::one(), &params.q - 1u8),
+            (&params.q - 1u8, &params.q - 2u8),
+        ] {
+            let (z1, z2) = verification_scalars(
+                curve,
+                message,
+                &super::super::biguint_to_uint(&r).unwrap(),
+                &super::super::biguint_to_uint(&s).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(super::super::uint_to_biguint(&z1), s * &inverse % &params.q);
+            assert_eq!(
+                super::super::uint_to_biguint(&z2),
+                (&params.q - r) * &inverse % &params.q
+            );
+        }
     }
     for value in [
         BigUint::zero(),
         BigUint::one(),
         &params.q - BigUint::one(),
         params.q.clone(),
+        &params.q + BigUint::one(),
+        (BigUint::one() << Uint::<LIMBS>::BITS) - BigUint::one(),
     ] {
         let fixed = super::super::biguint_to_uint(&value).unwrap();
-        let actual = reduce_digest(curve, &fixed).as_uint();
+        let actual = reduce_digest(curve, &fixed);
         let mut expected = &value % &params.q;
         if expected.is_zero() {
             expected = BigUint::one();
         }
         assert_eq!(super::super::uint_to_biguint(&actual), expected);
-        let inverse = FieldElement::from_uint(actual, curve.scalar_params)
-            .invert()
-            .unwrap()
-            .as_uint();
+        let inverse = actual.invert_odd_mod_vartime(&curve.order).unwrap();
         assert_eq!(
             super::super::uint_to_biguint(&inverse),
             gost::mod_inv(&expected, &params.q).unwrap()
@@ -361,9 +422,7 @@ fn check_infinite_sum<const LIMBS: usize>(
     let point = parse_point(curve, &public).unwrap();
     // Q=G and r=s=1 are individually canonical nonzero scalars. The verifier's
     // actual joint relation must still reject (1/e)G + (-1/e)Q = infinity.
-    let inverse = message_scalar(curve, hash.as_ref()).invert().unwrap();
-    let z1 = inverse.as_uint();
-    let z2 = inverse.negate().as_uint();
+    let (z1, z2) = verification_scalars(curve, hash.as_ref(), &Uint::ONE, &Uint::ONE).unwrap();
     assert_ne!(z1, Uint::ZERO);
     assert_ne!(z2, Uint::ZERO);
     assert!(z1 < *curve.scalar_modulus());
@@ -424,11 +483,10 @@ fn fixed_native_widths_cover_full_field_and_scalar_boundaries_without_narrowing(
                 ),
                 &value % &params.p
             );
+            let expected_scalar = (&value % &params.q).max(BigUint::one());
             assert_eq!(
-                super::super::uint_to_biguint(
-                    &FieldElement::from_uint(fixed, curve.scalar_params).as_uint()
-                ),
-                &value % &params.q
+                super::super::uint_to_biguint(&reduce_digest(curve, &fixed)),
+                expected_scalar
             );
         }
     }

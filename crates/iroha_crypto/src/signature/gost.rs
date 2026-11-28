@@ -1,7 +1,7 @@
 //! GOST R 34.10-2012 signatures backed by `RustCrypto`'s Streebog hash.
 //!
-//! The elliptic-curve arithmetic uses a fixed-width backend layered on top of
-//! `crypto-bigint` Montgomery field arithmetic with Jacobian point operations.
+//! The elliptic-curve backend uses Jacobian points and fixed-width field
+//! arithmetic from `crypto-bigint`.
 //! All field operations remain deterministic across platforms.
 #[cfg(test)]
 use core::ops::ShrAssign;

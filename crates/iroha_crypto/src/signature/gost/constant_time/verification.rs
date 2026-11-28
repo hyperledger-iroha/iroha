@@ -107,19 +107,25 @@ pub(in crate::signature::gost) fn validate_public_key(
 fn reduce_digest<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     digest: &Uint<LIMBS>,
-) -> FieldElement<LIMBS> {
-    let reduced = FieldElement::from_uint(*digest, curve.scalar_params);
-    FieldElement::conditional_select(
-        &reduced,
-        &FieldElement::one(curve.scalar_params),
-        reduced.is_zero(),
-    )
+) -> Uint<LIMBS> {
+    let q = curve.scalar_modulus();
+    // Every admitted order has the top bit set, so the digest is below 2q.
+    let reduced = if digest >= q {
+        digest.wrapping_sub(q)
+    } else {
+        *digest
+    };
+    if reduced == Uint::ZERO {
+        Uint::ONE
+    } else {
+        reduced
+    }
 }
 
 fn message_scalar<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     message: &[u8],
-) -> FieldElement<LIMBS> {
+) -> Uint<LIMBS> {
     // The canonical existing relation reverses the digest before little-endian
     // decoding, which is exactly big-endian decoding of the original digest.
     let digest = if Uint::<LIMBS>::BYTES == 32 {
@@ -172,15 +178,29 @@ fn interleaved_naf_vartime<const LIMBS: usize>(
         acc = add_signed_affine(&acc, Addend::Public(point_q), false);
     }
     for i in (0..Uint::<LIMBS>::BITS).rev() {
-        acc = acc.double();
-        for (scalar, positive, point) in [
-            (scalar_g, &positive_g, Addend::Generator(curve)),
-            (scalar_q, &positive_q, Addend::Public(point_q)),
-        ] {
-            let negative = scalar.bit_vartime(i + 1);
-            if positive.bit_vartime(i) != negative {
-                acc = add_signed_affine(&acc, point, negative);
+        let negative_g = scalar_g.bit_vartime(i + 1);
+        let negative_q = scalar_q.bit_vartime(i + 1);
+        let add_g = positive_g.bit_vartime(i) != negative_g;
+        let add_q = positive_q.bit_vartime(i) != negative_q;
+        if add_g {
+            acc = signed_step(
+                &acc,
+                Addend::Generator(curve),
+                negative_g,
+                MixedStep::DoubleAndAdd,
+            );
+            if add_q {
+                acc = add_signed_affine(&acc, Addend::Public(point_q), negative_q);
             }
+        } else if add_q {
+            acc = signed_step(
+                &acc,
+                Addend::Public(point_q),
+                negative_q,
+                MixedStep::DoubleAndAdd,
+            );
+        } else {
+            acc = acc.double();
         }
     }
     acc
@@ -192,12 +212,24 @@ enum Addend<'a, const LIMBS: usize> {
     Public(&'a AffinePoint<LIMBS>),
 }
 
-// Jacobian plus affine, with H = x2 Z1² - X1 and R = y2 Z1³ - Y1.
-// Use the tangent slope when the two finite points coincide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedStep {
+    Add,
+    DoubleAndAdd,
+}
 fn add_signed_affine<const LIMBS: usize>(
     acc: &JacobianPoint<LIMBS>,
     point: Addend<'_, LIMBS>,
     negative: bool,
+) -> JacobianPoint<LIMBS> {
+    signed_step(acc, point, negative, MixedStep::Add)
+}
+
+fn signed_step<const LIMBS: usize>(
+    acc: &JacobianPoint<LIMBS>,
+    point: Addend<'_, LIMBS>,
+    negative: bool,
+    step: MixedStep,
 ) -> JacobianPoint<LIMBS> {
     let y2 = match point {
         Addend::Generator(curve) => curve.generator_y(),
@@ -216,34 +248,55 @@ fn add_signed_affine<const LIMBS: usize>(
             z: FieldElement::one(params),
         };
     }
+    // H and R are the scaled secant denominator and numerator for P + Q.
     let zz = acc.z.square();
-    let u2 = match point {
+    let mut r = y2.mul(&acc.z.mul(&zz)).sub(&acc.y);
+    let mut h = match point {
         Addend::Generator(curve) => curve.mul_generator_x(&zz),
         Addend::Public(point) => point.x.mul(&zz),
-    };
-    let h = u2.sub(&acc.x);
-    let r = y2.mul(&zz.mul(&acc.z)).sub(&acc.y);
+    }
+    .sub(&acc.x);
     let tangent = bool::from(h.is_zero());
-    let (h, r) = if tangent {
-        if !bool::from(r.is_zero()) {
-            return JacobianPoint::infinity(params);
+    if tangent {
+        if !bool::from(r.is_zero()) || bool::from(acc.y.is_zero()) {
+            return if step == MixedStep::DoubleAndAdd {
+                *acc
+            } else {
+                JacobianPoint::infinity(params)
+            };
         }
-        // The scaled tangent has denominator 2Y and numerator 3(X² - Z⁴).
-        (acc.y.double(), acc.x.sub(&zz).mul(&acc.x.add(&zz)).triple())
-    } else {
-        (h, r)
-    };
+        // Substitute the tangent denominator and numerator for P = Q.
+        h = acc.y.double();
+        let zz = acc.z.square();
+        r = acc.x.sub(&zz).mul(&acc.x.add(&zz)).triple();
+    }
+    // At the common Jacobian scale ZH, P has coordinates (V,YH³)
+    // and P + Q has coordinates (X,R(V-X)-YH³).
+    let mut z = acc.z.mul(&h);
     let hh = h.square();
-    let hhh = h.mul(&hh);
-    let v = acc.x.mul(&hh);
-    // X3 = R² - (X1 + x2 Z1²) H². The abscissas agree on the tangent.
-    let x = r.square().sub(&v.double());
-    let x = if tangent { x } else { x.sub(&hhh) };
-    let y = r.mul(&v.sub(&x)).sub(&acc.y.mul(&hhh));
-    JacobianPoint {
-        x,
-        y,
-        z: acc.z.mul(&h),
+    h = h.mul(&hh);
+    let mut v = acc.x.mul(&hh);
+    let mut x = r.square();
+    if !tangent {
+        x = x.sub(&h);
+    }
+    x = x.sub(&v.double());
+    let mut y = h.mul(&acc.y);
+    if step == MixedStep::DoubleAndAdd {
+        // The second secant joins P to P + Q. Its denominator is D = X-V
+        // and its numerator is -(RD+2YH³). A zero D gives projective Z = 0.
+        x = x.sub(&v);
+        r = r.mul(&x).add(&y.double());
+        z = z.mul(&x);
+        h = x.square();
+        x = h.mul(&x);
+        v = h.mul(&v);
+        h = r.square().sub(&x).sub(&v.double());
+        y = r.mul(&h.sub(&v)).sub(&x.mul(&y));
+        JacobianPoint { x: h, y, z }
+    } else {
+        y = r.mul(&v.sub(&x)).sub(&y);
+        JacobianPoint { x, y, z }
     }
 }
 
@@ -272,6 +325,26 @@ fn matches_signature_x<const LIMBS: usize>(
     lifted < *p && matches(lifted)
 }
 
+// These public-scalar temporaries can be released before point multiplication.
+#[inline(never)]
+fn verification_scalars<const LIMBS: usize>(
+    curve: &CurveParameters<LIMBS>,
+    message: &[u8],
+    r: &Uint<LIMBS>,
+    s: &Uint<LIMBS>,
+) -> Result<(Uint<LIMBS>, Uint<LIMBS>), Error> {
+    let q = curve.scalar_modulus();
+    let inverse = message_scalar(curve, message)
+        .invert_odd_mod_vartime(&curve.order)
+        .into_option()
+        .ok_or(Error::BadSignature)?;
+    let z1 = s.mul_mod_vartime(&inverse, curve.order.as_nz_ref());
+    let z2 = q
+        .wrapping_sub(r)
+        .mul_mod_vartime(&inverse, curve.order.as_nz_ref());
+    Ok((z1, z2))
+}
+
 fn verify<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     message: &[u8],
@@ -289,16 +362,7 @@ fn verify<const LIMBS: usize>(
         return Err(Error::BadSignature);
     }
     let point = parse_point(curve, public).map_err(|_| Error::BadSignature)?;
-    let inverse = message_scalar(curve, message)
-        .invert()
-        .ok_or(Error::BadSignature)?;
-    let z1 = FieldElement::from_uint(s, curve.scalar_params)
-        .mul(&inverse)
-        .as_uint();
-    let z2 = FieldElement::from_uint(r, curve.scalar_params)
-        .negate()
-        .mul(&inverse)
-        .as_uint();
+    let (z1, z2) = verification_scalars(curve, message, &r, &s)?;
     let sum = mul_add(curve, &z1, &z2, &point);
     if matches_signature_x(curve, &sum, &r) {
         Ok(())
