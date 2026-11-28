@@ -4,10 +4,13 @@
 //! Rows are encoded and decoded in place as little-endian byte rows of the caller's buffers.
 #[path = "compact/funded.rs"]
 mod funded;
+#[path = "compact/line.rs"]
+mod line;
 pub use funded::{
     CodecAllocationError, Encoded, Reconstructed, encode_funded, reconstruct_funded,
     required_backing_bytes,
 };
+pub use line::repair_line_into;
 
 use super::{
     Backend, Rs16Error, choose_backend, gf_inv, gf_mul, gf_pow, interpolation_row, kernel, prepare,
@@ -208,40 +211,8 @@ impl CompactShape {
         for stripe in 0..self.stripes {
             let row_bytes = self.row_bytes(stripe);
             let rows = &received[stripe * n..(stripe + 1) * n];
-            let mut selected = 0;
-            for (index, row) in rows.iter().enumerate() {
-                let Some(row) = row else {
-                    continue;
-                };
-                if row.len() != row_bytes {
-                    return Err(Rs16Error);
-                }
-                if selected < self.k {
-                    work.nodes[selected] = gf_pow(index);
-                    selected += 1;
-                }
-            }
-            if selected != self.k {
-                return Err(Rs16Error);
-            }
-            // Exactly k points determine the systematic polynomial. Keep the received data
-            // and use the first available parity points to replace its erased evaluations.
-            let present_data = rows[..self.k].iter().filter(|row| row.is_some()).count();
-            if present_data < self.k {
-                for (slot, index) in work
-                    .coefficients
-                    .iter_mut()
-                    .zip((0..self.k).filter(|&index| rows[index].is_none()))
-                {
-                    *slot = gf_pow(index);
-                }
-                selected_weights(
-                    &rows[..self.k],
-                    work.nodes,
-                    &work.coefficients[..self.k - present_data],
-                    work.weights,
-                )?;
-            }
+            let mut selected_parity =
+                line::select_basis(rows, row_bytes, work.nodes, work.weights, work.coefficients)?;
             let stripe_range = self.stripe_range(stripe);
             let (data, parity) = codeword[stripe_range.clone()].split_at_mut(self.k * row_bytes);
             for (row, output) in data.chunks_exact_mut(row_bytes).enumerate() {
@@ -264,7 +235,6 @@ impl CompactShape {
                     );
                 }
             }
-            let mut selected_parity = self.k - present_data;
             for (row, (output, coefficients)) in parity
                 .chunks_exact_mut(row_bytes)
                 .zip(work.parity.chunks_exact(self.k))

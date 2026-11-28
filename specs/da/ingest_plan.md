@@ -925,8 +925,13 @@ The reader validates the complete manifest layout before requesting data. If a d
 is absent or has the wrong length or digest, the reader fetches parity for the affected
 stripe until it has enough verified rows to reconstruct the missing chunks. If a stripe
 still lacks enough rows, the reader can use cross-stripe parity to recover by column
-and iterate when one repair supplies another. Each repaired line must match its
-original commitments and padding.
+and iterate when one repair supplies another. A line with `q` absent shards
+of size `S` allocates `q × S` bytes for their final bodies and borrows the
+received shards. The decoder uses three field elements per systematic shard
+and a 4 KiB scratch tile to check any observations beyond the decoding basis.
+Implicit data positions in a partial final stripe share one zero shard. All
+commitments and padding must pass before any recovered row becomes available
+to another line. Recovery releases parity bodies before reserving the final payload.
 
 If both directions stall, a bounded solver can combine surviving coordinates across
 rows and columns. The coefficient for a source shard is the product of its two
