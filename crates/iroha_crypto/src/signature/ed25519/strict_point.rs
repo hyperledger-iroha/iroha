@@ -58,30 +58,17 @@ pub(super) fn is_torsion_free_vartime(point: &EdwardsPoint) -> bool {
     (l_minus_one_times_point + point).is_identity()
 }
 
-/// Decompress a signature `R` that satisfies Iroha's strict canonical relation.
-///
-/// Returns the point exactly when the encoding decompresses, is canonical, is not
-/// of small order and lies in the prime-order subgroup; this is the relation the
-/// strict batch verifier needs and the strict single verifier repeats.
+/// Decompress the canonical, non-small-order, prime-order `R` required for
+/// stand-alone signature parsing and multi-signature batch verification.
 #[inline]
 pub(super) fn decompress_strict_r(r_bytes: &[u8; 32]) -> Option<EdwardsPoint> {
-    decompress_canonical_r_for_subgroup_key(r_bytes).filter(is_torsion_free_vartime)
-}
-
-/// Decompress a signature `R` with every strict check except the subgroup check.
-///
-/// Only for a single verification against a key that passed the strict key
-/// relation: the verification relation itself then implies that an accepted `R`
-/// is torsion-free (see `Ed25519Sha512::verify_uncached_with_strict_key`).
-#[inline]
-pub(super) fn decompress_canonical_r_for_subgroup_key(r_bytes: &[u8; 32]) -> Option<EdwardsPoint> {
     let point = CompressedEdwardsY(*r_bytes).decompress()?;
-    if !is_canonical_encoding(r_bytes) || point.is_small_order() {
+    if !is_canonical_encoding(r_bytes) || point.is_small_order() || !is_torsion_free_vartime(&point)
+    {
         return None;
     }
     Some(point)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,7 +208,7 @@ mod tests {
         }
         let mut accepted = 0_usize;
         for bytes in boundary_encodings() {
-            let actual = parse_array(&bytes).map(|key| key.to_bytes());
+            let actual = parse_array(&bytes).map(|point| point.compress().to_bytes());
             accepted += usize::from(actual.is_ok());
             assert_eq!(
                 actual,

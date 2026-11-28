@@ -745,7 +745,10 @@ impl From<PrivateKey> for KeyPair {
 impl From<(ed25519::PublicKey, ed25519::PrivateKey)> for KeyPair {
     fn from((public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey)) -> Self {
         Self {
-            public_key: PublicKey::new(PublicKeyFull::Ed25519(public_key)),
+            public_key: PublicKey(PublicKeyCompact::new(
+                Algorithm::Ed25519,
+                public_key.as_bytes(),
+            )),
             private_key: PrivateKey(Box::new(Secret::new(PrivateKeyInner::Ed25519(private_key)))),
         }
     }
@@ -822,7 +825,7 @@ impl PublicKeyMaterial<'_> {
 /// Used only for signature verification.
 #[derive(Clone)]
 enum PublicKeyFull {
-    Ed25519(ed25519::PublicKey),
+    Ed25519(Ed25519ParsedPublicKey),
     Secp256k1(secp256k1::PublicKey),
     #[cfg(feature = "bls")]
     BlsNormal {
@@ -843,7 +846,7 @@ fn parse_public_key_material(
     record_public_key_validation_call();
     match algorithm {
         Algorithm::Ed25519 => {
-            ed25519::Ed25519Sha512::parse_public_key(payload).map(PublicKeyFull::Ed25519)
+            Ed25519ParsedPublicKey::parse_cached(payload).map(PublicKeyFull::Ed25519)
         }
         Algorithm::Secp256k1 => {
             secp256k1::EcdsaSecp256k1Sha256::parse_public_key(payload).map(PublicKeyFull::Secp256k1)
@@ -968,17 +971,13 @@ impl Zeroize for PublicKeyCompact {
         self.algorithm_and_payload = ConstVec::from(bytes);
     }
 }
-/// Parsed Ed25519 public key for hot-path verification reuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ed25519ParsedPublicKey(signature::ed25519::PublicKey);
+pub use signature::ed25519::Ed25519ParsedPublicKey;
 /// Reusable scratch storage for Ed25519 batch verification.
 #[derive(Debug, Default)]
 pub struct Ed25519BatchScratch<'a> {
     public_keys: Vec<signature::ed25519::PublicKey>,
     signatures: Vec<ed25519_dalek::Signature>,
     miss_messages: Vec<&'a [u8]>,
-    miss_raw_signatures: Vec<&'a [u8]>,
-    miss_original_indices: Vec<usize>,
 }
 impl Ed25519BatchScratch<'_> {
     /// Clear retained scratch contents while keeping allocated capacity.
@@ -986,15 +985,6 @@ impl Ed25519BatchScratch<'_> {
         self.public_keys.clear();
         self.signatures.clear();
         self.miss_messages.clear();
-        self.miss_raw_signatures.clear();
-        self.miss_original_indices.clear();
-    }
-}
-impl Ed25519ParsedPublicKey {
-    /// Raw canonical Ed25519 public-key bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
     }
 }
 // Batch verification helpers (deterministic), exposed for admission-time grouping
@@ -1004,9 +994,7 @@ impl Ed25519ParsedPublicKey {
 /// # Errors
 /// Returns [`Error::Parse`] if the key payload is not a canonical, non-weak Ed25519 public key.
 pub fn ed25519_parse_public_key(payload: &[u8]) -> Result<Ed25519ParsedPublicKey, Error> {
-    signature::ed25519::Ed25519Sha512::parse_public_key(payload)
-        .map(Ed25519ParsedPublicKey)
-        .map_err(Error::from)
+    Ed25519ParsedPublicKey::parse_cached(payload).map_err(Error::from)
 }
 /// Check a fixed Ed25519 public-key candidate against the canonical strict key relation.
 ///
@@ -1015,7 +1003,7 @@ pub fn ed25519_parse_public_key(payload: &[u8]) -> Result<Ed25519ParsedPublicKey
 /// the parse cache. Success and rejection allocate no key backing or error text.
 #[must_use]
 pub fn ed25519_public_key_is_valid(candidate: &[u8; 32]) -> bool {
-    signature::ed25519::Ed25519Sha512::parse_public_key_uncached_for_decode(candidate).is_ok()
+    signature::ed25519::Ed25519Sha512::validate_public_key_uncached(candidate).is_ok()
 }
 /// Parse raw Ed25519 signature bytes for admission before storing them as an opaque signature.
 ///
@@ -1098,15 +1086,15 @@ pub fn ed25519_verify_batch_preparsed_deterministic(
 }
 /// Deterministic Ed25519 batch verification wrapper using pre-parsed public keys and caller scratch.
 ///
-/// Reusing `scratch` avoids allocating the dalek key slice for every chunk or
-/// deterministic bisection probe in block validation.
+/// Only uncached tuples need verification. A valid singleton uses the strict single
+/// equation. Two or more misses share scratch across chunks and bisection probes.
 ///
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
 /// length, if the input slices have mismatched lengths, or if the input is empty.
 pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Result<(), Error> {
@@ -1119,7 +1107,7 @@ pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
 }
 fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Result<(), Error> {
@@ -1129,61 +1117,42 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
         return Err(Error::BadSignature);
     }
     scratch.clear();
-    scratch
-        .miss_original_indices
-        .try_reserve(messages.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .miss_messages
-        .try_reserve(messages.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .miss_raw_signatures
-        .try_reserve(signatures.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .public_keys
-        .try_reserve(public_keys.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .signatures
-        .try_reserve(signatures.len())
-        .map_err(|_| Error::BadSignature)?;
-    let mut cached_hits = 0usize;
-    for (idx, ((message, signature), public_key)) in messages
+    let mut misses = messages
         .iter()
-        .zip(signatures.iter())
-        .zip(public_keys.iter())
-        .enumerate()
-    {
-        if signature::ed25519::is_verify_ok_cached(&public_key.0, message, signature) {
-            cached_hits = cached_hits.saturating_add(1);
-            continue;
-        }
-        scratch.miss_original_indices.push(idx);
-        scratch.miss_messages.push(message);
-        scratch.miss_raw_signatures.push(signature);
+        .copied()
+        .zip(signatures.iter().copied())
+        .zip(public_keys)
+        .filter(|((message, signature), key)| {
+            !signature::ed25519::is_verify_ok_cached(key.as_dalek(), message, signature)
+        });
+    let Some(first) = misses.next() else {
+        return Ok(());
+    };
+    let Some(second) = misses.next() else {
+        let ((message, signature), key) = first;
+        return key.verify_batch_singleton(message, signature);
+    };
+
+    for ((message, signature), key) in [first, second].into_iter().chain(misses) {
+        let parsed = signature::ed25519::Ed25519Sha512::parse_signature(signature)?;
         scratch
             .signatures
-            .push(signature::ed25519::Ed25519Sha512::parse_signature(
-                signature,
-            )?);
-        scratch.public_keys.push(public_key.0);
-    }
-    if scratch.miss_original_indices.is_empty() {
-        return Ok(());
-    }
-    if cached_hits == 0 {
-        return signature::ed25519::Ed25519Sha512::verify_batch_preparsed_signatures_uncached(
-            messages,
-            signatures,
-            &scratch.signatures,
-            &scratch.public_keys,
-        );
+            .try_reserve(1)
+            .map_err(|_| Error::BadSignature)?;
+        scratch
+            .public_keys
+            .try_reserve(1)
+            .map_err(|_| Error::BadSignature)?;
+        scratch
+            .miss_messages
+            .try_reserve(1)
+            .map_err(|_| Error::BadSignature)?;
+        scratch.signatures.push(parsed);
+        scratch.public_keys.push(*key.as_dalek());
+        scratch.miss_messages.push(message);
     }
     signature::ed25519::Ed25519Sha512::verify_batch_preparsed_signatures_uncached(
         &scratch.miss_messages,
-        &scratch.miss_raw_signatures,
         &scratch.signatures,
         &scratch.public_keys,
     )
@@ -1196,7 +1165,7 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
 #[must_use]
 pub fn ed25519_first_bad_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Option<(usize, String)> {
@@ -1209,7 +1178,7 @@ pub fn ed25519_first_bad_preparsed_deterministic_with_scratch<'a>(
 }
 fn ed25519_first_bad_preparsed_deterministic_with_scratch_inner<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Option<(usize, String)> {
@@ -2078,9 +2047,12 @@ impl PublicKey {
     pub fn from_private_key(private_key: &PrivateKey) -> Result<Self, Error> {
         use crate::secrecy::ExposeSecret;
         let inner = match private_key.0.expose_secret() {
-            PrivateKeyInner::Ed25519(secret) => PublicKeyFull::Ed25519(
-                ed25519::Ed25519Sha512::keypair(KeyGenOption::FromPrivateKey(secret.clone())).0,
-            ),
+            PrivateKeyInner::Ed25519(secret) => {
+                return Ok(Self(PublicKeyCompact::new(
+                    Algorithm::Ed25519,
+                    secret.verifying_key().as_bytes(),
+                )));
+            }
             PrivateKeyInner::Secp256k1(secret) => PublicKeyFull::Secp256k1(
                 secp256k1::EcdsaSecp256k1Sha256::keypair(KeyGenOption::FromPrivateKey(
                     secret.clone(),

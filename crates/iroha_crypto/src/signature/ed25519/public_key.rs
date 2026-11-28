@@ -1,8 +1,8 @@
 //! One canonical Ed25519 public-key relation with fixed rejection custody.
 
-use super::PublicKey;
+use super::ValidatedPublicPoint;
 use crate::ParseError;
-use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyRejection {
@@ -31,17 +31,21 @@ impl KeyRejection {
     }
 }
 
-pub(super) fn array(payload: &[u8]) -> Result<[u8; 32], KeyRejection> {
+pub(super) fn array(payload: &[u8]) -> Result<&[u8; 32], KeyRejection> {
     payload
         .try_into()
         .map_err(|_| KeyRejection::Length(payload.len()))
 }
 
-pub(super) fn parse(payload: &[u8]) -> Result<PublicKey, KeyRejection> {
-    parse_array(&array(payload)?)
+pub(super) fn parse(payload: &[u8]) -> Result<ValidatedPublicPoint<'_>, KeyRejection> {
+    let bytes = array(payload)?;
+    Ok(ValidatedPublicPoint {
+        bytes,
+        point: parse_array(bytes)?,
+    })
 }
 
-pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<PublicKey, KeyRejection> {
+pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<EdwardsPoint, KeyRejection> {
     if bytes.iter().all(|byte| *byte == 0) {
         return Err(KeyRejection::AllZero);
     }
@@ -60,5 +64,5 @@ pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<PublicKey, KeyRejection> {
     if !super::strict_point::is_torsion_free_vartime(&point) {
         return Err(KeyRejection::Torsion);
     }
-    Ok(PublicKey::from(point))
+    Ok(point)
 }

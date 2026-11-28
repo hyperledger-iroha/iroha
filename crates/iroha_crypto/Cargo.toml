@@ -20,8 +20,8 @@ bfv-test-fixtures = []
 # General application surface. Consensus-only consumers should use
 # `consensus` so they do not pull PQC and batch-verification helpers.
 application = ["rand", "json", "ecc-batch", "bfv-accel", "pqc"]
-# Cryptography required by consensus and canonical node identities.
-consensus = ["rand", "bls"]
+# Validators reuse the read-only basepoint table for signing and key generation.
+consensus = ["rand", "bls", "ed25519-dalek/fast"]
 # Complete portable shipping node surface.
 node-crypto = ["application", "consensus", "gost", "sm", "rayon"]
 json = ["norito/json"]

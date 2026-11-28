@@ -164,7 +164,7 @@ fn check(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     // The strict key relation, typed, through every key entrypoint.
     let reference_key = baseline_key(key);
     assert_eq!(
-        Ed25519Sha512::parse_public_key_uncached_for_decode(key).map(|k| k.to_bytes()),
+        Ed25519Sha512::parse_public_key_uncached(key).map(|k| *k.as_bytes()),
         reference_key.map(|k| k.to_bytes()),
         "key relation key={key:02x?}"
     );
@@ -205,20 +205,14 @@ fn check(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         );
     }
 
-    // The ordinary verifier below its cache, for every key dalek can decompress
-    // (ZIP-215: non-canonical, small-order and mixed-order keys included). The
-    // second call may answer from the success cache.
-    if let Ok(fixed) = <[u8; 32]>::try_from(key)
-        && let Ok(loose) = VerifyingKey::from_bytes(&fixed)
-    {
+    // Only an admitted prime-order A can enter single verification. Exercise
+    // both cache states against the complete original per-signature relation.
+    if let Ok(reference_key) = baseline_key(key) {
+        let parsed = Ed25519Sha512::parse_public_key_uncached(key).expect("strict key");
         reset_verify_ok_cache_for_tests();
-        let reference = baseline_verify(msg, sig, &loose);
+        let reference = baseline_verify(msg, sig, &reference_key);
         for round in 0..2 {
-            assert_eq!(
-                Ed25519Sha512::verify(msg, sig, &loose),
-                reference,
-                "ordinary verify round {round} key={key:02x?} sig={sig:02x?} msg={msg:02x?}"
-            );
+            assert_eq!(parsed.verify(msg, sig), reference, "ordinary round {round}");
         }
     }
 
@@ -588,7 +582,7 @@ fn mixed_order_key_with_torsion_free_r_matches_reference() {
         let sig = signature_bytes(&r_bytes, &(r + k * a));
         let loose = VerifyingKey::from_bytes(&key).expect("decompresses");
         assert!(baseline_verify(&msg, &sig, &loose).is_ok());
-        assert_eq!(Ed25519Sha512::verify(&msg, &sig, &loose), Ok(()));
+        assert!(Ed25519Sha512::parse_public_key_uncached(&key).is_err());
         assert!(!check(&key, &msg, &sig));
         found += 1;
     }
@@ -612,8 +606,8 @@ fn point_predicates_match_dalek_on_random_points() {
         rng.fill_bytes(&mut random);
         for candidate in [bytes, random] {
             let reference = baseline_key(&candidate).map(|k| k.to_bytes());
-            let actual = Ed25519Sha512::parse_public_key_uncached_for_decode(&candidate)
-                .map(|k| k.to_bytes());
+            let actual =
+                Ed25519Sha512::parse_public_key_uncached(&candidate).map(|k| *k.as_bytes());
             assert_eq!(actual, reference, "key {candidate:02x?}");
             accepted += usize::from(actual.is_ok());
             let mut sig = [0; 64];
