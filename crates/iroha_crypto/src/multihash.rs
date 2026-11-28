@@ -1,21 +1,10 @@
 //! Module with multihash implementation
-use crate::{Algorithm, ParseError, hex_decode, varint};
+use crate::{Algorithm, ParseError, varint};
 use std::{
     format,
     string::{String, ToString as _},
-    vec::Vec,
 };
 use zeroize::Zeroizing;
-pub fn decode_public_key(bytes: &[u8]) -> Result<(Algorithm, Vec<u8>), ParseError> {
-    let (digest_function, payload) = decode_multihash(bytes)?;
-    let algorithm = digest_function_public::decode(digest_function)?;
-    Ok((algorithm, payload.to_vec()))
-}
-pub fn decode_private_key(bytes: &[u8]) -> Result<(Algorithm, Vec<u8>), ParseError> {
-    let (digest_function, payload) = decode_multihash(bytes)?;
-    let algorithm = digest_function_private::decode(digest_function)?;
-    Ok((algorithm, payload.to_vec()))
-}
 pub fn encode_private_key_string(algorithm: Algorithm, payload: &[u8]) -> String {
     format_multihash_hex(digest_function_private::encode(algorithm), payload)
 }
@@ -117,23 +106,16 @@ fn encode_key_prefixed<const N: usize>(
 /// algorithm-prefixed form like "ed25519:<multihash-hex>".
 /// Input must be canonical multihash hex (varint bytes lowercase, payload uppercase);
 /// `0x` prefixes are rejected.
-pub fn decode_public_key_str(s: &str) -> Result<(Algorithm, Vec<u8>), ParseError> {
-    if let Some((alg_str, rest)) = s.split_once(':') {
-        let algorithm = alg_str
-            .parse::<Algorithm>()
-            .map_err(|_| ParseError::Invalid(format!("Unknown algorithm prefix: {alg_str}")))?;
-        let bytes = decode_multihash_hex_bytes(rest)?;
-        let (alg_from_mh, payload) = decode_public_key(&bytes)?;
-        if alg_from_mh != algorithm {
-            return Err(ParseError::Invalid(
-                "Algorithm prefix does not match multihash".to_string(),
-            ));
-        }
-        Ok((algorithm, payload))
-    } else {
-        let bytes = decode_multihash_hex_bytes(s)?;
-        decode_public_key(&bytes)
-    }
+pub fn with_public_key_str<T>(
+    s: &str,
+    use_payload: impl FnOnce(Algorithm, &[u8]) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
+    with_key_str(
+        s,
+        digest_function_public::decode,
+        |len| vec![0; len],
+        use_payload,
+    )
 }
 /// Borrowed, allocation-free canonical public-key multihash components.
 pub struct BorrowedPublicKeyHex<'a> {
@@ -221,46 +203,95 @@ pub fn public_key_digest_function(algorithm: Algorithm) -> u64 {
 /// algorithm-prefixed form like "ml-dsa:<multihash-hex>".
 /// Input must be canonical multihash hex (varint bytes lowercase, payload uppercase);
 /// `0x` prefixes are rejected.
-pub fn decode_private_key_str(s: &str) -> Result<(Algorithm, Vec<u8>), ParseError> {
-    if let Some((alg_str, rest)) = s.split_once(':') {
-        let algorithm = alg_str
+pub fn with_private_key_str<T>(
+    s: &str,
+    use_payload: impl FnOnce(Algorithm, &[u8]) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
+    with_key_str(
+        s,
+        digest_function_private::decode,
+        |len| Zeroizing::new(vec![0; len]),
+        use_payload,
+    )
+}
+
+fn with_key_str<T, B: AsMut<[u8]>>(
+    s: &str,
+    identify: fn(DigestFunction) -> Result<Algorithm, ParseError>,
+    allocate: impl FnOnce(usize) -> B,
+    use_payload: impl FnOnce(Algorithm, &[u8]) -> Result<T, ParseError>,
+) -> Result<T, ParseError> {
+    let (expected, encoded) = if let Some((prefix, encoded)) = s.split_once(':') {
+        let algorithm = prefix
             .parse::<Algorithm>()
-            .map_err(|_| ParseError::Invalid(format!("Unknown algorithm prefix: {alg_str}")))?;
-        let bytes = decode_private_multihash_hex_bytes(rest)?;
-        let (alg_from_mh, payload) = decode_private_key(bytes.as_slice())?;
-        if alg_from_mh != algorithm {
-            return Err(ParseError::Invalid(
-                "Algorithm prefix does not match multihash".to_string(),
-            ));
-        }
-        Ok((algorithm, payload))
+            .map_err(|_| ParseError::Invalid(format!("Unknown algorithm prefix: {prefix}")))?;
+        (Some(algorithm), encoded)
     } else {
-        let bytes = decode_private_multihash_hex_bytes(s)?;
-        decode_private_key(bytes.as_slice())
+        (None, s)
+    };
+    // Keep the same hexadecimal diagnostics for a marked input. Canonical
+    // spelling is checked below after decoding the frame.
+    let digits = encoded
+        .strip_prefix("0x")
+        .or_else(|| encoded.strip_prefix("0X"))
+        .unwrap_or(encoded);
+    let pairs =
+        checked_hex_pairs(digits.as_bytes()).map_err(|err| ParseError::Invalid(err.to_string()))?;
+    let mut storage = allocate(pairs.len());
+    let bytes = storage.as_mut();
+    // ASCII letters set bit 6, decimal digits clear it. After validation,
+    // adding nine for a letter maps its low four bits into the range 10..=15.
+    let nibble = |byte: u8| (byte & 15) + 9 * (byte >> 6);
+    for (&[hi, lo], byte) in pairs.iter().zip(bytes.iter_mut()) {
+        *byte = (nibble(hi) << 4) | nibble(lo);
     }
-}
-fn decode_multihash_hex_bytes(s: &str) -> Result<Vec<u8>, ParseError> {
-    let bytes = hex_decode(s)?;
-    let (digest_function, payload) = decode_multihash(&bytes)?;
-    let canonical = format_multihash_hex(digest_function, payload);
-    if s != canonical {
+    let (digest_function, payload) = decode_multihash(bytes)?;
+    // Hex decoding already checked every digit, and the varints are minimal.
+    // Only an optional 0x marker and the letter case can differ from the writer.
+    let header_digits = 2 * (bytes.len() - payload.len());
+    let (header, body) = encoded.as_bytes().split_at(header_digits);
+    if encoded.len() / 2 != bytes.len()
+        || header.iter().any(u8::is_ascii_uppercase)
+        || body
+            .iter()
+            .fold(false, |lower, digit| lower | digit.is_ascii_lowercase())
+    {
+        return Err(ParseError::Invalid("Non-canonical multihash hex".into()));
+    }
+    let algorithm = identify(digest_function)?;
+    if expected.is_some_and(|prefix| prefix != algorithm) {
         return Err(ParseError::Invalid(
-            "Non-canonical multihash hex".to_string(),
+            "Algorithm prefix does not match multihash".into(),
         ));
     }
-    Ok(bytes)
+    use_payload(algorithm, payload)
 }
-fn decode_private_multihash_hex_bytes(s: &str) -> Result<Zeroizing<Vec<u8>>, ParseError> {
-    let bytes = Zeroizing::new(hex_decode(s)?);
-    let (digest_function, payload) = decode_multihash(bytes.as_slice())?;
-    let canonical = Zeroizing::new(format_multihash_hex(digest_function, payload));
-    if s != canonical.as_str() {
-        return Err(ParseError::Invalid(
-            "Non-canonical multihash hex".to_string(),
-        ));
+
+/// Validate small groups before reserving the decoded buffer. The common
+/// case vectorizes, while malformed input still identifies its first bad digit.
+fn checked_hex_pairs(digits: &[u8]) -> Result<&[[u8; 2]], hex::FromHexError> {
+    let (pairs, remainder) = digits.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(hex::FromHexError::OddLength);
     }
-    Ok(bytes)
+    for (group, chunk) in digits.chunks(32).enumerate() {
+        if !chunk
+            .iter()
+            .fold(true, |valid, digit| valid & digit.is_ascii_hexdigit())
+        {
+            let index = chunk
+                .iter()
+                .position(|digit| !digit.is_ascii_hexdigit())
+                .expect("group contains an invalid hexadecimal digit");
+            return Err(hex::FromHexError::InvalidHexCharacter {
+                c: char::from(chunk[index]),
+                index: group * 32 + index,
+            });
+        }
+    }
+    Ok(pairs)
 }
+
 /// Value of byte code corresponding to algorithm.
 /// See [official multihash table](https://github.com/multiformats/multicodec/blob/master/table.csv)
 type DigestFunction = u64;
@@ -403,6 +434,108 @@ fn decode_multihash(bytes: &[u8]) -> Result<(DigestFunction, &[u8]), ParseError>
 }
 #[cfg(test)]
 mod tests {
+    fn copy_payload(
+        algorithm: Algorithm,
+        payload: &[u8],
+    ) -> Result<(Algorithm, Vec<u8>), ParseError> {
+        Ok((algorithm, payload.to_vec()))
+    }
+
+    fn decode_public_key_str(s: &str) -> Result<(Algorithm, Vec<u8>), ParseError> {
+        with_public_key_str(s, copy_payload)
+    }
+
+    fn decode_private_key_str(s: &str) -> Result<(Algorithm, Vec<u8>), ParseError> {
+        with_private_key_str(s, copy_payload)
+    }
+
+    #[test]
+    fn key_text_rejects_bad_digits_before_reserving_payload_storage() {
+        let malformed = format!("!0{}", "00".repeat(32_768));
+        let result = with_key_str(
+            &malformed,
+            digest_function_private::decode,
+            |_| -> Vec<u8> { panic!("invalid hex must not reserve a decode buffer") },
+            |_, _| Ok(()),
+        );
+        assert!(matches!(result, Err(ParseError::Invalid(message))
+            if message == hex::FromHexError::InvalidHexCharacter { c: '!', index: 0 }.to_string()));
+    }
+
+    #[test]
+    fn key_text_decodes_every_payload_byte_on_both_key_paths() {
+        let payload: Vec<_> = (0..=u8::MAX).collect();
+        let public = encode_public_key_prefixed(Algorithm::Sm2, &payload);
+        let private = encode_private_key_prefixed(Algorithm::Sm2, &payload);
+        assert_eq!(decode_public_key_str(&public).unwrap().1, payload);
+        assert_eq!(decode_private_key_str(&private).unwrap().1, payload);
+    }
+
+    #[test]
+    fn hex_pairs_match_the_reference_for_every_digit_and_first_error_offset() {
+        let mut digits = [b'A'; 70];
+        for index in [0, 1, 15, 16, 31, 32, 63, 64, 68, 69] {
+            for digit in 0..=u8::MAX {
+                digits[index] = digit;
+                assert_eq!(
+                    checked_hex_pairs(&digits).map(|_| ()),
+                    hex::decode(digits).map(|_| ())
+                );
+            }
+            digits[index] = b'0';
+        }
+        digits[31] = 0xff;
+        digits[33] = b'!';
+        for end in 0..=digits.len() {
+            assert_eq!(
+                checked_hex_pairs(&digits[..end]).map(|_| ()),
+                hex::decode(&digits[..end]).map(|_| ())
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_key_text_checks_header_and_payload_case_at_varint_boundaries() {
+        for len in [0, 10, 127, 128, 138, 255, 16_384] {
+            let payload = vec![0xAF; len];
+            for (alg, text) in [
+                (
+                    Algorithm::Sm2,
+                    encode_public_key_prefixed(Algorithm::Sm2, &payload),
+                ),
+                (
+                    Algorithm::Ed25519,
+                    encode_public_key_prefixed(Algorithm::Ed25519, &payload),
+                ),
+            ] {
+                let bare = text.split_once(':').unwrap().1;
+                for input in [bare, text.as_str()] {
+                    assert_eq!(
+                        decode_public_key_str(input).unwrap(),
+                        (alg, payload.clone())
+                    );
+                }
+                let header = bare.len() - 2 * len;
+                for i in [0, header - 1, header, bare.len().saturating_sub(1)] {
+                    if bare.as_bytes().get(i).is_some_and(u8::is_ascii_alphabetic) {
+                        let mut wrong = bare.as_bytes().to_vec();
+                        wrong[i] ^= 0x20;
+                        assert!(
+                            decode_public_key_str(std::str::from_utf8(&wrong).unwrap()).is_err()
+                        );
+                    }
+                }
+                for wrong in [
+                    format!("0X{bare}"),
+                    format!("0x{bare}"),
+                    format!("ml-dsa:{bare}"),
+                ] {
+                    assert!(decode_public_key_str(&wrong).is_err());
+                }
+            }
+        }
+    }
+
     #[test]
     fn all_canonical_multihash_identities_round_trip_without_backend_selection() {
         let bytes = [0x53; 32];
@@ -494,7 +627,13 @@ mod tests {
         let multihash =
             hex_decode("ed01201509A611AD6D97B01D871E58ED00C8FD7C3917B6CA61A8C2833A19E000AAC2E4")
                 .unwrap();
-        assert_eq!(decode_public_key(&multihash).unwrap(), (algorithm, payload));
+        assert_eq!(
+            decode_multihash(&multihash).unwrap(),
+            (
+                digest_function_public::encode(algorithm),
+                payload.as_slice()
+            )
+        );
     }
     #[test]
     fn multihash_decoder_borrows_payload() {
@@ -587,8 +726,11 @@ mod tests {
             hex_decode("8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544168B6CB894F84F")
                 .unwrap();
         assert_eq!(
-            decode_private_key(&multihash).unwrap(),
-            (algorithm, payload)
+            decode_multihash(&multihash).unwrap(),
+            (
+                digest_function_private::encode(algorithm),
+                payload.as_slice()
+            )
         );
     }
     #[cfg(feature = "gost")]

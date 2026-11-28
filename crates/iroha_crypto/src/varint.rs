@@ -1,9 +1,9 @@
 use std::{format, string::String, vec::Vec};
 /// Variable length unsigned int. [ref](https://github.com/multiformats/unsigned-varint)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct VarUint {
+pub struct VarUint<B = Vec<u8>> {
     /// Contains validated varuint number
-    payload: Vec<u8>,
+    payload: B,
 }
 /// Error which occurs when converting to/from `VarUint`
 #[derive(Debug, Clone)]
@@ -25,9 +25,9 @@ macro_rules! try_from_var_uint(
     { $( $ty:ty ),* } => {
         $(
             #[allow(trivial_numeric_casts)]
-            impl TryFrom<VarUint> for $ty {
+            impl<B: AsRef<[u8]>> TryFrom<VarUint<B>> for $ty {
                 type Error = ConvertError;
-                fn try_from(source: VarUint) -> Result<Self, Self::Error> {
+                fn try_from(source: VarUint<B>) -> Result<Self, Self::Error> {
                     let VarUint { payload } = source;
                     let overflow = || {
                         Self::Error::new(String::from(
@@ -35,7 +35,7 @@ macro_rules! try_from_var_uint(
                         ))
                     };
                     let mut number = 0_u128;
-                    for (idx, byte) in payload.into_iter().enumerate() {
+                    for (idx, byte) in payload.as_ref().iter().copied().enumerate() {
                         let offset = idx.checked_mul(7).ok_or_else(overflow)?;
                         let offset = u32::try_from(offset).map_err(|_| overflow())?;
                         let part = u128::from(byte & 0b0111_1111);
@@ -63,7 +63,7 @@ impl From<VarUint> for Vec<u8> {
         int.payload
     }
 }
-impl AsRef<[u8]> for VarUint {
+impl<B: AsRef<[u8]>> AsRef<[u8]> for VarUint<B> {
     fn as_ref(&self) -> &[u8] {
         self.payload.as_ref()
     }
@@ -99,13 +99,13 @@ macro_rules! from_uint(
     }
 );
 from_uint!(u8, u16, u32, u64, u128);
-impl VarUint {
+impl<B: AsRef<[u8]>> VarUint<B> {
     /// Construct `VarUint` from canonical unsigned-varint bytes.
     ///
     /// # Errors
     ///
     /// Returns an error when the payload is malformed or uses a non-canonical encoding.
-    pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self, ConvertError> {
+    pub fn new(bytes: B) -> Result<Self, ConvertError> {
         let idx = bytes
             .as_ref()
             .iter()
@@ -118,14 +118,13 @@ impl VarUint {
             })?
             .0;
         let (payload, empty) = bytes.as_ref().split_at(idx + 1);
-        let payload = payload.to_vec();
         if payload.len() > 1 && payload.last().copied().unwrap_or(0).trailing_zeros() >= 7 {
             return Err(ConvertError::new(String::from(
                 "Non-canonical varuint encoding",
             )));
         }
         if empty.is_empty() {
-            return Ok(Self { payload });
+            return Ok(Self { payload: bytes });
         }
         Err(ConvertError::new(format!(
             "{empty:?}: found these bytes following last byte"
@@ -168,6 +167,13 @@ mod tests {
         let vec: Vec<_> = varuint.into();
         let should_be = vec![0b1000_0000, 0b1000_0000, 0b0000_0001];
         assert_eq!(vec, should_be);
+    }
+    #[test]
+    fn validated_varuint_borrows_the_source_bytes() {
+        let encoded = [0x80, 0x01];
+        let varint = VarUint::new(encoded.as_slice()).unwrap();
+        assert_eq!(varint.as_ref().as_ptr(), encoded.as_ptr());
+        assert_eq!(u64::try_from(varint).unwrap(), 128);
     }
     #[test]
     fn test_basic_from() {

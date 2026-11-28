@@ -2451,8 +2451,7 @@ impl norito::json::JsonDeserialize for PrivateKey {
 impl FromStr for PublicKey {
     type Err = ParseError;
     fn from_str(key: &str) -> Result<Self, Self::Err> {
-        let (algorithm, payload) = multihash::decode_public_key_str(key)?;
-        Self::from_bytes(algorithm, &payload)
+        multihash::with_public_key_str(key, Self::from_bytes)
     }
 }
 
@@ -2917,9 +2916,7 @@ impl norito::json::JsonSerialize for KeyPair {
 impl FromStr for PrivateKey {
     type Err = ParseError;
     fn from_str(key: &str) -> Result<Self, Self::Err> {
-        let (algorithm, payload) = multihash::decode_private_key_str(key)?;
-        let payload = Zeroizing::new(payload);
-        PrivateKey::from_bytes(algorithm, payload.as_slice())
+        multihash::with_private_key_str(key, Self::from_bytes)
     }
 }
 impl ZeroizeOnDrop for PrivateKeyInner {}

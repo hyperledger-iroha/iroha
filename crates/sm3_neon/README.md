@@ -9,7 +9,9 @@ AArch64 for benchmarks and tests on known hardware.
 ## Compression and storage
 
 The digest reads full 64-byte blocks directly from the caller's slice and uses
-one 64-byte stack buffer for final padding. Hashing uses no heap allocations.
+one 64-byte stack buffer for final padding. A single compression loop processes
+the full blocks and the padding so the compiler can keep the chaining state in
+registers between blocks. Hashing uses no heap allocations.
 
 Four NEON vectors hold the previous 16 schedule words. Each expansion produces
 four new words. The fourth word depends on the first, and the linearity of the

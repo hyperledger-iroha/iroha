@@ -33,18 +33,27 @@ mod neon {
         ];
         let mut state = IV;
         let (blocks, tail) = message.as_chunks::<64>();
-        for block in blocks {
-            compress_block(&mut state, block);
-        }
+        let final_index = blocks.len() + usize::from(tail.len() >= 56);
         let mut last = [0u8; 64];
         last[..tail.len()].copy_from_slice(tail);
         last[tail.len()] = 0x80;
-        if tail.len() >= 56 {
-            compress_block(&mut state, &last);
-            last.fill(0);
+        // Full blocks and the one or two padding blocks share a compression
+        // loop, so the chaining state can stay in registers between blocks.
+        for index in 0..=final_index {
+            let block = if let Some(block) = blocks.get(index) {
+                block
+            } else {
+                if index == final_index {
+                    if index > blocks.len() {
+                        last.fill(0);
+                    }
+                    last[56..]
+                        .copy_from_slice(&(message.len() as u64).wrapping_mul(8).to_be_bytes());
+                }
+                &last
+            };
+            compress_block(&mut state, block);
         }
-        last[56..].copy_from_slice(&(message.len() as u64).wrapping_mul(8).to_be_bytes());
-        compress_block(&mut state, &last);
         let mut out = [0u8; 32];
         for (slot, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(state.iter()) {
             slot.copy_from_slice(&value.to_be_bytes());
@@ -280,7 +289,7 @@ mod tests {
             return;
         }
         let input: Vec<u8> = (0..4225).map(|i| (i * 23) as u8).collect();
-        for blocks in [0, 1, 64] {
+        for blocks in [0, 1, 2, 3, 7, 16, 63, 64] {
             for tail in 0..64 {
                 let len = blocks * 64 + tail;
                 let message = &input[1..1 + len];
