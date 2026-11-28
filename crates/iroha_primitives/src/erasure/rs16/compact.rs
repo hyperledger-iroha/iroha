@@ -4,12 +4,18 @@
 //! Rows are encoded and decoded in place as little-endian byte rows of the caller's buffers.
 #[path = "compact/funded.rs"]
 mod funded;
+#[path = "compact/line.rs"]
+mod line;
 pub use funded::{
     CodecAllocationError, Encoded, Reconstructed, encode_funded, reconstruct_funded,
     required_backing_bytes,
 };
+pub use line::repair_line_into;
 
-use super::{Backend, Rs16Error, choose_backend, invert, kernel, prepare};
+use super::{
+    Backend, Rs16Error, choose_backend, gf_inv, gf_mul, gf_pow, interpolation_row, kernel, prepare,
+    systematic_weights,
+};
 use std::ops::Range;
 
 /// Checked byte geometry; one stripe has k data rows followed by m parity rows.
@@ -53,14 +59,9 @@ impl CompactShape {
             .and_then(|v| v.checked_add(terminal_row))
             .and_then(|v| v.checked_mul(n))
             .ok_or(Rs16Error)?;
-        // Rows are coded in place. The shared admission geometry reserves only the
-        // two square matrices, parity coefficients and selected row indices.
-        let workspace = k
-            .checked_mul(k)
-            .and_then(|v| v.checked_mul(2))
-            .and_then(|v| v.checked_add(k.checked_mul(m)?))
-            .and_then(|v| v.checked_add(k))
-            .ok_or(Rs16Error)?;
+        // k*m parity coefficients and three k-word interpolation vectors. Row bytes
+        // already belong to the codeword, including when only a parity row survived.
+        let workspace = k.checked_mul(m + 3).ok_or(Rs16Error)?;
         Ok(Self {
             payload,
             k,
@@ -125,7 +126,7 @@ impl CompactShape {
     ///
     /// # Errors
     /// Returns [`Rs16Error`] when input or output lengths differ from this shape,
-    /// workspace is too short, or the encoding matrix cannot be inverted.
+    /// workspace is too short, or the evaluation points are invalid.
     pub fn encode_into(
         self,
         payload: &[u8],
@@ -148,7 +149,7 @@ impl CompactShape {
             return Err(Rs16Error);
         }
         let work = Work::new(self, workspace);
-        prepare(self.k, self.m, work.matrix, work.inverse, work.parity)?;
+        prepare(work.weights, work.parity)?;
         for stripe in 0..self.stripes {
             let row_bytes = self.row_bytes(stripe);
             let (data, parity) =
@@ -169,7 +170,7 @@ impl CompactShape {
     ///
     /// # Errors
     /// Returns [`Rs16Error`] for incorrect buffer or row lengths, insufficient or
-    /// inconsistent received rows, a singular decoding matrix, nonzero padding,
+    /// inconsistent received rows, invalid interpolation points, nonzero padding,
     /// or a regenerated row rejected by `verify_original_row`.
     pub fn reconstruct_into(
         self,
@@ -205,58 +206,27 @@ impl CompactShape {
             return Err(Rs16Error);
         }
         let work = Work::new(self, workspace);
-        prepare(self.k, self.m, work.matrix, work.inverse, work.parity)?;
+        prepare(work.weights, work.parity)?;
         let n = self.k + self.m;
         for stripe in 0..self.stripes {
             let row_bytes = self.row_bytes(stripe);
             let rows = &received[stripe * n..(stripe + 1) * n];
-            let mut selected = 0;
-            for (index, row) in rows.iter().enumerate() {
-                let Some(row) = row else {
-                    continue;
-                };
-                if row.len() != row_bytes {
-                    return Err(Rs16Error);
-                }
-                if selected < self.k {
-                    work.indices[selected] = u16::try_from(index).map_err(|_| Rs16Error)?;
-                    selected += 1;
-                }
-            }
-            if selected != self.k {
-                return Err(Rs16Error);
-            }
-            // The selection is every present data row, then the first `k - present_data`
-            // present parity rows. Regenerating a selected row reproduces it exactly
-            // (`G_S * G_S^-1 = I`), so selected rows are copied; every other row is decoded
-            // or re-encoded and then checked against any received copy below. Only missing
-            // data rows need the decoding matrix.
-            let present_data = rows[..self.k].iter().filter(|row| row.is_some()).count();
-            if present_data < self.k {
-                work.matrix.fill(0);
-                for (row, index) in work.indices.iter().map(|v| usize::from(*v)).enumerate() {
-                    if index < self.k {
-                        work.matrix[row * self.k + index] = 1;
-                    } else {
-                        work.matrix[row * self.k..(row + 1) * self.k].copy_from_slice(
-                            &work.parity[(index - self.k) * self.k..(index - self.k + 1) * self.k],
-                        );
-                    }
-                }
-                invert(self.k, work.matrix, work.inverse)?;
-            }
+            let mut selected_parity =
+                line::select_basis(rows, row_bytes, work.nodes, work.weights, work.coefficients)?;
             let stripe_range = self.stripe_range(stripe);
             let (data, parity) = codeword[stripe_range.clone()].split_at_mut(self.k * row_bytes);
-            for (row, (output, coefficients)) in data
-                .chunks_exact_mut(row_bytes)
-                .zip(work.inverse.chunks_exact(self.k))
-                .enumerate()
-            {
+            for (row, output) in data.chunks_exact_mut(row_bytes).enumerate() {
                 if let Some(present) = rows[row] {
                     output.copy_from_slice(present);
                 } else {
+                    interpolation_row(
+                        gf_pow(row),
+                        work.nodes.iter().copied(),
+                        work.weights,
+                        work.coefficients,
+                    )?;
                     kernel::combine(
-                        coefficients
+                        work.coefficients
                             .iter()
                             .copied()
                             .zip(rows.iter().flatten().copied()),
@@ -265,7 +235,6 @@ impl CompactShape {
                     );
                 }
             }
-            let mut selected_parity = self.k - present_data;
             for (row, (output, coefficients)) in parity
                 .chunks_exact_mut(row_bytes)
                 .zip(work.parity.chunks_exact(self.k))
@@ -305,23 +274,60 @@ impl CompactShape {
         Ok(())
     }
 }
-/// Coefficient scratch carved from the front of the caller's workspace.
+/// Weights for the selected nodes after replacing t erased data points with parity points.
+/// For a retained data point, remove the t old factors and insert the t new factors in
+/// its inverse denominator. Only the t selected parity points need a fresh k-factor
+/// product. Including the systematic seed, this costs O(k + k*t) field operations.
+fn selected_weights(
+    data: &[Option<&[u8]>],
+    nodes: &[u16],
+    missing: &[u16],
+    weights: &mut [u16],
+) -> Result<(), Rs16Error> {
+    systematic_weights(weights)?;
+    let present = data.len() - missing.len();
+    let parity_nodes = &nodes[present..];
+    for (slot, index) in (0..data.len()).filter(|&i| data[i].is_some()).enumerate() {
+        let x = nodes[slot];
+        let removed = missing
+            .iter()
+            .fold(1, |product, node| gf_mul(product, x ^ node));
+        let added = parity_nodes
+            .iter()
+            .fold(1, |product, node| gf_mul(product, x ^ node));
+        // slot <= index, so compaction never overwrites an unread systematic weight.
+        weights[slot] = gf_mul(
+            weights[index],
+            gf_mul(removed, gf_inv(added).ok_or(Rs16Error)?),
+        );
+    }
+    for (slot, &x) in nodes.iter().enumerate().skip(present) {
+        let denominator = nodes
+            .iter()
+            .filter(|&&node| node != x)
+            .fold(1, |product, node| gf_mul(product, x ^ node));
+        weights[slot] = gf_inv(denominator).ok_or(Rs16Error)?;
+    }
+    Ok(())
+}
+
+/// The three k-word slices hold field points, inverse denominators and one output row of coefficients.
 struct Work<'a> {
-    matrix: &'a mut [u16],
-    inverse: &'a mut [u16],
+    nodes: &'a mut [u16],
+    weights: &'a mut [u16],
+    coefficients: &'a mut [u16],
     parity: &'a mut [u16],
-    indices: &'a mut [u16],
 }
 impl<'a> Work<'a> {
     fn new(shape: CompactShape, workspace: &'a mut [u16]) -> Self {
-        let (matrix, rest) = workspace.split_at_mut(shape.k * shape.k);
-        let (inverse, rest) = rest.split_at_mut(shape.k * shape.k);
-        let (parity, rest) = rest.split_at_mut(shape.k * shape.m);
+        let (nodes, rest) = workspace.split_at_mut(shape.k);
+        let (weights, rest) = rest.split_at_mut(shape.k);
+        let (coefficients, rest) = rest.split_at_mut(shape.k);
         Self {
-            matrix,
-            inverse,
-            parity,
-            indices: &mut rest[..shape.k],
+            nodes,
+            weights,
+            coefficients,
+            parity: &mut rest[..shape.k * shape.m],
         }
     }
 }
@@ -413,7 +419,7 @@ mod tests {
     /// multiple maximum-size stripes. Row bytes already belong to the codeword.
     #[test]
     fn workspace_excludes_retired_row_staging() {
-        for (k, m, words) in [(1, 1, 4), (4, 2, 44), (16, 16, 784)] {
+        for (k, m, words) in [(1, 1, 4), (4, 2, 20), (16, 16, 304), (4096, 2, 20480)] {
             for row in [2, 64, ROW] {
                 for len in [1, k * row - 1, k * row, k * row + 1, 16 * MIB] {
                     let shape = CompactShape::new(len, k, m, row).unwrap();
@@ -426,6 +432,36 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn sparse_and_all_parity_selections_have_direct_lagrange_denominators() {
+        for k in 1..=7 {
+            for mask in 1..(1_usize << k) {
+                let available: Vec<_> = (0..k)
+                    .map(|i| (mask & (1 << i) == 0).then_some(&[][..]))
+                    .collect();
+                let known = (0..k).filter(|&i| available[i].is_some());
+                let erased: Vec<_> = (0..k)
+                    .filter(|&i| available[i].is_none())
+                    .map(gf_pow)
+                    .collect();
+                let nodes: Vec<_> = known
+                    .chain((0..erased.len()).map(|i| k + 2 * i + 1))
+                    .map(gf_pow)
+                    .collect();
+                let mut weights = vec![0x55a3; k];
+                selected_weights(&available, &nodes, &erased, &mut weights).unwrap();
+                for (&node, weight) in nodes.iter().zip(weights) {
+                    let denominator = nodes
+                        .iter()
+                        .copied()
+                        .filter(|&other| other != node)
+                        .fold(1, |product, other| reference::mul(product, node ^ other));
+                    assert_eq!(reference::mul(weight, denominator), 1, "k={k}, mask={mask}");
+                }
+            }
+        }
+    }
+
     /// Every backend writes exactly the reference codeword, whose digest is pinned, over
     /// dirty output and scratch buffers.
     #[test]

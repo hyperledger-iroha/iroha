@@ -186,7 +186,7 @@ async fn finalized_inclusion(
                 .da_pin_intents()
                 .and_then(|bundle| {
                     bundle
-                        .intents
+                        .intents()
                         .iter()
                         .find(|pin| pin.storage_ticket == receipt.storage_ticket)
                 })

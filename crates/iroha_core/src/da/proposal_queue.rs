@@ -55,7 +55,7 @@ pub(crate) fn validate_pairs(
     pins: Option<&DaPinIntentBundle>,
 ) -> Result<(), DaPinIntentValidationError> {
     let records = records.map_or(&[][..], DaCommitmentBundle::commitments);
-    let pins = pins.map_or(&[][..], |bundle| bundle.intents.as_slice());
+    let pins = pins.map_or(&[][..], DaPinIntentBundle::intents);
     if records.len() != pins.len()
         || !records
             .iter()

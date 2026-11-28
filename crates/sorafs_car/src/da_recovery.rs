@@ -3,7 +3,10 @@
 
 use crate::{PlanFromManifestError, build_plan_from_da_manifest};
 use iroha_data_model::da::manifest::{ChunkCommitment, ChunkRole, DaManifestV1};
-use iroha_primitives::erasure::rs16::compact::CompactShape;
+use iroha_primitives::erasure::rs16::{
+    compact::repair_line_into,
+    product::{ProductError, ProductShape},
+};
 use std::io;
 use thiserror::Error;
 
@@ -27,7 +30,7 @@ pub enum RecoveryError {
     /// Bounded working storage could not be reserved.
     #[error("could not reserve memory for DA reconstruction")]
     Allocation,
-    /// Neither direction of the product code could supply the remaining missing data.
+    /// The verified shards did not determine the remaining data within the recovery work bounds.
     #[error("insufficient verified RS16 shards to recover the original DA payload")]
     InsufficientShards,
     /// The committed shards did not form a consistent RS16 codeword.
@@ -41,8 +44,19 @@ pub enum RecoveryError {
     Payload,
 }
 
-// These bounds cover every synchronous V1 Torii blob. Physical storage comprises at most the
-// input inventory, one bounded RS16 line and its result, and the final 64 MiB payload.
+impl From<ProductError> for RecoveryError {
+    fn from(reason: ProductError) -> Self {
+        match reason {
+            ProductError::Shape => Self::Geometry,
+            ProductError::Limit | ProductError::Insufficient => Self::InsufficientShards,
+            ProductError::Allocation => Self::Allocation,
+            ProductError::Inconsistent => Self::Codeword,
+        }
+    }
+}
+
+// These bounds cover every synchronous V1 Torii blob. Line repair and the bounded product
+// solve run sequentially; the final payload is assembled after their workspaces are released.
 const MAX_PAYLOAD: u64 = 64 << 20;
 const MAX_PARITY: u64 = 128 << 20;
 const MAX_CHUNK: u32 = 2 << 20;
@@ -109,7 +123,8 @@ impl Cell<'_> {
 /// Load a canonical blob by manifest index. The caller authenticates the manifest and supplies
 /// length-bounded shard bodies. Missing, wrong-length and digest-invalid bodies are erasures.
 /// Data is requested first. When necessary, verified global and cross-stripe parity are used
-/// iteratively until the original payload can be checked against its BLAKE3 commitment.
+/// iteratively. A bounded joint solve may complete a stalled product code. The final payload
+/// must agree with its BLAKE3 commitment and PoR chunk root.
 ///
 /// # Errors
 /// Returns a typed error on invalid geometry, source I/O, allocation refusal, inconsistent
@@ -179,7 +194,11 @@ pub fn recover_payload(
         }
     }
     if missing_data(&cells) {
-        let zero = filled(size, 0_u8)?;
+        let zero = if data_count.is_multiple_of(k) {
+            Vec::new()
+        } else {
+            filled(size, 0_u8)?
+        };
         // A healthy stripe requires no gateway parity reads. An incomplete stripe
         // needs only enough verified rows to recover its k original source rows.
         for row in 0..stripes {
@@ -200,7 +219,7 @@ pub fn recover_payload(
             }
             if missing == 0 {
                 let indexes: Vec<_> = (start..start + width).collect();
-                repair_line(&mut cells, &indexes, k, &zero)?;
+                repair_line(&mut cells, &indexes, k, size, &zero)?;
             }
         }
         if missing_data(&cells) {
@@ -212,32 +231,70 @@ pub fn recover_payload(
             let mut progressed = false;
             for row in 0..height {
                 let indexes: Vec<_> = (row * width..(row + 1) * width).collect();
-                progressed |= repair_line(&mut cells, &indexes, k, &zero)?;
+                progressed |= repair_line(&mut cells, &indexes, k, size, &zero)?;
             }
             if extra != 0 && missing_data(&cells) {
                 for column in 0..width {
                     let indexes: Vec<_> = (column..cells.len()).step_by(width).collect();
-                    progressed |= repair_line(&mut cells, &indexes, stripes, &zero)?;
+                    progressed |= repair_line(&mut cells, &indexes, stripes, size, &zero)?;
                 }
             }
             if !progressed {
-                return Err(RecoveryError::InsufficientShards);
+                if extra == 0 {
+                    return Err(RecoveryError::InsufficientShards);
+                }
+                let shape = ProductShape {
+                    data_rows: stripes,
+                    data_columns: k,
+                    parity_rows: extra,
+                    parity_columns: m,
+                    shard_bytes: size,
+                };
+                let mut missing = 0;
+                let mut observations = 0;
+                for (position, cell) in cells.iter().enumerate() {
+                    if position / width < stripes && position % width < k {
+                        missing += usize::from(!cell.present());
+                    } else {
+                        observations += usize::from(cell.present());
+                    }
+                }
+                shape.check_recovery_budget(missing, observations)?;
+                // Implicit terminal padding is a known source, even without a manifest index.
+                let mut received = Vec::new();
+                received
+                    .try_reserve_exact(cells.len())
+                    .map_err(|_| RecoveryError::Allocation)?;
+                received.extend(cells.iter().map(|cell| {
+                    if cell.commitment.is_none() {
+                        Some(zero.as_slice())
+                    } else {
+                        cell.bytes.as_deref()
+                    }
+                }));
+                let restored =
+                    shape.recover(&received, |position, bytes| cells[position].matches(bytes))?;
+                for (position, bytes) in restored {
+                    cells[position].bytes = Some(bytes);
+                }
+                break;
             }
         }
     }
 
+    // No parity shard participates in final assembly or the PoR check.
+    cells.retain(|cell| {
+        cell.commitment
+            .is_some_and(|chunk| chunk.role == ChunkRole::Data)
+    });
     let mut payload = Vec::new();
     payload
         .try_reserve_exact(manifest.total_size as usize)
         .map_err(|_| RecoveryError::Allocation)?;
     for cell in cells {
-        if let Some(chunk) = cell
-            .commitment
-            .filter(|chunk| chunk.role == ChunkRole::Data)
-        {
-            let bytes = cell.bytes.ok_or(RecoveryError::InsufficientShards)?;
-            payload.extend_from_slice(&bytes[..chunk.length as usize]);
-        }
+        let chunk = cell.commitment.ok_or(RecoveryError::Geometry)?;
+        let bytes = cell.bytes.ok_or(RecoveryError::InsufficientShards)?;
+        payload.extend_from_slice(&bytes[..chunk.length as usize]);
     }
     let (chunk_root, _) = crate::payload_verifier::por_commitment(&plan, &mut payload.as_slice())?;
     if payload.len() as u64 != manifest.total_size || &chunk_root != manifest.chunk_root.as_ref() {
@@ -250,6 +307,7 @@ fn repair_line(
     cells: &mut [Cell<'_>],
     indexes: &[usize],
     k: usize,
+    size: usize,
     zero: &[u8],
 ) -> Result<bool, RecoveryError> {
     let present = indexes
@@ -259,39 +317,154 @@ fn repair_line(
     if present < k || present == indexes.len() {
         return Ok(false);
     }
-    let size = zero.len();
-    let shape = CompactShape::new(k * size, k, indexes.len() - k, size)
-        .map_err(|_| RecoveryError::Geometry)?;
-    let received: Vec<_> = indexes
-        .iter()
-        .map(|&index| {
-            let cell = &cells[index];
-            if cell.commitment.is_none() {
-                Some(zero)
-            } else {
-                cell.bytes.as_deref()
-            }
-        })
-        .collect();
-    let mut codeword = filled(shape.encoded_bytes(), 0)?;
-    shape
-        .reconstruct_into(
-            &received,
-            &mut filled(shape.payload_bytes(), 0)?,
-            &mut codeword,
-            &mut filled(shape.workspace_words(), 0)?,
-            |position, bytes| cells[indexes[position]].matches(bytes),
-        )
-        .map_err(|_| RecoveryError::Codeword)?;
-    for (&index, recovered) in indexes.iter().zip(codeword.chunks_exact(size)) {
-        if !cells[index].present() {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(size)
-                .map_err(|_| RecoveryError::Allocation)?;
-            bytes.extend_from_slice(recovered);
-            cells[index].bytes = Some(bytes);
+    let missing = indexes.len() - present;
+    let mut destinations = Vec::new();
+    destinations
+        .try_reserve_exact(missing)
+        .map_err(|_| RecoveryError::Allocation)?;
+    let mut received = filled(indexes.len(), None)?;
+    for (&index, row) in indexes.iter().zip(&mut received) {
+        let cell = &cells[index];
+        *row = if cell.commitment.is_none() {
+            Some(zero)
+        } else {
+            cell.bytes.as_deref()
+        };
+        if row.is_none() {
+            destinations.push(index);
         }
     }
+    let mut restored = filled(missing, Vec::new())?;
+    for bytes in &mut restored {
+        *bytes = filled(size, 0)?;
+    }
+    // Both row and column systematic dimensions are bounded by MAX_SHARDS.
+    let mut coefficients = [0; 3 * MAX_SHARDS];
+    repair_line_into(
+        k,
+        &received,
+        &mut restored,
+        &mut coefficients[..3 * k],
+        |position, bytes| cells[indexes[position]].matches(bytes),
+    )
+    .map_err(|_| RecoveryError::Codeword)?;
+    // All checks completed before any repaired buffer becomes an available input.
+    for (index, bytes) in destinations.into_iter().zip(restored) {
+        cells[index].bytes = Some(bytes);
+    }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use iroha_data_model::da::types::ChunkDigest;
+    use iroha_primitives::erasure::rs16::compact::CompactShape;
+
+    use super::*;
+
+    #[test]
+    fn nonzero_padding_in_a_consistent_codeword_cannot_enter_a_partial_stripe() {
+        // The other source is an implicit zero. Both parity commitments describe
+        // this same codeword, and the two committed payload bytes are correct.
+        let original = [7, 9, 1, 0, 0, 0, 0, 0];
+        let shape = CompactShape::new(original.len(), 2, 2, 4).unwrap();
+        let mut codeword = vec![0; shape.encoded_bytes()];
+        shape
+            .encode_into(
+                &original,
+                &mut codeword,
+                &mut vec![0; shape.workspace_words()],
+            )
+            .unwrap();
+        let commitments: Vec<_> = codeword
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, row)| {
+                let len = if i == 0 { 2 } else { 4 };
+                ChunkCommitment::new(
+                    i as u32,
+                    0,
+                    len as u32,
+                    ChunkDigest::new(*blake3::hash(&row[..len]).as_bytes()),
+                    i >= 2,
+                )
+            })
+            .collect();
+        let mut cells: Vec<_> = commitments
+            .iter()
+            .enumerate()
+            .map(|(i, commitment)| Cell {
+                commitment: (i != 1).then_some(commitment),
+                bytes: (i == 2).then(|| codeword[8..12].to_vec()),
+            })
+            .collect();
+        let result = repair_line(&mut cells, &[0, 1, 2, 3], 2, 4, &[0; 4]);
+        assert!(matches!(result, Err(RecoveryError::Codeword)));
+        assert!(cells[0].bytes.is_none() && cells[1].bytes.is_none() && cells[3].bytes.is_none());
+    }
+
+    #[test]
+    fn peeled_line_borrows_received_bodies_and_commits_all_missing_bodies_together() {
+        const SIZE: usize = 6;
+        const INDEXES: [usize; 5] = [0, 2, 4, 6, 8];
+        // Only four bytes of the second source are committed.
+        let data = [1, 3, 5, 7, 11, 13, 17, 19, 23, 29, 0, 0];
+        let shape = CompactShape::new(data.len(), 2, 3, SIZE).unwrap();
+        let mut codeword = vec![0; shape.encoded_bytes()];
+        shape
+            .encode_into(&data, &mut codeword, &mut vec![0; shape.workspace_words()])
+            .unwrap();
+
+        // Rows 0 and 3 form the basis. Row 4 is a surplus observation. A wrong
+        // commitment for absent row 2 or a self-consistently changed surplus
+        // body must leave *both* missing rows unpublished.
+        for changed in [None, Some(2), Some(4)] {
+            let mut claimed = codeword.clone();
+            if let Some(row) = changed {
+                claimed[row * SIZE] ^= 1;
+            }
+            let commitments: Vec<_> = claimed
+                .chunks_exact(SIZE)
+                .enumerate()
+                .map(|(row, bytes)| {
+                    let len = if row == 1 { 4 } else { SIZE };
+                    ChunkCommitment::new(
+                        row as u32,
+                        (row * SIZE) as u64,
+                        len as u32,
+                        ChunkDigest::new(*blake3::hash(&bytes[..len]).as_bytes()),
+                        row >= 2,
+                    )
+                })
+                .collect();
+            let mut cells: Vec<_> = (0..9)
+                .map(|_| Cell {
+                    commitment: None,
+                    bytes: None,
+                })
+                .collect();
+            for (row, &index) in INDEXES.iter().enumerate() {
+                cells[index] = Cell {
+                    commitment: Some(&commitments[row]),
+                    bytes: matches!(row, 0 | 3 | 4)
+                        .then(|| claimed[row * SIZE..(row + 1) * SIZE].to_vec()),
+                };
+            }
+            let owners = [0, 6, 8].map(|i| cells[i].bytes.as_ref().unwrap().as_ptr());
+            let result = repair_line(&mut cells, &INDEXES, 2, SIZE, &[]);
+            assert_eq!(
+                owners,
+                [0, 6, 8].map(|i| cells[i].bytes.as_ref().unwrap().as_ptr())
+            );
+            if changed.is_some() {
+                assert!(matches!(result, Err(RecoveryError::Codeword)));
+                assert!(cells[2].bytes.is_none() && cells[4].bytes.is_none());
+            } else {
+                assert!(result.unwrap());
+                for (&index, expected) in INDEXES.iter().zip(codeword.chunks_exact(SIZE)) {
+                    assert_eq!(cells[index].bytes.as_deref(), Some(expected));
+                }
+            }
+        }
+    }
 }

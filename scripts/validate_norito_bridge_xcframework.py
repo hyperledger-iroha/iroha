@@ -998,6 +998,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-link-target", required=True)
     parser.add_argument("--swift-loader", type=Path)
     parser.add_argument("--verify-repository-provenance", action="store_true")
+    parser.add_argument("--inspect-native-exports", action="store_true",
+                        help="check the actual native symbol table for every declared architecture")
     parser.add_argument("--allow-dirty-source", action="store_true")
     parser.add_argument("--local-integration", action="store_true")
     return parser
@@ -1018,6 +1020,11 @@ def main() -> int:
             allow_dirty_source=arguments.allow_dirty_source,
             local_integration=arguments.local_integration,
         )
+        if arguments.inspect_native_exports:
+            inspector = _load_repository_module(
+                Path(__file__).resolve().parents[1], "archive_norito_xcframework.py", "native_archive_inspector"
+            )
+            inspector._validate_native_binaries(arguments.xcframework, sys.modules[__name__])
     except (OSError, UnicodeError, ValidationError) as error:
         print(f"[-] {error}", file=sys.stderr)
         return 1

@@ -225,10 +225,19 @@ fn portable_prefix_authenticates_exact_parent_da_bundles_and_refuses_substitutio
             1 => changed.parent_da_pin_intents = None,
             2 => changed.parent_da_commitments = Some(DaCommitmentBundle::default()),
             3 => {
-                changed.parent_da_pin_intents.as_mut().unwrap().intents[0].alias =
-                    Some("foreign".into())
+                let mut intents = pins.intents().to_vec();
+                intents[0].alias = Some("foreign".into());
+                changed.parent_da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
+                    pins.version(),
+                    intents,
+                ));
             }
-            4 => changed.parent_da_pin_intents.as_mut().unwrap().version += 1,
+            4 => {
+                changed.parent_da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
+                    pins.version() + 1,
+                    pins.intents().to_vec(),
+                ));
+            }
             5 => {
                 let mut records = commitments.commitments().to_vec();
                 records[0].client_blob_id = BlobDigest::new([0xAB; 32]);

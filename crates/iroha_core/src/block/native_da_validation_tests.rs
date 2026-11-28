@@ -269,8 +269,8 @@ fn native_validation_rejects_unsupported_da_pin_intent_version() {
         StorageTicketId::new([0xAA; 32]),
         ManifestDigest::new([0xBB; 32]),
     );
-    let mut bundle = DaPinIntentBundle::new(vec![intent]);
-    bundle.version = DaPinIntentBundle::VERSION_V1 + 1;
+    let bundle =
+        DaPinIntentBundle::from_untrusted_parts(DaPinIntentBundle::VERSION_V1 + 1, vec![intent]);
     let mut signed = fixture.proposal(vec![fixture.transaction(2_001, None)], fixture.cadence());
     signed.set_da_pin_intents(Some(bundle));
     let result = fixture.validate(signed).unpack(|_| {});
@@ -711,8 +711,8 @@ fn native_da_proposal_queue_authors_verified_pairs_with_ordinary_work_and_retrie
         std::slice::from_ref(&record)
     );
     assert_eq!(
-        proposal.da_pin_intents().unwrap().intents,
-        vec![intent.clone()]
+        proposal.da_pin_intents().unwrap().intents(),
+        std::slice::from_ref(&intent)
     );
 
     // Recompute a consistent block header over the substituted record. The producer's scope

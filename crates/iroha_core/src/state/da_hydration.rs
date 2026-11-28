@@ -425,7 +425,7 @@ impl State {
                 &mut hydrated.pin_intents,
                 &hydrated.shard_cursors,
                 height_u64.get(),
-                bundle.intents.clone(),
+                bundle.intents().to_vec(),
             );
         }
         Ok(commitments.is_some())

@@ -233,6 +233,17 @@ APPLE_RUSTC="$("$APPLE_RUSTUP" which --toolchain 1.99.1 rustc)"
 APPLE_RUSTDOC="$("$APPLE_RUSTUP" which --toolchain 1.99.1 rustdoc)"
 mkdir -p "$APPLE_CARGO_TARGET" "$APPLE_BUILD_DIR" "$APPLE_OUT_DIR"
 expect_failure_containing \
+  "absent Apple wallet runtime selection" \
+  "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be" \
+  env -u MOBILE_SDK_WALLET_RUNTIME_AUTHORITY -u MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX \
+    MOBILE_SDK_PYTHON_BINARY="$PYTHON312" \
+    /bin/bash "$APPLE_BUILDER" --python-contract-test-invalid-option
+# The builder refuses an absent wallet runtime selection before every later check.
+# Each invocation below exercises a later refusal, so supply a well-formed fixture
+# selection, as the source-seal and fallback tests do.
+export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=bpng-taira-v7
+export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX=3333333333333333333333333333333333333333333333333333333333333333
+expect_failure_containing \
   "retired Apple boolean lock bypass" \
   "NORITO_BRIDGE_BUILD_LOCK_HELD is not part of the first-release build contract" \
   env \

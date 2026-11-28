@@ -879,11 +879,7 @@ def test_swift_native_bridge_contract_requires_universal_macos_slice() -> None:
 
     checker = read("scripts/check_mobile_sdk_artifacts.sh")
     assert "MOBILE_SDK_RUSTUP_BINARY" in checker
-    assert (
-        "for slice in ios-arm64 ios-arm64_x86_64-simulator "
-        "macos-arm64_x86_64; do"
-        in checker
-    )
+    assert "validation+=(--inspect-native-exports)" in checker
     # The shell owns authenticated dispatch; the shared validator owns the
     # closed slice inventory and checks the actual Info.plist metadata.
     assert '"$ROOT_DIR/scripts/validate_norito_bridge_xcframework.py"' in checker

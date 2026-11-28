@@ -125,7 +125,7 @@ fn prepare_with_lookup(
     quotas: &NexusQuotaPolicyV1,
     mut read: impl FnMut(&StatePath) -> Option<Vec<u8>>,
 ) -> Result<DaIngestQuotaWrites, DaPinIntentValidationError> {
-    let Some(first_intent) = bundle.intents.first() else {
+    let Some(first_intent) = bundle.intents().first() else {
         return Ok(BTreeMap::new());
     };
     let first_authorization = &first_intent.authorization;
@@ -136,7 +136,7 @@ fn prepare_with_lookup(
         }
     })? / window_blocks.get();
     let mut usages = BTreeMap::<AccountId, (StatePath, DaIngestQuotaUsageV1)>::new();
-    for intent in &bundle.intents {
+    for intent in bundle.intents() {
         let authorization = &intent.authorization;
         let owner = &authorization.owner;
         if !usages.contains_key(owner) {
@@ -295,8 +295,9 @@ mod tests {
         let writes = prepare_with_lookup(&bundle, 1, default_window(), &quotas, |_| None)
             .expect("exact count and byte ceilings are admitted");
         assert_eq!(writes.len(), 1);
-        let mut exceeded = bundle.clone();
-        exceeded.intents.push(authorized_intent(7, 3, 1));
+        let mut intents = bundle.into_untrusted_intents();
+        intents.push(authorized_intent(7, 3, 1));
+        let exceeded = DaPinIntentBundle::new(intents);
         let error = prepare_with_lookup(&exceeded, 1, default_window(), &quotas, |_| None)
             .expect_err("the whole block must share one transactional accumulator");
         assert!(matches!(

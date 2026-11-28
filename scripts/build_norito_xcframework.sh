@@ -1390,6 +1390,15 @@ int main(void) {
 }
 CONSUMER_EOF
   echo "[+] Linking complete native archive into a C consumer: $target_triple" >&2
+  local -a consumer_frameworks=(
+    -framework Foundation -framework Security -framework Metal -framework CoreGraphics
+    -framework Accelerate
+  )
+  # iOS slices compile the LocalAuthentication-backed debit-key adapter
+  # (connect_norito_bridge/build.rs), which IrohaSwift links for iOS consumers.
+  if [[ "$target_triple" == *-apple-ios* ]]; then
+    consumer_frameworks+=(-framework LocalAuthentication)
+  fi
   env -i \
     MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG="${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" \
     HOME="$USER_HOME_DIR" \
@@ -1402,8 +1411,7 @@ CONSUMER_EOF
     -I "$ROOT_DIR/crates/connect_norito_bridge/include" \
     -I "$ROOT_DIR/crates/soranet_pq/include" "$consumer_dir/main.c" \
     -Wl,-all_load "$library" \
-    -framework Foundation -framework Security -framework Metal -framework CoreGraphics \
-    -framework Accelerate \
+    "${consumer_frameworks[@]}" \
     -lc++ -liconv -o "$consumer_dir/consumer" || return $?
   host_arch="$(/usr/bin/uname -m)"
   if [[ ( "$target_triple" == "$MACOS_ARM_TRIPLE" && "$host_arch" == "arm64" ) \

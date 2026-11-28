@@ -349,3 +349,23 @@ fn ordinary_signature_keeps_actual_allocation_refusal_before_late_framing_reject
         Err(Error::LengthMismatch)
     ));
 }
+
+#[test]
+fn cached_signature_replays_the_same_budget_and_compares_every_byte() {
+    let _layout = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
+    let signature = Signature::from_bytes(&[3, 4, 5]);
+    let wire = encode(&signature);
+    let borrowed = Signature::borrow_canonical_payload(&wire).unwrap();
+    assert!(borrowed.matches_payload(signature.payload()).unwrap());
+    assert!(!borrowed.matches_payload(&[3, 4, 1]).unwrap());
+    assert!(matches!(
+        borrowed.matches_payload(&[3]),
+        Err(BorrowedSignaturePayloadError::Decode(
+            PreparedCryptoDecodeError::Geometry { .. }
+        ))
+    ));
+    let narrow = DecodeLimits::new(2, usize::MAX, usize::MAX, usize::MAX, 64);
+    norito::core::with_decode_limits_scope(narrow, || {
+        assert!(borrowed.matches_payload(signature.payload()).is_err());
+    });
+}

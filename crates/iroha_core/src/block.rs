@@ -5669,7 +5669,7 @@ pub(crate) mod valid {
                 state.nexus().da.ingest_quota_window_blocks,
                 quotas,
             )?;
-            for intent in &bundle.intents {
+            for intent in bundle.intents() {
                 if world
                     .da_pin_intents_by_lane_epoch()
                     .get(&(intent.lane_id, intent.epoch, intent.sequence))

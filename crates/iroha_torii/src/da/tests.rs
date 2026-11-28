@@ -2353,7 +2353,7 @@ fn validate_request_rejects_excess_source_chunks_and_row_work() {
     request.total_size =
         u64::try_from(MAX_ROW_PARITY_SOURCE_STRIPES + 1).unwrap() * u64::from(request.chunk_size);
     let err = validate_request_shape(&request)
-        .expect_err("cubic row-parity source count must be bounded");
+        .expect_err("cross-stripe parity source count must be bounded");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
     assert!(err.1.contains("source-stripe computation limit"));
 }

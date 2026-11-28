@@ -665,27 +665,15 @@ mod tests {
         assert!(!new_out.exists());
     }
 
-    #[test]
-    fn combines_global_and_cross_stripe_parity_using_canonical_manifest_indexes() {
-        use sorafs_car::da_recovery::{RecoveryError, recover_payload};
-
-        let root = fixture_root_path();
-        let mut manifest = load_manifest(&root.join("manifest.norito.hex")).unwrap();
-        let expected = fs::read(root.join("payload.bin")).unwrap();
+    fn append_cross_parity(
+        manifest: &mut DaManifestV1,
+        files: &mut Vec<Option<Vec<u8>>>,
+        extra: usize,
+    ) {
         let width = manifest.shards_per_stripe as usize;
         let stripes = manifest.total_stripes as usize;
         let size = manifest.chunk_size as usize;
-        let mut files: Vec<_> = manifest
-            .chunks
-            .iter()
-            .map(|chunk| {
-                let name =
-                    render_chunk_template(DEFAULT_CHUNK_TEMPLATE, chunk.index as usize).unwrap();
-                Some(fs::read(root.join("chunks").join(name)).unwrap())
-            })
-            .collect();
         assert_eq!(files.len(), width * stripes);
-        let extra = 2_usize;
         let base = manifest.total_size
             + stripes as u64 * u64::from(manifest.erasure_profile.parity_shards) * size as u64;
         for column in 0..width {
@@ -716,6 +704,153 @@ mod tests {
         }
         manifest.erasure_profile.row_parity_stripes = extra as u16;
         manifest.total_stripes += extra as u32;
+    }
+
+    #[test]
+    fn stalled_product_recovers_only_full_rank_authenticated_data() {
+        use sorafs_car::da_recovery::{RecoveryError, recover_payload};
+
+        let size = 1024;
+        let payload: Vec<u8> = (1_u16..=4)
+            .flat_map(|word| word.to_le_bytes().repeat(size / 2))
+            .collect();
+        let profile = ChunkProfile {
+            min_size: size,
+            target_size: size,
+            max_size: size,
+            break_mask: 1,
+        };
+        let plan = CarBuildPlan::single_file_with_profile(&payload, profile).unwrap();
+        let mut store = ChunkStore::with_profile(profile);
+        store.ingest_plan(&payload, &plan).unwrap();
+        let (mut manifest, sources, parity) =
+            build_fixture_manifest(&payload, &store, size as u32, 2, 2);
+        let mut files = vec![None; manifest.chunks.len()];
+        for (position, bytes) in sources.into_iter().zip(payload.chunks_exact(size)) {
+            files[position as usize] = Some(bytes.to_vec());
+        }
+        for (position, bytes) in parity {
+            files[position as usize] = Some(bytes);
+        }
+        append_cross_parity(&mut manifest, &mut files, 2);
+        assert_eq!(&files[14].as_ref().unwrap()[..2], &0x002a_u16.to_le_bytes());
+        assert_eq!(&files[13].as_ref().unwrap()[..2], &0x002e_u16.to_le_bytes());
+        let recover = |manifest: &DaManifestV1, bodies: &[Option<Vec<u8>>], keep: &[u32]| {
+            recover_payload(manifest, |chunk| {
+                Ok(if keep.contains(&chunk.index) {
+                    bodies[chunk.index as usize].clone()
+                } else {
+                    None
+                })
+            })
+        };
+        // Both masks contain one shard per line. Only the first has full field rank.
+        let full = [0, 5, 13, 14];
+        assert_eq!(recover(&manifest, &files, &full).unwrap(), payload);
+        assert!(matches!(
+            recover(&manifest, &files, &[0, 5, 12, 15]),
+            Err(RecoveryError::InsufficientShards)
+        ));
+        let mut inconsistent = manifest.clone();
+        inconsistent.chunks[8].commitment = ChunkDigest::new([0; 32]); // Unreceived cross parity.
+        assert!(matches!(
+            recover(&inconsistent, &files, &full),
+            Err(RecoveryError::Codeword)
+        ));
+        // A corrupted observation is erased before solving. Even if the supplied
+        // cross shard matches a replaced commitment, the reconstructed rows must all agree.
+        let mut altered = files.clone();
+        let cross = altered[13].as_mut().unwrap();
+        cross[0] ^= 1;
+        let digest = ChunkDigest::new(*blake3::hash(cross).as_bytes());
+        assert!(matches!(
+            recover(&manifest, &altered, &full),
+            Err(RecoveryError::InsufficientShards)
+        ));
+        let mut inconsistent_observation = manifest.clone();
+        inconsistent_observation.chunks[13].commitment = digest;
+        assert!(matches!(
+            recover(&inconsistent_observation, &altered, &full),
+            Err(RecoveryError::Codeword)
+        ));
+        let mut wrong_root = manifest;
+        wrong_root.chunk_root = BlobDigest::new([0; 32]);
+        assert!(matches!(
+            recover(&wrong_root, &files, &full),
+            Err(RecoveryError::Payload)
+        ));
+    }
+
+    #[test]
+    fn legal_partial_stripe_over_residual_source_cap_preserves_insufficient_disposition() {
+        use sorafs_car::da_recovery::{RecoveryError, recover_payload};
+
+        // 1,009 physical data shards, but 17*63 = 1,071 padded source coordinates.
+        let size = 1024;
+        let payload = vec![0; 1009 * size];
+        let profile = ChunkProfile {
+            min_size: size,
+            target_size: size,
+            max_size: size,
+            break_mask: 1,
+        };
+        let plan = CarBuildPlan::single_file_with_profile(&payload, profile).unwrap();
+        let mut store = ChunkStore::with_profile(profile);
+        store.ingest_plan(&payload, &plan).unwrap();
+        let (mut manifest, _, _) = build_fixture_manifest(&payload, &store, size as u32, 63, 2);
+        assert_eq!(manifest.total_stripes, 17);
+        let width = manifest.shards_per_stripe as usize;
+        let base = manifest.total_size + u64::from(manifest.total_stripes) * 2 * size as u64;
+        let zero = vec![0; size];
+        // Both horizontal and vertical encoders map all-zero data to all-zero parity.
+        for column in 0..width {
+            for row in 0..2 {
+                manifest.chunks.push(ChunkCommitment::new_with_role(
+                    manifest.chunks.len() as u32,
+                    base + ((row * width + column) * size) as u64,
+                    size as u32,
+                    ChunkDigest::new(*blake3::hash(&zero).as_bytes()),
+                    ChunkRole::StripeParity,
+                    column as u32,
+                ));
+            }
+        }
+        manifest.erasure_profile.row_parity_stripes = 2;
+        manifest.total_stripes += 2;
+        assert_eq!(
+            recover_payload(&manifest, |chunk| {
+                assert_eq!(chunk.role, ChunkRole::Data);
+                Ok(Some(zero.clone()))
+            })
+            .unwrap(),
+            payload
+        );
+        assert!(matches!(
+            recover_payload(&manifest, |_| Ok(None)),
+            Err(RecoveryError::InsufficientShards)
+        ));
+    }
+
+    #[test]
+    fn combines_global_and_cross_stripe_parity_using_canonical_manifest_indexes() {
+        use sorafs_car::da_recovery::{RecoveryError, recover_payload};
+
+        let root = fixture_root_path();
+        let mut manifest = load_manifest(&root.join("manifest.norito.hex")).unwrap();
+        let expected = fs::read(root.join("payload.bin")).unwrap();
+        let width = manifest.shards_per_stripe as usize;
+        let stripes = manifest.total_stripes as usize;
+        let extra = 2_usize;
+        let mut files: Vec<_> = manifest
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let name =
+                    render_chunk_template(DEFAULT_CHUNK_TEMPLATE, chunk.index as usize).unwrap();
+                Some(fs::read(root.join("chunks").join(name)).unwrap())
+            })
+            .collect();
+        append_cross_parity(&mut manifest, &mut files, extra);
         // Healthy data does not require reading parity from any provider.
         let healthy = recover_payload(&manifest, |chunk| {
             assert_eq!(chunk.role, ChunkRole::Data);

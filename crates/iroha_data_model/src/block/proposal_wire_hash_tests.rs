@@ -327,8 +327,13 @@ fn checked_resultless_comparison_binds_signatures_and_all_seven_payload_fields()
             ));
         }),
         ("DA pin intents", |block| {
-            block.payload.da_pin_intents.as_mut().unwrap().intents[0].alias =
-                Some("changed".into());
+            let original = block.payload.da_pin_intents.as_ref().unwrap();
+            let mut intents = original.intents().to_vec();
+            intents[0].alias = Some("changed".into());
+            block.payload.da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
+                original.version(),
+                intents,
+            ));
         }),
         ("NPoS effects", |block| {
             block
@@ -530,7 +535,8 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     use crate::da::ingest::{DaPinScopeAuthorizationV1, DaPinScopeV1};
 
     let original = complete_comparison_proposal();
-    let pin = &original.payload.da_pin_intents.as_ref().unwrap().intents[0];
+    let bundle = original.payload.da_pin_intents.as_ref().unwrap();
+    let pin = &bundle.intents()[0];
     let key = KeyPair::try_from_seed(vec![0xDE; 32], Algorithm::Ed25519).unwrap();
     // The fixture's pin scope signs the digest of a default (zero) paired commitment.
     let commitment = crate::da::types::BlobDigest::default();
@@ -613,7 +619,12 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
             "outer pin identity is unchanged for {name}",
         );
         let mut changed = original.clone();
-        changed.payload.da_pin_intents.as_mut().unwrap().intents[0] = changed_pin;
+        let mut intents = bundle.intents().to_vec();
+        intents[0] = changed_pin;
+        changed.payload.da_pin_intents = Some(DaPinIntentBundle::from_untrusted_parts(
+            bundle.version(),
+            intents,
+        ));
         assert_eq!(
             original.checked_raw_resultless_payload_len().unwrap(),
             changed.checked_raw_resultless_payload_len().unwrap(),

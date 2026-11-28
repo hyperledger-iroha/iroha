@@ -1,6 +1,7 @@
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import org.gradle.language.jvm.tasks.ProcessResources
 
 /*
  * A reviewed mobile Release supplies one canonical external Android artifact
@@ -120,5 +121,10 @@ if (mobileSdkAndroidArtifactDirectory != null) {
         layout.buildDirectory.set(
             externalProjectRoot.resolve(relativeProjectPath).toFile()
         )
+        // Resource copies must stay writable even when the reviewed inputs are sealed.
+        tasks.withType(ProcessResources::class.java).configureEach {
+            dirPermissions { unix("755") }
+            filePermissions { unix("644") }
+        }
     }
 }

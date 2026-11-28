@@ -562,6 +562,14 @@ for (const relativeManifest of [
 NODE
 }
 
+copy_replay_baseline() {
+  local output_dir="$1"
+  cp -R "${REPLAY_BASELINE}/." "${output_dir}/"
+  # cp preserves read-only modes from the sealed mirror. The generator and
+  # version sync need writable files and directories in this private copy.
+  find "${output_dir}" \( -type d -o -type f \) -exec chmod u+rwX {} +
+}
+
 build_unsigned_replay_bundle() {
   local source_root="$1"
   local target_root="$2"
@@ -587,7 +595,7 @@ build_unsigned_replay_bundle() {
   python3 -I -S "${source_root}/scripts/seal_workspace_source.py" \
     --verify --root "${source_root}" --no-writable-paths
   verify_replay_source_identity "${source_root}"
-  cp -R "${REPLAY_BASELINE}/." "${output_dir}/"
+  copy_replay_baseline "${output_dir}"
   cp "${generated_dir}/torii.json" "${output_dir}/torii.json"
   cp "${generated_dir}/manifest.json" "${output_dir}/manifest.json"
   sync_unsigned_replay_bundle \
