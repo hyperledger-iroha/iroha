@@ -929,28 +929,25 @@ def _package_source_closure(
 
 
 def _is_build_package_path(relative: Path, package_directories: Iterable[Path]) -> bool:
-    package = max(
-        (
-            candidate
-            for candidate in package_directories
-            if relative != candidate and candidate in relative.parents
-        ),
-        key=lambda candidate: len(candidate.parts),
-        default=None,
+    # The first owning ancestor is the deepest package, including local
+    # dependencies nested inside another package's developer-only trees.
+    owners = (
+        package_directories
+        if isinstance(package_directories, (set, frozenset))
+        else frozenset(package_directories)
     )
-    if package is None:
-        return False
-    package_relative = relative.relative_to(package)
-    return not (
-        package_relative.parts
-        and package_relative.parts[0] in NON_BUILD_PACKAGE_TREES
-    )
+    child = relative
+    for parent in relative.parents:
+        if parent in owners:
+            return child.name not in NON_BUILD_PACKAGE_TREES
+        child = parent
+    return False
 
 
 def _build_package_paths(
     paths: Iterable[Path], package_directories: Iterable[Path]
 ) -> frozenset[Path]:
-    packages = tuple(package_directories)
+    packages = frozenset(package_directories)
     return frozenset(path for path in paths if _is_build_package_path(path, packages))
 
 

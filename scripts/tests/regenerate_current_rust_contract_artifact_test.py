@@ -1130,6 +1130,15 @@ def test_build_package_paths_use_the_deepest_nested_owner(
     )
 
 
+def test_nested_package_owns_sources_inside_an_outer_test_directory() -> None:
+    outer = Path("crates/top")
+    inner = outer / "tests/producer"
+    paths = {inner / "src/lib.rs", inner / "docs/guide.md", outer / "tests/helper.rs"}
+    assert MODULE._build_package_paths(paths, iter([outer, inner])) == {inner / "src/lib.rs"}
+    assert MODULE._is_build_package_path(inner / "src/lib.rs", iter([outer, inner]))
+    assert not MODULE._is_build_package_path(inner / "docs/guide.md", iter([inner, outer]))
+
+
 def test_check_rejects_duplicates_before_reporting_staleness(tmp_path: Path) -> None:
     fixture = tmp_path / "fixture.json"
     fixture.write_text('{"old":true,"old":false}\n', encoding="utf-8")
