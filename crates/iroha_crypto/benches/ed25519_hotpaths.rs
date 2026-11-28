@@ -1,9 +1,11 @@
 //! Benchmarks for Ed25519 parse and verification hot paths.
 use criterion::{BatchSize, Criterion};
 use iroha_crypto::{
-    Algorithm, Ed25519BatchScratch, KeyPair, PrivateKey, Signature, ed25519_parse_public_key,
-    ed25519_public_key_is_valid, ed25519_verify_batch_preparsed_deterministic_with_scratch,
-    verify_ed25519_signature_borrowed,
+    Algorithm, Ed25519BatchScratch, Ed25519ParsedPublicKey, KeyPair, PrivateKey, PublicKey,
+    Signature, ed25519_parse_public_key, ed25519_parse_signature, ed25519_public_key_is_valid,
+    ed25519_verify_batch_preparsed_deterministic,
+    ed25519_verify_batch_preparsed_deterministic_with_scratch, verify_ed25519_signature_borrowed,
+    verify_signature_for_admission,
 };
 use std::hint::black_box;
 fn seeded_keypair(seed: u16) -> KeyPair {
@@ -147,10 +149,184 @@ fn bench_batch_verify(c: &mut Criterion) {
         });
     }
 }
+/// Keep the hit tuple fixed and sign each miss outside the timed section.
+fn bench_batch_cache_misses(c: &mut Criterion) {
+    let pair = seeded_keypair(87);
+    let key = ed25519_parse_public_key(checked_ed25519_public_key_payload(&pair)).unwrap();
+    let keys = [key; 256];
+    let cached_message = [0xa5_u8; 32];
+    let cached_proof = checked_signature(pair.private_key(), &cached_message);
+    let mut counter = 0_u64;
+    cached_proof
+        .verify(pair.public_key(), &cached_message)
+        .unwrap();
+    let messages = [cached_message.as_slice(); 256];
+    let signatures = [cached_proof.payload(); 256];
+    c.bench_function("ed25519/batch_256/fresh_scratch_all_cached", |b| {
+        b.iter(|| {
+            ed25519_verify_batch_preparsed_deterministic(
+                black_box(&messages),
+                black_box(&signatures),
+                black_box(&keys),
+            )
+            .unwrap()
+        })
+    });
+    c.bench_function("ed25519/batch_256/fresh_scratch_one_miss", |b| {
+        b.iter_batched(
+            || {
+                cached_proof
+                    .verify(pair.public_key(), &cached_message)
+                    .unwrap();
+                counter += 1;
+                let mut fresh = [0_u8; 32];
+                fresh[..8].copy_from_slice(&counter.to_le_bytes());
+                let proof = checked_signature(pair.private_key(), &fresh);
+                (fresh, proof)
+            },
+            |(fresh, proof)| {
+                let mut messages = messages;
+                let mut signatures = signatures;
+                messages[128] = &fresh;
+                signatures[128] = proof.payload();
+                ed25519_verify_batch_preparsed_deterministic(
+                    black_box(&messages),
+                    black_box(&signatures),
+                    black_box(&keys),
+                )
+                .unwrap()
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+/// Distinct signed 32-byte transaction-hash messages.
+///
+/// The pool is much larger than the bounded thread-local success caches, so cycling
+/// through it measures the uncached verification work every new transaction pays.
+struct UncachedPool {
+    public_keys: Vec<PublicKey>,
+    parsed_public_keys: Vec<Ed25519ParsedPublicKey>,
+    messages: Vec<[u8; 32]>,
+    signatures: Vec<Signature>,
+}
+const UNCACHED_POOL_SIZE: usize = 1 << 16;
+const UNCACHED_POOL_KEYS: usize = 64;
+fn uncached_pool() -> UncachedPool {
+    let keypairs = (0..UNCACHED_POOL_KEYS)
+        .map(|idx| seeded_keypair(u16::try_from(idx + 1).expect("seed fits u16")))
+        .collect::<Vec<_>>();
+    let mut pool = UncachedPool {
+        public_keys: Vec::with_capacity(UNCACHED_POOL_SIZE),
+        parsed_public_keys: Vec::with_capacity(UNCACHED_POOL_SIZE),
+        messages: Vec::with_capacity(UNCACHED_POOL_SIZE),
+        signatures: Vec::with_capacity(UNCACHED_POOL_SIZE),
+    };
+    for idx in 0..UNCACHED_POOL_SIZE {
+        let keypair = &keypairs[idx % UNCACHED_POOL_KEYS];
+        let mut message = [0_u8; 32];
+        message[..8].copy_from_slice(&u64::try_from(idx).expect("index fits u64").to_le_bytes());
+        message[8..16].copy_from_slice(b"txperf-f");
+        pool.signatures
+            .push(checked_signature(keypair.private_key(), &message));
+        pool.public_keys.push(keypair.public_key().clone());
+        pool.parsed_public_keys.push(
+            ed25519_parse_public_key(checked_ed25519_public_key_payload(keypair))
+                .expect("parse pool public key"),
+        );
+        pool.messages.push(message);
+    }
+    pool
+}
+fn bench_uncached_verify(c: &mut Criterion) {
+    let pool = uncached_pool();
+    let len = pool.messages.len();
+    let mut cursor = 0usize;
+    c.bench_function("ed25519/uncached/admission_signature_relation", |b| {
+        b.iter(|| {
+            let idx = cursor % len;
+            cursor = cursor.wrapping_add(1);
+            verify_signature_for_admission(
+                black_box(&pool.signatures[idx]),
+                black_box(&pool.public_keys[idx]),
+                black_box(&pool.messages[idx]),
+            )
+            .unwrap();
+        })
+    });
+    c.bench_function("ed25519/uncached/signature_verify", |b| {
+        b.iter(|| {
+            let idx = cursor % len;
+            cursor = cursor.wrapping_add(1);
+            pool.signatures[idx]
+                .verify(
+                    black_box(&pool.public_keys[idx]),
+                    black_box(&pool.messages[idx]),
+                )
+                .unwrap();
+        })
+    });
+    c.bench_function("ed25519/uncached/preparsed_single", |b| {
+        b.iter(|| {
+            let idx = cursor % len;
+            cursor = cursor.wrapping_add(1);
+            ed25519_verify_batch_preparsed_deterministic(
+                black_box(&[pool.messages[idx].as_slice()]),
+                black_box(&[pool.signatures[idx].payload()]),
+                black_box(&[pool.parsed_public_keys[idx]]),
+            )
+            .unwrap();
+        })
+    });
+    let message_refs: Vec<_> = pool.messages.iter().map(<[u8; 32]>::as_slice).collect();
+    let signature_refs: Vec<_> = pool.signatures.iter().map(Signature::payload).collect();
+    for &count in &[16usize, 64, 256] {
+        let mut scratch = Ed25519BatchScratch::default();
+        let mut start = 0usize;
+        c.bench_function(&format!("ed25519/uncached/batch_preparsed/{count}"), |b| {
+            b.iter(|| {
+                if start + count > len {
+                    start = 0;
+                }
+                let range = start..start + count;
+                start += count;
+                ed25519_verify_batch_preparsed_deterministic_with_scratch(
+                    black_box(&message_refs[range.clone()]),
+                    black_box(&signature_refs[range.clone()]),
+                    black_box(&pool.parsed_public_keys[range]),
+                    &mut scratch,
+                )
+                .unwrap();
+            })
+        });
+    }
+    c.bench_function("ed25519/uncached/parse_signature", |b| {
+        b.iter(|| {
+            let idx = cursor % len;
+            cursor = cursor.wrapping_add(1);
+            black_box(ed25519_parse_signature(black_box(pool.signatures[idx].payload())).unwrap())
+        })
+    });
+    let key_bytes = pool
+        .parsed_public_keys
+        .iter()
+        .take(UNCACHED_POOL_KEYS)
+        .map(|key| *key.as_bytes())
+        .collect::<Vec<_>>();
+    c.bench_function("ed25519/uncached/public_key_is_valid", |b| {
+        b.iter(|| {
+            let idx = cursor % key_bytes.len();
+            cursor = cursor.wrapping_add(1);
+            assert!(ed25519_public_key_is_valid(black_box(&key_bytes[idx])));
+        })
+    });
+}
 fn main() {
     let mut c = Criterion::default().configure_from_args();
     bench_public_key_parse(&mut c);
     bench_single_verify(&mut c);
     bench_batch_verify(&mut c);
+    bench_batch_cache_misses(&mut c);
+    bench_uncached_verify(&mut c);
     c.final_summary();
 }
