@@ -497,6 +497,36 @@ mod helper_bytes {
     }
 }
 
+#[test]
+fn named_fields_track_presence_per_key_before_decoding_a_duplicate() {
+    #[derive(Debug, PartialEq, Eq, JsonDeserialize)]
+    struct Record {
+        #[norito(rename = "wire")]
+        first: Option<u32>,
+        second: Option<u32>,
+        #[norito(with = "helper_bytes")]
+        bytes: HelperBytes,
+    }
+
+    let input = r#"{"second":7,"bytes":[1,2,3,4],"wire":null}"#;
+    assert_eq!(
+        Record::json_deserialize(&mut json::Parser::new(input)).unwrap(),
+        Record {
+            first: None,
+            second: Some(7),
+            bytes: HelperBytes([1, 2, 3, 4]),
+        },
+    );
+    for (input, key) in [
+        (r#"{"wire":null,"\u0077ire":false}"#, "wire"),
+        (r#"{"bytes":[1,2,3,4],"bytes":false}"#, "bytes"),
+    ] {
+        let mut parser = json::Parser::new(input);
+        assert_duplicate_field(Record::json_deserialize(&mut parser).unwrap_err(), key);
+        assert_eq!(parser.input_from_pos(), "false}");
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, JsonDeserialize, JsonSerialize, norito_derive::FastJson)]
 #[norito(
     tag = "kind",

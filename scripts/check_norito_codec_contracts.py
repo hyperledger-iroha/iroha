@@ -24,12 +24,14 @@ COLUMNAR = "crates/norito/src/columnar.rs"
 DERIVE = "crates/norito_derive/src/lib.rs"
 ATTRS = "crates/norito_derive/src/attribute_helpers.rs"
 JSON_WRITER = "crates/norito_derive/src/json_write_bounded.rs"
+JSON_BOUNDED = "crates/norito/src/json/bounded.rs"
+JSON_PARSER = "crates/norito/src/lib.rs"
 IDENTITY = "crates/norito/src/schema/identity.rs"
 IDENTITY_DERIVE = "crates/norito_derive/src/schema_identity.rs"
 CODEGEN = "crates/norito_derive/src/tests/deserialize_codegen.rs"
 COUNT_TESTS = "crates/norito/src/core/counting_tests.rs"
 ENCODER_TESTS = "crates/norito/src/core/encoder_tests.rs"
-OWNERS = (CORE, ENCODER, FRAMES, COLUMNAR, DERIVE, ATTRS, JSON_WRITER, IDENTITY, IDENTITY_DERIVE)
+OWNERS = (CORE, ENCODER, FRAMES, COLUMNAR, DERIVE, ATTRS, JSON_WRITER, JSON_BOUNDED, JSON_PARSER, IDENTITY, IDENTITY_DERIVE)
 SOURCE_FILES = (*OWNERS, CODEGEN, COUNT_TESTS, ENCODER_TESTS)
 RAW_STRING_START = re.compile(r'(?:b?r)(#*)"')
 
@@ -351,12 +353,32 @@ def validate_codegen(sources: dict[str, str]) -> None:
             end = closing_brace(masked, match.end() - 1)
             strict_blocks.append(compact(item.raw_body[match.end():end]))
     require(bool(strict_blocks) and all("norito::json::Error::unknown_field(" in block for block in strict_blocks), "codegen.strict_json_rejection")
+    envelope = operation(sources, JSON_PARSER, "parse_tagged_fields")
+    require(
+        any(".parse_tagged_fields(#tag_lit,#content_lit,#deny_unknown_fields)?" in item.code for item in json_roots)
+        and "ifdeny_unknown_fields{returnErr(Error::unknown_field(" in envelope.code,
+        "codegen.strict_enum_envelope",
+    )
     require(any("norito::json::Error::missing_field(" in item.code for item in json_roots), "codegen.structured_missing_fields")
     bounded = reachable(sources, ("derive_fast_json_write",))
     writers = [child for item in bounded for child in functions(item.raw_body) if child.name == "write_json_to"]
     require(bool(writers) and all("JsonWriteSink" in item.signature and "BoundedJsonError" in item.signature for item in writers), "codegen.bounded_json_sink")
     helper = role(sources, JSON_WRITER, lambda item: "JsonWriteSink::unbounded_output(" in item.code, "codegen.json_helper_owner")
-    require("BoundedJsonError::Unsupported" in helper.code and "JsonSerialize::json_serialize_to(" in helper.code, "codegen.bounded_json_helper_rejection")
+    require("BoundedJsonError::Unsupported" in helper.code, "codegen.bounded_json_helper_rejection")
+    field = operation(sources, JSON_BOUNDED, "write_json_field_value")
+    named = operation(sources, JSON_BOUNDED, "write_json_named_field")
+    named_writer = operation(sources, JSON_WRITER, "named_field_writer")
+    derive_writer = operation(sources, DERIVE, "derive_fast_json_write")
+    require(
+        "write_json_field_value(#value,#out)" in helper.code
+        and "attrs.named_field_writer(&key,quote!(&self.#fname))" in derive_writer.code
+        and "attrs.named_field_writer(&key,quote!(#binding))" in derive_writer.code
+        and "write_json_named_field(out,&mut__norito_first,#key,#value)" in named_writer.code
+        and "write_json_field_prefix(output,first,key)?;write_json_field_value(value,output)" in named.code
+        and "output.unbounded_output()" in field.code
+        and "value.json_serialize_to(output)" in field.code,
+        "codegen.bounded_json_field_dispatch",
+    )
 
 
 def validate_identity(sources: dict[str, str]) -> None:

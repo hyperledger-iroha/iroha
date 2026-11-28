@@ -114,11 +114,27 @@ impl FieldAttr {
             #call
         }}
     }
+    pub(super) fn named_field_writer(&self, key: &str, value: TokenStream2) -> TokenStream2 {
+        if self.with.is_none() && self.bounded_with.is_none() {
+            return quote! {
+                norito::json::write_json_named_field(out, &mut __norito_first, #key, #value)?;
+            };
+        }
+        let call = self.bounded_serializer_call(value, quote!(out));
+        quote! {
+            norito::json::write_json_field_prefix(out, &mut __norito_first, #key)?;
+            #call?;
+        }
+    }
+
     pub(super) fn bounded_serializer_call(
         &self,
         value: TokenStream2,
         out: TokenStream2,
     ) -> TokenStream2 {
+        if self.with.is_none() && self.bounded_with.is_none() {
+            return quote! { norito::json::write_json_field_value(#value, #out) };
+        }
         let ordinary = if let Some(path) = &self.with {
             quote! { #path::serialize(#value, __norito_unbounded_output); }
         } else {
@@ -131,12 +147,10 @@ impl FieldAttr {
         };
         let bounded = if let Some(path) = &self.bounded_with {
             quote! { #path(#value, #out) }
-        } else if self.with.is_some() {
+        } else {
             quote! {
                 ::core::result::Result::Err(norito::json::BoundedJsonError::Unsupported)
             }
-        } else {
-            quote! { norito::json::JsonSerialize::json_serialize_to(#value, #out) }
         };
         quote! {{
             if let ::core::option::Option::Some(__norito_unbounded_output) =

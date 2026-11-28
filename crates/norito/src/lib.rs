@@ -1009,6 +1009,11 @@ pub mod json {
         visit_json_display_text, write_json_display_to, write_json_object_key_to,
         write_json_string_content_to, write_json_string_to, write_json_unbounded,
     };
+    #[doc(hidden)]
+    pub use bounded::{
+        write_json_field_prefix, write_json_field_value, write_json_named_field,
+        write_json_variant_header,
+    };
     pub use bounded_frame_hex::{write_canonical_json_hex_to, write_frame_json_hex_to};
     #[doc(hidden)]
     pub use canonical_base64::{
@@ -4160,6 +4165,22 @@ pub mod json {
                 Err(Error::ExpectedNull { byte, line, col })
             }
         }
+        /// Check the complete payload of a derived unit variant.
+        ///
+        /// # Errors
+        /// Reports the payload's own parse position or trailing content.
+        #[doc(hidden)]
+        pub fn parse_unit_variant(content: &'a str, variant: &str) -> Result<(), Error> {
+            let mut parser = Self::new(content);
+            parser.parse_null()?;
+            parser.skip_ws();
+            if !parser.eof() {
+                return Err(Error::Message(format!(
+                    "unexpected content for unit variant `{variant}`"
+                )));
+            }
+            Ok(())
+        }
         /// Parse a boolean.
         pub fn parse_bool(&mut self) -> Result<bool, Error> {
             self.skip_ws();
@@ -4759,6 +4780,23 @@ pub mod json {
         pub fn preflight_object_entries(&mut self) -> Result<usize, Error> {
             self.preflight_container_entries(b'{')
         }
+        /// Decode a derived struct field, retaining the presence of explicit nulls.
+        ///
+        /// # Errors
+        /// Returns the field's decoding error, or a duplicate-field error before
+        /// reading the value when the field was already present.
+        #[doc(hidden)]
+        pub fn parse_named_field<T: JsonDeserialize>(
+            &mut self,
+            slot: &mut Option<T>,
+            key: &str,
+        ) -> Result<(), Error> {
+            if slot.is_some() {
+                return Err(Error::duplicate_field(key));
+            }
+            *slot = Some(T::json_deserialize(self)?);
+            Ok(())
+        }
         /// Count and charge the entries in the next array without allocating.
         #[doc(hidden)]
         pub fn preflight_array_entries(&mut self) -> Result<usize, Error> {
@@ -4777,6 +4815,51 @@ pub mod json {
             ensure_json_value_depth(profile.max_nesting_depth())?;
             self.i = end;
             Ok(&self.input()[start..end])
+        }
+        /// Read the tag and borrow the payload of a derived adjacently tagged enum.
+        ///
+        /// # Errors
+        /// Preserves lexical and resource errors, duplicate fields, missing fields
+        /// and the enum's unknown-field policy before decoding the payload.
+        #[doc(hidden)]
+        pub fn parse_tagged_fields(
+            &mut self,
+            tag_key: &str,
+            content_key: &str,
+            deny_unknown_fields: bool,
+        ) -> Result<(String, &'a str), Error> {
+            self.skip_ws();
+            self.preflight_object_entries()?;
+            self.expect(b'{')?;
+            let mut tag = None;
+            let mut content = None;
+            if !self.try_consume_char(b'}')? {
+                loop {
+                    let key = self.parse_key()?;
+                    if key.as_str() == tag_key {
+                        if tag.is_some() {
+                            return Err(Error::duplicate_field(tag_key));
+                        }
+                        tag = Some(self.parse_string()?);
+                    } else if key.as_str() == content_key {
+                        if content.is_some() {
+                            return Err(Error::duplicate_field(content_key));
+                        }
+                        content = Some(self.raw_value_slice()?);
+                    } else if deny_unknown_fields {
+                        return Err(Error::unknown_field(key.as_str()));
+                    } else {
+                        self.skip_value_lexical()?;
+                    }
+                    if !self.try_consume_char(b',')? {
+                        self.expect(b'}')?;
+                        break;
+                    }
+                }
+            }
+            let tag = tag.ok_or_else(|| Error::Message(format!("missing `{tag_key}` field")))?;
+            let content = content.ok_or_else(|| Error::missing_field(content_key))?;
+            Ok((tag, content))
         }
         /// Skip the next JSON value with bounded stack and no owned value tree.
         ///

@@ -2429,75 +2429,54 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                     }
                     attrs.require_json_serialize_bound(&mut r#gen, &f.ty);
                     let fname = f.ident.as_ref().unwrap();
+                    has_dynamic_fields |= attrs.flatten || attrs.skip_serializing_if.is_some();
+                    if attrs.flatten {
+                        let bounded_flatten = if let Some(path) = &attrs.bounded_with {
+                            quote! { #path(&self.#fname, out, &mut __norito_first) }
+                        } else {
+                            quote! {
+                                ::core::result::Result::Err(
+                                    norito::json::BoundedJsonError::Unsupported,
+                                )
+                            }
+                        };
+                        writers.push(quote! {
+                            (if let ::core::option::Option::Some(out) =
+                                norito::json::JsonWriteSink::unbounded_output(out)
+                            {
+                                let __value = norito::json::to_value(&self.#fname)
+                                    .expect("flatten field must serialize to JSON value");
+                                if let norito::json::Value::Object(__map) = __value {
+                                    for (__key, __val) in __map.into_iter() {
+                                        if !__norito_first {
+                                            out.push(',');
+                                        } else {
+                                            __norito_first = false;
+                                        }
+                                        out.push('"');
+                                        out.push_str(&__key);
+                                        out.push_str("\":");
+                                        norito::json::JsonSerialize::json_serialize(&__val, out);
+                                    }
+                                    ::core::result::Result::Ok(())
+                                } else {
+                                    panic!("#[norito(flatten)] field must serialize to an object");
+                                }
+                            } else {
+                                #bounded_flatten
+                            })?;
+                        });
+                        continue;
+                    }
+
                     let key = container_attrs.rename_field(fname, &attrs);
                     let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-                    has_dynamic_fields |= attrs.flatten || attrs.skip_serializing_if.is_some();
-                    fixed_keys.push(key_lit.clone());
-                    let serialize_call =
-                        attrs.bounded_serializer_call(quote!(&self.#fname), quote!(out));
-                    let bounded_flatten = if let Some(path) = &attrs.bounded_with {
-                        quote! { #path(&self.#fname, out, &mut __norito_first) }
+                    fixed_keys.push(key_lit);
+                    let write_field = attrs.named_field_writer(&key, quote!(&self.#fname));
+                    let render = if let Some(predicate) = &attrs.skip_serializing_if {
+                        quote! { if !(#predicate)(&self.#fname) { #write_field } }
                     } else {
-                        quote! {
-                            ::core::result::Result::Err(
-                                norito::json::BoundedJsonError::Unsupported,
-                            )
-                        }
-                    };
-                    let flatten_tokens = quote! {{
-                        if let ::core::option::Option::Some(out) =
-                            norito::json::JsonWriteSink::unbounded_output(out)
-                        {
-                            let __value = norito::json::to_value(&self.#fname)
-                                .expect("flatten field must serialize to JSON value");
-                            if let norito::json::Value::Object(__map) = __value {
-                                for (__key, __val) in __map.into_iter() {
-                                    if !__norito_first {
-                                        out.push(',');
-                                    } else {
-                                        __norito_first = false;
-                                    }
-                                    out.push('"');
-                                    out.push_str(&__key);
-                                    out.push_str("\":");
-                                    norito::json::JsonSerialize::json_serialize(&__val, out);
-                                }
-                                ::core::result::Result::Ok(())
-                            } else {
-                                panic!("#[norito(flatten)] field must serialize to an object");
-                            }
-                        } else {
-                            #bounded_flatten
-                        }
-                    }};
-                    let render = if attrs.flatten {
-                        quote! { #flatten_tokens?; }
-                    } else if let Some(predicate) = &attrs.skip_serializing_if {
-                        quote! {
-                            if !(#predicate)(&self.#fname) {
-                                if !__norito_first {
-                                    out.push(',')?;
-                                } else {
-                                    __norito_first = false;
-                                }
-                                out.push('"')?;
-                                out.push_str(#key_lit)?;
-                                out.push_str("\":")?;
-                                #serialize_call?;
-                            }
-                        }
-                    } else {
-                        quote! {
-                            if !__norito_first {
-                                out.push(',')?;
-                            } else {
-                                __norito_first = false;
-                            }
-                            out.push('"')?;
-                            out.push_str(#key_lit)?;
-                            out.push_str("\":")?;
-                            #serialize_call?;
-                        }
+                        write_field
                     };
                     writers.push(render);
                 }
@@ -2660,157 +2639,55 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                 };
                 let variant_name = container_attrs.rename_variant(v_ident, &v_attr);
                 let variant_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
-                match &variant.fields {
-                    Fields::Unit => {
-                        arms.push(quote! {
-                            Self::#v_ident => {
-                                out.begin_container()?;
-                                let __norito_container_result_3 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                out.push('{')?;
-                                out.push('"')?;
-                                out.push_str(#tag_lit)?;
-                                out.push_str("\":")?;
-                                norito::json::write_json_string_to(#variant_lit, out)?;
-                                out.push(',')?;
-                                out.push('"')?;
-                                out.push_str(#content_lit)?;
-                                out.push_str("\":null")?;
-                                out.push('}')?;
-                                ::core::result::Result::Ok(())
-                                })();
-                                out.end_container();
-                                __norito_container_result_3?;
-                                ::core::result::Result::Ok(())
-                            }
-                        });
+                // All variants share the outer object and its cleanup. A payload
+                // arm owns only the child container it enters.
+                let (pattern, payload) = match &variant.fields {
+                    Fields::Unit => (quote!(Self::#v_ident), None),
+                    Fields::Unnamed(fields) if fields.unnamed.is_empty() => {
+                        (quote!(Self::#v_ident()), None)
                     }
                     Fields::Unnamed(fields) => {
-                        if fields.unnamed.is_empty() {
-                            arms.push(quote! {
-                                Self::#v_ident() => {
-                                    out.begin_container()?;
-                                    let __norito_container_result_4 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                    out.push('{')?;
-                                    out.push('"')?;
-                                    out.push_str(#tag_lit)?;
-                                    out.push_str("\":")?;
-                                    norito::json::write_json_string_to(#variant_lit, out)?;
-                                    out.push(',')?;
-                                    out.push('"')?;
-                                    out.push_str(#content_lit)?;
-                                    out.push_str("\":null")?;
-                                    out.push('}')?;
-                                    ::core::result::Result::Ok(())
-                                    })();
-                                    out.end_container();
-                                    __norito_container_result_4?;
-                                    ::core::result::Result::Ok(())
-                                }
-                            });
-                            continue;
-                        }
-                        if fields.unnamed.len() == 1 {
-                            let attrs = FieldAttr::parse_validated(&fields.unnamed[0].attrs);
+                        let mut bindings = Vec::new();
+                        let mut serializers = Vec::new();
+                        for (idx, field) in fields.unnamed.iter().enumerate() {
+                            let attrs = FieldAttr::parse_validated(&field.attrs);
                             if attrs.skip {
                                 return syn::Error::new_spanned(
-                                    &fields.unnamed[0],
+                                    field,
                                     "#[norito(skip)] is not supported on enum tuple variants",
                                 )
                                 .to_compile_error()
                                 .into();
                             }
-                            let ty = &fields.unnamed[0].ty;
-                            attrs.require_json_serialize_bound(&mut r#gen, ty);
-                            let binding = format_ident!("__norito_field");
-                            let serialize_call =
-                                attrs.bounded_serializer_call(quote!(#binding), quote!(out));
-                            arms.push(quote! {
-                                Self::#v_ident(#binding) => {
-                                    out.begin_container()?;
-                                    let __norito_container_result_5 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                    out.push('{')?;
-                                    out.push('"')?;
-                                    out.push_str(#tag_lit)?;
-                                    out.push_str("\":")?;
-                                    norito::json::write_json_string_to(#variant_lit, out)?;
-                                    out.push(',')?;
-                                    out.push('"')?;
-                                    out.push_str(#content_lit)?;
-                                    out.push_str("\":")?;
-                                    #serialize_call?;
-                                    out.push('}')?;
-                                    ::core::result::Result::Ok(())
-                                    })();
-                                    out.end_container();
-                                    __norito_container_result_5?;
-                                    ::core::result::Result::Ok(())
-                                }
-                            });
-                        } else {
-                            let mut bindings = Vec::new();
-                            let mut serializers = Vec::new();
-                            for (idx, field) in fields.unnamed.iter().enumerate() {
-                                let attrs = FieldAttr::parse_validated(&field.attrs);
-                                if attrs.skip {
-                                    return syn::Error::new_spanned(
-                                        field,
-                                        "#[norito(skip)] is not supported on enum tuple variants",
-                                    )
-                                    .to_compile_error()
-                                    .into();
-                                }
-                                attrs.require_json_serialize_bound(&mut r#gen, &field.ty);
-                                let binding = format_ident!("__norito_v{idx}");
-                                let serialize_call =
-                                    attrs.bounded_serializer_call(quote!(#binding), quote!(out));
-                                serializers.push(quote! {
-                                    if !__norito_first {
-                                        out.push(',')?;
-                                    } else {
-                                        __norito_first = false;
-                                    }
-                                    #serialize_call?;
-                                });
-                                bindings.push(binding);
+                            attrs.require_json_serialize_bound(&mut r#gen, &field.ty);
+                            let binding = format_ident!("__norito_v{idx}");
+                            let call = attrs.bounded_serializer_call(quote!(#binding), quote!(out));
+                            bindings.push(binding);
+                            if idx != 0 {
+                                serializers.push(quote! { out.push(',')?; });
                             }
-                            let ref_bindings: Vec<_> = bindings.iter().collect();
-                            arms.push(quote! {
-                                Self::#v_ident( #( #ref_bindings ),* ) => {
-                                    out.begin_container()?;
-                                    let __norito_container_result_6 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                    out.push('{')?;
-                                    out.push('"')?;
-                                    out.push_str(#tag_lit)?;
-                                    out.push_str("\":")?;
-                                    norito::json::write_json_string_to(#variant_lit, out)?;
-                                    out.push(',')?;
-                                    out.push('"')?;
-                                    out.push_str(#content_lit)?;
-                                    out.push_str("\":")?;
-                                    out.begin_container()?;
-                                    let __norito_container_result_7 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                    out.push('[')?;
-                                    let mut __norito_first = true;
-                                    #(#serializers)*
-                                    out.push(']')?;
-                                    ::core::result::Result::Ok(())
-                                    })();
-                                    out.end_container();
-                                    __norito_container_result_7?;
-                                    out.push('}')?;
-                                    ::core::result::Result::Ok(())
-                                    })();
-                                    out.end_container();
-                                    __norito_container_result_6?;
-                                    ::core::result::Result::Ok(())
-                                }
-                            });
+                            serializers.push(quote! { #call?; });
                         }
+                        let payload = if fields.unnamed.len() == 1 {
+                            quote!(#(#serializers)*)
+                        } else {
+                            quote! {
+                                out.begin_container()?;
+                                let result = (|| {
+                                    out.push('[')?;
+                                    #(#serializers)*
+                                    out.push(']')
+                                })();
+                                out.end_container();
+                                result?;
+                            }
+                        };
+                        (quote!(Self::#v_ident(#(#bindings),*)), Some(payload))
                     }
                     Fields::Named(fields) => {
-                        let mut field_writers = Vec::new();
-                        let mut ref_idents = Vec::new();
-                        for field in fields.named.iter() {
+                        let mut patterns = Vec::new();
+                        let mut writers = Vec::new();
+                        for (idx, field) in fields.named.iter().enumerate() {
                             let attrs = FieldAttr::parse_validated(&field.attrs);
                             if attrs.skip {
                                 return syn::Error::new_spanned(
@@ -2822,56 +2699,34 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                             }
                             attrs.require_json_serialize_bound(&mut r#gen, &field.ty);
                             let fname = field.ident.as_ref().unwrap();
-                            ref_idents.push(fname.clone());
+                            let binding = format_ident!("__norito_v{idx}");
+                            patterns.push(quote!(#fname: #binding));
                             let key = attrs.rename.clone().unwrap_or_else(|| fname.to_string());
-                            let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-                            let serialize_call =
-                                attrs.bounded_serializer_call(quote!(#fname), quote!(out));
-                            field_writers.push(quote! {
-                                if !__norito_first_inner {
-                                    out.push(',')?;
-                                } else {
-                                    __norito_first_inner = false;
-                                }
-                                out.push('"')?;
-                                out.push_str(#key_lit)?;
-                                out.push_str("\":")?;
-                                #serialize_call?;
-                            });
+                            writers.push(attrs.named_field_writer(&key, quote!(#binding)));
                         }
-                        arms.push(quote! {
-                            Self::#v_ident { #( #ref_idents ),* } => {
-                                out.begin_container()?;
-                                let __norito_container_result_8 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
+                        let payload = quote! {
+                            out.begin_container()?;
+                            let result = (|| {
                                 out.push('{')?;
-                                out.push('"')?;
-                                out.push_str(#tag_lit)?;
-                                out.push_str("\":")?;
-                                norito::json::write_json_string_to(#variant_lit, out)?;
-                                out.push(',')?;
-                                out.push('"')?;
-                                out.push_str(#content_lit)?;
-                                out.push_str("\":")?;
-                                out.begin_container()?;
-                                let __norito_container_result_9 = (|| -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                                out.push('{')?;
-                                let mut __norito_first_inner = true;
-                                #(#field_writers)*
-                                out.push('}')?;
-                                ::core::result::Result::Ok(())
-                                })();
-                                out.end_container();
-                                __norito_container_result_9?;
-                                out.push('}')?;
-                                ::core::result::Result::Ok(())
-                                })();
-                                out.end_container();
-                                __norito_container_result_8?;
-                                ::core::result::Result::Ok(())
-                            }
-                        });
+                                let mut __norito_first = true;
+                                #(#writers)*
+                                out.push('}')
+                            })();
+                            out.end_container();
+                            result?;
+                        };
+                        (quote!(Self::#v_ident { #(#patterns),* }), Some(payload))
                     }
-                }
+                };
+                let null_payload = payload.is_none();
+                arms.push(quote! {
+                    #pattern => {
+                        norito::json::write_json_variant_header(
+                            out, #tag_lit, #variant_lit, #content_lit, #null_payload,
+                        )?;
+                        #payload
+                    }
+                });
             }
             let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
             quote! {
@@ -2885,9 +2740,16 @@ pub fn derive_fast_json_write(input: TokenStream) -> TokenStream {
                         &self,
                         out: &mut dyn norito::json::JsonWriteSink,
                     ) -> ::core::result::Result<(), norito::json::BoundedJsonError> {
-                        match self {
-                            #( #arms ),*
-                        }
+                        out.begin_container()?;
+                        let result = (|| {
+                            out.push('{')?;
+                            match self {
+                                #(#arms),*
+                            }
+                            out.push('}')
+                        })();
+                        out.end_container();
+                        result
                     }
                 }
             }
@@ -2969,16 +2831,19 @@ fn derive_struct_json_deserialize(
                 attrs.require_json_deserialize_bound(&mut r#gen, &f.ty);
                 let ty = &f.ty;
                 inits.push(quote! { let mut #var_ident: ::core::option::Option<#ty> = ::core::option::Option::None; });
-                let deserialize_call = attrs.deserializer_call(ty, quote!(parser));
-                arms.push(quote! {
-                    #key_lit => {
+                let read_field = if attrs.with.is_some() {
+                    let deserialize_call = attrs.deserializer_call(ty, quote!(parser));
+                    quote! {
                         if #var_ident.is_some() {
                             return Err(norito::json::Error::duplicate_field(#key_lit));
                         }
                         let value = #deserialize_call;
                         #var_ident = ::core::option::Option::Some(value);
                     }
-                });
+                } else {
+                    quote! { parser.parse_named_field(&mut #var_ident, #key_lit)?; }
+                };
+                arms.push(quote! { #key_lit => { #read_field } });
                 let default_expr = if let Some(path) = &attrs.default_fn {
                     Some(quote! { (#path)() })
                 } else if attrs.default {
@@ -3253,14 +3118,7 @@ fn derive_enum_json_deserialize(
             Fields::Unit => {
                 arms.push(quote! {
                     #variant_lit => {
-                        let mut __parser = norito::json::Parser::new(__norito_content_str);
-                        __parser.parse_null()?;
-                        __parser.skip_ws();
-                        if !__parser.eof() {
-                            return Err(norito::json::Error::Message(
-                                format!("unexpected content for unit variant `{}`", #variant_lit).into(),
-                            ));
-                        }
+                        norito::json::Parser::parse_unit_variant(__norito_content_str, #variant_lit)?;
                         Ok(Self::#v_ident)
                     }
                 });
@@ -3451,58 +3309,14 @@ fn derive_enum_json_deserialize(
     }
 
     let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
-    let unknown_envelope_field = if container_attrs.deny_unknown_fields {
-        quote! {
-            return Err(norito::json::Error::unknown_field(key.as_str()));
-        }
-    } else {
-        quote! {
-            parser.skip_value_lexical()?;
-        }
-    };
+    let deny_unknown_fields = container_attrs.deny_unknown_fields;
     let result = quote! {
         #[automatically_derived]
         impl #impl_generics norito::json::JsonDeserialize for #ident #ty_generics #where_clause {
             #[allow(clippy::useless_let_if_seq)]
             fn json_deserialize(parser: &mut norito::json::Parser<'_>) -> ::core::result::Result<Self, norito::json::Error> {
-                parser.skip_ws();
-                parser.preflight_object_entries()?;
-                parser.expect(b'{')?;
-                parser.skip_ws();
-                let mut __norito_tag: ::core::option::Option<String> = ::core::option::Option::None;
-                let mut __norito_raw: ::core::option::Option<&str> = ::core::option::Option::None;
-                if !parser.try_consume_char(b'}')? {
-                    loop {
-                        parser.skip_ws();
-                        let key = parser.parse_key()?;
-                        if key.as_str() == #tag_lit {
-                            if __norito_tag.is_some() {
-                                return Err(norito::json::Error::duplicate_field(#tag_lit));
-                            }
-                            let value = parser.parse_string()?;
-                            __norito_tag = ::core::option::Option::Some(value);
-                        } else if key.as_str() == #content_lit {
-                            if __norito_raw.is_some() {
-                                return Err(norito::json::Error::duplicate_field(#content_lit));
-                            }
-                            __norito_raw = ::core::option::Option::Some(parser.raw_value_slice()?);
-                        } else {
-                            #unknown_envelope_field
-                        }
-                        parser.skip_ws();
-                        if parser.try_consume_char(b',')? {
-                            continue;
-                        }
-                        parser.expect(b'}')?;
-                        break;
-                    }
-                }
-                let tag = __norito_tag.ok_or_else(|| norito::json::Error::Message(
-                    format!("missing `{}` field", #tag_lit).into(),
-                ))?;
-                let __norito_content_str = __norito_raw.ok_or_else(||
-                    norito::json::Error::missing_field(#content_lit)
-                )?;
+                let (tag, __norito_content_str) =
+                    parser.parse_tagged_fields(#tag_lit, #content_lit, #deny_unknown_fields)?;
                 match tag.as_str() {
                     #( #arms ),*,
                     _ => Err(norito::json::Error::Message(

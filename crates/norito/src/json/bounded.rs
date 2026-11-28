@@ -575,6 +575,85 @@ pub fn write_json_object_key_to<K: JsonObjectKey + ?Sized>(
     key.visit_json_key_text_checked(|chunk| write_json_string_content_to(chunk, output))?;
     output.push('"')
 }
+
+/// Write a named field's separator and key in a derived JSON object.
+///
+/// Each append remains separately fallible so a sink can accept exactly the
+/// same prefix as it does for an ordinary derived field.
+///
+/// # Errors
+/// Returns the first refusal from the sink.
+#[doc(hidden)]
+pub fn write_json_field_prefix(
+    output: &mut dyn JsonWriteSink,
+    first: &mut bool,
+    key: &str,
+) -> Result<(), BoundedJsonError> {
+    if *first {
+        *first = false;
+    } else {
+        output.push(',')?;
+    }
+    output.push('"')?;
+    output.push_str(key)?;
+    output.push_str("\":")
+}
+
+/// Dispatch an ordinary derived field to its string or checked writer.
+///
+/// # Errors
+/// Propagates the field's original checked-write error.
+#[doc(hidden)]
+pub fn write_json_field_value<T: JsonSerialize + ?Sized>(
+    value: &T,
+    output: &mut dyn JsonWriteSink,
+) -> Result<(), BoundedJsonError> {
+    if let Some(text) = output.unbounded_output() {
+        value.json_serialize(text);
+        Ok(())
+    } else {
+        value.json_serialize_to(output)
+    }
+}
+
+/// Write the key and value of an ordinary named field in declaration order.
+///
+/// # Errors
+/// Returns the first sink or field error, including one partway through the key.
+#[doc(hidden)]
+pub fn write_json_named_field<T: JsonSerialize + ?Sized>(
+    output: &mut dyn JsonWriteSink,
+    first: &mut bool,
+    key: &str,
+    value: &T,
+) -> Result<(), BoundedJsonError> {
+    write_json_field_prefix(output, first, key)?;
+    write_json_field_value(value, output)
+}
+
+/// Emit the tag and content key of a derived adjacently tagged enum.
+///
+/// # Errors
+/// Returns the first refusal from the sink.
+#[doc(hidden)]
+pub fn write_json_variant_header(
+    output: &mut dyn JsonWriteSink,
+    tag: &str,
+    variant: &str,
+    content: &str,
+    null_payload: bool,
+) -> Result<(), BoundedJsonError> {
+    output.push('"')?;
+    output.push_str(tag)?;
+    output.push_str("\":")?;
+    write_json_string_to(variant, output)?;
+    output.push(',')?;
+    output.push('"')?;
+    output.push_str(content)?;
+    // A unit variant writes the delimiter and null in one fallible sink operation.
+    output.push_str(if null_payload { "\":null" } else { "\":" })
+}
+
 fn visit_u128_text<E>(
     mut value: u128,
     mut visitor: impl FnMut(&str) -> Result<(), E>,
