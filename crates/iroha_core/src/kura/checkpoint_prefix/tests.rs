@@ -420,16 +420,28 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
         .map(|height| HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())))
         .collect();
     store.overwrite_block_hashes(&hashes).unwrap();
-    assert!(store.checkpoint_hashes_match(&hashes).unwrap());
+    let path = store.path_to_blockchain.join(HASHES_FILE_NAME);
+    let capture = || Source::capture(&path).unwrap();
+    let source = capture();
+    assert!(store.checkpoint_hashes_match(&source, &hashes).unwrap());
     assert!(
         store
-            .checkpoint_hashes_match(&hashes[..WINDOW + 1])
+            .checkpoint_hashes_match(&source, &hashes[..WINDOW + 1])
             .unwrap()
+    );
+
+    // Equal bytes under a different file identity cannot stand in for the captured journal.
+    let copy = directory.path().join("copy.hashes");
+    std::fs::copy(&path, &copy).unwrap();
+    assert!(
+        matches!(store.checkpoint_hashes_match(&Source::capture(&copy).unwrap(), &hashes),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData)
     );
 
     let mut different = hashes.clone();
     *different.last_mut().unwrap() = hashes[0];
-    assert!(!store.checkpoint_hashes_match(&different).unwrap());
+    assert!(!store.checkpoint_hashes_match(&source, &different).unwrap());
+    drop(source);
 
     // A mismatched identity in the first window cannot mask malformed bytes in the last.
     different[0] = hashes[1];
@@ -443,12 +455,25 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
             file.write_all(&[0])
         })
         .unwrap();
-    assert!(matches!(store.checkpoint_hashes_match(&different),
-        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData));
+    assert!(
+        matches!(store.checkpoint_hashes_match(&capture(), &different),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData)
+    );
     store.overwrite_block_hashes(&hashes[..last]).unwrap();
-    assert!(matches!(store.checkpoint_hashes_match(&hashes),
+    assert!(matches!(store.checkpoint_hashes_match(&capture(), &hashes),
         Err(Error::OutOfBoundsBlockRead { start_block_height, block_count: 1 })
             if start_block_height == last as u64));
+    // A malformed earlier window still takes precedence over a later short extent.
+    store
+        .ensure_hashes_file()
+        .unwrap()
+        .try_io(|file| {
+            file.seek(SeekFrom::Start((Hash::LENGTH - 1) as u64))?;
+            file.write_all(&[0])
+        })
+        .unwrap();
+    assert!(matches!(store.checkpoint_hashes_match(&capture(), &hashes),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData));
 }
 
 #[test]

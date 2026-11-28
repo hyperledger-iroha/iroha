@@ -604,14 +604,41 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Reread the original journal in bounded windows while the caller holds its source.
-    /// Finish checking canonical marker bits even if a prior window differs.
-    fn checkpoint_hashes_match(&mut self, expected: &[HashOf<BlockHeader>]) -> Result<bool> {
+    /// Compare against the retained original in bounded reads, including all canonical marker
+    /// checks after a mismatch. The caller revalidates the source after the ancestry proof.
+    fn checkpoint_hashes_match(
+        &mut self,
+        source: &Source,
+        expected: &[HashOf<BlockHeader>],
+    ) -> Result<bool> {
         const WINDOW: usize = journal_scan::BATCH_BYTES / Hash::LENGTH;
+        let cached = self
+            .ensure_hashes_file()?
+            .try_io(|file| iroha_fs::FileSnapshot::of(file, false))?;
+        if cached != source.snapshot {
+            return Err(invalid(
+                source.path(),
+                "portable checkpoint hash source changed",
+            ));
+        }
+        let (_, _, file_len, ..) = cached.local_parts();
+        let mut buffer = [0; journal_scan::BATCH_BYTES];
         let mut matches = true;
         for (index, window) in expected.chunks(WINDOW).enumerate() {
             let start = u64::try_from(index * WINDOW)?;
-            matches &= self.read_block_hashes(start, window.len())? == window;
+            let (offset, _) = checked_block_hash_read_range(start, window.len(), file_len)?;
+            let batch = &mut buffer[..window.len() * Hash::LENGTH];
+            iroha_fs::read_exact_at(source.file.file(), batch, offset)
+                .map_err(|error| io(source.path(), error))?;
+            for (actual, expected) in batch.as_chunks::<{ Hash::LENGTH }>().0.iter().zip(window) {
+                if Hash::from_marked_bytes(*actual).is_none() {
+                    return Err(invalid(
+                        source.path(),
+                        "block hash journal entry lacks the canonical marker bit",
+                    ));
+                }
+                matches &= actual == expected.as_ref();
+            }
         }
         Ok(matches)
     }
@@ -639,17 +666,18 @@ impl BlockStore {
                 "checkpoint manifest is outside the original hash journal",
             ));
         }
-        let mut journal_sources = Vec::new();
-        for name in [
-            DATA_FILE_NAME,
-            INDEX_FILE_NAME,
-            HASHES_FILE_NAME,
-            COUNT_FILE_NAME,
-        ] {
+        let capture = |name: &str| {
             let path = self.path_to_blockchain.join(name);
-            journal_sources.push(Source::capture(&path).map_err(|error| io(&path, error))?);
-        }
-        if !self.checkpoint_hashes_match(&hashes[..=count])? {
+            Source::capture(&path).map_err(|error| io(&path, error))
+        };
+        let journal_sources = [
+            capture(DATA_FILE_NAME)?,
+            capture(INDEX_FILE_NAME)?,
+            capture(HASHES_FILE_NAME)?,
+            capture(COUNT_FILE_NAME)?,
+        ];
+        let [_, _, hash_source, _] = &journal_sources;
+        if !self.checkpoint_hashes_match(hash_source, &hashes[..=count])? {
             return Err(invalid(
                 &directory,
                 "portable checkpoint hash journal changed before verification",

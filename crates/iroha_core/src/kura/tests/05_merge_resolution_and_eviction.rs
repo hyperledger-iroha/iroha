@@ -911,6 +911,8 @@ fn benchmark_clean_strict_kura_reopen() {
     let directory = TempDir::new().unwrap();
     populate_store(&directory, BLOCKS);
     let config = kura_config_for_dir(&directory, BLOCKS_IN_MEMORY);
+    let mut capped = config.clone();
+    capped.max_disk_usage_bytes = iroha_config::base::util::Bytes(1 << 30);
     let catalog = LaneCatalog::default();
     let lane_config = RuntimeLaneConfig::from_catalog(&catalog);
     let canonical = primary_blocks_dir(&directory);
@@ -918,10 +920,10 @@ fn benchmark_clean_strict_kura_reopen() {
         .unwrap()
         .len();
 
-    let full_reopen = || {
+    let full_reopen = |config: &Config| {
         let started = Instant::now();
         let (kura, count) =
-            Kura::new_with_configured_lane_catalog(&config, &lane_config, &catalog).unwrap();
+            Kura::new_with_configured_lane_catalog(config, &lane_config, &catalog).unwrap();
         let elapsed = started.elapsed();
         assert_eq!(count.0, BLOCKS);
         assert_eq!(kura.canonical_query_reads_for_test(), (BLOCKS, body_bytes));
@@ -957,17 +959,22 @@ fn benchmark_clean_strict_kura_reopen() {
         elapsed
     };
 
-    full_reopen(); // Warm the filesystem and lazy initialization before retaining measurements.
+    full_reopen(&config); // Warm the filesystem and lazy initialization before timing.
+    full_reopen(&capped);
     journal_reopen(true);
     let mut full = [Duration::ZERO; SAMPLES];
+    let mut capped_full = full;
     let mut single = full;
     let mut double = full;
     for trial in 0..SAMPLES {
-        full[trial] = full_reopen();
         if trial % 2 == 0 {
+            full[trial] = full_reopen(&config);
+            capped_full[trial] = full_reopen(&capped);
             double[trial] = journal_reopen(true);
             single[trial] = journal_reopen(false);
         } else {
+            capped_full[trial] = full_reopen(&capped);
+            full[trial] = full_reopen(&config);
             single[trial] = journal_reopen(false);
             double[trial] = journal_reopen(true);
         }
@@ -983,4 +990,5 @@ fn benchmark_clean_strict_kura_reopen() {
         median(double),
         2 * body_bytes
     );
+    eprintln!("Full reopen with 1 GiB disk cap {:?}", median(capped_full));
 }

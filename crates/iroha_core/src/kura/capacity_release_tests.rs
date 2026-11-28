@@ -162,6 +162,34 @@ fn original_capacity_recovery_success_notifies_after_final_accounting() {
 }
 
 #[test]
+fn startup_capacity_checks_and_publishes_the_total_including_da_bytes() {
+    let mut kura = Kura::blank_kura_for_testing();
+    let da = Kura::canonical_storage_path(&kura.store_root).join(DA_BLOCKS_DIR_NAME);
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::write(da.join("1.block"), [0_u8; 256]).unwrap();
+    let (enforced, total) = kura.kura_disk_usage_bytes_with_total().unwrap();
+    assert_eq!(total - enforced, 256);
+
+    Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = total - 1;
+    assert!(matches!(
+        kura.validate_and_publish_configured_kura_capacity_after_startup_recovery(true),
+        Err(Error::StorageBudgetExceeded { limit, used, required })
+            if limit == total - 1 && used == total && required == total
+    ));
+    assert!(!kura.disk_usage_total_initialized.load(Ordering::Acquire));
+    Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = total;
+    kura.validate_and_publish_configured_kura_capacity_after_startup_recovery(true)
+        .unwrap();
+    assert_eq!(kura.disk_usage.load(Ordering::Acquire), enforced);
+    assert_eq!(kura.disk_usage_total.load(Ordering::Acquire), total);
+    assert!(matches!(
+        kura.check_measured_publication_disk_peak(total, u64::MAX, 0, &kura.store_root),
+        Err(Error::IO(ref source, ref path))
+            if source.kind() == std::io::ErrorKind::InvalidData && path == &kura.store_root
+    ));
+}
+
+#[test]
 fn original_capacity_restore_success_notifies_after_final_accounting() {
     let kura = Kura::blank_kura_for_testing();
     observe_original_release(&kura, 3, Some(true), || {

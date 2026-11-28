@@ -63,7 +63,21 @@ impl Kura {
         if self.max_disk_usage_bytes == 0 || self.store_root.as_os_str().is_empty() {
             return Ok(());
         }
-        let used = self.kura_total_disk_usage_bytes()?;
+        self.check_measured_publication_disk_peak(
+            self.kura_total_disk_usage_bytes()?,
+            pending,
+            additional,
+            path,
+        )
+    }
+    /// Check the total observed under the current publication fences, including supplemental files.
+    fn check_measured_publication_disk_peak(
+        &self,
+        used: u64,
+        pending: u64,
+        additional: u64,
+        path: &Path,
+    ) -> Result<()> {
         let required = [pending, additional, self.membership_storage.pending_bytes()]
             .into_iter()
             .try_fold(used, u64::checked_add)
@@ -141,10 +155,13 @@ impl Kura {
             let _sidecar = self.sidecar_lock.lock();
             #[cfg(test)]
             capacity_release_tests::fence_boundary(4);
-            if complete {
-                self.validate_publication_disk_peak_locked(pending, 0, &self.store_root)?;
-            }
             let (used, total) = self.kura_disk_usage_bytes_with_total()?;
+            if complete && self.max_disk_usage_bytes != 0 && !self.store_root.as_os_str().is_empty()
+            {
+                // The four publication fences still cover this measurement. Admit the same
+                // total that will be published, without walking every directory a second time.
+                self.check_measured_publication_disk_peak(total, pending, 0, &self.store_root)?;
+            }
             self.disk_usage.store(used, Ordering::Release);
             self.disk_usage_total.store(total, Ordering::Release);
             self.disk_usage_initialized.store(true, Ordering::Release);
