@@ -272,7 +272,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/secret.rs',
-        '23c1352b71a92209cc941b6ba58125977af19dddbc987ace6a611ffc8ac38113',
+        'b54119fafb128cffd77dda679d0a2d9f3ea67dd68e0da7ff0471b9275e23b1f9',
         (
             AssetSpec('001.ko', '2cabbe93cb0612dc119067e16807af6d72934d1fef6cbf0b193f9fcaea6cc746', 328, True),
             AssetSpec('002.ko', '3bf686a7b1c809bc2fc16c988cba69c53b041e5e74b0fa8933aa1595fb70ca87', 246, True),
@@ -388,6 +388,7 @@ SOURCE_REQUIRED_FRAGMENTS = {
         b'state.source = Some(source);',
     ),
     'crates/kotodama_lang/src/secret.rs': (
+        b'Type::Tuple(items) => items.contains_secret(),',
         b'use kotodama_surface::builtins::{Builtin, BuiltinAccess};',
     ),
     'crates/kotodama_lang/src/compiler/tests/staged_mint_access_hints.rs': (

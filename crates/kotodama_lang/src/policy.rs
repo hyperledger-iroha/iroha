@@ -250,8 +250,7 @@ impl Checker {
         }
     }
     fn visit_type(&mut self, ty: &Type, origin: &str) {
-        let resolved = semantic::resolve_struct_type(ty);
-        match &resolved {
+        match ty {
             Type::StateMap(key, value) => {
                 self.check_map_key(origin, key, value);
                 self.visit_type(key, origin);
@@ -264,7 +263,9 @@ impl Checker {
                 self.visit_type(ok, origin);
                 self.visit_type(error, origin);
             }
-            Type::Tuple(elems) => {
+            // Shared projection types can appear once per field. A map-bearing
+            // tuple must still be checked under each diagnostic origin.
+            Type::Tuple(elems) if elems.contains_state_map() => {
                 for elem in elems {
                     self.visit_type(elem, origin);
                 }
@@ -292,11 +293,24 @@ impl Checker {
         }
     }
 }
+pub(crate) fn type_contains_state_map(ty: &Type) -> bool {
+    match ty {
+        Type::StateMap(_, _) => true,
+        Type::Secret(inner)
+        | Type::Option(inner)
+        | Type::List(inner, _)
+        | Type::StateCursor(inner) => type_contains_state_map(inner),
+        Type::Result(ok, err) => type_contains_state_map(ok) || type_contains_state_map(err),
+        Type::Struct { fields, .. } => fields.iter().any(|(_, ty)| type_contains_state_map(ty)),
+        Type::Tuple(elems) => elems.contains_state_map(),
+        _ => false,
+    }
+}
 fn is_allowed_map_key_type(ty: &Type) -> bool {
     semantic::is_supported_durable_key_type(ty)
 }
 fn display_type(ty: &Type) -> String {
-    match semantic::resolve_struct_type(ty) {
+    match ty {
         Type::Int => "int".to_string(),
         Type::Decimal => "decimal".to_string(),
         Type::Quantity => "quantity".to_string(),
@@ -320,13 +334,13 @@ fn display_type(ty: &Type) -> String {
         Type::PendingAction => "PendingAction".into(),
         Type::Enum(descriptor) => descriptor.identity.clone(),
         Type::ErrorEnum(descriptor) => descriptor.identity.clone(),
-        Type::Secret(inner) => format!("Secret<{}>", display_type(&inner)),
-        Type::StateMap(k, v) => format!("StateMap<{}, {}>", display_type(&k), display_type(&v)),
-        Type::StateCursor(key) => format!("StateCursor<{}>", display_type(&key)),
-        Type::Option(inner) => format!("Option<{}>", display_type(&inner)),
-        Type::Result(ok, err) => format!("Result<{}, {}>", display_type(&ok), display_type(&err)),
+        Type::Secret(inner) => format!("Secret<{}>", display_type(inner)),
+        Type::StateMap(k, v) => format!("StateMap<{}, {}>", display_type(k), display_type(v)),
+        Type::StateCursor(key) => format!("StateCursor<{}>", display_type(key)),
+        Type::Option(inner) => format!("Option<{}>", display_type(inner)),
+        Type::Result(ok, err) => format!("Result<{}, {}>", display_type(ok), display_type(err)),
         Type::List(element, capacity) => {
-            format!("List<{}, {capacity}>", display_type(&element))
+            format!("List<{}, {capacity}>", display_type(element))
         }
         Type::Tuple(elems) => {
             let parts: Vec<String> = elems.iter().map(display_type).collect();
@@ -334,7 +348,7 @@ fn display_type(ty: &Type) -> String {
         }
         Type::Struct { name, .. } => format!("struct {name}"),
         Type::ContractRef(contract) => format!("contract {}", contract.interface.seiyaku_name),
-        Type::NamedStruct(name) => name,
+        Type::NamedStruct(name) => name.clone(),
     }
 }
 #[cfg(test)]
@@ -420,6 +434,71 @@ mod tests {
             assert!(errors[0].message.contains("parameter `value`"));
         }
     }
+    #[test]
+    fn shared_map_bearing_tuples_preserve_diagnostic_order_and_origins() {
+        let bad = |key| Type::StateMap(Box::new(key), Box::new(Type::Int));
+        let nested = Type::Tuple(
+            vec![
+                Type::Struct {
+                    name: "Record".into(),
+                    fields: vec![("first".into(), Type::Option(Box::new(bad(Type::Json))))].into(),
+                },
+                Type::List(
+                    Box::new(Type::Result(
+                        Box::new(Type::Bool),
+                        Box::new(bad(Type::Unit)),
+                    )),
+                    2,
+                ),
+            ]
+            .into(),
+        );
+        let ty = Type::Tuple(vec![nested.clone(), nested].into());
+        let mut checker = Checker::default();
+        for origin in [
+            "first declaration",
+            "first declaration",
+            "second declaration",
+        ] {
+            checker.visit_type(&ty, origin);
+        }
+        let errors: Vec<_> = checker.errors.iter().map(|e| e.message.as_str()).collect();
+        let expected = [
+            ("Json", "first declaration"),
+            ("()", "first declaration"),
+            ("Json", "second declaration"),
+            ("()", "second declaration"),
+        ];
+        assert_eq!(errors.len(), expected.len());
+        for (message, (key, origin)) in errors.into_iter().zip(expected) {
+            assert!(
+                message.contains(&format!("key type `{key}` in {origin}.")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_map_free_and_legal_map_tuples_pass_policy() {
+        let leaf = Type::Tuple(vec![Type::Bool, Type::Option(Box::new(Type::Int))].into());
+        let nested = Type::Tuple(vec![leaf.clone(), leaf].into());
+        let legal = Type::Tuple(
+            vec![
+                nested.clone(),
+                Type::StateMap(Box::new(Type::Name), Box::new(Type::Int)),
+            ]
+            .into(),
+        );
+        assert!(!type_contains_state_map(&nested));
+        assert!(type_contains_state_map(&legal));
+        let mut checker = Checker::default();
+        for origin in ["first declaration", "second declaration"] {
+            checker.visit_type(&nested, origin);
+            checker.visit_type(&legal, origin);
+        }
+        assert!(checker.errors.is_empty());
+    }
+
     #[test]
     fn wrapped_map_types_are_checked_recursively() {
         let invalid_map = Type::StateMap(Box::new(Type::Json), Box::new(Type::Int));

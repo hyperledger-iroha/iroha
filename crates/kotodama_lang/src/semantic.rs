@@ -216,6 +216,7 @@ pub struct TupleType(Arc<TupleFields>);
 struct TupleFields {
     items: Vec<Type>,
     contains_secret: OnceLock<bool>,
+    contains_state_map: OnceLock<bool>,
 }
 
 impl TupleType {
@@ -225,6 +226,13 @@ impl TupleType {
             .contains_secret
             .get_or_init(|| self.iter().any(crate::secret::type_contains_secret))
     }
+
+    pub(crate) fn contains_state_map(&self) -> bool {
+        *self
+            .0
+            .contains_state_map
+            .get_or_init(|| self.iter().any(crate::policy::type_contains_state_map))
+    }
 }
 
 impl From<Vec<Type>> for TupleType {
@@ -232,6 +240,7 @@ impl From<Vec<Type>> for TupleType {
         Self(Arc::new(TupleFields {
             items,
             contains_secret: OnceLock::new(),
+            contains_state_map: OnceLock::new(),
         }))
     }
 }
