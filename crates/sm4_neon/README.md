@@ -15,8 +15,13 @@ Overview
   - `encrypt_block` / `decrypt_block` wrap the accelerated core and return
     `Option<[u8; 16]>`, yielding `None` when NEON is unavailable so callers can
     fall back to the scalar RustCrypto implementation.
-- Key schedule and round functions are implemented with NEON table lookups that
-  mirror the SM4 S‑Box and rotation flow from GM/T 0002‑2012.
+- Encryption generates each round key from the four preceding words and
+  consumes it immediately. Decryption expands the 32 keys once and consumes
+  them in reverse order.
+- The block rounds keep their state in NEON registers. A `TBL` lookup and
+  three `TBX` lookups select from the four quarters of the published S-box.
+  The tables load directly from its 256 read-only bytes. The scalar key
+  schedule uses the same S-box.
 - A scalar parity test runs when the crate is compiled for `aarch64` to ensure
   deterministic behaviour against the crate's own portable GM/T 0002‑2012
   reference rounds.
@@ -38,6 +43,8 @@ Building & Testing
 
 ```
 cargo check -p sm4-neon
+cargo test -p sm4-neon
+cargo bench -p iroha_crypto --bench sm_perf -- sm4_block
 cargo test  -p iroha_crypto --features "sm sm-neon" \
     sm::sm_accel::tests::neon_force_disable_disables_accel
 # Optional: exercise the forced feature flag in auto mode

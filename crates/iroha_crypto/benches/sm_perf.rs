@@ -161,6 +161,22 @@ fn bench_sm4_vs_chacha20poly1305(c: &mut Criterion) {
     });
     decrypt_group.finish();
 }
+/// Measures the public single-block operations including round-key expansion.
+fn bench_sm4_block(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sm4_block");
+    let key = Sm4Key::new([0x51; 16]);
+    let plaintext = [0xa2; 16];
+    let ciphertext = key.encrypt_block(&plaintext);
+    group.throughput(Throughput::Bytes(16));
+    group.bench_function("encrypt", |b| {
+        b.iter(|| key.encrypt_block(black_box(&plaintext)));
+    });
+    group.bench_function("decrypt", |b| {
+        b.iter(|| key.decrypt_block(black_box(&ciphertext)));
+    });
+    group.finish();
+}
+
 /// Measures CCM with run-time nonce and tag sizes, as selected by the public API.
 fn bench_sm4_ccm(c: &mut Criterion) {
     let mut group = c.benchmark_group("sm4_ccm");
@@ -213,6 +229,7 @@ fn main() {
     let mut criterion = Criterion::default().configure_from_args();
     bench_sm2_vs_ed25519(&mut criterion);
     bench_sm3_vs_sha256(&mut criterion);
+    bench_sm4_block(&mut criterion);
     bench_sm4_vs_chacha20poly1305(&mut criterion);
     bench_sm4_ccm(&mut criterion);
     criterion.final_summary();

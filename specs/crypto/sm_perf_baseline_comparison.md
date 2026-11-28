@@ -43,6 +43,21 @@ For GCM, RustCrypto's GHASH supplies the field multiplication over GF(2¹²⁸).
 Tarsha Kurdi and Möller compare multiplication strategies on CPUs with and
 without carry-less multiply instructions. [GHASH and POLYVAL study](https://eprint.iacr.org/2025/2171)
 
+### SM4 single-block round functions on Apple M3 Max
+
+Against `641d7834af`, median thread CPU time per raw 16-byte block fell from
+553 to 228 ns for encryption and from 630 to 440 ns for decryption. These
+operations include key expansion. The M3 Max comparison used rustc 1.99.1
+at `opt-level=3`, alternating both implementations across 31 samples. Each
+sample cycled through 256 distinct key/block pairs 16 times. The public
+Criterion cases are `sm4_block/encrypt` and `sm4_block/decrypt`.
+
+In the standalone ARM64 Mach-O object for `sm4-neon`, the machine-code
+section shrank from 2,060 to 1,124 bytes, and the 272-byte writable table
+cache disappeared. The total section size including alignment fell from
+3,384 to 2,232 bytes. Encryption consumes each key as it is generated.
+Decryption reads the expanded schedule in reverse.
+
 ### SM Performance Snapshot (Apple Silicon)
 
 Benchmarks compare scalar, runtime auto-detection, and forced NEON runs (medians, µs).
