@@ -59844,33 +59844,6 @@ mod subscription_api_tests {
 }
 }
 app_api_items! {
-#[derive(Clone)]
-struct AssetHolderListItem {
-    /// Canonical balance-partition literal: the holder row identity.
-    partition_id: String,
-    canonical_id: String,
-    asset: String,
-    asset_alias: Option<String>,
-    scope: String,
-    quantity: iroha_primitives::numeric::Quantity,
-}
-fn live_asset_holder_item(
-    asset_id: &AssetId,
-    quantity: &iroha_primitives::numeric::Quantity,
-    asset: &str,
-    asset_alias: Option<&String>,
-) -> AssetHolderListItem {
-    // `AssetId` uniquely keys `(account, definition, scope)`, so one indexed asset entry is
-    // already one holder partition; retaining a second aggregation map cannot combine rows.
-    AssetHolderListItem {
-        partition_id: asset_id.canonical_literal(),
-        canonical_id: asset_id.account().to_string(),
-        asset: asset.to_owned(),
-        asset_alias: asset_alias.cloned(),
-        scope: asset_balance_scope_literal(asset_id.scope()),
-        quantity: quantity.clone(),
-    }
-}
 #[cfg(test)]
 fn accumulate_asset_holder_quantity(
     map: &mut BTreeMap<
