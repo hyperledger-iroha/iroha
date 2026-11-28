@@ -68,6 +68,13 @@ pub const RAM_LFE_V1_NORMAL_COEFFICIENT_MAGNITUDE: u16 = (RAM_LFE_V1_PLAINTEXT_M
 
 /// Operand forms stored for every gate; a gate of fewer operands leaves the rest zero.
 const GATE_OPERANDS: usize = 3;
+
+/// Scalar offset of gate `g`: each earlier gate `i` has three rows of
+/// `BASE + i` coefficients. The class bounds `g` to at most 319.
+const fn gate_operand_offset(g: usize) -> usize {
+    GATE_OPERANDS * g * (2 * RAM_LFE_V1_NORMAL_BASE_COLUMNS + g - 1) / 2
+}
+
 /// A tape has at least one output, so at most 255 instructions are gates.
 const MAX_NONLINEAR_GATES: u16 = 255;
 const MAX_OUTPUTS: u16 = 64;
@@ -367,7 +374,7 @@ pub(super) fn dot(form: &[u16], values: &[u16]) -> u16 {
 pub struct RamLfeNormalFormV1 {
     class: RamLfeClassV1,
     report: RamLfeClassReportV1,
-    /// Scalars stored for each form: the widest form of the class.
+    /// Scalars stored for each output or machine row: the widest form of the class.
     stride: usize,
     gates: usize,
     outputs: usize,
@@ -449,10 +456,9 @@ impl RamLfeNormalFormV1 {
         if operand >= self.gate_kind(gate)?.operand_count() {
             return None;
         }
-        let start = (gate * GATE_OPERANDS + operand) * self.stride;
-        self.operands
-            .0
-            .get(start..start + RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate)
+        let width = RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate;
+        let start = gate_operand_offset(gate) + operand * width;
+        self.operands.0.get(start..start + width)
     }
 
     /// One ordered output: an affine form over every column.
@@ -498,9 +504,11 @@ impl RamLfeNormalFormV1 {
         values.extend(memory.lanes());
         for gate in 0..self.gates {
             let kind = RamLfeNormalGateKindV1::from_code(self.kinds.0[gate]);
+            let base = gate_operand_offset(gate);
+            let width = values.0.len();
             let operand = |index: usize| {
-                let start = (gate * GATE_OPERANDS + index) * self.stride;
-                dot(&self.operands.0[start..start + values.0.len()], &values.0)
+                let start = base + index * width;
+                dot(&self.operands.0[start..start + width], &values.0)
             };
             let result = match kind {
                 RamLfeNormalGateKindV1::Mul => multiply(operand(0), operand(1)),
@@ -604,7 +612,7 @@ impl Folding {
             state,
             column_depths: Scalars::zeroed(stride)?,
             kinds: Scalars::with_capacity(gates)?,
-            operands: Scalars::with_capacity(gates * GATE_OPERANDS * stride)?,
+            operands: Scalars::with_capacity(gate_operand_offset(gates))?,
             output_forms: Scalars::with_capacity(usize::from(shape.outputs) * stride)?,
         })
     }
@@ -662,20 +670,16 @@ impl Folding {
             })
             .max()
             .unwrap_or(0);
-        for operand in 0..GATE_OPERANDS {
-            match registers.get(operand) {
-                Some(&register) => {
-                    let row = self.register(register);
-                    self.operands.extend(&self.state.0[row]);
-                }
-                None => {
-                    for _ in 0..self.stride {
-                        self.operands.push(0);
-                    }
-                }
-            }
-        }
         let column = RAM_LFE_V1_NORMAL_BASE_COLUMNS + self.gates;
+        for &register in registers {
+            let start = self.register(register).start;
+            self.operands.extend(&self.state.0[start..start + column]);
+        }
+        // Absent operands have a zero row at this gate's width. No future
+        // gate result exists yet, so none needs a coefficient in these rows.
+        let end = gate_operand_offset(self.gates + 1);
+        assert!(end <= self.operands.0.capacity(), "bounded normal form");
+        self.operands.0.resize(end, 0);
         self.kinds.push(kind.code());
         self.column_depths.0[column] = depth;
         self.depth = self.depth.max(depth);

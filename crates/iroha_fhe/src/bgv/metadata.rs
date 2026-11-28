@@ -159,15 +159,6 @@ pub(super) fn transfer_scratch(profile: &BgvProfile) -> Result<usize, PlanMetada
         .max(modulus))
 }
 
-/// `SlotEncoding::new`'s public interpolation buffer; its inline value is Copy.
-pub(super) fn encoding_scratch(slots: usize) -> Result<usize, PlanMetadataError> {
-    sum(&[
-        size_of::<SlotEncoding>(),
-        size_of::<Vec<u64>>(),
-        words(slots)?,
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

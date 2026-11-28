@@ -172,6 +172,10 @@ name = "ed25519_hotpaths"
 harness = false
 
 [[bench]]
+name = "ram_lfe_preparation"
+harness = false
+
+[[bench]]
 name = "parliament_crypto"
 harness = false
 required-features = ["bls"]

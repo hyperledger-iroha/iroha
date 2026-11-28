@@ -1205,6 +1205,11 @@ class, refuses what class membership refuses, and returns the private normal
 form (`RamLfeNormalFormV1`). That owner holds the gates with their operand
 forms, the output forms, the forms the registers and lanes hold at the end,
 the multiplication depth and the class accounting.
+Gate `g` can read only the `97 + g` columns that already exist. The owner
+packs three rows of that width per gate and reserves their triangular sum
+once per class. The maximum gate-operand payload is 342,720 bytes for
+`bounded.v1` and 489,984 bytes for `refresh.v1`. Output and machine rows
+retain the full class width.
 `RamLfeNormalFormV1::evaluate` and
 `evaluate_final_state` run it on plaintext. `RamLfeNormalShapeV1::of` is the
 largest normal form of a class and `RamLfeNormalRoleV1::of` the role of an

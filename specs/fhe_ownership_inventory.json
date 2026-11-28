@@ -1492,7 +1492,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::centered_residues", "centered_magnitude"],
-      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude"],
+      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::slot_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::canonicalize_i64", "add_mod_canonical_u64", "reduce_once_u64", "select_i64"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
      }
@@ -1513,7 +1513,6 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::eq"],
-      "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::slot_mask"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::exceeds_half_bit"]
      }
@@ -6369,6 +6368,7 @@
      "Scalars::zeroed",
      "allocation_error",
      "dot",
+     "gate_operand_offset",
      "ram_lfe_reference_normalize_v1",
      "ram_lfe_v1_centered_scalar",
      "reserve"
@@ -6449,6 +6449,7 @@
      "HiddenRamFheProgramBuilder::fmt",
      "HiddenRamFheProgramBuilder::push",
      "Tape::drop",
+     "Tape::eq",
      "Tape::initialized",
      "Tape::new",
      "codec_error",
@@ -6907,7 +6908,6 @@
      "PlanMetadataRequirement::repeated",
      "PlanMetadataRequirement::retained_bytes",
      "add",
-     "encoding_scratch",
      "geometry",
      "mul",
      "shape_heap",
@@ -13374,6 +13374,7 @@
    "tasks": ["R.0", "R.6", "R.8", "C.3", "R.3", "R.7"],
    "summary": "RAM-LFE policy, backend, program, trace and canonical V1 owners, including the HKDF backend and the phone nullifier derivation recorded in the hkdf section. Includes the unqualified affine and complete generic bounded BGV evaluators of canonical normal forms under a fixed padded public schedule; runtime activation, normalization proof and circuit privacy remain incomplete.",
    "files": [
+    {"path": "crates/iroha_crypto/benches/ram_lfe_preparation.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true},
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/affine_secret.rs", "patterns": ["bfv", "ram_lfe"]},
     {
@@ -13472,7 +13473,7 @@
    "tasks": ["C.2", "R.6"],
    "summary": "Crate facade, manifest and captured identity fixtures that name the BFV and RAM-LFE types.",
    "files": [
-    {"path": "crates/iroha_crypto/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ntt"]},
+    {"path": "crates/iroha_crypto/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ntt", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/lib.rs", "patterns": ["bfv", "fhe", "hkdf", "ram_lfe"]},
     {"path": "crates/iroha_crypto/tests/manual_scalar_identity.rs", "patterns": ["bfv"], "test_only": true}
    ]

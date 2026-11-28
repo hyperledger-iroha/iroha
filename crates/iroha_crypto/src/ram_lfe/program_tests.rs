@@ -231,6 +231,25 @@ fn builder_enforces_indexes_immediates_outputs_and_capacity_and_leaves_rank_to_c
 }
 
 #[test]
+fn tape_equality_covers_distant_slots_and_private_count() {
+    use HiddenRamFheInstruction::*;
+    let mut instructions = [LoadInput(0, 0); BFV_PROGRAM_MAX_INSTRUCTIONS];
+    instructions[1] = Output(0);
+    let full = build(&instructions).unwrap();
+    assert_eq!(full, build(&instructions).unwrap());
+    for index in [0, BFV_PROGRAM_MAX_INSTRUCTIONS - 1] {
+        instructions[index] = LoadInput(0, 1);
+        assert_ne!(full, build(&instructions).unwrap());
+        instructions[index] = LoadInput(0, 0);
+    }
+
+    // LoadInput(0, 0) occupies an all-zero slot, identical to unused padding.
+    let shorter = build(&instructions[..2]).unwrap();
+    assert_eq!(shorter.0.tape.bytes, full.0.tape.bytes);
+    assert_ne!(shorter, full);
+}
+
+#[test]
 fn clones_share_and_final_owner_clears_real_private_cells() {
     use HiddenRamFheInstruction::*;
     CLEARED.with_borrow_mut(|count| *count = Some(0));

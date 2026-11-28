@@ -1476,11 +1476,13 @@ fn class_shape_is_a_function_of_the_class_and_every_bound_is_reached() {
     let normal = reached(RamLfeClassV1::Affine, &tape);
     assert_eq!(normal.output_count(), 64);
     assert_eq!(normal.columns(), 97);
+    assert!(normal.operands.0.is_empty());
 
     let (_, tape) = family("bounded.selects");
     let normal = reached(RamLfeClassV1::Bounded, &tape);
     assert_eq!(normal.gate_count(), 255);
     assert_eq!(normal.columns(), 352);
+    assert_eq!(size_of_val(normal.operands.0.as_slice()), 342_720);
     assert_eq!(normal.ciphertext_multiplications(), 2550);
     let (_, tape) = family("bounded.rank_chain_outputs");
     let normal = reached(RamLfeClassV1::Bounded, &tape);
@@ -1490,6 +1492,7 @@ fn class_shape_is_a_function_of_the_class_and_every_bound_is_reached() {
     assert_eq!(normal.report().refresh_count(), 64);
     assert_eq!(normal.gate_count(), 319);
     assert_eq!(normal.columns(), 416);
+    assert_eq!(size_of_val(normal.operands.0.as_slice()), 489_984);
 
     // The bounds are reached together, not only one by one. One tape of 255
     // nonlinear instructions and one output has the gates, the refreshes, the
@@ -1707,7 +1710,7 @@ fn normal_form_is_redacted_and_its_buffers_clear_on_success_and_error() {
         RAM_LFE_V1_TRACE_ROW_SCALARS * stride
             + stride
             + gates
-            + gates * GATE_OPERANDS * stride
+            + (BASE..BASE + gates).sum::<usize>() * GATE_OPERANDS
             + outputs * stride
     };
 
@@ -1863,7 +1866,7 @@ fn normal_form_buffers_clear_during_unwinding() {
     let written = RAM_LFE_V1_TRACE_ROW_SCALARS * stride
         + stride
         + 2
-        + 2 * GATE_OPERANDS * stride
+        + (BASE + BASE + 1) * GATE_OPERANDS
         + 2 * stride;
 
     // Unwind: a panic while the form is live clears it.

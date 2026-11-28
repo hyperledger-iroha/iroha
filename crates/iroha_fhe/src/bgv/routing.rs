@@ -209,7 +209,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
             size_of::<Vec<u32>>(),
             mul(bits, size_of::<u32>())?,
             super::metadata::transfer_scratch(profile)?,
-            super::metadata::encoding_scratch(slots)?,
+            size_of::<SlotEncoding>(),
         ])?;
         Ok(super::PlanMetadataRequirement {
             inline_bytes: size_of::<Self>(),
