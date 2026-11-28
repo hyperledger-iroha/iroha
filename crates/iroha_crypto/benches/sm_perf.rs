@@ -6,7 +6,7 @@ use chacha20poly1305::{
 };
 use criterion::{BenchmarkId, Criterion, Throughput};
 use iroha_crypto::{
-    Algorithm, KeyPair, PrivateKey, Signature,
+    Algorithm, KeyPair, PrivateKey, PublicKey, Signature,
     sm::{Sm2PrivateKey, Sm3Digest, Sm4Key, SmIntrinsicPolicy},
 };
 use sha2::{Digest, Sha256};
@@ -40,6 +40,16 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
         });
     });
     sign_group.finish();
+    let mut keygen = c.benchmark_group("sm2_key_derivation");
+    let seed = b"iroha-sm2-bench-seed";
+    let pair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Sm2).unwrap();
+    keygen.bench_function("seeded_pair", |b| {
+        b.iter(|| KeyPair::try_from_seed(black_box(seed).to_vec(), Algorithm::Sm2).unwrap())
+    });
+    keygen.bench_function("compact_public", |b| {
+        b.iter(|| PublicKey::from_private_key(black_box(pair.private_key())).unwrap())
+    });
+    keygen.finish();
     let mut verify_group = c.benchmark_group("sm2_vs_ed25519_verify");
     verify_group.sample_size(60);
     verify_group.measurement_time(Duration::from_secs(6));
@@ -229,26 +239,28 @@ fn bench_sm4_ccm(c: &mut Criterion) {
     let key = Sm4Key::new([0x11; 16]);
     let nonce: &[u8] = &[0x22; 12];
     let aad = [0x33; 16];
-    let plaintext = [0x44; 1024];
-    group.throughput(Throughput::Bytes(plaintext.len() as u64));
-    let (ciphertext, tag) = key.encrypt_ccm(nonce, &aad, &plaintext, 16).unwrap();
-    group.bench_function("encrypt", |b| {
-        b.iter(|| {
-            key.encrypt_ccm(black_box(nonce), &aad, black_box(&plaintext), black_box(16))
+    for len in [63, 64, 128, 1024, 65536] {
+        let plaintext = vec![0x44; len];
+        group.throughput(Throughput::Bytes(len as u64));
+        let (ciphertext, tag) = key.encrypt_ccm(nonce, &aad, &plaintext, 16).unwrap();
+        group.bench_function(BenchmarkId::new("encrypt", len), |b| {
+            b.iter(|| {
+                key.encrypt_ccm(black_box(nonce), &aad, black_box(&plaintext), black_box(16))
+                    .unwrap()
+            });
+        });
+        group.bench_function(BenchmarkId::new("decrypt", len), |b| {
+            b.iter(|| {
+                key.decrypt_ccm(
+                    black_box(nonce),
+                    &aad,
+                    black_box(&ciphertext),
+                    black_box(&tag),
+                )
                 .unwrap()
+            });
         });
-    });
-    group.bench_function("decrypt", |b| {
-        b.iter(|| {
-            key.decrypt_ccm(
-                black_box(nonce),
-                &aad,
-                black_box(&ciphertext),
-                black_box(&tag),
-            )
-            .unwrap()
-        });
-    });
+    }
     group.finish();
 }
 

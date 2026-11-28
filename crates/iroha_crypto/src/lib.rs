@@ -439,12 +439,8 @@ impl KeyPair {
                 let private =
                     sm::Sm2PrivateKey::try_random(sm::Sm2PublicKey::default_distid(), &mut rng)
                         .map_err(|err| Error::KeyGen(err.to_string()))?;
-                let public_key = private
-                    .try_public_key()
-                    .and_then(Sm2PublicKey::into_compact)
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
                 let private_key = PrivateKey(Box::new(Secret::new(PrivateKeyInner::Sm2(private))));
-                KeyPair::new(public_key, private_key)
+                Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
             Algorithm::MlDsa => Err(Error::UnsupportedImplementation(
@@ -557,16 +553,11 @@ impl KeyPair {
             #[cfg(feature = "sm")]
             Algorithm::Sm2 => {
                 let seed = Zeroizing::new(seed);
-                let private_inner =
+                let private =
                     sm::Sm2PrivateKey::from_seed(Sm2PublicKey::default_distid(), seed.as_slice())
                         .map_err(|err| Error::KeyGen(err.to_string()))?;
-                let public_key = private_inner
-                    .try_public_key()
-                    .and_then(Sm2PublicKey::into_compact)
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
-                let private_key =
-                    PrivateKey(Box::new(Secret::new(PrivateKeyInner::Sm2(private_inner))));
-                KeyPair::new(public_key, private_key)
+                let private_key = PrivateKey(Box::new(Secret::new(PrivateKeyInner::Sm2(private))));
+                Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
             Algorithm::MlDsa => {
@@ -731,6 +722,14 @@ impl KeyPair {
             return KeyPair::new(public_key, private_key);
         }
         let public_key = PublicKey::from_private_key(&private_key)?;
+        #[cfg(feature = "sm")]
+        if private_key.algorithm() == Algorithm::Sm2 {
+            // SM2 derivation already produces the canonical point for this scalar and DistID.
+            return Ok(Self {
+                public_key,
+                private_key,
+            });
+        }
         Self::new(public_key, private_key)
     }
 }
@@ -1906,11 +1905,14 @@ impl PublicKeyCompact {
         algorithm as u8
     }
     fn new(algorithm: Algorithm, payload: &[u8]) -> Self {
-        // Use stable discriminants matching `Algorithm::try_from(u8)` below.
-        let algorithm = Self::algorithm_tag(algorithm);
-        let mut bytes = Vec::with_capacity(1 + payload.len());
-        bytes.push(algorithm);
-        bytes.extend_from_slice(payload);
+        Self::from_payload_parts(algorithm, [payload])
+    }
+    fn from_payload_parts<const N: usize>(algorithm: Algorithm, parts: [&[u8]; N]) -> Self {
+        let mut bytes = Vec::with_capacity(1 + parts.iter().map(|part| part.len()).sum::<usize>());
+        bytes.push(Self::algorithm_tag(algorithm));
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
         Self {
             algorithm_and_payload: ConstVec::new(bytes),
         }
@@ -2105,8 +2107,7 @@ impl PublicKey {
             #[cfg(feature = "sm")]
             PrivateKeyInner::Sm2(key) => {
                 return key
-                    .try_public_key()
-                    .and_then(Sm2PublicKey::into_compact)
+                    .try_compact_public_key()
                     .map_err(|err| Error::KeyGen(err.to_string()));
             }
         };

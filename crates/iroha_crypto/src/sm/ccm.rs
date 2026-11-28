@@ -12,11 +12,9 @@ use crate::Error;
 const BLOCK_SIZE: usize = 16;
 
 /// A0 and B0 share the nonce and L field. B0 also encodes the tag size,
-/// presence of AAD and payload size. Validate their geometry once per message.
+/// presence of AAD and payload size. Keep B0 and derive A0 and tag width from it.
 pub(super) struct Headers {
-    counter0: u128,
     b0: [u8; BLOCK_SIZE],
-    tag_len: usize,
 }
 
 impl Headers {
@@ -42,32 +40,33 @@ impl Headers {
                 "SM4-CCM payload length exceeds supported range".into(),
             ));
         }
-        let mut prefix = [0; BLOCK_SIZE];
-        prefix[0] = (l - 1) as u8;
-        prefix[1..1 + nonce.len()].copy_from_slice(nonce);
-        let counter0 = u128::from_be_bytes(prefix);
-        let mut b0 = (counter0 | len as u128).to_be_bytes();
-        b0[0] |= (u8::from(has_aad) << 6) | (((tag_len as u8 - 2) / 2) << 3);
-        Ok(Self {
-            counter0,
-            b0,
-            tag_len,
-        })
+        let mut b0 = (len as u128).to_be_bytes();
+        b0[0] = (u8::from(has_aad) << 6) | (((tag_len as u8 - 2) / 2) << 3) | (l - 1) as u8;
+        b0[1..1 + nonce.len()].copy_from_slice(nonce);
+        Ok(Self { b0 })
     }
 
-    fn apply_keystream(&self, cipher: &Sm4, buffer: &mut [u8]) {
-        // The validated L-byte payload length also bounds the block count, so
-        // adding the index cannot carry into the nonce on any pointer width.
-        for (index, chunk) in buffer.chunks_mut(BLOCK_SIZE).enumerate() {
-            let mut stream = (self.counter0 + 1 + index as u128).to_be_bytes();
-            cipher.encrypt_block((&mut stream).into());
-            for (byte, mask) in chunk.iter_mut().zip(stream) {
-                *byte ^= mask;
-            }
-        }
+    fn counter0(&self) -> u128 {
+        // B0 encodes L-1 in its low three flag bits. A0 has the same nonce,
+        // clear authentication flags and an all-zero L-byte counter.
+        let mut a0 = self.b0;
+        a0[0] &= 7;
+        let l = usize::from(a0[0]) + 1;
+        a0[BLOCK_SIZE - l..].fill(0);
+        u128::from_be_bytes(a0)
     }
 
-    fn masked_tag(&self, cipher: &Sm4, aad: &[u8], plaintext: &[u8]) -> [u8; BLOCK_SIZE] {
+    fn tag_len(&self) -> usize {
+        2 + 2 * usize::from((self.b0[0] >> 3) & 7)
+    }
+
+    fn masked_tag(
+        &self,
+        counter0: u128,
+        cipher: &Sm4,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> [u8; BLOCK_SIZE] {
         let mut state = self.b0;
         cipher.encrypt_block((&mut state).into());
         if !aad.is_empty() {
@@ -78,7 +77,7 @@ impl Headers {
             mac_update(cipher, &mut state, &aad[head_len..]);
         }
         mac_update(cipher, &mut state, plaintext);
-        let mut s0 = self.counter0.to_be_bytes();
+        let mut s0 = counter0.to_be_bytes();
         cipher.encrypt_block((&mut s0).into());
         for (byte, mask) in state.iter_mut().zip(s0) {
             *byte ^= mask;
@@ -93,10 +92,11 @@ impl Headers {
         plaintext: &[u8],
     ) -> (Vec<u8>, Vec<u8>) {
         let cipher = Sm4::new(key.into());
-        let tag = self.masked_tag(&cipher, aad, plaintext);
+        let counter0 = self.counter0();
+        let tag = self.masked_tag(counter0, &cipher, aad, plaintext);
         let mut ciphertext = plaintext.to_vec();
-        self.apply_keystream(&cipher, &mut ciphertext);
-        (ciphertext, tag[..self.tag_len].to_vec())
+        apply_keystream(counter0, key, &cipher, &mut ciphertext);
+        (ciphertext, tag[..self.tag_len()].to_vec())
     }
 
     pub(super) fn decrypt(
@@ -107,14 +107,47 @@ impl Headers {
         tag: &[u8],
     ) -> Result<Vec<u8>, Error> {
         let cipher = Sm4::new(key.into());
+        let counter0 = self.counter0();
         let mut plaintext = ciphertext.to_vec();
-        self.apply_keystream(&cipher, &mut plaintext);
-        let expected = self.masked_tag(&cipher, aad, &plaintext);
-        if bool::from(expected[..self.tag_len].ct_eq(tag)) {
+        apply_keystream(counter0, key, &cipher, &mut plaintext);
+        let expected = self.masked_tag(counter0, &cipher, aad, &plaintext);
+        if bool::from(expected[..self.tag_len()].ct_eq(tag)) {
             Ok(plaintext)
         } else {
             plaintext.zeroize();
             Err(Error::Other("SM4-CCM decryption failed".into()))
+        }
+    }
+}
+
+fn apply_keystream(counter0: u128, key: &[u8; 16], cipher: &Sm4, buffer: &mut [u8]) {
+    // A1 starts the payload. The validated L-byte length bounds the block
+    // count, so the portable counter cannot carry into the encoded nonce.
+    let first = counter0 + 1;
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    {
+        let (groups, tail) = buffer.as_chunks_mut::<64>();
+        if !groups.is_empty() {
+            let start = first.to_be_bytes();
+            let prefix = start.first_chunk::<12>().expect("128-bit counter");
+            if let Some(blocks) =
+                super::sm_accel::xor_ctr32_groups(key, prefix, first as u32, groups)
+            {
+                xor_counter_portable(cipher, first + u128::from(blocks), tail);
+                return;
+            }
+        }
+    }
+    let _ = key;
+    xor_counter_portable(cipher, first, buffer);
+}
+
+fn xor_counter_portable(cipher: &Sm4, first: u128, buffer: &mut [u8]) {
+    for (index, chunk) in buffer.chunks_mut(BLOCK_SIZE).enumerate() {
+        let mut stream = (first + index as u128).to_be_bytes();
+        cipher.encrypt_block((&mut stream).into());
+        for (byte, mask) in chunk.iter_mut().zip(stream) {
+            *byte ^= mask;
         }
     }
 }
@@ -138,8 +171,13 @@ fn aad_header(len: u64) -> ([u8; BLOCK_SIZE], usize) {
 
 // XOR with the zero-padded last block by leaving the rest of the state intact.
 fn mac_update(cipher: &Sm4, state: &mut [u8; BLOCK_SIZE], data: &[u8]) {
-    for chunk in data.chunks(BLOCK_SIZE) {
-        for (byte, input) in state.iter_mut().zip(chunk) {
+    let (blocks, tail) = data.as_chunks::<BLOCK_SIZE>();
+    for block in blocks {
+        *state = (u128::from_ne_bytes(*state) ^ u128::from_ne_bytes(*block)).to_ne_bytes();
+        cipher.encrypt_block((&mut *state).into());
+    }
+    if !tail.is_empty() {
+        for (byte, input) in state.iter_mut().zip(tail) {
             *byte ^= input;
         }
         cipher.encrypt_block((&mut *state).into());
@@ -149,6 +187,60 @@ fn mac_update(cipher: &Sm4, state: &mut [u8; BLOCK_SIZE], data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_header_recovers_counter_and_tag_for_every_width() {
+        assert_eq!(core::mem::size_of::<Headers>(), BLOCK_SIZE);
+        let nonce: [u8; 13] = core::array::from_fn(|i| 0xd0 + i as u8);
+        for n in 7..=13 {
+            let l = 15 - n;
+            let mut a0 = [0; 16];
+            a0[0] = (l - 1) as u8;
+            a0[1..1 + n].copy_from_slice(&nonce[..n]);
+            for tag_len in (4..=16).step_by(2) {
+                for aad in [false, true] {
+                    let headers = Headers::new(&nonce[..n], tag_len, aad, 0xfe7c).unwrap();
+                    assert_eq!(headers.counter0().to_be_bytes(), a0);
+                    assert_eq!(headers.tag_len(), tag_len);
+                    assert_eq!(&headers.b0[14..], &[0xfe, 0x7c]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_keystream_preserves_every_nonce_width_and_tail() {
+        let key = core::array::from_fn(|i| (i * 19 + 3) as u8);
+        let nonce: [u8; 13] = core::array::from_fn(|i| (i * 23 + 197) as u8);
+        let cipher = Sm4::new((&key).into());
+        let input: Vec<_> = (0..(65 * 64 + 63)).map(|i| (i * 47) as u8).collect();
+        for nonce_len in 7..=13 {
+            let headers = Headers::new(&nonce[..nonce_len], 16, true, input.len()).unwrap();
+            let mut expected = input.clone();
+            xor_counter_portable(&cipher, headers.counter0() + 1, &mut expected);
+            for len in (128..192).chain([0, 63, 64, input.len()]) {
+                let mut actual = input[..len].to_vec();
+                apply_keystream(headers.counter0(), &key, &cipher, &mut actual);
+                assert_eq!(
+                    actual,
+                    &expected[..len],
+                    "nonce length {nonce_len}, payload {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_crossing_the_low_word_carry_uses_the_full_counter() {
+        let key = [0x72; 16];
+        let cipher = Sm4::new((&key).into());
+        let counter0 = 0x0763_bae4_2d90_15f1_1122_3344_ffff_fffdu128;
+        let mut actual = [0x45; 129];
+        let mut expected = actual;
+        xor_counter_portable(&cipher, counter0 + 1, &mut expected);
+        apply_keystream(counter0, &key, &cipher, &mut actual);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn aad_length_prefix_transitions() {

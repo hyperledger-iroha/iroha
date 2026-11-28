@@ -248,6 +248,39 @@ fn observe_allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
 
 #[cfg(feature = "sm")]
 #[test]
+fn sm2_derives_directly_into_one_compact_key_allocation() {
+    use iroha_crypto::{
+        PrivateKey, Sm2PrivateKey, Sm2PublicKey, sm::encode_sm2_private_key_payload,
+    };
+
+    let _serial = SERIAL.lock().unwrap();
+    for id in [
+        "",
+        Sm2PublicKey::DEFAULT_DISTID,
+        "署名者-é",
+        &"a".repeat(8191),
+    ] {
+        let raw = [0x23; 32];
+        let key = Sm2PrivateKey::from_bytes(id, &raw).unwrap();
+        let (cloned, calls) = observe_allocations(|| key.clone());
+        assert_eq!(
+            calls,
+            usize::from(!id.is_empty() && id != Sm2PublicKey::DEFAULT_DISTID)
+        );
+        drop(cloned);
+        let payload = encode_sm2_private_key_payload(id, &raw).unwrap();
+        let private = PrivateKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
+        let (compact, calls) =
+            observe_allocations(|| PublicKey::from_private_key(&private).unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(compact.try_to_bytes().unwrap().1.len(), 2 + id.len() + 65);
+        drop(compact);
+        assert_eq!(FREES.load(SeqCst), 1);
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
 fn sm2_der_export_allocates_only_the_encoded_signature() {
     let _serial = SERIAL.lock().unwrap();
     for (r, s) in [([0x81; 32], [0x82; 32]), ([0; 32], [1; 32])] {
