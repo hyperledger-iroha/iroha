@@ -61,6 +61,25 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
         });
     });
     verify_group.finish();
+
+    let mut identity_group = c.benchmark_group("sm2_identity");
+    let sec1 = sm2_public.to_sec1_bytes(false);
+    for (label, distid) in [
+        ("standard", iroha_crypto::sm::Sm2PublicKey::DEFAULT_DISTID),
+        ("custom", "1234567812345679"),
+    ] {
+        let payload = iroha_crypto::sm::encode_sm2_public_key_payload(distid, &sec1)
+            .expect("valid SM2 payload");
+        identity_group.bench_function(BenchmarkId::new("compute_z", label), |b| {
+            b.iter(|| sm2_public.compute_z(black_box(distid)).unwrap());
+        });
+        identity_group.bench_function(BenchmarkId::new("parse_compact", label), |b| {
+            b.iter(|| {
+                iroha_crypto::PublicKey::from_bytes(Algorithm::Sm2, black_box(&payload)).unwrap()
+            });
+        });
+    }
+    identity_group.finish();
 }
 /// Measures SM3 hashing throughput against SHA-256 on typical payloads.
 fn bench_sm3_vs_sha256(c: &mut Criterion) {

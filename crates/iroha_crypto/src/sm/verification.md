@@ -2,7 +2,9 @@
 
 Compact SM2 keys contain the exact UTF-8 distinguishing identifier and canonical
 uncompressed SEC1 point. `verification::BorrowedKey` borrows that envelope and
-keeps the parsed point and 32-byte identity hash inline. Compact verification,
+its validated identifier and keeps the parsed point inline. It computes ZA
+from the canonical coordinate bytes when verifying a signature. Operations
+that only validate or store the compact key skip this hash. Compact verification,
 including typed signatures and admission, never copies the identifier into an
 owned verifying key or consults the generic decoded-key cache.
 
@@ -11,6 +13,13 @@ use `verification::verify`: canonical nonzero r/s parsing, SM3 over ZA and the
 message, nonzero r+s, the existing fixed point combination, and scalar reduction.
 Signing and public key/signature wire encodings are unchanged. OpenSSL selection
 for SM3/SM4 does not change this SM2 relation.
+
+For the exact identifier `1234567812345678`, the implementation shares the
+unfinalized SM3 state after ENTL, the identifier and the four curve constants.
+This 146-byte prefix contains two full SM3 blocks. Each calculation appends
+the current key's coordinates to a local copy and finalizes its own ZA.
+Other identifiers use their exact UTF-8 bytes. The prefix occupies one fixed
+process-wide slot independent of the number of keys or identifiers.
 
 The bounded parser reports fixed internal reasons. Public ParseError adapters
 still allocate their original diagnostic String. Neither those errors nor an
@@ -24,15 +33,10 @@ message/hash mutations; and zero-allocation cold/repeated ordinary, typed and
 admission verification. Differential tests use the pinned native primitive only
 as a test oracle; there is one production verification relation.
 
-The combined verification point must be finite. The B6/B7 relation uses affine
-coordinates; infinity has no such coordinates. The Iroha owner explicitly
-rejects the identity before requesting x. This is an intentional correctness
-change from pinned `sm2` 0.13.3, whose `primeorder` 0.13.6 identity sentinel
-exposes x=0. For a known key d, r=e and s=−r·d/(1+d) produce nonzero r, s, and
-t while the combined point is infinity. The regression proves that geometry
-and requires owned, borrowed, ordinary, and admission verification to reject.
-This construction uses a known private key; it is an invalid-signature
-acceptance counterexample, not evidence of forgery against unknown keys.
+The combined verification point must be finite because the B6/B7 relation
+uses its affine x coordinate. Iroha and the pinned `sm2` 0.14.0 verifier both
+reject the identity before extracting x. The regression exercises the identity
+through owned, borrowed, ordinary and admission verification.
 
 The finite-point requirement follows from the affine-coordinate operation in
 [the published SM2 algorithm, B6/B7](https://datatracker.ietf.org/doc/html/draft-shen-sm2-ecdsa-02#section-5.3.1).

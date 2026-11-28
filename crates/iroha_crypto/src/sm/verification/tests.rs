@@ -12,6 +12,44 @@ fn envelope(distid: &str) -> (Sm2PrivateKey, Vec<u8>) {
 }
 
 #[test]
+fn shared_standard_prefix_binds_each_point_and_spellings_remain_distinct() {
+    assert_eq!(
+        identity_hash(SM2_DISTID_INITIAL, &AffinePoint::IDENTITY),
+        Err(KeyRejection::InvalidPoint)
+    );
+    let points = [
+        ProjectivePoint::generator().to_affine(),
+        (ProjectivePoint::generator() * Scalar::from(2u64)).to_affine(),
+    ];
+    for point in &points {
+        let encoded = point.to_sec1_point(false);
+        for distid in [
+            SM2_DISTID_INITIAL,
+            "1234567812345679",
+            "",
+            SM2_DISTID_INITIAL,
+        ] {
+            let expected = Sm3::new_with_prefix(identity_bits(distid).unwrap().to_be_bytes())
+                .chain_update(distid.as_bytes())
+                .chain_update(SM2_EQUATION_A_BYTES)
+                .chain_update(SM2_EQUATION_B_BYTES)
+                .chain_update(SM2_GENERATOR_X_BYTES)
+                .chain_update(SM2_GENERATOR_Y_BYTES)
+                .chain_update(&encoded.as_bytes()[1..])
+                .finalize();
+            let mut payload = (distid.len() as u16).to_be_bytes().to_vec();
+            payload.extend_from_slice(distid.as_bytes());
+            payload.extend_from_slice(encoded.as_bytes());
+            assert_eq!(identity_hash(distid, point).unwrap()[..], expected[..]);
+            assert_eq!(
+                BorrowedKey::parse(&payload).unwrap().identity_hash()[..],
+                expected[..]
+            );
+        }
+    }
+}
+
+#[test]
 fn borrowed_identity_and_payload_retain_original_bytes_at_every_boundary() {
     let maximum = "x".repeat(8191);
     for distid in ["", "署名者-é", "署名者-e\u{301}", maximum.as_str()] {
@@ -27,7 +65,7 @@ fn borrowed_identity_and_payload_retain_original_bytes_at_every_boundary() {
         );
         assert_eq!(point_bytes.len(), 65);
         assert_eq!(
-            key.identity_hash,
+            key.identity_hash(),
             private.public_key().compute_z(distid).unwrap()
         );
         let signature = private.sign(b"identity boundary");
@@ -196,7 +234,7 @@ fn infinite_combined_point_is_rejected_by_every_public_verification_path() {
     let payload = encode_sm2_public_key_payload(distid, &owned.to_sec1_bytes(false)).unwrap();
     let borrowed = BorrowedKey::parse(&payload).unwrap();
     let message = b"SM2 verification must reject the identity point";
-    let digest: [u8; 32] = Sm3::new_with_prefix(borrowed.identity_hash)
+    let digest: [u8; 32] = Sm3::new_with_prefix(borrowed.identity_hash())
         .chain_update(message)
         .finalize()
         .into();

@@ -58,6 +58,28 @@ cache disappeared. The total section size including alignment fell from
 3,384 to 2,232 bytes. Encryption consumes each key as it is generated.
 Decryption reads the expanded schedule in reverse.
 
+### SM2 compact-key parsing and identity hashing on Apple M3 Max
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Parse a compact key with the standard 16-byte identifier | 955 ns | 254 ns |
+| Parse a compact key with a different 16-byte identifier | 955 ns | 254 ns |
+| Parse a compact key with an 8,191-byte identifier | 22.33 µs | 444 ns |
+| Compute ZA for the standard identifier | 701 ns | 375 ns |
+
+The baseline uses the parser in `e21f7d4e3b`. These are median thread CPU
+times across 20 alternating pairs, using rustc 1.99.1 at `opt-level=3`. Each
+side parsed the same prebuilt envelope 8,192 times per sample (512 for the
+maximum identifier). The parse rows time `BorrowedKey::parse` and consume
+its result. The public constructor, which also stores the key, has separate
+Criterion cases under `sm2_identity/parse_compact`.
+
+The temporary parsed key shrank from 120 to 104 bytes on this target. A single
+112-byte process-wide slot stores the standard-identifier SM3 prefix. Each
+verification still hashes its own key coordinates. The paired median ratio
+for parsing plus verifying a valid signature was 1.003×, within measurement
+noise.
+
 ### SM Performance Snapshot (Apple Silicon)
 
 Benchmarks compare scalar, runtime auto-detection, and forced NEON runs (medians, µs).

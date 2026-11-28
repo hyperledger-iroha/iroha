@@ -43,6 +43,12 @@ window non-adjacent form. Both scalars come from the public signature.
 Sparse signed digits reduce point additions while keeping the computation
 allocation-free. Private-key operations use the signing backend.
 
+Compact-key parsing validates the identifier and canonical point. Verification
+uses the original coordinate bytes when it computes the SM2 identity digest
+`ZA`. The standard identifier shares an SM3 prefix containing the identifier
+and curve constants. Each key supplies its own coordinates, and every other
+identifier uses its exact bytes and bit length.
+
 The ARM SM3 helper borrows full message blocks, uses a rolling schedule and
 reuses one 64-byte padding block. Portable SM4-GCM uses RustCrypto CTR and
 GHASH with a detached tag. It authenticates borrowed ciphertext before
