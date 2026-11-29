@@ -4224,7 +4224,8 @@
         "emit_store64_uses_bounded_indexed_offset",
         "stack_slot_offsets_do_not_truncate_large_offsets",
         "stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes",
-        "indexed_literal_fixup_is_one_word",
+        "scalar_literals_load_exact_signed_bytes_on_both_engines",
+        "indexed_literal_loads_follow_first_use_before_constructor_only_keys",
         "far_jump_fixup_uses_one_word_signed24_transfer",
         "trampoline_jump_is_always_non_linking_and_range_checked",
         "near_call_fixup_is_one_word_jal",
@@ -4502,12 +4503,13 @@
         "split_spill_cluster_reloads_once_and_reuses_a_real_register",
         "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
         "compact_branch_layout_splits_merge_heavy_and_backward_edges",
+        "compact_branch_layout_handles_nonfirst_entries_and_single_block_returns",
         "many_diamonds_and_bounded_backedges_use_direct_conditionals",
         "compile_report_excludes_dead_and_unreachable_instructions",
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "0e5d465f4692944a1b6666542bb5a8c9163e1687acf2a5fcf6338372bc33fea0"
+      "test_names_sha256": "dfb44b033af6daa1f7242d15fc65ffaaebcaa2fb4f3612c32fb6547cda38ec75"
     },
     {
       "external_fixtures": [],
@@ -4923,5 +4925,5 @@
       "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
     }
   ],
-  "test_inventory_sha256": "e681b87604d57e2c5d0a002a867cb1a5a11c987e4df72cbdddca7ba6ec483f78"
+  "test_inventory_sha256": "f183884c6580cf13b89bc97a1c0491a01653277daf0653038a2cb5597e1ab078"
 }
