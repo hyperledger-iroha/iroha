@@ -187,7 +187,8 @@ path while keeping outputs deterministic:
   `norito::wire_archive::write`. Open the file with
   `norito::wire_archive::WireArchive::open` and use
   `read(ordinal, max_wire_len)` to retrieve the exact bytes. A lookup reads
-  one record and, on a dictionary cache miss, one prefix of up to 88 KiB.
+  one record. On a cache miss it also reads the record's dictionary and,
+  when needed, the archive's first dictionary. Each is at most 88 KiB.
   Up to 64 neighboring records can share that prefix. The writer uses a
   shared dictionary when it saves more bytes than separate 16-record group
   dictionaries, counting the stored dictionaries in both totals. The reader
@@ -200,21 +201,20 @@ path while keeping outputs deterministic:
   frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
   the caller requests signed wire. The example checks restored wire equality.
 
-  On 13,941 committed blocks from 76 local banking and Mochi runs, the 258
-  original archive groups occupy **36,836,071 bytes**, down from 37,559,936.
-  The writer can share zstd entropy tables as well as byte history across
-  frames. Each trained dictionary, including those tables, fits within
-  the 88 KiB limit. Every block still has its own addressable extent.
+  On 13,941 committed blocks from 76 local banking and Mochi runs, 79
+  chain-local archives hold **35,786,296 bytes** including dictionaries,
+  indexes and footers. The previous layout occupied 36,826,969 bytes on
+  the same boundaries. Every restored wire matched its capture-time SHA-256
+  across 257,490,679 signed bytes.
 
-  Combining consecutive windows from the same chain into files of at most
-  1,088 blocks produced **79 native archives, 36,826,969 bytes** including
-  indexes and footers. On the measured APFS volume the files used
-  36,982,784 allocated bytes when written to their exact final length.
-  All 13,941 restored wires matched the capture hashes over 257,490,679
-  signed bytes. A shuffled lookup on an open file reads the requested
-  frame and, on a cache miss, one dictionary. Trained dictionaries remain
-  as decoded bytes after the first lookup and are prepared for repeated
-  use on the next lookup.
+  Dictionaries in later windows can reuse the first dictionary in the file.
+  Records carry only their zstd block stream when the directory and selected
+  dictionary supply the exact frame header. The index uses the smallest
+  whole-byte widths needed for the stored and decoded lengths in that file.
+  Opening a reader expands these lengths to offsets once. Later lookups
+  address a single record and reuse its cached dictionary. Use the matching
+  `CompactDirectoryV1` reader for these files. Regenerate indexed exports
+  from their original signed wires when adopting this layout.
 
   Reproduce the signed-wire and dense-frame comparison on the three-block
   fixture with

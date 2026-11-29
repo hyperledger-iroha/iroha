@@ -35,6 +35,7 @@ const TEMPORAL_MIN_REPEAT: usize = 80;
 const FOOTER_SIZE: u64 = 8;
 const SHARED_FRAME_LEVEL: i32 = 9;
 const DONOR_LEVEL: i32 = 18;
+const ANCHORED_DONOR_LEVEL: i32 = 19;
 const TRAINED_FRAME_LEVEL: i32 = 15;
 const TRAINED_FRAME_CACHE_BYTES: usize = 512 * 1024;
 // Use the two-byte, publicly assignable range from RFC 8878 §5.
@@ -103,19 +104,44 @@ fn compact_prefix(samples: &[&[u8]], limit: usize, min_repeat: usize) -> Result<
     Ok(prefix)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, NoritoSchema)]
-#[norito_schema(name = "norito.wire_archive.CodingV1")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum Coding {
-    Plain,
-    Zstd,
-    PrefixZstd,
-    WindowPrefixZstd,
+    Plain = 0,
+    Zstd = 1,
+    PrefixZstd = 2,
+    WindowPrefixZstd = 3,
     // First donor in a window. Its stored length selects plain or zstd bytes.
-    TrainedDictionary,
+    TrainedDictionary = 4,
+    // Later donors may use the archive's independent first donor as history.
+    AnchoredPrefix = 5,
+    AnchoredDictionary = 6,
+    // The extent and selected donor supply the single-segment zstd header.
+    ZstdBody = 7,
+    PrefixZstdBody = 8,
+    WindowPrefixZstdBody = 9,
 }
 
-#[derive(Clone, Copy, Debug, NoritoSerialize, NoritoDeserialize, NoritoSchema)]
-#[norito_schema(name = "norito.wire_archive.ExtentV1")]
+impl Coding {
+    fn framing(self) -> Self {
+        match self {
+            Self::ZstdBody => Self::Zstd,
+            Self::PrefixZstdBody => Self::PrefixZstd,
+            Self::WindowPrefixZstdBody => Self::WindowPrefixZstd,
+            other => other,
+        }
+    }
+
+    fn is_trained(self) -> bool {
+        matches!(self, Self::TrainedDictionary | Self::AnchoredDictionary)
+    }
+
+    fn is_anchored(self) -> bool {
+        matches!(self, Self::AnchoredPrefix | Self::AnchoredDictionary)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Extent {
     end: u64,
     wire_len: u64,
@@ -124,76 +150,164 @@ struct Extent {
 }
 
 #[derive(NoritoSerialize, NoritoDeserialize, NoritoSchema)]
-#[norito_schema(name = "norito.wire_archive.DirectoryV1")]
+#[norito_schema(name = "norito.wire_archive.CompactDirectoryV1")]
 struct Directory {
-    entries: Vec<Extent>,
+    table: Vec<u8>,
 }
 
-// One framed dense extent contains three eight-byte fields and a unit enum tag.
-const EXTENT_STRIDE: usize = 1 + 3 * (1 + 8) + (1 + 1);
+// Zero still needs a byte. A directory has just two widths, shared by all its rows.
+fn width(value: u64) -> usize {
+    (u64::BITS - value.leading_zeros()).div_ceil(8).max(1) as usize
+}
 
-fn directory_len(slots: usize) -> Result<usize, Error> {
-    let vector = slots
-        .checked_mul(EXTENT_STRIDE)
-        .and_then(|rows| rows.checked_add(varint_len_prefix_len(slots)))
+fn directory_len(slots: usize, stored_width: usize, wire_width: usize) -> Result<usize, Error> {
+    if !(1..=8).contains(&stored_width) || !(1..=8).contains(&wire_width) {
+        return Err(Error::LengthMismatch);
+    }
+    let table = slots
+        .checked_mul(stored_width + wire_width + 9)
+        .and_then(|rows| rows.checked_add(2))
         .ok_or(Error::LengthMismatch)?;
-    vector
-        .checked_add(varint_len_prefix_len(vector) + Header::SIZE)
+    let field = table
+        .checked_add(varint_len_prefix_len(table))
+        .ok_or(Error::LengthMismatch)?;
+    field
+        .checked_add(varint_len_prefix_len(field) + Header::SIZE)
         .ok_or(Error::LengthMismatch)
 }
 
 impl Directory {
-    fn decode_index(bytes: &[u8]) -> Result<Self, Error> {
-        // A caller's budget counts the generic field visits and canonical re-encoding.
-        // Large directories can also reach the capped default allocation allowance.
+    fn encode_index(entries: &[Extent]) -> Result<Vec<u8>, Error> {
+        let mut previous = 0;
+        let mut max_stored = 0;
+        let mut max_wire = 0;
+        for e in entries {
+            let stored = e.end.checked_sub(previous).ok_or(Error::LengthMismatch)?;
+            max_stored = max_stored.max(stored);
+            max_wire = max_wire.max(e.wire_len);
+            previous = e.end;
+        }
+        let stored_width = width(max_stored);
+        let wire_width = width(max_wire);
+        let frame_len = directory_len(entries.len(), stored_width, wire_width)?;
+        payload_len_to_usize(frame_len as u64)?;
+        let mut table = buffer(frame_len - Header::SIZE)?;
+        table.extend_from_slice(&[stored_width as u8, wire_width as u8]);
+        previous = 0;
+        for e in entries {
+            table.extend_from_slice(&(e.end - previous).to_le_bytes()[..stored_width]);
+            table.extend_from_slice(&e.wire_len.to_le_bytes()[..wire_width]);
+            table.extend_from_slice(&e.checksum.to_le_bytes());
+            table.push(e.coding as u8);
+            previous = e.end;
+        }
+        let frame = crate::encode_canonical_with_layout(&Self { table }, WireLayout::Dense)?;
+        if frame.len() != frame_len {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(frame)
+    }
+
+    fn decode_index(bytes: &[u8]) -> Result<Vec<Extent>, Error> {
+        // Preserve canonical field visits, re-encoding work and cumulative allocations.
         if crate::core::frame_accounting_active()
             || bytes.len()
                 > crate::CANONICAL_DECODE_MAX_EXTRA_ALLOCATION_BYTES
                     / crate::CANONICAL_DECODE_ALLOCATION_EXTRA_MULTIPLIER
         {
-            return crate::decode_canonical_with_layout(bytes, WireLayout::Dense);
+            return crate::core::with_decode_limits(
+                crate::canonical_decode_limits(bytes.len()),
+                || {
+                    let Self { table } =
+                        crate::decode_canonical_with_layout(bytes, WireLayout::Dense)?;
+                    Self::expand(&table)
+                },
+            );
         }
+        // Borrow the canonical dense byte vector on an ordinary open. Both its field
+        // length and its byte count must consume the entire enclosing slice.
         let flags = WireLayout::Dense.code();
         let payload = crate::canonical_frame_payload::<Self>(bytes, flags)?;
-        let (field_length, field_header) =
-            crate::core::read_len_from_slice_with_flags(payload, flags)?;
-        let field = &payload[field_header..];
-        if field.len() != field_length {
+        let (field_len, offset) = crate::core::read_len_from_slice_with_flags(payload, flags)?;
+        let field = &payload[offset..];
+        if field.len() != field_len {
             return Err(Error::LengthMismatch);
         }
-        let (count, count_header) = crate::core::read_len_from_slice_with_flags(field, flags)?;
-        let (rows, tail) = field[count_header..].as_chunks::<EXTENT_STRIDE>();
-        if rows.len() != count || !tail.is_empty() {
+        let (table_len, offset) = crate::core::read_len_from_slice_with_flags(field, flags)?;
+        let table = &field[offset..];
+        if table.len() != table_len {
             return Err(Error::LengthMismatch);
         }
+        Self::expand(table)
+    }
+
+    fn expand(table: &[u8]) -> Result<Vec<Extent>, Error> {
+        let [stored_width, wire_width, rows @ ..] = table else {
+            return Err(Error::LengthMismatch);
+        };
+        let stored_width = usize::from(*stored_width);
+        let wire_width = usize::from(*wire_width);
+        if !(1..=8).contains(&stored_width) || !(1..=8).contains(&wire_width) {
+            return Err(Error::LengthMismatch);
+        }
+        let checksum_at = stored_width + wire_width;
+        let stride = checksum_at + 9;
+        if !rows.len().is_multiple_of(stride) {
+            return Err(Error::LengthMismatch);
+        }
+        let count = rows.len() / stride;
+        crate::core::enforce_decode_sequence_length(count as u64)?;
+        let allocation = count
+            .checked_mul(size_of::<Extent>())
+            .ok_or(Error::LengthMismatch)?;
+        reserve_decode_allocation(allocation)?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(count)
             .map_err(|_| Error::AllocationFailed {
-                bytes: count.saturating_mul(size_of::<Extent>()) as u64,
+                bytes: allocation as u64,
             })?;
-        for row in rows {
-            // All lengths and tags fit a single canonical varint. Every bit pattern
-            // of the three little-endian u64 fields re-encodes to itself.
-            if [row[0], row[1], row[10], row[19], row[28]] != [29, 8, 8, 8, 1] {
-                return Err(Error::NonCanonicalEncoding);
-            }
-            let coding = match row[29] {
+        // Each integer is followed by an eight-byte checksum, so these two loads
+        // fit inside the row even when only one low-order byte belongs to the integer.
+        let stored_mask = u64::MAX >> ((8 - stored_width) * 8);
+        let wire_mask = u64::MAX >> ((8 - wire_width) * 8);
+        let mut end = 0u64;
+        let mut max_stored = 0;
+        let mut max_wire = 0;
+        for row in rows.chunks_exact(stride) {
+            let stored = u64::from_le_bytes(row[..8].try_into().unwrap()) & stored_mask;
+            let wire_len =
+                u64::from_le_bytes(row[stored_width..stored_width + 8].try_into().unwrap())
+                    & wire_mask;
+            let checksum =
+                u64::from_le_bytes(row[checksum_at..checksum_at + 8].try_into().unwrap());
+            let coding = match row[checksum_at + 8] {
                 0 => Coding::Plain,
                 1 => Coding::Zstd,
                 2 => Coding::PrefixZstd,
                 3 => Coding::WindowPrefixZstd,
                 4 => Coding::TrainedDictionary,
+                5 => Coding::AnchoredPrefix,
+                6 => Coding::AnchoredDictionary,
+                7 => Coding::ZstdBody,
+                8 => Coding::PrefixZstdBody,
+                9 => Coding::WindowPrefixZstdBody,
                 _ => return Err(Error::NonCanonicalEncoding),
             };
+            end = end.checked_add(stored).ok_or(Error::LengthMismatch)?;
             entries.push(Extent {
-                end: u64::from_le_bytes(row[2..10].try_into().unwrap()),
-                wire_len: u64::from_le_bytes(row[11..19].try_into().unwrap()),
-                checksum: u64::from_le_bytes(row[20..28].try_into().unwrap()),
+                end,
+                wire_len,
+                checksum,
                 coding,
             });
+            max_stored = max_stored.max(stored);
+            max_wire = max_wire.max(wire_len);
         }
-        Ok(Self { entries })
+        if width(max_stored) != stored_width || width(max_wire) != wire_width {
+            return Err(Error::NonCanonicalEncoding);
+        }
+        Ok(entries)
     }
 }
 
@@ -508,7 +622,14 @@ fn write_window(
     records: &[&[u8]],
     prefix_limit: usize,
     train: bool,
+    first_donor: &mut Option<(Vec<u8>, bool)>,
 ) -> Result<(), Error> {
+    let first_window = entries.is_empty();
+    let mut anchor_encoder = first_donor.as_ref().map(|(prefix, trained)| {
+        let mut encoder = FrameEncoder::with_level(prefix, ANCHORED_DONOR_LEVEL);
+        encoder.prepare_dictionary |= *trained;
+        encoder
+    });
     let mut independent = FrameEncoder::new(&[]);
     let mut sizes = [0; RECORDS_PER_WINDOW];
     for (size, wire) in sizes.iter_mut().zip(records) {
@@ -584,6 +705,13 @@ fn write_window(
             shared = trained;
         }
     }
+    let dictionary_id = if shared.trained {
+        zstd_safe::get_dict_id_from_dict(&shared.prefix)
+            .ok_or(Error::LengthMismatch)?
+            .get()
+    } else {
+        0
+    };
     let mut shared_encoder = FrameEncoder::for_plan(&shared.prefix, shared.trained);
     for (i, group) in records.chunks(GROUP_LEN).enumerate() {
         let (plan, mask, coding) = if use_shared {
@@ -612,6 +740,22 @@ fn write_window(
         } else {
             Coding::Zstd
         };
+        let anchored = if let Some(encoder) = &mut anchor_encoder {
+            Some(encoder.pack(donor)?)
+        } else {
+            None
+        };
+        let (packed_donor, donor_coding) = match anchored {
+            Some(delta) if delta.len() < packed_donor.len() => {
+                let coding = if donor_coding.is_trained() {
+                    Coding::AnchoredDictionary
+                } else {
+                    Coding::AnchoredPrefix
+                };
+                (delta, coding)
+            }
+            _ => (packed_donor, donor_coding),
+        };
         append(writer, entries, donor, packed_donor, donor_coding)?;
         let mut local_encoder;
         let relative = if use_shared {
@@ -629,10 +773,78 @@ fn write_window(
             } else {
                 (independent.pack(wire)?, Coding::Zstd)
             };
+            let id = if coding == Coding::WindowPrefixZstd {
+                dictionary_id
+            } else {
+                0
+            };
+            let (packed, coding) = record_body(packed, wire.len() as u64, coding, id);
             append(writer, entries, wire, packed, coding)?;
         }
     }
+    drop(shared_encoder);
+    drop(anchor_encoder);
+    // Keep the old cache coverage on long streams. The entire supported
+    // working set fits before a writer chooses to pin the first window.
+    if first_window && train {
+        let plan = if use_shared {
+            &mut shared
+        } else {
+            &mut locals[0]
+        };
+        if !plan.prefix.is_empty() {
+            *first_donor = Some((std::mem::take(&mut plan.prefix), plan.trained));
+        }
+    }
     Ok(())
+}
+
+// RFC 8878 §3.1.1. One segment, no checksum and the shortest fields for the
+// content size and dictionary ID. A header occupies at most 5 + 4 + 8 bytes.
+fn single_segment_header(buf: &mut [u8; 17], size: u64, dictionary_id: u32) -> &[u8] {
+    let (id_flag, id_bytes) = match dictionary_id {
+        0 => (0, 0),
+        1..=0xff => (1, 1),
+        0x100..=0xffff => (2, 2),
+        _ => (3, 4),
+    };
+    let (size_flag, size_bytes, encoded_size) = match size {
+        0..=255 => (0, 1, size),
+        256..=65_791 => (1, 2, size - 256),
+        65_792..=0xffff_ffff => (2, 4, size),
+        _ => (3, 8, size),
+    };
+    buf[..4].copy_from_slice(&zstd_safe::MAGICNUMBER.to_le_bytes());
+    buf[4] = (size_flag << 6) | 0x20 | id_flag;
+    let size_start = 5 + id_bytes;
+    buf[5..size_start].copy_from_slice(&dictionary_id.to_le_bytes()[..id_bytes]);
+    buf[size_start..size_start + size_bytes]
+        .copy_from_slice(&encoded_size.to_le_bytes()[..size_bytes]);
+    &buf[..size_start + size_bytes]
+}
+
+fn record_body(
+    packed: &[u8],
+    wire_len: u64,
+    coding: Coding,
+    dictionary_id: u32,
+) -> (&[u8], Coding) {
+    // A plain wire beginning with a zstd magic number must remain verbatim.
+    if packed.len() as u64 >= wire_len {
+        return (packed, coding);
+    }
+    let body_coding = match coding {
+        Coding::Zstd => Coding::ZstdBody,
+        Coding::PrefixZstd => Coding::PrefixZstdBody,
+        Coding::WindowPrefixZstd => Coding::WindowPrefixZstdBody,
+        _ => return (packed, coding),
+    };
+    let mut buf = [0; 17];
+    let header = single_segment_header(&mut buf, wire_len, dictionary_id);
+    match packed.strip_prefix(header) {
+        Some(body) if body.len() >= 3 => (body, body_coding),
+        _ => (packed, coding),
+    }
 }
 
 fn append(
@@ -673,8 +885,7 @@ pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
         .len()
         .checked_add(records.len().div_ceil(GROUP_LEN))
         .ok_or(Error::LengthMismatch)?;
-    let index_len = directory_len(slots)?;
-    payload_len_to_usize(index_len as u64)?;
+    payload_len_to_usize(directory_len(slots, 1, 1)? as u64)?;
     for wire in records {
         payload_len_to_usize(wire.len() as u64)?;
     }
@@ -689,13 +900,18 @@ pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
     // displace windows that were addressable in the same cache.
     let train = records.len().div_ceil(RECORDS_PER_WINDOW)
         <= CACHE_BYTES / (prefix_limit + DICTIONARY_TABLE_BYTES);
+    let mut first_donor = None;
     for records in records.chunks(RECORDS_PER_WINDOW) {
-        write_window(&mut writer, &mut entries, records, prefix_limit, train)?;
+        write_window(
+            &mut writer,
+            &mut entries,
+            records,
+            prefix_limit,
+            train,
+            &mut first_donor,
+        )?;
     }
-    let index = crate::encode_canonical_with_layout(&Directory { entries }, WireLayout::Dense)?;
-    if index.len() != index_len {
-        return Err(Error::LengthMismatch);
-    }
+    let index = Directory::encode_index(&entries)?;
     writer.write_all(&index)?;
     writer.write_all(&(index.len() as u64).to_le_bytes())?;
     writer.flush()?;
@@ -711,6 +927,32 @@ enum CachedPrefix {
     Trained(DDict<'static>),
 }
 
+impl CachedPrefix {
+    fn from_donor(bytes: Vec<u8>, coding: Coding) -> Result<Self, Error> {
+        if coding.is_trained() {
+            let id = zstd_safe::get_dict_id_from_dict(&bytes)
+                .filter(|id| (DICTIONARY_ID_BASE..=u32::from(u16::MAX)).contains(&id.get()))
+                .ok_or(Error::LengthMismatch)?;
+            Ok(Self::TrainedBytes { bytes, id })
+        } else {
+            Ok(Self::Raw(bytes))
+        }
+    }
+
+    fn prepare(&mut self) -> Result<(), Error> {
+        if let Self::TrainedBytes { bytes, .. } = self {
+            let budget = bytes.len() + DICTIONARY_TABLE_BYTES;
+            reserve_decode_allocation(budget)?;
+            let dictionary = DDict::try_create(bytes).ok_or(Error::LengthMismatch)?;
+            if dictionary.sizeof() > budget {
+                return Err(Error::LengthMismatch);
+            }
+            *self = Self::Trained(dictionary);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct CachedWindow {
     index: Option<usize>,
@@ -723,6 +965,7 @@ pub struct WireArchive<R> {
     reader: R,
     entries: Vec<Extent>,
     cache: Vec<CachedWindow>,
+    pinned_first_window: bool,
     decoder: Option<DCtx<'static>>,
 }
 
@@ -738,12 +981,14 @@ impl<R: Read + Seek> WireArchive<R> {
         let index_len = payload_len_to_usize(index_len)?;
         reader.seek(SeekFrom::Start(index_start))?;
         let bytes = read_exact_vec(&mut reader, index_len)?;
-        let Directory { entries } = Directory::decode_index(&bytes)?;
+        let entries = Directory::decode_index(&bytes)?;
         let mut start = 0;
         let mut prefix_len = 0;
         let mut window_prefix_len = 0;
+        let mut window_trained = false;
         // Four local dictionaries together occupy at most RANKED_PREFIX.
         let mut largest_window = RANKED_PREFIX;
+        let mut pinned_first_window = false;
         for (i, e) in entries.iter().enumerate() {
             let stored = e.end.checked_sub(start).ok_or(Error::LengthMismatch)?;
             if e.end > index_start {
@@ -753,6 +998,7 @@ impl<R: Read + Seek> WireArchive<R> {
                 let first = (i / (GROUP_LEN + 1)).is_multiple_of(GROUPS_PER_WINDOW);
                 if first {
                     window_prefix_len = e.wire_len;
+                    window_trained = e.coding.is_trained();
                 }
                 let limit = if first {
                     MAX_WINDOW_PREFIX
@@ -761,11 +1007,13 @@ impl<R: Read + Seek> WireArchive<R> {
                 } else {
                     MAX_PREFIX
                 };
-                let trained = first
-                    && e.coding == Coding::TrainedDictionary
-                    && e.wire_len > MAX_PREFIX as u64;
+                let trained = first && e.coding.is_trained() && e.wire_len > MAX_PREFIX as u64;
                 if e.wire_len > limit as u64
-                    || !(trained || matches!(e.coding, Coding::Plain | Coding::Zstd))
+                    || !(trained
+                        || matches!(
+                            e.coding,
+                            Coding::Plain | Coding::Zstd | Coding::AnchoredPrefix
+                        ))
                 {
                     return Err(Error::LengthMismatch);
                 }
@@ -773,18 +1021,42 @@ impl<R: Read + Seek> WireArchive<R> {
                 largest_window = largest_window.max(e.wire_len as usize + table_bytes);
                 prefix_len = e.wire_len;
             }
+            if e.coding != e.coding.framing() {
+                // The ID of every admitted trained dictionary occupies two bytes.
+                let id = if window_trained && e.coding == Coding::WindowPrefixZstdBody {
+                    DICTIONARY_ID_BASE
+                } else {
+                    0
+                };
+                let header_len = single_segment_header(&mut [0; 17], e.wire_len, id).len() as u64;
+                if stored < 3
+                    || stored
+                        .checked_add(header_len)
+                        .is_none_or(|n| n >= e.wire_len)
+                {
+                    return Err(Error::LengthMismatch);
+                }
+            }
             let valid = match e.coding {
                 Coding::Plain => stored == e.wire_len,
-                Coding::Zstd => stored > 0 && stored < e.wire_len,
+                Coding::Zstd | Coding::ZstdBody => stored > 0 && stored < e.wire_len,
                 Coding::TrainedDictionary => {
                     i % (GROUP_LEN + 1) == 0 && stored > 0 && stored <= e.wire_len
                 }
-                Coding::PrefixZstd => {
+                Coding::AnchoredPrefix | Coding::AnchoredDictionary => {
+                    pinned_first_window = true;
+                    i >= (GROUP_LEN + 1) * GROUPS_PER_WINDOW
+                        && i % (GROUP_LEN + 1) == 0
+                        && entries[0].wire_len > 0
+                        && stored > 0
+                        && stored < e.wire_len
+                }
+                Coding::PrefixZstd | Coding::PrefixZstdBody => {
                     (1..=MAX_PREFIX as u64).contains(&prefix_len)
                         && stored > 0
                         && stored < e.wire_len
                 }
-                Coding::WindowPrefixZstd => {
+                Coding::WindowPrefixZstd | Coding::WindowPrefixZstdBody => {
                     window_prefix_len > 0 && stored > 0 && stored < e.wire_len
                 }
             };
@@ -814,6 +1086,7 @@ impl<R: Read + Seek> WireArchive<R> {
             reader,
             entries,
             cache,
+            pinned_first_window,
             decoder: None,
         })
     }
@@ -826,6 +1099,47 @@ impl<R: Read + Seek> WireArchive<R> {
     /// Whether the archive has zero records.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    // Only slot zero can supply history to another dictionary. Cache it after
+    // the dependent frame has verified its contents and dictionary identity.
+    fn load_donor(&mut self, donor: usize) -> Result<CachedPrefix, Error> {
+        let bytes = if self.entries[donor].coding.is_anchored() {
+            let first = &mut self.cache[0];
+            if let Some(anchor) = &mut first.prefixes[0] {
+                anchor.prepare()?;
+                read_extent(
+                    &mut self.reader,
+                    &mut self.decoder,
+                    &self.entries,
+                    donor,
+                    Some(anchor),
+                )?
+            } else {
+                let bytes =
+                    read_extent(&mut self.reader, &mut self.decoder, &self.entries, 0, None)?;
+                let anchor = CachedPrefix::from_donor(bytes, self.entries[0].coding)?;
+                let bytes = read_extent(
+                    &mut self.reader,
+                    &mut self.decoder,
+                    &self.entries,
+                    donor,
+                    Some(&anchor),
+                )?;
+                first.prefixes[0] = Some(anchor);
+                first.index = Some(0);
+                bytes
+            }
+        } else {
+            read_extent(
+                &mut self.reader,
+                &mut self.decoder,
+                &self.entries,
+                donor,
+                None,
+            )?
+        };
+        CachedPrefix::from_donor(bytes, self.entries[donor].coding)
     }
 
     /// Restore a single original wire, enforcing the caller's uncompressed size
@@ -845,14 +1159,23 @@ impl<R: Read + Seek> WireArchive<R> {
             });
         }
         let mut prefix = None;
-        if matches!(entry.coding, Coding::PrefixZstd | Coding::WindowPrefixZstd) {
+        let framing = entry.coding.framing();
+        if matches!(framing, Coding::PrefixZstd | Coding::WindowPrefixZstd) {
             let window = group / GROUPS_PER_WINDOW;
-            let within = if entry.coding == Coding::WindowPrefixZstd {
+            let within = if framing == Coding::WindowPrefixZstd {
                 0
             } else {
                 group % GROUPS_PER_WINDOW
             };
-            let cache_slot = window % self.cache.len();
+            // Only archives with dependent donors pin their independent first
+            // window. Every other cache slot is available to later windows.
+            let cache_slot = if window < self.cache.len() {
+                window
+            } else if self.pinned_first_window {
+                1 + (window - 1) % (self.cache.len() - 1)
+            } else {
+                window % self.cache.len()
+            };
             let cached = &mut self.cache[cache_slot];
             if cached.index != Some(window) {
                 *cached = CachedWindow {
@@ -863,20 +1186,9 @@ impl<R: Read + Seek> WireArchive<R> {
             if cached.prefixes[within].is_none() {
                 let owner = window * GROUPS_PER_WINDOW + within;
                 let donor = owner * (GROUP_LEN + 1);
-                let bytes = read_extent(
-                    &mut self.reader,
-                    &mut self.decoder,
-                    &self.entries,
-                    donor,
-                    None,
-                )?;
-                if self.entries[donor].coding == Coding::TrainedDictionary {
-                    let id = zstd_safe::get_dict_id_from_dict(&bytes)
-                        .filter(|id| (DICTIONARY_ID_BASE..=u32::from(u16::MAX)).contains(&id.get()))
-                        .ok_or(Error::LengthMismatch)?;
-                    let pending = CachedPrefix::TrainedBytes { bytes, id };
-                    // A one-off lookup can use the verified donor directly. Cache it
-                    // only after its entropy tables and the selected frame both decode.
+                let pending = self.load_donor(donor)?;
+                if self.entries[donor].coding.is_trained() {
+                    // Validate entropy tables and the selected frame before retention.
                     let wire = read_extent(
                         &mut self.reader,
                         &mut self.decoder,
@@ -884,23 +1196,14 @@ impl<R: Read + Seek> WireArchive<R> {
                         slot,
                         Some(&pending),
                     )?;
-                    cached.prefixes[within] = Some(pending);
+                    self.cache[cache_slot].prefixes[within] = Some(pending);
                     return Ok(wire);
                 }
-                cached.prefixes[within] = Some(CachedPrefix::Raw(bytes));
-            } else if let Some(CachedPrefix::TrainedBytes { bytes, .. }) = &cached.prefixes[within]
-            {
-                // Prepare a private copy for repeated lookups, replacing the original
-                // raw allocation only after the metered allocation succeeds.
-                let budget = bytes.len() + DICTIONARY_TABLE_BYTES;
-                reserve_decode_allocation(budget)?;
-                let dictionary = DDict::try_create(bytes).ok_or(Error::LengthMismatch)?;
-                if dictionary.sizeof() > budget {
-                    return Err(Error::LengthMismatch);
-                }
-                cached.prefixes[within] = Some(CachedPrefix::Trained(dictionary));
+                self.cache[cache_slot].prefixes[within] = Some(pending);
+            } else if let Some(cached) = &mut cached.prefixes[within] {
+                cached.prepare()?;
             }
-            prefix = cached.prefixes[within].as_ref();
+            prefix = self.cache[cache_slot].prefixes[within].as_ref();
         }
         read_extent(
             &mut self.reader,
@@ -931,14 +1234,36 @@ fn read_extent(
     let raw_len = payload_len_to_usize(e.wire_len)?;
     let start = if slot == 0 { 0 } else { entries[slot - 1].end };
     reader.seek(SeekFrom::Start(start))?;
-    let stored = read_exact_vec(reader, payload_len_to_usize(e.end - start)?)?;
+    let stored_len = payload_len_to_usize(e.end - start)?;
+    let rebuild_header = e.coding != e.coding.framing();
+    let stored = if rebuild_header {
+        let id = match prefix {
+            Some(CachedPrefix::TrainedBytes { id, .. }) => id.get(),
+            Some(CachedPrefix::Trained(d)) => d.get_dict_id().ok_or(Error::LengthMismatch)?.get(),
+            _ => 0,
+        };
+        let mut buf = [0; 17];
+        let header = single_segment_header(&mut buf, e.wire_len, id);
+        let total = stored_len
+            .checked_add(header.len())
+            .ok_or(Error::LengthMismatch)?;
+        reserve_decode_allocation(total)?;
+        let mut frame = buffer(total)?;
+        frame.extend_from_slice(header);
+        frame.resize(total, 0);
+        reader.read_exact(&mut frame[header.len()..])?;
+        frame
+    } else {
+        read_exact_vec(reader, stored_len)?
+    };
     let wire = if e.coding == Coding::Plain
         || (e.coding == Coding::TrainedDictionary && stored.len() == raw_len)
     {
         stored
     } else {
         if zstd_safe::find_frame_compressed_size(&stored).ok() != Some(stored.len())
-            || zstd_safe::get_frame_content_size(&stored).ok() != Some(Some(e.wire_len))
+            || (!rebuild_header
+                && zstd_safe::get_frame_content_size(&stored).ok() != Some(Some(e.wire_len)))
         {
             return Err(Error::LengthMismatch);
         }
@@ -962,7 +1287,7 @@ fn read_extent(
             };
             match prefix {
                 Some(CachedPrefix::TrainedBytes { bytes, id }) => {
-                    if zstd_safe::get_dict_id_from_frame(&stored) != Some(*id) {
+                    if !rebuild_header && zstd_safe::get_dict_id_from_frame(&stored) != Some(*id) {
                         return Err(Error::LengthMismatch);
                     }
                     let decoded = ctx.decompress_using_dict(&mut wire, &stored, bytes);
@@ -978,7 +1303,9 @@ fn read_extent(
                     decoded
                 }
                 Some(CachedPrefix::Trained(dictionary)) => {
-                    if zstd_safe::get_dict_id_from_frame(&stored) != dictionary.get_dict_id() {
+                    if !rebuild_header
+                        && zstd_safe::get_dict_id_from_frame(&stored) != dictionary.get_dict_id()
+                    {
                         return Err(Error::LengthMismatch);
                     }
                     ctx.decompress_using_ddict(&mut wire, &stored, dictionary)
