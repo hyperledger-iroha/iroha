@@ -13,7 +13,7 @@
 //! are variable time in the private coefficients (TODO.md G8).
 use crate::{
     fs::{ProofEntropy, Scalar, SpikeRng, Transcript},
-    ipa::{Aff, Claim, F, Gens, s_vector},
+    ipa::{Aff, Claim, F, Gens, add_weighted_source, s_vector},
 };
 use ff::{Field, PrimeField};
 use group::{Curve, Group};
@@ -593,25 +593,6 @@ where
     let depth = depth.min(k);
     let blocks = check_private_sources(gens, k, &sources, depth)?;
     prove_checked_with_rng(gens, relation, sources, &blocks, depth, rng)
-}
-
-/// Add one private source's weighted tensor. A row index selects the product
-/// of the high challenge bits, and a column index selects the low bits.
-fn add_weighted_source<S: Field + Zeroize>(coeff: &mut [S], us: &[S], weight: S) {
-    use rayon::prelude::*;
-    let (high, low) = us.split_at(us.len() / 2);
-    let high = Zeroizing::new(s_vector(high));
-    let low = Zeroizing::new(s_vector(low));
-    assert_eq!(coeff.len(), high.len() * low.len());
-    coeff
-        .par_chunks_mut(low.len())
-        .zip(high.par_iter())
-        .for_each(|(row, prefix)| {
-            let scale = Zeroizing::new(weight * prefix);
-            for (value, suffix) in row.iter_mut().zip(low.iter()) {
-                *value += *scale * suffix;
-            }
-        });
 }
 
 /// The folding state before a leading round `r`, with `c` the earlier round

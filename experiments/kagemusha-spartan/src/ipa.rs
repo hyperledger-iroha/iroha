@@ -15,7 +15,7 @@ use iroha_pasta::PastaCurve;
 use iroha_pasta::fold::{FixedGeneratorBasis, fold_generators_vartime};
 use iroha_pasta::msm::{MemoryBudget, SharedMemoryBudget, msm_public, msm_secret_cancellable};
 use rayon::prelude::*;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::fs::{SpikeRng, Transcript};
 
@@ -176,8 +176,8 @@ fn begin<C: PastaCurve>(gens: &Gens<C>, t: &mut Transcript<C>, p: &C, kappa: &F<
     C::from(gens.u) * zeta
 }
 
-/// Bind the inherited claims in order. The prover opens their full vectors;
-/// the verifier evaluates the same scalar inner products in factored form.
+/// Bind inherited claims in order. Both sides evaluate their weights in factored
+/// form. The prover also adds each weighted source to its private opening vector.
 fn fold_claims<C: PastaCurve>(
     t: &mut Transcript<C>,
     p: &C,
@@ -212,17 +212,18 @@ pub fn prove<C: PastaCurve>(
     mut blind: F<C>,
     rng: &mut SpikeRng,
     claims: &[Claim<C>],
+    folded_weight: impl Fn(&[F<C>]) -> F<C>,
 ) -> IpaProof<C> {
     // The opening vector is private: wiped on every exit, also when unwinding.
     let mut x = Zeroizing::new(x);
     let n = x.len();
     assert!(n.is_power_of_two() && b.len() == n && gens.g.len() == n);
     let (p, kappa) = fold_claims(t, p, kappa, claims, |us, power| {
-        let s = s_vector(us);
-        assert_eq!(s.len(), b.len(), "claim over the same generators");
-        let value = inner(&s, &b);
-        x.iter_mut().zip(s).for_each(|(v, w)| *v += power * w);
-        value
+        // s(us) factors over the high and low index bits. Add the scaled
+        // tensor by rows and evaluate its public weight with the same
+        // factored relation used by the verifier.
+        add_weighted_source(&mut x, us, power);
+        folded_weight(us)
     });
     let u_point = begin(gens, t, &p, &kappa);
     let h = C::from(gens.h);
@@ -275,17 +276,18 @@ pub fn prove<C: PastaCurve>(
         let xb_clock = std::time::Instant::now();
         {
             let (x_lo, x_hi) = x.split_at_mut(half);
+            let (b_lo, b_hi) = b.split_at_mut(half);
+            // Each index is independent. Fold both scalars before handing
+            // the reduced vectors to the next transcript round.
             x_lo.par_iter_mut()
                 .zip(x_hi.par_iter())
+                .zip(b_lo.par_iter_mut().zip(b_hi.par_iter()))
                 .with_min_len(64)
                 .with_max_len(1024)
-                .for_each(|(lo, hi)| *lo = *lo * u + hi);
-            let (b_lo, b_hi) = b.split_at_mut(half);
-            b_lo.par_iter_mut()
-                .zip(b_hi.par_iter())
-                .with_min_len(64)
-                .with_max_len(1024)
-                .for_each(|(lo, hi)| *lo += u * hi);
+                .for_each(|((xl, xh), (bl, bh))| {
+                    *xl = *xl * u + xh;
+                    *bl += u * bh;
+                });
         }
         crate::prof::add("ipa.xb", xb_clock.elapsed().as_secs_f64());
         let fold_clock = std::time::Instant::now();
@@ -343,6 +345,24 @@ pub fn s_vector<S: Field>(us: &[S]) -> Vec<S> {
         }
     }
     s
+}
+
+/// Add one private source's weighted tensor. A row index selects the product
+/// of the high challenge bits, and a column index selects the low bits.
+pub(crate) fn add_weighted_source<S: Field + Zeroize>(coeff: &mut [S], us: &[S], weight: S) {
+    let (high, low) = us.split_at(us.len() / 2);
+    let high = Zeroizing::new(s_vector(high));
+    let low = Zeroizing::new(s_vector(low));
+    assert_eq!(coeff.len(), high.len() * low.len());
+    coeff
+        .par_chunks_mut(low.len())
+        .zip(high.par_iter())
+        .for_each(|(row, prefix)| {
+            let scale = Zeroizing::new(weight * prefix);
+            for (value, suffix) in row.iter_mut().zip(low.iter()) {
+                *value += *scale * suffix;
+            }
+        });
 }
 
 /// Exact generator decision for verification that does not need the individual
