@@ -2750,7 +2750,6 @@ fn derive_struct_json_deserialize(
     data: &syn::DataStruct,
     container_attrs: &ContainerAttr,
 ) -> syn::Result<TokenStream2> {
-    validate_field_attrs(&data.fields)?;
     if container_attrs.deny_unknown_fields && !matches!(&data.fields, Fields::Named(_)) {
         return Err(syn::Error::new_spanned(
             ident,
@@ -2760,17 +2759,19 @@ fn derive_struct_json_deserialize(
     let mut r#gen = generics.clone();
     match &data.fields {
         Fields::Named(named) => {
-            if named
-                .named
-                .iter()
-                .any(|f| FieldAttr::parse_validated(&f.attrs).flatten)
-            {
-                return derive_struct_json_deserialize_flatten(
-                    ident,
-                    generics,
-                    named,
-                    container_attrs,
-                );
+            let mut fields = Vec::with_capacity(named.named.len());
+            for field in &named.named {
+                let attrs = FieldAttr::parse_validated(&field.attrs);
+                if attrs.flatten {
+                    return derive_struct_json_deserialize_flatten(
+                        ident,
+                        generics,
+                        named,
+                        container_attrs,
+                    );
+                }
+                let key = container_attrs.rename_field(field.ident.as_ref().unwrap(), &attrs);
+                fields.push((field, attrs, key));
             }
             let unknown_field_arm = if container_attrs.deny_unknown_fields {
                 quote! {
@@ -2785,13 +2786,16 @@ fn derive_struct_json_deserialize(
                     }
                 }
             };
+            let decoded_fields = fields.iter().filter(|(_, attrs, _)| !attrs.skip);
+            let field_count = decoded_fields.clone().count();
+            let name_bytes: usize = decoded_fields.map(|(_, _, key)| key.len()).sum();
+            let indexed = (8..=usize::from(u16::MAX)).contains(&field_count)
+                && name_bytes <= usize::from(u16::MAX);
             let mut inits = Vec::new();
             let mut arms = Vec::new();
             let mut finals = Vec::new();
-            for f in named.named.iter() {
-                let attrs = FieldAttr::parse_validated(&f.attrs);
+            for (f, attrs, key) in fields {
                 let field_ident = f.ident.as_ref().unwrap();
-                let key = container_attrs.rename_field(field_ident, &attrs);
                 let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
                 let var_ident = format_ident!("__norito_field_{}", field_ident);
                 if attrs.skip {
@@ -2811,51 +2815,44 @@ fn derive_struct_json_deserialize(
                 inits.push(quote! { let mut #var_ident: ::core::option::Option<#ty> = ::core::option::Option::None; });
                 let read_field = if attrs.with.is_some() {
                     let deserialize_call = attrs.deserializer_call(ty, quote!(parser));
-                    quote! {
-                        if #var_ident.is_some() {
-                            return Err(norito::json::Error::duplicate_field(#key_lit));
+                    let duplicate_check = (!indexed).then(|| {
+                        quote! {
+                            if #var_ident.is_some() {
+                                return Err(norito::json::Error::duplicate_field(#key_lit));
+                            }
                         }
+                    });
+                    quote! {
+                        #duplicate_check
                         let value = #deserialize_call;
                         #var_ident = ::core::option::Option::Some(value);
                         Ok(())
                     }
+                } else if indexed {
+                    quote! { parser.parse_field_value(&mut #var_ident) }
                 } else {
                     quote! { parser.parse_named_field(&mut #var_ident, #key_lit) }
                 };
                 arms.push((key, read_field));
-                let default_expr = if let Some(path) = &attrs.default_fn {
-                    Some(quote! { (#path)() })
+                let value = if let Some(path) = &attrs.default_fn {
+                    quote! { #var_ident.unwrap_or_else(|| (#path)()) }
                 } else if attrs.default {
                     add_bound(&mut r#gen, &f.ty, quote!(::core::default::Default));
-                    Some(quote! { ::core::default::Default::default() })
+                    quote! { #var_ident.unwrap_or_default() }
+                } else if is_option_type(&f.ty) && !attrs.required {
+                    quote! { #var_ident.unwrap_or(::core::option::Option::None) }
                 } else {
-                    None
+                    quote! { norito::json::required_field(#var_ident, #key_lit)? }
                 };
-                if is_option_type(&f.ty) && !attrs.required {
-                    if let Some(expr) = default_expr {
-                        finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
-                    } else {
-                        finals.push(quote! { #field_ident: #var_ident.unwrap_or(::core::option::Option::None) });
-                    }
-                } else if let Some(expr) = default_expr {
-                    finals.push(quote! { #field_ident: #var_ident.unwrap_or_else(|| #expr) });
-                } else {
-                    finals.push(quote! {
-                        #field_ident: norito::json::required_field(#var_ident, #key_lit)?
-                    });
-                }
+                finals.push(quote! { #field_ident: #value });
             }
-            let name_bytes: usize = arms.iter().map(|(key, _)| key.len()).sum();
             let field_loop = if arms.is_empty() && container_attrs.deny_unknown_fields {
                 quote! {
                     parser.visit_object_fields(&mut |_, key| {
                         Err(norito::json::Error::unknown_field(key.as_str()))
                     })?;
                 }
-            } else if arms.len() >= 8
-                && arms.len() <= usize::from(u16::MAX)
-                && name_bytes <= usize::from(u16::MAX)
-            {
+            } else if indexed {
                 let mut by_name = std::collections::BTreeMap::new();
                 let mut names = String::with_capacity(name_bytes);
                 let mut ends = Vec::with_capacity(arms.len());
@@ -2870,13 +2867,14 @@ fn derive_struct_json_deserialize(
                         cases.push(quote!(#index => { #read }));
                     }
                 }
+                let seen_words = ends.len().div_ceil(64);
                 let entries = ends
                     .into_iter()
                     .zip(by_name.into_values())
                     .map(|(end, index)| quote!((#end, #index)));
                 let deny_unknown_fields = container_attrs.deny_unknown_fields;
                 quote! {
-                    parser.visit_indexed_object_fields(#names, &[#(#entries),*], #deny_unknown_fields, &mut |parser, key| {
+                    parser.visit_indexed_object_fields(#names, &[#(#entries),*], #deny_unknown_fields, &mut [0; #seen_words], &mut |parser, key| {
                         match key {
                             #(#cases,)*
                             _ => ::core::unreachable!("invalid derived JSON field index"),
@@ -3385,12 +3383,6 @@ fn derive_fast_from_json_fallback(input: &DeriveInput) -> TokenStream2 {
     }
 }
 
-fn has_no_fast_from_json_attr(attrs: &[syn::Attribute]) -> bool {
-    ContainerAttr::parse(attrs)
-        .expect("container attributes must be validated before code generation")
-        .no_fast_from_json
-}
-
 #[proc_macro_derive(JsonDeserialize, attributes(norito))]
 /// Derive Norito JSON deserialization.
 ///
@@ -3407,7 +3399,7 @@ pub fn derive_json_deserialize(input: TokenStream) -> TokenStream {
         Ok(attrs) => attrs,
         Err(err) => return err.to_compile_error().into(),
     };
-    let fast_impl = if has_no_fast_from_json_attr(&parsed.attrs) {
+    let fast_impl = if container_attrs.no_fast_from_json {
         None
     } else {
         Some(derive_fast_from_json_fallback(&parsed))

@@ -430,14 +430,14 @@ pub(super) fn plain_string_prefix(bytes: &[u8]) -> usize {
     let mut rest = bytes;
     while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
         let word = u64::from_le_bytes(*chunk);
-        let quote = word ^ u64::from_le_bytes([b'"'; 8]);
-        let slash = word ^ u64::from_le_bytes([b'\\'; 8]);
-        // Subtraction sets the high bit in lanes below the threshold. A borrow
-        // can also mark a later lane, so use only the first match in byte order.
-        let controls = word.wrapping_sub(u64::from_le_bytes([0x20; 8])) & !word;
-        let quotes = quote.wrapping_sub(ONES) & !quote;
-        let slashes = slash.wrapping_sub(ONES) & !slash;
-        let special = (controls | quotes | slashes) & HIGH_BITS;
+        // XOR with 2 permutes the controls within 0..32 and maps a quote to
+        // 32. One comparison against 33 thus recognizes both classes.
+        let controls_or_quote =
+            (word ^ u64::from_le_bytes([2; 8])).wrapping_sub(u64::from_le_bytes([33; 8]));
+        let slash = (word ^ u64::from_le_bytes([b'\\'; 8])).wrapping_sub(ONES);
+        // Both XOR masks preserve the ASCII high bit. A subtraction borrow
+        // can mark a later lane, so use only the first match in byte order.
+        let special = (controls_or_quote | slash) & !word & HIGH_BITS;
         if special != 0 {
             return bytes.len() - rest.len() + special.trailing_zeros() as usize / 8;
         }
@@ -1051,6 +1051,19 @@ mod tests {
                         .unwrap_or(length);
                     assert_eq!(plain_string_prefix(input), expected);
                 }
+            }
+        }
+    }
+    #[test]
+    fn string_prefix_ignores_subtraction_borrows_after_the_first_match() {
+        // Adjacent bytes exercise carry propagation for both word comparisons.
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let word = [0xff, b'A', a, b, b'!', b' ', 0xff, b'Z'];
+                let expected = word
+                    .iter()
+                    .position(|&byte| matches!(byte, 0..=31 | b'"' | b'\\'));
+                assert_eq!(plain_string_prefix(&word), expected.unwrap_or(word.len()));
             }
         }
     }

@@ -298,6 +298,51 @@ fn wide_objects_dispatch_exact_names_before_decoding_the_value() {
 }
 
 #[test]
+fn indexed_duplicate_checks_span_words_and_precede_custom_decoding() {
+    mod counted {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use norito::json::{Error, JsonDeserialize, Parser};
+
+        pub(super) static CALLS: AtomicUsize = AtomicUsize::new(0);
+        pub(super) fn deserialize(parser: &mut Parser<'_>) -> Result<u8, Error> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            u8::json_deserialize(parser)
+        }
+    }
+
+    macro_rules! record {
+        ($($name:ident),+) => {
+            #[derive(Debug, JsonDeserialize)]
+            struct Record {
+                $(#[norito(default)] $name: u8,)+
+                #[norito(default, with = "counted")] last: u8,
+            }
+            impl Record {
+                fn total(&self) -> u8 { self.last $(+ self.$name)+ }
+            }
+        };
+    }
+    record!(
+        a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, a17,
+        a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35,
+        a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53,
+        a54, a55, a56, a57, a58, a59, a60, a61, a62, a63
+    );
+    let value = json::from_json::<Record>(r#"{"a63":1,"last":2,"a00":3}"#).unwrap();
+    assert_eq!(value.total(), 6);
+    for key in ["a00", "a63", "last"] {
+        let input = format!(r#"{{"last":1,"a00":2,"unknown":[],"a63":3,"{key}":false}}"#);
+        let mut parser = json::Parser::new(&input);
+        assert_duplicate_field(Record::json_deserialize(&mut parser).unwrap_err(), key);
+        assert_eq!(parser.input_from_pos(), "false}");
+    }
+    assert_eq!(
+        counted::CALLS.load(core::sync::atomic::Ordering::Relaxed),
+        4
+    );
+}
+
+#[test]
 fn indexed_fields_resume_after_unknown_missing_and_out_of_order_names() {
     #[derive(Debug, PartialEq, JsonDeserialize)]
     struct Wide {

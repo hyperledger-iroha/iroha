@@ -341,11 +341,12 @@ fn diff_schemas(android: &TelemetrySchema, rust: &TelemetrySchema) -> DiffOutcom
     let mut android_only = Vec::new();
     let mut rust_only = Vec::new();
     let mut mismatches = Vec::new();
-    let mut rust_signals: BTreeMap<String, &Signal> =
-        rust.signals.iter().map(|s| (signal_key(s), s)).collect();
+    let mut rust_signals = BTreeMap::new();
+    for signal in &rust.signals {
+        rust_signals.insert(canonical_signal_name(signal), signal);
+    }
     for a_signal in &android.signals {
-        let key = signal_key(a_signal);
-        if let Some(r_signal) = rust_signals.remove(&key) {
+        if let Some(r_signal) = rust_signals.remove(canonical_signal_name(a_signal)) {
             summary.signals_compared += 1;
             let (mut signal_intentional, mut signal_mismatches) = diff_signal(a_signal, r_signal);
             if signal_intentional.is_empty() && signal_mismatches.is_empty() {
@@ -397,16 +398,17 @@ fn diff_signal<'a>(
 ) -> (Vec<IntentionalDifference>, Vec<FieldMismatch>) {
     let mut intentional = Vec::new();
     let mut mismatches = Vec::new();
-    let mut rust_fields: BTreeMap<String, &Field> =
-        rust.fields.iter().map(|f| (field_key(f), f)).collect();
-    let canonical_signal = canonical_signal_name(android).to_string();
+    let mut rust_fields = BTreeMap::new();
+    for field in &rust.fields {
+        rust_fields.insert(canonical_field_name(field), field);
+    }
+    let canonical_signal = canonical_signal_name(android);
     for a_field in &android.fields {
-        let key = field_key(a_field);
-        match rust_fields.remove(&key) {
+        match rust_fields.remove(canonical_field_name(a_field)) {
             Some(r_field) => {
                 if !field_matches(a_field, r_field) {
                     if let Some(reason) =
-                        policy::allow_representation_difference(&canonical_signal, a_field, r_field)
+                        policy::allow_representation_difference(canonical_signal, a_field, r_field)
                     {
                         intentional.push(IntentionalDifference {
                             signal: android.name.clone(),
@@ -452,7 +454,7 @@ fn diff_signal<'a>(
         }
     }
     for (_, r_field) in rust_fields {
-        if let Some(reason) = policy::allow_rust_only_field(&canonical_signal, r_field) {
+        if let Some(reason) = policy::allow_rust_only_field(canonical_signal, r_field) {
             intentional.push(IntentionalDifference {
                 signal: android.name.clone(),
                 field: field_display_name(r_field),
@@ -478,12 +480,6 @@ fn is_intentional(field: &Field) -> bool {
         field.parity.as_deref(),
         Some("intentional_difference" | "android_only")
     )
-}
-fn signal_key(signal: &Signal) -> String {
-    canonical_signal_name(signal).to_string()
-}
-fn field_key(field: &Field) -> String {
-    canonical_field_name(field).to_string()
 }
 fn field_display_name(field: &Field) -> String {
     field
@@ -1495,6 +1491,44 @@ mod tests {
         assert!(outcome.rust_only_signals.is_empty());
         assert!(outcome.field_mismatches.is_empty());
         assert!(outcome.policy_violations.is_empty());
+    }
+    #[test]
+    fn duplicate_canonical_keys_select_last_value_and_sort_unmatched_entries() {
+        let android = schema_from_signals(vec![signal("shared", vec![field("value", "u64")])]);
+        let rust = schema_from_signals(vec![
+            signal("zzz", vec![]),
+            signal("shared", vec![]),
+            Signal {
+                canonical_name: Some("shared".into()),
+                ..signal(
+                    "rust_shared",
+                    vec![
+                        field("z", "u64"),
+                        field("value", "string"),
+                        field("a", "u64"),
+                        Field {
+                            canonical_name: Some("value".into()),
+                            ..field("rust_value", "u64")
+                        },
+                    ],
+                )
+            },
+            signal("aaa", vec![]),
+        ]);
+        let outcome = diff_schemas(&android, &rust);
+        assert_eq!(outcome.summary.signals_compared, 1);
+        let rust_only: Vec<_> = outcome
+            .rust_only_signals
+            .iter()
+            .map(|entry| entry.signal.as_str())
+            .collect();
+        assert_eq!(rust_only, ["aaa", "zzz"]);
+        let mismatched: Vec<_> = outcome
+            .field_mismatches
+            .iter()
+            .map(|entry| entry.field.as_str())
+            .collect();
+        assert_eq!(mismatched, ["a", "z"]);
     }
     #[test]
     fn intentional_difference_reported() {

@@ -1877,10 +1877,15 @@ into declaration order for lexical lookup. The reader first compares the decoded
 key to the next declared name, then uses binary search on a miss. This accepts
 arbitrary input order, including escaped names. Smaller records and records
 exceeding 65,535 fields or total name bytes use direct string comparisons.
+Indexed records use one bit per distinct wire name to reject a second
+occurrence before reading its value.
 
 Lexical preflight and unescaped key reads scan ordinary string content eight
 bytes at a time. Preflight limits each scan to the first byte that could exceed
 the decoded string budget, preserving the exact refusal offset and byte count.
+Integer writers share a decimal formatter that emits two digits per division
+by 100. Checked writers send a leading minus sign separately, write zero as
+a single character, and send each nonzero magnitude as a single string.
 
 Named enum fields honor `#[norito(json = "module")]` and
 `#[norito(with = "module")]` in both `JsonDeserialize` and explicit `FastJson`
