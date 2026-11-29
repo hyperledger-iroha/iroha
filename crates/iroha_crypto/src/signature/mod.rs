@@ -310,8 +310,9 @@ impl Signature {
     /// # Errors
     /// If passed string is not a valid hex.
     pub fn from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Ok(Self::from_bytes(&payload))
+        Ok(Self {
+            payload: ConstVec::from(hex_decode(payload.as_ref())?),
+        })
     }
     /// Fallibly create a signature from hex received from an external boundary.
     ///
@@ -322,8 +323,9 @@ impl Signature {
     /// Returns [`ParseError`] when the string is not valid hex, or when the
     /// decoded payload is empty or all zero.
     pub fn try_from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Self::try_from_bytes(&payload)
+        let signature = Self::from_hex(payload)?;
+        validate_signature_payload_for_admission(signature.payload())?;
+        Ok(signature)
     }
     /// Verify `payload` using signed data and [`crate::KeyPair::public_key`].
     ///
