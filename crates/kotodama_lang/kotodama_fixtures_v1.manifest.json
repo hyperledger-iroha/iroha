@@ -4224,7 +4224,8 @@
         "emit_store64_uses_bounded_indexed_offset",
         "stack_slot_offsets_do_not_truncate_large_offsets",
         "stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes",
-        "indexed_literal_fixup_is_one_word",
+        "scalar_literals_load_exact_signed_bytes_on_both_engines",
+        "indexed_literal_loads_follow_first_use_before_constructor_only_keys",
         "far_jump_fixup_uses_one_word_signed24_transfer",
         "trampoline_jump_is_always_non_linking_and_range_checked",
         "near_call_fixup_is_one_word_jal",
@@ -4507,7 +4508,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "0e5d465f4692944a1b6666542bb5a8c9163e1687acf2a5fcf6338372bc33fea0"
+      "test_names_sha256": "1205bcee0173b2eb0b2208d8f29cef2618c9925def78f539243a014bf22d7a82"
     },
     {
       "external_fixtures": [],
@@ -4923,5 +4924,5 @@
       "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
     }
   ],
-  "test_inventory_sha256": "e681b87604d57e2c5d0a002a867cb1a5a11c987e4df72cbdddca7ba6ec483f78"
+  "test_inventory_sha256": "0b2e18f34964c4121818a2c8466ae5d3cb6f16571ef52cf6e716b42b7dda2e6c"
 }

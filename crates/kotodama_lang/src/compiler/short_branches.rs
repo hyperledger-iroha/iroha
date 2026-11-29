@@ -113,6 +113,9 @@ mod tests {
         push_word(&mut code, isa.encode_jal(0, (target - 4) as i32).unwrap());
         push_word(&mut code, isa.encode_branch(BEQ, 3, 0, 2));
         push_word(&mut code, isa.encode_jal(0, -12).unwrap());
+        let literal_at = code.len();
+        let literals = LiteralPool::new(isa);
+        emit_i64_literal_load(&mut code, &literals, 13, -7);
         code.resize(target + 4, 0);
         write_word(&mut code, target, isa.encode_halt());
         assert!(!fits(4, target));
@@ -128,6 +131,11 @@ mod tests {
         assert_eq!(word(0), isa.encode_branch(BNE, 2, 0, 2));
         assert_eq!(word(4), isa.encode_jal(0, (target - 8) as i32).unwrap());
         assert_eq!(word(8), isa.encode_branch(BNE, 3, 0, -2));
+        assert_eq!(map.instruction(literal_at), literal_at - 4);
+        assert_eq!(
+            word(map.instruction(literal_at)),
+            isa.encode_literal(instruction::wide::memory::LDI64, 13, 0)
+        );
         assert_eq!(word(map.entry(target)), isa.encode_halt());
     }
 
@@ -138,8 +146,15 @@ mod tests {
         push_word(&mut code, isa.encode_branch(BNE, 4, 5, 2));
         push_word(&mut code, isa.encode_jal(0, 12).unwrap());
         let at = reserve_word(&mut code);
+        let first_literal = code.len();
+        let literals = LiteralPool::new(isa);
         for _ in 0..30 {
-            push_word(&mut code, encode_nop());
+            emit_literal_load(
+                &mut code,
+                &literals,
+                12,
+                DataKey::Pointer(crate::ir::DataRefKind::Name, "fee".into()),
+            );
         }
         let target = code.len();
         push_word(&mut code, isa.encode_halt());
@@ -152,6 +167,11 @@ mod tests {
             relax_control_transfers_with_trampolines(isa, code, &deferred, vec![4], 32).unwrap();
         assert!(!map.islands.is_empty());
         assert!(map.removed_jumps.is_empty());
+        let expected = isa.encode_literal(instruction::wide::memory::LDLIT, 12, 0);
+        for old_pc in (first_literal..target).step_by(4) {
+            let pc = map.instruction(old_pc);
+            assert_eq!(&code[pc..pc + 4], &expected.to_le_bytes());
+        }
         assert_eq!(&code[0..4], &isa.encode_branch(BNE, 4, 5, 2).to_le_bytes());
         assert_eq!(&code[4..8], &isa.encode_jal(0, 12).unwrap().to_le_bytes());
     }
