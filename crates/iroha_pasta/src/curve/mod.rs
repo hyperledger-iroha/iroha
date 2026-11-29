@@ -290,14 +290,10 @@ macro_rules! impl_pasta_curve {
         /// The base-field cube root of unity for the endomorphism.
         const ENDO_BETA: $base = $base::from_raw(ENDO_BETA_RAW);
 
-        /// `3 * b = 15` times `v`, by additions.
+        /// Multiply by the curve constant `3 * b = 15` with one word reduction.
         #[inline(always)]
         fn mul_by_3b(v: &$base) -> $base {
-            let v2 = v.double();
-            let v4 = v2.double();
-            let v8 = v4.double();
-            let v16 = v8.double();
-            v16.sub(v)
+            <$base as $crate::field::PastaField>::mul_u64(v, 15)
         }
 
         impl $name {
@@ -315,9 +311,7 @@ macro_rules! impl_pasta_curve {
             #[must_use]
             pub fn double_complete(&self) -> Self {
                 let t0 = self.y.square();
-                let z3 = t0.double();
-                let z3 = z3.double();
-                let z3 = z3.double();
+                let z3 = <$base as $crate::field::PastaField>::mul_u64(&t0, 8);
                 let t1 = self.y.mul(&self.z);
                 let t2 = self.z.square();
                 let t2 = mul_by_3b(&t2);

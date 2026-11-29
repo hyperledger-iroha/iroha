@@ -69,6 +69,9 @@ MAX_INPUTS = 1024 * 1024
 MAX_RECORD = 64 * 1024
 MAX_CITED = 64 * 1024 * 1024
 MAX_ROUNDS = 12
+# archive_fixed_point_compiler.rs CONFIRMATIONS: identical consecutive
+# written rounds the compiler needs before it returns.
+COMPILER_CONFIRMATIONS = 3
 V1_LAYOUT_FLAGS = 0  # crates/norito/src/core.rs at e37eef6e41
 BUNDLE_ORDER = ("Receive", "Send", "Bootstrap", "LoadControl", "ArchiveSent")
 KEYS = rg.tape_keys(rg.DEFAULT_KINDS, rg.DEFAULT_SIDES)
@@ -99,9 +102,24 @@ SEED_STAGE = "compile_completed_archive_programs_group_four"
 # 64-hex operation digest, and at least two distinct IPM1 peer originals.
 ORIGINAL_PAIRS = 4
 ORIGINAL_NAME = re.compile(r"^(?:[0-9a-f]{64}\.(?:cap|cr)|w-[0-9a-f]{64}\.ipm1)$")
-# One harness stage record per compiler test invocation.
-STAGE_KEYS = ("stage", "sourceTree", "imageSha256", "output", "exitCode",
-              "passed")
+# One harness stage record per compiler test invocation.  The compiler
+# image digest is `imageSha256` or `image.sha256`; `sourceCommit`, when
+# present, must name the revision.
+STAGE_KEYS = ("stage", "sourceTree", "output", "exitCode", "passed")
+
+
+def stage_image(doc):
+    """The compiler image digest a stage record names, in either layout.
+
+    When both layouts are present they must agree; a disagreement returns
+    None, which no check accepts.
+    """
+    flat = doc.get("imageSha256")
+    nested = (doc["image"].get("sha256") if isinstance(doc.get("image"), dict)
+              else None)
+    if flat is not None and nested is not None and flat != nested:
+        return None
+    return flat if flat is not None else nested
 # Generated output a build or a run adds to an exported tree: these exact
 # directories (as scripts/native_sdk_source_custody.py prunes them), plus
 # interpreter caches and Finder metadata anywhere.
@@ -118,9 +136,6 @@ NOT_PERSISTED = [
     ("rounds[].proofs", "lineage",
      "compile_wallet_programs keeps each round's proofs in memory; no proof "
      "ledger with parent links is written"),
-    ("rounds (third identical tuple)", "fixed point",
-     "the compiler stops at the first equality of consecutive ten-tape "
-     "tuples; the gate needs three identical consecutive tuples"),
     ("seed tuple", "fixed point",
      "round 1 is compared with the seed tuple, which is not written as a "
      "bundle"),
@@ -545,7 +560,7 @@ def _invocation(declared):
 
 
 # Within a round the compiler prints the receiver decisions (from round 2),
-# then the fresh Send, then the genuine bundle (before the equal round).
+# then the fresh Send, then the round's genuine bundle.
 PHASES = {"receiver": 0, "send": 1, "bundle": 2}
 
 
@@ -989,26 +1004,41 @@ def not_run(role, check):
 
 
 def stop_rule(paths, datas):
-    """The compiler returns at the first equality of consecutive tuples."""
+    """The compiler returns once its last three written rounds are equal.
+
+    After the first equality of consecutive written tuples it proves one
+    confirming round and fails if that round changes the tuple, so a
+    finished run holds exactly one stretch of equal rounds: its last three.
+    """
     role = "compiler stop rule"
-    check = ("the last round equals the one before it and no earlier "
-             "consecutive rounds are equal")
+    k = COMPILER_CONFIRMATIONS
+    check = ("the last three rounds are equal and no earlier consecutive "
+             "rounds are equal")
     if any(d is None for d in datas):
         return {"role": role, "sha256": None, "check": check,
                 "outcome": "malformed", "detail": "a round file is unreadable"}
     joined = sha256(b"".join(bytes.fromhex(sha256(d)) for d in datas))
     rec = {"role": role, "path": str(Path(paths[-1]).absolute()),
            "sha256": joined, "check": check, "rounds": len(datas)}
-    if len(datas) == 1:
-        rec.update(outcome="not_run", detail="round 1 is compared with the "
-                   "seed tuple, which the compiler does not write")
+    if len(datas) < k:
+        rec.update(outcome="differs", detail=f"{len(datas)} rounds; the "
+                   f"compiler returns only after {k} identical rounds")
         return rec
-    early = [n for n in range(2, len(datas)) if datas[n - 1] == datas[n - 2]]
-    ok = datas[-1] == datas[-2] and not early
+    # The closing stretch is rounds N-k+1..N.  Round n equal to round n-1
+    # for n in 2..N-k+1 precedes it or extends it backwards.
+    early = [n for n in range(2, len(datas) - k + 2)
+             if datas[n - 1] == datas[n - 2]]
+    closing = all(d == datas[-1] for d in datas[-k:])
+    ok = closing and not early
     rec["outcome"] = "verified" if ok else "differs"
     if not ok:
-        rec["detail"] = (f"rounds {early} already equal their predecessor"
-                         if early else "the last two rounds differ")
+        rec["detail"] = (
+            f"rounds {early} already equal their predecessor" if early
+            else "only the last two rounds are equal; there is no "
+            "confirming round" if datas[-1] == datas[-2]
+            else "the last round changes the tuple after an equality"
+            if datas[-2] == datas[-3]
+            else "the last rounds differ")
     return rec
 
 
@@ -1117,7 +1147,7 @@ def build(args):
                                "was supplied"))
     if args.input_record:
         sources.append(input_record(args.input_record, receipts, run_tree,
-                                    bundle_sha))
+                                    bundle_sha, commit))
     else:
         sources.append(not_run("compiler input record",
                                "no record of the four input groups the run "
@@ -1129,7 +1159,10 @@ def build(args):
               for spec in args.reproduction or []]
     for i, rec in enumerate(passes):
         for other in passes[:i]:
-            if (rec["sha256"] == other["sha256"]
+            if ((rec["compile_log_sha256"] is not None
+                 and rec["compile_log_sha256"] == other["compile_log_sha256"])
+                    or any(same_file(x["path"], y["path"])
+                           for x in rec["logs"] for y in other["logs"])
                     or set(rec["fresh_payments"])
                     & set(other["fresh_payments"])):
                 rec["detail"].append(
@@ -1171,6 +1204,10 @@ def build(args):
             "sources": sources,
         },
         "adapter": {
+            # verify compares these too: evidence built by another version
+            # of the tools reports a mismatch instead of a silent pass.
+            "source_sha256": {name: sha256_file(HERE / name) for name in (
+                "five_kind_evidence.py", "release_gate.py")},
             "arguments": recorded_arguments(args),
             "not_persisted": [
                 {"field": f, "gate": g, "reason": r}
@@ -1241,32 +1278,34 @@ def log_checks(logs, round_bytes, pins, ind_raw, independent):
         **({"detail": problems} if problems else {})}]
     rounds = compile_inv["rounds"] if compile_inv else {}
     logged = sorted(int(n) for n, r in rounds.items() if "send_decisions" in r)
+    written = list(range(1, len(round_bytes) + 1))
     out.append({
         "role": "compiler round count", "path": anchor["path"],
         "sha256": anchor["sha256"],
-        "check": "the compile invocation proves exactly the rounds written",
+        "check": "the compile invocation proves exactly the rounds written "
+                 "and prints facts for no other round",
         "logged_rounds": logged,
-        "outcome": ("attested" if logged == list(range(1, len(round_bytes) + 1))
+        "outcome": ("attested" if logged == written
+                    and sorted(map(int, rounds)) == written
                     else "missing" if compile_inv is None else "differs")})
-    # A genuine bundle is printed for every round before the equality and
-    # never for the last, so rounds 1..N-1 must each be logged and match.
+    # The compiler prints a genuine bundle for every round it proves, the
+    # confirming rounds included, so each of rounds 1..N must be logged and
+    # match its file.
     per_round = []
     for k in range(1, len(round_bytes) + 1):
         r = rounds.get(str(k), {})
         got = round_bytes[k - 1]
         if "bundle_blake3" not in r:
-            per_round.append("ok" if k == len(round_bytes) else "absent")
+            per_round.append("absent")
             continue
-        match = (k < len(round_bytes) and got is not None
-                 and len(got) == r["bundle_bytes"]
+        match = (got is not None and len(got) == r["bundle_bytes"]
                  and blake3_cached(got) == r["bundle_blake3"])
         per_round.append("ok" if match else "differs")
     out.append({
         "role": "logged round bundles", "path": anchor["path"],
         "sha256": anchor["sha256"],
         "check": "the compile invocation prints a genuine bundle for every "
-                 "round before the last, and each equals its file by BLAKE3 "
-                 "and size",
+                 "round, and each equals its file by BLAKE3 and size",
         "rounds": per_round,
         "outcome": ("missing" if compile_inv is None or "absent" in per_round
                     else "differs" if "differs" in per_round else "attested")})
@@ -1330,20 +1369,31 @@ def run_records(repo, revision, paths, final, independent, logs,
         if not rg._is_hex(doc["sourceTree"], 40):
             problems.append(f"{stage}: the source tree is not a 40-hex git "
                             "tree id")
-        if not rg._is_hex(doc["imageSha256"], 64):
+        if not rg._is_hex(stage_image(doc), 64):
             problems.append(f"{stage}: the compiler image is not a 64-hex "
                             "digest")
+        if "sourceCommit" in doc and doc["sourceCommit"] != revision["object"]:
+            problems.append(f"{stage}: built from commit "
+                            f"{doc['sourceCommit']}, not the revision")
         if not isinstance(doc["output"], str) or \
                 Path(doc["output"]).absolute() != Path(want).absolute():
             problems.append(f"{stage} wrote {doc['output']}, not {want}")
         if doc["exitCode"] != 0 or type(doc["exitCode"]) is not int \
                 or doc["passed"] is not True:
             problems.append(f"{stage} did not pass")
+        env = doc.get("env")
+        if stage == REDERIVE_TEST and isinstance(env, dict) and (
+                Path(str(env.get("KAGEMUSHA_SPARTAN_ARCHIVE_FINAL")))
+                != Path(outputs["bundle_path"]).absolute()
+                or Path(str(env.get("KAGEMUSHA_SPARTAN_ARCHIVE_PREVIOUS")))
+                != Path(outputs["round_paths"][-1]).absolute()):
+            problems.append(f"{stage} read another bundle than this run's "
+                            "last round and final bundle")
         sibling = doc["_path"].with_suffix(".log").resolve()
         if log_of[stage] is None or Path(log_of[stage]) != sibling:
             problems.append(f"{stage}: its invocation is not in {sibling}")
     trees = {d["sourceTree"] for d in stages.values()}
-    images = {d["imageSha256"] for d in stages.values()}
+    images = {stage_image(d) for d in stages.values()}
     tree = next(iter(trees)) if len(trees) == 1 else None
     if len(trees) > 1 or len(images) > 1:
         problems.append("the stages name different source trees or images")
@@ -1370,7 +1420,8 @@ def run_records(repo, revision, paths, final, independent, logs,
         result = {"path": str(Path(result_path).resolve()),
                   "sha256": sha256(raw)}
         raws.append(result)
-        problems.extend(run_result_problems(json.loads(raw), tree, outputs))
+        problems.extend(run_result_problems(json.loads(raw), tree,
+                                            revision["object"], outputs))
     joined = sha256(b"".join(bytes.fromhex(r["sha256"]) for r in raws))
     outcome = "differs" if problems else "not_run" if gap else "attested"
     detail = problems + ([gap] if gap else [])
@@ -1383,7 +1434,16 @@ def run_records(repo, revision, paths, final, independent, logs,
             **({"detail": detail} if detail else {})}
 
 
-def run_result_problems(doc, tree, outputs):
+def _names_file(named, path):
+    """A record names a file by its base name or by its exact path."""
+    if not isinstance(named, str):
+        return False
+    if named == Path(path).name:
+        return True
+    return Path(named).is_absolute() and Path(named) == Path(path).absolute()
+
+
+def run_result_problems(doc, tree, commit, outputs):
     """Compare the harness's run result with the files and the stage tree."""
     if not isinstance(doc, dict):
         return ["the run result is not an object"]
@@ -1391,12 +1451,15 @@ def run_result_problems(doc, tree, outputs):
     if doc.get("tree") != tree:
         out.append(f"the run result names tree {doc.get('tree')}, not the "
                    "stages' tree")
+    if "commit" in doc and doc["commit"] != commit:
+        out.append(f"the run result names commit {doc['commit']}, not the "
+                   "revision")
     rounds = doc.get("rounds")
-    want = [{"file": Path(p).name, "sha256": sha256(d) if d else None}
-            for p, d in zip(outputs["round_paths"], outputs["round_bytes"])]
+    want = list(zip(outputs["round_paths"], outputs["round_bytes"]))
     if (not isinstance(rounds, list) or len(rounds) != len(want) or any(
-            not isinstance(r, dict) or r.get("file") != w["file"]
-            or r.get("sha256") != w["sha256"] for r, w in zip(rounds, want))):
+            not isinstance(r, dict) or not _names_file(r.get("file"), p)
+            or r.get("sha256") != (sha256(d) if d else None)
+            for r, (p, d) in zip(rounds, want))):
         out.append("the run result's rounds are not these round files")
     final = doc.get("final")
     if (not isinstance(final, str)
@@ -1417,8 +1480,8 @@ def recorded_arguments(args):
         return None if p is None else str(Path(p).absolute())
 
     def spec(s):
-        rev, _, log = s.partition("=")
-        return f"{rev}={absolute(log)}"
+        rev, _, logs = s.partition("=")
+        return rev + "=" + ",".join(absolute(x) for x in logs.split(",") if x)
     return {
         "repo": absolute(args.repo), "revision": args.revision,
         "branch": args.branch, "build_tree": absolute(args.build_tree),
@@ -1448,15 +1511,39 @@ def originals_receipt(path):
         raise InputError(f"{path} is not a sealed fixture receipt")
     base = Path(path).resolve().parent
     listing = doc.get("files") or {}
+    # Each group lives beside the receipt, or where `directories` names it.
+    placed = doc.get("directories") or {}
+    if not isinstance(placed, dict) or not all(
+            isinstance(v, str) and Path(v).is_absolute()
+            for v in placed.values()):
+        raise InputError(f"{path}: directories must map groups to absolute "
+                         "paths")
+    roots = {top: (Path(placed[top]) if top in placed else base / top)
+             .resolve() for top in listing}
     listed, bad = 0, []
+    for top in listing:
+        if top in (".", "..") or "/" in top or "\\" in top or not top:
+            bad.append(f"{top}: not a plain group name")
+        elif top not in placed and not roots[top].is_relative_to(base):
+            bad.append(f"{top}: escapes the receipt directory")
     for top, files in listing.items():
         if not isinstance(files, dict):
             raise InputError(f"{path}: {top} is not a file listing")
+        root = roots[top]
+        if root.is_dir():
+            # Every file in the group must be listed: an unlisted input would
+            # escape hashing.
+            for entry in sorted(root.rglob("*")):
+                rel = entry.relative_to(root).as_posix()
+                if entry.is_symlink():
+                    bad.append(f"{top}/{rel}: a symlink")
+                elif entry.is_file() and rel not in files:
+                    bad.append(f"{top}/{rel}: present but not listed")
         for rel, want in files.items():
             listed += 1
-            f = base / top / rel
+            f = roots[top] / rel
             try:
-                inside = f.resolve().is_relative_to(base)
+                inside = f.resolve().is_relative_to(roots[top])
             except OSError:
                 inside = False
             if Path(top).is_absolute() or Path(rel).is_absolute() or not inside:
@@ -1485,8 +1572,12 @@ def originals_receipt(path):
                                if isinstance(v, dict)},
            "outcome": ("verified" if listed and not bad else
                        "missing" if not listed else "differs")}
+    rec["directories"] = {top: str(r) for top, r in roots.items()}
+    identity = {key: doc[key] for key in ("sourceCommit", "sourceTree")
+                if key in doc}
+    rec.update(identity)
     return rec, {"path": rec["path"], "sha256": rec["sha256"], "base": base,
-                 "files": listing}
+                 "roots": roots, "files": listing, "identity": identity}
 
 
 def originals_inventory(files):
@@ -1505,7 +1596,7 @@ def originals_inventory(files):
     return out
 
 
-def input_record(path, receipts, run_tree, bundle_sha):
+def input_record(path, receipts, run_tree, bundle_sha, commit):
     """The harness's record of the four input groups the compiler used.
 
     It must name exactly the runner's four groups.  The three fixture groups
@@ -1579,11 +1670,21 @@ def input_record(path, receipts, run_tree, bundle_sha):
         elif sub != RECEIPT_GROUPS[key] or sub not in receipt["files"]:
             problems.append(f"{key}: subtree {sub!r} is not the receipt's "
                             f"{RECEIPT_GROUPS[key]}")
-        elif d != (receipt["base"] / sub).resolve():
+        elif d != receipt["roots"].get(sub):
             problems.append(f"{key}: {directory} is not the receipt's {sub}")
         elif entry.get("files") != len(receipt["files"][sub]):
             problems.append(f"{key}: {entry.get('files')} files recorded, "
                             f"{len(receipt['files'][sub])} in the receipt")
+    for receipt in named:
+        ident = receipt["identity"]
+        if "sourceTree" in ident and (not rg._is_hex(ident["sourceTree"], 40)
+                                      or (run_tree is not None
+                                          and ident["sourceTree"] != run_tree)):
+            problems.append(f"the receipt names tree {ident['sourceTree']}, "
+                            "not the producing run's")
+        if "sourceCommit" in ident and ident["sourceCommit"] != commit:
+            problems.append(f"the receipt names commit "
+                            f"{ident['sourceCommit']}, not the revision")
     for field, want, what in (
             ("registeredProgramSha256", bundle_sha, "the candidate bundle"),
             ("originalCompilerLane", run_tree, "the producing run's tree")):
@@ -1617,66 +1718,103 @@ def fresh_proofs(inv, n):
                           and len(set(present)) == len(present))
 
 
-def pass_record(log, commit, bundle_sha):
-    """The harness's result record beside a pass's log names its revision.
+def pass_records(log, commit, tree, bundle_sha, facts):
+    """The harness records that bind one log of a pass to its revision.
 
-    `result.json` in the log's directory must name the full revision as its
-    `source`, exit 0 and, when it names a program, the candidate bundle.
+    The stage record `<log>.json` must run a test the log holds, name the
+    revision as `sourceCommit` and its tree as `sourceTree`, and have passed.
+    A `result.json` in the log's directory covers the whole log, and must
+    name the revision as its `source`, exit 0 and, when it names a program,
+    the candidate bundle.  Every record present is checked, so a passing
+    stage record cannot hide a failed result.
     """
-    path = log.resolve().parent / "result.json"
-    out = {"path": str(path), "sha256": None, "problem": None}
-    if not path.is_file() or path.is_symlink():
-        out["problem"] = "no result.json beside the log binds it to a revision"
-        return out
-    raw = read_bounded(path, MAX_RECORD)
-    out["sha256"] = sha256(raw)
-    doc = json.loads(raw)
-    if not isinstance(doc, dict) or doc.get("source") != commit:
-        out["problem"] = (f"its result record names revision "
-                          f"{(doc or {}).get('source') if isinstance(doc, dict) else None}, "
-                          f"not {commit}")
-    elif doc.get("exit") != 0 or type(doc.get("exit")) is not int:
-        out["problem"] = "its result record does not show exit 0"
-    elif doc.get("program") not in (None, bundle_sha):
-        out["problem"] = "its result record names another program bundle"
+    log = log.resolve()
+    out = []
+    for kind, path in (("stage", log.with_suffix(".json")),
+                       ("result", log.parent / "result.json")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        raw = read_bounded(path, MAX_RECORD)
+        doc = json.loads(raw)
+        rec = {"path": str(path), "sha256": sha256(raw), "kind": kind,
+               "doc": doc if isinstance(doc, dict) else {}, "problem": None}
+        out.append(rec)
+        if not isinstance(doc, dict):
+            rec["problem"] = f"{path.name} is not a record"
+        elif kind == "stage":
+            ran = {t for inv in facts["invocations"] for t in inv["tests"]}
+            if doc.get("stage") not in (COMPILE_TEST, REDERIVE_TEST) or \
+                    COMPILER_PATH + doc["stage"] not in ran:
+                rec["problem"] = (f"{path.name} names stage "
+                                  f"{doc.get('stage')!r}, which {log.name} "
+                                  "does not run")
+            elif doc.get("sourceCommit") != commit:
+                rec["problem"] = (f"{path.name} names revision "
+                                  f"{doc.get('sourceCommit')}, not {commit}")
+            elif doc.get("sourceTree") != tree:
+                rec["problem"] = f"{path.name} names another source tree"
+            elif (doc.get("exitCode") != 0
+                  or type(doc.get("exitCode")) is not int
+                  or doc.get("passed") is not True):
+                rec["problem"] = f"{path.name} does not show a pass"
+        elif doc.get("source") != commit:
+            rec["problem"] = (f"its result record names revision "
+                              f"{doc.get('source')}, not {commit}")
+        elif doc.get("exit") != 0 or type(doc.get("exit")) is not int:
+            rec["problem"] = "its result record does not show exit 0"
+        elif doc.get("program") not in (None, bundle_sha):
+            rec["problem"] = "its result record names another program bundle"
     return out
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
                  own_logs=()):
     """Another pass at a named revision whose transcript matches the run.
 
-    Its outputs are gone; its log is the attestation.  The log must hold
-    one passing compile invocation that proves the same number of rounds,
-    prints every retained round before the last by BLAKE3 and size, ends its
-    changed rounds at the candidate bundle and prints its own fresh Payment
-    for every later round and the closing chain; and one passing rederive
-    invocation whose census equals the candidate pins.  A pass sharing any
-    fresh Payment with the producing run is that run.
+    `spec` is REVISION=LOG or REVISION=COMPILE_LOG,REDERIVE_LOG.  The pass's
+    own outputs are not compared; its logs are the attestation, and each is
+    bound to the revision by a harness record (see pass_record).  The logs
+    must hold one passing compile invocation that proves the same rounds,
+    prints every retained round by BLAKE3 and size, ends at the candidate
+    bundle and prints its own distinct fresh Payment for every later round
+    and the closing chain; and one passing rederive invocation whose census
+    equals the candidate pins.  A pass sharing any fresh Payment or log with
+    the producing run is that run.
     """
-    revision, sep, log = spec.partition("=")
-    if not sep:
-        raise InputError("--reproduction takes REVISION=LOG")
+    revision, sep, joined = spec.partition("=")
+    paths = [Path(x) for x in joined.split(",") if x]
+    if not sep or not paths:
+        raise InputError("--reproduction takes REVISION=LOG[,LOG]")
     rev = check_revision(repo, revision, branch)
-    raw, facts = parse_log(log)
-    entry = [{"path": str(Path(log).resolve()), "sha256": sha256(raw),
-              "facts": facts}]
-    _, comp, cwhy = find(entry, COMPILE_TEST)
-    _, red, rwhy = find(entry, REDERIVE_TEST)
+    entry = []
+    for log in paths:
+        raw, facts = parse_log(log)
+        entry.append({"path": str(log.resolve()), "sha256": sha256(raw),
+                      "facts": facts})
+    digests = [e["sha256"] for e in entry]
+    clog, comp, cwhy = find(entry, COMPILE_TEST)
+    rlog, red, rwhy = find(entry, REDERIVE_TEST)
     n = len(round_bytes)
     gaps, contradictions = [], []
     for name, inv, why in (("compile", comp, cwhy), ("rederive", red, rwhy)):
         if why == "missing":
-            gaps.append(f"the log has no {name} invocation")
+            gaps.append(f"the logs have no {name} invocation")
         elif why:
-            contradictions.append(f"the log has more than one {name} "
+            contradictions.append(f"the logs have more than one {name} "
                                   "invocation")
         elif not succeeded(inv):
             contradictions.append(f"its {name} invocation did not pass "
                                   "cleanly")
     rounds = comp["rounds"] if comp else {}
     matching = sorted(
-        k for k in range(1, n)
+        k for k in range(1, n + 1)
         if round_bytes[k - 1] is not None
         and (rounds.get(str(k)) or {}).get("bundle_bytes")
         == len(round_bytes[k - 1])
@@ -1690,17 +1828,14 @@ def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
         if named != list(range(1, n + 1)):
             contradictions.append(f"it printed facts for rounds {named}, not "
                                   f"1-{n}")
-        if matching != list(range(1, n)):
+        if matching != list(range(1, n + 1)):
             contradictions.append("its logged round bundles are not the "
                                   "retained rounds")
-        if "bundle_blake3" in (rounds.get(str(n)) or {}):
-            contradictions.append(f"it printed a bundle for round {n}, so it "
-                                  "did not stop there")
-        last = rounds.get(str(n - 1)) or {}
-        if n < 2 or (last.get("bundle_bytes"), last.get("bundle_blake3")) != (
+        last = rounds.get(str(n)) or {}
+        if (last.get("bundle_bytes"), last.get("bundle_blake3")) != (
                 len(bundle), blake3_cached(bundle)):
-            contradictions.append("its last changed round is not the "
-                                  "candidate bundle")
+            contradictions.append("its last round is not the candidate "
+                                  "bundle")
     if red and (not pins or red["census"] != pins):
         contradictions.append("census digests differ from the candidate pins")
     own, own_complete = fresh_proofs(comp, n)
@@ -1711,24 +1846,70 @@ def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
     if not base_complete:
         gaps.append("the producing log lacks the distinct Payments needed to "
                     "compare independence")
-    if own & base or sha256(raw) in {
-            o["sha256"] for o in own_logs}:
+    # Only the compile log carries fresh entropy; a deterministic rederive
+    # log may equal another pass's byte for byte.
+    if (own & base or (clog and clog["sha256"] in {o["sha256"]
+                                                   for o in own_logs})
+            or any(same_file(e["path"], o["path"])
+                   for e in entry for o in own_logs)):
         contradictions.append("this is the producing run, not a separate "
                               "pass")
     if rev["outcome"] != "verified":
         contradictions.extend(rev["detail"])
-    record = pass_record(Path(log), rev["object"], sha256(bundle))
-    if record["problem"]:
-        (gaps if record["sha256"] is None else contradictions).append(
-            record["problem"])
+    per_log = [pass_records(log, rev["object"], rev["tree"], sha256(bundle),
+                            e["facts"]) for log, e in zip(paths, entry)]
+    records = [r for rs in per_log for r in rs]
+    contradictions.extend(r["problem"] for r in records if r["problem"])
+
+    def binding(log, test):
+        """A sound record covering `test` in `log`: the stage record of that
+        test, or the result record of the whole log."""
+        if log is None:
+            return None
+        rs = per_log[next(i for i, e in enumerate(entry) if e is log)]
+        return next((r for r in rs if r["problem"] is None and (
+            r["kind"] == "result" or r["doc"].get("stage") == test)), None)
+    cbind = binding(clog, COMPILE_TEST)
+    rbind = binding(rlog, REDERIVE_TEST)
+    for name, inv, bound in (("compile", comp, cbind), ("rederive", red, rbind)):
+        if inv is not None and bound is None:
+            gaps.append(f"no record binds its {name} invocation to the "
+                        "revision")
+    if comp and red and clog is not rlog and cbind and rbind:
+        # Two logs must be shown to be one run: one image, and a rederive
+        # that read this compile's last round and final bundle.
+        if cbind["kind"] != "stage" or rbind["kind"] != "stage":
+            gaps.append("nothing shows the compile and rederive logs come "
+                        "from one run")
+        else:
+            image = stage_image(cbind["doc"])
+            if not rg._is_hex(image, 64) or image != stage_image(rbind["doc"]):
+                contradictions.append("the compile and rederive name "
+                                      "different compiler images")
+            env = rbind["doc"].get("env")
+            out = cbind["doc"].get("output")
+            if not isinstance(env, dict) or not isinstance(out, str):
+                gaps.append("the rederive record does not show which bundle "
+                            "it read")
+            elif (Path(str(env.get("KAGEMUSHA_SPARTAN_ARCHIVE_FINAL")))
+                  != Path(out) / "program-bundle.norito"
+                  or Path(str(env.get("KAGEMUSHA_SPARTAN_ARCHIVE_PREVIOUS")))
+                  != Path(out).with_suffix(f".round-{n}.unqualified.norito")):
+                contradictions.append("the rederive read another run's "
+                                      "bundle")
     first = (rounds.get("1") or {}).get("payment_blake3")
     same_originals = bool(first) and producing is not None and first == (
         producing["rounds"].get("1") or {}).get("payment_blake3")
     detail = contradictions + gaps
     return {"role": "independent reproduction",
-            "path": str(Path(log).resolve()), "sha256": sha256(raw),
+            "path": entry[0]["path"],
+            "sha256": (digests[0] if len(digests) == 1 else sha256(
+                b"".join(bytes.fromhex(d) for d in digests))),
+            "logs": [{"path": e["path"], "sha256": e["sha256"]}
+                     for e in entry],
             "revision": rev["object"], "branch": rev.get("branch"),
-            "pass_record": {k: record[k] for k in ("path", "sha256")},
+            "pass_records": [{k: r[k] for k in ("path", "sha256", "kind")}
+                             for r in records],
             "check": "a passing compile and rederive at a revision on the "
                      "branch, proving the same rounds, printing every "
                      "retained round and the candidate pins, with its own "
@@ -1736,6 +1917,7 @@ def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
             "final_payment": comp["final_payment"] if comp else None,
             "retail": comp["retail"] if comp else None,
             "rounds_matching_retained": matching,
+            "compile_log_sha256": clog["sha256"] if clog else None,
             "fresh_payments": sorted(own),
             "round1_payment_equals_producing_run": same_originals,
             "outcome": ("differs" if contradictions else
@@ -1910,8 +2092,9 @@ def main(argv=None):
     b.add_argument("--run-result", default=None,
                    help="harness result record naming the run's tree and "
                         "output digests")
-    b.add_argument("--reproduction", action="append", metavar="REV=LOG",
-                   help="another pass at REV whose log printed this bundle "
+    b.add_argument("--reproduction", action="append",
+                   metavar="REV=LOG[,LOG]",
+                   help="another pass at REV whose logs printed this bundle "
                         "(repeatable)")
     b.add_argument("--originals-receipt", action="append",
                    help="sealed fixture receipt of the compiler's inputs "

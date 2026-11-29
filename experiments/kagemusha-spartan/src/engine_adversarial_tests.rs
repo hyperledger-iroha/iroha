@@ -39,26 +39,48 @@ fn first_fold_tables_respect_current_headroom() {
         h: base,
         u: base,
     };
-    let pending = gens.g.pending_cache_bytes() as u64;
+    let pending = gens.g.pending_cache_bytes();
     assert!(pending > 0);
     let workspace = 100;
     let minimum = workspace + iroha_pasta::msm::PROCESS_MSM_SCRATCH_BYTES as u64;
     let memory = Arc::new(Memory(AtomicU64::new(minimum - 1)));
     let engine = NativeEngine::with_time_source(memory.clone());
     assert!(matches!(
-        engine.admit_opening(workspace, &gens, true),
+        engine.admit_opening(workspace, &gens, pending),
         Err(Error::NotEnoughMemory { .. })
     ));
-    memory.0.store(minimum + pending - 1, Ordering::Relaxed);
-    engine.admit_opening(workspace, &gens, true).unwrap();
-    assert_eq!(gens.g.pending_cache_bytes() as u64, pending);
-    memory.0.store(minimum + pending, Ordering::Relaxed);
-    engine.admit_opening(workspace, &gens, false).unwrap();
-    assert_eq!(gens.g.pending_cache_bytes() as u64, pending);
-    engine.admit_opening(workspace, &gens, true).unwrap();
+    memory
+        .0
+        .store(minimum + pending as u64 / 2 - 1, Ordering::Relaxed);
+    engine.admit_opening(workspace, &gens, pending).unwrap();
+    assert_eq!(gens.g.pending_cache_bytes(), pending);
+    memory
+        .0
+        .store(minimum + pending as u64 / 2, Ordering::Relaxed);
+    engine.admit_opening(workspace, &gens, 0).unwrap();
+    assert_eq!(gens.g.pending_cache_bytes(), pending);
+    engine.admit_opening(workspace, &gens, pending).unwrap();
     assert_eq!(gens.g.pending_cache_bytes(), 0);
     memory.0.store(minimum, Ordering::Relaxed);
-    engine.admit_opening(workspace, &gens, true).unwrap();
+    engine.admit_opening(workspace, &gens, pending).unwrap();
+}
+
+#[test]
+fn first_fold_table_budgets_fit_both_curves_before_proving() {
+    for (headroom, expected) in [
+        (0, [0, 0]),
+        (11, [0, 0]),
+        (12, [8, 4]),
+        (23, [8, 4]),
+        (24, [16, 8]),
+    ] {
+        assert_eq!(
+            NativeEngine::fold_table_budgets([16, 8], headroom),
+            expected
+        );
+    }
+    assert_eq!(NativeEngine::fold_table_budgets([0, 8], 4), [0, 4]);
+    assert_eq!(NativeEngine::fold_table_budgets([16, 0], 16), [16, 0]);
 }
 
 /// Exercise the same private-circuit check as Finalize, using the exact

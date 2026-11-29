@@ -108,14 +108,10 @@ impl Extender {
 
 /// Lagrange basis of the nodes 0, 1, 2 at `t`.
 pub fn lagrange3<F: PrimeField>(t: F) -> [F; 3] {
-    let half = F::from(2).invert().expect("2 is invertible");
-    let one = F::ONE;
-    let two = F::from(2);
-    [
-        (t - one) * (t - two) * half,
-        t * (two - t),
-        t * (t - one) * half,
-    ]
+    // l2 = t(t-1)/2. Linear interpolation gives l1 + 2*l2 = t,
+    // and the three basis polynomials sum to one.
+    let l2 = t * (t - F::ONE) * F::TWO_INV;
+    [F::ONE - t + l2, t - l2.double(), l2]
 }
 
 /// Weights `w` with `p(r) = sum_g w[g] p(g)` over the grid `{0,1,2}^k`.
@@ -182,6 +178,20 @@ pub fn eq_eval<F: Field>(a: &[F], b: &[F]) -> F {
 mod tests {
     use super::*;
     use iroha_pasta::Fp;
+
+    #[test]
+    fn quadratic_basis_reproduces_constant_linear_and_square_on_both_fields() {
+        fn check<F: PrimeField>() {
+            for t in [F::ZERO, F::ONE, F::from(2), -F::ONE, F::from(137)] {
+                let [a, b, c] = lagrange3(t);
+                assert_eq!(a + b + c, F::ONE);
+                assert_eq!(b + c.double(), t);
+                assert_eq!(b + c.double().double(), t.square());
+            }
+        }
+        check::<iroha_pasta::Fp>();
+        check::<iroha_pasta::Fq>();
+    }
 
     #[test]
     fn extension_matches_lagrange_evaluation() {

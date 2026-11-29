@@ -1192,6 +1192,17 @@ fn run_recursive_chain(mode: ChainRun) {
                 "generation {hop}: all eight complete public programs exactly equal to generation {}: canonical digests and canonical program bytes",
                 hop - 1
             );
+            if matches!(mode, ChainRun::Compile) {
+                // Keep the fixed point before checking the published pins: a stale
+                // pin must not discard hours of compilation that re-pinning needs.
+                let bundle = crate::native::ProgramBundle {
+                    version: crate::native::FUTURE_ARTIFACT_VERSION,
+                    primary: std::array::from_fn(|k| next.kinds[k].cp.export_program().unwrap()),
+                    secondary: std::array::from_fn(|k| next.kinds[k].cs.export_program().unwrap()),
+                };
+                let bytes = bundle.encode().unwrap();
+                std::fs::write(config.output.join("program-bundle.norito"), bytes).unwrap();
+            }
             if let Some((primary, secondary)) = crate::native::built_in_producer_programs() {
                 assert_eq!(
                     after.map(|pair| pair[0]),
@@ -1205,13 +1216,6 @@ fn run_recursive_chain(mode: ChainRun) {
                 );
             }
             if matches!(mode, ChainRun::Compile) {
-                let bundle = crate::native::ProgramBundle {
-                    version: crate::native::FUTURE_ARTIFACT_VERSION,
-                    primary: std::array::from_fn(|k| next.kinds[k].cp.export_program().unwrap()),
-                    secondary: std::array::from_fn(|k| next.kinds[k].cs.export_program().unwrap()),
-                };
-                let bytes = bundle.encode().unwrap();
-                std::fs::write(config.output.join("program-bundle.norito"), bytes).unwrap();
                 return;
             }
             let final_gens = next.generators();

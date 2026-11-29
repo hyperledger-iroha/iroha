@@ -9,6 +9,9 @@
 //!
 //! - the challenge is split once with GLV and recoded into width-5 wNAF, or
 //!   width 4 when the public wallet schedule saves at least 2% of modeled work;
+//! - an ordinary fold with at least 8192 output points also considers joint
+//!   digits across the two wallet-sized GLV components. It uses three to five
+//!   endomorphism orbits when they cost less than the selected wNAF schedule;
 //! - points are processed in blocks of up to 2048 lanes that run the same
 //!   doubling/addition sequence in lockstep, so each step costs one shared
 //!   field inversion for the whole block (batch-affine arithmetic);
@@ -35,6 +38,7 @@ use crate::field::PastaField;
 
 mod fixed;
 mod four;
+mod ordinary;
 mod straus;
 pub use fixed::{FixedGeneratorBasis, fixed_fold_cache_bytes};
 pub use four::folded_generators_four_vartime;
@@ -112,6 +116,8 @@ fn signed_digits(d: &GlvDecomposition, width: u32) -> (Vec<i8>, Vec<i8>) {
 pub struct FoldChallenge<F> {
     scalar: F,
     narrow_table: bool,
+    /// Signed decomposition when both public magnitudes fit the wallet range.
+    wallet_components: Option<(i128, i128)>,
     /// wNAF digits of the first GLV half, sign folded in, least significant first.
     d1: Vec<i8>,
     /// wNAF digits of the second GLV half (applied through the endomorphism).
@@ -126,8 +132,8 @@ impl<F: PastaField> FoldChallenge<F> {
         let d = C::glv_decompose(scalar)?;
         // A wallet half starts at 2 and consumes 63 signed binary steps.
         // Only that public magnitude range is eligible for the smaller table.
-        let wallet_half = (1u128 << 63)..(1u128 << 65);
-        let narrow_table = if wallet_half.contains(&d.k1) && wallet_half.contains(&d.k2) {
+        let wallet_components = ordinary::wallet_components(&d);
+        let narrow_table = if wallet_components.is_some() {
             // Each candidate schedule is dropped before allocating the next.
             let cost =
                 |width, rows| window_cost(&wnaf_u128(d.k1, width), &wnaf_u128(d.k2, width), rows);
@@ -139,6 +145,7 @@ impl<F: PastaField> FoldChallenge<F> {
         Some(Self {
             scalar: *scalar,
             narrow_table,
+            wallet_components,
             d1,
             d2,
         })
@@ -164,16 +171,17 @@ fn invert_all<F: PastaField>(den: &mut [F], prefix: &mut [F]) -> bool {
 /// `acc <- 2 acc` on every lane. Returns false on a zero denominator.
 fn ba_double<F: PastaField>(ax: &mut [F], ay: &mut [F], s: &mut Scratch<F>) -> bool {
     let m = ax.len();
-    for (d, y) in s.den.iter_mut().zip(ay.iter()) {
-        *d = y.double();
-    }
-    if !invert_all(&mut s.den[..m], &mut s.prefix[..m]) {
+    s.den[..m].copy_from_slice(ay);
+    // Montgomery's trick distributes the final reciprocal to every lane.
+    // Apply 3/2 there once so each slope is x² times 3/(2y).
+    if !crate::field::batch_invert_nonzero(&mut s.den[..m], &mut s.prefix[..m], |p| {
+        p.invert_vartime().map(|v| v * (F::ONE + F::TWO_INV))
+    }) {
         return false;
     }
     for ((x, y), inv) in ax.iter_mut().zip(ay.iter_mut()).zip(s.den.iter()) {
         let x1 = *x;
-        let xx = x1.square();
-        let lambda = (xx.double() + xx) * inv;
+        let lambda = x1.square() * inv;
         let x3 = lambda.square() - x1.double();
         *y = lambda * (x1 - x3) - *y;
         *x = x3;
@@ -193,15 +201,15 @@ fn ba_add<F: PastaField>(
 ) -> bool {
     let m = ax.len();
     for k in 0..m {
-        s.den[k] = px[k] - ax[k];
+        s.den[k] = if neg { ax[k] - px[k] } else { px[k] - ax[k] };
     }
     if !invert_all(&mut s.den[..m], &mut s.prefix[..m]) {
         return false;
     }
     for k in 0..m {
         let (x1, y1) = (ax[k], ay[k]);
-        let y2 = if neg { -py[k] } else { py[k] };
-        let lambda = (y2 - y1) * s.den[k];
+        let numerator = if neg { py[k] + y1 } else { py[k] - y1 };
+        let lambda = numerator * s.den[k];
         let x3 = lambda.square() - x1 - px[k];
         ay[k] = lambda * (x1 - x3) - y1;
         ax[k] = x3;
@@ -225,24 +233,36 @@ fn ba_double_add<F: PastaField>(
 ) -> bool {
     let m = ax.len();
     for i in 0..m {
-        scratch.den[i] = px[i] - ax[i];
+        scratch.den[i] = if negative {
+            ax[i] - px[i]
+        } else {
+            px[i] - ax[i]
+        };
     }
     if !invert_all(&mut scratch.den[..m], &mut scratch.prefix[..m]) {
         return ba_double(ax, ay, scratch) && ba_add(ax, ay, px, py, negative, scratch);
     }
     for i in 0..m {
-        let qy = if negative { -py[i] } else { py[i] };
-        let first = (qy - ay[i]) * scratch.den[i];
+        let numerator = if negative {
+            py[i] + ay[i]
+        } else {
+            py[i] - ay[i]
+        };
+        let first = numerator * scratch.den[i];
         let xt = first.square() - ax[i] - px[i];
         slope[i] = first;
         sum_x[i] = xt;
-        scratch.den[i] = xt - ax[i];
+        scratch.den[i] = ax[i] - xt;
     }
-    if !invert_all(&mut scratch.den[..m], &mut scratch.prefix[..m]) {
+    // The second slope is 2*yP/(xP-xT) - first. Scale the common
+    // reciprocal once before it is distributed across the batch.
+    if !crate::field::batch_invert_nonzero(&mut scratch.den[..m], &mut scratch.prefix[..m], |p| {
+        p.invert_vartime().map(|v| v.double())
+    }) {
         return ba_double(ax, ay, scratch) && ba_add(ax, ay, px, py, negative, scratch);
     }
     for i in 0..m {
-        let second = -slope[i] - ay[i].double() * scratch.den[i];
+        let second = ay[i] * scratch.den[i] - slope[i];
         let xr = second.square() - ax[i] - sum_x[i];
         ay[i] = second * (ax[i] - xr) - ay[i];
         ax[i] = xr;
@@ -464,6 +484,8 @@ fn fold_halves<C: PastaCurve>(
         return Ok(0);
     }
     let block = block_lanes(half, rayon::current_num_threads().max(1));
+    // The joint schedule amortizes its carry search over large ordinary folds.
+    let joint = challenge.and_then(|ch| ordinary::Schedule::select(ch, half));
     // Every block is its own task: an idle worker takes the next block
     // instead of a share of the blocks fixed when the fold starts.
     lo.par_chunks_mut(block)
@@ -474,7 +496,9 @@ fn fold_halves<C: PastaCurve>(
                 return;
             }
             let done = challenge.is_some_and(|ch| {
-                if ch.narrow_table {
+                if let Some(plan) = &joint {
+                    plan.fold::<C>(l, h)
+                } else if ch.narrow_table {
                     fold_block::<C, NARROW_TABLE>(l, h, ch)
                 } else {
                     fold_block::<C, TABLE>(l, h, ch)
@@ -525,6 +549,56 @@ mod tests {
             assert_eq!(h, 150);
             assert_eq!(&ours[..h], &reference::<Eq>(&g, &u)[..]);
         }
+    }
+
+    #[test]
+    fn scaled_batch_slopes_match_complete_points_across_partial_inverse_chains() {
+        fn check<C: PastaCurve>() {
+            let generator = C::generator();
+            let p: Vec<_> = (1..=11)
+                .map(|i| generator * C::ScalarExt::from(i))
+                .collect();
+            let q: Vec<_> = (17..28)
+                .map(|i| generator * C::ScalarExt::from(i))
+                .collect();
+            let (pa, qa) = (
+                crate::curve::batch_normalize(&p),
+                crate::curve::batch_normalize(&q),
+            );
+            let px: Vec<_> = pa.iter().map(PastaAffine::x).collect();
+            let py: Vec<_> = pa.iter().map(PastaAffine::y).collect();
+            let qx: Vec<_> = qa.iter().map(PastaAffine::x).collect();
+            let qy: Vec<_> = qa.iter().map(PastaAffine::y).collect();
+            let mut scratch = Scratch {
+                den: vec![C::Base::ZERO; p.len()],
+                prefix: vec![C::Base::ZERO; p.len()],
+            };
+            for negative in [false, true] {
+                let (mut x, mut y) = (px.clone(), py.clone());
+                assert!(ba_double(&mut x, &mut y, &mut scratch));
+                assert!(ba_add(&mut x, &mut y, &qx, &qy, negative, &mut scratch));
+                let (mut fused_x, mut fused_y) = (px.clone(), py.clone());
+                let mut slopes = vec![C::Base::ZERO; p.len()];
+                let mut sums = slopes.clone();
+                assert!(ba_double_add(
+                    &mut fused_x,
+                    &mut fused_y,
+                    &qx,
+                    &qy,
+                    negative,
+                    &mut scratch,
+                    (&mut slopes, &mut sums)
+                ));
+                assert_eq!((&x, &y), (&fused_x, &fused_y));
+                for i in 0..p.len() {
+                    let expected =
+                        (p[i].double() + if negative { -q[i] } else { q[i] }).to_affine();
+                    assert_eq!((x[i], y[i]), (expected.x(), expected.y()));
+                }
+            }
+        }
+        check::<Ep>();
+        check::<Eq>();
     }
 
     #[test]

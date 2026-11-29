@@ -79,11 +79,13 @@ def profile_bytes(tag):
     return (json.dumps(doc, indent=2) + "\n").encode()
 
 
-def compile_log(tags, payment="1"):
-    """The compiler prints a genuine bundle for every round before equality.
+def compile_log(tags, payment="1", first_equality=False):
+    """The compiler prints a genuine bundle for every round it proves.
 
     `payment` stands for the fresh final Payment's BLAKE3: every pass proves
     with fresh entropy, so separate passes print different values.
+    `first_equality` writes the log of the earlier compiler, which returned
+    at the first equal pair and printed no bundle for that last round.
     """
     lines = ["running 1 test",
              f"test {TEST_PREFIX}fixed_point::compile_five_kind_wallet_"
@@ -93,7 +95,7 @@ def compile_log(tags, payment="1"):
                      " actual Payment Sizes { peer: 10231, envelope: 9382, "
                      'companion: 749, pair: 8480 } Hash("'
                      + f"{payment}{n}" * 32 + '")')
-        if n < len(tags):
+        if n < len(tags) or not first_equality:
             data = bundle_bytes(tag)
             lines.append(f"five-kind round {n} genuine bundle {len(data)} B "
                          f'Hash("{fk.blake3_hex(data)}")')
@@ -124,7 +126,8 @@ def rederive_log(tag):
 class Fixture(unittest.TestCase):
     """One repository, one exported build tree and one compiler run."""
 
-    rounds = ("r1", "fixed", "fixed")
+    # One changing round, the first equality and its confirming round.
+    rounds = ("r1", "fixed", "fixed", "fixed")
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="five-kind-evidence-"))
@@ -313,6 +316,20 @@ class Fixture(unittest.TestCase):
     def source(self, ev, role):
         return next(s for s in ev["candidate"]["sources"] if s["role"] == role)
 
+    def last_round(self):
+        return self.final.with_suffix(
+            f".round-{len(self.rounds)}.unqualified.norito")
+
+    def write_rounds(self, tags, **log):
+        """Replace the run's round files and its compile log."""
+        for old in self.run_dir.glob("final.round-*"):
+            old.unlink()
+        for n, tag in enumerate(tags, start=1):
+            self.final.with_suffix(f".round-{n}.unqualified.norito") \
+                .write_bytes(bundle_bytes(tag))
+        self.log.write_text(compile_log(tags, **log))
+        self.run_result = self.write_run_result()
+
     def gate(self, ev, name):
         return next(g for g in rg.evaluate(ev)["gates"] if g.name == name)
 
@@ -320,13 +337,13 @@ class Fixture(unittest.TestCase):
 class Mapping(Fixture):
     def test_rounds_and_closing_run_carry_exact_tape_hashes(self):
         ev, _ = self.build()
-        self.assertEqual([r["round"] for r in ev["rounds"]], [1, 2, 3])
+        self.assertEqual([r["round"] for r in ev["rounds"]], [1, 2, 3, 4])
         primary, secondary = programs("fixed")
         want = {}
         for k, kind in enumerate(fk.BUNDLE_ORDER):
             want[f"{kind}/primary"] = fk.sha256(primary[k])
             want[f"{kind}/secondary"] = fk.sha256(secondary[k])
-        self.assertEqual(ev["rounds"][2]["tapes"], want)
+        self.assertEqual(ev["rounds"][-1]["tapes"], want)
         self.assertEqual(ev["closing_run"]["installed_tapes"], want)
         self.assertEqual(ev["closing_run"]["recompiled_tapes"], want)
         self.assertEqual(ev["candidate"]["tuple_digest"],
@@ -353,16 +370,82 @@ class Mapping(Fixture):
         self.assertNotIn("verifier", ev["closing_run"])
         fields = [m["field"] for m in ev["adapter"]["not_persisted"]]
         self.assertIn("rounds[].proofs", fields)
+        self.assertNotIn("rounds (third identical tuple)", fields)
 
-    def test_one_equality_is_not_a_fixed_point_for_the_gate(self):
-        ev, _ = self.build()
+    def test_confirmed_equality_is_a_fixed_point_for_the_gate(self):
+        ev, _ = self.build(code=0)
+        self.assertEqual(self.source(ev, "compiler stop rule")["outcome"],
+                         "verified")
+        fp = self.gate(ev, "fixed point")
+        self.assertEqual(fp.status, rg.PASS, fp.failures + fp.missing)
         rep = rg.evaluate(ev)
+        self.assertEqual(rep["fixed_point_round"], 2)
+        # The proof ledgers and the other unpersisted evidence still block it.
+        self.assertIs(rep["release_eligible"], False)
+
+    def test_first_equality_stop_is_rejected(self):
+        # The earlier compiler returned at the first equal pair and printed
+        # no bundle for it.
+        self.write_rounds(("r1", "fixed", "fixed"), first_equality=True)
+        self.repro = None
+        ev, _ = self.build(code=1)
+        rule = self.source(ev, "compiler stop rule")
+        self.assertEqual(rule["outcome"], "differs")
+        self.assertIn("no confirming round", rule["detail"])
+        logged = self.source(ev, "logged round bundles")
+        self.assertEqual((logged["outcome"], logged["rounds"]),
+                         ("missing", ["ok", "ok", "absent"]))
         fp = self.gate(ev, "fixed point")
         self.assertEqual(fp.status, rg.INCOMPLETE)
         self.assertIn("one more identical round is needed", fp.missing[0])
-        self.assertEqual(rep["exit_code"], 2)
+        self.assertEqual(self.gate(ev, "candidate").status, rg.FAIL)
+        rep = rg.evaluate(ev)
         self.assertIs(rep["release_eligible"], False)
         self.assertIs(rep["fixed_point_verified"], False)
+
+    def test_first_equality_stop_fails_even_with_every_bundle_logged(self):
+        self.write_rounds(("r1", "fixed", "fixed"))
+        self.repro = None
+        ev, _ = self.build(code=1)
+        self.assertEqual(self.source(ev, "logged round bundles")["outcome"],
+                         "attested")
+        self.assertEqual(self.source(ev, "compiler stop rule")["outcome"],
+                         "differs")
+        self.assertEqual(self.gate(ev, "candidate").status, rg.FAIL)
+
+    def test_too_few_rounds_break_the_stop_rule(self):
+        for tags in (("fixed",), ("fixed", "fixed")):
+            self.write_rounds(tags)
+            self.repro = None
+            ev, _ = self.build(code=1)
+            rule = self.source(ev, "compiler stop rule")
+            self.assertEqual(rule["outcome"], "differs", tags)
+            self.assertIn("returns only after 3 identical rounds",
+                          rule["detail"])
+
+    def test_changing_last_rounds_break_the_stop_rule(self):
+        for tags, detail in (
+                (("r1", "fixed", "fixed", "later"),
+                 "the last round changes the tuple after an equality"),
+                (("r1", "r2", "r3", "fixed"), "the last rounds differ"),
+                (("r1", "r1", "r2", "fixed", "fixed", "fixed"),
+                 "rounds [2] already equal their predecessor")):
+            self.write_rounds(tags)
+            self.repro = None
+            ev, _ = self.build(code=1)
+            rule = self.source(ev, "compiler stop rule")
+            self.assertEqual((rule["outcome"], rule["detail"]),
+                             ("differs", detail), tags)
+
+    def test_three_written_rounds_may_all_be_equal(self):
+        # Round 1 may already equal the unwritten seed; equality with the
+        # seed does not count, so rounds 1-3 are the closing stretch.
+        self.write_rounds(("fixed",) * 3)
+        self.repro = None
+        ev, _ = self.build()
+        self.assertEqual(self.source(ev, "compiler stop rule")["outcome"],
+                         "verified")
+        self.assertEqual(self.gate(ev, "fixed point").status, rg.PASS)
 
     def test_bound_unpatched_candidate_passes_its_gate(self):
         ev, _ = self.build(code=0)
@@ -399,19 +482,21 @@ class Mapping(Fixture):
                          9825)
 
     def test_copied_round_file_breaks_the_stop_rule(self):
-        for n, tag in enumerate(("fixed",) * 3, start=1):
+        for n in range(1, len(self.rounds) + 1):
             self.final.with_suffix(f".round-{n}.unqualified.norito") \
-                .write_bytes(bundle_bytes(tag))
-        self.log.write_text(compile_log(("fixed",) * 3))
+                .write_bytes(bundle_bytes("fixed"))
+        self.log.write_text(compile_log(("fixed",) * len(self.rounds)))
         ev, _ = self.build(code=1)
         self.assertEqual(self.gate(ev, "fixed point").status, rg.PASS)
         close = self.gate(ev, "closing run")
         self.assertEqual(close.status, rg.INCOMPLETE)
         self.assertIn("closing chain has no proof ledger", close.missing)
-        # The compiler returns at the first equality, so this history is
-        # impossible: round 2 already equals round 1.
+        # The compiler returns once three written rounds are equal, so this
+        # history is impossible: round 2 already equals round 1.
         rule = self.source(ev, "compiler stop rule")
         self.assertEqual(rule["outcome"], "differs")
+        self.assertEqual(rule["detail"],
+                         "rounds [2] already equal their predecessor")
         self.assertEqual(self.gate(ev, "candidate").status, rg.FAIL)
         self.assertIs(rg.evaluate(ev)["fixed_point_verified"], False)
 
@@ -628,7 +713,7 @@ class Reproduction(Fixture):
         rec = self.source(ev, self.ROLE)
         self.assertEqual(rec["outcome"], "attested", rec["detail"])
         self.assertEqual(rec["revision"], self.commit)
-        self.assertEqual(rec["rounds_matching_retained"], [1, 2])
+        self.assertEqual(rec["rounds_matching_retained"], [1, 2, 3, 4])
         self.assertEqual(self.gate(ev, "candidate").status, rg.PASS)
 
     def test_without_a_reproduction_the_check_is_not_run(self):
@@ -638,23 +723,37 @@ class Reproduction(Fixture):
         self.assertEqual(self.gate(ev, "candidate").status, rg.INCOMPLETE)
 
     def test_pass_that_printed_another_bundle_differs(self):
-        self.reproduce(tags=("r1", "elsewhere", "elsewhere"))
+        self.reproduce(tags=("r1", "elsewhere", "elsewhere", "elsewhere"))
         ev, _ = self.build(code=1)
         rec = self.source(ev, self.ROLE)
         self.assertEqual(rec["outcome"], "differs")
+        self.assertIn("its last round is not the candidate bundle",
+                      rec["detail"])
         self.assertEqual(self.gate(ev, "candidate").status, rg.FAIL)
 
     def test_pass_matching_only_an_intermediate_round_differs(self):
         # It printed the candidate, but kept changing afterwards.
-        self.reproduce(tags=("r1", "fixed", "later", "later"))
+        self.reproduce(tags=("r1", "fixed", "fixed", "fixed", "later"))
         ev, _ = self.build(code=1)
         detail = self.source(ev, self.ROLE)["detail"]
-        self.assertIn("it proved rounds [1, 2, 3, 4], not 1-3", detail)
-        self.assertIn("it printed a bundle for round 3, so it did not stop "
-                      "there", detail)
+        self.assertIn("it proved rounds [1, 2, 3, 4, 5], not 1-4", detail)
+        self.assertIn("it printed facts for rounds [1, 2, 3, 4, 5], not 1-4",
+                      detail)
+
+    def test_reproduction_missing_last_bundle_line_differs(self):
+        # The earlier compiler printed no bundle for its last round.
+        self.reproduce()
+        self.repro.write_text(
+            compile_log(self.rounds, payment="5", first_equality=True)
+            + rederive_log("f"))
+        ev, _ = self.build(code=1)
+        detail = self.source(ev, self.ROLE)["detail"]
+        self.assertIn("its logged round bundles are not the retained rounds",
+                      detail)
+        self.assertIn("its last round is not the candidate bundle", detail)
 
     def test_pass_from_other_originals_differs(self):
-        self.reproduce(tags=("r0", "fixed", "fixed"))
+        self.reproduce(tags=("r0", "fixed", "fixed", "fixed"))
         ev, _ = self.build(code=1)
         self.assertIn("its logged round bundles are not the retained rounds",
                       self.source(ev, self.ROLE)["detail"])
@@ -669,7 +768,7 @@ class Reproduction(Fixture):
         ev, _ = self.build(code=0)
         rec = self.source(ev, "logged round bundles")
         self.assertEqual((rec["outcome"], rec["rounds"]),
-                         ("attested", ["ok", "ok", "ok"]))
+                         ("attested", ["ok"] * 4))
 
     def test_shared_round_one_payment_marks_the_same_originals(self):
         log = self.reproduce()
@@ -727,7 +826,7 @@ class Reproduction(Fixture):
     def test_extra_round_line_differs(self):
         log = self.reproduce()
         log.write_text(log.read_text().replace(
-            "final A Payment", "five-kind round 4 genuine bundle 9 B Hash(\""
+            "final A Payment", "five-kind round 5 genuine bundle 9 B Hash(\""
             + "a" * 64 + "\")\nfinal A Payment", 1))
         ev, _ = self.build(code=1)
         self.assertEqual(self.source(ev, self.ROLE)["outcome"], "differs")
@@ -889,7 +988,7 @@ class Strictness(Fixture):
                          [fk.RUNNER_SOURCE])
 
     def test_symlinked_artifacts_are_malformed(self):
-        last = self.final.with_suffix(".round-3.unqualified.norito")
+        last = self.last_round()
         final = self.final / "program-bundle.norito"
         final.unlink()
         final.symlink_to(last)
@@ -898,7 +997,7 @@ class Strictness(Fixture):
                          "malformed")
 
     def test_final_hard_linked_to_the_round_file_differs(self):
-        last = self.final.with_suffix(".round-3.unqualified.norito")
+        last = self.last_round()
         final = self.final / "program-bundle.norito"
         final.unlink()
         os.link(last, final)
@@ -913,6 +1012,18 @@ class Strictness(Fixture):
         rec = self.source(ev, "compiler round count")
         self.assertEqual((rec["outcome"], rec["logged_rounds"]),
                          ("differs", [1, 2]))
+
+    def test_bundle_line_for_an_unwritten_round_differs(self):
+        text = compile_log(self.rounds)
+        self.log.write_text(text.replace(
+            "final A Payment", "five-kind round 5 genuine bundle 9 B Hash(\""
+            + "a" * 64 + "\")\nfinal A Payment", 1))
+        ev, _ = self.build(code=1)
+        rec = self.source(ev, "compiler round count")
+        self.assertEqual((rec["outcome"], rec["logged_rounds"]),
+                         ("differs", [1, 2, 3, 4]))
+        self.assertEqual(self.source(ev, "logged round bundles")["outcome"],
+                         "attested")
 
     def test_without_logs_the_log_checks_are_not_run(self):
         self.repro = None
@@ -978,7 +1089,7 @@ class Strictness(Fixture):
         ev, _ = self.build(code=1)
         rec = self.source(ev, "logged round bundles")
         self.assertEqual((rec["outcome"], rec["rounds"]),
-                         ("missing", ["absent", "absent", "ok"]))
+                         ("missing", ["absent"] * 4))
         self.assertEqual(self.gate(ev, "candidate").status, rg.FAIL)
 
     def test_swapped_round_one_differs_from_its_logged_bundle(self):
@@ -986,7 +1097,7 @@ class Strictness(Fixture):
             .write_bytes(bundle_bytes("swapped"))
         ev, _ = self.build(code=1)
         self.assertEqual(self.source(ev, "logged round bundles")["rounds"],
-                         ["differs", "ok", "ok"])
+                         ["differs", "ok", "ok", "ok"])
 
     def test_closing_payment_comes_only_from_the_compile_log(self):
         note = self.tmp / "note.log"
@@ -1178,6 +1289,221 @@ class ProducingRun(Fixture):
         ev, _ = self.build(code=1)
         self.assertNotIn("closing_run", ev)
         self.assertNotIn("sizes", ev)
+
+
+class HarnessLayouts(Fixture):
+    """The BPNG pipeline's record layouts bind as strictly as the first."""
+
+    def test_nested_image_digest_and_matching_commit_are_accepted(self):
+        for stage, out in ((fk.COMPILE_TEST, self.final),
+                           (fk.REDERIVE_TEST, self.independent)):
+            path = self.stage_record(stage, out, sourceCommit=self.commit)
+            doc = json.loads(path.read_text())
+            doc["image"] = {"sha256": doc.pop("imageSha256")}
+            path.write_text(json.dumps(doc))
+        ev, _ = self.build(code=0)
+        rec = self.source(ev, "producing run")
+        self.assertEqual(rec["outcome"], "attested", rec.get("detail"))
+        self.assertEqual(rec["image_sha256"], "c" * 64)
+
+    def test_stage_naming_another_commit_differs(self):
+        self.stage_record(fk.COMPILE_TEST, self.final, sourceCommit="f" * 40)
+        ev, _ = self.build(code=1)
+        self.assertIn(f"{fk.COMPILE_TEST}: built from commit {'f' * 40}, not "
+                      "the revision",
+                      self.source(ev, "producing run")["detail"])
+
+    def test_run_result_with_full_round_paths_binds(self):
+        rounds = [{"file": str(p), "sha256": fk.sha256(p.read_bytes())}
+                  for p in sorted(self.run_dir.glob("final.round-*"))]
+        self.run_result = self.write_run_result(rounds=rounds,
+                                                commit=self.commit)
+        ev, _ = self.build(code=0)
+        self.assertEqual(self.source(ev, "producing run")["outcome"],
+                         "attested")
+        self.run_result = self.write_run_result(rounds=rounds,
+                                                commit="f" * 40)
+        ev, _ = self.build(code=1)
+        self.assertTrue(any("names commit" in d for d in
+                            self.source(ev, "producing run")["detail"]))
+
+    def test_receipt_may_place_its_groups_elsewhere(self):
+        sealed = self.receipt_path.parent
+        gate = self.tmp / "gate"
+        gate.mkdir()
+        doc = json.loads(self.receipt_path.read_text())
+        doc["directories"] = {top: str(sealed / top) for top in doc["files"]}
+        doc["sourceTree"] = self.tree_id
+        self.receipt_path = gate / "receipt.json"
+        self.receipt_path.write_text(json.dumps(doc))
+        record = self.input_doc()
+        for top_key, top in fk.RECEIPT_GROUPS.items():
+            entry = record["verifiedInputDirectories"][top_key]
+            entry["directory"] = record["inputs"][top_key] = str(sealed / top)
+        self.input_record = self.write_input_record(record)
+        ev, _ = self.build(code=0)
+        rec = self.source(ev, "authenticated originals receipt")
+        self.assertEqual(rec["outcome"], "verified", rec["problems"])
+        self.assertEqual(self.source(ev, "compiler input record")["outcome"],
+                         "attested")
+
+    def test_receipt_of_another_tree_differs(self):
+        doc = json.loads(self.receipt_path.read_text())
+        doc["sourceTree"] = "a" * 40
+        self.receipt_path.write_text(json.dumps(doc))
+        self.input_record = self.write_input_record()
+        ev, _ = self.build(code=1)
+        self.assertTrue(any("the receipt names tree" in d for d in
+                            self.source(ev, "compiler input record")["detail"]))
+
+    def pipeline_pass(self, commit=None, name="pipeline-pass", image="d",
+                      read_from=None):
+        """A second pipeline pass: one log per stage, each with its record."""
+        work = self.tmp / name
+        work.mkdir(exist_ok=True)
+        final = work / "final"
+        source = read_from or final
+        n = len(self.rounds)
+        logs = []
+        for stage, text, output, env in (
+                (fk.COMPILE_TEST, compile_log(self.rounds, payment="6"),
+                 final, {}),
+                (fk.REDERIVE_TEST, rederive_log("f"),
+                 work / "independent-profile.json",
+                 {"KAGEMUSHA_SPARTAN_ARCHIVE_FINAL":
+                  str(source / "program-bundle.norito"),
+                  "KAGEMUSHA_SPARTAN_ARCHIVE_PREVIOUS":
+                  str(source.with_suffix(f".round-{n}.unqualified.norito"))})):
+            log = work / (stage.split("_")[-1] + ".log")
+            log.write_text(text)
+            log.with_suffix(".json").write_text(json.dumps({
+                "stage": stage, "sourceCommit": commit or self.commit,
+                "sourceTree": self.tree_id,
+                "image": {"sha256": (image if stage == fk.COMPILE_TEST
+                                     else "d") * 64},
+                "output": str(output), "env": env, "exitCode": 0,
+                "passed": True}))
+            logs.append(log)
+        return f"{self.commit}={logs[0]},{logs[1]}"
+
+    def test_two_log_pass_bound_by_its_stage_records(self):
+        self.repro = None
+        ev, out = self.build("--reproduction", self.pipeline_pass(), code=0)
+        rec = self.source(ev, "independent reproduction")
+        self.assertEqual(rec["outcome"], "attested", rec["detail"])
+        self.assertEqual(len(rec["logs"]), 2)
+        self.assertEqual(len(rec["pass_records"]), 2)
+        self.assertEqual(self.gate(ev, "candidate").status, rg.PASS)
+        self.assertEqual(fk.verify(out), [])
+
+    def test_two_log_pass_of_another_commit_differs(self):
+        self.repro = None
+        ev, _ = self.build("--reproduction",
+                           self.pipeline_pass(commit="f" * 40), code=1)
+        rec = self.source(ev, "independent reproduction")
+        self.assertEqual(rec["outcome"], "differs")
+        self.assertTrue(any("names revision" in d for d in rec["detail"]))
+
+    def test_compile_and_rederive_from_two_runs_differ(self):
+        self.repro = None
+        other = self.tmp / "other-run" / "final"
+        ev, _ = self.build("--reproduction",
+                           self.pipeline_pass(read_from=other), code=1)
+        self.assertIn("the rederive read another run's bundle",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_compile_and_rederive_with_two_images_differ(self):
+        self.repro = None
+        ev, _ = self.build("--reproduction", self.pipeline_pass(image="e"),
+                           code=1)
+        self.assertIn("the compile and rederive name different compiler "
+                      "images",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_combined_log_needs_a_record_for_each_invocation(self):
+        self.repro.with_suffix(".json").write_text(json.dumps({
+            "stage": fk.COMPILE_TEST, "sourceCommit": self.commit,
+            "sourceTree": self.tree_id, "imageSha256": "d" * 64,
+            "output": "x", "exitCode": 0, "passed": True}))
+        (self.repro.parent / "result.json").unlink()
+        ev, _ = self.build(code=1)
+        self.assertIn("no record binds its rederive invocation to the "
+                      "revision",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_passing_stage_record_cannot_hide_a_failed_result(self):
+        self.repro.with_suffix(".json").write_text(json.dumps({
+            "stage": fk.COMPILE_TEST, "sourceCommit": self.commit,
+            "sourceTree": self.tree_id, "imageSha256": "d" * 64,
+            "output": "x", "exitCode": 0, "passed": True}))
+        self.write_pass_result(exit=1)
+        ev, _ = self.build(code=1)
+        rec = self.source(ev, "independent reproduction")
+        self.assertEqual(rec["outcome"], "differs")
+        self.assertIn("its result record does not show exit 0", rec["detail"])
+
+    def test_hard_link_to_the_producing_log_is_the_producing_run(self):
+        linked = self.tmp / "pass" / "linked.log"
+        os.link(self.log, linked)
+        ev, _ = self.build("--reproduction",
+                           f"{self.commit}={linked},{self.rederive}", code=1)
+        recs = [s for s in ev["candidate"]["sources"]
+                if s["role"] == "independent reproduction"]
+        self.assertTrue(any("this is the producing run, not a separate pass"
+                            in r["detail"] for r in recs))
+
+    def test_conflicting_image_encodings_differ(self):
+        path = self.stage_record(fk.COMPILE_TEST, self.final,
+                                 image={"sha256": "e" * 64})
+        ev, _ = self.build(code=1)
+        self.assertIn(f"{fk.COMPILE_TEST}: the compiler image is not a 64-hex "
+                      "digest", self.source(ev, "producing run")["detail"])
+
+    def test_producing_rederive_must_read_this_runs_bundle(self):
+        self.stage_record(fk.REDERIVE_TEST, self.independent, env={
+            "KAGEMUSHA_SPARTAN_ARCHIVE_FINAL": str(self.tmp / "x.norito"),
+            "KAGEMUSHA_SPARTAN_ARCHIVE_PREVIOUS": str(self.tmp / "y.norito")})
+        ev, _ = self.build(code=1)
+        self.assertTrue(any("read another bundle" in d for d in
+                            self.source(ev, "producing run")["detail"]))
+
+    def test_receipt_identity_fields_are_checked(self):
+        for changes, want in (({"sourceTree": None}, "the receipt names tree"),
+                              ({"sourceCommit": "f" * 40},
+                               "the receipt names commit")):
+            doc = json.loads(self.receipt_path.read_text())
+            doc.pop("sourceTree", None)
+            doc.pop("sourceCommit", None)
+            doc.update(changes)
+            self.receipt_path.write_text(json.dumps(doc))
+            self.input_record = self.write_input_record()
+            argv, out = self.args()
+            self.assertEqual(quiet_main(argv), 1)
+            detail = self.source(json.loads(out.read_text()),
+                                 "compiler input record")["detail"]
+            self.assertTrue(any(want in d for d in detail), detail)
+
+    def test_unlisted_and_escaping_receipt_files_differ(self):
+        sealed = self.receipt_path.parent
+        (sealed / "wallet" / "complete-payment.bin").write_bytes(b"unlisted")
+        outside = self.tmp / "outside-originals"
+        shutil.copytree(sealed / "originals", outside)
+        shutil.rmtree(sealed / "originals")
+        (sealed / "originals").symlink_to(outside)
+        self.input_record = None
+        ev, _ = self.build(code=1)
+        problems = self.source(ev, "authenticated originals receipt")[
+            "problems"]
+        self.assertIn("wallet/complete-payment.bin: present but not listed",
+                      problems)
+        self.assertIn("originals: escapes the receipt directory", problems)
+
+    def test_changed_adapter_is_reported_by_verify(self):
+        _, out = self.build(code=0)
+        ev = json.loads(out.read_text())
+        ev["adapter"]["source_sha256"]["release_gate.py"] = "0" * 64
+        out.write_text(json.dumps(ev))
+        self.assertTrue(any("source_sha256" in p for p in fk.verify(out)))
 
 
 class InputRecord(Fixture):

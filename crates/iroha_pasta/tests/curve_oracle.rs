@@ -36,6 +36,20 @@ macro_rules! curve_suite {
         assert_eq!(MA::identity().to_bytes(), TA::identity().to_bytes());
         assert_eq!(<M as PastaCurve>::CURVE_ID, <T as CurveExt>::CURVE_ID);
 
+        // Repeated complete operations exercise both literal reductions on
+        // projective intermediates and cover the identity and inverse cases.
+        for k in [0u64, 1, 15, u64::MAX] {
+            let mut p = M::generator() * S::from(k);
+            let mut q = T::generator() * TS::from(k);
+            for _ in 0..8 {
+                p = p.double_complete();
+                q = q.double();
+                assert!(same(&p, &q));
+                assert!(same(&p.add_complete(&-p), &T::identity()));
+                assert!(same(&p.add_mixed(&p.to_affine()), &q.double()));
+            }
+        }
+
         // Seeded random points consume the RNG identically.
         let mut r1 = ChaCha20Rng::seed_from_u64($seed);
         let mut r2 = ChaCha20Rng::seed_from_u64($seed);

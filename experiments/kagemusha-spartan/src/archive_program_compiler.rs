@@ -93,14 +93,13 @@ pub(super) fn qualify_layout(
         true,
     )
     .unwrap();
-    let matrix = |words, dimensions, shape: crate::r1cs::Shape| native::engine::MatrixQueryLayout {
-        words,
-        dimensions,
-        occupied: [shape.sx, shape.sz()],
-    };
     let matrices = [
-        matrix(gens.defer_p.n(), [gens.defer_p.x, gens.defer_p.y], p.shape),
-        matrix(gens.defer_s.n(), [gens.defer_s.x, gens.defer_s.y], s.shape),
+        native::engine::MatrixQueryLayout {
+            words: gens.defer_p.n(),
+        },
+        native::engine::MatrixQueryLayout {
+            words: gens.defer_s.n(),
+        },
     ];
     let payment = crate::payment_wire::admit_send_profile(&transport);
     let credit = native::engine::admit_common_program_geometry(&transport, matrices);

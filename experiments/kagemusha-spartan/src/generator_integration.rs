@@ -7,9 +7,37 @@ use crate::{
 use group::{Curve, Group};
 use iroha_pasta::{Ep, Eq, PastaAffine, PastaCurve};
 
-/// One fresh private restructuring witness, shared by both proof halves.
+/// The domain of the primary matrix fold mask's stream.
+pub(crate) const PRIMARY_MATRIX_MASK: &[u8] = b"primary matrix fold mask";
+/// The domain of the secondary matrix fold mask's stream.
+pub(crate) const SECONDARY_MATRIX_MASK: &[u8] = b"secondary matrix fold mask";
+
+/// One uniform scalar per accumulator coordinate from this operation's
+/// entropy, on the side's own stream. Each attempt draws fresh entropy, so a
+/// mask never serves two fold challenges.
+pub(crate) fn matrix_fold_mask<S: Scalar>(
+    entropy: &crate::fs::ProofEntropy,
+    purpose: &[u8],
+    n: usize,
+) -> Vec<S> {
+    let mut stream = entropy.stream(purpose);
+    (0..n).map(|_| stream.scalar()).collect()
+}
+
+/// The public mask of a benchmark circuit, which has no operation entropy
+/// (like its `binding_mu`). Native operations never use it.
+pub(crate) fn benchmark_matrix_fold_mask<S: Scalar>(purpose: &[u8], n: usize) -> Vec<S> {
+    let mut rng =
+        crate::fs::SpikeRng::new(&[b"kagemusha-spartan/benchmark/".as_slice(), purpose].concat());
+    (0..n).map(|_| rng.scalar()).collect()
+}
+
+/// One fresh private restructuring witness, shared by both proof halves, with
+/// the private masks of both matrix folds.
 pub struct GeneratorFolds {
     pub(super) mu: zeroize::Zeroizing<crate::verifier::Fq>,
+    pub(super) matrix_mask_p: zeroize::Zeroizing<Vec<Fp>>,
+    pub(super) matrix_mask_s: zeroize::Zeroizing<Vec<crate::verifier::Fq>>,
     pub p: gc::Fold<Eq>,
     pub s: gc::Fold<Ep>,
     pub tp: gc::Trace<Eq>,
@@ -181,7 +209,25 @@ impl GeneratorFolds {
             ((p, tp), (s, ts))
         };
         let mu = zeroize::Zeroizing::new(entropy.stream(b"pair binding privacy mask").scalar());
-        Ok(Self { p, s, tp, ts, mu })
+        let matrix_mask_p = zeroize::Zeroizing::new(matrix_fold_mask(
+            entropy,
+            PRIMARY_MATRIX_MASK,
+            gens.defer_p.n(),
+        ));
+        let matrix_mask_s = zeroize::Zeroizing::new(matrix_fold_mask(
+            entropy,
+            SECONDARY_MATRIX_MASK,
+            gens.defer_s.n(),
+        ));
+        Ok(Self {
+            p,
+            s,
+            tp,
+            ts,
+            mu,
+            matrix_mask_p,
+            matrix_mask_s,
+        })
     }
     pub(super) fn append_shared(&self, values: &mut Vec<u128>) -> (usize, usize) {
         let p = values.len();
@@ -525,5 +571,77 @@ mod tests {
         }
         check::<Ep>();
         check::<Eq>();
+    }
+}
+
+#[cfg(test)]
+mod matrix_mask_tests {
+    use super::*;
+    use crate::{fs::ProofEntropy, verifier::Fq};
+    use ff::Field;
+    use iroha_pasta::Fp;
+
+    fn disjoint<S: PartialEq>(a: &[S], b: &[S]) -> bool {
+        a.iter().zip(b).all(|(x, y)| x != y)
+    }
+
+    #[test]
+    fn matrix_fold_masks_are_fresh_per_attempt_and_separate_per_side() {
+        // The installed five-family dimensions.
+        let (n_p, n_s) = (55, 54);
+        let entropy = ProofEntropy::fresh().unwrap();
+        let p: Vec<Fp> = matrix_fold_mask(&entropy, PRIMARY_MATRIX_MASK, n_p);
+        let s: Vec<Fq> = matrix_fold_mask(&entropy, SECONDARY_MATRIX_MASK, n_s);
+        assert_eq!((p.len(), s.len()), (n_p, n_s));
+        assert!(p.iter().all(|v| *v != Fp::ZERO) && s.iter().all(|v| *v != Fq::ZERO));
+        // One attempt replays its own masks exactly (its first-phase replay).
+        assert_eq!(
+            p,
+            matrix_fold_mask::<Fp>(&entropy, PRIMARY_MATRIX_MASK, n_p)
+        );
+        assert_eq!(
+            s,
+            matrix_fold_mask::<Fq>(&entropy, SECONDARY_MATRIX_MASK, n_s)
+        );
+        // The two sides read separate streams of the same entropy.
+        let s_as_p: Vec<Fp> = matrix_fold_mask(&entropy, SECONDARY_MATRIX_MASK, n_p);
+        assert!(
+            disjoint(&p, &s_as_p),
+            "the primary and secondary masks are separate"
+        );
+        // Every other stream of the operation is separate from both masks.
+        for other in [
+            b"primary".as_slice(),
+            b"secondary",
+            b"primary witness",
+            b"secondary witness",
+            b"pair binding privacy mask",
+            b"primary inherited generator fold",
+            b"secondary inherited generator fold",
+            b"preparation witness",
+            b"preparation relation check",
+            b"monetary state nonce",
+        ] {
+            let o: Vec<Fp> = matrix_fold_mask(&entropy, other, n_p);
+            assert!(disjoint(&p, &o), "{}", String::from_utf8_lossy(other));
+            assert!(disjoint(&s_as_p, &o), "{}", String::from_utf8_lossy(other));
+        }
+        // A new attempt draws new entropy, so neither side's mask repeats.
+        let next = ProofEntropy::fresh().unwrap();
+        assert!(disjoint(
+            &p,
+            &matrix_fold_mask::<Fp>(&next, PRIMARY_MATRIX_MASK, n_p)
+        ));
+        assert!(disjoint(
+            &s,
+            &matrix_fold_mask::<Fq>(&next, SECONDARY_MATRIX_MASK, n_s)
+        ));
+        // The benchmark mask is a public constant, never an operation's.
+        let bench: Vec<Fp> = benchmark_matrix_fold_mask(PRIMARY_MATRIX_MASK, n_p);
+        assert_eq!(
+            bench,
+            benchmark_matrix_fold_mask::<Fp>(PRIMARY_MATRIX_MASK, n_p)
+        );
+        assert!(disjoint(&bench, &p));
     }
 }

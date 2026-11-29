@@ -382,18 +382,19 @@ pub fn slots(shape: &Shape) -> Vec<Slot> {
 pub(crate) fn slot_weights<S: Field>(shape: &Shape, alpha: S, gamma: S) -> Vec<(S, S)> {
     let (mo, mi) = (shape.outer_blocks().len(), shape.inner_blocks().len());
     let ginv = gamma.invert().expect("nonzero challenge");
-    let apow = |e: usize| alpha.pow_vartime([e as u64]);
     let mut out = Vec::with_capacity(mo + mi);
-    let mut scale = S::ONE;
+    // fb starts at gamma^-1. Each link gains one power of alpha and
+    // each successive commitment gains one more inverse power of gamma.
+    let mut fb = ginv;
     for s in 0..mo + mi {
-        scale *= ginv;
-        let (b, last) = if s < mo {
-            (s, s + 1 == mo)
-        } else {
-            (s + 1, s + 1 == mo + mi)
-        };
-        let sign = if last { S::ONE } else { -S::ONE };
-        out.push((apow(b) * scale, sign * apow(b + 1) * scale));
+        if s == mo {
+            // The final outer check occupies an extra power of alpha.
+            fb *= alpha;
+        }
+        let link = fb * alpha;
+        let last = s + 1 == mo || s + 1 == mo + mi;
+        out.push((fb, if last { link } else { -link }));
+        fb = link * ginv;
     }
     out
 }
@@ -465,8 +466,8 @@ pub(crate) fn b_final_slots<S: Scalar>(
     total
 }
 
-/// Public scalar side of the batched opening. Only the prover materializes the
-/// column weights; both verifiers evaluate their inner product with s(u) directly.
+/// Public scalar side of the batched opening. The prover uses dense weights for
+/// round cross terms. Inherited claims use the same factored evaluation on both sides.
 pub(crate) struct OpeningRelation<S> {
     pub(crate) kappa: S,
     pub(crate) eq_row: Vec<S>,
@@ -582,11 +583,20 @@ fn dense_weights<S: Scalar>(
     for (grid, weight) in grid_weights(&ch.ry[last]).iter().enumerate() {
         b[inner_off[last] + at[grid]] += apow * weight;
     }
-    let eq_col = eq_table(&relation.r_col);
+    // The active prefix has no round slots. Its equality weights factor over
+    // the high and low column bits, so scale once per block of low indices.
+    let (high, low) = relation.r_col.split_at(relation.r_col.len() / 2);
+    let (high, low) = (eq_table(high), eq_table(low));
+    let coefficient = -relation.coefficient;
     b[..shape.active_cols()]
-        .par_iter_mut()
-        .zip(eq_col.par_iter())
-        .for_each(|(weight, e)| *weight -= relation.coefficient * e);
+        .par_chunks_mut(low.len())
+        .zip(high.par_iter())
+        .for_each(|(chunk, high_weight)| {
+            let scale = coefficient * high_weight;
+            for (weight, low_weight) in chunk.iter_mut().zip(&low) {
+                *weight = scale * low_weight;
+            }
+        });
     // Round slot i is opened as gamma^(i+1) times its values (separation of
     // every commitment by a challenge drawn after all of them).
     let gamma_inv = ch.gamma.invert().expect("nonzero challenge");
@@ -1980,7 +1990,7 @@ fn prove_rows<C: PastaCurve>(
     assert_eq!(m.len(), 1, "the inner rounds bind every variable");
     let relation = relation_at(shape, &ch, &inst.io, &ch.ry.concat(), m[0]);
     let weights = dense_weights(shape, &ch, &relation);
-    let OpeningRelation { kappa, eq_row, .. } = relation;
+    let eq_row = &relation.eq_row;
     timings.relation = clock_rel.elapsed().as_secs_f64();
     let powers = gamma_powers(gamma, tail_values.len());
     let x_clock = Instant::now();
@@ -2033,10 +2043,21 @@ fn prove_rows<C: PastaCurve>(
             .sum::<F<C>>();
     let rounds: Vec<Aff<C>> = outer.iter().chain(&inner).copied().collect();
     let p = crate::prof::time("p.combined", || {
-        combined_commitment::<C>(&rows, &rounds, &eq_row, gamma)
+        combined_commitment::<C>(&rows, &rounds, eq_row, gamma)
     });
     let ipa = crate::prof::time("p.ipa", || {
-        ipa::prove(gens, &mut t, &p, x, weights, kappa, blind, rng, claims)
+        ipa::prove(
+            gens,
+            &mut t,
+            &p,
+            x,
+            weights,
+            relation.kappa,
+            blind,
+            rng,
+            claims,
+            |us| relation.folded_weight(shape, &ch, us),
+        )
     });
     timings.open = clock.elapsed().as_secs_f64();
     mark("open");
@@ -2735,10 +2756,47 @@ mod table_tests {
     }
 
     #[test]
+    fn slot_weight_recurrence_matches_independent_powers() {
+        fn check<S: Scalar>() {
+            let shape = Shape {
+                label: "slot weights",
+                sx: 7,
+                row_bits: 2,
+                col_bits: 8,
+                k: 2,
+            };
+            let outer = shape.outer_blocks().len();
+            let total = outer + shape.inner_blocks().len();
+            for alpha in [S::ZERO, S::ONE, S::from(17)] {
+                let gamma = S::from(23);
+                let inverse = gamma.invert().unwrap();
+                let got = slot_weights(&shape, alpha, gamma);
+                assert_eq!(got.len(), total);
+                for (s, (fb, fg)) in got.into_iter().enumerate() {
+                    let exponent = s + usize::from(s >= outer);
+                    let scale = inverse.pow_vartime([(s + 1) as u64]);
+                    let last = s + 1 == outer || s + 1 == total;
+                    assert_eq!(fb, alpha.pow_vartime([exponent as u64]) * scale);
+                    let link = alpha.pow_vartime([(exponent + 1) as u64]) * scale;
+                    assert_eq!(fg, if last { link } else { -link });
+                }
+            }
+        }
+        check::<iroha_pasta::Fp>();
+        check::<iroha_pasta::Fq>();
+    }
+
+    #[test]
     fn factored_opening_weights_match_dense_restrictions_on_both_fields() {
         fn check<S: Scalar>() {
             let mut rng = SpikeRng::new(b"opening weights");
-            for (sx, col_bits, k) in [(3, 6, 1), (7, 8, 2), (8, 10, 3)] {
+            for (sx, col_bits, k) in [
+                (3, 6, 1),
+                (7, 8, 2),
+                (8, 10, 3),
+                (10, 13, 2), // partially filled final block of low indices
+                (18, 15, 4), // full equality table uses the parallel path
+            ] {
                 let shape = Shape {
                     label: "opening weights",
                     sx,
@@ -2779,6 +2837,13 @@ mod table_tests {
                     }
                     let opening = relation_at(&shape, &ch, &io, &ch.ry.concat(), matrix);
                     let weights = dense_weights(&shape, &ch, &opening);
+                    let direct = eq_table(&opening.r_col);
+                    assert!(
+                        weights[..shape.active_cols()]
+                            .iter()
+                            .zip(direct)
+                            .all(|(weight, eq)| *weight == -opening.coefficient * eq)
+                    );
                     for us in [
                         vec![S::ZERO; col_bits],
                         vec![S::ONE; col_bits],

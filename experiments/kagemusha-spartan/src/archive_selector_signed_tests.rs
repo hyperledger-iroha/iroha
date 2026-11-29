@@ -148,7 +148,7 @@ fn signed_v4_is_the_fixed_four_kind_control_and_five_kind_geometry_fits() {
         (24, 25, 24, 24)
     );
     assert_eq!((g.defer_p.n(), g.defer_s.n()), (54, 53));
-    assert_eq!((g.defer_p.degree(), g.defer_s.degree()), (186, 174));
+    assert_eq!((g.defer_p.degree(), g.defer_s.degree()), (248, 232));
     assert_eq!((g.defer_p.c1_at(), g.defer_p.c2_at()), (Some(53), None));
     assert_eq!((g.defer_s.c1_at(), g.defer_s.c2_at()), (Some(52), None));
     assert_eq!(g.keys_p.as_ref().map(Vec::len), Some(4));
@@ -227,7 +227,7 @@ fn signed_v4_is_the_fixed_four_kind_control_and_five_kind_geometry_fits() {
     assert_eq!((five_p.n(), five_s.n()), (55, 54));
     assert_eq!(
         (five_p.degree(), five_s.degree()),
-        (186, 174),
+        (248, 232),
         "the third selector bit keeps the signed fold degrees"
     );
     assert_eq!((five_p.c2_at(), five_s.c2_at()), (Some(54), Some(53)));

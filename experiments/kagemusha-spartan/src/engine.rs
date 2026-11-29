@@ -2006,18 +2006,33 @@ impl NativeEngine {
         }
         Ok(u64::MAX)
     }
+    /// Reserve the same table tier for both curves within the initial headroom.
+    fn fold_table_budgets(pending: [usize; 2], headroom: u64) -> [usize; 2] {
+        let full = pending[0] as u64 + pending[1] as u64;
+        if full <= headroom {
+            pending
+        } else if full / 2 <= headroom {
+            pending.map(|bytes| bytes / 2)
+        } else {
+            [0; 2]
+        }
+    }
+
     /// A cold public fold table is optional. Only allocate it when both early
     /// admission and the live stage have room above the ordinary prover peak.
     fn admit_opening<C: iroha_pasta::PastaCurve>(
         &self,
         workspace: u64,
         generators: &Gens<C>,
-        allow_tables: bool,
+        table_budget: usize,
     ) -> Result<()> {
         let headroom = self.require_stage_memory(workspace)?;
-        let pending = generators.g.pending_cache_bytes() as u64;
-        if allow_tables && pending != 0 && pending <= headroom {
-            crate::prof::time("ipa.fold1.prepare", || generators.g.prepare_first_fold());
+        let pending = generators.g.pending_cache_bytes();
+        let limit = table_budget.min(usize::try_from(headroom).unwrap_or(usize::MAX));
+        if pending != 0 && pending / 2 <= limit {
+            crate::prof::time("ipa.fold1.prepare", || {
+                generators.g.prepare_first_fold_with_budget(limit)
+            });
         }
         Ok(())
     }
@@ -3042,8 +3057,13 @@ impl Engine for NativeEngine {
         let generators = &parameters.inner.generators;
         // Retained tables already count against the OS's reported headroom,
         // including those of another wallet sharing this process.
-        let pending = generators.p.g.pending_cache_bytes() + generators.s.g.pending_cache_bytes();
-        let allow_fold_tables = pending as u64 <= headroom;
+        let [primary_table, secondary_table] = Self::fold_table_budgets(
+            [
+                generators.p.g.pending_cache_bytes(),
+                generators.s.g.pending_cache_bytes(),
+            ],
+            headroom,
+        );
         self.authorize_debit(DebitBoundary::AfterSelection, &prepared, parameters)?;
         let stage = crate::prof::Stage::start();
         let actual = HardwareAdvanceReceipt::verify_selected(
@@ -3286,7 +3306,7 @@ impl Engine for NativeEngine {
         self.admit_opening(
             cs.phase_memory_accounting().additional_peak_bytes,
             &p.generators.s,
-            allow_fold_tables,
+            secondary_table,
         )?;
         let keys = p.generators.fixed_row_keys(k);
         let fixed_s = spartan::fixed_for_instance(
@@ -3317,7 +3337,7 @@ impl Engine for NativeEngine {
         self.admit_opening(
             cp.phase_memory_accounting().additional_peak_bytes,
             &p.generators.p,
-            allow_fold_tables,
+            primary_table,
         )?;
         let fixed_p = spartan::fixed_for_instance(
             &cp.shape,

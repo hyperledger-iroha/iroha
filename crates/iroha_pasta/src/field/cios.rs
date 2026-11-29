@@ -187,11 +187,23 @@ pub const fn neg(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
 /// eliminates its low limb by adding a multiple of the modulus. Callers
 /// bound the resulting quotient by 2^256 so the high carry fits one word.
 #[inline(always)]
-const fn cios_round(t: [u64; 4], a: &[u64; 4], word: u64, p: &Modulus) -> [u64; 4] {
+const fn cios_round<const SQUARE_ROW: bool>(
+    t: [u64; 4],
+    a: &[u64; 4],
+    word: u64,
+    p: &Modulus,
+) -> [u64; 4] {
     // Limb 0: t0 + a0 * word, then choose k so the low word cancels.
     let (t0, ca) = mac(t[0], a[0], word, 0);
     let k = t0.wrapping_mul(p.inv);
-    let (_, cc) = mac(t0, k, p.m[0], 0);
+    // k*m0 is -t0 modulo the word radix, so the low sum carries iff
+    // t0 is nonzero. A dense multiplication row needs only the high half
+    // of k*m0. The sparse square rows use the direct multiply-add carry.
+    let cc = if SQUARE_ROW {
+        mac(t0, k, p.m[0], 0).1
+    } else {
+        ((k as u128 * p.m[0] as u128) >> 64) as u64 + (t0 != 0) as u64
+    };
     // Limb 1.
     let (x, ca) = mac(t[1], a[1], word, ca);
     let (y, cc) = mac(x, k, p.m[1], cc);
@@ -218,7 +230,7 @@ pub const fn mont_mul(a: &[u64; 4], b: &[u64; 4], p: &Modulus) -> [u64; 4] {
     let mut t = [0u64; 4];
     let mut i = 0;
     while i < 4 {
-        t = cios_round(t, a, b[i], p);
+        t = cios_round::<false>(t, a, b[i], p);
         i += 1;
     }
     reduce_once(t, p)
@@ -229,6 +241,13 @@ pub const fn mont_mul(a: &[u64; 4], b: &[u64; 4], p: &Modulus) -> [u64; 4] {
 /// Returns `T * 2^-256 mod m`, canonical.
 #[inline(always)]
 pub const fn mont_reduce(r: [u64; 8], p: &Modulus) -> [u64; 4] {
+    reduce_once(mont_quotient(r, p), p)
+}
+
+/// (T + k*m)/R with 0 <= k < R chosen to cancel the low four words of T.
+/// For T < mR the quotient is below 2m.
+#[inline(always)]
+const fn mont_quotient(r: [u64; 8], p: &Modulus) -> [u64; 4] {
     let [r0, r1, r2, r3, r4, r5, r6, r7] = r;
 
     let k = r0.wrapping_mul(p.inv);
@@ -259,7 +278,7 @@ pub const fn mont_reduce(r: [u64; 8], p: &Modulus) -> [u64; 4] {
     let (r6, c) = mac(r6, k, p.m[3], c);
     let (r7, _) = adc(r7, c2, c);
 
-    reduce_once([r4, r5, r6, r7], p)
+    [r4, r5, r6, r7]
 }
 
 /// Full 512-bit square of a 256-bit value (10 word products instead of 16).
@@ -335,11 +354,29 @@ pub const fn mont_square(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
     debug_assert!(lt_modulus(a, p), "mont_square operand must be canonical");
     let [a0, a1, a2, a3] = *a;
     let top = (a3 << 1) | (a2 >> 63);
-    let t = cios_round([0; 4], &[a0, a1 << 1, (a2 << 1) | (a1 >> 63), top], a0, p);
-    let t = cios_round(t, &[0, a1, a2 << 1, top], a1, p);
-    let t = cios_round(t, &[0, 0, a2, a3 << 1], a2, p);
-    let t = cios_round(t, &[0, 0, 0, a3], a3, p);
+    let t = cios_round::<true>([0; 4], &[a0, a1 << 1, (a2 << 1) | (a1 >> 63), top], a0, p);
+    let t = cios_round::<true>(t, &[0, a1, a2 << 1, top], a1, p);
+    let t = cios_round::<true>(t, &[0, 0, a2, a3 << 1], a2, p);
+    let t = cios_round::<true>(t, &[0, 0, 0, a3], a3, p);
     reduce_once(t, p)
+}
+
+/// Montgomery form of an ordinary 64-bit word. R = 2^256 is congruent
+/// to -4c modulo m = 2^254 + c. The product of the word and c is below
+/// 2^192, so even after doubling twice it is a canonical residue.
+#[inline(always)]
+pub const fn word_to_mont(word: u64, p: &Modulus) -> [u64; 4] {
+    let (lo, carry) = mac(0, p.m[0], word, 0);
+    let (mid, hi) = mac(0, p.m[1], word, carry);
+    neg(
+        &[
+            lo << 2,
+            (mid << 2) | (lo >> 62),
+            (hi << 2) | (mid >> 62),
+            hi >> 62,
+        ],
+        p,
+    )
 }
 
 /// Converts a canonical integer into Montgomery form.
@@ -360,7 +397,10 @@ pub const fn to_mont_any(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
 /// Converts a Montgomery-form value back to its canonical integer.
 #[inline(always)]
 pub const fn from_mont(a: &[u64; 4], p: &Modulus) -> [u64; 4] {
-    mont_reduce([a[0], a[1], a[2], a[3], 0, 0, 0, 0], p)
+    debug_assert!(lt_modulus(a, p), "Montgomery residue must be canonical");
+    // With a < m, a + k*m <= (m-1) + (R-1)*m < R*m, so the quotient
+    // already lies below m.
+    mont_quotient([a[0], a[1], a[2], a[3], 0, 0, 0, 0], p)
 }
 
 /// Reduces an arbitrary 512-bit little-endian integer into Montgomery form.
@@ -491,6 +531,47 @@ mod tests {
                 add(&m_minus_1, &m_minus_1, &p),
                 sub_raw(&m_minus_1, &[1, 0, 0, 0])
             );
+        }
+    }
+
+    #[test]
+    fn dense_and_square_rows_agree_at_low_word_carries() {
+        for p in [P, Q] {
+            let a = sub_raw(&p.m, &[1, 0, 0, 0]);
+            for low in [0, 1, u64::MAX - 1, u64::MAX] {
+                for word in [0, 1, 1 << 32, 1 << 63, u64::MAX] {
+                    // Force the sum's low word, including exact cancellation.
+                    let t = [low.wrapping_sub(a[0].wrapping_mul(word)), 7, 19, 0];
+                    assert_eq!(
+                        cios_round::<false>(t, &a, word, &p),
+                        cios_round::<true>(t, &a, word, &p)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_conversions_match_full_montgomery_reduction() {
+        for p in [P, Q] {
+            for word in [0, 1, 2, u32::MAX as u64, 1 << 32, 1 << 63, u64::MAX] {
+                let ordinary = [word, 0, 0, 0];
+                let mont = word_to_mont(word, &p);
+                assert_eq!(mont, to_mont(&ordinary, &p));
+                assert_eq!(from_mont(&mont, &p), ordinary);
+            }
+            for residue in [
+                [0; 4],
+                [1, 0, 0, 0],
+                [0, 0, 0, 1 << 62],
+                sub_raw(&p.m, &[1, 0, 0, 0]),
+            ] {
+                let [a, b, c, d] = residue;
+                assert_eq!(
+                    from_mont(&residue, &p),
+                    mont_reduce([a, b, c, d, 0, 0, 0, 0], &p)
+                );
+            }
         }
     }
 

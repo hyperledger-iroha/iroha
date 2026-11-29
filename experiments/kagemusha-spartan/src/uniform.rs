@@ -396,7 +396,11 @@ struct Block {
 
 impl Block {
     fn index(&self, i: usize) -> usize {
-        self.base + (i & ((1 << self.lo) - 1)) + ((i >> self.lo) << self.hi)
+        self.base + self.offset(i)
+    }
+    /// Place instance bits at their witness-index positions, without the base.
+    fn offset(&self, i: usize) -> usize {
+        (i & ((1 << self.lo) - 1)) + ((i >> self.lo) << self.hi)
     }
     /// The witness-index bit holding instance bit `t`.
     fn wbit(&self, t: usize) -> usize {
@@ -4293,18 +4297,13 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         let sw = self.shape.sw();
         let block = &self.blocks[a2][k2];
-        let inst: Vec<usize> = (0..self.m(a2)).map(|t| block.wbit(t)).collect();
-        let pairs: Vec<(usize, bool)> = (0..sw)
-            .rev()
-            .filter(|b| !inst.contains(b))
-            .map(|b| (b, (block.base >> b) & 1 == 1))
-            .collect();
+        let fixed = low_bits(sw) & !block.offset(low_bits(self.m(a2)));
         // A block in z's public half (an io array) has selector r_y[0]; the
         // shared prefix memo assumes the witness half, so it uses its own.
         let v = if (block.base >> sw) & 1 == 1 {
-            memo_product(&mut Memo::default(), &pairs, ry[0], &|b| ry[sw - b])
+            Memo::default().product(fixed, block.base, ry[0], &|b| ry[sw - b])
         } else {
-            memo_product(memo, &pairs, ry[0].c(F::ONE) - ry[0], &|b| ry[sw - b])
+            memo.product(fixed, block.base, ry[0].c(F::ONE) - ry[0], &|b| ry[sw - b])
         };
         cache.insert((a2, k2), v);
         v
@@ -4392,10 +4391,9 @@ impl<F: Scalar> UniformCircuit<F> {
             for j in 0..arr.rows.len() {
                 let row = self.symbolic_row(a, j);
                 let base = self.row_base[a][j];
-                let pairs: Vec<(usize, bool)> =
-                    (m..sx).rev().map(|b| (b, (base >> b) & 1 == 1)).collect();
                 let m0 = muls();
-                let fx = memo_product(&mut memo_x, &pairs, one, &|b| rx[sx - 1 - b]);
+                let fx =
+                    memo_x.product(low_bits(sx) & !low_bits(m), base, one, &|b| rx[sx - 1 - b]);
                 cat[0] += muls() - m0;
                 let mut row_all = [zero; 3];
                 // Per (matrix, block, factor, r sum): the sum of the terms'
@@ -4497,12 +4495,17 @@ impl<F: Scalar> UniformCircuit<F> {
                                     .fold(0usize, |d, r| d | (mp[*r].unwrap() ^ t0));
                                 let hy = (usize::BITS - diff.leading_zeros()) as usize;
                                 if hy < wb.len() {
-                                    let pairs: Vec<(usize, bool)> = (hy..wb.len())
-                                        .rev()
-                                        .map(|t| (wb[t], (t0 >> t) & 1 == 1))
-                                        .collect();
-                                    high = memo_product(&mut memo_ty, &pairs, one, &|b| ry[sw - b]);
-                                    let mask = (1usize << hy) - 1;
+                                    let (at, cell) = a2.expect("a mapped term targets a block");
+                                    let block = &self.blocks[at][cell];
+                                    let mask = low_bits(hy);
+                                    let high_bits = low_bits(wb.len()) & !mask;
+                                    let positions = block.offset(high_bits);
+                                    high = memo_ty.product(
+                                        positions,
+                                        block.offset(t0 & high_bits),
+                                        one,
+                                        &|b| ry[sw - b],
+                                    );
                                     low_map =
                                         Some(mp.iter().map(|m| m.map(|t| t & mask)).collect());
                                     (wb[..hy].to_vec(), ys[..hy].to_vec())
@@ -4599,16 +4602,18 @@ impl<F: Scalar> UniformCircuit<F> {
                             path = if active.len() == 1 { 4 } else { 7 };
                             let mut sum = zero;
                             for &r in &active {
-                                let px: Vec<(usize, bool)> =
-                                    (0..rho).rev().map(|t| (t, (r >> t) & 1 == 1)).collect();
-                                let ex = memo_product(&mut memo_tx, &px, one, &|t| xs[t]);
-                                let ey = match map_at(r) {
-                                    Some(rr) if a2.is_some() => {
-                                        let py: Vec<(usize, bool)> = (0..wb.len())
-                                            .rev()
-                                            .map(|t| (wb[t], (rr >> t) & 1 == 1))
-                                            .collect();
-                                        memo_product(&mut memo_ty, &py, one, &|b| ry[sw - b])
+                                let ex = memo_tx.product(low_bits(rho), r, one, &|t| xs[t]);
+                                let ey = match (map_at(r), a2) {
+                                    (Some(rr), Some((at, cell))) => {
+                                        let block = &self.blocks[at][cell];
+                                        let target_bits = low_bits(wb.len());
+                                        let positions = block.offset(target_bits);
+                                        memo_ty.product(
+                                            positions,
+                                            block.offset(rr & target_bits),
+                                            one,
+                                            &|b| ry[sw - b],
+                                        )
                                     }
                                     _ => one,
                                 };
@@ -4827,7 +4832,7 @@ impl<F: Scalar> UniformCircuit<F> {
                         .keys()
                         .map(|key| key.heap_bytes() + size_of::<(FactorKey, V<'_, F>)>())
                         .sum::<usize>();
-                let memo = memo_tx.nodes.capacity() * 17;
+                let memo = memo_tx.heap_bytes();
                 array_peak = array_peak.max((keys + memo, a));
             }
         }
@@ -4851,7 +4856,7 @@ impl<F: Scalar> UniformCircuit<F> {
         }
         let out = acc.map(|v| v.s);
         if memory {
-            let keyed = |m: &Memo| (m.len(), m.nodes.capacity() * 17);
+            let keyed = |m: &Memo| (m.len(), m.heap_bytes());
             let b = tb.borrow();
             println!(
                 "matrix compile tables {}: ops {} shared {} (cap {}) pool {}; memo x {:?} y {:?} ty {:?}; ty {} psums {} sides {} fixed_y {}; largest array tables {} B (array {})",
@@ -5137,18 +5142,67 @@ fn table<'t, F: Scalar>(bits: &[V<'t, F>], one: V<'t, F>) -> Vec<V<'t, F>> {
 /// Terms with at most this many active r are summed point by point.
 const POINTS: usize = 8;
 
-/// Prefix products memoized as a trie of `(pos, bit)` prefixes: node 0 is
-/// the empty prefix and each entry, keyed by its parent node and its last
-/// pair, holds its own node and its product's slot. The same prefixes hit as
-/// a map keyed by the whole prefix would, in a word per entry.
+/// A mask of the lowest `width` bit positions, including a full machine word.
+fn low_bits(width: usize) -> usize {
+    !usize::MAX.checked_shl(width as u32).unwrap_or(0)
+}
+
+/// Prefix products for one set of variables and one root. Within each set
+/// of bit positions, the one bits identify a product. Keeping the positions
+/// once per table lets each entry store only its one bits and its slot.
 #[derive(Default)]
 struct Memo {
-    nodes: CompileMap<u64, (u32, Slot)>,
+    levels: CompileMap<usize, CompileMap<usize, Slot>>,
 }
 
 impl Memo {
     fn len(&self) -> usize {
-        self.nodes.len()
+        self.levels.values().map(CompileMap::len).sum()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.levels.capacity() * (size_of::<(usize, CompileMap<usize, Slot>)>() + 1)
+            + self
+                .levels
+                .values()
+                .map(|m| m.capacity() * (size_of::<(usize, Slot)>() + 1))
+                .sum::<usize>()
+    }
+
+    /// Query the complete prefix first. A new prefix extends its parent at
+    /// its lowest position, emitting the same products from high to low as
+    /// the matrix tape requires.
+    fn product<'t, F: Scalar>(
+        &mut self,
+        positions: usize,
+        bits: usize,
+        root: V<'t, F>,
+        value: &impl Fn(usize) -> V<'t, F>,
+    ) -> V<'t, F> {
+        if positions == 0 {
+            return root;
+        }
+        let bits = bits & positions;
+        if let Some(&slot) = self
+            .levels
+            .get(&positions)
+            .and_then(|level| level.get(&bits))
+        {
+            return V { t: root.t, s: slot };
+        }
+        let parent = self.product(positions & (positions - 1), bits, root, value);
+        let pos = positions.trailing_zeros() as usize;
+        let high = parent * value(pos);
+        let result = if bits & (1 << pos) != 0 {
+            high
+        } else {
+            parent - high
+        };
+        self.levels
+            .entry(positions)
+            .or_default()
+            .insert(bits, result.s);
+        result
     }
 }
 
@@ -5199,37 +5253,6 @@ impl FactorKey {
             }
         }
     }
-}
-
-/// `root * prod eqbit(value(pos), bit)` over `(pos, bit)` pairs from the most
-/// significant position down, memoized by prefix: rows and blocks that share
-/// high bits share their products.
-fn memo_product<'t, F: Scalar>(
-    memo: &mut Memo,
-    pairs: &[(usize, bool)],
-    root: V<'t, F>,
-    value: &dyn Fn(usize) -> V<'t, F>,
-) -> V<'t, F> {
-    let mut cur = root;
-    let mut node = 0u32;
-    for &(pos, bit) in pairs {
-        assert!(pos < 1 << 31, "a bit position");
-        let key = (u64::from(node) << 32) | ((pos as u64) << 1) | u64::from(bit);
-        match memo.nodes.get(&key) {
-            Some(&(next, slot)) => {
-                node = next;
-                cur = V { t: cur.t, s: slot };
-            }
-            None => {
-                let x = value(pos);
-                let hi = cur * x;
-                cur = if bit { hi } else { cur - hi };
-                node = u32::try_from(memo.nodes.len() + 1).expect("a memo node");
-                memo.nodes.insert(key, (node, cur.s));
-            }
-        }
-    }
-    cur
 }
 
 /// The r-side of a term: the constant (no y bits), the own instance, or a link.
@@ -7913,6 +7936,88 @@ pub(crate) mod tests {
     use iroha_pasta::Eq as Vesta;
 
     type Fv = <Vesta as iroha_pasta::PastaCurve>::ScalarExt;
+
+    #[test]
+    fn block_prefix_masks_match_witness_bit_positions() {
+        let width = usize::BITS as usize;
+        assert_eq!(low_bits(width), usize::MAX);
+        assert_eq!(low_bits(0), 0);
+        for (lo, hi, m) in [(0, width - 1, 1), (3, 3, 6), (2, 8, 7), (7, 0, 7)] {
+            let block = Block { base: 0, lo, hi, m };
+            for target in 0..(1 << m) {
+                for first in 0..=m {
+                    let positions: Vec<_> = (first..m).map(|t| block.wbit(t)).collect();
+                    let ones = (first..m)
+                        .filter(|&t| target & (1 << t) != 0)
+                        .fold(0usize, |mask, t| mask | (1 << block.wbit(t)));
+                    let logical = low_bits(m) & !low_bits(first);
+                    assert_eq!(
+                        block.offset(logical),
+                        positions.iter().fold(0, |mask, pos| mask | (1 << pos))
+                    );
+                    assert_eq!(block.offset(target & logical), ones);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complete_prefix_lookup_preserves_emitted_slots_and_digest() {
+        let width = usize::BITS as usize;
+        let top = 1usize << (width - 1);
+        let expected = RefCell::new(Builder::<Fv>::new(width));
+        let actual = RefCell::new(Builder::<Fv>::new(width));
+        let mut memo = Memo::default();
+        let expected_root = V::lift(&expected, Fv::ONE);
+        let actual_root = V::lift(&actual, Fv::ONE);
+        let mut outputs = [expected_root.s; 3];
+        // The reference constructs every ordered product from its root. The
+        // builder interns each identical multiplication and subtraction.
+        for (i, (positions, bits)) in [
+            (0, usize::MAX),
+            (0b101101, 0b101001),
+            (0b101100, 0b101000),
+            (0b101101, 0b111011),
+            (0b101101, 0),
+            (top | 0b101101, top),
+            (usize::MAX, usize::MAX),
+            (usize::MAX, 0),
+            (0b101101, 0b101001),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut slow = expected_root;
+            for pos in (0..width).rev().filter(|&pos| positions & (1 << pos) != 0) {
+                let high = slow
+                    * V {
+                        t: &expected,
+                        s: pos as Slot,
+                    };
+                slow = if bits & (1 << pos) != 0 {
+                    high
+                } else {
+                    slow - high
+                };
+            }
+            let fast = memo.product(positions, bits, actual_root, &|pos| V {
+                t: &actual,
+                s: pos as Slot,
+            });
+            assert_eq!(slow.s, fast.s);
+            outputs[i % 3] = fast.s;
+        }
+        let expected = expected.into_inner();
+        let actual = actual.into_inner();
+        assert_eq!(expected.ops, actual.ops);
+        assert_eq!(expected.pool, actual.pool);
+        let digest = |builder: &Builder<Fv>| {
+            let mut hash = blake3::Hasher::new();
+            builder.hash_into(&mut hash, outputs);
+            hash.finalize()
+        };
+        assert_eq!(digest(&expected), digest(&actual));
+    }
 
     #[test]
     fn compact_and_scale_preserve_first_source_order_and_cancellation() {

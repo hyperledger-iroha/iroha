@@ -161,6 +161,7 @@ macro_rules! field_suite {
             assert!(same(&(a - b), &(ta - tb)));
             assert!(same(&(a * b), &(ta * tb)));
             let word = rng.next_u64();
+            assert!(same(&M::from(word), &T::from(word)));
             assert!(same(&a.mul_u64(word), &(ta * T::from(word))));
             assert!(same(&a.square(), &ta.square()));
             assert!(same(&-a, &-ta));

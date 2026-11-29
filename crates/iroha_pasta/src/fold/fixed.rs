@@ -10,31 +10,37 @@ use std::{
     sync::{Mutex, OnceLock, TryLockError},
 };
 
-// A wallet challenge's two GLV components have at most 65 bits. Splitting
-// each at bit 32 nearly halves the simultaneous multiplication's doublings.
-const SHIFT: u32 = 32;
+// A wallet challenge's two GLV components each fit 65 bits.
+const TWO_PART_SHIFT: u32 = 32;
+const THREE_PART_SHIFT: u32 = 22;
 const WINDOW: u32 = 4;
 const ODDS: usize = 1 << (WINDOW - 2);
 const MIN_COLUMNS: usize = 1 << 14;
 const MAX_COLUMNS: usize = 1 << 18;
 
 /// Maximum retained heap bytes for the first-fold table at this basis size.
-/// Each entry is two 32-byte affine coordinates. Small and over-budget
-/// bases use the ordinary generator fold without retaining a table.
+/// Two upper-half tables store affine points of 64 bytes each. Half of this
+/// budget admits one table. Smaller budgets use the ordinary generator fold.
 #[must_use]
 pub const fn fixed_fold_cache_bytes(columns: usize) -> usize {
     if columns >= MIN_COLUMNS && columns <= MAX_COLUMNS && columns.is_power_of_two() {
-        (columns / 2) * std::mem::size_of::<crate::EpAffine>()
+        columns * std::mem::size_of::<crate::EpAffine>()
     } else {
         0
     }
+}
+
+/// Cached shifts of the same immutable upper-half generators.
+enum Shifted<A> {
+    At32(Vec<A>),
+    At22And44(Vec<A>, Vec<A>),
 }
 
 /// The original generators and their lazily derived upper-half multiples.
 /// The generators can only be borrowed; a new basis has its own empty table.
 pub struct FixedGeneratorBasis<C: PastaCurve> {
     generators: Vec<C::AffineExt>,
-    shifted: OnceLock<Vec<C::AffineExt>>,
+    shifted: OnceLock<Shifted<C::AffineExt>>,
     preparing: Mutex<()>,
 }
 
@@ -66,7 +72,7 @@ impl<'a, C: PastaCurve> IntoIterator for &'a FixedGeneratorBasis<C> {
 }
 
 impl<C: PastaCurve> FixedGeneratorBasis<C> {
-    /// Additional retained bytes needed to prepare this basis for repeated openings.
+    /// Maximum additional retained bytes for a cold basis; half admits one shift.
     #[must_use]
     pub fn pending_cache_bytes(&self) -> usize {
         if self.shifted.get().is_none() {
@@ -80,7 +86,14 @@ impl<C: PastaCurve> FixedGeneratorBasis<C> {
     /// This is optional. Callers with one-shot inputs or insufficient memory
     /// can fold directly, and repeated preparations share a single table.
     pub fn prepare_first_fold(&self) {
-        if self.pending_cache_bytes() == 0 {
+        self.prepare_first_fold_with_budget(self.pending_cache_bytes());
+    }
+
+    /// Prepare the largest supported first-fold table that fits the retained
+    /// byte budget. Concurrent callers can fold while a table is built.
+    pub fn prepare_first_fold_with_budget(&self, budget: usize) {
+        let full = self.pending_cache_bytes();
+        if full == 0 || budget < full / 2 {
             return;
         }
         // A worker inside shifted_points can steal another opening from this
@@ -91,48 +104,61 @@ impl<C: PastaCurve> FixedGeneratorBasis<C> {
             Err(TryLockError::Poisoned(err)) => err.into_inner(),
         };
         if self.shifted.get().is_none() {
-            let table = shifted_points::<C>(&self[self.len() / 2..]);
+            let high = &self[self.len() / 2..];
+            let table = if budget >= full {
+                let middle = shifted_points::<C>(high, THREE_PART_SHIFT);
+                let upper = shifted_points::<C>(&middle, THREE_PART_SHIFT);
+                Shifted::At22And44(middle, upper)
+            } else {
+                Shifted::At32(shifted_points::<C>(high, TWO_PART_SHIFT))
+            };
             let _ = self.shifted.set(table);
         }
     }
 
-    /// Fold the public pairs as `lo + u * hi`. At wallet sizes, `hi` and its
-    /// cached `2^32 hi` share one scalar multiplication across the low and
-    /// high digits of both GLV components. Each challenge is public.
+    /// Fold the public pairs as `lo + u * hi`. The cached shifts let the
+    /// two GLV components share one ladder over two or three shorter parts.
     #[must_use]
     pub fn fold_vartime(&self, u: &C::ScalarExt) -> Vec<C::AffineExt> {
-        if let Some(shifted) = self.shifted.get()
-            && let Some(columns) = schedule::<C>(u)
-        {
-            return self.fold_with_shift(shifted, u, &columns);
-        }
-        folded_generators_vartime::<C>(self, u)
-    }
-
-    fn fold_with_shift(
-        &self,
-        shifted: &[C::AffineExt],
-        u: &C::ScalarExt,
-        schedule: &Schedule,
-    ) -> Vec<C::AffineExt> {
         let (low, high) = self.split_at(self.len() / 2);
-        let mut out = low.to_vec();
-        let block = block_lanes(low.len(), rayon::current_num_threads());
-        out.par_chunks_mut(block)
-            .zip(high.par_chunks(block))
-            .zip(shifted.par_chunks(block))
-            .with_max_len(1)
-            .for_each(|((output, h), q)| {
-                let ok = match schedule {
-                    Schedule::Joint(columns) => joint::fold_block::<C>([h, q], output, columns),
-                    Schedule::Wide(columns) => straus_block::<C, 2, ODDS>([h, q], output, columns),
-                };
-                if !ok {
-                    fold_block_reference::<C>(output, h, u);
-                }
-            });
-        out
+        let folded = match self.shifted.get() {
+            Some(Shifted::At32(upper)) => {
+                fold_with_shift::<C, 2>(low, [high, upper], TWO_PART_SHIFT, u)
+            }
+            Some(Shifted::At22And44(middle, upper)) => {
+                fold_with_shift::<C, 3>(low, [high, middle, upper], THREE_PART_SHIFT, u)
+            }
+            None => None,
+        };
+        folded.unwrap_or_else(|| folded_generators_vartime::<C>(self, u))
     }
+}
+
+fn fold_with_shift<C: PastaCurve, const BASES: usize>(
+    low: &[C::AffineExt],
+    bases: [&[C::AffineExt]; BASES],
+    shift: u32,
+    u: &C::ScalarExt,
+) -> Option<Vec<C::AffineExt>> {
+    let schedule = schedule::<C, BASES>(u, shift)?;
+    let mut out = low.to_vec();
+    // Bound the number of table entries per worker to the two-base layout.
+    let block = (block_lanes(low.len(), rayon::current_num_threads()) * 2 / BASES).max(1);
+    out.par_chunks_mut(block)
+        .enumerate()
+        .with_max_len(1)
+        .for_each(|(i, output)| {
+            let start = i * block;
+            let parts = bases.map(|points| &points[start..start + output.len()]);
+            let ok = match &schedule {
+                Schedule::Joint(columns) => joint::fold_block::<C, BASES>(parts, output, columns),
+                Schedule::Wide(columns) => straus_block::<C, BASES, ODDS>(parts, output, columns),
+            };
+            if !ok {
+                fold_block_reference::<C>(output, parts[0], u);
+            }
+        });
+    Some(out)
 }
 
 enum Schedule {
@@ -140,33 +166,50 @@ enum Schedule {
     Wide(Vec<Vec<Addition>>),
 }
 
-fn schedule<C: PastaCurve>(u: &C::ScalarExt) -> Option<Schedule> {
+fn schedule<C: PastaCurve, const BASES: usize>(u: &C::ScalarExt, shift: u32) -> Option<Schedule> {
     let d = C::glv_decompose(u)?;
-    let mask = (1u128 << SHIFT) - 1;
+    let mask = (1u128 << shift) - 1;
     if d.k1 <= mask && d.k2 <= mask {
         return None;
     }
+    // The last part is unmasked so full-width GLV components also reconstruct.
+    let part = |value: u128, index: usize| {
+        let high = value >> (index as u32 * shift);
+        if index + 1 == BASES {
+            high
+        } else {
+            high & mask
+        }
+    };
     let mut columns = Vec::new();
     if d.k1 >> 65 == 0 && d.k2 >> 65 == 0 {
         let signed = |v: u128, negative: bool| if negative { -(v as i64) } else { v as i64 };
-        for (base, (a, b)) in [(d.k1 & mask, d.k2 & mask), (d.k1 >> SHIFT, d.k2 >> SHIFT)]
-            .into_iter()
-            .enumerate()
-        {
-            joint::digits(base, signed(a, d.k1_neg), signed(b, d.k2_neg), &mut columns);
+        for i in 0..BASES {
+            joint::digits::<BASES>(
+                i,
+                signed(part(d.k1, i), d.k1_neg),
+                signed(part(d.k2, i), d.k2_neg),
+                &mut columns,
+            );
         }
         return Some(Schedule::Joint(columns));
     }
     let mut columns = Vec::new();
     for (endo, scalar, negative) in [(false, d.k1, d.k1_neg), (true, d.k2, d.k2_neg)] {
-        for (base, part) in [scalar & mask, scalar >> SHIFT].into_iter().enumerate() {
-            add_digits::<2>(&mut columns, base, endo, &wnaf_u128(part, WINDOW), negative);
+        for i in 0..BASES {
+            add_digits::<BASES>(
+                &mut columns,
+                i,
+                endo,
+                &wnaf_u128(part(scalar, i), WINDOW),
+                negative,
+            );
         }
     }
     Some(Schedule::Wide(columns))
 }
 
-fn shifted_points<C: PastaCurve>(high: &[C::AffineExt]) -> Vec<C::AffineExt> {
+fn shifted_points<C: PastaCurve>(high: &[C::AffineExt], shift: u32) -> Vec<C::AffineExt> {
     let block = block_lanes(high.len(), rayon::current_num_threads());
     let mut points = high.to_vec();
     points
@@ -179,14 +222,14 @@ fn shifted_points<C: PastaCurve>(high: &[C::AffineExt]) -> Vec<C::AffineExt> {
                 den: vec![C::Base::ZERO; out.len()],
                 prefix: vec![C::Base::ZERO; out.len()],
             };
-            if (0..SHIFT).all(|_| ba_double(&mut xs, &mut ys, &mut scratch)) {
+            if (0..shift).all(|_| ba_double(&mut xs, &mut ys, &mut scratch)) {
                 for (i, point) in out.iter_mut().enumerate() {
                     *point = crate::curve::affine_unchecked::<C::AffineExt>(xs[i], ys[i]);
                 }
             } else {
                 let doubled: Vec<_> = out
                     .iter()
-                    .map(|p| (0..SHIFT).fold(C::from(*p), |q, _| q.double()))
+                    .map(|p| (0..shift).fold(C::from(*p), |q, _| q.double()))
                     .collect();
                 C::batch_normalize(&doubled, out);
             }
@@ -218,16 +261,24 @@ mod tests {
             std::mem::size_of::<crate::EpAffine>(),
             std::mem::size_of::<crate::EqAffine>()
         );
-        assert_eq!(fixed_fold_cache_bytes(MAX_COLUMNS), 8 << 20);
-        assert_eq!(fixed_fold_cache_bytes(MAX_COLUMNS / 2), 4 << 20);
+        assert_eq!(fixed_fold_cache_bytes(MAX_COLUMNS), 16 << 20);
+        assert_eq!(fixed_fold_cache_bytes(MAX_COLUMNS / 2), 8 << 20);
         let one = Ep::generator().to_affine();
         let basis = FixedGeneratorBasis::<Ep>::from(vec![one; MIN_COLUMNS]);
-        assert_eq!(basis.pending_cache_bytes(), MIN_COLUMNS / 2 * 64);
+        assert_eq!(basis.pending_cache_bytes(), MIN_COLUMNS * 64);
         basis.prepare_first_fold();
         assert_eq!(basis.pending_cache_bytes(), 0);
-        let table = basis.shifted.get().unwrap().as_ptr();
+        let table = basis.shifted.get().unwrap();
         basis.prepare_first_fold();
-        assert_eq!(basis.shifted.get().unwrap().as_ptr(), table);
+        assert!(std::ptr::eq(basis.shifted.get().unwrap(), table));
+        assert!(matches!(table, Shifted::At22And44(..)));
+        let limited = FixedGeneratorBasis::<Ep>::from(basis.to_vec());
+        let full = limited.pending_cache_bytes();
+        limited.prepare_first_fold_with_budget(full / 2 - 1);
+        assert_eq!(limited.pending_cache_bytes(), full);
+        limited.prepare_first_fold_with_budget(full / 2);
+        assert!(matches!(limited.shifted.get(), Some(Shifted::At32(..))));
+        assert_eq!(limited.pending_cache_bytes(), 0);
         let short = FixedGeneratorBasis::<Ep>::from(basis[..MIN_COLUMNS / 2].to_vec());
         short.prepare_first_fold();
         assert!(short.shifted.get().is_none());
@@ -238,7 +289,7 @@ mod tests {
     #[test]
     fn shared_first_fold_preparation_does_not_wait_on_rayon_workers() {
         let p = Ep::generator().to_affine();
-        let u = crate::Fq::from((1u64 << SHIFT) + 31);
+        let u = crate::Fq::from((1u64 << TWO_PART_SHIFT) + 31);
         let expected = (Ep::from(p) + Ep::from(p) * u).to_affine();
         for workers in [1, 2] {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -276,24 +327,41 @@ mod tests {
             .collect();
         let compare = |bases: &[C::AffineExt]| {
             let basis = FixedGeneratorBasis::<C>::from(bases.to_vec());
-            let shifted = shifted_points::<C>(&basis[half..]);
+            let shifted = shifted_points::<C>(&basis[half..], TWO_PART_SHIFT);
             for (p, q) in basis[half..].iter().zip(&shifted) {
-                assert_eq!(C::from(*p) * C::ScalarExt::from(1u64 << SHIFT), C::from(*q));
+                assert_eq!(
+                    C::from(*p) * C::ScalarExt::from(1u64 << TWO_PART_SHIFT),
+                    C::from(*q)
+                );
             }
-            basis.shifted.set(shifted).unwrap();
-            assert!(matches!(schedule::<C>(&wallet), Some(Schedule::Joint(_))));
-            assert!(matches!(schedule::<C>(&full), Some(Schedule::Wide(_))));
+            assert!(basis.shifted.set(Shifted::At32(shifted)).is_ok());
+            let large = FixedGeneratorBasis::<C>::from(bases.to_vec());
+            let middle = shifted_points::<C>(&large[half..], THREE_PART_SHIFT);
+            let upper = shifted_points::<C>(&middle, THREE_PART_SHIFT);
+            assert!(large.shifted.set(Shifted::At22And44(middle, upper)).is_ok());
+            assert!(matches!(
+                schedule::<C, 2>(&wallet, TWO_PART_SHIFT),
+                Some(Schedule::Joint(_))
+            ));
+            assert!(matches!(
+                schedule::<C, 2>(&full, TWO_PART_SHIFT),
+                Some(Schedule::Wide(_))
+            ));
             for u in [
                 C::ScalarExt::ZERO,
                 C::ScalarExt::ONE,
                 -C::ScalarExt::ONE,
-                C::ScalarExt::from(1u64 << SHIFT),
+                C::ScalarExt::from((1u64 << THREE_PART_SHIFT) - 1),
+                C::ScalarExt::from(1u64 << (2 * THREE_PART_SHIFT)),
+                C::ScalarExt::from((1u64 << (2 * THREE_PART_SHIFT)) + 1),
+                C::ScalarExt::from(1u64 << TWO_PART_SHIFT),
                 wallet,
                 -wallet,
                 full,
                 -full,
             ] {
                 let out = basis.fold_vartime(&u);
+                assert_eq!(large.fold_vartime(&u), out);
                 for ((lo, hi), got) in basis.iter().zip(&basis[half..]).zip(out) {
                     assert_eq!(C::from(got), C::from(*lo) + C::from(*hi) * u);
                 }
