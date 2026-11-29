@@ -19,9 +19,27 @@ use rand::rngs::SysRng;
 #[cfg(feature = "rand")]
 use rand_core::TryCryptoRng;
 use sha2::{Digest, Sha256};
+#[cfg(not(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 use signature::Signer as _;
 use zeroize::{Zeroize, Zeroizing};
 pub type PublicKey = ed25519_dalek::VerifyingKey;
+#[cfg(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod native;
+#[cfg(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) use native::PrivateKey;
+#[cfg(not(all(
+    feature = "ed25519-native",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 pub type PrivateKey = ed25519_dalek::SigningKey;
 use std::{
     cell::RefCell,
@@ -30,6 +48,7 @@ use std::{
     string::ToString as _,
     vec::Vec,
 };
+mod comb;
 mod public_key;
 mod strict_point;
 pub(crate) use public_key::KeyRejection;
@@ -461,7 +480,7 @@ impl Ed25519ParsedPublicKey {
         let parsed =
             Signature::try_from(signature).map_err(|e| ParseError::Invalid(e.to_string()))?;
         self.verification_point()
-            .verify_equation::<false>(message, &parsed)?;
+            .verify_equation::<false, true>(message, &parsed)?;
         remember_verify_ok(&self.0, message, signature);
         Ok(())
     }
@@ -470,7 +489,7 @@ impl Ed25519ParsedPublicKey {
     fn verify_uncached(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
         let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
         self.verification_point()
-            .verify_equation::<false>(message, &parsed)
+            .verify_equation::<false, false>(message, &parsed)
     }
 
     /// Verify the only uncached tuple left in a deterministic batch.
@@ -481,7 +500,7 @@ impl Ed25519ParsedPublicKey {
     ) -> Result<(), Error> {
         let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
         self.verification_point()
-            .verify_equation::<true>(message, &parsed)?;
+            .verify_equation::<true, true>(message, &parsed)?;
         remember_verify_ok(&self.0, message, signature);
         Ok(())
     }
@@ -532,7 +551,7 @@ struct ValidatedPublicPoint<'a> {
 }
 
 impl ValidatedPublicPoint<'_> {
-    fn verify_equation<const BATCH_SINGLETON: bool>(
+    fn verify_equation<const BATCH_SINGLETON: bool, const REUSE_KEY: bool>(
         &self,
         message: &[u8],
         signature: &Signature,
@@ -558,9 +577,21 @@ impl ValidatedPublicPoint<'_> {
             .finalize()
             .into();
         let challenge = Scalar::from_bytes_mod_order_wide(&digest);
-        let expected =
-            EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-self.point, &scalar);
-        if expected.compress().as_bytes() == signature.r_bytes() {
+        let matches = if REUSE_KEY {
+            comb::matches(
+                self.bytes,
+                &self.point,
+                &challenge,
+                &scalar,
+                signature.r_bytes(),
+            )
+        } else {
+            EdwardsPoint::vartime_double_scalar_mul_basepoint(&challenge, &-self.point, &scalar)
+                .compress()
+                .as_bytes()
+                == signature.r_bytes()
+        };
+        if matches {
             return Ok(());
         }
         #[cfg(feature = "ecc-batch")]
@@ -676,9 +707,16 @@ impl Ed25519Sha512 {
         signature: &[u8],
         key_payload: &[u8],
     ) -> Result<(), UncachedRejection> {
+        #[cfg(all(
+            feature = "ed25519-native",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if native::available() {
+            return native::verify_borrowed(key_payload, signature, message);
+        }
         let key = public_key::parse(key_payload).map_err(UncachedRejection::Key)?;
         let parsed = Signature::try_from(signature).map_err(|_| UncachedRejection::Signature)?;
-        key.verify_equation::<false>(message, &parsed)
+        key.verify_equation::<false, false>(message, &parsed)
             .map_err(|_| UncachedRejection::Signature)
     }
     /// Deterministic batch verification helper using already parsed public keys.
@@ -1901,10 +1939,10 @@ mod test {
     fn batch_verify_two_signatures_deterministic() {
         use crate::rng::rng_from_seed_slice;
         let mut rng1 = rng_from_seed_slice(b"ed25519 batch verification key one");
-        let sk1 = ed25519::PrivateKey::generate(&mut rng1);
+        let sk1 = PrivateKey::from(ed25519_dalek::SigningKey::generate(&mut rng1));
         let pk1 = sk1.verifying_key();
         let mut rng2 = rng_from_seed_slice(b"ed25519 batch verification key two");
-        let sk2 = ed25519::PrivateKey::generate(&mut rng2);
+        let sk2 = PrivateKey::from(ed25519_dalek::SigningKey::generate(&mut rng2));
         let pk2 = sk2.verifying_key();
         let m1 = b"msg1".as_ref();
         let m2 = b"msg2".as_ref();

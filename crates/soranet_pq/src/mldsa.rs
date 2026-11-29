@@ -92,6 +92,7 @@ impl MlDsaSuite {
     /// # Errors
     /// Returns an error when the byte string has the wrong encoded length or
     /// internally inconsistent public material.
+    #[inline(always)]
     pub fn validate_secret_key(self, bytes: &[u8]) -> Result<(), MlDsaError> {
         validate_mldsa_secret_key_len(self, bytes)?;
         validate_mldsa_material_not_all_zero(self, self.secret_key_kind(), bytes)?;
@@ -101,6 +102,7 @@ impl MlDsaSuite {
     ///
     /// # Errors
     /// Returns an error when the secret key is malformed or internally inconsistent.
+    #[inline(always)]
     pub fn public_key_from_secret_key(self, bytes: &[u8]) -> Result<Vec<u8>, MlDsaError> {
         validate_mldsa_secret_key_len(self, bytes)?;
         validate_mldsa_material_not_all_zero(self, self.secret_key_kind(), bytes)?;
@@ -364,6 +366,7 @@ pub fn generate_mldsa_keypair(
 /// # Errors
 /// Returns an error when `seed` is all zero, or when generated material fails
 /// canonical key validation.
+#[inline]
 pub fn generate_mldsa_keypair_from_fips_seed(
     suite: MlDsaSuite,
     seed: &[u8; 32],
@@ -373,6 +376,7 @@ pub fn generate_mldsa_keypair_from_fips_seed(
     validate_generated_mldsa_keypair(suite, &keypair)?;
     Ok(keypair)
 }
+#[inline]
 fn validate_generated_mldsa_keypair(
     suite: MlDsaSuite,
     keypair: &MlDsaKeyPair,
@@ -426,6 +430,7 @@ pub fn generate_mldsa_keypair_from_seed(
 ///
 /// # Errors
 /// Returns an error when the secret key or signature encoding is invalid.
+#[inline]
 pub fn sign_mldsa(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -453,6 +458,7 @@ fn sign_with_coin_source(
     draw_coins(&mut coins)?;
     sign_mldsa_from_coins(suite, secret_key, context, message, &coins)
 }
+#[inline]
 fn sign_mldsa_from_coins(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -483,6 +489,7 @@ pub fn sign_mldsa_from_os(
 /// # Errors
 /// Returns [`MlDsaError::RngExt`] when the required seed draw fails, or a backend
 /// error when the secret-key encoding is invalid.
+#[inline]
 pub fn sign_mldsa_from_rng<R: TryCryptoRng + ?Sized>(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -531,6 +538,7 @@ pub fn validate_mldsa_public_key(suite: MlDsaSuite, bytes: &[u8]) -> Result<(), 
 /// # Errors
 /// Returns an error when the secret-key byte string has the wrong encoded
 /// length or internally inconsistent public material.
+#[inline]
 pub fn validate_mldsa_secret_key(suite: MlDsaSuite, bytes: &[u8]) -> Result<(), MlDsaError> {
     suite.validate_secret_key(bytes)
 }
@@ -538,6 +546,7 @@ pub fn validate_mldsa_secret_key(suite: MlDsaSuite, bytes: &[u8]) -> Result<(), 
 ///
 /// # Errors
 /// Returns an error when the secret key is malformed or internally inconsistent.
+#[inline]
 pub fn mldsa_public_key_from_secret_key(
     suite: MlDsaSuite,
     bytes: &[u8],
