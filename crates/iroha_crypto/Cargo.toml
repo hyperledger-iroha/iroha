@@ -90,6 +90,7 @@ signature = { version = "3.0.0", default-features = false, features = ["alloc"] 
 # The singleton transcript is pinned to this implementation (see ed25519.rs).
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 strobe-rs = { version = "0.13.0", optional = true }
+fiat-crypto = { version = "0.3.0", default-features = false }
 curve25519-dalek = { version = "5.0.0", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 

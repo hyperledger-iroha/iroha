@@ -1,5 +1,48 @@
 Ed25519 performance measurements on Apple M3 Max
 
+Compressed-point subgroup validation
+
+Baseline 8c8830c3e0048a1313d75bc9c92e6196953d7b02
+Candidate 78a36cc8e7926e8c2e41ea93ccaf0d9325a1d44b
+
+Both revisions used rustc 1.99.1 on aarch64-apple-darwin, the same Cargo
+target and default crypto features. Release builds used --locked and
+--config 'profile.release.package.iroha_crypto.codegen-units=32'.
+Each revision was linked into its own dynamic library. A single host thread
+called both on identical inputs in alternating ABBA/BAAB blocks. One warm-up
+block was discarded. Times are median per-thread CPU microseconds across 48
+matched samples per revision. The last column is the median change within
+each pair, which can differ from the ratio of the two marginal medians.
+
+Operation                                      Before       After    Paired change
+Strict public-key validation                    23.99       11.64       -52.6%
+Parse a fresh key into a verifying key          26.75       14.63       -45.1%
+Parse a signature and check its commitment      23.97       11.67       -51.3%
+Borrowed key admission and verification         52.17       41.58       -21.0%
+Fresh signature verification, warm parsed key   28.46       28.46        -0.2%
+Sign                                            10.76       10.98        +0.1%
+16 fresh tuples, all valid                     620.12      424.34       -31.3%
+64 fresh tuples, all valid                    2427.92     1638.45       -32.6%
+16 fresh tuples, one wrong message             622.52      428.80       -30.8%
+64 fresh tuples, one wrong message            2382.57     1622.84       -32.6%
+256 tuples, 255 cached and one wrong message    28.96       28.96        -0.1%
+
+Each sample supplied 256 distinct 32-byte messages. Batched signatures and
+parsed keys were prepared outside the timed region. Each all-fresh batch had
+fresh verification scratch. A wrong-message batch changed a message after
+signing. The last row separately timed 64 batches per sample with 255 cached
+hits. It exercises the singleton rejection path protected by the earlier fix.
+
+The stripped fixed-algorithm signing/verification client occupied 1,391,936
+bytes before and 1,391,776 after (160 bytes smaller). Its ARM64 instruction
+section grew from 1,035,516 to 1,037,884 bytes. The Mach-O segments occupied
+the same number of 16 KiB pages. Both clients signed and verified a message.
+Wire-format keys and signatures still occupy 32 and 64 bytes respectively.
+
+For the repository's uncached parsing and verification workloads, run
+cargo bench --locked -p iroha_crypto --bench ed25519_hotpaths -- ed25519/uncached/
+The separate 255-hit regression workload is named in the next section.
+
 Singleton rejection and executable size
 
 Baseline 810dad86d87fa35699965a1978741266b60df034

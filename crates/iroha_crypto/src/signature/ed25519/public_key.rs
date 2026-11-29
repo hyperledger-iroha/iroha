@@ -1,8 +1,8 @@
 //! One canonical Ed25519 public-key relation with fixed rejection custody.
 
-use super::ValidatedPublicPoint;
+use super::{PublicKey, ValidatedPublicPoint, strict_point};
 use crate::ParseError;
-use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::edwards::CompressedEdwardsY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyRejection {
@@ -41,28 +41,34 @@ pub(super) fn parse(payload: &[u8]) -> Result<ValidatedPublicPoint<'_>, KeyRejec
     let bytes = array(payload)?;
     Ok(ValidatedPublicPoint {
         bytes,
-        point: parse_array(bytes)?,
+        point: parse_array(bytes)?.to_edwards(),
     })
 }
 
-pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<EdwardsPoint, KeyRejection> {
-    if bytes.iter().all(|byte| *byte == 0) {
+pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<PublicKey, KeyRejection> {
+    validate(bytes)?;
+    // Dalek keeps the supplied canonical bytes alongside the decoded point.
+    PublicKey::from_bytes(bytes).map_err(|_| KeyRejection::Encoding)
+}
+
+pub(super) fn validate(bytes: &[u8; 32]) -> Result<(), KeyRejection> {
+    if strict_point::is_strict_encoding(bytes) {
+        return Ok(());
+    }
+    // Preserve detailed rejection order for typed admission errors. The
+    // quartic check has already ruled out every admissible key.
+    if bytes.iter().all(|&b| b == 0) {
         return Err(KeyRejection::AllZero);
     }
+    // The point decoder returns Option, so malformed inputs need no boxed dalek error.
     let point = CompressedEdwardsY(*bytes)
         .decompress()
         .ok_or(KeyRejection::Encoding)?;
-    // ZIP-215 accepts encodings excluded by Iroha's canonical key relation.
-    // Exactly `point.compress() != bytes`, without the field inversion.
-    if !super::strict_point::is_canonical_encoding(bytes) {
+    if !strict_point::is_canonical_encoding(bytes) {
         return Err(KeyRejection::NonCanonical);
     }
     if point.is_small_order() {
         return Err(KeyRejection::SmallOrder);
     }
-    // Exactly `!point.is_torsion_free()`; the key is public, so no ladder is needed.
-    if !super::strict_point::is_torsion_free_vartime(&point) {
-        return Err(KeyRejection::Torsion);
-    }
-    Ok(point)
+    Err(KeyRejection::Torsion)
 }
