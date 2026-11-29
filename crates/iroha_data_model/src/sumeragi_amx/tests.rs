@@ -2735,3 +2735,66 @@ fn amx_bare_body_and_mismatched_x_are_not_certified_results() {
 
 #[path = "time_tests.rs"]
 mod time_tests;
+
+#[test]
+fn pruning_decision_contexts_matches_independent_interval_intersections() {
+    let mut state = participant();
+    let contexts: Vec<_> = [
+        (4, 9),
+        (10, 14),
+        (15, 19),
+        (20, 21),
+        (22, 26),
+        (27, 30),
+        (31, 36),
+        (37, 38),
+        (u64::MAX - 1, u64::MAX - 1),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .map(|(first, last)| {
+        let mut context = state.global.current.clone();
+        context.authorization.first_height = first;
+        context.authorization.last_height = last;
+        context
+    })
+    .collect();
+    let intervals = [(10, 20), (31, 36), (17, 33), (u64::MAX - 2, u64::MAX)];
+    for mask in 0..(1 << intervals.len()) {
+        state.prepared.clear();
+        for (i, &(begun_at, deadline)) in intervals.iter().enumerate() {
+            let active = mask & (1 << i) != 0;
+            state.prepared.push(AmxPreparedEntryV1 {
+                tx: [u8::try_from(i).unwrap(); 32],
+                begun_at,
+                begun_time_ms: 1,
+                deadline,
+                expires_at_ms: 2,
+                vote: if active || i % 2 != 0 {
+                    AmxVoteV1::Yes([0; 32])
+                } else {
+                    AmxVoteV1::No
+                },
+                settled: (!active && i % 2 != 0).then_some(AmxOutcomeV1::Abort),
+            });
+        }
+        let expected: Vec<_> = contexts
+            .iter()
+            .filter(|context| {
+                let overlaps = intervals.iter().enumerate().any(|(i, &(begin, deadline))| {
+                    mask & (1 << i) != 0
+                        && begin.max(context.authorization.first_height)
+                            <= deadline
+                                .saturating_add(1)
+                                .min(context.authorization.last_height)
+                });
+                assert_eq!(state.needs_decision_context(context), overlaps);
+                overlaps
+            })
+            .cloned()
+            .collect();
+        state.decision_contexts.clone_from(&contexts);
+        state.prune_decision_contexts();
+        assert_eq!(state.decision_contexts, expected);
+    }
+}

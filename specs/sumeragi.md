@@ -2831,7 +2831,9 @@ and dataspaces `D1..Dk`, each a separate core instance with its own committee.
    bindings are committed participant State and survive authenticated restart. Checking a
    decoded archive's shapes and interval coverage alone does not authenticate historical
    committees; restoration requires authenticated enclosing State or original certified replay.
-   Contexts are
+   When checking coverage, the participant treats adjacent authenticated height ranges as
+   continuous and checks gaps in older retained ranges. To retain an epoch, it checks for
+   an actual intersecting unresolved `Yes`, which may cover several epochs. Contexts are
    reclaimed when no unresolved `Yes` needs them, without releasing escrow by timeout.
    At most `MAX_AMX_PENDING × (MAX_AMX_DEADLINE_WINDOW + 2)` distinct older contexts are
    needed: epochs have disjoint nonempty height intervals, and each bounded obligation
