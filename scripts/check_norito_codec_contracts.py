@@ -345,7 +345,12 @@ def validate_codegen(sources: dict[str, str]) -> None:
 
     json_roots = reachable(sources, ("derive_fast_json", "derive_json_deserialize"))
     parses = [child for item in json_roots for child in functions(item.raw_body) if child.name == "parse"]
-    require(bool(parses) and all(item.code.startswith("w.ensure_document_depth()?;") for item in parses), "codegen.json_document_depth")
+    typed_read = operation(sources, JSON_PARSER, "deserialize_value")
+    require(typed_read.code.startswith("self.ensure_document_depth()?;"), "codegen.json_document_depth")
+    require(bool(parses) and all(
+        item.code.startswith("w.ensure_document_depth()?;") or item.code == "w.deserialize_value()"
+        for item in parses
+    ), "codegen.json_document_depth")
     strict_blocks = []
     for item in json_roots:
         masked = _mask_non_code(item.raw_body)

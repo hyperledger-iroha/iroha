@@ -65,6 +65,16 @@ pub trait JsonWriteSink {
     fn push(&mut self, value: char) -> Result<(), BoundedJsonError>;
     /// Append one UTF-8 string slice.
     fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError>;
+    /// Write the separator and quoted wire name for a derived field.
+    #[doc(hidden)]
+    fn write_field_prefix(&mut self, first: bool, key: &str) -> Result<(), BoundedJsonError> {
+        if !first {
+            self.push(',')?;
+        }
+        self.push('"')?;
+        self.push_str(key)?;
+        self.push_str("\":")
+    }
     /// Reserve capacity for an ordinary unbounded sink.
     ///
     /// Counted and exact sinks ignore this hint because their capacity is admitted separately.
@@ -114,6 +124,14 @@ impl JsonWriteSink for UnboundedJsonSink<'_> {
     }
     fn reserve(&mut self, additional: usize) -> Result<(), BoundedJsonError> {
         self.output.reserve(additional);
+        Ok(())
+    }
+    fn write_field_prefix(&mut self, first: bool, key: &str) -> Result<(), BoundedJsonError> {
+        let prefix = if first { "\"" } else { ",\"" };
+        self.output.reserve(prefix.len() + key.len() + 2);
+        self.output.push_str(prefix);
+        self.output.push_str(key);
+        self.output.push_str("\":");
         Ok(())
     }
     fn unbounded_output(&mut self) -> Option<&mut String> {
@@ -617,14 +635,7 @@ pub fn write_json_field_prefix(
     first: &mut bool,
     key: &str,
 ) -> Result<(), BoundedJsonError> {
-    if *first {
-        *first = false;
-    } else {
-        output.push(',')?;
-    }
-    output.push('"')?;
-    output.push_str(key)?;
-    output.push_str("\":")
+    output.write_field_prefix(core::mem::replace(first, false), key)
 }
 
 /// Dispatch an ordinary derived field to its string or checked writer.

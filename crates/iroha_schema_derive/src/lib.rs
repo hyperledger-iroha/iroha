@@ -441,14 +441,13 @@ struct CodegenField {
 #[manyhow]
 #[proc_macro_derive(IntoSchema, attributes(schema, codec, norito))]
 pub fn schema_derive(input: TokenStream) -> TokenStream {
-    let original_input = input.clone();
     let mut emitter = Emitter::new();
-    let Some(input) = emitter.handle(syn::parse2::<syn::DeriveInput>(input)) else {
+    let Some(mut declaration) = emitter.handle(syn::parse2::<syn::DeriveInput>(input)) else {
         return emitter.finish_token_stream();
     };
-    let Some(mut input) =
-        emitter.handle(darling_result(IntoSchemaInput::from_derive_input(&input)))
-    else {
+    let Some(mut input) = emitter.handle(darling_result(IntoSchemaInput::from_derive_input(
+        &declaration,
+    ))) else {
         return emitter.finish_token_stream();
     };
     // first of all, `IntoSchema` impls are required for all generic type parameters to be able to call `type_name` on them
@@ -466,7 +465,7 @@ pub fn schema_derive(input: TokenStream) -> TokenStream {
         false,
         &syn::parse_quote!(iroha_schema),
     );
-    let impl_type_id = impl_type_id(&mut syn::parse2(original_input).unwrap());
+    let impl_type_id = impl_type_id(&mut declaration);
     let impl_schema = match &input.schema_attrs.transparent {
         Transparent::NotTransparent => {
             impl_into_schema(&mut emitter, &input, input.schema_attrs.bounds.as_ref())
@@ -631,7 +630,7 @@ fn trait_body(name: &syn::Ident, generics: &syn::Generics, is_type_id_trait: boo
         .collect::<Vec<_>>();
     let name = syn::LitStr::new(&name.to_string(), Span::call_site());
     if generics.is_empty() {
-        return quote! { format!("{}", #name) };
+        return quote! { ::std::string::String::from(#name) };
     }
     let mut format_str = "{}<".to_owned();
     format_str.push_str(
@@ -677,7 +676,7 @@ fn metadata(
         IntoSchemaData::Struct(IntoSchemaFields {
             style: Style::Unit, ..
         }) => {
-            let expr: syn::Expr = parse_quote! {
+            let expr = quote! {
                 iroha_schema::Metadata::Tuple(
                     iroha_schema::UnnamedFieldsMeta {
                         types: Vec::new()
@@ -695,13 +694,13 @@ fn metadata(
     }
 }
 /// Returns types for which schema should be called and metadata for tuplestruct
-fn metadata_for_tuplestructs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, syn::Expr) {
+fn metadata_for_tuplestructs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, TokenStream) {
     let fields = fields.iter().filter_map(convert_field_to_codegen);
     let fields_ty = fields.clone().map(|field| field.ty).collect();
     let types = fields
         .map(|field| field.ty)
         .map(|ty| quote! { core::any::TypeId::of::<#ty>()});
-    let expr = parse_quote! {
+    let expr = quote! {
         iroha_schema::Metadata::Tuple(
             iroha_schema::UnnamedFieldsMeta {
                 types: {
@@ -715,11 +714,11 @@ fn metadata_for_tuplestructs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, syn
     (fields_ty, expr)
 }
 /// Returns types for which schema should be called and metadata for struct
-fn metadata_for_structs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, syn::Expr) {
+fn metadata_for_structs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, TokenStream) {
     let fields = fields.iter().filter_map(convert_field_to_codegen);
     let declarations = fields.clone().map(|field| field_to_declaration(&field));
     let fields_ty = fields.map(|field| field.ty).collect();
-    let expr = parse_quote! {
+    let expr = quote! {
         iroha_schema::Metadata::Struct(
             iroha_schema::NamedFieldsMeta {
                 declarations: {
@@ -793,7 +792,7 @@ fn metadata_for_enums(
     norito_attrs: &NoritoContainerAttrs,
     variants: &[IntoSchemaVariant],
     discriminants: &[u32],
-) -> (Vec<syn::Type>, syn::Expr) {
+) -> (Vec<syn::Type>, TokenStream) {
     let variant_exprs: Vec<_> = variants
         .iter()
         .zip(discriminants.iter().copied())
@@ -832,7 +831,7 @@ fn metadata_for_enums(
         .filter(|(variant, _)| !variant.codec_attrs.skip)
         .filter_map(|(variant, discriminant)| variant_field(&variant.fields, discriminant))
         .collect::<_>();
-    let expr = parse_quote! {
+    let expr = quote! {
         iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
             variants: {
                 let mut variants = Vec::new();
@@ -943,6 +942,17 @@ fn convert_field_to_codegen(field: &IntoSchemaField) -> Option<CodegenField> {
 mod tests {
     use super::*;
     use syn::parse_quote;
+    #[test]
+    fn concrete_schema_names_use_the_identifier_verbatim() {
+        let declaration: syn::DeriveInput = parse_quote!(
+            struct r#type;
+        );
+        for is_type_id in [false, true] {
+            let body = trait_body(&declaration.ident, &declaration.generics, is_type_id);
+            let call: syn::ExprCall = syn::parse2(body).unwrap();
+            assert_eq!(call.args.first(), Some(&parse_quote!("r#type")));
+        }
+    }
     #[test]
     fn composite_variant_codegen_uses_the_resolved_discriminant() {
         let declaration = parse_quote! {

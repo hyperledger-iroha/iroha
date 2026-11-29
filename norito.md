@@ -1859,7 +1859,7 @@ requires a deliberately specified and tested wire-format change.
 
 For named structs without flattened fields, `JsonDeserialize` checks the
 object's resource limits before visiting its keys in input order. With at least
-eight decoded fields, the derive stores distinct names in declaration order in
+two decoded fields, the derive stores distinct names in declaration order in
 one UTF-8 string. Each table entry holds a 16-bit end offset and a 16-bit index
 into declaration order for lexical lookup. The reader first compares the decoded
 key to the next declared name, then uses binary search on a miss. This accepts
@@ -1873,6 +1873,8 @@ bytes at a time. Preflight limits each scan to the first byte that could exceed
 the decoded string budget, preserving the exact refusal offset and byte count.
 The ordinary string and object-key writers copy UTF-8 runs up to the next ASCII
 escape. NEON and AVX2 builds can skip whole blocks before locating that byte.
+Controls without a short escape use a fixed six-byte lowercase Unicode escape.
+The unbounded writer appends it in one operation.
 Integer writers share a decimal formatter that emits two digits per division
 by 100. Checked writers send a leading minus sign separately, write zero as
 a single character, and send each nonzero magnitude as a single string.
