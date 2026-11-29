@@ -115,7 +115,7 @@ fn str_bool_invalid_utf8_offsets_blob() {
 }
 #[test]
 fn str_bool_invalid_utf8_dict_blob() {
-    // Repeated long name triggers dict layout (avg>=8, ratio<=0.4)
+    // Exercise the dictionary decoder independently of adaptive layout selection.
     let rows: Vec<(u64, &str, bool)> = vec![
         (1, "abcdefgh", true),
         (2, "abcdefgh", false),
@@ -123,7 +123,7 @@ fn str_bool_invalid_utf8_dict_blob() {
         (4, "abcdefgh", false),
         (5, "abcdefgh", false),
     ];
-    let mut body = norito::columnar::encode_ncb_u64_str_bool(&rows);
+    let mut body = norito::columnar::encode_ncb_u64_str_bool_force_dict(&rows);
     // ids
     let n = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
     let mut off = 5usize;
