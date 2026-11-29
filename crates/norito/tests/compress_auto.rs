@@ -15,3 +15,13 @@ fn compress_auto_respects_feature_for_repetitive_input() {
         assert!(out.len() < payload.len());
     }
 }
+
+#[test]
+fn compress_auto_keeps_an_incompressible_payload() {
+    let payload: Vec<u8> = (0..=255).collect();
+    let original = payload.as_ptr();
+    let (algorithm, body) = norito::core::heuristics::compress_auto(payload).unwrap();
+    assert_eq!(algorithm, norito::Compression::None);
+    assert_eq!(body.as_ptr(), original);
+    assert!(body.iter().copied().eq(0..=255));
+}

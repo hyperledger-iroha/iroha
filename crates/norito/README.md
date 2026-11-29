@@ -109,7 +109,11 @@ compression, and columnar-layout micro-benchmarks.
 - `cargo bench -p norito --bench crc64_simd -- rpc_` measures payload checksums
   and complete frame validation across the checked-in RPC transaction fixtures.
 - `cargo bench -p norito --bench ncb_combo -- combo_name_selection` measures
-  columnar encoding of 4,096 rows with short repeated, long repeated or unique names.
+  columnar encoding with short repeated, long repeated or unique names, and
+  reports the encoded size. The half-distinct case uses 1,024 rows and 512 long labels.
+- `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- adaptive_u64_str_bool`
+  measures three-column string encoding for sequential and widely separated IDs
+  across six 1,024-row workloads. It prints the encoded size of each workload.
 - `cargo bench -p iroha_data_model --features norito/node-codec --bench chain_wire -- history_archive`
   prints compressed archive sizes and measures adaptive encoding for the signed RPC
   transactions, the pinned three-block history, and the archived Taira genesis.

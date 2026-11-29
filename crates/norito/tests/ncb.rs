@@ -150,3 +150,108 @@ fn ncb_true_positions_popcount_matches_simple() {
     let names_dense64a: Vec<&str> = view.iter_names_flag_true_popcount64_aligned().collect();
     assert_eq!(names_dense64a, names_rowwise);
 }
+
+#[test]
+fn str_block_matches_the_shortest_eligible_layout() {
+    use norito::columnar::encode_ncb_u64_str_bool_delta;
+
+    for name_width in [1, 2, 3, 4, 7, 8, 9, 28] {
+        let repeated = "é".repeat(name_width / 2) + &"x".repeat(name_width % 2);
+        for n in [5, 11, 12, 13, 63, 64, 65, 128] {
+            for cardinality in [1, 4, n / 2, n] {
+                let labels: Vec<_> = (0..cardinality)
+                    .map(|i| {
+                        if i == 0 {
+                            repeated.clone()
+                        } else {
+                            format!("{repeated}{i}")
+                        }
+                    })
+                    .collect();
+                for sequential in [false, true] {
+                    let rows: Vec<_> = (0..n)
+                        .map(|i| {
+                            let id = if sequential {
+                                i as u64
+                            } else if i % 2 == 0 {
+                                0
+                            } else {
+                                u64::MAX
+                            };
+                            (id, labels[i % cardinality].as_str(), i % 3 == 0)
+                        })
+                        .collect();
+
+                    let fixed = encode_ncb_u64_str_bool_no_dict(&rows);
+                    let dict = encode_ncb_u64_str_bool_force_dict(&rows);
+                    let offsets = if sequential {
+                        let delta = encode_ncb_u64_str_bool_delta(&rows);
+                        assert_eq!(delta[4], 0x53);
+                        assert!(delta.len() < fixed.len());
+                        delta
+                    } else {
+                        fixed
+                    };
+                    let expected = if dict.len() < offsets.len() {
+                        dict
+                    } else {
+                        offsets
+                    };
+                    let actual = encode_ncb_u64_str_bool(&rows);
+                    assert_eq!(
+                        actual, expected,
+                        "n={n} name_width={name_width} cardinality={cardinality} sequential={sequential}"
+                    );
+                    let view = view_ncb_u64_str_bool(&actual).unwrap();
+                    for (i, &row) in rows.iter().enumerate() {
+                        assert_eq!((view.id(i), view.name(i).unwrap(), view.flag(i)), row);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn str_block_dict_tie_uses_offsets() {
+    let rows: Vec<_> = (0..13)
+        .map(|i| (if i % 2 == 0 { 0 } else { u64::MAX }, "x", true))
+        .collect();
+    for (len, fixed_minus_dict) in [(11, -1), (12, 0), (13, 1)] {
+        let rows = &rows[..len];
+        let fixed = encode_ncb_u64_str_bool_no_dict(rows);
+        let dict = encode_ncb_u64_str_bool_force_dict(rows);
+        assert_eq!(fixed.len() as isize - dict.len() as isize, fixed_minus_dict);
+        assert_eq!(
+            encode_ncb_u64_str_bool(rows),
+            if fixed_minus_dict > 0 { dict } else { fixed }
+        );
+    }
+}
+
+#[test]
+fn str_block_delta_preference_and_tiny_empty_rows() {
+    use norito::columnar::encode_ncb_u64_str_bool_delta;
+
+    let rows = [(0, "", true), (1, "x", false), (2, "", false)];
+    // The two-row empty-name exception applies to automatic ID selection.
+    assert_eq!(
+        encode_ncb_u64_str_bool(&rows[..2]),
+        encode_ncb_u64_str_bool_no_dict(&rows[..2])
+    );
+    assert_eq!(encode_ncb_u64_str_bool_delta(&rows[..2])[4], 0x53);
+    assert_eq!(
+        encode_ncb_u64_str_bool(&rows),
+        encode_ncb_u64_str_bool_delta(&rows)
+    );
+    assert_eq!(encode_ncb_u64_str_bool(&rows)[4], 0x53);
+
+    // The explicit delta preference still selects automatically for an unrepresentable jump.
+    let wide: Vec<_> = (0..16)
+        .map(|i| ([0, u64::MAX][i % 2], "repeated label", true))
+        .collect();
+    assert_eq!(
+        encode_ncb_u64_str_bool_delta(&wide),
+        encode_ncb_u64_str_bool_force_dict(&wide)
+    );
+}

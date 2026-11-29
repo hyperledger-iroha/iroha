@@ -51,12 +51,8 @@ pub struct Heuristics {
     pub combo_enable_u32_delta_names: bool,
     /// Enable/disable u32 delta encoding in (u64, &[u8], u32, bool) combos. Default: true
     pub combo_enable_u32_delta_bytes: bool,
-    /// Enable/disable name dictionary in (u64, &str, u32, bool) combos. Default: true
+    /// Enable/disable automatic name dictionary selection for string columns. Default: true
     pub combo_enable_name_dict: bool,
-    /// Maximum distinct/name-count ratio for the three-column string encoder. Default: 0.40
-    pub combo_dict_ratio_max: f64,
-    /// Minimum average string length for that three-column dictionary. Default: 8.0
-    pub combo_dict_avg_len_min: f64,
     /// Maximum number of distinct strings to include in a combo dictionary.
     /// A value of `0` disables the cap (allow unbounded dictionary growth).
     /// Defaults to 1024 to cap memory growth while preserving compression wins.
@@ -93,8 +89,6 @@ impl Heuristics {
             combo_enable_u32_delta_names: true,
             combo_enable_u32_delta_bytes: true,
             combo_enable_name_dict: true,
-            combo_dict_ratio_max: 0.40,
-            combo_dict_avg_len_min: 8.0,
             combo_dict_max_entries: 1024,
         }
     }
@@ -269,10 +263,12 @@ mod tests {
             compress_auto(data.clone()).unwrap(),
             (Compression::None, data.clone())
         );
-        assert_eq!(
-            compress_auto_with_padding(data.clone(), overhead).unwrap(),
-            (Compression::None, data.clone())
-        );
+        let on_tie = data.clone();
+        let allocation = on_tie.as_ptr();
+        let (algorithm, body) = compress_auto_with_padding(on_tie, overhead).unwrap();
+        assert_eq!(algorithm, Compression::None);
+        assert_eq!(body.as_ptr(), allocation);
+        assert_eq!(body, data);
         assert_eq!(
             compress_auto_with_padding(data, overhead + 1).unwrap(),
             (Compression::Zstd, compressed)
