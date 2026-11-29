@@ -335,3 +335,39 @@ fn original_nested_begin_refusal_balances_prior_entered_levels() {
         "{ASSERTION}: nested begin refusal"
     );
 }
+
+#[test]
+fn derived_field_prefix_preserves_checked_append_boundaries() {
+    #[derive(norito::derive::JsonSerialize)]
+    struct Pair {
+        #[norito(rename = "é")]
+        first: u8,
+        second: u8,
+    }
+    let pair = Pair {
+        first: 1,
+        second: 2,
+    };
+    assert_eq!(json::to_json(&pair).unwrap(), r#"{"é":1,"second":2}"#);
+    for first in [true, false] {
+        for limit in 0..=6 {
+            let mut sink = TrackingSink::new(limit);
+            let mut reference = TrackingSink::new(limit);
+            let mut flag = first;
+            let expected = (|| {
+                if !first {
+                    reference.push(',')?;
+                }
+                reference.push('"')?;
+                reference.push_str("é")?;
+                reference.push_str("\":")
+            })();
+            assert_eq!(
+                json::write_json_field_prefix(&mut sink, &mut flag, "é"),
+                expected
+            );
+            assert!(!flag);
+            assert_eq!(sink.output, reference.output);
+        }
+    }
+}

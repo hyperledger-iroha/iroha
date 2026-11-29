@@ -101,6 +101,8 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_codegen, GATE.ATTRS, None, 'path.path.is_ident("u8")', 'path.path.is_ident("u16")', "codegen.raw_array_is_u8_only"),
             (GATE.validate_codegen, GATE.DERIVE, None, "rust_discriminant.checked_add(1)", "Some(rust_discriminant)", "codegen.explicit_enum_indices"),
             (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json", "w.ensure_document_depth()?;", "let _ = &w;", "codegen.json_document_depth"),
+            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_from_json_fallback", "w.deserialize_value()", "todo!()", "codegen.json_document_depth"),
+            (GATE.validate_codegen, GATE.JSON_PARSER, "deserialize_value", "self.ensure_document_depth()?;", "let _ = &self;", "codegen.json_document_depth"),
             (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json", "return Err(norito::json::Error::unknown_field(w.last_key()).into());", "w.skip_value()?;", "codegen.strict_json_rejection"),
             (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json_write", "dyn norito::json::JsonWriteSink", "dyn std::fmt::Write", "codegen.bounded_json_sink"),
             (GATE.validate_codegen, GATE.JSON_WRITER, None, "norito::json::BoundedJsonError::Unsupported", "norito::json::BoundedJsonError::DepthLimit", "codegen.bounded_json_helper_rejection"),

@@ -2715,6 +2715,25 @@ pub mod json {
             ));
         }
         #[test]
+        fn tape_typed_read_syncs_only_on_success_and_checks_the_enclosing_depth() {
+            let mut walker = TapeWalker::new("[12,false]");
+            walker.sync_to_raw(1);
+            assert_eq!(walker.deserialize_value::<u64>().unwrap(), 12);
+            assert_eq!(walker.raw_pos(), 3);
+            walker.sync_to_raw(4);
+            assert!(walker.deserialize_value::<u64>().is_err());
+            assert_eq!(walker.raw_pos(), 4);
+            assert!(!walker.deserialize_value::<bool>().unwrap());
+            assert_eq!(walker.raw_pos(), 9);
+
+            let nesting = MAX_JSON_VALUE_NESTING_DEPTH;
+            let too_deep = format!("{}0{}", "[".repeat(nesting), "]".repeat(nesting));
+            let mut walker = TapeWalker::new(&too_deep);
+            walker.sync_to_raw(nesting);
+            assert!(walker.deserialize_value::<u64>().is_err());
+            assert_eq!(walker.raw_pos(), nesting);
+        }
+        #[test]
         fn tape_walker_skip_reuses_strict_bounded_value_walk() {
             let at_limit = format!(
                 "{}null{}",
@@ -3189,6 +3208,27 @@ pub mod json {
                 assert_eq!(parser.position(), 1, "preflight refused {input:?}");
                 assert_eq!(skip.position(), skip_end, "{input:?}");
             }
+        }
+
+        #[test]
+        fn typed_numbers_preserve_utf8_boundaries_and_cursor_on_overflow() {
+            let mut p = Parser::new_at("é -9223372036854775808π", 2);
+            assert_eq!(i64::json_deserialize(&mut p).unwrap(), i64::MIN);
+            assert_eq!(p.input_from_pos(), "π");
+
+            let mut p = Parser::new_at("é 1.25e2π", 2);
+            assert_eq!(f64::json_deserialize(&mut p).unwrap(), 125.0);
+            assert_eq!(p.input_from_pos(), "π");
+
+            let mut p = Parser::new("18446744073709551615,");
+            assert_eq!(p.parse_u64().unwrap(), u64::MAX);
+            assert_eq!(p.input_from_pos(), ",");
+            let mut p = Parser::new(" 00018446744073709551616");
+            assert!(matches!(
+                p.parse_u64(),
+                Err(Error::U64Overflow { byte: 1, .. })
+            ));
+            assert_eq!(p.position(), 1);
         }
 
         #[test]
@@ -4004,30 +4044,21 @@ pub mod json {
         pub fn parse_u64(&mut self) -> Result<u64, Error> {
             self.skip_ws();
             let bytes = self.s;
-            let mut i = self.i;
-            let start = i;
-            let mut val: u64 = 0;
-            let mut any = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b.wrapping_sub(b'0') <= 9 {
-                    // fast digit test
-                    let d = (b - b'0') as u64;
-                    // Overflow check: val*10 + d <= u64::MAX
-                    if val > (u64::MAX - d) / 10 {
-                        return Err(self.err_u64_overflow());
-                    }
-                    val = val * 10 + d;
-                    i += 1;
-                    any = true;
-                } else {
-                    break;
-                }
-            }
-            if !any {
+            let start = self.i;
+            let Some(&first) = bytes.get(start).filter(|b| b.is_ascii_digit()) else {
                 return Err(self.err_expected_digits());
+            };
+            let mut val = u64::from(first - b'0');
+            let mut i = start + 1;
+            while let Some(&byte) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
+                let digit = u64::from(byte - b'0');
+                let Some(next) = val.checked_mul(10).and_then(|v| v.checked_add(digit)) else {
+                    return Err(self.err_u64_overflow());
+                };
+                val = next;
+                i += 1;
             }
-            if bytes[start] == b'0' && i > start + 1 {
+            if first == b'0' && i > start + 1 {
                 return Err(self.err_at(start + 1, Self::LEADING_ZERO_MSG));
             }
             self.i = i;
@@ -5214,55 +5245,22 @@ pub mod json {
         }
         let int_start = idx;
         if idx >= bytes.len() || !bytes[idx].is_ascii_digit() {
-            let (byte, line, col) = pos_from_offset(input, idx);
-            return Err(Error::WithPos {
-                msg: "expected integer",
-                byte,
-                line,
-                col,
-            });
+            return Err(p.err_at(idx, "expected integer"));
         }
         while idx < bytes.len() && bytes[idx].is_ascii_digit() {
             idx += 1;
         }
         let int_end = idx;
         if bytes[int_start] == b'0' && int_end > int_start + 1 {
-            let (byte, line, col) = pos_from_offset(input, int_start + 1);
-            return Err(Error::WithPos {
-                msg: Parser::LEADING_ZERO_MSG,
-                byte,
-                line,
-                col,
-            });
+            return Err(p.err_at(int_start + 1, Parser::LEADING_ZERO_MSG));
         }
         if idx < bytes.len() && matches!(bytes[idx], b'.' | b'e' | b'E') {
-            let (byte, line, col) = pos_from_offset(input, idx);
-            return Err(Error::WithPos {
-                msg: "expected integer",
-                byte,
-                line,
-                col,
-            });
+            return Err(p.err_at(idx, "expected integer"));
         }
-        let slice = &bytes[start..idx];
-        let text = std::str::from_utf8(slice).map_err(|_| {
-            let (byte, line, col) = pos_from_offset(input, start);
-            Error::WithPos {
-                msg: "invalid integer",
-                byte,
-                line,
-                col,
-            }
-        })?;
-        let value = text.parse::<i64>().map_err(|_| {
-            let (byte, line, col) = pos_from_offset(input, start);
-            Error::WithPos {
-                msg: "i64 overflow",
-                byte,
-                line,
-                col,
-            }
-        })?;
+        // A sign and ASCII digits always begin and end on UTF-8 boundaries.
+        let value = input[start..idx]
+            .parse::<i64>()
+            .map_err(|_| p.err_at(start, "i64 overflow"))?;
         p.i = idx;
         Ok(value)
     }
@@ -5332,7 +5330,7 @@ pub mod json {
             // Reuse skip logic to locate the end of the number
             // Minimal scan: [-]? digits [. digits]? ([eE] [+-]? digits)?
             let mut i = start;
-            let s = std::str::from_utf8(p.s).map_err(|_| Error::InvalidUtf8)?;
+            let s = p.input();
             let bytes = p.s;
             if i < bytes.len() && bytes[i] == b'-' {
                 i += 1;
@@ -5378,13 +5376,7 @@ pub mod json {
                 .parse()
                 .map_err(|e| Error::Message(format!("failed to parse float `{num_str}`: {e}")))?;
             if !v.is_finite() {
-                let (byte, line, col) = pos_from_offset(p.input(), start);
-                return Err(Error::WithPos {
-                    msg: "non-finite float",
-                    byte,
-                    line,
-                    col,
-                });
+                return Err(p.err_at(start, "non-finite float"));
             }
             p.i = i;
             Ok(v)
@@ -7048,6 +7040,15 @@ pub mod json {
         #[doc(hidden)]
         pub fn ensure_document_depth(&self) -> Result<(), Error> {
             ensure_json_value_depth(self.document_value_depth)
+        }
+        /// Read one derived JSON value, advancing the tape only after a successful parse.
+        #[doc(hidden)]
+        pub fn deserialize_value<T: JsonDeserialize>(&mut self) -> Result<T, FastPathError> {
+            self.ensure_document_depth()?;
+            let mut parser = Parser::new_at(self.input, self.raw);
+            let value = T::json_deserialize(&mut parser)?;
+            self.sync_to_raw(parser.position());
+            Ok(value)
         }
         pub fn input(&self) -> &'a str {
             self.input

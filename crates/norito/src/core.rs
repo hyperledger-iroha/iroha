@@ -545,6 +545,11 @@ fn len_prefixed_payload_len_with_flags(payload_len: usize, flags: u8) -> Option<
 fn len_prefixed_payload_len(payload_len: usize) -> Option<usize> {
     len_prefixed_payload_len_with_flags(payload_len, effective_layout_flags())
 }
+/// Add a length-prefixed field to a derived payload size, propagating unknown lengths and overflow.
+#[doc(hidden)]
+pub fn add_framed_field_len(total: usize, field_len: Option<usize>) -> Option<usize> {
+    total.checked_add(len_prefixed_payload_len(field_len?)?)
+}
 #[inline]
 fn tagged_len_prefixed_payload_len_with_flags(payload_len: usize, flags: u8) -> Option<usize> {
     1usize

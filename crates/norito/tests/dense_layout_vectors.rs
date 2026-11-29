@@ -239,3 +239,52 @@ fn dense_vectors_pin_each_rule() {
     assert_eq!(by_name("enum_far").dense[..2], [0xac, 0x02]);
     assert_eq!(by_name("map_string_u16").dense, [1, 2, 1, b'k', 2, 5, 0]);
 }
+
+#[test]
+fn unit_enum_lengths_match_explicit_layout_writes_and_respect_the_depth_limit() {
+    use norito::core::{DecodeFlagsGuard, EncodeValueDepthGuard, Encoder, MAX_VALUE_NESTING_DEPTH};
+
+    #[derive(norito::SerializePayload)]
+    enum Tag {
+        First,
+        Boundary = 127,
+        Next,
+        #[codec(index = 4294967295)]
+        Sparse,
+    }
+
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = DecodeFlagsGuard::enter(layout.code());
+        for (tag, wire_index, dense_bytes) in [
+            (Tag::First, 0_u32, &[0][..]),
+            (Tag::Boundary, 127, &[127]),
+            (Tag::Next, 128, &[128, 1]),
+            (Tag::Sparse, u32::MAX, &[255, 255, 255, 255, 15]),
+        ] {
+            let fixed_bytes = wire_index.to_le_bytes();
+            let expected = if layout == WireLayout::Dense {
+                dense_bytes
+            } else {
+                &fixed_bytes
+            };
+            let mut guards: Vec<_> = (1..MAX_VALUE_NESTING_DEPTH)
+                .map(|_| EncodeValueDepthGuard::enter().unwrap())
+                .collect();
+            assert_eq!(tag.encoded_len_hint(), Some(expected.len()));
+            assert_eq!(tag.encoded_len_exact(), Some(expected.len()));
+            let mut output = Vec::new();
+            tag.serialize(&mut Encoder::new(&mut output)).unwrap();
+            assert_eq!(output, expected);
+            guards.push(EncodeValueDepthGuard::enter().unwrap());
+            assert_eq!(tag.encoded_len_hint(), None);
+            assert_eq!(tag.encoded_len_exact(), None);
+            assert!(matches!(
+                tag.serialize(&mut Encoder::new(&mut output)),
+                Err(norito::Error::NestingDepthExceeded { .. })
+            ));
+            assert_eq!(output, expected);
+            // Each guard restores the previous depth, so release the test stack from the top.
+            while guards.pop().is_some() {}
+        }
+    }
+}

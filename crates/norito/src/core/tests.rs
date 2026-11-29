@@ -1397,6 +1397,22 @@ fn bounded_frame_rejects_second_pass_shrinkage() {
     assert_eq!(value.0.get(), 2);
 }
 #[test]
+fn derived_field_lengths_include_prefixes_and_propagate_unknown_or_overflow() {
+    for flag in [0, header_flags::COMPACT_LEN] {
+        let _layout = DecodeFlagsGuard::enter(flag);
+        for n in [0, 1, 127, 128, 16_384] {
+            assert_eq!(
+                add_framed_field_len(11, Some(n)),
+                Some(11 + len_prefix_len(n) + n)
+            );
+        }
+        assert_eq!(add_framed_field_len(11, None), None);
+        assert_eq!(add_framed_field_len(0, Some(usize::MAX)), None);
+        assert_eq!(add_framed_field_len(usize::MAX, Some(0)), None);
+    }
+}
+
+#[test]
 fn write_len_prefixed_uses_actual_length() {
     let value = BadExactLen(0xDEADBEEF);
     let mut out = Vec::new();

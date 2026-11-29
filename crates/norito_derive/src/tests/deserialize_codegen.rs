@@ -339,10 +339,37 @@ fn ordinary_enum_fields_use_counted_length_streaming() {
         &input.attrs,
         true,
     ));
+    assert_eq!(expansion.matches("add_framed_field_len(").count(), 4);
     assert!(expansion.matches("write_len_prefixed(").count() >= 2);
     assert!(!expansion.contains("write_len_prefixed_exact("));
     assert!(expansion.contains("EncodeValueDepthGuard::enter()"));
 }
+#[test]
+fn unit_enum_lengths_and_writes_use_the_declared_wire_indices() {
+    let input: DeriveInput = syn::parse_quote! {
+        enum Tags { A, #[codec(index = 255)] B, C = 32_768 }
+    };
+    let Data::Enum(data) = &input.data else {
+        unreachable!()
+    };
+    let expansion = compact(derive_enum_serialize(
+        &input.ident,
+        &input.generics,
+        data,
+        &input.attrs,
+        true,
+    ));
+    assert_eq!(
+        expansion.matches("EncodeValueDepthGuard::enter()").count(),
+        2
+    );
+    assert_eq!(expansion.matches("core::enum_tag_len(").count(), 1);
+    assert_eq!(expansion.matches("core::write_enum_tag(").count(), 1);
+    for wire_tag in ["Self::A=>0u32", "Self::B=>255u32", "Self::C=>32768u32"] {
+        assert_eq!(expansion.matches(wire_tag).count(), 2, "{expansion}");
+    }
+}
+
 #[test]
 fn enum_byte_array_lengths_use_the_raw_wire_width() {
     let input: DeriveInput = syn::parse_quote! {

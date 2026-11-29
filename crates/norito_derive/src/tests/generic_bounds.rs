@@ -69,7 +69,7 @@ fn generic_json_fallback_merges_generics_and_reuses_deserialize_obligation() {
     let generated = derive_fast_from_json_fallback(&input);
     let implementation: syn::ItemImpl =
         syn::parse2(generated).expect("one valid implementation generic parameter list");
-    assert_eq!(implementation.generics.params.len(), 3);
+    assert_eq!(implementation.generics.params.len(), 2);
     assert_eq!(
         implementation.self_ty.to_token_stream().to_string(),
         "Envelope < T , N >"
@@ -85,24 +85,21 @@ fn generic_json_fallback_merges_generics_and_reuses_deserialize_obligation() {
 }
 
 #[test]
-fn json_implementation_lifetimes_avoid_outer_and_nested_user_binders() {
-    let generics: Generics = parse_quote! {
-        <'__norito_json, '__norito_arena, T: for<'___norito_json> Fn(&'___norito_json str)>
-    };
-    assert_eq!(
-        json_implementation_lifetime(&generics, "__norito_json").to_string(),
-        "'____norito_json"
-    );
-    assert_eq!(
-        json_implementation_lifetime(&generics, "__norito_arena").to_string(),
-        "'___norito_arena"
-    );
+fn json_implementation_adds_no_lifetime_binders() {
     let input: DeriveInput = parse_quote! {
         struct Borrowed<'a, 'arena, '__norito_json, '__norito_arena, T> {
             value: T,
             marker: ::core::marker::PhantomData<(&'a (), &'arena (), &'__norito_json (), &'__norito_arena ())>,
         }
     };
-    syn::parse2::<syn::ItemImpl>(derive_fast_from_json_fallback(&input))
+    let implementation = syn::parse2::<syn::ItemImpl>(derive_fast_from_json_fallback(&input))
         .expect("user and generated lifetimes stay distinct");
+    assert_eq!(
+        implementation.generics.params.to_token_stream().to_string(),
+        input.generics.params.to_token_stream().to_string()
+    );
+    let syn::ImplItem::Fn(parse) = &implementation.items[0] else {
+        panic!("expected parse method");
+    };
+    assert!(parse.sig.generics.params.is_empty());
 }

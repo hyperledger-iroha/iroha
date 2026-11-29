@@ -3,7 +3,13 @@ use super::preflight;
 
 /// Append content up to each ASCII escape as one UTF-8 slice.
 pub(super) fn write_content(mut text: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Fixed-width spellings let the uncommon controls use a single six-byte append.
+    const CONTROL_HEX: &str = concat!(
+        r"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007",
+        r"\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f",
+        r"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017",
+        r"\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
+    );
     while !text.is_empty() {
         let end = plain_prefix(text.as_bytes());
         let (plain, rest) = text.split_at(end);
@@ -21,9 +27,8 @@ pub(super) fn write_content(mut text: &str, out: &mut String) {
                 8 => out.push_str("\\b"),
                 12 => out.push_str("\\f"),
                 control @ 0..=31 => {
-                    out.push_str("\\u00");
-                    out.push(char::from(HEX[usize::from(control >> 4)]));
-                    out.push(char::from(HEX[usize::from(control & 15)]));
+                    let start = usize::from(control) * 6;
+                    out.push_str(&CONTROL_HEX[start..start + 6]);
                 }
                 _ => break,
             }
