@@ -29,10 +29,9 @@ impl Kura {
         if durable_count < height {
             return Ok(None);
         }
-        Ok(block_store
-            .read_block_hashes(height.saturating_sub(1), 1)?
-            .first()
-            .copied())
+        block_store
+            .read_block_hash(height.saturating_sub(1))
+            .map(Some)
     }
     /// Append a debug dump while the caller holds prune and canonical-chain
     /// locks. Pending canonical bytes are captured before the lower-order

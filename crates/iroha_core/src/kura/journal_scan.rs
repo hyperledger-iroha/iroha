@@ -2,6 +2,19 @@
 
 use std::io::{self, Read};
 
+use super::{BlockHeader, Hash, HashOf};
+
+/// Decode the identical canonical record for both positional and sequential reads.
+pub(super) fn decode_hash(bytes: [u8; Hash::LENGTH]) -> io::Result<HashOf<BlockHeader>> {
+    if bytes[Hash::LENGTH - 1] & 1 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "block hash journal entry lacks the canonical marker bit",
+        ));
+    }
+    Ok(HashOf::from_untyped_unchecked(Hash::prehashed(bytes)))
+}
+
 /// Maximum bytes in a scan read, independent of the chain height.
 pub(super) const BATCH_BYTES: usize = 8 * 1024;
 

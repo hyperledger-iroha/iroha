@@ -24,6 +24,65 @@ fn fixture(evicted: bool) -> CertifiedTestChain {
     chain
 }
 
+#[test]
+fn each_native_frame_boundary_validates_the_durable_marker_once() {
+    fn directory_checks<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|checks| {
+            assert!(checks.replace(Some(0)).is_none());
+            let value = operation();
+            (value, checks.take().unwrap())
+        })
+    }
+
+    let chain = fixture(false);
+    let kura = chain.kura();
+    let committed = chain.committed(2);
+    let hash = committed.block_hash();
+    let pool = chain.state().ivm_execution_budget();
+    let ((), marker_checks) = directory_checks(|| {
+        assert_eq!(
+            kura.block_store
+                .lock()
+                .read_exact_durable_index_count()
+                .unwrap(),
+            2
+        );
+    });
+    let ((), checks) = directory_checks(|| {
+        kura.ensure_existing_block_wire_matches(committed.block(), 2, hash)
+            .unwrap();
+    });
+    assert_eq!(
+        checks,
+        2 * marker_checks,
+        "check both sides of wire verification"
+    );
+    let ((), fence_checks) = directory_checks(|| {
+        let mut store = kura.block_store.lock();
+        kura.native_frame_journal_binding(&mut store).unwrap();
+        assert_eq!(store.read_exact_durable_index_count().unwrap(), 2);
+    });
+    let (mut source, checks) =
+        directory_checks(|| kura.native_frame_read(2, hash).unwrap().unwrap());
+    assert_eq!(checks, fence_checks);
+    let wire_len = source.wire_len();
+    let (body, checks) =
+        directory_checks(|| source.read_original(wire_len, &pool).unwrap().unwrap());
+    assert_eq!(
+        checks,
+        2 * fence_checks,
+        "check both sides of the body read"
+    );
+    let (window, checks) =
+        directory_checks(|| source.read_window(wire_len, 0, 16, &pool).unwrap().unwrap());
+    assert_eq!(
+        checks,
+        2 * fence_checks,
+        "check both sides of the window read"
+    );
+    assert_eq!(window.as_ref(), &body.as_ref()[..16]);
+}
+
 // Exercise the two actual production handle forms through their one storage kernel.
 enum Original<'a> {
     Borrowed(NativeFrameRead<'a>),
