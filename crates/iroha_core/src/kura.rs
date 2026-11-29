@@ -2680,17 +2680,22 @@ impl Kura {
         })?;
         let canonical_root = std::fs::canonicalize(store_root)
             .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
-        let canonical_directory = std::fs::canonicalize(expected_directory)
-            .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
-        if canonical_directory != canonical_root.join(relative) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar directory contains a symlink or escapes the Kura root",
-                ),
-                expected_directory.to_path_buf(),
-            ));
-        }
+        let canonical_directory = if relative.as_os_str().is_empty() {
+            canonical_root
+        } else {
+            let canonical_directory = std::fs::canonicalize(expected_directory)
+                .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
+            if canonical_directory != canonical_root.join(relative) {
+                return Err(Error::IO(
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "sidecar directory contains a symlink or escapes the Kura root",
+                    ),
+                    expected_directory.to_path_buf(),
+                ));
+            }
+            canonical_directory
+        };
         let after = secure_file_metadata::from_path(expected_directory)
             .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
         if after.file_type().is_symlink()
@@ -2739,6 +2744,18 @@ impl Kura {
             ));
         }
         let directory = Self::canonical_sidecar_directory_for(store_root, expected_directory)?;
+        Self::regular_sidecar_metadata_in_directory(
+            path,
+            directory
+                .as_ref()
+                .map(|(path, metadata)| (path.as_path(), metadata)),
+        )
+    }
+    // The caller has already checked that the requested path is an immediate child.
+    fn regular_sidecar_metadata_in_directory(
+        path: &Path,
+        directory: Option<(&Path, &SecureMetadata)>,
+    ) -> Result<Option<StableSidecarMetadata>> {
         let metadata = match secure_file_metadata::from_path(path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -2767,7 +2784,7 @@ impl Kura {
         }
         let canonical_path =
             std::fs::canonicalize(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        if canonical_path.parent() != Some(canonical_directory.as_path()) {
+        if canonical_path.parent() != Some(canonical_directory) {
             return Err(Error::IO(
                 std::io::Error::new(
                     ErrorKind::InvalidData,
@@ -2779,15 +2796,8 @@ impl Kura {
         Ok(Some(StableSidecarMetadata {
             canonical_path,
             file: metadata,
-            directory: directory_metadata,
+            directory: directory_metadata.clone(),
         }))
-    }
-    fn regular_sidecar_metadata(
-        &self,
-        path: &Path,
-        expected_directory: &Path,
-    ) -> Result<Option<StableSidecarMetadata>> {
-        Self::regular_sidecar_metadata_for(&self.store_root, path, expected_directory)
     }
     fn open_bound_progress_file(
         namespace: &BoundProgressNamespace,
@@ -5704,25 +5714,57 @@ impl Kura {
         &self,
         blocks_dir: &Path,
     ) -> Result<StableCanonicalBlockStoreMetadata> {
+        Self::canonical_block_store_metadata_with_observer(&self.store_root, blocks_dir, || {})
+    }
+    fn canonical_block_store_metadata_with_observer(
+        store_root: &Path,
+        blocks_dir: &Path,
+        before_recheck: impl FnOnce(),
+    ) -> Result<StableCanonicalBlockStoreMetadata> {
+        let missing = |path| {
+            Error::IO(
+                std::io::Error::new(ErrorKind::NotFound, "canonical block-store file is missing"),
+                path,
+            )
+        };
+        let changed = || {
+            Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "canonical block-store directory changed",
+                ),
+                blocks_dir.to_path_buf(),
+            )
+        };
+        let (canonical, original) = Self::canonical_sidecar_directory_for(store_root, blocks_dir)?
+            .ok_or_else(|| missing(blocks_dir.join(DATA_FILE_NAME)))?;
         let required = |name: &str| {
             let path = blocks_dir.join(name);
-            self.regular_sidecar_metadata(&path, blocks_dir)?
-                .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "canonical block-store file is missing",
-                        ),
-                        path,
-                    )
-                })
+            // Retain each leaf's own directory timestamps for the summary fingerprint.
+            // Publishing another sibling can change them while this directory stays bound.
+            let current = secure_file_metadata::from_path(blocks_dir)
+                .map_err(|error| Error::IO(error, blocks_dir.to_path_buf()))?;
+            if !Self::sidecar_directory_binding_unchanged(&original, &current) {
+                return Err(changed());
+            }
+            Self::regular_sidecar_metadata_in_directory(&path, Some((&canonical, &current)))?
+                .ok_or_else(|| missing(path))
         };
-        Ok(StableCanonicalBlockStoreMetadata {
+        let journals = StableCanonicalBlockStoreMetadata {
             data: required(DATA_FILE_NAME)?,
             index: required(INDEX_FILE_NAME)?,
             hashes: required(HASHES_FILE_NAME)?,
             commit_marker: required(COUNT_FILE_NAME)?,
-        })
+        };
+        before_recheck();
+        if !Self::canonical_sidecar_directory_for(store_root, blocks_dir)?.is_some_and(
+            |(path, current)| {
+                path == canonical && Self::sidecar_directory_binding_unchanged(&original, &current)
+            },
+        ) {
+            return Err(changed());
+        }
+        Ok(journals)
     }
     #[cfg(test)]
     pub(crate) fn canonical_body_bytes_read_for_test(&self) -> u64 {
@@ -10072,11 +10114,8 @@ impl BlockStore {
             ));
         }
         if marker.count > 0 {
-            let actual_tip = self
-                .read_block_hashes(marker.count.saturating_sub(1), 1)?
-                .first()
-                .copied();
-            if actual_tip != marker.tip_hash {
+            let actual_tip = self.read_block_hash(marker.count - 1)?;
+            if Some(actual_tip) != marker.tip_hash {
                 return Err(Error::IO(
                     std::io::Error::new(
                         ErrorKind::InvalidData,
@@ -10087,6 +10126,19 @@ impl BlockStore {
             }
         }
         Ok(marker.count)
+    }
+    /// Read one zero-based journal slot. Callers that need a durable hash first
+    /// validate the commit marker under the same store guard. The positional
+    /// read is independent of the stream cursor used by range readers.
+    fn read_block_hash(&mut self, position: u64) -> Result<HashOf<BlockHeader>> {
+        let hashes = self.ensure_hashes_file()?;
+        let file_len = hashes.try_io(|file| file.metadata().map(|meta| meta.len()))?;
+        let (offset, _) = checked_block_hash_read_range(position, 1, file_len)?;
+        hashes.try_io(|file| {
+            let mut bytes = [0; Hash::LENGTH];
+            iroha_fs::read_exact_at(file, &mut bytes, offset)?;
+            journal_scan::decode_hash(bytes)
+        })
     }
     /// Read a series of block hashes from the block hashes file
     ///
@@ -10107,13 +10159,7 @@ impl BlockStore {
         hashes_file.try_io(|file| {
             file.seek(SeekFrom::Start(start_location))?;
             journal_scan::read_records(file, block_count, |buffer: &[u8; Hash::LENGTH]| {
-                if buffer[Hash::LENGTH - 1] & 1 == 0 {
-                    return Err(std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "block hash journal entry lacks the canonical marker bit",
-                    ));
-                }
-                hashes.push(HashOf::from_untyped_unchecked(Hash::prehashed(*buffer)));
+                hashes.push(journal_scan::decode_hash(*buffer)?);
                 Ok(())
             })
         })?;
