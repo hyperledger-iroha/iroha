@@ -87,12 +87,12 @@ impl FieldAttr {
     }
     pub(super) fn require_json_serialize_bound(&self, generics: &mut Generics, ty: &syn::Type) {
         if self.with.is_none() {
-            add_type_param_bound(generics, ty, quote!(norito::json::JsonSerialize));
+            add_type_param_bound(generics, ty, || quote!(norito::json::JsonSerialize));
         }
     }
     pub(super) fn require_json_deserialize_bound(&self, generics: &mut Generics, ty: &syn::Type) {
         if self.with.is_none() {
-            add_bound(generics, ty, quote!(norito::json::JsonDeserialize));
+            add_bound(generics, ty, || quote!(norito::json::JsonDeserialize));
         }
     }
     pub(super) fn deserializer_call(&self, ty: &syn::Type, parser: TokenStream2) -> TokenStream2 {

@@ -20,7 +20,6 @@ pub(crate) fn derive(
         Ok(indices) => indices,
         Err(error) => return error.to_compile_error(),
     };
-    let mut bounds = generics.clone();
     let mut destination_bounds = Vec::new();
     let mut arms = Vec::new();
     for (variant, disc) in data.variants.iter().zip(discriminants) {
@@ -44,12 +43,6 @@ pub(crate) fn derive(
             let read = if let Some(length) = u8_array_len(ty) {
                 quote!(norito::core::framed_byte_array_field::<{ #length }>(__bytes,&mut __offset)?)
             } else {
-                add_bound(
-                    &mut bounds,
-                    ty,
-                    quote!(for<'__d> norito::core::DeserializePayload<'__d>),
-                );
-                add_bound(&mut bounds, ty, quote!(norito::core::SerializePayload));
                 quote!(norito::core::framed_field::<#ty>(__bytes,&mut __offset)?)
             };
             destination_bounds
@@ -96,7 +89,12 @@ pub(crate) fn derive(
         });
     }
     let validated = decode_validation::value(attrs.validate.as_ref(), quote!(__value));
-    let slice = slice_decode::derive(ident, &bounds, attributes, slice_decode::DecodeBody::Prefix);
+    let slice = slice_decode::derive(
+        ident,
+        generics,
+        attributes,
+        slice_decode::DecodeBody::Prefix,
+    );
     quote! {
         impl<__Destination> norito::core::DecodeValueFields<__Destination> for #ident
         where

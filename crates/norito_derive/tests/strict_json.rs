@@ -407,6 +407,30 @@ fn unit_enum_validates_payload_after_resolving_the_tag() {
 }
 
 #[test]
+fn unit_tags_follow_declaration_order_with_explicit_discriminants() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[repr(u16)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        #[norito(rename = "shared")]
+        First = 65535,
+        Other = 0,
+        #[norito(rename = "shared")]
+        Shadowed = 1,
+        Last = 2,
+    }
+    for (tag, expected) in [
+        ("shared", Unit::First),
+        ("Other", Unit::Other),
+        ("Last", Unit::Last),
+    ] {
+        let input = format!(r#"{{"kind":"{tag}","payload":null}}"#);
+        assert_eq!(json::from_json::<Unit>(&input).unwrap(), expected);
+    }
+    assert_ne!(Unit::First, Unit::Shadowed);
+}
+
+#[test]
 fn unit_variant_constructor_allows_a_caller_named_str() {
     use std::ffi::CStr as str;
     #[derive(Debug, PartialEq, JsonDeserialize)]

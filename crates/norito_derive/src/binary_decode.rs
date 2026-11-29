@@ -17,17 +17,15 @@ fn sequential_deserialize_value(
 ) -> Option<TokenStream2> {
     let ty = &field.field.ty;
     if field.attrs.skip {
-        add_bound(generics, ty, quote!(Default));
+        add_bound(generics, ty, || quote!(Default));
         return None;
     }
     // Binary V1 fields are positional and mandatory. `default` remains a JSON
     // input policy and must never synthesize an omitted binary field.
     let decode = if field.attrs.flatten {
-        add_bound(
-            generics,
-            ty,
-            quote!(for<'__d> norito::core::DecodeFromSlice<'__d>),
-        );
+        add_bound(generics, ty, || {
+            quote!(for<'__d> norito::core::DecodeFromSlice<'__d>)
+        });
         quote! {
             (|| -> ::core::result::Result<#ty, norito::core::Error> {
                 // The codec bounds this record's bytes against the active
@@ -49,12 +47,10 @@ fn sequential_deserialize_value(
             norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)
         }
     } else {
-        add_bound(
-            generics,
-            ty,
-            quote!(for<'__d> norito::core::DeserializePayload<'__d>),
-        );
-        add_bound(generics, ty, quote!(norito::core::SerializePayload));
+        add_bound(generics, ty, || {
+            quote!(for<'__d> norito::core::DeserializePayload<'__d>)
+        });
+        add_bound(generics, ty, || quote!(norito::core::SerializePayload));
         quote! {
             norito::core::decode_context_field_canonical::<#ty>(__archived, &mut offset)
         }
@@ -69,12 +65,10 @@ fn enum_field_decode(generics: &mut Generics, ty: &syn::Type) -> TokenStream2 {
             norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)?
         };
     }
-    add_bound(
-        generics,
-        ty,
-        quote!(for<'__d> norito::core::DeserializePayload<'__d>),
-    );
-    add_bound(generics, ty, quote!(norito::core::SerializePayload));
+    add_bound(generics, ty, || {
+        quote!(for<'__d> norito::core::DeserializePayload<'__d>)
+    });
+    add_bound(generics, ty, || quote!(norito::core::SerializePayload));
     quote! {
         norito::core::decode_context_field_canonical::<#ty>(__archived, &mut offset)?
     }
@@ -264,7 +258,7 @@ pub(super) fn derive_enum_deserialize(
                         let ty = &f.ty;
                         let idx_var = format_ident!("field{}", i);
                         if attrs.skip {
-                            add_bound(&mut r#gen, ty, quote!(Default));
+                            add_bound(&mut r#gen, ty, || quote!(Default));
                             quote! {
                                 let #idx_var = Default::default();
                             }
@@ -298,7 +292,7 @@ pub(super) fn derive_enum_deserialize(
                         let name = f.ident.as_ref().unwrap();
                         let ty = &f.ty;
                         if attrs.skip {
-                            add_bound(&mut r#gen, ty, quote!(Default));
+                            add_bound(&mut r#gen, ty, || quote!(Default));
                             quote! {
                                 let #name = Default::default();
                             }

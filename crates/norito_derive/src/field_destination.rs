@@ -30,7 +30,6 @@ pub(super) fn derive(
             .to_compile_error();
         }
     }
-    let mut bounds = generics.clone();
     let wire_fields: Vec<_> = parsed
         .iter()
         .enumerate()
@@ -50,8 +49,6 @@ pub(super) fn derive(
         .enumerate()
         .map(|(index, field)| {
             if field.attrs.skip {
-                let ty = &field.field.ty;
-                add_bound(&mut bounds, ty, quote!(::core::default::Default));
                 quote!(::core::default::Default::default())
             } else {
                 let binding = format_ident!("__field_{index}");
@@ -75,8 +72,6 @@ pub(super) fn derive(
         if let Some(length)=u8_array_len(ty) {
             quote! { norito::core::framed_byte_array_field::<{#length}>(__bytes, &mut __offset)? }
         } else {
-            add_bound(&mut bounds,ty,quote!(for<'__d> norito::core::DeserializePayload<'__d>));
-            add_bound(&mut bounds,ty,quote!(norito::core::SerializePayload));
             quote! { norito::core::framed_field::<#ty>(__bytes, &mut __offset)? }
         }
     }).collect();
@@ -91,7 +86,7 @@ pub(super) fn derive(
     } else {
         slice_decode::DecodeBody::Prefix
     };
-    let slice = slice_decode::derive(ident, &bounds, attributes, slice_body);
+    let slice = slice_decode::derive(ident, generics, attributes, slice_body);
     if let Some(hook) = &attrs.validate {
         // A consuming hook may normalize Self. Returning () field results would
         // let a destination keep the unvalidated/unnormalized storage while the
