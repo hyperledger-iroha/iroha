@@ -29,7 +29,7 @@ The recovered originals are unchanged in the 2026-11-28 project handoff.
 | `test_release_gate.py` | `e5224f49767ef6a5ba5fac8411e40cb23e3431a6473f6420602079887e66251e` |
 | `evidence.example.json` | `d05316557634f5ee91a1d7fb668cd2f5dd06850e9cde7b2bdbbccea21c005c20` (this copy is byte-identical) |
 
-This copy adds two changes:
+This copy adds these changes:
 
 - **Release eligibility.** A consumer reads three JSON fields:
   - `fixed_point_consistent`: the recorded fixed-point gates agree.
@@ -38,10 +38,11 @@ This copy adds two changes:
   - `release_eligible`: every gate passes on non-synthetic evidence. This is
     still not an authorisation.
 
-  `release_blockers` lists the gates that stand in the way. Only an absent
-  `synthetic` flag or a literal `false` counts as real evidence. A synthetic
-  bundle cannot exit 0, even when every gate passes. The earlier JSON reported
-  `fixed_point_verified: true` for the synthetic example.
+  `release_blockers` lists the gates that stand in the way. Only a literal
+  `"synthetic": false` counts as real evidence; a bundle without the flag is
+  treated as synthetic. A synthetic bundle cannot exit 0, even when every
+  gate passes. The earlier JSON reported `fixed_point_verified: true` for the
+  synthetic example.
 - **The `candidate` gate.** It binds the evidence to one source revision and
   one final program bundle digest. Every check in `REQUIRED_SOURCES` must be
   recorded. It fails when:
@@ -49,6 +50,12 @@ This copy adds two changes:
   - a recorded source check failed;
   - the named revision or bundle digest differs from its source record;
   - a closing-run measurement names another bundle.
+- **Required inventories.** Omitting an obligation never improves a result:
+  - determinism runs must name the input tape tuple they started from, and
+    it must be the same for every run;
+  - the size gate needs the complete Payment, its envelope and both
+    maximum-depth CreditStatus objects;
+  - the budget needs a slice for each of the six error terms, once each.
 
 ## Run the tests
 
@@ -60,10 +67,9 @@ python3 -B release_gate.py evidence.example.json    # exits 2
 
 ## Build evidence from a compiler run
 
-The five-kind compiler was removed from `optimizations` by `ec2a8a5048`.
-That commit restored the experiment's 2026-11-17 tree. Name the historical
-revision that built the run. Give the exported tree the run used, so every
-tracked file can be compared:
+The five-kind compiler was removed from `optimizations` by `ec2a8a5048` and
+restored by `97e7351b1e`. Name the revision the compiler was built from and
+give the harness records of that run:
 
 ```sh
 python3 -I -B five_kind_evidence.py build \
@@ -71,7 +77,10 @@ python3 -I -B five_kind_evidence.py build \
   --build-tree <exported tree root> \
   --final <run>/final --independent-profile <run>/independent-profile.json \
   --compiler-log <run>/five.log --compiler-log <run>/rederive.log \
+  --run-record <compile stage record> --run-record <rederive stage record> \
+  --run-result <run result naming the outputs' digests> \
   --originals-receipt <sealed fixture>/receipt.json \
+  --input-record <record of the four input groups> \
   --reproduction <commit>=<another pass's build.log> \
   --inputs <sourced caps, budget and authority JSON> \
   --output <new evidence.json>
@@ -83,6 +92,11 @@ python3 -I -B release_gate.py <evidence.json>
 from its recorded arguments and compares every field, so it repeats each
 check instead of trusting recorded outcomes. Both exit 2 on unusable
 arguments.
+
+The stock runner, `fixtures/compile_five_kind.py`, deletes its work
+directory when it succeeds, including every round file and the independent
+profile. Only a harness that keeps them, and writes a stage record for each
+test invocation, can supply this evidence.
 
 ### What the adapter checks
 
@@ -97,43 +111,98 @@ arguments.
   program bytes.
 - **Stop rule.** The compiler returns at the first equality of consecutive
   tuples. The last round must equal the one before it, and no earlier
-  consecutive pair may be equal. The compile log must prove exactly the
-  rounds written.
+  consecutive pair may be equal. The compile invocation must prove exactly
+  the rounds written.
 - **Final bundle.** It must equal the last round byte for byte, and must not
   be the same file.
-- **Profiles.** The independently reloaded profile must equal the public
-  profile byte for byte. The rederive log's ten census digests must equal its
-  pins.
+- **Profiles.** The independently reloaded profile must be a separate file
+  equal to the public profile byte for byte. The rederive invocation's ten
+  census digests must equal its pins.
 - **Logs.** Log lines are quoted as attestations; they are not checked
-  artifacts. Each test counts as passed only when its own log reports the
-  pass and no failure. Logged genuine round bundles are compared with the
-  round files by BLAKE3 and size. `blake3_hex` is a pure-Python
-  implementation, tested against the official vectors.
-- **Reproductions.** A `--reproduction REV=LOG` is another pass whose outputs
-  are gone. Its revision must contain the compiler. Its log must show:
-  - both tests passing;
-  - the candidate bundle's BLAKE3 and size;
-  - the candidate pins;
-  - its own fresh final Payment.
+  artifacts. A fact belongs to one test invocation, from libtest's
+  `running 1 test` to its `test result:` line:
+  - each test, by its full libtest name, must have exactly one invocation
+    across the logs;
+  - the invocation must name only that test, report one pass and no
+    failure, and print each fact once;
+  - facts must follow the compiler's order: per round the receiver
+    decisions, the fresh Send, then the genuine bundle; rounds 1, 2, 3, ...;
+    nothing about a round after the closing Payment;
+  - an invocation that never reports its result did not pass;
+  - closing-run and size facts come only from the passing compile
+    invocation, and the census only from the rederive invocation.
 
-  The producing run's own log is refused: a reproduction may share no
-  Payment from round 2 onward, or from the closing chain. Round 1 starts from
-  the retained originals, so an equal round-1 Payment is recorded as
-  evidence that the pass used the same originals.
-- **Originals.** A sealed fixture receipt is re-hashed file by file inside
-  its directory. The test-scheme manifest signature is not checked here.
-- **Revision.** The candidate revision must be on the named branch.
-- **Build tree.** Every tracked file of the revision is compared for content,
-  file type and executable bit. Exports may omit the top-level `docs/`.
-  Anything else fails the candidate:
+  Logged genuine round bundles are compared with the round files by BLAKE3
+  and size. `blake3_hex` is a pure-Python implementation, tested against the
+  official vectors.
+- **Producing run.** The harness's stage records of the compile and rederive
+  invocations:
+  - each sits beside its invocation's log (`<stage>.json` and
+    `<stage>.log`), has a valid tree id and image digest, names its output
+    and shows a pass;
+  - both share one compiler image and source tree, which must be the
+    revision's own tree; otherwise the candidate fails, and the differing
+    paths are listed when the repository holds the tree;
+  - the run result (`--run-result`) must name the same tree and the digest
+    of every round file, the final bundle and the independent profile, so
+    the outputs and the reload belong to this run.
+
+  The tree id is the harness's statement, so a match is an attestation.
+  Without a run result the producing run is reported as not run.
+- **Build tree.** Every tracked file of the revision is compared with the
+  exported tree for content, file type and executable bit. Exports may omit
+  the top-level `docs/`. Anything else fails the candidate:
   - any other absent file;
   - any untracked addition, except the experiment's known `target/` and
     `output/` directories and `__pycache__/`.
 
-  Cargo configuration found above the tree is recorded, not compared.
-- **Inputs.** Every stated cap, owner input and quantified budget term in
-  `--inputs` must cite a file or a git blob. Each citation is checked;
-  without a recorded digest it only counts as attested.
+  Cargo configuration found above the tree is recorded, not compared. This
+  comparison shows what the directory holds; only the stage records tie a
+  tree to the run.
+- **Originals.** A sealed fixture receipt must list the three software
+  fixture groups (`software-device` with the issuer's three files, `wallet`
+  and `originals`). `originals` must hold what `export_compiler_originals.py`
+  writes and nothing else: four capsule/completion pairs and at least two
+  distinct IPM1 originals. Each listed file is re-hashed inside the
+  receipt's directory. The test-scheme manifest signature is not checked
+  here.
+- **Input record.** The harness's record of the runner's four input groups:
+  - the three fixture groups must be subtrees of the one receipt whose
+    digest the record names, with the same file counts;
+  - the ArchiveSent seed pair is re-hashed, and must be the output of a
+    passing `compile_completed_archive_programs_group_four` stage on the
+    producing run's tree;
+  - the record must name the candidate bundle, the producing tree and the
+    receipt's digest.
+- **Reproductions.** A `--reproduction REV=LOG` is another pass whose outputs
+  are gone. Its revision must be on the branch and contain the compiler.
+  The `result.json` beside its log must name that revision as its `source`,
+  exit 0 and, when it names a program, the candidate. The log must hold one
+  passing compile invocation and one passing rederive invocation, showing:
+  - exactly the same rounds, every retained round before the last by
+    BLAKE3 and size, and the candidate as its last changed round;
+  - the candidate pins;
+  - its own distinct fresh Payment for every round after the first and for
+    the closing chain.
+
+  A pass sharing any of those Payments with the producing run, or with
+  another credited pass, is not independent. Round 1 starts from the
+  retained originals, so an equal round-1 Payment is recorded as evidence
+  that the pass used the same originals.
+- **Revision.** The candidate revision must be on the named local branch; a
+  tag or commit expression is refused.
+- **Inputs.** Every stated cap, owner input, budget parameter, slice
+  allocation and quantified budget term in `--inputs` must cite a file or a
+  git blob at a full commit. Each citation is read:
+  - a recorded `sha256` must match;
+  - a `quote` must appear at the locator's lines;
+  - the citation counts as verified only when the quote also writes every
+    numeric value it supports (`12,000` for a 12000-byte cap, `2^{-32}` for
+    a target of -32);
+  - otherwise it only shows where the value was read, and counts as an
+    attestation.
+
+  Owner flags must be `true`, `false` or `null`.
 - **Not run.** A check with no input is recorded as `not_run`, and the gate
   reports it as missing.
 
@@ -142,17 +211,22 @@ arguments.
 - **The gate reads a document.**
   - A hand-written JSON bundle can claim any outcome. Before trusting a PASS,
     run `five_kind_evidence.py verify` on the bundle.
-  - `verify` compares the whole document with a rebuild. A bundle that carries
-    evidence the adapter cannot produce therefore never verifies.
+  - `verify` compares the whole document with a rebuild, JSON types
+    included, so a bundle carrying evidence the adapter cannot produce never
+    verifies.
+  - Each recorded branch head must exist and still be on its branch. The
+    revision's ancestry and the compiler's presence are recomputed at that
+    head, so later commits neither break honest evidence nor rescue a
+    forged head.
   - Neither tool authorises a release.
-- **The pins are tied to the bundle bytes only through a reproduction log.**
-  The pins are structural digests computed in Rust, so this tool cannot
-  recompute them. A reproduction log that prints both the bundle's BLAKE3 and
+- **Harness records are statements.** The stage records, the input record
+  and the logs are written by the harness. The adapter checks that they
+  agree with each other and with the files, not that the harness told the
+  truth.
+- **The pins are tied to the bundle bytes only through logs.** The pins are
+  structural digests computed in Rust, so this tool cannot recompute them. A
+  reproduction log printing both the candidate as its last changed round and
   the census provides the link.
-- **The originals are not tied to the run.** The receipt check proves only
-  that the listed files are intact. The runner records no digests of its
-  inputs; an equal round-1 Payment in a reproduction is the only link, and
-  it is an attestation.
 
 The adapter leaves out what the compiler does not persist and lists it under
 `adapter.not_persisted`. That covers:

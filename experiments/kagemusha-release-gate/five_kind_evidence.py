@@ -3,16 +3,24 @@
 
   build   check each source of a finished compiler run on its own and write
           an evidence bundle for release_gate.py
-  verify  re-read every source a bundle names and repeat those checks
+  verify  rebuild a bundle from its recorded arguments and compare every
+          recorded field
 
 The adapter records what the run persisted and nothing else.  The compiler
 writes the ten-tape bundle of every round, the final bundle, its public
-profile and the independently reloaded profile.  It does not persist
-per-round proof ledgers, determinism runs, substitution controls, per-proof
-verifier decisions, an analytic size bound or owner decisions, so those stay
-absent and the gate reports them as missing.  Log lines are attestations:
-the log's digest is recorded and its lines are quoted, but they are not
+profile and the independently reloaded profile.  The stock runner
+(fixtures/compile_five_kind.py) deletes the rounds and the independent
+profile when it succeeds, so only a harness that keeps them can supply this
+evidence.  The compiler does not persist per-round proof ledgers,
+determinism runs, substitution controls, per-proof verifier decisions, an
+analytic size bound or owner decisions, so those stay absent and the gate
+reports them as missing.  Log lines and harness records are attestations:
+their digests are recorded and their contents quoted, but they are not
 artifacts this tool can check.
+
+The producing run is tied to a source tree only by the harness's stage
+records.  Each names its stage, output, exit status, compiler image and
+source tree.  That tree must be the candidate revision's own tree.
 
 Tape identity is the SHA-256 of each exact exported verifier program decoded
 from the Norito ProgramBundleV2 (ordered Receive, Send, Bootstrap, Control,
@@ -21,8 +29,9 @@ program pins in the public profiles are structural digests computed by
 importing a tape; they are carried alongside and cross-checked against the
 independent reload's census, never substituted for the byte identity.
 
-Exit status: build 0 when the bundle is written; verify 0 when every recorded
-source still matches, 1 otherwise; 2 for unusable arguments or inputs.
+Exit status: build 0 when the bundle is written and no recorded check
+failed, 1 when one failed; verify 0 when the rebuild matches every recorded
+field and no check failed, 1 otherwise; 2 for unusable arguments or inputs.
 """
 from __future__ import annotations
 
@@ -57,6 +66,8 @@ MAX_BUNDLE = 10 * 1024 * 1024
 MAX_PROFILE = 16 * 1024
 MAX_LOG = 64 * 1024 * 1024
 MAX_INPUTS = 1024 * 1024
+MAX_RECORD = 64 * 1024
+MAX_CITED = 64 * 1024 * 1024
 MAX_ROUNDS = 12
 V1_LAYOUT_FLAGS = 0  # crates/norito/src/core.rs at e37eef6e41
 BUNDLE_ORDER = ("Receive", "Send", "Bootstrap", "LoadControl", "ArchiveSent")
@@ -66,8 +77,31 @@ COMPILER_SOURCE = EXPERIMENT + "/src/archive_fixed_point_compiler.rs"
 RUNNER_SOURCE = EXPERIMENT + "/fixtures/compile_five_kind.py"
 REQUIRED_TESTS = ("fn compile_five_kind_wallet_program_bundle_group_four()",
                   "fn rederive_four_variable_fixed_point_public_profile()")
+# Full libtest names: the runner's COMPILER prefix and the test path.
+COMPILER_PATH = ("native::engine::adversarial_tests::archive_remove_successor_"
+                 "tests::pending_state::authenticated::recursion::compiler::")
 COMPILE_TEST = "fixed_point::compile_five_kind_wallet_program_bundle_group_four"
 REDERIVE_TEST = "fixed_point::rederive_four_variable_fixed_point_public_profile"
+# The compiler's four input groups (fixtures/compile_five_kind.py at
+# e37eef6e41).  The first three are the sealed software fixture; the last is
+# the completed ArchiveSent seed pair.
+INPUTS = tuple("KAGEMUSHA_SPARTAN_" + key for key in (
+    "DEVICE_ARTIFACTS", "DEVICE_ROOT", "ARCHIVE_RAW_ORIGINALS",
+    "ARCHIVE_PREVIOUS"))
+RECEIPT_GROUPS = {INPUTS[0]: "software-device", INPUTS[1]: "wallet",
+                  INPUTS[2]: "originals"}
+# Files the runner requires from the software fixture issuer.
+DEVICE_FILES = ("program-bundle.norito", "parameter-manifest.norito",
+                "parameter-signature.bin")
+SEED_FILES = ("archive-primary.program", "archive-secondary.program")
+SEED_STAGE = "compile_completed_archive_programs_group_four"
+# export_compiler_originals.py: four capsule/completion pairs named by their
+# 64-hex operation digest, and at least two distinct IPM1 peer originals.
+ORIGINAL_PAIRS = 4
+ORIGINAL_NAME = re.compile(r"^(?:[0-9a-f]{64}\.(?:cap|cr)|w-[0-9a-f]{64}\.ipm1)$")
+# One harness stage record per compiler test invocation.
+STAGE_KEYS = ("stage", "sourceTree", "imageSha256", "output", "exitCode",
+              "passed")
 # Generated output a build or a run adds to an exported tree: these exact
 # directories (as scripts/native_sdk_source_custody.py prunes them), plus
 # interpreter caches and Finder metadata anywhere.
@@ -326,13 +360,27 @@ def git_ok(repo, *args):
                           capture_output=True, check=False).returncode == 0
 
 
+def branch_ref(repo, branch):
+    """The full ref of a local branch; a tag or commit expression is refused."""
+    if not branch:
+        raise InputError("--branch names the local branch the revision must "
+                         "be on")
+    ref = f"refs/heads/{branch}"
+    if not git_ok(repo, "show-ref", "--verify", "--quiet", ref):
+        raise InputError(f"{branch} is not a local branch of {repo}")
+    return ref
+
+
 def check_revision(repo, revision, branch):
-    """The commit must exist and contain the compiler tests and runner."""
+    """The commit must exist, contain the compiler tests and runner, and be
+    on the named branch."""
     commit = git(repo, "rev-parse", "--verify", f"{revision}^{{commit}}")
     record = {
         "role": "source revision", "kind": "git", "object": commit,
         "path": str(Path(repo).resolve()),
-        "check": "commit contains the five-kind compiler tests and runner",
+        "check": "commit contains the five-kind compiler tests and runner "
+                 "and is on the named branch",
+        "tree": git(repo, "rev-parse", f"{commit}^{{tree}}"),
         "experiment_tree": None, "outcome": "verified", "detail": [],
     }
     if git_ok(repo, "cat-file", "-e", f"{commit}:{EXPERIMENT}"):
@@ -349,15 +397,18 @@ def check_revision(repo, revision, branch):
             if needle not in text:
                 record["outcome"] = "missing"
                 record["detail"].append(f"{needle} is absent from {path}")
-    if branch:
-        head = git(repo, "rev-parse", "--verify", f"{branch}^{{commit}}")
-        record["branch"] = {
-            "name": branch, "head": head,
-            "contains_revision": git_ok(repo, "merge-base", "--is-ancestor",
-                                        commit, head),
-            "head_has_compiler": git_ok(repo, "cat-file", "-e",
-                                        f"{head}:{COMPILER_SOURCE}"),
-        }
+    ref = branch_ref(repo, branch)
+    head = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    contains = git_ok(repo, "merge-base", "--is-ancestor", commit, head)
+    record["branch"] = {
+        "name": branch, "head": head, "contains_revision": contains,
+        "head_has_compiler": git_ok(repo, "cat-file", "-e",
+                                    f"{head}:{COMPILER_SOURCE}"),
+    }
+    if not contains:
+        if record["outcome"] == "verified":
+            record["outcome"] = "differs"
+        record["detail"].append(f"{commit} is not on {branch}")
     return record
 
 
@@ -476,73 +527,261 @@ LOG_PATTERNS = {
 }
 
 
-def passed(logs, name):
-    """A test passed when a log names it and reports its pass, not a failure."""
-    def named(log, key):
-        return any(t.endswith(name) for t in log["facts"][key])
-    return (any(named(log, "passed_tests") for log in logs)
-            and not any(named(log, "failed_tests") for log in logs))
+RUNNING = re.compile(r"^running (\d+) tests?$")
+RESULT = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed;")
 
 
 def bools(text):
     return [x.strip() == "true" for x in text.split(",")]
 
 
+def _invocation(declared):
+    inv = {"tests": [], "result": None, "failure_lines": 0, "rounds": {},
+           "census": {}, "final_payment": None, "retail": None,
+           "conflicts": [], "events": []}
+    if declared != 1:
+        inv["conflicts"].append(f"the invocation declares {declared} tests")
+    return inv
+
+
+# Within a round the compiler prints the receiver decisions (from round 2),
+# then the fresh Send, then the genuine bundle (before the equal round).
+PHASES = {"receiver": 0, "send": 1, "bundle": 2}
+
+
+def _order(inv):
+    """Check the compiler's emission order; record each violation."""
+    current, phase, closed, retail_seen = 0, -1, False, False
+    for kind, n in inv["events"]:
+        if kind in PHASES:
+            if closed:
+                inv["conflicts"].append(f"round {n} {kind} line after the "
+                                        "closing Payment")
+            n = int(n)
+            if n != current:
+                if n != current + 1:
+                    inv["conflicts"].append(f"round {n} {kind} line after "
+                                            f"round {current}")
+                current, phase = n, -1
+            if PHASES[kind] <= phase:
+                inv["conflicts"].append(f"round {n} {kind} line out of order")
+            phase = PHASES[kind]
+        elif kind == "final":
+            closed = True
+            if retail_seen:
+                inv["conflicts"].append("retail sizes printed before the "
+                                        "closing Payment")
+        elif kind == "retail":
+            retail_seen = True
+
+
+def _once(inv, holder, key, value, label):
+    """Record one fact; a fact printed twice makes the invocation unusable."""
+    if key in holder and holder[key] is not None:
+        inv["conflicts"].append(f"{label} is printed more than once")
+        return
+    holder[key] = value
+
+
+def _round(inv, n):
+    """Rounds must first appear in order 1, 2, 3, ..."""
+    if n not in inv["rounds"]:
+        if int(n) != len(inv["rounds"]) + 1:
+            inv["conflicts"].append(f"round {n} appears out of order")
+        inv["rounds"][n] = {}
+    return inv["rounds"][n]
+
+
 def parse_log(path):
-    """Quote what a compiler or rederive log says; nothing here is checked."""
+    """Quote what a compiler or rederive log says; nothing here is checked.
+
+    Facts belong to one test invocation: the lines from libtest's
+    "running N test(s)" to its "test result:" line.  Facts outside an
+    invocation are counted and ignored, a fact printed twice or a round out
+    of order marks the invocation as conflicting, and an invocation that
+    never reports its result did not pass.
+    """
     data = read_bounded(path, MAX_LOG)
-    facts = {"tests": [], "passed": 0, "passed_tests": [], "failed_tests": [],
-             "rounds": {}, "census": {}, "final_payment": None, "retail": None}
-    current = None
+    invocations, outside, current = [], 0, None
+    fact_keys = ("round_send", "round_receiver", "round_bundle",
+                 "final_payment", "retail", "census")
     for line in data.decode(errors="replace").splitlines():
+        if m := RUNNING.search(line):
+            if current is not None:
+                current["conflicts"].append(
+                    "another invocation began before this one reported "
+                    "its result")
+                invocations.append(current)
+            current = _invocation(int(m.group(1)))
+            continue
+        if current is None:
+            if any(LOG_PATTERNS[k].search(line) for k in fact_keys):
+                outside += 1
+            continue
+        inv = current
         if m := LOG_PATTERNS["test"].search(line):
-            current = m.group(1)
-            facts["tests"].append(current)
-        if LOG_PATTERNS["failed"].search(line) and current:
-            facts["failed_tests"].append(current)
-        if LOG_PATTERNS["passed"].search(line):
-            facts["passed"] += 1
-            if current and current not in facts["failed_tests"]:
-                facts["passed_tests"].append(current)
+            if m.group(1) not in inv["tests"]:
+                inv["tests"].append(m.group(1))
+        if LOG_PATTERNS["failed"].search(line):
+            inv["failure_lines"] += 1
+        if m := RESULT.search(line):
+            inv["result"] = {"ok": m.group(1) == "ok",
+                             "passed": int(m.group(2)),
+                             "failed": int(m.group(3))}
+            _order(inv)
+            invocations.append(inv)
             current = None
+            continue
         if m := LOG_PATTERNS["round_send"].search(line):
-            r = facts["rounds"].setdefault(m.group(1), {})
-            r["send_decisions"] = bools(m.group(2))
+            r = _round(inv, m.group(1))
+            _once(inv, r, "send_decisions", bools(m.group(2)),
+                  f"round {m.group(1)} Send decisions")
             r["payment"] = dict(zip(("peer", "envelope", "companion", "pair"),
                                     map(int, m.groups()[2:6])))
             r["payment_blake3"] = m.group(7)
+            inv["events"].append(("send", m.group(1)))
         if m := LOG_PATTERNS["round_receiver"].search(line):
-            facts["rounds"].setdefault(m.group(1), {})[
-                "receiver_decisions"] = bools(m.group(2))
+            inv["events"].append(("receiver", m.group(1)))
+            _once(inv, _round(inv, m.group(1)), "receiver_decisions",
+                  bools(m.group(2)),
+                  f"round {m.group(1)} receiver decisions")
         if m := LOG_PATTERNS["round_bundle"].search(line):
-            r = facts["rounds"].setdefault(m.group(1), {})
-            r["bundle_bytes"], r["bundle_blake3"] = int(m.group(2)), m.group(3)
+            r = _round(inv, m.group(1))
+            _once(inv, r, "bundle_blake3", m.group(3),
+                  f"round {m.group(1)} genuine bundle")
+            r["bundle_bytes"] = int(m.group(2))
+            inv["events"].append(("bundle", m.group(1)))
         if m := LOG_PATTERNS["final_payment"].search(line):
-            facts["final_payment"] = {
+            inv["events"].append(("final", None))
+            _once(inv, inv, "final_payment", {
                 "payment_bytes": int(m.group(1)), "payment_blake3": m.group(2),
                 "status_blake3": m.group(3),
                 "receive_pair_bytes": int(m.group(4)),
-                "receive_pair_blake3": m.group(5)}
+                "receive_pair_blake3": m.group(5)}, "final A Payment")
         if m := LOG_PATTERNS["retail"].search(line):
-            facts["retail"] = dict(zip(
+            inv["events"].append(("retail", None))
+            _once(inv, inv, "retail", dict(zip(
                 ("payment_pair", "payment_envelope", "payment_peer",
                  "receive_status_peer", "later_send_status_peer"),
-                map(int, m.groups())))
+                map(int, m.groups()))), "retail ProgramTransportSizes")
         if m := LOG_PATTERNS["census"].search(line):
-            facts["census"][f"{BUNDLE_ORDER[int(m.group(2))]}/{m.group(1)}"] = \
-                m.group(3)
-    return data, facts
+            key = f"{BUNDLE_ORDER[int(m.group(2))]}/{m.group(1)}"
+            _once(inv, inv["census"], key, m.group(3), f"census of {key}")
+    if current is not None:
+        current["conflicts"].append("the invocation never reports its result")
+        _order(current)
+        invocations.append(current)
+    for inv in invocations:
+        del inv["events"]
+    return data, {"invocations": invocations, "facts_outside_invocations":
+                  outside}
+
+
+def succeeded(inv):
+    """One named test, a passing result line, no failure line, no conflict."""
+    r = inv.get("result") or {}
+    return (len(inv["tests"]) == 1 and r.get("ok") is True
+            and r.get("passed") == 1 and r.get("failed") == 0
+            and not inv["failure_lines"] and not inv["conflicts"])
+
+
+def find(logs, name):
+    """The one invocation of test `name` across `logs`.
+
+    Returns (log, invocation, problem).  Facts are never merged across
+    invocations, so a test named by two invocations is ambiguous.
+    """
+    hits = [(log, inv) for log in logs for inv in log["facts"]["invocations"]
+            if COMPILER_PATH + name in inv["tests"]]
+    if not hits:
+        return None, None, "missing"
+    if len(hits) > 1:
+        return None, None, "ambiguous"
+    return hits[0][0], hits[0][1], None
 
 
 # ---------------------------------------------------------------- inputs
 
+OWNER_FLAGS = ("issuer_selected", "funding_reserve_selected",
+               "budget_and_target_accepted")
+LOCATOR = re.compile(r"^\s*(\d+)(?:\s*-\s*(\d+))?")
+
+
+def located_text(content, locator):
+    """The cited lines when the locator starts with N or N-M, else the whole
+    text, with whitespace collapsed so a quote may span line breaks."""
+    text = content.decode(errors="replace")
+    m = LOCATOR.match(str(locator or ""))
+    if m:
+        lines = text.splitlines()
+        first = int(m.group(1))
+        last = int(m.group(2) or first)
+        text = "\n".join(lines[first - 1:last])
+    return " ".join(text.split())
+
+
+NUMBER = re.compile(r"-?\d[\d,_]*(?:\.\d+)?")
+
+
+def quoted_numbers(quote):
+    """Numbers written in a quote: 12,000, 10_084, 2^{-32} and -38.66 read
+    as 12000, 10084, 2, -32 and -38.66."""
+    out = []
+    for token in NUMBER.findall(quote.replace("\u2212", "-")):
+        token = token.rstrip(",_").replace(",", "").replace("_", "")
+        try:
+            out.append(float(token))
+        except ValueError:
+            continue
+    return out
+
+
+def judge_citation(rec, content, src, values=()):
+    """A cited value is verified only by a quote that states it.
+
+    A recorded `sha256` must equal the cited content.  A `quote` must appear
+    in the located lines.  The citation then counts as verified only when
+    every numeric value it supports is written in the quote; otherwise it
+    shows where the operator read the value, and is an attestation.
+    """
+    want, quote = src.get("sha256"), src.get("quote")
+    numbers = [v for v in values
+               if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    rec["content_sha256"] = sha256(content)
+    rec["values"] = numbers
+    if want is not None and want != rec["content_sha256"]:
+        rec.update(outcome="differs",
+                   detail="content differs from its recorded digest")
+    elif quote is not None:
+        found = (isinstance(quote, str) and quote.strip()
+                 and " ".join(quote.split()) in located_text(
+                     content, src.get("locator")))
+        rec["quote"] = quote
+        stated = found and numbers and all(
+            float(v) in quoted_numbers(quote) for v in numbers)
+        if not found:
+            rec.update(outcome="differs",
+                       detail="the quoted text is not at the locator")
+        elif stated:
+            rec["outcome"] = "verified"
+        else:
+            rec.update(outcome="attested", detail=(
+                "quoted text found, but it does not state "
+                + ", ".join(f"{v:g}" for v in numbers) if numbers else
+                "quoted text found; no numeric value to compare"))
+    else:
+        rec.update(outcome="attested",
+                   detail="located; no quote, so the stated value is the "
+                          "operator's reading")
+
+
 def load_inputs(path, repo):
     """Sourced caps, budget and authority entries supplied by the operator.
 
-    Every value carries a `source`: a file {path, sha256?, locator} or a git
-    blob {git: "<commit>:<path>", locator}.  The adapter checks that each
-    cited file or blob exists and, when a digest is given, that it still
-    matches; it never fills a value the inputs do not state.
+    Every value carries a `source`: a file {path, sha256?, quote?, locator}
+    or a git blob {git: "<commit>:<path>", sha256?, quote?, locator}.  Each
+    cited file or blob is read; a digest must match, and a quote must appear
+    at the locator.  The adapter never fills a value the inputs do not state.
     """
     if path is None:
         return {}, []
@@ -550,24 +789,22 @@ def load_inputs(path, repo):
     doc = json.loads(raw)
     if not isinstance(doc, dict):
         raise InputError(f"{path} is not an inputs object")
+    auth = doc.get("authority") or {}
+    if not isinstance(auth, dict):
+        raise InputError("authority must be an object")
+    for key in OWNER_FLAGS:
+        if auth.get(key) is not None and not isinstance(auth[key], bool):
+            raise InputError(f"authority.{key} must be true, false or null")
+    named = auth.get("manifest_tuple_digest")
+    if named is not None and not rg._is_hex(named, 64):
+        raise InputError("authority.manifest_tuple_digest must be a 64-hex "
+                         "digest or null")
     records = [{"role": "operator inputs", "path": str(Path(path).resolve()),
                 "sha256": sha256(raw), "check": "inputs file read",
                 "outcome": "verified"}]
     seen = set()
-
-    def cited(node):
-        if isinstance(node, dict):
-            src = node.get("source")
-            if isinstance(src, dict) and (src.get("path") or src.get("git")):
-                yield src
-            for v in node.values():
-                yield from cited(v)
-        elif isinstance(node, list):
-            for v in node:
-                yield from cited(v)
-
-    for src in cited(doc):
-        key = (src.get("path"), src.get("git"), src.get("sha256"))
+    for src, values in citations(doc):
+        key = json.dumps([src, values], sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
@@ -575,35 +812,92 @@ def load_inputs(path, repo):
             spec = src["git"]
             rec = {"role": "cited source", "kind": "git",
                    "path": str(Path(repo).resolve()), "spec": spec,
-                   "locator": src.get("locator"),
-                   "check": "cited blob exists at the named commit"}
-            commit, _, _ = spec.partition(":")
-            if not rg._is_hex(commit, 40):
-                rec.update(object=None, outcome="differs",
-                           detail="a citation must name a full commit, not a "
-                                  "moving ref")
-            elif ":" in spec and git_ok(repo, "cat-file", "-e", spec):
-                rec["object"] = git(repo, "rev-parse", spec)
-                rec["outcome"] = "verified"
+                   "locator": src.get("locator"), "object": None,
+                   "check": "cited file at a fixed commit; digest and quote "
+                            "checked when given"}
+            commit, sep, rel = str(spec).partition(":")
+            if not rg._is_hex(commit, 40) or not sep or not rel:
+                rec.update(outcome="differs",
+                           detail="a citation must name <full commit>:<path>, "
+                                  "not a moving ref")
+            elif (not git_ok(repo, "cat-file", "-e", commit)
+                  or git(repo, "cat-file", "-t", commit) != "commit"):
+                rec.update(outcome="missing", detail="no such commit")
+            elif not git_ok(repo, "cat-file", "-e", spec):
+                rec.update(outcome="missing", detail="no such path")
+            elif git(repo, "cat-file", "-t", spec) != "blob":
+                rec.update(outcome="malformed",
+                           detail="the citation names a directory, not a file")
             else:
-                rec.update(object=None, outcome="missing")
+                rec["object"] = git(repo, "rev-parse", spec)
+                judge_citation(rec, git(repo, "show", spec, binary=True), src,
+                               values)
             records.append(rec)
             continue
         p = Path(src["path"]).expanduser()
-        want = src.get("sha256")
         rec = {"role": "cited source", "path": str(p),
                "locator": src.get("locator"),
-               "check": ("cited file exists and matches its recorded digest"
-                         if want else "cited file exists; no digest recorded")}
+               "check": "cited file read; digest and quote checked when given"}
         if not p.is_file():
             rec.update(outcome="missing", sha256=None)
         else:
-            rec["sha256"] = sha256_file(p)
-            rec["outcome"] = ("attested" if want is None else
-                              "verified" if want == rec["sha256"] else "differs")
+            content = read_bounded(p, MAX_CITED)
+            rec["sha256"] = sha256(content)
+            judge_citation(rec, content, src, values)
         records.append(rec)
     records.extend(uncited(doc, raw))
     return doc, records
+
+
+def _sources(node):
+    """The source of a node and of each entry in its `also` list."""
+    if not isinstance(node, dict):
+        return
+    src = node.get("source")
+    if isinstance(src, dict) and (src.get("path") or src.get("git")):
+        yield src
+    for extra in node.get("also") or []:
+        yield from _sources(extra)
+
+
+def citations(doc):
+    """Every cited source with the values it is cited for."""
+    given = set()
+
+    def emit(node, values):
+        for src in _sources(node):
+            given.add(id(src))
+            yield src, list(values)
+
+    for typ, entry in ((doc.get("sizes") or {}).get("caps") or {}).items():
+        if isinstance(entry, dict):
+            yield from emit(entry, [entry.get("bytes")])
+    budget = doc.get("budget") or {}
+    yield from emit(budget.get("target_source"),
+                    [budget.get("target_log2"), budget.get("queries_log2")])
+    params = budget.get("params") or {}
+    for key, node in (budget.get("params_sources") or {}).items():
+        yield from emit(node, [params.get(key)])
+    slices = budget.get("slices") or []
+    yield from emit(budget.get("slices_source"),
+                    [sl.get("slice_log2") for sl in slices])
+    for sl in slices:
+        yield from emit(sl, [sl.get("value_log2")])
+        yield from emit(sl.get("allocation_source"), [sl.get("slice_log2")])
+
+    def rest(node):
+        if isinstance(node, dict):
+            src = node.get("source")
+            if (isinstance(src, dict) and (src.get("path") or src.get("git"))
+                    and id(src) not in given):
+                given.add(id(src))
+                yield src, []
+            for v in node.values():
+                yield from rest(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from rest(v)
+    yield from rest(doc)
 
 
 def _has_source(node):
@@ -612,14 +906,14 @@ def _has_source(node):
 
 
 def uncited(doc, raw):
-    """Every stated cap, owner input and quantified budget term needs a source."""
+    """Every stated cap, owner input, budget parameter, slice allocation and
+    quantified budget term needs a source."""
     gaps = []
     for typ, entry in ((doc.get("sizes") or {}).get("caps") or {}).items():
         if not _has_source(entry):
             gaps.append(f"cap {typ}")
     auth = doc.get("authority") or {}
-    for key in ("issuer_selected", "funding_reserve_selected",
-                "budget_and_target_accepted", "manifest_tuple_digest"):
+    for key in OWNER_FLAGS + ("manifest_tuple_digest",):
         stated = auth.get(key) not in (None, False)
         if stated and not _has_source((auth.get("evidence") or {}).get(key)):
             gaps.append(f"owner input {key}")
@@ -631,7 +925,11 @@ def uncited(doc, raw):
     if (budget.get("target_log2") is not None
             and not _has_source(budget.get("target_source"))):
         gaps.append("budget target and query budget")
-    for sl in budget.get("slices") or []:
+    slices = budget.get("slices") or []
+    if slices and not _has_source(budget.get("slices_source")) and not all(
+            _has_source(sl.get("allocation_source")) for sl in slices):
+        gaps.append("budget slice allocation")
+    for sl in slices:
         if sl.get("value_log2") is not None and not _has_source(sl):
             gaps.append(f"budget term {sl.get('name')}")
     return [{"role": f"uncited input: {g}", "sha256": sha256(raw),
@@ -771,11 +1069,15 @@ def build(args):
         sources.append(bad)
     else:
         ind_raw = read_bounded(independent, MAX_PROFILE)
+        alias = profile_path.is_file() and os.path.samefile(independent,
+                                                            profile_path)
         sources.append(source(
             "independently reloaded profile", independent, ind_raw,
-            "byte-identical to the public profile",
+            "a separate file, byte-identical to the public profile",
             "verified" if pins is not None and ind_raw == profile_raw
-            else "differs"))
+            and not alias else "differs",
+            **({"detail": "the independent profile is the public profile's "
+                          "own file"} if alias else {})))
 
     logs = []
     for log in args.compiler_log or []:
@@ -787,16 +1089,58 @@ def build(args):
                               "attested"))
     sources.extend(log_checks(logs, round_bytes, pins, ind_raw, independent))
 
-    receipts = args.originals_receipt or []
-    for receipt in receipts:
-        sources.append(originals_receipt(receipt))
+    clog, _, _ = find(logs, COMPILE_TEST)
+    rlog, _, _ = find(logs, REDERIVE_TEST)
+    try:
+        profile_doc = json.loads(profile_raw) if profile_raw else None
+    except ValueError:
+        profile_doc = None
+    run = run_records(
+        repo, sources[0], args.run_record or [], final, independent,
+        {COMPILE_TEST: clog and clog["path"],
+         REDERIVE_TEST: rlog and rlog["path"]}, args.run_result,
+        {"round_paths": paths, "round_bytes": round_bytes,
+         "bundle_path": bundle_path, "bundle_sha": bundle_sha,
+         "bundle_bytes": len(data), "independent_sha": sha256(ind_raw)
+         if ind_raw else None, "profile": profile_doc})
+    sources.append(run)
+    run_tree = run.get("source_tree")
+
+    receipts = []
+    for receipt in args.originals_receipt or []:
+        rec, info = originals_receipt(receipt)
+        sources.append(rec)
+        receipts.append(info)
     if not receipts:
         sources.append(not_run("authenticated originals receipt",
                                "no sealed receipt of the compiler's inputs "
                                "was supplied"))
-    for spec in args.reproduction or []:
-        sources.append(reproduction(repo, spec, args.branch, data, pins,
-                                    round_bytes, logs))
+    if args.input_record:
+        sources.append(input_record(args.input_record, receipts, run_tree,
+                                    bundle_sha))
+    else:
+        sources.append(not_run("compiler input record",
+                               "no record of the four input groups the run "
+                               "used was supplied"))
+
+    _, producing, _ = find(logs, COMPILE_TEST)
+    passes = [reproduction(repo, spec, args.branch, data, pins, round_bytes,
+                           producing, logs)
+              for spec in args.reproduction or []]
+    for i, rec in enumerate(passes):
+        for other in passes[:i]:
+            if (rec["sha256"] == other["sha256"]
+                    or set(rec["fresh_payments"])
+                    & set(other["fresh_payments"])):
+                rec["detail"].append(
+                    "shares its log or proofs with the reproduction from "
+                    f"{other['path']}")
+                rec["outcome"] = "differs"
+    sources.extend(passes)
+    if not passes:
+        sources.append(not_run("independent reproduction",
+                               "no separate pass printed this bundle and its "
+                               "pins"))
 
     inputs, cited = load_inputs(args.inputs, repo)
     sources.extend(cited)
@@ -834,10 +1178,9 @@ def build(args):
             "logs": logs,
         },
     }
-    closing_log = log_for(logs, COMPILE_TEST)
-    if closing_log and not closing_log["facts"]["final_payment"]:
-        closing_log = None
-    if rounds and final_hashes and closing_log and passed(logs, COMPILE_TEST):
+    closing_log, closing, _ = find(logs, COMPILE_TEST)
+    if (rounds and final_hashes and closing and succeeded(closing)
+            and closing["final_payment"]):
         # final_history writes the bundle only after re-proving under the
         # fixed tapes and asserting the re-export equals the last round, so
         # the passing test and this bundle are the closing run's evidence.
@@ -847,8 +1190,9 @@ def build(args):
             "candidate_bundle_sha256": bundle_sha,
             "attested_from": closing_log["path"],
         }
-    sizes = sizes_section(inputs.get("sizes") or {},
-                          [closing_log] if closing_log else [], bundle_sha)
+    else:
+        closing = None
+    sizes = sizes_section(inputs.get("sizes") or {}, closing, bundle_sha)
     if sizes:
         evidence["sizes"] = sizes
     for key in ("budget", "authority"):
@@ -860,37 +1204,55 @@ def build(args):
 
 
 def log_checks(logs, round_bytes, pins, ind_raw, independent):
-    """What the producing run's logs say, compared with its files."""
+    """What the producing run's logs say, compared with its files.
+
+    Each fact comes from the one invocation of its test: rounds and bundles
+    from the compile invocation, the census from the rederive invocation.
+    """
     if not logs:
         return [not_run(role, "no compiler logs were supplied") for role in (
             "compiler and rederive tests passed", "compiler round count",
             "logged round bundles",
             "rederive census against the independent profile")]
-    first = logs[0]
+    clog, compile_inv, cwhy = find(logs, COMPILE_TEST)
+    rlog, rederive_inv, rwhy = find(logs, REDERIVE_TEST)
+    anchor = clog or logs[0]
+    both = (compile_inv and rederive_inv and succeeded(compile_inv)
+            and succeeded(rederive_inv))
+    problems = [f"{name} invocation is {why}" for name, why in (
+        ("the compile", cwhy), ("the rederive", rwhy)) if why]
+    for name, inv in (("compile", compile_inv), ("rederive", rederive_inv)):
+        if inv and not succeeded(inv):
+            problems.append(f"the {name} invocation did not pass cleanly"
+                            + (f" ({'; '.join(inv['conflicts'])})"
+                               if inv["conflicts"] else ""))
     out = [{
-        "role": "compiler and rederive tests passed", "path": first["path"],
-        "sha256": first["sha256"],
-        "check": "each test is named and reports its own pass, and none fails",
-        "outcome": ("attested" if passed(logs, COMPILE_TEST)
-                    and passed(logs, REDERIVE_TEST) else "missing")}]
-    compile_log = log_for(logs, COMPILE_TEST)
-    logged = sorted(int(n) for n, r in
-                    (compile_log or {"facts": {"rounds": {}}})["facts"]
-                    ["rounds"].items() if "send_decisions" in r)
+        "role": "compiler and rederive tests passed", "path": anchor["path"],
+        "sha256": anchor["sha256"],
+        "check": "each test has exactly one invocation, which names only it, "
+                 "reports one pass and no failure, and prints no conflicting "
+                 "facts",
+        "logs": [x["path"] for x in (clog, rlog) if x],
+        "outcome": ("attested" if both else
+                    "differs" if "ambiguous" in (cwhy, rwhy)
+                    or (compile_inv and compile_inv["conflicts"])
+                    or (rederive_inv and rederive_inv["conflicts"])
+                    else "missing"),
+        **({"detail": problems} if problems else {})}]
+    rounds = compile_inv["rounds"] if compile_inv else {}
+    logged = sorted(int(n) for n, r in rounds.items() if "send_decisions" in r)
     out.append({
-        "role": "compiler round count",
-        "path": (compile_log or first)["path"],
-        "sha256": (compile_log or first)["sha256"],
-        "check": "the compile log proves exactly the rounds written",
+        "role": "compiler round count", "path": anchor["path"],
+        "sha256": anchor["sha256"],
+        "check": "the compile invocation proves exactly the rounds written",
         "logged_rounds": logged,
         "outcome": ("attested" if logged == list(range(1, len(round_bytes) + 1))
-                    else "missing" if compile_log is None else "differs")})
+                    else "missing" if compile_inv is None else "differs")})
     # A genuine bundle is printed for every round before the equality and
     # never for the last, so rounds 1..N-1 must each be logged and match.
-    logged_bundles = (compile_log or {"facts": {"rounds": {}}})["facts"]["rounds"]
     per_round = []
     for k in range(1, len(round_bytes) + 1):
-        r = logged_bundles.get(str(k), {})
+        r = rounds.get(str(k), {})
         got = round_bytes[k - 1]
         if "bundle_blake3" not in r:
             per_round.append("ok" if k == len(round_bytes) else "absent")
@@ -900,28 +1262,154 @@ def log_checks(logs, round_bytes, pins, ind_raw, independent):
                  and blake3_cached(got) == r["bundle_blake3"])
         per_round.append("ok" if match else "differs")
     out.append({
-        "role": "logged round bundles", "path": (compile_log or first)["path"],
-        "sha256": (compile_log or first)["sha256"],
-        "check": "the compile log prints a genuine bundle for every round "
-                 "before the last, and each equals its file by BLAKE3 and size",
+        "role": "logged round bundles", "path": anchor["path"],
+        "sha256": anchor["sha256"],
+        "check": "the compile invocation prints a genuine bundle for every "
+                 "round before the last, and each equals its file by BLAKE3 "
+                 "and size",
         "rounds": per_round,
-        "outcome": ("missing" if compile_log is None or "absent" in per_round
+        "outcome": ("missing" if compile_inv is None or "absent" in per_round
                     else "differs" if "differs" in per_round else "attested")})
-    rederive_log = log_for(logs, REDERIVE_TEST)
-    census = rederive_log["facts"]["census"] if rederive_log else {}
+    census = rederive_inv["census"] if rederive_inv else {}
     out.append({
         "role": "rederive census against the independent profile",
         "path": str(independent), "sha256": sha256(ind_raw),
-        "check": "ten census digests in the rederive log equal the pins",
+        "check": "ten census digests in the rederive invocation equal the "
+                 "pins",
         "outcome": ("verified" if pins and census == pins else
                     "missing" if not census else "differs")})
     return out
 
 
-def log_for(logs, name):
-    """The log that names test `name`; facts are never merged across logs."""
-    return next((log for log in logs if any(
-        t.endswith(name) for t in log["facts"]["tests"])), None)
+def run_records(repo, revision, paths, final, independent, logs,
+                result_path, outputs):
+    """The harness's records of the compile and rederive invocations.
+
+    Each stage record must have a valid source tree and compiler image, name
+    its output, have passed, and sit beside the log of its invocation
+    (`<stage record>.log`).  Both must share one image and tree, which must be
+    the candidate revision's own tree.  The run result must name that tree
+    and the digests of every round file, the final bundle and the
+    independent profile, so the outputs belong to this run.  The tree id is
+    the harness's statement, so a match is an attestation; a different tree
+    contradicts the candidate.  When the repository holds that tree, the
+    differing paths are listed.
+    """
+    role = "producing run"
+    check = ("stage records with the invocations' logs, both passed, one "
+             "image and source tree equal to the revision's tree, and a run "
+             "result naming every output's digest")
+    if not paths:
+        return not_run(role, "no stage records of the producing run were "
+                             "supplied")
+    raws, stages, problems = [], {}, []
+    for path in paths:
+        bad = regular_file(role, path)
+        if bad:
+            return dict(bad, check=check)
+        raw = read_bounded(path, MAX_RECORD)
+        doc = json.loads(raw)
+        if not isinstance(doc, dict) or any(k not in doc for k in STAGE_KEYS):
+            raise InputError(f"{path} is not a stage record with "
+                             f"{', '.join(STAGE_KEYS)}")
+        raws.append({"path": str(Path(path).resolve()), "sha256": sha256(raw)})
+        doc = dict(doc, _path=Path(path))
+        if doc["stage"] not in (COMPILE_TEST, REDERIVE_TEST):
+            problems.append(f"{path}: unexpected stage {doc['stage']!r}")
+        elif doc["stage"] in stages:
+            problems.append(f"two records of stage {doc['stage']}")
+        else:
+            stages[doc["stage"]] = doc
+    log_of = {COMPILE_TEST: logs.get(COMPILE_TEST),
+              REDERIVE_TEST: logs.get(REDERIVE_TEST)}
+    for stage, want in ((COMPILE_TEST, final), (REDERIVE_TEST, independent)):
+        doc = stages.get(stage)
+        if doc is None:
+            problems.append(f"no record of stage {stage}")
+            continue
+        if not rg._is_hex(doc["sourceTree"], 40):
+            problems.append(f"{stage}: the source tree is not a 40-hex git "
+                            "tree id")
+        if not rg._is_hex(doc["imageSha256"], 64):
+            problems.append(f"{stage}: the compiler image is not a 64-hex "
+                            "digest")
+        if not isinstance(doc["output"], str) or \
+                Path(doc["output"]).absolute() != Path(want).absolute():
+            problems.append(f"{stage} wrote {doc['output']}, not {want}")
+        if doc["exitCode"] != 0 or type(doc["exitCode"]) is not int \
+                or doc["passed"] is not True:
+            problems.append(f"{stage} did not pass")
+        sibling = doc["_path"].with_suffix(".log").resolve()
+        if log_of[stage] is None or Path(log_of[stage]) != sibling:
+            problems.append(f"{stage}: its invocation is not in {sibling}")
+    trees = {d["sourceTree"] for d in stages.values()}
+    images = {d["imageSha256"] for d in stages.values()}
+    tree = next(iter(trees)) if len(trees) == 1 else None
+    if len(trees) > 1 or len(images) > 1:
+        problems.append("the stages name different source trees or images")
+    if not rg._is_hex(tree, 40):
+        tree = None
+    changed = None
+    if tree is not None and tree != revision["tree"]:
+        if git_ok(repo, "cat-file", "-e", f"{tree}^{{tree}}"):
+            changed = git(repo, "diff", "--name-only", revision["object"],
+                          tree).splitlines()
+            problems.append(f"built from tree {tree}, not the revision's "
+                            f"tree {revision['tree']}: {len(changed)} "
+                            "path(s) differ")
+        else:
+            problems.append(f"built from tree {tree}, which this repository "
+                            "does not hold; the revision's tree is "
+                            f"{revision['tree']}")
+    result = None
+    if result_path is None:
+        gap = "no run result binds the outputs' digests to the run"
+    else:
+        gap = None
+        raw = read_bounded(result_path, MAX_RECORD)
+        result = {"path": str(Path(result_path).resolve()),
+                  "sha256": sha256(raw)}
+        raws.append(result)
+        problems.extend(run_result_problems(json.loads(raw), tree, outputs))
+    joined = sha256(b"".join(bytes.fromhex(r["sha256"]) for r in raws))
+    outcome = "differs" if problems else "not_run" if gap else "attested"
+    detail = problems + ([gap] if gap else [])
+    return {"role": role, "path": raws[0]["path"],
+            "sha256": None if outcome == "not_run" else joined,
+            "check": check, "records": raws, "run_result": result,
+            "source_tree": tree, "revision_tree": revision["tree"],
+            "image_sha256": next(iter(images)) if len(images) == 1 else None,
+            "differing_paths": (changed or [])[:200], "outcome": outcome,
+            **({"detail": detail} if detail else {})}
+
+
+def run_result_problems(doc, tree, outputs):
+    """Compare the harness's run result with the files and the stage tree."""
+    if not isinstance(doc, dict):
+        return ["the run result is not an object"]
+    out = []
+    if doc.get("tree") != tree:
+        out.append(f"the run result names tree {doc.get('tree')}, not the "
+                   "stages' tree")
+    rounds = doc.get("rounds")
+    want = [{"file": Path(p).name, "sha256": sha256(d) if d else None}
+            for p, d in zip(outputs["round_paths"], outputs["round_bytes"])]
+    if (not isinstance(rounds, list) or len(rounds) != len(want) or any(
+            not isinstance(r, dict) or r.get("file") != w["file"]
+            or r.get("sha256") != w["sha256"] for r, w in zip(rounds, want))):
+        out.append("the run result's rounds are not these round files")
+    final = doc.get("final")
+    if (not isinstance(final, str)
+            or Path(final).absolute() != Path(outputs["bundle_path"]).absolute()
+            or doc.get("sha256") != outputs["bundle_sha"]
+            or doc.get("size") != outputs["bundle_bytes"]):
+        out.append("the run result names another final bundle")
+    if doc.get("independentProfileSha256") != outputs["independent_sha"]:
+        out.append("the run result names another independent profile")
+    profile = doc.get("profile")
+    if profile is not None and profile != outputs["profile"]:
+        out.append("the run result's profile differs from the public profile")
+    return out
 
 
 def recorded_arguments(args):
@@ -937,8 +1425,11 @@ def recorded_arguments(args):
         "final": absolute(args.final),
         "independent_profile": absolute(args.independent_profile),
         "compiler_log": [absolute(x) for x in args.compiler_log or []],
+        "run_record": [absolute(x) for x in args.run_record or []],
+        "run_result": absolute(args.run_result),
         "reproduction": [spec(x) for x in args.reproduction or []],
         "originals_receipt": [absolute(x) for x in args.originals_receipt or []],
+        "input_record": absolute(args.input_record),
         "inputs": absolute(args.inputs),
     }
 
@@ -946,18 +1437,21 @@ def recorded_arguments(args):
 def originals_receipt(path):
     """Re-hash every file a sealed fixture receipt lists, beside the receipt.
 
-    The receipt maps {directory: {relative path: {bytes, sha256}}}; these are
-    the software-device artifacts, wallet and exported originals the compiler
-    consumed.  Digests only: the software-device manifest's test-scheme
-    signature is not checked here.
+    The receipt maps {directory: {relative path: {bytes, sha256}}}.  It must
+    list the three software-fixture groups the runner needs: software-device
+    (with the issuer's three files), wallet and originals.  Digests only: the
+    software-device manifest's test-scheme signature is not checked here.
     """
     raw = read_bounded(path, 64 * 1024 * 1024)
     doc = json.loads(raw)
     if not isinstance(doc, dict) or not isinstance(doc.get("files", {}), dict):
         raise InputError(f"{path} is not a sealed fixture receipt")
     base = Path(path).resolve().parent
+    listing = doc.get("files") or {}
     listed, bad = 0, []
-    for top, files in (doc.get("files") or {}).items():
+    for top, files in listing.items():
+        if not isinstance(files, dict):
+            raise InputError(f"{path}: {top} is not a file listing")
         for rel, want in files.items():
             listed += 1
             f = base / top / rel
@@ -969,94 +1463,291 @@ def originals_receipt(path):
                 bad.append(f"{top}/{rel}: escapes the receipt directory")
             elif not f.is_file() or f.is_symlink():
                 bad.append(f"{top}/{rel}: missing")
-            elif (f.stat().st_size != want.get("bytes")
+            elif (not isinstance(want, dict)
+                  or f.stat().st_size != want.get("bytes")
                   or sha256_file(f) != want.get("sha256")):
                 bad.append(f"{top}/{rel}: differs")
-    device = (doc.get("files") or {}).get("software-device") or {}
-    return {"role": "authenticated originals receipt",
-            "path": str(Path(path).resolve()), "sha256": sha256(raw),
-            "check": "every listed file re-hashed inside the receipt's "
-                     "directory (digests only; no signature checked; the "
-                     "runner records no input digests, so binding these "
-                     "originals to the run is not checked)",
-            "files": listed, "problems": bad[:50],
-            "software_device": {k: v.get("sha256") for k, v in device.items()},
-            "outcome": ("verified" if listed and not bad else
-                        "missing" if not listed else "differs")}
+    for key, top in RECEIPT_GROUPS.items():
+        if not listing.get(top):
+            bad.append(f"{top}: not listed ({key})")
+    for name in DEVICE_FILES:
+        if name not in (listing.get("software-device") or {}):
+            bad.append(f"software-device/{name}: not listed")
+    bad.extend(originals_inventory(listing.get("originals") or {}))
+    device = listing.get("software-device") or {}
+    rec = {"role": "authenticated originals receipt",
+           "path": str(Path(path).resolve()), "sha256": sha256(raw),
+           "check": "the receipt lists the three software-fixture groups and "
+                    "every listed file re-hashes inside its directory "
+                    "(digests only; no signature checked)",
+           "files": listed, "problems": bad[:50],
+           "software_device": {k: v.get("sha256") for k, v in device.items()
+                               if isinstance(v, dict)},
+           "outcome": ("verified" if listed and not bad else
+                       "missing" if not listed else "differs")}
+    return rec, {"path": rec["path"], "sha256": rec["sha256"], "base": base,
+                 "files": listing}
 
 
-def reproduction(repo, spec, branch, bundle, pins, round_bytes=(), own=()):
-    """Another pass at a named revision that printed the same final tuple.
+def originals_inventory(files):
+    """What export_compiler_originals.py writes, and nothing else."""
+    out = [f"originals/{n}: not an exported original" for n in sorted(files)
+           if not ORIGINAL_NAME.match(n)]
+    caps = {n[:-4] for n in files if n.endswith(".cap")}
+    done = {n[:-3] for n in files if n.endswith(".cr")}
+    if len(caps) != ORIGINAL_PAIRS or caps != done:
+        out.append(f"originals: {len(caps)} capsules and {len(done)} "
+                   f"completions, not {ORIGINAL_PAIRS} matching pairs")
+    ipm1 = {(v or {}).get("sha256") for n, v in files.items()
+            if n.endswith(".ipm1") and isinstance(v, dict)}
+    if len(ipm1 - {None}) < 2:
+        out.append("originals: fewer than two distinct IPM1 originals")
+    return out
 
-    Its outputs are gone; its log is the attestation.  The comparison of the
-    logged BLAKE3 and census pins with the candidate's own bytes is computed
-    here.  The producing run's own log, or a log with its final Payment, is
-    not a separate pass.
+
+def input_record(path, receipts, run_tree, bundle_sha):
+    """The harness's record of the four input groups the compiler used.
+
+    It must name exactly the runner's four groups.  The three fixture groups
+    must be subtrees of a supplied originals receipt, which re-hashes them;
+    the ArchiveSent seed pair is re-hashed here.  The record must name the
+    candidate bundle, the producing run's source tree and the receipt's
+    digest.  That these were the run's inputs is the harness's statement.
+    """
+    role = "compiler input record"
+    raw = read_bounded(path, MAX_INPUTS)
+    doc = json.loads(raw)
+    if (not isinstance(doc, dict) or not isinstance(doc.get("inputs"), dict)
+            or not isinstance(doc.get("verifiedInputDirectories"), dict)):
+        raise InputError(f"{path} is not an input record with inputs and "
+                         "verifiedInputDirectories")
+    inputs, dirs, problems = doc["inputs"], doc["verifiedInputDirectories"], []
+    if set(inputs) != set(INPUTS) or set(dirs) != set(INPUTS):
+        problems.append("the record does not name exactly the runner's four "
+                        "input groups")
+    # The one receipt the record names supplies all three fixture groups.
+    named = [r for r in receipts
+             if r["sha256"] == doc.get("originalInputManifestSha256")]
+    if len(named) != 1:
+        problems.append("originalInputManifestSha256 is not exactly one "
+                        "supplied receipt's digest")
+    by_path = {r["path"]: r for r in named}
+    for key in INPUTS:
+        entry, directory = dirs.get(key), inputs.get(key)
+        if (not isinstance(entry, dict) or not isinstance(directory, str)
+                or entry.get("directory") != directory):
+            problems.append(f"{key}: no consistent directory")
+            continue
+        d = Path(directory).resolve()
+        if key == INPUTS[3]:
+            files = entry.get("files")
+            if not isinstance(files, dict) or set(files) != set(SEED_FILES):
+                problems.append(f"{key}: the record does not list exactly "
+                                f"{', '.join(SEED_FILES)}")
+                continue
+            present = (sorted(c.name for c in d.iterdir()) if d.is_dir()
+                       else None)
+            if present != sorted(SEED_FILES):
+                problems.append(f"{key}: the directory holds {present}")
+            for name, want in files.items():
+                f = d / name
+                if (not f.is_file() or f.is_symlink()
+                        or not isinstance(want, dict)
+                        or f.stat().st_size != want.get("bytes")
+                        or sha256_file(f) != want.get("sha256")):
+                    problems.append(f"{key}/{name}: differs from the record")
+            stage = entry.get("source") or {}
+            if (stage.get("stage") != SEED_STAGE
+                    or not isinstance(stage.get("output"), str)
+                    or Path(stage["output"]).resolve() != d):
+                problems.append(f"{key}: the seeds are not the output of a "
+                                f"{SEED_STAGE} stage")
+            if run_tree is not None and stage.get("sourceTree") != run_tree:
+                problems.append(f"{key}: the seeds were compiled from tree "
+                                f"{stage.get('sourceTree')}, not the "
+                                "producing run's")
+            if stage.get("exitCode") != 0 or stage.get("passed") is not True:
+                problems.append(f"{key}: the seed stage did not pass")
+            continue
+        manifest = entry.get("completeFileManifest")
+        receipt = (by_path.get(str(Path(manifest).resolve()))
+                   if isinstance(manifest, str) else None)
+        sub = entry.get("originalSubtree")
+        if receipt is None:
+            problems.append(f"{key}: its file manifest is not the receipt "
+                            "the record names")
+        elif sub != RECEIPT_GROUPS[key] or sub not in receipt["files"]:
+            problems.append(f"{key}: subtree {sub!r} is not the receipt's "
+                            f"{RECEIPT_GROUPS[key]}")
+        elif d != (receipt["base"] / sub).resolve():
+            problems.append(f"{key}: {directory} is not the receipt's {sub}")
+        elif entry.get("files") != len(receipt["files"][sub]):
+            problems.append(f"{key}: {entry.get('files')} files recorded, "
+                            f"{len(receipt['files'][sub])} in the receipt")
+    for field, want, what in (
+            ("registeredProgramSha256", bundle_sha, "the candidate bundle"),
+            ("originalCompilerLane", run_tree, "the producing run's tree")):
+        got = doc.get(field)
+        if got is None:
+            problems.append(f"{field} is not recorded")
+        elif want is not None and got != want:
+            problems.append(f"{field} {got} is not {what}")
+    return {"role": role, "path": str(Path(path).resolve()),
+            "sha256": sha256(raw),
+            "check": "names the four input groups; the fixture groups are a "
+                     "supplied receipt's subtrees, the seed pair re-hashes, "
+                     "and the record names this bundle, the run's tree and "
+                     "the receipt",
+            "outcome": "differs" if problems else "attested",
+            **({"detail": problems} if problems else {})}
+
+
+def fresh_proofs(inv, n):
+    """Payment BLAKE3s proved under fresh entropy: rounds 2..n and the
+    closing chain, and whether every one is printed and distinct.  Round 1
+    starts from the retained originals and prints the same Payment in every
+    pass that used them."""
+    if inv is None:
+        return set(), False
+    hashes = [(inv["rounds"].get(str(k)) or {}).get("payment_blake3")
+              for k in range(2, n + 1)]
+    hashes.append((inv.get("final_payment") or {}).get("payment_blake3"))
+    present = [h for h in hashes if h is not None]
+    return set(present), (len(present) == len(hashes)
+                          and len(set(present)) == len(present))
+
+
+def pass_record(log, commit, bundle_sha):
+    """The harness's result record beside a pass's log names its revision.
+
+    `result.json` in the log's directory must name the full revision as its
+    `source`, exit 0 and, when it names a program, the candidate bundle.
+    """
+    path = log.resolve().parent / "result.json"
+    out = {"path": str(path), "sha256": None, "problem": None}
+    if not path.is_file() or path.is_symlink():
+        out["problem"] = "no result.json beside the log binds it to a revision"
+        return out
+    raw = read_bounded(path, MAX_RECORD)
+    out["sha256"] = sha256(raw)
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or doc.get("source") != commit:
+        out["problem"] = (f"its result record names revision "
+                          f"{(doc or {}).get('source') if isinstance(doc, dict) else None}, "
+                          f"not {commit}")
+    elif doc.get("exit") != 0 or type(doc.get("exit")) is not int:
+        out["problem"] = "its result record does not show exit 0"
+    elif doc.get("program") not in (None, bundle_sha):
+        out["problem"] = "its result record names another program bundle"
+    return out
+
+
+def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
+                 own_logs=()):
+    """Another pass at a named revision whose transcript matches the run.
+
+    Its outputs are gone; its log is the attestation.  The log must hold
+    one passing compile invocation that proves the same number of rounds,
+    prints every retained round before the last by BLAKE3 and size, ends its
+    changed rounds at the candidate bundle and prints its own fresh Payment
+    for every later round and the closing chain; and one passing rederive
+    invocation whose census equals the candidate pins.  A pass sharing any
+    fresh Payment with the producing run is that run.
     """
     revision, sep, log = spec.partition("=")
     if not sep:
         raise InputError("--reproduction takes REVISION=LOG")
     rev = check_revision(repo, revision, branch)
     raw, facts = parse_log(log)
-    bundles = {(r.get("bundle_bytes"), r.get("bundle_blake3"))
-               for r in facts["rounds"].values()}
-    detail = []
-    if (len(bundle), blake3_cached(bundle)) not in bundles:
-        detail.append("no logged genuine bundle equals the candidate bundle")
-    if not pins or facts["census"] != pins:
-        detail.append("census digests differ from the candidate pins")
-    entry = [{"facts": facts}]
-    shown = passed(entry, COMPILE_TEST) and passed(entry, REDERIVE_TEST)
-    if not shown:
-        detail.append("the log does not show both tests passing")
-    if rev["outcome"] != "verified":
-        detail.extend(rev["detail"])
-    def proofs(f):
-        """Payment BLAKE3s proved under fresh entropy: rounds after the first
-        and the closing chain.  Round 1 starts from the retained originals and
-        prints the same Payment in every pass that used them."""
-        out = {r.get("payment_blake3") for n, r in f["rounds"].items()
-               if n != "1"}
-        if f["final_payment"]:
-            out.add(f["final_payment"]["payment_blake3"])
-        return out - {None}
-    if not facts["final_payment"]:
-        detail.append("the log has no final Payment of its own")
-    shared = proofs(facts) & set().union(*(proofs(o["facts"]) for o in own))
-    first = (facts["rounds"].get("1") or {}).get("payment_blake3")
-    same_originals = bool(first) and any(
-        (o["facts"]["rounds"].get("1") or {}).get("payment_blake3") == first
-        for o in own)
-    if sha256(raw) in {o["sha256"] for o in own} or shared:
-        detail.append("this is the producing run, not a separate pass")
+    entry = [{"path": str(Path(log).resolve()), "sha256": sha256(raw),
+              "facts": facts}]
+    _, comp, cwhy = find(entry, COMPILE_TEST)
+    _, red, rwhy = find(entry, REDERIVE_TEST)
+    n = len(round_bytes)
+    gaps, contradictions = [], []
+    for name, inv, why in (("compile", comp, cwhy), ("rederive", red, rwhy)):
+        if why == "missing":
+            gaps.append(f"the log has no {name} invocation")
+        elif why:
+            contradictions.append(f"the log has more than one {name} "
+                                  "invocation")
+        elif not succeeded(inv):
+            contradictions.append(f"its {name} invocation did not pass "
+                                  "cleanly")
+    rounds = comp["rounds"] if comp else {}
     matching = sorted(
-        int(n) for n, r in facts["rounds"].items()
-        if "bundle_blake3" in r and 0 < int(n) <= len(round_bytes)
-        and round_bytes[int(n) - 1] is not None
-        and len(round_bytes[int(n) - 1]) == r["bundle_bytes"]
-        and blake3_cached(round_bytes[int(n) - 1]) == r["bundle_blake3"])
-    outcome = ("attested" if not detail else
-               "missing" if not shown or rev["outcome"] != "verified"
-               or not facts["final_payment"] else "differs")
-    return {"role": f"reproduction at {rev['object'][:10]}",
+        k for k in range(1, n)
+        if round_bytes[k - 1] is not None
+        and (rounds.get(str(k)) or {}).get("bundle_bytes")
+        == len(round_bytes[k - 1])
+        and (rounds.get(str(k)) or {}).get("bundle_blake3")
+        == blake3_cached(round_bytes[k - 1]))
+    if comp:
+        sent = sorted(int(k) for k, r in rounds.items() if "send_decisions" in r)
+        if sent != list(range(1, n + 1)):
+            contradictions.append(f"it proved rounds {sent}, not 1-{n}")
+        named = sorted(int(k) for k in rounds)
+        if named != list(range(1, n + 1)):
+            contradictions.append(f"it printed facts for rounds {named}, not "
+                                  f"1-{n}")
+        if matching != list(range(1, n)):
+            contradictions.append("its logged round bundles are not the "
+                                  "retained rounds")
+        if "bundle_blake3" in (rounds.get(str(n)) or {}):
+            contradictions.append(f"it printed a bundle for round {n}, so it "
+                                  "did not stop there")
+        last = rounds.get(str(n - 1)) or {}
+        if n < 2 or (last.get("bundle_bytes"), last.get("bundle_blake3")) != (
+                len(bundle), blake3_cached(bundle)):
+            contradictions.append("its last changed round is not the "
+                                  "candidate bundle")
+    if red and (not pins or red["census"] != pins):
+        contradictions.append("census digests differ from the candidate pins")
+    own, own_complete = fresh_proofs(comp, n)
+    base, base_complete = fresh_proofs(producing, n)
+    if comp and not own_complete:
+        gaps.append("the log lacks its own distinct Payment for every later "
+                    "round and the closing chain")
+    if not base_complete:
+        gaps.append("the producing log lacks the distinct Payments needed to "
+                    "compare independence")
+    if own & base or sha256(raw) in {
+            o["sha256"] for o in own_logs}:
+        contradictions.append("this is the producing run, not a separate "
+                              "pass")
+    if rev["outcome"] != "verified":
+        contradictions.extend(rev["detail"])
+    record = pass_record(Path(log), rev["object"], sha256(bundle))
+    if record["problem"]:
+        (gaps if record["sha256"] is None else contradictions).append(
+            record["problem"])
+    first = (rounds.get("1") or {}).get("payment_blake3")
+    same_originals = bool(first) and producing is not None and first == (
+        producing["rounds"].get("1") or {}).get("payment_blake3")
+    detail = contradictions + gaps
+    return {"role": "independent reproduction",
             "path": str(Path(log).resolve()), "sha256": sha256(raw),
             "revision": rev["object"], "branch": rev.get("branch"),
-            "check": "revision contains the compiler; its log shows both "
-                     "tests passing, the candidate bundle's BLAKE3 and size "
-                     "and the candidate pins, with its own final Payment",
-            "final_payment": facts["final_payment"], "retail": facts["retail"],
+            "pass_record": {k: record[k] for k in ("path", "sha256")},
+            "check": "a passing compile and rederive at a revision on the "
+                     "branch, proving the same rounds, printing every "
+                     "retained round and the candidate pins, with its own "
+                     "fresh Payments",
+            "final_payment": comp["final_payment"] if comp else None,
+            "retail": comp["retail"] if comp else None,
             "rounds_matching_retained": matching,
+            "fresh_payments": sorted(own),
             "round1_payment_equals_producing_run": same_originals,
-            "outcome": outcome, "detail": detail}
+            "outcome": ("differs" if contradictions else
+                        "missing" if gaps else "attested"),
+            "detail": detail}
 
 
-def sizes_section(policy, logs, bundle_sha):
-    """Sizes quoted from the compile test's own log, against stated caps."""
+def sizes_section(policy, closing, bundle_sha):
+    """Sizes quoted from the passing compile invocation, against stated caps."""
     objects = []
-    final = next((l["facts"]["final_payment"] for l in logs
-                  if l["facts"]["final_payment"]), None)
-    retail = next((l["facts"]["retail"] for l in logs
-                   if l["facts"]["retail"]), None)
+    final = closing["final_payment"] if closing else None
+    retail = closing["retail"] if closing else None
     if final:
         objects.append({"label": "closing-chain Send Payment (complete IPM1)",
                         "type": "payment_peer",
@@ -1083,23 +1774,59 @@ def sizes_section(policy, logs, bundle_sha):
     caps = {}
     for typ, entry in (policy.get("caps") or {}).items():
         caps[typ] = entry.get("bytes") if isinstance(entry, dict) else entry
+        if caps[typ] is not None and type(caps[typ]) is not int:
+            raise InputError(f"cap {typ} must be a whole number of bytes")
     return {"caps": caps, "cap_sources": policy.get("caps") or {},
             "element_bytes": 32, "objects": objects}
 
 
 # ---------------------------------------------------------------- verify
 
-def _without_branch_head(node):
-    """The branch head moves with every commit; ancestry and presence stay."""
+def _branch_pairs(node):
+    """(source record, branch record) for every record naming a branch."""
     if isinstance(node, dict):
-        return {k: _without_branch_head(v) for k, v in node.items()
-                if not (k == "head" and "contains_revision" in node)}
-    if isinstance(node, list):
-        return [_without_branch_head(v) for v in node]
-    return node
+        branch = node.get("branch")
+        if isinstance(branch, dict) and "contains_revision" in branch:
+            yield node, branch
+        for v in node.values():
+            yield from _branch_pairs(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _branch_pairs(v)
+
+
+def historical_branches(repo, recorded, fresh):
+    """Recompute each rebuilt branch record at its recorded head.
+
+    The branch moves with every commit, so a rebuild sees today's tip.  The
+    recorded head must exist, must still be on its branch, and every claim
+    (ancestry of the revision, compiler presence) is recomputed at that
+    head and then compared like any other field.
+    """
+    problems = []
+    old = list(_branch_pairs(recorded))
+    for i, (owner, branch) in enumerate(_branch_pairs(fresh)):
+        head = old[i][1].get("head") if i < len(old) else None
+        name = branch.get("name")
+        revision = owner.get("object") or owner.get("revision")
+        if not rg._is_hex(head, 40) or not git_ok(
+                repo, "cat-file", "-e", f"{head}^{{commit}}"):
+            problems.append(f"branch record {i}: no recorded head commit")
+            continue
+        if not git_ok(repo, "merge-base", "--is-ancestor", head,
+                      f"refs/heads/{name}"):
+            problems.append(f"branch {name}: recorded head {head[:10]} is no "
+                            "longer on it")
+        branch["head"] = head
+        branch["contains_revision"] = git_ok(
+            repo, "merge-base", "--is-ancestor", revision, head)
+        branch["head_has_compiler"] = git_ok(
+            repo, "cat-file", "-e", f"{head}:{COMPILER_SOURCE}")
+    return problems
 
 
 def differences(a, b, where="", limit=40):
+    """Field differences; JSON types count, so 1 is not true and 2 is not 2.0."""
     out = []
     if isinstance(a, dict) and isinstance(b, dict):
         for k in sorted(set(a) | set(b)):
@@ -1115,7 +1842,7 @@ def differences(a, b, where="", limit=40):
             out += differences(x, y, f"{where}[{i}]", limit)
             if len(out) >= limit:
                 break
-    elif a != b:
+    elif type(a) is not type(b) or a != b:
         out.append(f"{where}: recorded {json.dumps(a)[:80]}, now "
                    f"{json.dumps(b)[:80]}")
     return out[:limit]
@@ -1131,11 +1858,19 @@ def failures(ev):
     return out
 
 
+ARGUMENTS = {"repo", "revision", "branch", "build_tree", "final",
+             "independent_profile", "compiler_log", "run_record", "run_result",
+             "reproduction", "originals_receipt", "input_record", "inputs"}
+
+
 def verify(path):
     """Rebuild from the recorded arguments and compare every recorded field.
 
-    This repeats every check (decodes, comparisons, BLAKE3, tree, receipts,
-    citations) instead of trusting the recorded outcomes.
+    This repeats every check (decodes, comparisons, BLAKE3, tree, records,
+    receipts, citations) instead of trusting the recorded outcomes.  Each
+    recorded branch head must still be on its branch, so the branch only
+    moved forward since the bundle was built; branch claims are compared
+    as they stood at that head.
     """
     ev = json.loads(read_bounded(path, 64 * 1024 * 1024))
     if not isinstance(ev, dict) or ev.get("format") != FORMAT:
@@ -1143,13 +1878,11 @@ def verify(path):
     recorded = (ev.get("adapter") or {}).get("arguments")
     if not isinstance(recorded, dict):
         raise InputError("the bundle does not record its build arguments")
-    names = {"repo", "revision", "branch", "build_tree", "final",
-             "independent_profile", "compiler_log", "reproduction",
-             "originals_receipt", "inputs"}
-    if set(recorded) != names:
+    if set(recorded) != ARGUMENTS:
         raise InputError("the recorded build arguments are incomplete")
     fresh = json.loads(json.dumps(build(argparse.Namespace(**recorded))))
-    return differences(_without_branch_head(ev), _without_branch_head(fresh))
+    problems = historical_branches(Path(recorded["repo"]), ev, fresh)
+    return problems + differences(ev, fresh)
 
 
 # ------------------------------------------------------------------ main
@@ -1161,8 +1894,8 @@ def main(argv=None):
     b.add_argument("--repo", required=True, help="Iroha git checkout")
     b.add_argument("--revision", required=True,
                    help="commit the compiler was built from")
-    b.add_argument("--branch", default=None,
-                   help="branch to report ancestry and compiler presence for")
+    b.add_argument("--branch", required=True,
+                   help="local branch the revision must be on")
     b.add_argument("--build-tree", default=None,
                    help="exported tree the compiler ran from (its repo root)")
     b.add_argument("--final", required=True,
@@ -1171,12 +1904,20 @@ def main(argv=None):
                    help="rederive_four_variable_fixed_point_public_profile output")
     b.add_argument("--compiler-log", action="append",
                    help="compile and rederive test logs (repeatable)")
+    b.add_argument("--run-record", action="append",
+                   help="harness stage record of the compile or rederive "
+                        "invocation (repeatable)")
+    b.add_argument("--run-result", default=None,
+                   help="harness result record naming the run's tree and "
+                        "output digests")
     b.add_argument("--reproduction", action="append", metavar="REV=LOG",
                    help="another pass at REV whose log printed this bundle "
                         "(repeatable)")
     b.add_argument("--originals-receipt", action="append",
                    help="sealed fixture receipt of the compiler's inputs "
                         "(repeatable)")
+    b.add_argument("--input-record", default=None,
+                   help="harness record of the four input groups the run used")
     b.add_argument("--inputs", default=None,
                    help="sourced caps, budget and authority JSON")
     b.add_argument("--output", required=True, help="new evidence JSON path")
@@ -1198,16 +1939,18 @@ def main(argv=None):
                   f"{len(failed)} failed" +
                   (f": {'; '.join(failed)}" if failed else ""))
             return 1 if failed else 0
-        ev = json.loads(read_bounded(args.evidence, 64 * 1024 * 1024))
         problems = verify(args.evidence)
         for p in problems:
             print(f"MISMATCH  {p}")
-        failed = failures(ev) if isinstance(ev.get("candidate"), dict) else []
+        if problems:
+            print(f"{len(problems)} mismatch(es)")
+            return 1
+        ev = json.loads(read_bounded(args.evidence, 64 * 1024 * 1024))
+        failed = failures(ev)
         for f in failed:
             print(f"FAILED    {f}")
-        print("rebuilt and every recorded field matches" if not problems
-              else f"{len(problems)} mismatch(es)")
-        return 1 if problems or failed else 0
+        print("rebuilt and every recorded field matches")
+        return 1 if failed else 0
     except (InputError, OSError, json.JSONDecodeError, ValueError, TypeError,
             KeyError, AttributeError) as error:
         print(f"error: {type(error).__name__}: {error}", file=sys.stderr)

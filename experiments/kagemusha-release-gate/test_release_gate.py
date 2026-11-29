@@ -153,16 +153,26 @@ def bundle(states=(0, 1, 2, 3, 3, 3, 3)):
         "seed_proofs": seeds(),
         "rounds": rounds,
         "determinism": {"runs": [
-            {"seed": s, "output_tapes": dict(final),
+            {"seed": s, "input_tuple_digest": h("input tuple"),
+             "output_tapes": dict(final),
              "proof_ids": [h("det", s, i) for i in range(5)]}
             for s in ("a", "b")]},
         "closing_run": closing_run(final),
         "controls": controls(final),
-        "sizes": {"caps": {"receipt": 10084, "payment": 11000}, "objects": [
-            {"label": "Payment", "type": "payment", "bytes": 10615,
+        "sizes": {"caps": {"payment_peer": 12000, "payment_envelope": 10034,
+                           "receive_status_peer": 10084,
+                           "later_send_status_peer": 10084}, "objects": [
+            {"label": "Payment", "type": "payment_peer", "bytes": 10615,
              "measured_on": "closing_run", "analytic_bound": 10700},
-            {"label": "Receive receipt", "type": "receipt", "bytes": 9925,
-             "measured_on": "closing_run", "analytic_bound": 10000},
+            {"label": "Payment envelope", "type": "payment_envelope",
+             "bytes": 9382, "measured_on": "closing_run",
+             "analytic_bound": 9500},
+            {"label": "Receive receipt", "type": "receive_status_peer",
+             "bytes": 9925, "measured_on": "closing_run",
+             "analytic_bound": 10000},
+            {"label": "later-Send receipt", "type": "later_send_status_peer",
+             "bytes": 9985, "measured_on": "closing_run",
+             "analytic_bound": 10050},
         ]},
         "budget": {"target_log2": -32, "queries_log2": 80,
                    "params": {"capacity_bits": 256, "hash_collision_bits": 256,
@@ -213,12 +223,17 @@ def candidate(b, revision="a" * 40):
 
 def complete_bundle():
     """A non-synthetic bundle in which every gate, the candidate included, passes."""
-    return candidate(bundle())
+    b = candidate(bundle())
+    b["synthetic"] = False
+    return b
 
 
 def todays_bundle():
     """Synthetic tapes, but the size and budget figures quoted so far."""
     b = bundle()
+    # The recovered example predates the input-tuple field; keep it as it is.
+    for run in b["determinism"]["runs"]:
+        del run["input_tuple_digest"]
     b["synthetic"] = True
     b["_note"] = ("Tape hashes, proof hashes, control outcomes and decisions "
                   "are synthetic placeholders that show the schema. Sizes and "
@@ -366,6 +381,25 @@ class Determinism(unittest.TestCase):
     def test_missing_output_tape_fails(self):
         del self.runs[0]["output_tapes"][KEYS[1]]
         self.assertIn("no hash for " + KEYS[1], text(self.check()))
+
+    def test_runs_from_different_input_tapes_fail(self):
+        self.runs[1]["input_tuple_digest"] = h("other input tuple")
+        g = self.check()
+        self.assertEqual(g.status, rg.FAIL)
+        self.assertIn("different input tape tuples", text(g))
+
+    def test_known_disagreement_fails_despite_a_missing_digest(self):
+        self.runs.append(dict(self.runs[0], seed="c"))
+        self.runs[1]["input_tuple_digest"] = h("other input tuple")
+        del self.runs[2]["input_tuple_digest"]
+        self.assertEqual(self.check().status, rg.FAIL)
+
+    def test_unnamed_input_tapes_are_incomplete(self):
+        for run in self.runs:
+            del run["input_tuple_digest"]
+        g = self.check()
+        self.assertEqual(g.status, rg.INCOMPLETE)
+        self.assertIn("input tape tuple it started from", text(g))
 
 
 class Lineage(unittest.TestCase):
@@ -590,6 +624,16 @@ class Sizes(unittest.TestCase):
         self.assertEqual(g.status, rg.FAIL)
         self.assertIn("worst case of 10,100 bytes exceeds the cap", text(g))
 
+    def test_every_required_object_type_must_be_measured(self):
+        b = complete_bundle()
+        b["sizes"]["objects"] = [o for o in b["sizes"]["objects"]
+                                 if o["type"] != "later_send_status_peer"]
+        g = rg.check_sizes(b["sizes"])
+        self.assertEqual(g.status, rg.INCOMPLETE)
+        self.assertIn("no later_send_status_peer object measured", g.missing)
+        self.assertEqual(rg.check_sizes(complete_bundle()["sizes"]).status,
+                         rg.PASS)
+
     def test_measurement_above_claimed_worst_case_fails(self):
         g = rg.check_sizes({"caps": {"receipt": 10084}, "objects": [
             {"type": "receipt", "bytes": 9985, "measured_on": "closing_run",
@@ -658,6 +702,20 @@ class Budget(unittest.TestCase):
         joined = text(rg.check_budget(b))
         self.assertIn("fiat_shamir_extraction: 2^-30.00 exceeds its slice", joined)
         self.assertIn("total acceptance error 2^-30.00 exceeds the target", joined)
+
+    def test_omitted_term_is_incomplete(self):
+        b = bundle()["budget"]
+        b["slices"] = [s for s in b["slices"]
+                       if s["name"] != "fiat_shamir_extraction"]
+        g = rg.check_budget(b)
+        self.assertEqual(g.status, rg.INCOMPLETE)
+        self.assertIn("no slice for the fiat_shamir_extraction term",
+                      g.missing)
+
+    def test_term_with_two_slices_fails(self):
+        b = bundle()["budget"]
+        b["slices"].append(dict(b["slices"][0]))
+        self.assertEqual(rg.check_budget(b).status, rg.FAIL)
 
     def test_fully_quantified_budget_passes(self):
         g = rg.check_budget(bundle()["budget"])
@@ -882,7 +940,9 @@ class ConsumerContract(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(doc["exit_code"], 2)
         self.assertIs(doc["synthetic"], True)
-        self.assertIs(doc["fixed_point_consistent"], True)
+        # Its determinism runs name no input tuple, so the recorded
+        # fixed-point gates are not all consistent either.
+        self.assertIs(doc["fixed_point_consistent"], False)
         self.assertIs(doc["fixed_point_verified"], False)
         self.assertIs(doc["release_eligible"], False)
         self.assertIn("synthetic bundle", doc["release_blockers"])
@@ -915,6 +975,16 @@ class ConsumerContract(unittest.TestCase):
             self.assertIs(doc["synthetic"], True, value)
             self.assertIs(doc["release_eligible"], False, value)
             self.assertEqual(code, 1, value)
+
+    def test_absent_flag_is_treated_as_synthetic(self):
+        b = complete_bundle()
+        del b["synthetic"]
+        code, doc = self.report(self.write(b))
+        self.assertEqual(code, 2)
+        self.assertIs(doc["synthetic"], True)
+        self.assertIs(doc["release_eligible"], False)
+        status = {g["name"]: g for g in doc["gates"]}
+        self.assertIn("does not declare", status["candidate"]["missing"][0])
 
     def test_explicit_false_counts_as_real(self):
         b = complete_bundle()

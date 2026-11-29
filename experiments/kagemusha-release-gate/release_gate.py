@@ -8,7 +8,8 @@ on recorded hashes and outcomes only: it does not run a prover, verify
 proofs or check signatures, and it never authorises production.
 
 Gates
-  determinism            same input tapes, different randomness -> same tapes
+  determinism            same input tape tuple, different randomness -> same
+                         tapes
   fixed point            three identical consecutive tape tuples inside the
                          round cap; any cycle or per-tape recurrence fails
   lineage                every parent comes from exactly the previous round;
@@ -18,9 +19,10 @@ Gates
                          tapes
   substitution controls  tape, parent and captured-object substitution, each
                          failing at its pre-registered check
-  size fit               every object under a stated cap, with an analytic
-                         worst case
-  error budget           slices sum to the target; each term inside its slice
+  size fit               every required object type measured under a stated
+                         cap, with an analytic worst case
+  error budget           slices sum to the target; every required term has a
+                         slice and stays inside it
   owner inputs           selections only the authority can supply; reported,
                          never inferred
   candidate              one named source revision and final program bundle,
@@ -29,10 +31,12 @@ Gates
 
 Each gate ends PASS, FAIL or INCOMPLETE (evidence missing).  Items accepted
 on someone's statement rather than checked here are listed as ATTESTED.
-A bundle carrying "synthetic": true is never reported as a verified fixed
-point, whatever its gates say: its candidate gate is INCOMPLETE, so it can
-never exit 0, and its JSON report carries "fixed_point_verified": false and
-"release_eligible": false.  "fixed_point_consistent" reports whether the
+Only a bundle declaring "synthetic": false counts as real evidence.  Any
+other bundle, including one without the flag, is never reported as a
+verified fixed point, whatever its gates say: its candidate gate is
+INCOMPLETE (or FAIL for a non-boolean flag), so it can never exit 0, and its
+JSON report carries "fixed_point_verified": false and "release_eligible":
+false.  "fixed_point_consistent" reports whether the
 recorded fixed-point gates agree, without saying anything about real tapes;
 "fixed_point_verified" also needs a passing candidate gate.
 
@@ -66,6 +70,14 @@ DEFAULT_PARENT_ROLES = {
 DEFAULT_CAP = 12
 DEFAULT_DECISIONS = 4
 CONFIRMATIONS = 3  # identical consecutive tuples needed to accept a fixed point
+# Objects a five-kind release must size, and the error terms its budget must
+# carry (the planning allocation in research/CONTROL-SOUNDNESS.md).  Leaving
+# one out never improves a result: it is reported as missing.
+REQUIRED_SIZE_TYPES = ("payment_peer", "payment_envelope",
+                       "receive_status_peer", "later_send_status_peer")
+REQUIRED_BUDGET_TERMS = ("algebraic", "fiat_shamir_extraction",
+                         "dl_generator_binding", "application_hashes",
+                         "certificate_signatures", "capacity_collisions")
 EPS = 1e-9
 
 
@@ -175,6 +187,15 @@ def check_determinism(det, keys):
     seeds = [r.get("seed") for r in runs]
     if None in seeds or len(set(seeds)) != len(seeds):
         g.fail("runs do not declare distinct randomness and wallet seeds")
+    starts = [r.get("input_tuple_digest") for r in runs]
+    named = {x for x in starts if _is_hex(x, 64)}
+    if len(named) > 1:
+        g.fail("runs start from different input tape tuples, so equal "
+               "outputs say nothing about determinism")
+    if len(named) < len(set(starts)) or any(not _is_hex(x, 64)
+                                            for x in starts):
+        g.gap("each run must name the digest of the input tape tuple it "
+              "started from")
     for r in runs:
         problem = tapes_problem(r.get("output_tapes"), keys)
         if problem:
@@ -584,6 +605,10 @@ def check_sizes(sz):
         return g
     caps = sz.get("caps") or {}
     el = sz.get("element_bytes", 32)
+    present = {o.get("type") for o in sz["objects"]}
+    for typ in REQUIRED_SIZE_TYPES:
+        if typ not in present:
+            g.gap(f"no {typ} object measured")
     for o in sz["objects"]:
         typ, n = o.get("type"), o.get("bytes")
         label = o.get("label") or typ
@@ -665,6 +690,12 @@ def check_budget(b):
         g.gap("needs the lifetime target, the reply budget and the slices")
         return g
     params = b.get("params") or {}
+    names = [s.get("name") for s in slices if not s.get("reserve")]
+    if len(set(names)) != len(names):
+        g.fail("a budget term has more than one slice")
+    for term in REQUIRED_BUDGET_TERMS:
+        if term not in names:
+            g.gap(f"no slice for the {term} term")
 
     allocated = log2_sum([s["slice_log2"] for s in slices])
     if allocated > target + EPS:
@@ -779,7 +810,8 @@ REQUIRED_SOURCES = (
     "compiler round count", "logged round bundles", "public program profile",
     "independently reloaded profile", "compiler and rederive tests passed",
     "rederive census against the independent profile",
-    "authenticated originals receipt",
+    "authenticated originals receipt", "producing run",
+    "compiler input record", "independent reproduction",
 )
 
 
@@ -790,11 +822,15 @@ def check_candidate(ev, fp):
     open the files.  Re-checking them is the adapter's `verify` command.
     """
     g = Gate("candidate")
-    if not isinstance(ev.get("synthetic", False), bool):
+    if "synthetic" not in ev:
+        g.gap("the bundle does not declare \"synthetic\": false, so it is "
+              "treated as synthetic")
+        return g
+    if not isinstance(ev["synthetic"], bool):
         g.fail("synthetic must be true or false; any other value is treated "
                "as synthetic")
         return g
-    if ev.get("synthetic") is True:
+    if ev["synthetic"] is True:
         g.gap("the bundle is marked synthetic: its tapes, proofs and outcomes "
               "are placeholders, so the real evidence is missing")
         return g
@@ -881,8 +917,11 @@ def check_candidate(ev, fp):
         elif outcome == "not_run":
             g.gap(f"{label}: independent check not run ({s.get('check')})")
         else:
+            detail = s.get("detail")
+            if isinstance(detail, list):
+                detail = "; ".join(str(d) for d in detail[:5])
             g.fail(f"{label}: independent check {s.get('check')!r} ended "
-                   f"{outcome!r}")
+                   f"{outcome!r}" + (f" ({detail})" if detail else ""))
     if sources and verified == len(sources):
         g.attest(f"{verified} source digest(s) and check outcome(s) as "
                  "recorded by the adapter; its verify command repeats them")
@@ -946,8 +985,8 @@ def evaluate(ev):
     core = [g_det, g_fp, g_lin, g_close, g_ctl]
     gates = core + [g_size, g_bud, g_own, g_cand]
     statuses = [g.status for g in gates]
-    # Fail closed: only an absent flag or a literal false counts as real.
-    synthetic = ev.get("synthetic", False) is not False
+    # Fail closed: only a literal false counts as real.
+    synthetic = ev.get("synthetic") is not False
     consistent = all(g.status == PASS for g in core)
     bound = consistent and not synthetic and g_cand.status == PASS
     exit_code = 1 if FAIL in statuses else 2 if INCOMPLETE in statuses else 0
