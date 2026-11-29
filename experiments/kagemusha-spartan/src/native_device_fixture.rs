@@ -1253,9 +1253,13 @@ mod tests {
     /// instruction profile and live registers, the process CPU per
     /// instruction and point on one thread at each lane width, and the time of
     /// its `kind_degree + 1` evaluations on the pool. Paired runs compare word
-    /// multiplication with full field multiplication at the same points. It
-    /// also measures four-claim folds with and without ArchiveSent and compares
-    /// both restriction algorithms on the repeated points of one-proof steps.
+    /// multiplication with full field multiplication at the same points. It then
+    /// times `restrict` for random claims and for claims that keep `c2` zero,
+    /// under an honest mask, and for `c2`-zero claims under a mask that keeps
+    /// `c2` zero, which skips ArchiveSent. On the repeated points of one-proof
+    /// steps it times the fold's restriction under an honest mask against two
+    /// controls: the same restriction under a zero mask and the unmasked
+    /// cubic taken from the affine line through the pair.
     #[test]
     #[ignore = "requires KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS, an authenticated five-family bundle"]
     fn native_q_on_the_installed_bundle() {
@@ -1290,7 +1294,7 @@ mod tests {
                 );
                 let ((muls, scales, ops), (registers, slots)) =
                     (c.plan_stats(), c.plan_registers());
-                let m = poly.kind_degree(k, 3) + 1;
+                let m = poly.kind_degree(k) + 1;
                 let points: Vec<(Vec<F>, Vec<F>, Vec<F>)> = (0..m)
                     .map(|_| {
                         (
@@ -1378,10 +1382,12 @@ mod tests {
             // Random claims select every kind; claims that keep c2 zero (a
             // history without ArchiveSent: every fresh claim of the other
             // kinds and every accumulator folded from them) do not select
-            // ArchiveSent anywhere on the curve.
+            // ArchiveSent at the curve's four nodes. An honest mask is random
+            // in every coordinate, so past the nodes it selects ArchiveSent
+            // too; only a mask that keeps c2 zero leaves the skip in place.
             let n = poly.n();
             let c2 = poly.c2_at();
-            for archive in [true, false] {
+            for (archive, honest) in [(true, true), (false, true), (false, false)] {
                 let claims: [Claim<F>; 4] = std::array::from_fn(|_| {
                     let mut point: Vec<F> = (0..n).map(|_| rng.scalar()).collect();
                     if let (false, Some(j)) = (archive, c2) {
@@ -1392,10 +1398,15 @@ mod tests {
                         value: F::ZERO,
                     }
                 });
-                let (q, wall, cpu) = timed(|| crate::deferral::restrict(poly, &claims));
+                let mut mask: Vec<F> = (0..n).map(|_| rng.scalar()).collect();
+                if let (false, Some(j)) = (honest, c2) {
+                    mask[j] = F::ZERO;
+                }
+                let (q, wall, cpu) = timed(|| crate::deferral::restrict(poly, &claims, &mask));
                 println!(
-                    "native q {name}, {} claims: degree {} ({} coefficients); restrict on the pool {wall:.3} s wall {cpu:.3} s CPU; every kind on the pool: {pool_cpu:.3} s CPU, {pool_wall:.3} s wall",
+                    "native q {name}, {} claims, {} mask: degree {} ({} coefficients); restrict on the pool {wall:.3} s wall {cpu:.3} s CPU; every kind on the pool: {pool_cpu:.3} s CPU, {pool_wall:.3} s wall",
                     if archive { "random" } else { "c2 = 0" },
+                    if honest { "honest" } else { "c2 = 0" },
                     poly.degree(),
                     q.len()
                 );
@@ -1423,26 +1434,39 @@ mod tests {
                     value: F::ZERO,
                 };
                 let claims = [inherited.clone(), fresh.clone(), inherited, fresh];
+                // The fold's restriction under an honest mask (0) and the same
+                // restriction under a zero mask (1), which commits the unmasked
+                // cubic of the one-proof layout followed by zeros.
+                let honest: Vec<F> = (0..n).map(|_| rng.scalar()).collect();
+                let zero = vec![F::ZERO; n];
+                let cubic = 3 * poly.degree() / crate::deferral::CURVE_DEGREE;
                 let mut samples = [[0.0; 2]; 2];
                 for round in 0..2 {
-                    let mut outputs = Vec::new();
-                    for variant in [round, 1 - round] {
+                    let order = if round == 0 { [0, 1] } else { [1, 0] };
+                    let mut outputs: [Vec<F>; 2] = Default::default();
+                    for variant in order {
                         let (q, _, cpu) = timed(|| match variant {
-                            0 => crate::deferral::restrict(poly, &claims),
-                            _ => crate::deferral::restrict_repeated_pair(
-                                poly,
-                                &claims[0].point,
-                                &claims[1].point,
-                            ),
+                            0 => crate::deferral::restrict(poly, &claims, &honest),
+                            _ => crate::deferral::restrict(poly, &claims, &zero),
                         });
                         samples[variant][round] = cpu;
-                        outputs.push(q);
+                        outputs[variant] = q;
                     }
-                    assert_eq!(outputs[0], outputs[1], "{name} {step}: all q coefficients");
+                    let [masked, unmasked] = &outputs;
+                    assert_eq!(masked.len(), poly.degree() + 1);
+                    assert!(
+                        unmasked[cubic + 1..].iter().all(|v| *v == F::ZERO),
+                        "{name} {step}: no quartic part without a mask"
+                    );
+                    assert_ne!(
+                        masked[..=cubic],
+                        unmasked[..=cubic],
+                        "{name} {step}: a masked fold leaves the unmasked cubic"
+                    );
                 }
-                let [cubic, line] = samples.map(|[a, b]| (a + b) / 2.0);
+                let [masked, unmasked] = samples.map(|[a, b]| (a + b) / 2.0);
                 println!(
-                    "native q {name}, one-proof {step}: mean CPU across two alternating runs, generic cubic {cubic:.3} s, repeated pair {line:.3} s"
+                    "native q {name}, one-proof {step}: mean CPU across two alternating runs, masked quartic {masked:.3} s, zero-mask quartic {unmasked:.3} s"
                 );
             }
         }

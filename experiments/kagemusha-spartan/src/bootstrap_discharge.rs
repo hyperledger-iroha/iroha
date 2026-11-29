@@ -1442,7 +1442,7 @@ mod tests {
         );
         eprintln!(
             "{side}-Bootstrap program: sx {bsx} sz {bsz} degrees {bdeg:?}; {bops} instructions ({bm} products, {bs} constant scales); grid {} points",
-            3 * (bsx + bsz + bdeg.0 + bdeg.1) + 1
+            crate::deferral::CURVE_DEGREE * (bsx + bsz + bdeg.0 + bdeg.1) + 1
         );
     }
 

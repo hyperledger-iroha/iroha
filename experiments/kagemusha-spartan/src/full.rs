@@ -1816,6 +1816,8 @@ mod tests {
         let kinds: [_; deferral::MAX_KINDS] = std::array::from_fn(|_| toy_kind(shape));
         let mut poly = deferral::MatPoly::new(kinds);
         let acc = sample_acc(&poly, b"noncorner inherited matrix claim");
+        // The fold's private first-phase mask, one element per coordinate.
+        let mask = deferral::test_mask::<Fq>(poly.n());
         let evaluations = Arc::new(AtomicUsize::new(0));
         let own_kind = &mut poly.kinds[ARCHIVE_SENT];
         let calls = evaluations.clone();
@@ -1868,13 +1870,14 @@ mod tests {
                 &[(&shape, &inst, &tr, &sc, &acc)],
                 &[(ARCHIVE_SENT, KindSet::Fixed)],
                 (shared, kind_at),
+                &mask,
             )
         };
         let fold = build(&poly, false);
         assert_eq!(evaluations.load(Ordering::Relaxed), 1);
         assert_eq!(fold.claims[1], fold.claims[3]);
         assert_eq!(fold.claims[1].value, poly.eval(&fold.claims[1].point));
-        let output = deferral::fold_output(&fold.claims, &fold.q, rng.scalar());
+        let output = deferral::fold_output(&fold.claims, &fold.mask, &fold.q, rng.scalar());
         assert_eq!(output.value, poly.eval(&output.point));
 
         // A warm-up hop changes another kind's polynomial. Its inherited
@@ -1889,7 +1892,7 @@ mod tests {
         for (t, claim) in warmup.claims.iter().enumerate() {
             assert_eq!(deferral::horner(&warmup.q, Fq::from(t as u64)), claim.value);
         }
-        let output = deferral::fold_output(&warmup.claims, &warmup.q, rng.scalar());
+        let output = deferral::fold_output(&warmup.claims, &warmup.mask, &warmup.q, rng.scalar());
         assert_ne!(output.value, poly.eval(&output.point));
 
         let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3348,6 +3351,9 @@ pub struct TracedPair {
 mod generator_integration;
 pub(crate) use generator_integration::inherited_generator_claim_from_io;
 pub use generator_integration::{GeneratorFolds, inherited_generator_claim};
+pub(crate) use generator_integration::{
+    PRIMARY_MATRIX_MASK, SECONDARY_MATRIX_MASK, benchmark_matrix_fold_mask,
+};
 #[path = "incoming_codec.rs"]
 mod incoming_codec;
 
@@ -4839,6 +4845,14 @@ fn p_circuit_impl(
         .zip(&scalars)
         .map(|(pr, sc)| (&pr.shape_p, &pr.inst_p, &pr.tr_p, sc, &pr.acc_p))
         .collect();
+    let benchmark_mask: Vec<Fp>;
+    let matrix_mask: &[Fp] = match generators {
+        Some(g) => &g.matrix_mask_p[..],
+        None => {
+            benchmark_mask = benchmark_matrix_fold_mask(PRIMARY_MATRIX_MASK, gens.defer_p.n());
+            &benchmark_mask
+        }
+    };
     let defer = defer_into_mode::<iroha_pasta::Eq>(
         &mut w,
         gfam,
@@ -4846,6 +4860,7 @@ fn p_circuit_impl(
         &proofs,
         &kinds,
         (shared, kind_at),
+        matrix_mask,
         incoming.map(|v| v.primary_matrix),
     );
     let linked: Vec<(bool, usize)> = pairs
@@ -5148,6 +5163,8 @@ pub struct DeferIdx<S> {
     /// The four claims in curve order: proof 0's accumulator and fresh claim,
     /// proof 1's.
     pub claims: [crate::deferral::Claim<S>; 4],
+    /// The fold's private mask (first phase), one element per coordinate.
+    pub mask: Vec<S>,
     pub q: Vec<S>,
     /// Seconds to compute q natively (deg q + 1 evaluations of P).
     pub q_secs: f64,
@@ -5690,11 +5707,12 @@ pub fn defer_into<C: iroha_pasta::PastaCurve>(
     )],
     kinds: &[SlotKind],
     kind_shared: (usize, usize),
+    mask: &[crate::ipa::F<C>],
 ) -> DeferIdx<crate::ipa::F<C>>
 where
     crate::ipa::F<C>: Scalar,
 {
-    defer_into_mode(w, gfam, poly, proofs, kinds, kind_shared, None)
+    defer_into_mode(w, gfam, poly, proofs, kinds, kind_shared, mask, None)
 }
 
 /// Fold the predecessor and, for a total incoming slot, replace its inherited
@@ -5719,6 +5737,7 @@ fn defer_into_mode<C: iroha_pasta::PastaCurve>(
     )],
     kinds: &[SlotKind],
     kind_shared: (usize, usize),
+    mask: &[crate::ipa::F<C>],
     corrected_incoming: Option<crate::ipa::F<C>>,
 ) -> DeferIdx<crate::ipa::F<C>>
 where
@@ -5788,13 +5807,16 @@ where
     }
     let claims: [Claim<S<C>>; 4] = claims.try_into().map_err(|_| ()).unwrap();
     let q_clock = std::time::Instant::now();
+    assert_eq!(
+        mask.len(),
+        n,
+        "one fold mask element per accumulator coordinate"
+    );
     // The one-proof layout repeats the predecessor's two points in slots 2
-    // and 3. Its cubic traverses the line through the first two points.
-    let mut q = if proofs.len() == 1 {
-        deferral::restrict_repeated_pair(poly, &claims[0].point, &claims[1].point)
-    } else {
-        deferral::restrict(poly, &claims)
-    };
+    // and 3, but its fold curve adds `Z4(t) mask` in every coordinate and so
+    // leaves the line through those points: every fold takes the general
+    // restriction on its masked curve.
+    let mut q = deferral::restrict(poly, &claims, mask);
     let q_secs = q_clock.elapsed().as_secs_f64();
     // A claim false on this polynomial (an accumulator from a hop whose
     // polynomial differs, before the chain restarts from a Bootstrap at the
@@ -5819,7 +5841,7 @@ where
             }
         }
     }
-    let fold = deferral::fold_arrays(w, gfam, &claims, &q);
+    let fold = deferral::fold_arrays(w, gfam, &claims, mask, &q);
     let nc = 1usize << w.arrays[fold.coords].rho;
     let on: Vec<S<C>> = (0..nc)
         .map(|j| if j < n { one } else { S::<C>::ZERO })
@@ -6031,6 +6053,7 @@ where
         fold,
         late,
         claims,
+        mask: mask.to_vec(),
         q,
         q_secs,
         incoming_validity,
@@ -6679,6 +6702,14 @@ fn s_circuit_impl(
         .zip(&scalars)
         .map(|(pr, sc)| (&pr.shape_s, &pr.inst_s, &pr.tr_s, sc, &pr.acc_s))
         .collect();
+    let benchmark_mask: Vec<crate::verifier::Fq>;
+    let matrix_mask: &[crate::verifier::Fq] = match generators {
+        Some(g) => &g.matrix_mask_s[..],
+        None => {
+            benchmark_mask = benchmark_matrix_fold_mask(SECONDARY_MATRIX_MASK, gens.defer_s.n());
+            &benchmark_mask
+        }
+    };
     let defer = defer_into_mode::<Pallas>(
         &mut w,
         gfam,
@@ -6686,6 +6717,7 @@ fn s_circuit_impl(
         &proofs,
         &kinds,
         (shared, kind_at),
+        matrix_mask,
         incoming.map(|v| v.secondary_matrix),
     );
     let linked: Vec<(bool, usize)> = pairs

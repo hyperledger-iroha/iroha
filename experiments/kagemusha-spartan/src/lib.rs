@@ -2856,7 +2856,7 @@ fn deferral_note<S: fs::Scalar>(
     let _ = r1cs::Circuit::instantiate(c, &c.shape, &ch, Some(&mut w));
     let out = deferral::read_output(c, &d.fold, &w);
     assert!(
-        out == deferral::fold_output(&d.claims, &d.q, ch[1]),
+        out == deferral::fold_output(&d.claims, &d.mask, &d.q, ch[1]),
         "the circuit's fold is the native fold"
     );
     let holds = poly.eval(&out.point) == out.value;
@@ -2917,7 +2917,9 @@ fn deferral_note<S: fs::Scalar>(
     // uniform circuits like this one; its compiled evaluation stands in for
     // both.
     let per_eval = plan_call_time(c, 20);
-    let m = 3 * (c.shape.sx + c.shape.sz() + c.challenge_degrees().0 + c.challenge_degrees().1) + 1;
+    let m = deferral::CURVE_DEGREE
+        * (c.shape.sx + c.shape.sz() + c.challenge_degrees().0 + c.challenge_degrees().1)
+        + 1;
     let mut rng = SpikeRng::new(b"deferral batched");
     let pts: Vec<(Vec<S>, Vec<S>, Vec<S>)> = (0..m)
         .map(|_| {
@@ -2967,12 +2969,13 @@ fn q_bench<S: fs::Scalar>(
     name: &str,
     poly: &deferral::MatPoly<S>,
     claims: &[deferral::Claim<S>; 4],
+    mask: &[S],
 ) {
     let one = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .expect("a one-thread pool");
-    let q0 = deferral::restrict_pointwise(poly, claims);
+    let q0 = deferral::restrict_pointwise(poly, claims, mask);
     let variants: [(&str, usize, bool); 4] = [
         ("4 lanes, 1 thread", 4, false),
         ("8 lanes, 1 thread", 8, false),
@@ -2983,16 +2986,16 @@ fn q_bench<S: fs::Scalar>(
     let (mut base, mut times) = (Vec::new(), vec![Vec::new(); variants.len()]);
     for _ in 0..rounds {
         let clock = Instant::now();
-        let q = deferral::restrict_pointwise(poly, claims);
+        let q = deferral::restrict_pointwise(poly, claims, mask);
         base.push(clock.elapsed().as_secs_f64());
         assert!(q == q0, "the pointwise q repeats");
         for (v, &(_, lanes, all)) in variants.iter().enumerate() {
             uniform::set_q_lanes(lanes);
             let clock = Instant::now();
             let q = if all {
-                deferral::restrict(poly, claims)
+                deferral::restrict(poly, claims, mask)
             } else {
-                one.install(|| deferral::restrict(poly, claims))
+                one.install(|| deferral::restrict(poly, claims, mask))
             };
             times[v].push(clock.elapsed().as_secs_f64());
             assert!(q == q0, "the batched q is the pointwise q");
@@ -3736,10 +3739,25 @@ fn run_fixed_point() {
                     tape(&cv)
                 );
             }
-            q_bench("P-recv", &gens.defer_p, &idx.defer.claims);
-            q_bench("S-recv", &gens.defer_s, &sidx.defer.claims);
-            q_bench("P-send", &gens.defer_p, &idx_t.defer.claims);
-            q_bench("S-send", &gens.defer_s, &sidx_t.defer.claims);
+            q_bench("P-recv", &gens.defer_p, &idx.defer.claims, &idx.defer.mask);
+            q_bench(
+                "S-recv",
+                &gens.defer_s,
+                &sidx.defer.claims,
+                &sidx.defer.mask,
+            );
+            q_bench(
+                "P-send",
+                &gens.defer_p,
+                &idx_t.defer.claims,
+                &idx_t.defer.mask,
+            );
+            q_bench(
+                "S-send",
+                &gens.defer_s,
+                &sidx_t.defer.claims,
+                &sidx_t.defer.mask,
+            );
             if gens.keys_p.is_some() {
                 let hop_c = [
                     (Arc::new(cp), Arc::new(cs)),
