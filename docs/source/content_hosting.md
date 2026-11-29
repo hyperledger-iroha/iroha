@@ -24,6 +24,13 @@ individual files directly from Torii.
   `X-Iroha-Timestamp-Ms`, `X-Iroha-Nonce`) for the signed account; Torii also
   rejects stale timestamps and replayed nonces. Missing/expired bundles return
   404.
+- **Payload isolation**: bundle bytes and their MIME type come from the
+  publisher, so every served payload carries `X-Content-Type-Options: nosniff`
+  and `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups
+  allow-downloads; frame-ancestors 'none'`. Scripts inside a bundle keep
+  working, but the document gets a unique opaque origin instead of the Torii
+  origin, so a published `.html` entry cannot read other bundles' site data or
+  call the node API as the gateway origin.
 - **CLI**: `iroha content publish --bundle <path.tar>` (or `--root <dir>`) now
   auto-generates a manifest, emits optional `--manifest-out/--bundle-out`, and
   accepts `--auth`, `--cache-max-age-secs`, `--dataspace`, `--lane`, `--immutable`,
