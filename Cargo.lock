@@ -5503,9 +5503,7 @@ name = "iroha_schema_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "darling",
- "iroha_derive",
  "iroha_schema",
- "manyhow",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
