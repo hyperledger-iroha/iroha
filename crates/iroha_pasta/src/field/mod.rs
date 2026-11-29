@@ -422,7 +422,7 @@ macro_rules! impl_pasta_field {
 
         impl From<u64> for $name {
             fn from(val: u64) -> Self {
-                Self(cios::to_mont(&[val, 0, 0, 0], &MODULUS))
+                Self(cios::word_to_mont(val, &MODULUS))
             }
         }
 
