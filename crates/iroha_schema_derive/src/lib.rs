@@ -695,41 +695,29 @@ fn metadata(
 }
 /// Returns types for which schema should be called and metadata for tuplestruct
 fn metadata_for_tuplestructs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, TokenStream) {
-    let fields = fields.iter().filter_map(convert_field_to_codegen);
-    let fields_ty = fields.clone().map(|field| field.ty).collect();
-    let types = fields
+    let types: Vec<_> = fields
+        .iter()
+        .filter_map(convert_field_to_codegen)
         .map(|field| field.ty)
-        .map(|ty| quote! { core::any::TypeId::of::<#ty>()});
+        .collect();
     let expr = quote! {
-        iroha_schema::Metadata::Tuple(
-            iroha_schema::UnnamedFieldsMeta {
-                types: {
-                    let mut types = Vec::new();
-                    #( types.push(#types); )*
-                    types
-                }
-            }
-        )
+        iroha_schema::Metadata::Tuple(iroha_schema::UnnamedFieldsMeta {
+            types: const { &[#(core::any::TypeId::of::<#types>()),*] }.to_vec(),
+        })
     };
-    (fields_ty, expr)
+    (types, expr)
 }
 /// Returns types for which schema should be called and metadata for struct
 fn metadata_for_structs(fields: &[IntoSchemaField]) -> (Vec<syn::Type>, TokenStream) {
-    let fields = fields.iter().filter_map(convert_field_to_codegen);
-    let declarations = fields.clone().map(|field| field_to_declaration(&field));
-    let fields_ty = fields.map(|field| field.ty).collect();
+    let (names, types): (Vec<_>, Vec<_>) = fields
+        .iter()
+        .filter_map(convert_field_to_codegen)
+        .map(|field| (field.ident.expect("named field").to_string(), field.ty))
+        .unzip();
     let expr = quote! {
-        iroha_schema::Metadata::Struct(
-            iroha_schema::NamedFieldsMeta {
-                declarations: {
-                    let mut declarations = Vec::new();
-                    #( declarations.push(#declarations); )*
-                    declarations
-                }
-            }
-        )
+        iroha_schema::Metadata::named_fields(const { &[#((#names, core::any::TypeId::of::<#types>())),*] })
     };
-    (fields_ty, expr)
+    (types, expr)
 }
 /// Takes variant fields and gets its type
 fn variant_field(fields: &IntoSchemaFields, discriminant: u32) -> Option<syn::Type> {
@@ -793,65 +781,33 @@ fn metadata_for_enums(
     variants: &[IntoSchemaVariant],
     discriminants: &[u32],
 ) -> (Vec<syn::Type>, TokenStream) {
-    let variant_exprs: Vec<_> = variants
+    let mut fields_ty = Vec::new();
+    let variant_exprs = variants
         .iter()
         .zip(discriminants.iter().copied())
         .filter(|(variant, _)| !variant.codec_attrs.skip)
         .map(|(variant, discriminant)| {
-            let name = &variant.ident;
-            let name_str = name.to_string();
-            let tag_value = variant
-                .norito_attrs
-                .rename
-                .clone()
-                .or_else(|| {
-                    norito_attrs
-                        .rename_all
-                        .as_ref()
-                        .map(|rule| rule.apply(&name_str))
-                })
-                .unwrap_or(name_str);
-            let tag_lit = syn::LitStr::new(&tag_value, Span::call_site());
-            let ty = variant_field(&variant.fields, discriminant).map_or_else(
-                || quote! { None },
-                |ty| quote! { Some(core::any::TypeId::of::<#ty>()) },
-            );
-            quote! {
-                iroha_schema::EnumVariant {
-                    tag: String::from(#tag_lit),
-                    discriminant: #discriminant,
-                    ty: #ty,
-                }
-            }
-        })
-        .collect();
-    let fields_ty = variants
-        .iter()
-        .zip(discriminants.iter().copied())
-        .filter(|(variant, _)| !variant.codec_attrs.skip)
-        .filter_map(|(variant, discriminant)| variant_field(&variant.fields, discriminant))
-        .collect::<_>();
+            let name = variant.ident.to_string();
+            let tag = variant.norito_attrs.rename.clone().unwrap_or_else(|| {
+                norito_attrs
+                    .rename_all
+                    .as_ref()
+                    .map(|rule| rule.apply(&name))
+                    .unwrap_or(name)
+            });
+            let ty = if let Some(ty) = variant_field(&variant.fields, discriminant) {
+                let id = quote! { Some(core::any::TypeId::of::<#ty>()) };
+                fields_ty.push(ty);
+                id
+            } else {
+                quote! { None }
+            };
+            quote! { (#tag, #discriminant, #ty) }
+        });
     let expr = quote! {
-        iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
-            variants: {
-                let mut variants = Vec::new();
-                #( variants.push(#variant_exprs); )*
-                variants
-            }
-        })
+        iroha_schema::Metadata::enum_variants(const { &[#(#variant_exprs),*] })
     };
     (fields_ty, expr)
-}
-/// Generates declaration for field
-fn field_to_declaration(field: &CodegenField) -> TokenStream {
-    let ident = field.ident.as_ref().expect("Field to declaration");
-    let ty = &field.ty;
-    quote! {
-        iroha_schema::Declaration {
-            name: String::from(stringify!(#ident)),
-            ty: core::any::TypeId::of::<#ty>(),
-        }
-    }
 }
 fn explicit_variant_discriminant(
     emitter: &mut Emitter,
@@ -973,7 +929,7 @@ mod tests {
         assert!(text.contains("EnumPayload < 1u32 >"), "{text}");
         assert!(!text.contains("EnumPayload < 2u32 >"), "{text}");
         assert!(text.contains("Metadata :: Tuple"), "{text}");
-        assert!(text.contains("Metadata :: Struct"), "{text}");
+        assert!(text.contains("Metadata :: named_fields"), "{text}");
     }
     #[test]
     fn shared_container_flags_are_accepted() {
