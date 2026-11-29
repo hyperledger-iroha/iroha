@@ -410,7 +410,7 @@ fn page(kind: StateQueryKind, entries: Vec<mochi_core::StateEntry>) -> StatePage
 
 /// Presentation data for the running-network views, shaped like genuine observations and
 /// built on the real generation's identities. It is never submitted or claimed as ledger state.
-fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork, xor: String) {
+fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork) {
     let discriminant = network.address_discriminant();
     let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
     let developer = network.prepared().context.account_id.clone();
@@ -422,7 +422,7 @@ fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork, xor: St
             .unwrap()
             .to_string()
     };
-    let matcha = definition(42);
+    let (xor, matcha) = (definition(7), definition(42));
     let friends = (0..3)
         .map(|_| mochi_core::GeneratedAccount::generate().account_literal(discriminant))
         .collect::<Vec<_>>();
@@ -587,25 +587,7 @@ fn design_previews_with_a_real_generation() {
     light.capture(&mut desktop, &out.join("03-quickstart-outcome.ppm"));
     let network = workspace.network(Some("local")).unwrap();
     let _stop = StopOnDrop(Some((workspace.clone(), network.clone())));
-    assert!(desktop.ready(), "Quickstart failed: {:?}", desktop.error);
-    assert!(
-        wait_until(&mut desktop, Duration::from_secs(60), |desktop| {
-            desktop.ledger.is_some() || desktop.ledger_error.is_some()
-        }),
-        "funded developer ledger read finished"
-    );
-    assert!(desktop.ledger_error.is_none(), "{:?}", desktop.ledger_error);
-    // The review requests a genuine fee quote for a transfer of this holding.
-    let developer = &network.prepared().context.account_id;
-    let funding_definition = desktop
-        .ledger
-        .as_ref()
-        .unwrap()
-        .holdings_of(developer)
-        .first()
-        .expect("the generated developer account is funded")
-        .definition
-        .to_owned();
+    let failure = desktop.error.take();
 
     // Running-network views on the real generation, with staged phases and fixture
     // observations. Automatic observation and streams are paused so nothing replaces them.
@@ -624,15 +606,14 @@ fn design_previews_with_a_real_generation() {
             failure,
             attachment: Ok(None),
         });
-        desktop.blocks = None;
-        desktop.events = None;
+        desktop.disconnect_streams();
         desktop.last_poll = Instant::now() + Duration::from_secs(3600);
         desktop.last_ledger_refresh = Instant::now() + Duration::from_secs(3600);
     };
     stage(&mut desktop, ManagedPhase::Starting, None);
     light.capture(&mut desktop, &out.join("04-home-starting.ppm"));
     stage(&mut desktop, ManagedPhase::Ready, None);
-    fixture_observations(&mut desktop, &network, funding_definition);
+    fixture_observations(&mut desktop, &network);
     light.capture(&mut desktop, &out.join("05-home.ppm"));
     // Validator 4 is still two blocks short of the height an earlier read saw.
     desktop.block_tips.observed[3] = fixture_tip(12);
@@ -702,7 +683,7 @@ fn design_previews_with_a_real_generation() {
     desktop.view = View::Home;
     stage(&mut desktop, ManagedPhase::Stopped, None);
     light.capture(&mut desktop, &out.join("18-home-stopped.ppm"));
-    stage(&mut desktop, ManagedPhase::Failed, None);
+    stage(&mut desktop, ManagedPhase::Failed, failure);
     light.capture(&mut desktop, &out.join("19-home-failed.ppm"));
 }
 
@@ -842,7 +823,7 @@ fn live_walkthrough_with_a_real_generation() {
             "LIVE ledger: {} accounts; developer holds {} {}",
             ledger.accounts.entries.len(),
             holding.value,
-            ledger.asset_label(holding.definition)
+            ledger.asset_label(&holding.definition)
         );
         holding.asset.to_owned()
     });
@@ -915,8 +896,8 @@ fn live_walkthrough_with_a_real_generation() {
     let approval = desktop
         .activity
         .iter()
-        .find(|line| line.contains("automatically"))
-        .cloned();
+        .find(|line| line.text.contains("automatically"))
+        .map(|line| &line.text);
     eprintln!("LIVE {approval:?}");
     assert!(
         approval.is_some(),

@@ -217,16 +217,17 @@ mod tests {
 
     #[test]
     fn fixed_exponents_and_signed_roots_match_the_oracle() {
-        use ff::{PrimeField, PrimeFieldBits};
+        use ff::PrimeField;
+        use num_bigint::BigUint;
 
         fn check<F, Oracle>()
         where
-            F: super::SqrtField + PrimeField<Repr = [u8; 32]> + PrimeFieldBits,
+            F: super::SqrtField + PrimeField<Repr = [u8; 32]>,
             Oracle: PrimeField<Repr = [u8; 32]>,
         {
-            // Dropping the low S + 1 bits of m - 1 gives (t - 1) / 2.
-            let modulus_minus_one = (-F::ONE).to_le_bits();
-            let exponent = &modulus_minus_one[(F::S + 1) as usize..];
+            // In canonical integer form, -1 is exactly the modulus minus one.
+            let exponent =
+                (BigUint::from_bytes_le(&(-F::ONE).to_repr()) >> (F::S + 1)).to_u64_digits();
             let inputs = [
                 F::ZERO,
                 F::ONE,
@@ -236,10 +237,7 @@ mod tests {
                 F::from(37),
             ];
             for x in inputs {
-                let power = exponent.iter().rev().fold(F::ONE, |acc, bit| {
-                    if *bit { acc.square() * x } else { acc.square() }
-                });
-                assert_eq!(x.pow_by_t_minus1_over2(), power);
+                assert_eq!(x.pow_by_t_minus1_over2(), x.pow_vartime(&exponent));
                 let ox = Oracle::from_repr(x.to_repr()).unwrap();
                 let (square, root) = x.sqrt_alt();
                 let (expected_square, expected_root) = ox.sqrt_alt();

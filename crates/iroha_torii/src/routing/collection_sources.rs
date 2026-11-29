@@ -804,12 +804,12 @@ fn execute_prepared_collection_local(
                 (
                     entry_after_cursor(asset_id, after.as_ref(), descending),
                     visibility.allows_asset(&world, asset_id).then(|| {
-                        asset_holder_row(&live_asset_holder_item(
+                        live_asset_holder_row(
                             asset_id,
                             value.as_ref(),
-                            &asset_literal,
+                            (&definition, asset_literal.as_str()),
                             asset_alias.as_ref(),
-                        ))
+                        )
                     }),
                 )
             });
@@ -2075,20 +2075,58 @@ fn account_asset_row(item: &AccountAssetListItem) -> Map {
     row
 }
 
-fn asset_holder_row(item: &AssetHolderListItem) -> Map {
+/// One live holder row of `asset_id`'s balance partition.
+///
+/// The partition literal is [`AssetId::canonical_literal`],
+/// `<definition>#<account>[#dataspace:<id>]`, whose first two segments are the
+/// row's `asset` and `account_id` texts; when the partition belongs to
+/// `definition` (whose text is `asset`) each identity is therefore rendered
+/// once. Every string owns exactly its length, like the clones this row used
+/// to be built from, so the engine's capacity-based row charges are unchanged.
+fn live_asset_holder_row(
+    asset_id: &AssetId,
+    quantity: &iroha_primitives::numeric::Quantity,
+    (definition, asset): (&AssetDefinitionId, &str),
+    asset_alias: Option<&String>,
+) -> Map {
+    // `AssetId` uniquely keys `(account, definition, scope)`, so one indexed asset entry is
+    // already one holder partition; retaining a second aggregation map cannot combine rows.
+    let account = asset_id.account().to_string();
+    let scope = asset_balance_scope_literal(asset_id.scope());
+    let partition_id = if asset_id.definition() == definition {
+        let suffix = match asset_id.scope() {
+            iroha_data_model::asset::AssetBalanceScope::Global => None,
+            iroha_data_model::asset::AssetBalanceScope::Dataspace(_) => Some(scope.as_str()),
+        };
+        let length = asset.len() + 1 + account.len() + suffix.map_or(0, |text| 1 + text.len());
+        let mut literal = String::with_capacity(length);
+        literal.push_str(asset);
+        literal.push('#');
+        literal.push_str(&account);
+        if let Some(text) = suffix {
+            literal.push('#');
+            literal.push_str(text);
+        }
+        literal
+    } else {
+        exact_text(asset_id.canonical_literal())
+    };
     let mut row = Map::new();
-    row.insert("id".into(), Value::from(item.partition_id.clone()));
-    row.insert("account_id".into(), Value::from(item.canonical_id.clone()));
-    row.insert("asset".into(), Value::from(item.asset.clone()));
+    row.insert("id".into(), Value::from(partition_id));
+    row.insert("account_id".into(), Value::from(exact_text(account)));
+    row.insert("asset".into(), Value::from(asset.to_owned()));
     row.insert(
         "asset_alias".into(),
-        item.asset_alias
-            .as_ref()
-            .map_or(Value::Null, |alias| Value::from(alias.clone())),
+        asset_alias.map_or(Value::Null, |alias| Value::from(alias.clone())),
     );
-    row.insert("scope".into(), Value::from(item.scope.clone()));
-    row.insert("quantity".into(), Value::from(item.quantity.to_string()));
+    row.insert("scope".into(), Value::from(exact_text(scope)));
+    row.insert("quantity".into(), Value::from(quantity.to_string()));
     row
+}
+
+/// `text` owning exactly its length, as a clone of it would.
+fn exact_text(text: String) -> String {
+    text.into_boxed_str().into_string()
 }
 
 /// Bound every account membership, role membership and expanded permission before
@@ -2721,6 +2759,114 @@ mod tests {
         let mut rose_ids = rose_ids;
         rose_ids.sort();
         (state, rose, rose_ids)
+    }
+
+    /// The live holder row as it was built before identities were rendered once:
+    /// a formatted list item whose strings were then cloned into the row.
+    fn reference_holder_row(
+        asset_id: &dm::AssetId,
+        quantity: &Quantity,
+        asset: &str,
+        asset_alias: Option<&String>,
+    ) -> Map {
+        let fields = [
+            ("id", asset_id.canonical_literal()),
+            ("account_id", asset_id.account().to_string()),
+            ("asset", asset.to_owned()),
+            ("scope", asset_balance_scope_literal(asset_id.scope())),
+        ];
+        let mut row: Map = fields
+            .iter()
+            .map(|(key, value)| ((*key).into(), Value::from(value.clone())))
+            .collect();
+        row.insert(
+            "asset_alias".into(),
+            asset_alias.map_or(Value::Null, |alias| Value::from(alias.clone())),
+        );
+        row.insert("quantity".into(), Value::from(quantity.to_string()));
+        row
+    }
+
+    #[test]
+    fn live_holder_rows_keep_the_partition_literal_and_exact_string_charges() {
+        let definition = |name: &str| {
+            dm::AssetDefinitionId::derive_from_components(
+                domain_id("holders"),
+                name.parse().unwrap(),
+            )
+        };
+        let (rose, tulip) = (definition("rose"), definition("tulip"));
+        let asset = rose.to_string();
+        let alias = "rose#holders.universal".to_owned();
+        let scoped = |seed, scope| dm::AssetId::with_scope(rose.clone(), authority(seed), scope);
+        for (asset_id, quantity) in [
+            (
+                dm::AssetId::new(rose.clone(), authority(0xE1)),
+                Quantity::from(3_u32),
+            ),
+            (
+                scoped(
+                    0xE2,
+                    iroha_data_model::asset::AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
+                ),
+                "1234.5678".parse().unwrap(),
+            ),
+            (
+                scoped(
+                    0xE3,
+                    iroha_data_model::asset::AssetBalanceScope::Dataspace(DataSpaceId::new(
+                        u64::MAX,
+                    )),
+                ),
+                Quantity::zero(),
+            ),
+            // A partition of another definition keeps its own complete literal.
+            (
+                dm::AssetId::new(tulip.clone(), authority(0xE4)),
+                Quantity::from(9_u32),
+            ),
+        ] {
+            for asset_alias in [None, Some(&alias)] {
+                let row = live_asset_holder_row(
+                    &asset_id,
+                    &quantity,
+                    (&rose, asset.as_str()),
+                    asset_alias,
+                );
+                let reference = reference_holder_row(&asset_id, &quantity, &asset, asset_alias);
+                assert_eq!(
+                    norito::json::to_vec(&row).unwrap(),
+                    norito::json::to_vec(&reference).unwrap()
+                );
+                assert_eq!(
+                    row["id"].as_str(),
+                    Some(asset_id.canonical_literal().as_str())
+                );
+                // The engine charges retained rows by string capacity.
+                for (field, value) in &reference {
+                    if let Value::String(expected) = value {
+                        let Some(Value::String(actual)) = row.get(field) else {
+                            panic!("`{field}` must stay a string");
+                        };
+                        assert_eq!(actual.capacity(), expected.capacity(), "`{field}` charge");
+                    }
+                }
+                assert_eq!(
+                    collections::memory::map_heap_bytes(&row).unwrap(),
+                    collections::memory::map_heap_bytes(&reference).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_text_owns_exactly_its_length() {
+        let mut text = String::with_capacity(64);
+        text.push_str("dataspace:7");
+        let exact = exact_text(text);
+        assert_eq!(exact, "dataspace:7");
+        assert_eq!(exact.capacity(), exact.len());
+        assert_eq!(exact_text(String::new()).capacity(), 0);
     }
 
     #[tokio::test]

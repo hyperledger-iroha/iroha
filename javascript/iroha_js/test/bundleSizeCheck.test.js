@@ -377,6 +377,7 @@ test("browser graph audit derives every explicit browser-conditioned package exp
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   );
   assert.deepEqual(listExplicitBrowserExports(pkg), [
+    { target: "./dist/anonymousBallot.js", subpaths: ["./anonymous-ballot"] },
     { target: "./dist/nft.js", subpaths: ["./nft"] },
     { target: "./dist/public/address.js", subpaths: ["./address"] },
     { target: "./dist/browser.js", subpaths: ["./browser"] },
@@ -567,10 +568,14 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
     [],
   );
   const inputs = Object.keys(result.metafile.inputs);
-  for (const owner of ["dist/sccpRead.js", "dist/toriiErrorEnvelope.js"]) {
+  for (const owner of [
+    "dist/anonymousBallot.js",
+    "dist/sccpRead.js",
+    "dist/toriiErrorEnvelope.js",
+  ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 129);
+  assert.equal(inputs.length, 130);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",

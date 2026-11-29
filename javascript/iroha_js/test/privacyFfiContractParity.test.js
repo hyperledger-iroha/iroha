@@ -54,8 +54,11 @@ test("native SDK archives expose local compiled profiles without synthesizing re
       /\n#\[cfg\(test\)\]\nmod tests\s*\{[\s\S]*?\n\}\n(?=\n|#\[|pub |fn |use |include!|\/\/\/|$)/u,
       "\n",
     );
-    assert.ok(productionRust.includes("PrivacyCompiledProfileCatalogV1"), path);
-    assert.ok(productionRust.includes("compiled_privacy_profile_catalog_v1()"), path);
+    const catalog = productionRust.match(/^fn privacy_compiled_profile_catalog\(\)[\s\S]*?^\}/mu)?.[0];
+    assert.ok(catalog, path);
+    assert.ok(catalog.includes("PrivacyCompiledProfileCatalogV1"), path);
+    assert.ok(catalog.includes("compiled_privacy_profile_catalog_v1()"), path);
+    assert.ok(catalog.includes(".eq(PrivacyRuntimeProtocolIdV1::ALL)"), path);
     assert.ok(
       productionRust.includes("validate_local_privacy_compiled_profile_catalog_archive_v1("),
       path,

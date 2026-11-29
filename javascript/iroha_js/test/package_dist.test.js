@@ -384,6 +384,7 @@ test("package publishes the exact general-purpose subpath inventory", () => {
   assert.deepEqual(Object.keys(packageJson.exports).sort(), [
     ".",
     "./address",
+    "./anonymous-ballot",
     "./atomic-private-settlement",
     "./blake2b",
     "./bootle-lantern-issuance",

@@ -297,8 +297,7 @@ fn validate_directory(file: &File, private: bool) -> io::Result<FileIdentity> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkPolicy {
     Single,
-    BuildInput,
-    InternalRemoval,
+    Counted,
 }
 
 fn validate_file(file: &File, private: bool) -> io::Result<fs::Metadata> {
@@ -1176,7 +1175,7 @@ impl Directory {
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::BuildInput)
+        self.remove_file_native(name, false, None, LinkPolicy::Counted)
     }
 
     fn remove_file_native(
@@ -1207,7 +1206,7 @@ impl Directory {
             return Err(changed());
         }
         #[cfg(test)]
-        if links == LinkPolicy::BuildInput {
+        if links == LinkPolicy::Counted {
             crate::build_output::before_named_removal(name);
         }
         self.revalidate()?;
@@ -1215,7 +1214,7 @@ impl Directory {
             return Err(changed());
         }
         rustix::fs::unlinkat(&self.current().file, name, AtFlags::empty())?;
-        if links == LinkPolicy::BuildInput {
+        if links == LinkPolicy::Counted {
             let after = FileSnapshot::from_metadata(&file.metadata()?);
             let mut expected = before;
             expected.links = before.links.checked_sub(1).ok_or_else(changed)?;
@@ -1433,39 +1432,25 @@ impl Directory {
     }
 
     pub(super) fn clear_contents_preserving(&self, preserved: &[&OsStr]) -> io::Result<()> {
-        self.check_preserved_files(preserved)?;
-        self.clear(preserved, &mut 100_000, None)
-    }
-
-    pub(super) fn clear_contents_with_internal_links_preserving(
-        &self,
-        preserved: &[&OsStr],
-    ) -> io::Result<()> {
-        self.check_preserved_files(preserved)?;
-        let mut links = RemovalLinks::default();
-        self.clear(preserved, &mut 100_000, Some(&mut links))?;
-        links.begin_removal()?;
-        self.check_preserved_files(preserved)?;
-        self.clear(preserved, &mut 100_000, Some(&mut links))?;
-        links.finish()
-    }
-
-    fn check_preserved_files(&self, preserved: &[&OsStr]) -> io::Result<()> {
         self.revalidate()?;
         for name in preserved {
             validate_file(&self.open_read(name)?, true)?;
         }
-        Ok(())
+        self.clear(preserved, &mut 100_000, &mut Removal::SingleLink)
+    }
+
+    pub(super) fn walk_snapshot(&self, pass: &mut Removal<'_>) -> io::Result<()> {
+        self.clear(&[], &mut 100_000, pass)
     }
 
     fn clear(
         &self,
         preserved: &[&OsStr],
         remaining: &mut usize,
-        mut links: Option<&mut RemovalLinks>,
+        pass: &mut Removal<'_>,
     ) -> io::Result<()> {
         self.revalidate()?;
-        let removing = links.as_deref().is_none_or(RemovalLinks::removing);
+        pass.visit_directory(self.current().identity)?;
         let entries = rustix::fs::Dir::read_from(&self.current().file)?;
         for entry in entries {
             let entry = entry?;
@@ -1502,8 +1487,8 @@ impl Directory {
                 if self.links.len() >= 128 {
                     return Err(invalid("private removal depth bound exceeded"));
                 }
-                let mut ancestors = self.links.clone();
-                ancestors.push(Arc::new(Link {
+                let mut links = self.links.clone();
+                links.push(Arc::new(Link {
                     sealed: None,
                     path: self.path().join(name),
                     file,
@@ -1511,48 +1496,43 @@ impl Directory {
                     private: false,
                     access: DirectoryAccess::Read,
                 }));
-                let child = Self { links: ancestors };
-                child.clear(&[], remaining, links.as_deref_mut())?;
+                let child = Self { links };
+                child.clear(&[], remaining, pass)?;
+                if pass.inspecting() {
+                    continue;
+                }
                 // The removal acts on the child's name, which must denote it now.
                 custody_transaction::revalidate_name(&child)?;
-                if removing {
-                    rustix::fs::unlinkat(&self.current().file, name, AtFlags::REMOVEDIR)?;
-                }
+                rustix::fs::unlinkat(&self.current().file, name, AtFlags::REMOVEDIR)?;
             } else {
-                let policy = if links.is_some() {
-                    LinkPolicy::InternalRemoval
-                } else {
-                    LinkPolicy::Single
-                };
-                let before = validate_file_links(&file, false, policy)?;
-                if before.uid() != rustix::process::geteuid().as_raw() {
-                    return Err(denied("removal entry has foreign ownership"));
-                }
-                let named = self.open_read(name)?;
-                if !unchanged(&before, &named.metadata()?) {
-                    return Err(changed());
-                }
-                self.revalidate()?;
-                if let Some(links) = links.as_deref_mut() {
-                    links.observe(
-                        self.current().identity,
-                        name,
-                        identity(&file)?,
-                        before.nlink(),
-                    )?;
-                }
-                if removing {
-                    rustix::fs::unlinkat(&self.current().file, name, AtFlags::empty())?;
-                    if links.is_some() && file.metadata()?.nlink() != before.nlink() - 1 {
+                if matches!(pass, Removal::SingleLink) {
+                    validate_file(&file, false)?;
+                    let named = self.open_read(name)?;
+                    if identity(&file)? != identity(&named)? {
                         return Err(changed());
                     }
+                    self.revalidate()?;
+                    rustix::fs::unlinkat(&self.current().file, name, AtFlags::empty())?;
+                    continue;
+                }
+                let policy = LinkPolicy::Counted;
+                let metadata = validate_file_links(&file, false, policy)?;
+                let snapshot = FileSnapshot::from_metadata(&metadata);
+                if metadata.uid() != rustix::process::geteuid().as_raw() {
+                    return Err(denied("removal entry has foreign ownership"));
+                }
+                pass.admit_file(snapshot.identity, snapshot.links)?;
+                if !pass.inspecting()
+                    && !self.remove_file_native(name, false, Some(&snapshot), policy)?
+                {
+                    return Err(changed());
                 }
             }
         }
-        if removing {
-            self.sync()
-        } else {
+        if pass.inspecting() {
             self.revalidate()
+        } else {
+            self.sync()
         }
     }
 }
@@ -1689,7 +1669,7 @@ impl<D: Borrow<Directory>, N: AsRef<OsStr>> RetainedFile<D, N> {
     }
 
     fn open_build_input(directory: D, name: N) -> io::Result<Self> {
-        Self::open_with_links(directory, name, false, false, LinkPolicy::BuildInput)
+        Self::open_with_links(directory, name, false, false, LinkPolicy::Counted)
     }
 
     fn open_with_links(

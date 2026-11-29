@@ -9,6 +9,8 @@ use crate::managed::native_operation::attempts::metadata;
 use crate::managed::native_operation::test_support::{
     UnavailablePeers,
     native_fixture::{NativeFixture, NativeReadHttp, balance, policy, quote_instructions},
+};
+use crate::managed::native_operation::test_support::{
     request_only_expiry_ms, wait_for_original_expiry,
 };
 use iroha_core::{
@@ -26,12 +28,8 @@ use iroha_data_model::{
         asset::FindAssetById,
         error::{FindError, QueryExecutionFail},
     },
-    sorafs::{
-        pin_registry::StorageClass,
-        reserve::{
-            ReserveDuration, ReserveLifecycleStage, ReserveProviderTermsV1, ReserveTier,
-            account_proof::ReserveAccountProofExpectedV1,
-        },
+    sorafs::reserve::{
+        ReserveLifecycleStage, ReserveProviderTermsV1, account_proof::ReserveAccountProofExpectedV1,
     },
     transaction::{FeePaymentIntent, error::TransactionRejectionReason},
 };
@@ -119,14 +117,17 @@ pub(in crate::managed) fn registered_native(
     );
     assert_eq!(native.chain.commit(vec![set.clone()]), vec![true]);
     assert_only_original(&native.observe(&coordinator.authority), &set, 3);
-    let terms = ReserveProviderTermsV1 {
-        provider_id: coordinator.authority.provider_id().unwrap(),
-        provider_account: operator.account.clone(),
-        tier: ReserveTier::TierA,
-        storage_class: StorageClass::Hot,
-        duration: ReserveDuration::Monthly,
-        capacity_gib: 1,
-    };
+    let provider = coordinator.authority.provider_id().unwrap();
+    let terms = prepared
+        .provider_service_plans()
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .find(|plan| plan.provider_id() == provider)
+        .unwrap()
+        .reserve_terms()
+        .clone();
+    assert_eq!(terms.provider_account, operator.account);
     let register = quote_instructions(
         &native,
         &coordinator.authority.reserve_operations_config().unwrap(),
@@ -200,7 +201,7 @@ pub(in crate::managed) fn native_requested_top_up(
         &coordinator,
         &directory,
         &retained,
-        || now_ms().unwrap() + 1_200_000,
+        now_ms().unwrap() + 1_200_000,
         &options,
     );
     let transaction_path = retained.directory().path().join("transaction");
@@ -388,7 +389,7 @@ fn generated_native_top_up_binds_only_exact_successful_original_request() {
         &coordinator,
         &directory,
         &retained,
-        || now_ms().unwrap() + 1_200_000,
+        now_ms().unwrap() + 1_200_000,
         &options,
     );
     let original_bytes = directory
@@ -670,7 +671,7 @@ fn generated_native_top_up_binds_only_exact_successful_original_request() {
         &coordinator,
         &failed_directory,
         &failed_original,
-        || now_ms().unwrap() + 1_200_000,
+        now_ms().unwrap() + 1_200_000,
         &options,
     );
     let failed_path = failed_original.directory().path().join("transaction");
@@ -923,7 +924,7 @@ fn genuinely_expired_unprepared_top_up_recovers_without_http_or_new_authorizatio
         &coordinator,
         &directory,
         &retained,
-        request_only_expiry_ms,
+        request_only_expiry_ms(),
         &options,
     );
     let original_bytes = directory
