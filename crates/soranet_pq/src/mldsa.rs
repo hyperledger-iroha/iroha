@@ -11,10 +11,12 @@ use zeroize::{Zeroize, Zeroizing};
 mod backend;
 #[path = "mldsa_primitives.rs"]
 mod mldsa_primitives;
+mod prepared;
 #[path = "mldsa_sign.rs"]
 mod signer;
 #[path = "mldsa_verify.rs"]
 mod verifier;
+pub use prepared::MlDsaPreparedVerifyingKey;
 pub use signer::sign_mldsa65_detached;
 pub use verifier::verify_mldsa65_detached;
 /// Maximum context length accepted by FIPS 204 ML-DSA signing and verification.
@@ -312,6 +314,34 @@ pub struct MlDsaEncodingError {
     #[source]
     source: EncodingLengthError,
 }
+/// Secret 32-byte FIPS 204 key-generation input (ξ), zeroized on drop.
+pub struct MlDsaFipsSeed(Zeroizing<[u8; 32]>);
+
+impl MlDsaFipsSeed {
+    /// Borrow the raw private seed for protected storage or deterministic key generation.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// Draw the compact private seed used by [`generate_mldsa_keypair`].
+///
+/// Store the seed with the selected suite. Restore the expanded keypair by
+/// passing both to [`generate_mldsa_keypair_from_fips_seed`].
+///
+/// # Errors
+/// Returns [`MlDsaError::InertKeyMaterial`] for an all-zero draw.
+pub fn generate_mldsa_fips_seed(
+    suite: MlDsaSuite,
+    rng: &mut HedgedChaCha20Rng,
+) -> Result<MlDsaFipsSeed, MlDsaError> {
+    let mut seed = MlDsaFipsSeed(Zeroizing::new([0; 32]));
+    rng.fill_bytes(seed.0.as_mut());
+    validate_mldsa_material_not_all_zero(suite, "ML-DSA keypair seed", seed.as_bytes())?;
+    Ok(seed)
+}
+
 /// Generate an ML-DSA keypair.
 ///
 /// # Errors
@@ -322,9 +352,8 @@ pub fn generate_mldsa_keypair(
     suite: MlDsaSuite,
     rng: &mut HedgedChaCha20Rng,
 ) -> Result<MlDsaKeyPair, MlDsaError> {
-    let mut coins = Zeroizing::new([0u8; 32]);
-    rng.fill_bytes(coins.as_mut());
-    generate_mldsa_keypair_from_fips_seed(suite, &coins)
+    let seed = generate_mldsa_fips_seed(suite, rng)?;
+    generate_mldsa_keypair_from_fips_seed(suite, seed.as_bytes())
 }
 /// Deterministically generate an ML-DSA keypair from the 32-byte seed input defined by FIPS 204.
 ///
@@ -404,12 +433,24 @@ pub fn sign_mldsa(
     message: &[u8],
     rng: &mut HedgedChaCha20Rng,
 ) -> Result<MlDsaSignature, MlDsaError> {
+    sign_with_coin_source(suite, secret_key, context, message, |coins| {
+        rng.fill_bytes(coins);
+        Ok(())
+    })
+}
+fn sign_with_coin_source(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
+) -> Result<MlDsaSignature, MlDsaError> {
     if context.len() > ML_DSA_CONTEXT_MAX_LEN {
         return Err(MlDsaError::ContextTooLong { len: context.len() });
     }
     suite.validate_secret_key(secret_key)?;
     let mut coins = Zeroizing::new([0u8; 32]);
-    rng.fill_bytes(coins.as_mut());
+    draw_coins(&mut coins)?;
     sign_mldsa_from_coins(suite, secret_key, context, message, &coins)
 }
 fn sign_mldsa_from_coins(
@@ -449,12 +490,11 @@ pub fn sign_mldsa_from_rng<R: TryCryptoRng + ?Sized>(
     message: &[u8],
     rng: &mut R,
 ) -> Result<MlDsaSignature, MlDsaError> {
-    if context.len() > ML_DSA_CONTEXT_MAX_LEN {
-        return Err(MlDsaError::ContextTooLong { len: context.len() });
-    }
-    suite.validate_secret_key(secret_key)?;
-    let mut rng = hedged_chacha20_rng_from_rng(b"soranet-pq:mldsa:sign", rng)?;
-    sign_mldsa(suite, secret_key, context, message, &mut rng)
+    sign_with_coin_source(suite, secret_key, context, message, |coins| {
+        let mut rng = hedged_chacha20_rng_from_rng(b"soranet-pq:mldsa:sign", rng)?;
+        rng.fill_bytes(coins);
+        Ok(())
+    })
 }
 /// Verify a detached signature.
 ///
@@ -793,6 +833,42 @@ mod tests {
             assert_eq!(first.secret_key(), second.secret_key());
         }
     }
+
+    #[test]
+    fn compact_fips_seed_restores_the_same_keypair_and_preserves_rng_position() {
+        let rng = || {
+            deterministic_chacha20_rng(
+                HedgedRngSeed::from_entropy([0x46; 32]),
+                b"compact ML-DSA seed fixture",
+            )
+        };
+        for suite in [
+            MlDsaSuite::MlDsa44,
+            MlDsaSuite::MlDsa65,
+            MlDsaSuite::MlDsa87,
+        ] {
+            let mut reference_rng = rng();
+            let mut compact_rng = rng();
+            let mut expanded_rng = rng();
+            let mut expected_draw = Zeroizing::new([0; 32]);
+            reference_rng.fill_bytes(expected_draw.as_mut());
+            let stored = {
+                let seed = generate_mldsa_fips_seed(suite, &mut compact_rng).unwrap();
+                assert_eq!(seed.as_bytes(), &*expected_draw);
+                (suite.suite_id(), Zeroizing::new(*seed.as_bytes()))
+            };
+            let restored_suite = MlDsaSuite::from_suite_id(stored.0).unwrap();
+            let restored =
+                generate_mldsa_keypair_from_fips_seed(restored_suite, &stored.1).unwrap();
+            let direct = generate_mldsa_keypair(suite, &mut expanded_rng).unwrap();
+            assert_eq!(restored.public_key(), direct.public_key());
+            assert_eq!(restored.secret_key(), direct.secret_key());
+            let next_word = reference_rng.next_u64();
+            assert_eq!(compact_rng.next_u64(), next_word);
+            assert_eq!(expanded_rng.next_u64(), next_word);
+        }
+    }
+
     #[test]
     fn fips_seed_keypair_is_deterministic_and_suite_separated() {
         let seed = [0xD5; 32];
@@ -1000,6 +1076,21 @@ mod tests {
         match err {
             MlDsaError::BadEncoding(err) => assert!(err.kind.contains("secret key")),
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+    #[test]
+    fn inconsistent_signing_key_is_rejected_before_requesting_coins() {
+        for suite in [
+            MlDsaSuite::MlDsa44,
+            MlDsaSuite::MlDsa65,
+            MlDsaSuite::MlDsa87,
+        ] {
+            let mut keys = generate_mldsa_keypair_from_fips_seed(suite, &[0x47; 32]).unwrap();
+            keys.secret_key[64] ^= 1; // Corrupt the committed public key hash.
+            let result = sign_with_coin_source(suite, keys.secret_key(), b"", b"message", |_| {
+                panic!("invalid key must be rejected before the entropy source is called");
+            });
+            assert!(matches!(result, Err(MlDsaError::SecretKeyMismatch { .. })));
         }
     }
     #[test]
@@ -1549,3 +1640,6 @@ mod fips204_nistkat_tests;
 
 #[cfg(test)]
 mod fips204_acvp_tests;
+
+#[cfg(test)]
+mod verification_parity;

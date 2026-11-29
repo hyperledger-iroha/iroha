@@ -10187,6 +10187,8 @@ dependencies = [
  "blake3",
  "hex",
  "hkdf",
+ "keccak 0.2.2",
+ "libc",
  "ml-dsa",
  "ml-kem",
  "norito",
