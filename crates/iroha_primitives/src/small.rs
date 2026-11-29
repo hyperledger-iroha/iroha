@@ -14,7 +14,7 @@ use norito::{
 pub use small_string::SmallStr;
 pub use small_vector::SmallVec;
 pub use smallvec::{Array, smallvec};
-use std::{format, string::String, vec::Vec};
+use std::{string::String, vec::Vec};
 /// The go-to size for `SmallVec`. When in doubt, use this.
 pub const SMALL_SIZE: usize = 8_usize;
 mod small_string {
