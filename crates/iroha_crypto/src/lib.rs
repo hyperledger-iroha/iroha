@@ -402,7 +402,9 @@ impl KeyPair {
     /// when the canonical algorithm has no compiled key-generation implementation.
     pub fn try_random_with_algorithm(algorithm: Algorithm) -> Result<Self, Error> {
         match algorithm {
-            Algorithm::Ed25519 => ed25519::Ed25519Sha512::random_keypair().map(Into::into),
+            Algorithm::Ed25519 => {
+                ed25519::Ed25519Sha512::random_keypair().map(Self::from_ed25519_keys)
+            }
             Algorithm::Secp256k1 => {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::Random).map(Into::into)
             }
@@ -518,7 +520,7 @@ impl KeyPair {
     }
 
     fn from_ed25519_seed(seed: Vec<u8>) -> Result<Self, Error> {
-        ed25519::Ed25519Sha512::keypair_from_seed(seed).map(Into::into)
+        ed25519::Ed25519Sha512::keypair_from_seed(seed).map(Self::from_ed25519_keys)
     }
 
     // Keep the full dispatcher in the library. A caller selecting Ed25519 can
@@ -753,8 +755,17 @@ impl From<PrivateKey> for KeyPair {
         )
     }
 }
-impl From<(ed25519::PublicKey, ed25519::PrivateKey)> for KeyPair {
-    fn from((public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey)) -> Self {
+impl From<(ed25519_dalek::VerifyingKey, ed25519_dalek::SigningKey)> for KeyPair {
+    fn from(
+        (public_key, private_key): (ed25519_dalek::VerifyingKey, ed25519_dalek::SigningKey),
+    ) -> Self {
+        Self::from_ed25519_keys((public_key, private_key.into()))
+    }
+}
+impl KeyPair {
+    fn from_ed25519_keys(
+        (public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey),
+    ) -> Self {
         Self {
             public_key: PublicKey(PublicKeyCompact::new(
                 Algorithm::Ed25519,
@@ -2881,8 +2892,7 @@ impl ZeroizeOnDrop for PrivateKeyInner {}
 impl Drop for PrivateKeyInner {
     fn drop(&mut self) {
         fn assert_will_zeroize_on_drop(_value: &mut impl ZeroizeOnDrop) {
-            // checks that `zeroize` feature of `ed25519-dalek` crate is enabled
-            // actual zeroize will be in `impl Drop` for nested key
+            // Each backend owns the zeroization of its private key material.
         }
         match self {
             PrivateKeyInner::Ed25519(key) => {
