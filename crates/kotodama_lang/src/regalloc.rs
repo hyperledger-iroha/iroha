@@ -5,6 +5,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
 };
 mod dead_operands;
+#[cfg(test)]
+mod liveness_tests;
 mod rematerialized;
 #[cfg(test)]
 pub(crate) use dead_operands::with_conservative_host_operands;
@@ -235,11 +237,13 @@ fn extend_virtual_tuple_liveness(live: &mut HashSet<Temp>, tuple_defs: &HashMap<
 fn collect_argument_register_clobbers(
     function: &Function,
     block_ends: &[usize],
-    live_out: Vec<HashSet<Temp>>,
+    live_in: &[HashSet<Temp>],
+    label_to_idx: &HashMap<Label, usize>,
     tuple_defs: &HashMap<Temp, &[Temp]>,
 ) -> ArgumentRegisterClobbers {
     let mut clobbers = ArgumentRegisterClobbers::default();
-    for ((block, &end), mut pending) in function.blocks.iter().zip(block_ends).zip(live_out).rev() {
+    let mut pending = HashSet::new();
+    for (block, &end) in function.blocks.iter().zip(block_ends).rev() {
         let Some(first_clobber) = block
             .instrs
             .iter()
@@ -247,6 +251,10 @@ fn collect_argument_register_clobbers(
         else {
             continue;
         };
+        pending.clear();
+        for successor in block_successors(block, label_to_idx) {
+            pending.extend(live_in[successor].iter().copied());
+        }
         let start = end - block.instrs.len();
         visit_terminator_uses(&block.terminator, |temp| {
             pending.insert(temp);
@@ -343,16 +351,20 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
     for (idx, block) in func.blocks.iter().enumerate() {
         label_to_idx.insert(block.label, idx);
     }
-    let mut block_uses: Vec<HashSet<Temp>> = Vec::with_capacity(block_count);
-    let mut block_defs: Vec<HashSet<Temp>> = Vec::with_capacity(block_count);
-    let mut block_succs: Vec<Vec<usize>> = Vec::with_capacity(block_count);
-    for block in &func.blocks {
-        let (uses, defs) = block_uses_defs(block);
-        block_uses.push(uses);
-        block_defs.push(defs);
-        block_succs.push(block_successors(block, &label_to_idx));
-    }
-    let (live_in, live_out) = compute_liveness(&block_uses, &block_defs, &block_succs);
+    let live_in = {
+        let mut block_uses = Vec::with_capacity(block_count);
+        let mut block_defs = Vec::with_capacity(block_count);
+        let mut predecessors = vec![Vec::new(); block_count];
+        for (index, block) in func.blocks.iter().enumerate() {
+            let (uses, defs) = block_uses_defs(block);
+            block_uses.push(uses);
+            block_defs.push(defs);
+            for successor in block_successors(block, &label_to_idx) {
+                predecessors[successor].push(index);
+            }
+        }
+        compute_live_in(block_uses, &block_defs, &predecessors)
+    };
     let mut block_end_pos: Vec<usize> = Vec::with_capacity(block_count);
     for block in &func.blocks {
         for instr in &block.instrs {
@@ -367,8 +379,8 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
         block_end_pos.push(position);
         position = position.saturating_add(1);
     }
-    for (block_idx, succs) in block_succs.iter().enumerate() {
-        for &succ in succs {
+    for (block_idx, block) in func.blocks.iter().enumerate() {
+        for succ in block_successors(block, &label_to_idx) {
             if succ <= block_idx {
                 let end_pos = block_end_pos[block_idx];
                 for temp in &live_in[succ] {
@@ -388,7 +400,13 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
             }
         }
     }
-    let clobbers = collect_argument_register_clobbers(func, &block_end_pos, live_out, &tuple_defs);
+    let clobbers = collect_argument_register_clobbers(
+        func,
+        &block_end_pos,
+        &live_in,
+        &label_to_idx,
+        &tuple_defs,
+    );
     extend_tuple_intervals(&mut intervals, tuple_defs);
     let mut interval_list: Vec<Interval> = intervals.into_values().collect();
     let rematerialized = rematerialized::numeric_literal_homes(func);
@@ -968,54 +986,47 @@ fn block_uses_defs(block: &BasicBlock) -> (HashSet<Temp>, HashSet<Temp>) {
     });
     (uses, defs)
 }
-fn block_successors(block: &BasicBlock, label_to_idx: &HashMap<Label, usize>) -> Vec<usize> {
-    match block.terminator {
-        Terminator::Jump(label) => label_to_idx.get(&label).copied().into_iter().collect(),
+fn block_successors(
+    block: &BasicBlock,
+    label_to_idx: &HashMap<Label, usize>,
+) -> impl Iterator<Item = usize> {
+    let targets = match block.terminator {
+        Terminator::Jump(label) => [label_to_idx.get(&label), None],
         Terminator::Branch {
             then_bb, else_bb, ..
-        } => {
-            let mut out = Vec::with_capacity(2);
-            if let Some(idx) = label_to_idx.get(&then_bb).copied() {
-                out.push(idx);
-            }
-            if let Some(idx) = label_to_idx.get(&else_bb).copied() {
-                out.push(idx);
-            }
-            out
-        }
-        Terminator::Return(_) | Terminator::Return2(_, _) | Terminator::ReturnN(_) => Vec::new(),
-    }
+        } => [label_to_idx.get(&then_bb), label_to_idx.get(&else_bb)],
+        Terminator::Return(_) | Terminator::Return2(_, _) | Terminator::ReturnN(_) => [None, None],
+    };
+    targets.into_iter().flatten().copied()
 }
-fn compute_liveness(
-    block_uses: &[HashSet<Temp>],
+fn compute_live_in(
+    block_uses: Vec<HashSet<Temp>>,
     block_defs: &[HashSet<Temp>],
-    block_succs: &[Vec<usize>],
-) -> (Vec<HashSet<Temp>>, Vec<HashSet<Temp>>) {
-    let block_count = block_uses.len();
-    let mut live_in: Vec<HashSet<Temp>> = vec![HashSet::new(); block_count];
-    let mut live_out: Vec<HashSet<Temp>> = vec![HashSet::new(); block_count];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for idx in (0..block_count).rev() {
-            let mut out = HashSet::new();
-            for &succ in &block_succs[idx] {
-                out.extend(live_in[succ].iter().copied());
+    predecessors: &[Vec<usize>],
+) -> Vec<HashSet<Temp>> {
+    if block_uses.len() <= 1 {
+        // Even a self-edge cannot introduce a use from another block.
+        return block_uses;
+    }
+    let mut live_in = vec![HashSet::new(); block_uses.len()];
+    let mut pending = Vec::new();
+    for (block, uses) in block_uses.into_iter().enumerate() {
+        for temp in uses {
+            // A use before the first definition is live on entry. Follow this
+            // value backwards until a definition kills it or a known path joins it.
+            if live_in[block].insert(temp) {
+                pending.push(block);
             }
-            let mut in_set = block_uses[idx].clone();
-            for temp in out.iter() {
-                if !block_defs[idx].contains(temp) {
-                    in_set.insert(*temp);
+            while let Some(next) = pending.pop() {
+                for &pred in &predecessors[next] {
+                    if !block_defs[pred].contains(&temp) && live_in[pred].insert(temp) {
+                        pending.push(pred);
+                    }
                 }
             }
-            if out != live_out[idx] || in_set != live_in[idx] {
-                live_out[idx] = out;
-                live_in[idx] = in_set;
-                changed = true;
-            }
         }
     }
-    (live_in, live_out)
+    live_in
 }
 pub(crate) fn visit_instr_uses<F: FnMut(Temp)>(instr: &Instr, mut f: F) {
     use Instr::*;
