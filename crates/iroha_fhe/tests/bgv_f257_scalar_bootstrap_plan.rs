@@ -108,7 +108,7 @@ fn resource_cases() -> [BudgetCase; 30] {
         };
     }
     [
-        case!(canonical_arithmetic_units, Some(24_584_388_608)),
+        case!(canonical_arithmetic_units, Some(22_706_946_048)),
         case!(scalar_word_operations, Some(1_075_380_224)),
         case!(stream_owned_residue_bytes, Some(409_993_216)),
         case!(stream_metadata_bytes, None),
@@ -341,12 +341,12 @@ fn scalar_q23_fullsize_public_work_carry_caps_and_native_metadata() {
     assert_eq!(selected.galois_elements().len(), 16);
     assert_eq!(
         selected.payload().canonical_arithmetic_units,
-        24_584_388_608
+        22_706_946_048
     );
     assert_eq!(selected.payload().scalar_word_operations, 1_075_380_224);
     assert_eq!(
         ring.payload().canonical_arithmetic_units,
-        11_423_263_096_832
+        10_462_012_506_112
     );
     assert_eq!(ring.payload().scalar_word_operations, 539_348_762_624);
     assert_eq!(

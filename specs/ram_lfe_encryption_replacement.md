@@ -857,7 +857,7 @@ each. The last column adds one projected noise flood to the output (below).
   39 independent BigInt CRT/convolution checks cover every coefficient and
   actual phase bound. The fixed 18-wave output at level 3 lowers to level 1,
   squares and lowers to level 0 with bound `2183540320`, admitting another
-  refresh. Each bootstrap declares `102490880` canonical arithmetic units and
+  refresh. The current planner charges `98657024` canonical arithmetic units and
   `7559680` explicit scalar-word operations, with a `1622016`-byte scoped
   streaming residue peak. This does not qualify production parameters,
   security, the complete application budget or full-size encrypted execution.
@@ -886,10 +886,10 @@ each. The last column adds one projected noise flood to the output (below).
   `[20,19,18,17,16,15,14,13,13,11,10,9,8,7,6,5,4,4]`, then switches the complete
   level-4 output to level 2 before squaring and lowers the square to level 0.
   The resulting source bound `5588487865142` satisfies strict carry and the same
-  refresh schedule repeats from that actual shape. Its bootstrap totals are
-  `11423263096832` canonical arithmetic units and `539348762624` explicit
+  refresh schedule repeats from that actual shape. The current planner charges
+  `10462012506112` canonical arithmetic units and `539348762624` explicit
   scalar-word operations. Including the output drops, square and source drops
-  gives `11423296061440` canonical units under the same declared exclusions.
+  gives `10462045470720` canonical units under the same declared exclusions.
   The fixture checks independent prime, phase, carry and work vectors with
   exact/one-under component budgets. It generates no keys or ciphertexts and
   claims neither minimal parameters nor security or full-size encrypted execution.
