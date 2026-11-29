@@ -651,6 +651,15 @@ fn signed_branch_plan(op: BinaryOp, left: u8, right: u8) -> Option<(u8, u8, u8)>
 /// adjacent jump block. The remaining edge uses one relaxed transfer, so code generation never
 /// grows a conditional into a three-word branch-plus-two-jumps sequence.
 fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), String> {
+    if let [block] = function.blocks.as_slice()
+        && block.label == function.entry
+        && matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Return2(_, _) | Terminator::ReturnN(_)
+        )
+    {
+        return Ok(());
+    }
     let mut label_to_index = HashMap::with_capacity(function.blocks.len());
     for (index, block) in function.blocks.iter().enumerate() {
         if label_to_index.insert(block.label, index).is_some() {
@@ -680,29 +689,15 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
         .into_iter()
         .map(Some)
         .collect::<Vec<_>>();
-    let mut scheduled = vec![false; original_len];
     let mut ordered = Vec::with_capacity(original_len);
-    let mut heads = Vec::with_capacity(original_len);
-    heads.push(entry_index);
-    heads.extend((0..original_len).filter(|index| *index != entry_index));
     enum TraceAction {
         Follow(usize),
         Stop,
         Bridge { label: ir::Label, target: ir::Label },
     }
-    for head in heads {
-        if scheduled[head] {
-            continue;
-        }
+    for head in std::iter::once(entry_index).chain(0..original_len) {
         let mut current = head;
-        loop {
-            if scheduled[current] {
-                break;
-            }
-            scheduled[current] = true;
-            let mut block = blocks[current]
-                .take()
-                .expect("an original block is scheduled at most once");
+        while let Some(mut block) = blocks[current].take() {
             let action = match &mut block.terminator {
                 Terminator::Branch {
                     then_bb, else_bb, ..
@@ -721,7 +716,7 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
                     })?;
                     let follow = [then_index, else_index]
                         .into_iter()
-                        .filter(|target| !scheduled[*target])
+                        .filter(|target| blocks[*target].is_some())
                         .min_by_key(|target| (*target != current + 1, *target));
                     if let Some(follow) = follow {
                         TraceAction::Follow(follow)
@@ -748,11 +743,7 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
                             block.label, function.name
                         )
                     })?;
-                    if scheduled[target] {
-                        TraceAction::Stop
-                    } else {
-                        TraceAction::Follow(target)
-                    }
+                    TraceAction::Follow(target)
                 }
                 Terminator::Return(_) | Terminator::Return2(_, _) | Terminator::ReturnN(_) => {
                     TraceAction::Stop
@@ -773,7 +764,7 @@ fn layout_compact_branch_fallthrough(function: &mut ir::Function) -> Result<(), 
             }
         }
     }
-    debug_assert!(scheduled.into_iter().all(|placed| placed));
+    debug_assert!(blocks.iter().all(Option::is_none));
     function.blocks = ordered;
     debug_assert_eq!(
         function.blocks.first().map(|block| block.label),
@@ -2839,6 +2830,57 @@ mod test_mode_tests {
         );
     }
     #[test]
+    fn compact_branch_layout_handles_nonfirst_entries_and_single_block_returns() {
+        let block = |label, terminator| ir::BasicBlock {
+            label: ir::Label(label),
+            instrs: Vec::new(),
+            terminator,
+        };
+        let mut function = ir::Function {
+            name: "layout".to_owned(),
+            params: Vec::new(),
+            blocks: vec![
+                block(7, Terminator::Jump(ir::Label(7))),
+                block(31, Terminator::Return(None)),
+                block(19, Terminator::Jump(ir::Label(31))),
+            ],
+            entry: ir::Label(19),
+            location: SourceLocation { line: 1, column: 1 },
+        };
+        super::layout_compact_branch_fallthrough(&mut function).unwrap();
+        assert_eq!(
+            function
+                .blocks
+                .iter()
+                .map(|block| block.label.0)
+                .collect::<Vec<_>>(),
+            [19, 31, 7]
+        );
+        for terminator in [
+            Terminator::Return(Some(ir::Temp(0))),
+            Terminator::Return2(ir::Temp(0), ir::Temp(1)),
+            Terminator::ReturnN(vec![ir::Temp(2)]),
+        ] {
+            function.blocks = vec![block(19, terminator)];
+            let original = function.blocks.as_ptr();
+            super::layout_compact_branch_fallthrough(&mut function).unwrap();
+            assert_eq!(function.blocks.as_ptr(), original);
+        }
+        function.entry = ir::Label(31);
+        assert!(
+            super::layout_compact_branch_fallthrough(&mut function)
+                .unwrap_err()
+                .contains("missing entry block")
+        );
+        function.entry = ir::Label(19);
+        function.blocks[0].terminator = Terminator::Jump(ir::Label(31));
+        assert!(
+            super::layout_compact_branch_fallthrough(&mut function)
+                .unwrap_err()
+                .contains("targets missing block")
+        );
+    }
+    #[test]
     fn many_diamonds_and_bounded_backedges_use_direct_conditionals() {
         let mut source = String::from(include_str!("compiler/fixtures/v1/c192.ko"));
         for value in 1..=64 {
@@ -4380,6 +4422,7 @@ impl Compiler {
                 Default::default();
             let mut next_allocation_position = 0usize;
             for (block_index, bb) in func.blocks.iter().enumerate() {
+                let mut statement_cursor = statement_sources.block(func_idx, bb.label, &func.name);
                 // This block begins with no inherited physical-register facts.
                 let mut numeric_zero = numeric_zero::Block::new(isa, code.len());
                 let next_label = func.blocks.get(block_index + 1).map(|next| next.label);
@@ -8132,10 +8175,8 @@ impl Compiler {
                             push_syscall(isa, &mut code, syscalls::SYSCALL_AXT_COMMIT);
                         }
                     }
-                    statement_sources.record(
+                    statement_cursor.record(
                         &mut statement_seeds,
-                        &func.name,
-                        bb.label,
                         instruction_index,
                         instruction_start,
                         code.len(),
@@ -8273,10 +8314,8 @@ impl Compiler {
                         }
                     }
                 }
-                statement_sources.record(
+                statement_cursor.record(
                     &mut statement_seeds,
-                    &func.name,
-                    bb.label,
                     bb.instrs.len(),
                     terminator_start,
                     code.len(),

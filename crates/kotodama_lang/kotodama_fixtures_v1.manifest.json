@@ -4503,12 +4503,13 @@
         "split_spill_cluster_reloads_once_and_reuses_a_real_register",
         "structured_branches_reach_near_targets_directly_and_fuse_signed_comparisons",
         "compact_branch_layout_splits_merge_heavy_and_backward_edges",
+        "compact_branch_layout_handles_nonfirst_entries_and_single_block_returns",
         "many_diamonds_and_bounded_backedges_use_direct_conditionals",
         "compile_report_excludes_dead_and_unreachable_instructions",
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "1205bcee0173b2eb0b2208d8f29cef2618c9925def78f539243a014bf22d7a82"
+      "test_names_sha256": "dfb44b033af6daa1f7242d15fc65ffaaebcaa2fb4f3612c32fb6547cda38ec75"
     },
     {
       "external_fixtures": [],
@@ -4924,5 +4925,5 @@
       "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
     }
   ],
-  "test_inventory_sha256": "0b2e18f34964c4121818a2c8466ae5d3cb6f16571ef52cf6e716b42b7dda2e6c"
+  "test_inventory_sha256": "f183884c6580cf13b89bc97a1c0491a01653277daf0653038a2cb5597e1ab078"
 }
