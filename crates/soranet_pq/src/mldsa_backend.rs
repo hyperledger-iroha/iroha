@@ -16,6 +16,7 @@ const SEEDBYTES: usize = 32;
 const CRHBYTES: usize = 64;
 const TRBYTES: usize = 64;
 const RNDBYTES: usize = 32;
+#[inline]
 pub(super) fn generate_keypair(
     suite: MlDsaSuite,
     coins: &[u8; SEEDBYTES],
@@ -26,6 +27,8 @@ pub(super) fn generate_keypair(
         MlDsaSuite::MlDsa87 => mldsa87::generate_keypair(coins),
     }
 }
+// Expose suite dispatch across crates so fixed-suite clients link one signing kernel.
+#[inline]
 pub(super) fn sign(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -42,6 +45,7 @@ pub(super) fn sign(
         MlDsaSuite::MlDsa87 => mldsa87::sign(secret_key, context, message, coins),
     }
 }
+#[inline(always)]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
     match suite {
         MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(drop),
@@ -49,6 +53,7 @@ pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Resul
         MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(drop),
     }
 }
+#[inline(always)]
 pub(super) fn public_key_from_secret_key(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -104,6 +109,7 @@ macro_rules! mldsa_suite {
             const SIGNATURE_BYTES: usize = CTILDEBYTES + L * POLYZ_PACKEDBYTES + OMEGA + K;
             type Polyvecl = PolyVec<L>;
             type Polyveck = PolyVec<K>;
+            #[inline(never)]
             pub(super) fn generate_keypair(
                 coins: &[u8; SEEDBYTES],
             ) -> Result<MlDsaKeyPair, MlDsaError> {
@@ -141,6 +147,7 @@ macro_rules! mldsa_suite {
                     secret_key,
                 })
             }
+            #[inline(never)]
             pub(super) fn validate_secret_key(secret_key: &[u8]) -> Result<Vec<u8>, MlDsaError> {
                 validate_mldsa_secret_key_len($suite, secret_key)?;
                 let mut rho = Zeroizing::new([0_u8; SEEDBYTES]);
@@ -201,6 +208,7 @@ macro_rules! mldsa_suite {
                 (public_key, t0)
             }
             #[allow(clippy::too_many_lines)]
+            #[inline(never)]
             pub(super) fn sign(
                 secret_key: &[u8],
                 context: &[u8],
