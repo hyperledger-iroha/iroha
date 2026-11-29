@@ -69,6 +69,9 @@ MAX_INPUTS = 1024 * 1024
 MAX_RECORD = 64 * 1024
 MAX_CITED = 64 * 1024 * 1024
 MAX_ROUNDS = 12
+# archive_fixed_point_compiler.rs CONFIRMATIONS: identical consecutive
+# written rounds the compiler needs before it returns.
+COMPILER_CONFIRMATIONS = 3
 V1_LAYOUT_FLAGS = 0  # crates/norito/src/core.rs at e37eef6e41
 BUNDLE_ORDER = ("Receive", "Send", "Bootstrap", "LoadControl", "ArchiveSent")
 KEYS = rg.tape_keys(rg.DEFAULT_KINDS, rg.DEFAULT_SIDES)
@@ -133,9 +136,6 @@ NOT_PERSISTED = [
     ("rounds[].proofs", "lineage",
      "compile_wallet_programs keeps each round's proofs in memory; no proof "
      "ledger with parent links is written"),
-    ("rounds (third identical tuple)", "fixed point",
-     "the compiler stops at the first equality of consecutive ten-tape "
-     "tuples; the gate needs three identical consecutive tuples"),
     ("seed tuple", "fixed point",
      "round 1 is compared with the seed tuple, which is not written as a "
      "bundle"),
@@ -560,7 +560,7 @@ def _invocation(declared):
 
 
 # Within a round the compiler prints the receiver decisions (from round 2),
-# then the fresh Send, then the genuine bundle (before the equal round).
+# then the fresh Send, then the round's genuine bundle.
 PHASES = {"receiver": 0, "send": 1, "bundle": 2}
 
 
@@ -1004,26 +1004,41 @@ def not_run(role, check):
 
 
 def stop_rule(paths, datas):
-    """The compiler returns at the first equality of consecutive tuples."""
+    """The compiler returns once its last three written rounds are equal.
+
+    After the first equality of consecutive written tuples it proves one
+    confirming round and fails if that round changes the tuple, so a
+    finished run holds exactly one stretch of equal rounds: its last three.
+    """
     role = "compiler stop rule"
-    check = ("the last round equals the one before it and no earlier "
-             "consecutive rounds are equal")
+    k = COMPILER_CONFIRMATIONS
+    check = ("the last three rounds are equal and no earlier consecutive "
+             "rounds are equal")
     if any(d is None for d in datas):
         return {"role": role, "sha256": None, "check": check,
                 "outcome": "malformed", "detail": "a round file is unreadable"}
     joined = sha256(b"".join(bytes.fromhex(sha256(d)) for d in datas))
     rec = {"role": role, "path": str(Path(paths[-1]).absolute()),
            "sha256": joined, "check": check, "rounds": len(datas)}
-    if len(datas) == 1:
-        rec.update(outcome="not_run", detail="round 1 is compared with the "
-                   "seed tuple, which the compiler does not write")
+    if len(datas) < k:
+        rec.update(outcome="differs", detail=f"{len(datas)} rounds; the "
+                   f"compiler returns only after {k} identical rounds")
         return rec
-    early = [n for n in range(2, len(datas)) if datas[n - 1] == datas[n - 2]]
-    ok = datas[-1] == datas[-2] and not early
+    # The closing stretch is rounds N-k+1..N.  Round n equal to round n-1
+    # for n in 2..N-k+1 precedes it or extends it backwards.
+    early = [n for n in range(2, len(datas) - k + 2)
+             if datas[n - 1] == datas[n - 2]]
+    closing = all(d == datas[-1] for d in datas[-k:])
+    ok = closing and not early
     rec["outcome"] = "verified" if ok else "differs"
     if not ok:
-        rec["detail"] = (f"rounds {early} already equal their predecessor"
-                         if early else "the last two rounds differ")
+        rec["detail"] = (
+            f"rounds {early} already equal their predecessor" if early
+            else "only the last two rounds are equal; there is no "
+            "confirming round" if datas[-1] == datas[-2]
+            else "the last round changes the tuple after an equality"
+            if datas[-2] == datas[-3]
+            else "the last rounds differ")
     return rec
 
 
@@ -1263,32 +1278,34 @@ def log_checks(logs, round_bytes, pins, ind_raw, independent):
         **({"detail": problems} if problems else {})}]
     rounds = compile_inv["rounds"] if compile_inv else {}
     logged = sorted(int(n) for n, r in rounds.items() if "send_decisions" in r)
+    written = list(range(1, len(round_bytes) + 1))
     out.append({
         "role": "compiler round count", "path": anchor["path"],
         "sha256": anchor["sha256"],
-        "check": "the compile invocation proves exactly the rounds written",
+        "check": "the compile invocation proves exactly the rounds written "
+                 "and prints facts for no other round",
         "logged_rounds": logged,
-        "outcome": ("attested" if logged == list(range(1, len(round_bytes) + 1))
+        "outcome": ("attested" if logged == written
+                    and sorted(map(int, rounds)) == written
                     else "missing" if compile_inv is None else "differs")})
-    # A genuine bundle is printed for every round before the equality and
-    # never for the last, so rounds 1..N-1 must each be logged and match.
+    # The compiler prints a genuine bundle for every round it proves, the
+    # confirming rounds included, so each of rounds 1..N must be logged and
+    # match its file.
     per_round = []
     for k in range(1, len(round_bytes) + 1):
         r = rounds.get(str(k), {})
         got = round_bytes[k - 1]
         if "bundle_blake3" not in r:
-            per_round.append("ok" if k == len(round_bytes) else "absent")
+            per_round.append("absent")
             continue
-        match = (k < len(round_bytes) and got is not None
-                 and len(got) == r["bundle_bytes"]
+        match = (got is not None and len(got) == r["bundle_bytes"]
                  and blake3_cached(got) == r["bundle_blake3"])
         per_round.append("ok" if match else "differs")
     out.append({
         "role": "logged round bundles", "path": anchor["path"],
         "sha256": anchor["sha256"],
         "check": "the compile invocation prints a genuine bundle for every "
-                 "round before the last, and each equals its file by BLAKE3 "
-                 "and size",
+                 "round, and each equals its file by BLAKE3 and size",
         "rounds": per_round,
         "outcome": ("missing" if compile_inv is None or "absent" in per_round
                     else "differs" if "differs" in per_round else "attested")})
@@ -1765,11 +1782,11 @@ def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
     own outputs are not compared; its logs are the attestation, and each is
     bound to the revision by a harness record (see pass_record).  The logs
     must hold one passing compile invocation that proves the same rounds,
-    prints every retained round before the last by BLAKE3 and size, ends its
-    changed rounds at the candidate bundle and prints its own distinct fresh
-    Payment for every later round and the closing chain; and one passing
-    rederive invocation whose census equals the candidate pins.  A pass
-    sharing any fresh Payment or log with the producing run is that run.
+    prints every retained round by BLAKE3 and size, ends at the candidate
+    bundle and prints its own distinct fresh Payment for every later round
+    and the closing chain; and one passing rederive invocation whose census
+    equals the candidate pins.  A pass sharing any fresh Payment or log with
+    the producing run is that run.
     """
     revision, sep, joined = spec.partition("=")
     paths = [Path(x) for x in joined.split(",") if x]
@@ -1797,7 +1814,7 @@ def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
                                   "cleanly")
     rounds = comp["rounds"] if comp else {}
     matching = sorted(
-        k for k in range(1, n)
+        k for k in range(1, n + 1)
         if round_bytes[k - 1] is not None
         and (rounds.get(str(k)) or {}).get("bundle_bytes")
         == len(round_bytes[k - 1])
@@ -1811,17 +1828,14 @@ def reproduction(repo, spec, branch, bundle, pins, round_bytes, producing,
         if named != list(range(1, n + 1)):
             contradictions.append(f"it printed facts for rounds {named}, not "
                                   f"1-{n}")
-        if matching != list(range(1, n)):
+        if matching != list(range(1, n + 1)):
             contradictions.append("its logged round bundles are not the "
                                   "retained rounds")
-        if "bundle_blake3" in (rounds.get(str(n)) or {}):
-            contradictions.append(f"it printed a bundle for round {n}, so it "
-                                  "did not stop there")
-        last = rounds.get(str(n - 1)) or {}
-        if n < 2 or (last.get("bundle_bytes"), last.get("bundle_blake3")) != (
+        last = rounds.get(str(n)) or {}
+        if (last.get("bundle_bytes"), last.get("bundle_blake3")) != (
                 len(bundle), blake3_cached(bundle)):
-            contradictions.append("its last changed round is not the "
-                                  "candidate bundle")
+            contradictions.append("its last round is not the candidate "
+                                  "bundle")
     if red and (not pins or red["census"] != pins):
         contradictions.append("census digests differ from the candidate pins")
     own, own_complete = fresh_proofs(comp, n)

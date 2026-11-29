@@ -109,10 +109,14 @@ test invocation, can supply this evidence.
   - re-encoding the decoded value gives the same bytes.
 - **Tape identity.** Each tape is identified by the SHA-256 of its exact
   program bytes.
-- **Stop rule.** The compiler returns at the first equality of consecutive
-  tuples. The last round must equal the one before it, and no earlier
-  consecutive pair may be equal. The compile invocation must prove exactly
-  the rounds written.
+- **Stop rule.** After the first equality of consecutive written tuples, the
+  compiler proves one confirming round with fresh entropy and the previous
+  round's proof history. It returns only when that round equals the two
+  before it, and fails if the tuple changes. So the last three rounds must be
+  equal, and no earlier consecutive pair may be equal. A run that stopped at
+  the first equal pair fails this check. Round 1 is compared with the seed
+  tuple, which is not written, so that comparison never counts towards the
+  three. The compile invocation must prove exactly the rounds written.
 - **Final bundle.** It must equal the last round byte for byte, and must not
   be the same file.
 - **Profiles.** The independently reloaded profile must be a separate file
@@ -132,9 +136,10 @@ test invocation, can supply this evidence.
   - closing-run and size facts come only from the passing compile
     invocation, and the census only from the rederive invocation.
 
-  Logged genuine round bundles are compared with the round files by BLAKE3
-  and size. `blake3_hex` is a pure-Python implementation, tested against the
-  official vectors.
+  The compiler prints a genuine bundle for every round, the last included.
+  Each is compared with its round file by BLAKE3 and size, and a missing
+  one fails the check. `blake3_hex` is a pure-Python implementation, tested
+  against the official vectors.
 - **Producing run.** The harness's stage records of the compile and rederive
   invocations:
   - each sits beside its invocation's log (`<stage>.json` and
@@ -206,8 +211,8 @@ test invocation, can supply this evidence.
 
   The logs must hold one passing compile invocation and one passing
   rederive invocation, showing:
-  - exactly the same rounds, every retained round before the last by
-    BLAKE3 and size, and the candidate as its last changed round;
+  - exactly the same rounds, every retained round by BLAKE3 and size, and
+    the candidate as its last round;
   - the candidate pins;
   - its own distinct fresh Payment for every round after the first and for
     the closing chain.
@@ -255,14 +260,14 @@ test invocation, can supply this evidence.
   truth.
 - **The pins are tied to the bundle bytes only through logs.** The pins are
   structural digests computed in Rust, so this tool cannot recompute them. A
-  reproduction log printing both the candidate as its last changed round and
+  reproduction log printing both the candidate as its last round and
   the census provides the link.
 
 The adapter leaves out what the compiler does not persist and lists it under
 `adapter.not_persisted`. That covers:
 
 - round and closing-chain proof ledgers;
-- a third identical round;
+- the seed tuple round 1 is compared with;
 - determinism runs;
 - per-proof verifier decisions;
 - substitution controls;
