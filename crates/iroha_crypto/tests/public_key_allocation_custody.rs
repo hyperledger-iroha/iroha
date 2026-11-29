@@ -269,6 +269,16 @@ fn sm2_derives_directly_into_one_compact_key_allocation() {
         );
         drop(cloned);
         let payload = encode_sm2_private_key_payload(id, &raw).unwrap();
+        let (decoded, calls) = observe_allocations(|| {
+            iroha_crypto::sm::decode_sm2_private_key_payload(&payload).unwrap()
+        });
+        assert_eq!(
+            calls,
+            usize::from(!id.is_empty() && id != Sm2PublicKey::DEFAULT_DISTID)
+        );
+        assert_eq!(decoded.distid(), id);
+        assert_eq!(decoded.secret_bytes()[..], raw);
+        drop(decoded);
         let private = PrivateKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
         let (compact, calls) =
             observe_allocations(|| PublicKey::from_private_key(&private).unwrap());
@@ -305,6 +315,32 @@ fn sm2_text_export_allocates_only_the_returned_string() {
         );
         drop(text);
         assert_eq!(FREES.load(SeqCst), 1);
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn sm2_sec1_hex_allocates_only_the_owned_identifier() {
+    use iroha_crypto::{Sm2PrivateKey, Sm2PublicKey};
+    let _serial = SERIAL.lock().unwrap();
+    let public = Sm2PrivateKey::from_seed("hex", b"SEC1 import allocations")
+        .unwrap()
+        .public_key();
+    for id in [
+        "",
+        Sm2PublicKey::DEFAULT_DISTID,
+        "署名者-é",
+        &"a".repeat(8191),
+    ] {
+        for compressed in [false, true] {
+            let sec1 = public.to_sec1_bytes(compressed);
+            let expected = Sm2PublicKey::from_sec1_bytes(id, &sec1).unwrap();
+            let hex = hex::encode_upper(&sec1);
+            let (decoded, calls) =
+                observe_allocations(|| Sm2PublicKey::from_hex(id, &hex).unwrap());
+            assert_eq!(decoded, expected);
+            assert_eq!(calls, usize::from(!id.is_empty()));
+        }
     }
 }
 

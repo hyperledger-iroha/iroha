@@ -11,8 +11,10 @@ including typed signatures and admission, never copies the identifier into an
 owned verifying key or consults the generic decoded-key cache.
 
 Explicit `Sm2PublicKey` values retain their owned identifier. Both representations
-use `verification::verify`: canonical nonzero r/s parsing, SM3 over ZA and the
-message, nonzero r+s, the existing fixed point combination, and scalar reduction.
+check that r and s are canonical nonzero scalars and that r+s is nonzero
+modulo the group order before computing ZA. Both then hash ZA with the message,
+compute the joint point multiplication, and compare r to the sum of the digest
+and the resulting affine x coordinate modulo the group order.
 Signing and public key/signature wire encodings are unchanged. OpenSSL selection
 for SM3/SM4 does not change this SM2 relation.
 

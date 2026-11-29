@@ -62,7 +62,7 @@ const SM4_SBOX: [u8; 256] = [
 #[cfg(target_arch = "aarch64")]
 mod neon {
     mod ctr32;
-    pub use ctr32::{gcm_initial_blocks, xor_ctr32_groups};
+    pub use ctr32::{ccm_initial_blocks, gcm_initial_blocks, xor_ctr32_groups};
 
     use super::SM4_SBOX;
     use core::arch::aarch64::*;
@@ -220,7 +220,15 @@ mod neon {
     }
 }
 #[cfg(target_arch = "aarch64")]
-pub use neon::{decrypt_block, encrypt_block, gcm_initial_blocks, is_supported, xor_ctr32_groups};
+pub use neon::{
+    ccm_initial_blocks, decrypt_block, encrypt_block, gcm_initial_blocks, is_supported,
+    xor_ctr32_groups,
+};
+#[cfg(not(target_arch = "aarch64"))]
+/// Initial CCM blocks are unavailable on this architecture.
+pub fn ccm_initial_blocks(_: &[u8; 16], _: &[u8; 16], _: &[u8; 16]) -> Option<[[u8; 16]; 4]> {
+    None
+}
 #[cfg(not(target_arch = "aarch64"))]
 /// Initial GCM blocks are unavailable on this architecture.
 pub fn gcm_initial_blocks(_: &[u8; 16], _: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
@@ -354,6 +362,33 @@ mod tests {
         round_keys.reverse();
         scalar_apply_rounds(block, &round_keys)
     }
+    #[test]
+    fn initial_ccm_lanes_match_scalar_blocks_for_every_nonce_width() {
+        if !is_supported() {
+            return;
+        }
+        for seed in 0..32u8 {
+            let key = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(seed));
+            let rk = scalar_round_keys(&key);
+            for n in 7..=13 {
+                let mut a0 = [0; 16];
+                a0[0] = (14 - n) as u8;
+                for (i, byte) in a0[1..=n].iter_mut().enumerate() {
+                    *byte = (i as u8).wrapping_mul(51).wrapping_sub(seed);
+                }
+                let mut b0 = a0;
+                b0[0] |= 0x78;
+                b0[15] = seed;
+                let encrypted = super::ccm_initial_blocks(&key, &b0, &a0).unwrap();
+                assert_eq!(encrypted[0], scalar_apply_rounds(&b0, &rk));
+                for (index, actual) in encrypted[1..].iter().enumerate() {
+                    a0[15] = index as u8;
+                    assert_eq!(*actual, scalar_apply_rounds(&a0, &rk));
+                }
+            }
+        }
+    }
+
     #[test]
     fn initial_gcm_lanes_match_scalar_blocks() {
         if !is_supported() {

@@ -29,7 +29,10 @@ use sm2::{
     pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use sm4::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as Sm4BlockKeyInit};
-use std::sync::{OnceLock, RwLock};
+use std::{
+    borrow::Cow,
+    sync::{OnceLock, RwLock},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const SM2_DISTID_INITIAL: &str = "1234567812345678";
 const SM2_EQUATION_A_BYTES: [u8; 32] =
@@ -130,9 +133,12 @@ impl Sm2PublicKey {
     /// # Errors
     /// Returns [`ParseError`] when the string is not valid hex or the key is malformed.
     pub fn from_hex(distid: impl AsRef<str>, bytes: impl AsRef<str>) -> Result<Self, ParseError> {
-        let raw = hex::decode(bytes.as_ref())
+        let pairs = crate::multihash::checked_hex_pairs(bytes.as_ref().as_bytes())
             .map_err(|err| ParseError::Invalid(format!("invalid hex: {err}")))?;
-        Self::from_sec1_bytes(distid, &raw)
+        let distid = distid.as_ref();
+        let point = verification::parse_hex_point(distid, pairs)
+            .map_err(verification::KeyRejection::into_parse_error)?;
+        Self::from_point(distid, point)
     }
     /// Export the public key as SEC1 bytes.
     pub fn to_sec1_bytes(&self, compressed: bool) -> Vec<u8> {
@@ -209,11 +215,10 @@ impl Sm2PublicKey {
     /// Returns [`Error::BadSignature`] when verification fails.
     /// The canonical SM2 relation is independent of optional OpenSSL SM3/SM4 acceleration.
     pub fn verify(&self, message: &[u8], signature: &Sm2Signature) -> Result<(), Error> {
-        let identity_hash = verification::identity_hash(self.distid(), self.0.as_affine())
-            .map_err(|_| Error::BadSignature)?;
+        let point = self.0.as_affine();
         verification::verify(
-            self.0.as_affine(),
-            &identity_hash,
+            point,
+            || verification::identity_hash(self.distid(), point).map_err(|_| Error::BadSignature),
             message,
             &signature.as_bytes(),
         )
@@ -256,6 +261,13 @@ impl Sm2PrivateKey {
     /// # Errors
     /// Returns [`ParseError`] when the slice is not exactly 32 bytes or contains an invalid scalar.
     pub fn from_bytes(distid: impl Into<String>, secret: &[u8]) -> Result<Self, ParseError> {
+        Self::parse_secret(|| Cow::Owned(distid.into()), secret)
+    }
+
+    fn parse_secret<'a>(
+        distid: impl FnOnce() -> Cow<'a, str>,
+        secret: &[u8],
+    ) -> Result<Self, ParseError> {
         if secret.len() != 32 {
             return Err(ParseError::Invalid(
                 "SM2 private key must be 32 bytes".into(),
@@ -266,7 +278,7 @@ impl Sm2PrivateKey {
                 "SM2 private key material must not be all zero".into(),
             ));
         }
-        let distid = distid.into();
+        let distid = distid();
         validate_distid(&distid)?;
         let mut buf = Zeroizing::new([0u8; 32]);
         buf.copy_from_slice(secret);
@@ -274,10 +286,9 @@ impl Sm2PrivateKey {
             .map_err(|_| ParseError::Invalid("invalid SM2 private key".into()))?;
         Ok(Self::from_validated_scalar(distid, buf))
     }
-    fn from_validated_scalar(distid: String, secret: Zeroizing<[u8; 32]>) -> Self {
+    fn from_validated_scalar(distid: Cow<'_, str>, secret: Zeroizing<[u8; 32]>) -> Self {
         Self {
-            custom_distid: (distid != Sm2PublicKey::DEFAULT_DISTID)
-                .then(|| distid.into_boxed_str()),
+            custom_distid: (distid != Sm2PublicKey::DEFAULT_DISTID).then(|| Box::from(distid)),
             secret: Secret::new(secret),
         }
     }
@@ -314,7 +325,7 @@ impl Sm2PrivateKey {
                 ));
             }
             if SecretKey::from_slice(secret.as_ref()).is_ok() {
-                return Ok(Self::from_validated_scalar(distid, secret));
+                return Ok(Self::from_validated_scalar(distid.into(), secret));
             }
         }
         Err(ParseError::Invalid(
@@ -349,7 +360,7 @@ impl Sm2PrivateKey {
             candidate.copy_from_slice(&digest[..32]);
             digest.zeroize();
             if SecretKey::from_slice(candidate.as_ref()).is_ok() {
-                return Ok(Self::from_validated_scalar(distid, candidate));
+                return Ok(Self::from_validated_scalar(distid.into(), candidate));
             }
             counter = counter
                 .checked_add(1)
@@ -546,7 +557,7 @@ pub fn decode_sm2_private_key_payload(payload: &[u8]) -> Result<Sm2PrivateKey, P
             "SM2 private key payload must be {SM2_PRIVATE_KEY_LEN} bytes"
         )));
     }
-    Sm2PrivateKey::from_bytes(distid, rest)
+    Sm2PrivateKey::parse_secret(|| Cow::Borrowed(distid), rest)
 }
 impl PartialEq for Sm2PrivateKey {
     fn eq(&self, other: &Self) -> bool {
@@ -1057,6 +1068,17 @@ mod sm_accel {
         ForceDisable,
         #[cfg(not(all(feature = "sm-neon", target_arch = "aarch64")))]
         Unsupported,
+    }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn ccm_initial_blocks(
+        key: &[u8; 16],
+        b0: &[u8; 16],
+        a0: &[u8; 16],
+    ) -> Option<[[u8; 16]; 4]> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::ccm_initial_blocks(key, b0, a0)
     }
     #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
     pub(super) fn gcm_initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
