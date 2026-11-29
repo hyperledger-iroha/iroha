@@ -46,7 +46,12 @@ fn residues() -> [Residue; 16] {
 
 /// Emit at most one addition for both coefficients in each pair of bit
 /// positions. Subtracting the residue makes both coefficients divisible by four.
-pub(super) fn digits(base: usize, mut a: i64, mut b: i64, columns: &mut Vec<Vec<Digit>>) {
+pub(super) fn digits<const BASES: usize>(
+    base: usize,
+    mut a: i64,
+    mut b: i64,
+    columns: &mut Vec<Vec<Digit>>,
+) {
     let table = residues();
     let mut bit = 0;
     while a != 0 || b != 0 {
@@ -56,8 +61,8 @@ pub(super) fn digits(base: usize, mut a: i64, mut b: i64, columns: &mut Vec<Vec<
                 columns.resize_with(bit + 1, Vec::new);
             }
             columns[bit].push(Digit {
-                x_row: (3 * r.orbit + r.rotation) * 2 + base,
-                y_row: 2 * r.orbit + base,
+                x_row: (3 * r.orbit + r.rotation) * BASES + base,
+                y_row: BASES * r.orbit + base,
                 negative: r.negative,
             });
             a -= i64::from(r.a);
@@ -70,10 +75,10 @@ pub(super) fn digits(base: usize, mut a: i64, mut b: i64, columns: &mut Vec<Vec<
 }
 
 /// For each base P prepare P and P−φ(P). Their rotations change only x:
-/// the three x coordinates are x, βx and −x−βx. Both bases share the batch
+/// the three x coordinates are x, βx and −x−βx. All bases share the batch
 /// inversion for the difference. Nothing is retained beyond the fold.
-pub(super) fn fold_block<C: PastaCurve>(
-    bases: [&[C::AffineExt]; 2],
+pub(super) fn fold_block<C: PastaCurve, const BASES: usize>(
+    bases: [&[C::AffineExt]; BASES],
     output: &mut [C::AffineExt],
     columns: &[Vec<Digit>],
 ) -> bool {
@@ -85,7 +90,7 @@ pub(super) fn fold_block<C: PastaCurve>(
         return false;
     }
     let m = output.len();
-    let row = 2 * m;
+    let row = BASES * m;
     let mut scratch = Scratch {
         den: vec![C::Base::ZERO; row],
         prefix: vec![C::Base::ZERO; row],
@@ -140,7 +145,7 @@ mod tests {
     fn joint_digits_reconstruct_signed_components_without_adjacent_additions() {
         let check = |base, a, b| {
             let mut cols = Vec::new();
-            digits(base, a, b, &mut cols);
+            digits::<2>(base, a, b, &mut cols);
             let mut sum = (0i64, 0i64);
             let mut previous = false;
             for (bit, col) in cols.iter().enumerate() {
