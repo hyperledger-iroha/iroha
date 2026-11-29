@@ -338,7 +338,7 @@ fn refresh_public_plan_reuses_one_core_with640_exact_sources_and_all2871_steps()
     );
     assert_eq!(
         plan.preparation_requirement().peak_payload_bytes,
-        24_855_250
+        24_549_010
     );
     for (index, descriptor) in pool.plans.iter().enumerate() {
         assert!(pool.plans[0].shares_preparation(descriptor));

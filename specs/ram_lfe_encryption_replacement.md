@@ -678,7 +678,7 @@ each. The last column adds one projected noise flood to the output (below).
   metadata charges each actual core once and every exact descriptor separately;
   retained shared-stage payload is also counted once by actual core identity.
   The nonlinear planner now uses one actual shared core; the bounded witness
-  derives 36,238,176 retained preparation payload bytes and 36,838,178 bytes
+  derives 36,238,176 retained preparation payload bytes and 36,642,338 bytes
   including compiler/row preparation, with typed metadata charged separately.
   Aggregate preparation admits retained class maps/layouts and all admitted
   shared bootstrap preparation and every descriptor, plus sequential
@@ -707,7 +707,7 @@ each. The last column adds one projected noise flood to the output (below).
   witness retains 640 exact descriptors under one core and derives final bound
   `1094861248`, arithmetic units `73234637760` and scalar-word operations
   `5767183744`. Its supplied preparation payload is 24,003,088 retained and
-  24,855,250 peak bytes. Public aggregate payload/typed-metadata admission
+  24,549,010 peak bytes. Public aggregate payload/typed-metadata admission
   precedes private preparation; per-stage caps and exact mixed sources remain
   mandatory. These derived counts do not qualify production cost, full-size
   encrypted execution, security, proofs, circuit privacy or native/SDK delivery.

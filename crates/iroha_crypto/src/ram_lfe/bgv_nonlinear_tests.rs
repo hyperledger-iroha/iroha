@@ -1355,7 +1355,7 @@ fn complete_public_refresh_plan_reuses_only_exact_shapes_and_counts_all_calls() 
     );
     assert_eq!(
         plan.preparation_requirement().peak_payload_bytes,
-        36_838_178
+        36_642_338
     );
     let refresh = plan.bounded().refresh.as_ref().unwrap();
     assert_eq!(plan.bounded().initial_refresh, [Some(0); 21]);

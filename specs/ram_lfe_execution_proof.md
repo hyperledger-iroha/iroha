@@ -824,7 +824,7 @@ bound to force reuse. A class-specific physical-call ceiling bounds the number
 of descriptors. Split typed metadata and supplied retained preparation payload
 are charged once per actual shared allocation. The bounded witness has 21 exact
 descriptors and derives 36,238,176 retained preparation payload bytes and
-36,838,178 bytes including compiler/row preparation; complementary typed
+36,642,338 bytes including compiler/row preparation; complementary typed
 metadata and the other declared resource scopes remain separate.
 
 Refresh-class coefficient lowering retains all 319 mixed canonical gate
@@ -862,7 +862,7 @@ The unselected N128/F257/E3 q20x60 Refresh witness accepts an actual level 0
 packed input and retains 640 exact source descriptors under one shared core.
 It derives final level 0 bound `1094861248`, `73234637760` canonical arithmetic
 units and `5767183744` scalar-word operations. Supplied retained preparation
-payload is 24,003,088 bytes and preparation peak is 24,855,250 bytes; typed
+payload is 24,003,088 bytes and preparation peak is 24,549,010 bytes; typed
 metadata, runtime residues and the other declared scopes remain separate.
 These are public schedule calculations, not production cost qualification.
 Scalar tests compare emitted rows and all carried banks with the normalizer and
