@@ -76,6 +76,24 @@ Each simultaneous pair overlapped for at least 97.19% of the longer process. The
 
 Regenerating the candidate's Kotodama compiler fixture changed only its source-closure SHA-256. The compiled contract bytes and metadata matched, both JavaScript fixture tests passed, and all 16 Rust artifact-admission tests passed. The signed fixture commit on the candidate branch is `6561d3456f`.
 
+## Four-kind wallet with the quartic fold mask
+
+A separate comparison used the four-kind software-signed fixture issued by fold-mask candidate `0fa1fcd6a3`, program bundle SHA-256 `3c2c14cabd73d507976ada41ad6dec2944d3f7c49c5d8a76a140888f1e995403`. Both revisions included the quartic mask and the two lockfile updates required by the current `iroha_crypto` dependencies. Baseline `319a3b63af` used the original arithmetic and matrix compiler. Candidate `87901b311e` added the same four source-file changes as `318a16dca4`.
+
+All 16 fresh processes completed the two installations, seven wallet operations and two independent verifications. Every Payment was 10,295 bytes. Process overlap ranged from 96.32% to 97.34% in the simultaneous pairs. On the combined candidate, 392 active masked wallet tests and 206 Pasta tests passed.
+
+| Full wallet | Mean elapsed, baseline / candidate | Elapsed saved | Mean CPU, baseline / candidate | CPU saved |
+|---|---:|---:|---:|---:|
+| Sequential | 78.932 / 76.833 s | 2.099 s (2.66%, 3/4) | 252.494 / 241.109 s | 11.385 s (4.51%, 4/4) |
+| Simultaneous | 113.818 / 110.292 s | 3.527 s (3.10%, 4/4) | 239.266 / 231.851 s | 7.414 s (3.10%, 4/4) |
+
+| Pair | Sequential elapsed (s) | Sequential CPU (s) | Simultaneous elapsed (s) | Simultaneous CPU (s) |
+|---:|---:|---:|---:|---:|
+| 1 | 80.585 / 77.723 | 248.902 / 240.421 | 109.123 / 105.686 | 240.693 / 232.396 |
+| 2 | 81.999 / 76.493 | 255.203 / 243.419 | 117.517 / 114.394 | 240.218 / 232.571 |
+| 3 | 78.603 / 83.419 | 255.469 / 246.447 | 117.768 / 114.299 | 242.037 / 235.264 |
+| 4 | 74.542 / 69.698 | 250.401 / 234.150 | 110.865 / 106.788 | 234.114 / 227.175 |
+
 ## Reproduction
 
 To reproduce one wallet arm, check out the desired revision, set `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` to the signed bundle directory, and run this command from the Iroha root. For timing, build once and invoke the resulting release test executable in a fresh process for each arm.
