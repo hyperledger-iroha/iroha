@@ -1,5 +1,44 @@
 # Full wallet timings for Pasta arithmetic and matrix compilation
 
+## Five-kind wallet with the quartic fold mask
+
+Baseline `fec44e3179` includes the quartic fold mask. Candidate `ee97f0029e` reduces multiplication and conversion work in the Pasta fields used by generator folds and reuses complete matrix prefix products in the wallet circuit compiler. Both executables installed the same five-kind program bundle, SHA-256 `1353a03a6fe5ba0beb5f42f563c890d42fabc56cc79d60f946ebb632290338c7`, selected by the portable fixture World’s manifest digest `5941812813159dc96f1d46768a2735d263e3c595b7b505f0530610463b12693d`.
+
+Each of the 16 timed processes installed two independent wallet engines, bootstrapped both wallets, loaded 100 into the first wallet, and transferred 10 out and back. The seven operations ended with balances of 100 and 0. Each recipient independently verified its previously unseen 10,231-byte Payment.
+
+Four matched pairs ran sequentially with six workers. Four further pairs ran simultaneously with three workers per process on the same Apple M4 Max. Elapsed time runs from the first installation through the final Receive. Process CPU sums user and system time from launch to exit. Positive savings indicate a faster candidate.
+
+| Comparison | Metric | Baseline mean (s) | Candidate mean (s) | Saved (s and %) | Candidate lower |
+|---|---|---:|---:|---:|---:|
+| Sequential | Elapsed | 54.050 | 50.615 | +3.435 (+6.36%) | 3/4 |
+| Sequential | Process CPU | 203.942 | 193.817 | +10.125 (+4.96%) | 3/4 |
+| Simultaneous | Elapsed | 94.496 | 91.739 | +2.758 (+2.92%) | 4/4 |
+| Simultaneous | Process CPU | 216.884 | 210.198 | +6.686 (+3.08%) | 4/4 |
+
+Each pair below shows baseline / candidate seconds. Overlap is the share of the longer process lifetime during which both simultaneous arms ran.
+
+| Pair | First arm | Sequential elapsed | Sequential CPU | Simultaneous elapsed | Simultaneous CPU | Overlap |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | Baseline | 76.835 / 44.554 | 265.221 / 175.616 | 86.541 / 84.358 | 209.537 / 203.783 | 97.48% |
+| 2 | Candidate | 46.342 / 44.520 | 183.018 / 177.676 | 75.430 / 73.061 | 187.508 / 181.948 | 96.86% |
+| 3 | Candidate | 46.066 / 44.814 | 182.506 / 178.940 | 92.035 / 88.072 | 214.985 / 206.806 | 95.69% |
+| 4 | Baseline | 46.957 / 68.571 | 185.021 / 243.035 | 123.978 / 121.463 | 255.506 / 248.255 | 97.98% |
+
+The shared-host sequential results varied most in pairs 1 and 4. The candidate finished 32.281 s sooner in pair 1 and 21.614 s later in pair 4. Across all four pairs, the median paired saving was 1.537 s elapsed and 4.454 CPU-seconds. The simultaneous comparison saved elapsed time and CPU in every pair.
+
+The seven operation finalizations together averaged 46.499 / 43.453 s sequentially and 83.143 / 80.570 s simultaneously. They accounted for 3.046 s and 2.573 s of the respective full-wallet savings. These timers include both the primary proof opening and wallet circuit compilation. The generator-fold breakdown below comes from separate profiles on the unmasked five-kind fixture.
+
+| Release | Source commit | Executable SHA-256 |
+|---|---|---|
+| Baseline | `fec44e31793af5c2618001e9d63d10759247fc5a` | `cafb5511e2d8895c20e8e6d3ee3b53f541b1cccfe4e3dbe9cc0e5099d6d26674` |
+| Candidate | `ee97f0029e94e701ebac9e10c94c4c7b41e97143` | `1be0144dbaf978eba783c0a0751e5341ff5dd13ba1d9506beb19334244a5f29d` |
+
+The two release executables matched the qualified wallet executables byte for byte. The candidate’s corresponding preview passed 392 active wallet tests and 206 active Pasta tests. Both release executables also passed the untimed two-wallet check on this fixture.
+
+On the exact candidate commit, the independent rerun compiled the four-kind fixed point, issued the software fixture, ran the wallet, exported the compiler originals, prepared ArchiveSent seeds, compiled the five-kind fixed point and independently derived its public profile. All seven stages passed. The rerun confirmed eight four-kind program pins and ten five-kind pins. Five-kind rounds two and three produced the same 6,994,024-byte program bundle as the landed source. The independent profile SHA-256 was `ee9536a428a9f187a48374fe925c21bf59891da1df9ad9ca431f4cb455682868`.
+
+## Unmasked five-kind wallet
+
 Baseline `e695f090d1` and the signed performance candidate `318a16dca4` ran the same unmasked signed 968f bundle on a shared Apple M4 Max. Each fresh process installed two independent wallet engines, bootstrapped both, loaded 100, sent 10 out and back, verified both previously unseen 10,231-byte Payments and finished with balances of 100 and 0.
 
 The candidate includes two changes. In `a7f1e81601`, dense Montgomery multiplication derives the cancelled low word’s carry from its nonzero bit. The square keeps its direct multiply-add carry. An ordinary 64-bit word enters Montgomery form as −4 times the modulus offset times the word, and a canonical residue leaves Montgomery form in one reduction. In `318a16dca4`, the matrix compiler looks up a complete prefix product by its bit positions and values. A cache miss creates missing products in the original high-to-low instruction order. Each wallet proof still checks its compiled matrix against the authenticated program.
@@ -26,7 +65,7 @@ Sequential pair 2 contributed 33.759 s of the 55.207 s total elapsed saving acro
 
 A separate dense-multiplication trial timed ordinary folds of 16,384 generators for six recorded wallet challenges. Each cell aggregates six order-balanced pairs. CPU time fell 4.85% and 3.56% for Vesta with three and six workers respectively, and 0.96% and 4.20% for Pallas. These reduced-size folds isolate the arithmetic change. The wallet table measures the combined candidate.
 
-## Where the wallet spent its time
+### Where the wallet spent its time
 
 Two additional six-worker wallet pairs ran in opposite orders with profiling enabled. Each process made seven primary Vesta openings and seven secondary Pallas openings. Values below are mean totals per wallet round trip. The opening CPU column comes from OS sampling. The nested generator-fold timers measure elapsed time and include two cold table preparations where indicated.
 
@@ -43,7 +82,7 @@ Two additional six-worker wallet pairs ran in opposite orders with profiling ena
 
 Primary opening CPU was 48.34 / 44.71 s in the first pair and 43.82 / 43.72 s in the reversed pair. All 14 matrix compilations per process had identical instruction, shared-operation, constant-pool and prefix-product counts across their matched arms. The largest primary prefix memo allocation across those compilations grew from 11,698,176 to 12,242,368 bytes. Across the unprofiled wallet pairs, the seven finalization steps together accounted for 12.913 s of sequential and 4.645 s of simultaneous mean elapsed savings.
 
-## Fixed-input opening checks
+### Fixed-input opening checks
 
 Two further pairs used the same generator bases, witness, challenges and blinding stream for each revision. Both processes independently verified all four full-width openings in both orders. Every emitted proof, next transcript challenge and next blinding scalar matched its archived bytes. Each cold run prepared its table and opened without an inherited claim. The warm run reused the table and included one inherited claim.
 
@@ -54,9 +93,9 @@ Two further pairs used the same generator bases, witness, challenges and blindin
 | Pallas, 131,072 columns, cold | 3.363 / 3.626 s | 3.528 / 3.625 s |
 | Pallas, 131,072 columns, warm | 2.689 / 3.654 s | 3.129 / 3.179 s |
 
-The fixed-input Vesta opening used 1.55% less CPU warm and 0.39% more CPU cold. The seven-opening wallet profiles used fresh proof randomness and shared-host scheduling. Use the eight unprofiled pairs above for the full-wallet estimate.
+The fixed-input Vesta opening used 1.55% less CPU warm and 0.39% more CPU cold. The seven-opening wallet profiles used fresh proof randomness and shared-host scheduling. The eight unprofiled unmasked pairs give the full-wallet estimate for this fixture.
 
-## Field arithmetic alone
+### Field arithmetic alone
 
 Eight new pairs compared the same baseline executable to its direct child `a7f1e81601`. This child contains only the Pasta arithmetic changes and their tests. Both arms used the original matrix compiler, signed 968f bundle, worker counts and run order. The arithmetic-only executable SHA-256 was `ceb3cf012f44274230cac889ff0770f696aede27b16af7aa653a410da572ffcd`. Its 11 arithmetic unit tests, three independent field oracle tests and four signed-original checks passed.
 
