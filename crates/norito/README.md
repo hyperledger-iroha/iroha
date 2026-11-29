@@ -200,20 +200,21 @@ path while keeping outputs deterministic:
   frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
   the caller requests signed wire. The example checks restored wire equality.
 
-  On 13,941 committed blocks from 76 local four-validator banking and Mochi
-  runs, the indexed signed wires occupy **37,559,936 bytes**, including all
-  dictionaries, indexes and footers. This saves 364,377 bytes against the
-  preceding 37,924,313-byte export. Sampling the interiors of later records
-  reduced stored dictionaries by 1,592,446 bytes and increased stored record
-  frames by 1,228,069 bytes. The exporter compared every restored wire with
-  its original input across 257,490,679 signed bytes.
+  On 13,941 committed blocks from 76 local banking and Mochi runs, the 258
+  original archive groups occupy **36,836,071 bytes**, down from 37,559,936.
+  The writer can share zstd entropy tables as well as byte history across
+  frames. Each trained dictionary, including those tables, fits within
+  the 88 KiB limit. Every block still has its own addressable extent.
 
-  Using the same release reader on each export, three paired runs made
-  292,761 shuffled lookups per version. The mean of the resident read
-  medians was 2.67 µs before and 2.64 µs after. The corresponding p95
-  values were 8.00 and 7.78 µs. Opening a resident archive and returning
-  its first requested block took 45.50 µs at the median, down from
-  49.57 µs.
+  Combining consecutive windows from the same chain into files of at most
+  1,088 blocks produced **79 native archives, 36,826,969 bytes** including
+  indexes and footers. On the measured APFS volume the files used
+  36,982,784 allocated bytes when written to their exact final length.
+  All 13,941 restored wires matched the capture hashes over 257,490,679
+  signed bytes. A shuffled lookup on an open file reads the requested
+  frame and, on a cache miss, one dictionary. Trained dictionaries remain
+  as decoded bytes after the first lookup and are prepared for repeated
+  use on the next lookup.
 
   Reproduce the signed-wire and dense-frame comparison on the three-block
   fixture with

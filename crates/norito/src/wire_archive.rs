@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx};
+use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx, DDict};
 
 use crate::{
     Error, NoritoDeserialize, NoritoSchema, NoritoSerialize,
@@ -35,6 +35,13 @@ const TEMPORAL_MIN_REPEAT: usize = 80;
 const FOOTER_SIZE: u64 = 8;
 const SHARED_FRAME_LEVEL: i32 = 9;
 const DONOR_LEVEL: i32 = 18;
+const TRAINED_FRAME_LEVEL: i32 = 15;
+const TRAINED_FRAME_CACHE_BYTES: usize = 512 * 1024;
+// Use the two-byte, publicly assignable range from RFC 8878 §5.
+const DICTIONARY_ID_BASE: u32 = 1 << 15;
+// zstd 1.5.x uses less than 32 KiB of entropy tables in a prepared DDict.
+// Charge the bound before allocation and check the actual size before caching.
+const DICTIONARY_TABLE_BYTES: usize = 32 * 1024;
 
 // Index eight-byte windows in the dictionary being built. An entry is the
 // most recent offset plus one; zero denotes an empty slot.
@@ -103,6 +110,8 @@ enum Coding {
     Zstd,
     PrefixZstd,
     WindowPrefixZstd,
+    // First donor in a window. Its stored length selects plain or zstd bytes.
+    TrainedDictionary,
 }
 
 #[derive(Clone, Copy, Debug, NoritoSerialize, NoritoDeserialize, NoritoSchema)]
@@ -174,6 +183,7 @@ impl Directory {
                 1 => Coding::Zstd,
                 2 => Coding::PrefixZstd,
                 3 => Coding::WindowPrefixZstd,
+                4 => Coding::TrainedDictionary,
                 _ => return Err(Error::NonCanonicalEncoding),
             };
             entries.push(Extent {
@@ -206,6 +216,7 @@ struct FrameEncoder<'p> {
     dictionary: Option<CDict<'static>>,
     output: Vec<u8>,
     level: i32,
+    prepare_dictionary: bool,
 }
 
 impl<'p> FrameEncoder<'p> {
@@ -218,6 +229,16 @@ impl<'p> FrameEncoder<'p> {
         Self::with_level(prefix, level)
     }
 
+    fn for_plan(prefix: &'p [u8], trained: bool) -> Self {
+        if trained {
+            let mut encoder = Self::with_level(prefix, TRAINED_FRAME_LEVEL);
+            encoder.prepare_dictionary = true;
+            encoder
+        } else {
+            Self::new(prefix)
+        }
+    }
+
     fn with_level(prefix: &'p [u8], level: i32) -> Self {
         Self {
             ctx: None,
@@ -225,6 +246,10 @@ impl<'p> FrameEncoder<'p> {
             dictionary: None,
             level,
             output: Vec::new(),
+            // The prepared API interprets dictionary magic. Keep raw history
+            // beginning with these bytes on the explicit prefix path.
+            prepare_dictionary: prefix.len() > MAX_PREFIX
+                && !prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()),
         }
     }
 
@@ -239,13 +264,7 @@ impl<'p> FrameEncoder<'p> {
                     .ok_or_else(|| io::Error::other("zstd encoder allocation"))?;
                 ctx.set_parameter(CParameter::CompressionLevel(self.level))
                     .map_err(zstd_error)?;
-                // The prepared-dictionary API interprets this magic as a formatted
-                // dictionary. Such inputs must remain raw prefix history.
-                if self.prefix.len() > MAX_PREFIX
-                    && !self
-                        .prefix
-                        .starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes())
-                {
+                if self.prepare_dictionary {
                     self.dictionary = Some(
                         CDict::try_create(self.prefix, self.level)
                             .ok_or_else(|| io::Error::other("zstd dictionary allocation"))?,
@@ -276,6 +295,58 @@ impl<'p> FrameEncoder<'p> {
     }
 }
 
+// The expensive trained trial already produces the final record frames. Keep
+// those that fit, leaving larger records to be recompressed during emission.
+#[derive(Default)]
+struct MeasuredFrames {
+    frames: Vec<Vec<u8>>,
+    remaining: usize,
+}
+
+impl MeasuredFrames {
+    fn new(count: usize, budget: usize) -> Result<Self, Error> {
+        let mut frames = Vec::new();
+        let index_bytes = count * size_of::<Vec<u8>>();
+        if index_bytes > budget {
+            return Ok(Self::default());
+        }
+        frames
+            .try_reserve_exact(count)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: index_bytes as u64,
+            })?;
+        let Some(remaining) = budget.checked_sub(frames.capacity() * size_of::<Vec<u8>>()) else {
+            return Ok(Self::default());
+        };
+        frames.resize_with(count, Vec::new);
+        Ok(Self { frames, remaining })
+    }
+
+    fn remember(&mut self, index: usize, packed: &[u8]) -> Result<(), Error> {
+        if !packed.is_empty() && packed.len() <= self.remaining {
+            let mut frame = buffer(packed.len())?;
+            if frame.capacity() <= self.remaining {
+                self.remaining -= frame.capacity();
+                frame.extend_from_slice(packed);
+                self.frames[index] = frame;
+            }
+        }
+        Ok(())
+    }
+
+    fn pack<'a>(
+        &'a self,
+        index: usize,
+        wire: &'a [u8],
+        encoder: &'a mut FrameEncoder<'_>,
+    ) -> Result<&'a [u8], Error> {
+        match self.frames.get(index) {
+            Some(bytes) if !bytes.is_empty() => Ok(bytes),
+            _ => encoder.pack(wire),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PrefixPlan {
     prefix: Vec<u8>,
@@ -284,6 +355,8 @@ struct PrefixPlan {
     savings: u64,
     stored_prefix_len: usize,
     refined_prefix: Option<Vec<u8>>,
+    trained: bool,
+    measured: MeasuredFrames,
 }
 
 impl PrefixPlan {
@@ -311,6 +384,7 @@ impl PrefixPlan {
         records: &[&[u8]],
         independent: &[usize],
         candidate: Vec<u8>,
+        trained: bool,
         independent_encoder: &mut FrameEncoder<'_>,
     ) -> Result<(), Error> {
         if candidate.is_empty() || candidate == self.prefix {
@@ -318,13 +392,19 @@ impl PrefixPlan {
         }
         let mut gross = 0_u64;
         let mut relative = 0;
-        let mut encoder = FrameEncoder::new(&candidate);
+        let mut measured = if trained {
+            MeasuredFrames::new(records.len(), TRAINED_FRAME_CACHE_BYTES)?
+        } else {
+            MeasuredFrames::default()
+        };
+        let mut encoder = FrameEncoder::for_plan(&candidate, trained);
         for (i, (wire, &size)) in records.iter().zip(independent).enumerate() {
-            let packed = encoder.pack(wire)?.len();
-            if packed < size {
+            let packed = encoder.pack(wire)?;
+            if packed.len() < size {
+                measured.remember(i, packed)?;
                 relative |= 1 << i;
                 gross = gross
-                    .checked_add((size - packed) as u64)
+                    .checked_add((size - packed.len()) as u64)
                     .ok_or(Error::LengthMismatch)?;
             }
         }
@@ -338,6 +418,8 @@ impl PrefixPlan {
                 savings,
                 stored_prefix_len,
                 refined_prefix: None,
+                trained,
+                measured,
             };
         }
         Ok(())
@@ -372,11 +454,60 @@ fn temporal_sample(wire: &[u8], interior: bool) -> &[u8] {
     &sample[..sample.len().min(TEMPORAL_SAMPLE_BYTES)]
 }
 
+// Train entropy tables against bounded wire samples while retaining the chosen
+// dictionary's match history. zstd can decline poorly distributed samples.
+fn trained_dictionary(prefix: &[u8], records: &[&[u8]]) -> Result<Option<Vec<u8>>, Error> {
+    if prefix.len() <= MAX_PREFIX || records.is_empty() || records.len() > RECORDS_PER_WINDOW {
+        return Ok(None);
+    }
+    let mut sizes = [0usize; RECORDS_PER_WINDOW];
+    let mut samples_len = 0;
+    for (size, wire) in sizes.iter_mut().zip(records) {
+        *size = wire.len().min(TEMPORAL_SAMPLE_BYTES);
+        samples_len += *size;
+    }
+    if samples_len == 0 {
+        return Ok(None);
+    }
+    let mut samples = buffer(samples_len)?;
+    for (wire, &size) in records.iter().zip(&sizes) {
+        samples.extend_from_slice(&wire[..size]);
+    }
+    let mut dictionary = buffer(prefix.len())?;
+    dictionary.resize(prefix.len(), 0);
+    let params = zstd_safe::zstd_sys::ZDICT_params_t {
+        compressionLevel: TRAINED_FRAME_LEVEL,
+        notificationLevel: 0,
+        dictID: DICTIONARY_ID_BASE | (hardware_crc64(prefix) as u32 & (DICTIONARY_ID_BASE - 1)),
+    };
+    // SAFETY: all buffers are distinct and live for the call. The first
+    // records.len() sizes partition samples exactly. zstd may write at most
+    // dictionary.len() bytes, including the entropy header.
+    let len = unsafe {
+        zstd_safe::zstd_sys::ZDICT_finalizeDictionary(
+            dictionary.as_mut_ptr().cast(),
+            dictionary.len(),
+            prefix.as_ptr().cast(),
+            prefix.len(),
+            samples.as_ptr().cast(),
+            sizes.as_ptr(),
+            records.len() as u32,
+            params,
+        )
+    };
+    if len > dictionary.len() {
+        return Ok(None);
+    }
+    dictionary.truncate(len);
+    Ok(Some(dictionary))
+}
+
 fn write_window(
     writer: &mut impl Write,
     entries: &mut Vec<Extent>,
     records: &[&[u8]],
     prefix_limit: usize,
+    train: bool,
 ) -> Result<(), Error> {
     let mut independent = FrameEncoder::new(&[]);
     let mut sizes = [0; RECORDS_PER_WINDOW];
@@ -390,12 +521,13 @@ fn write_window(
         if let Some(second) = group.get(1) {
             // zstd drops prefix history that overlaps the source. Keep distinct copies.
             let raw = second[..MAX_PREFIX.min(second.len() / 2)].to_vec();
-            plan.consider(group, sizes, raw, &mut independent)?;
+            plan.consider(group, sizes, raw, false, &mut independent)?;
             let exemplar = ranked(sizes)[(group.len() - 1) * 3 / 4];
             plan.consider(
                 group,
                 sizes,
                 compact_prefix(&[group[exemplar]], MAX_PREFIX, MIN_REPEAT)?,
+                false,
                 &mut independent,
             )?;
         }
@@ -411,6 +543,7 @@ fn write_window(
             records,
             sizes,
             compact_prefix(&samples, RANKED_PREFIX, MIN_REPEAT)?,
+            false,
             &mut independent,
         )?;
         // The first fifteen ranks bisect the window down to sixteenths.
@@ -432,6 +565,7 @@ fn write_window(
                 records,
                 sizes,
                 compact_prefix(&temporal[..count], limit, min_repeat)?,
+                false,
                 &mut independent,
             )?;
         }
@@ -439,7 +573,18 @@ fn write_window(
     shared.refine_shared_prefix()?;
     let use_shared =
         u128::from(shared.savings) > locals.iter().map(|p| u128::from(p.savings)).sum();
-    let mut shared_encoder = FrameEncoder::new(&shared.prefix);
+    if use_shared
+        && train
+        && let Some(dictionary) = trained_dictionary(&shared.prefix, records)?
+    {
+        let mut trained = PrefixPlan::default();
+        trained.consider(records, sizes, dictionary, true, &mut independent)?;
+        trained.refine_shared_prefix()?;
+        if trained.savings > shared.savings {
+            shared = trained;
+        }
+    }
+    let mut shared_encoder = FrameEncoder::for_plan(&shared.prefix, shared.trained);
     for (i, group) in records.chunks(GROUP_LEN).enumerate() {
         let (plan, mask, coding) = if use_shared {
             (
@@ -462,7 +607,12 @@ fn write_window(
         } else {
             independent.pack(donor)?
         };
-        append(writer, entries, donor, packed_donor, Coding::Zstd)?;
+        let donor_coding = if use_shared && i == 0 && plan.trained {
+            Coding::TrainedDictionary
+        } else {
+            Coding::Zstd
+        };
+        append(writer, entries, donor, packed_donor, donor_coding)?;
         let mut local_encoder;
         let relative = if use_shared {
             &mut shared_encoder
@@ -472,7 +622,10 @@ fn write_window(
         };
         for (j, &wire) in group.iter().enumerate() {
             let (packed, coding) = if mask & (1 << j) != 0 {
-                (relative.pack(wire)?, coding)
+                (
+                    plan.measured.pack(i * GROUP_LEN + j, wire, relative)?,
+                    coding,
+                )
             } else {
                 (independent.pack(wire)?, Coding::Zstd)
             };
@@ -489,7 +642,7 @@ fn append(
     packed: &[u8],
     compressed_coding: Coding,
 ) -> Result<(), Error> {
-    let coding = if packed.len() < wire.len() {
+    let coding = if packed.len() < wire.len() || compressed_coding == Coding::TrainedDictionary {
         compressed_coding
     } else {
         Coding::Plain
@@ -532,8 +685,12 @@ pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
             bytes: (slots as u64).saturating_mul(size_of::<Extent>() as u64),
         })?;
     let prefix_limit = window_prefix_limit(records.len());
+    // Larger archives keep raw dictionaries so the additional tables cannot
+    // displace windows that were addressable in the same cache.
+    let train = records.len().div_ceil(RECORDS_PER_WINDOW)
+        <= CACHE_BYTES / (prefix_limit + DICTIONARY_TABLE_BYTES);
     for records in records.chunks(RECORDS_PER_WINDOW) {
-        write_window(&mut writer, &mut entries, records, prefix_limit)?;
+        write_window(&mut writer, &mut entries, records, prefix_limit, train)?;
     }
     let index = crate::encode_canonical_with_layout(&Directory { entries }, WireLayout::Dense)?;
     if index.len() != index_len {
@@ -545,10 +702,19 @@ pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
     Ok(())
 }
 
+enum CachedPrefix {
+    Raw(Vec<u8>),
+    TrainedBytes {
+        bytes: Vec<u8>,
+        id: std::num::NonZeroU32,
+    },
+    Trained(DDict<'static>),
+}
+
 #[derive(Default)]
 struct CachedWindow {
     index: Option<usize>,
-    prefixes: [Option<Vec<u8>>; GROUPS_PER_WINDOW],
+    prefixes: [Option<CachedPrefix>; GROUPS_PER_WINDOW],
 }
 
 /// Seekable archive of byte-exact records. The reader retains the directory
@@ -595,15 +761,24 @@ impl<R: Read + Seek> WireArchive<R> {
                 } else {
                     MAX_PREFIX
                 };
-                if e.wire_len > limit as u64 || !matches!(e.coding, Coding::Plain | Coding::Zstd) {
+                let trained = first
+                    && e.coding == Coding::TrainedDictionary
+                    && e.wire_len > MAX_PREFIX as u64;
+                if e.wire_len > limit as u64
+                    || !(trained || matches!(e.coding, Coding::Plain | Coding::Zstd))
+                {
                     return Err(Error::LengthMismatch);
                 }
-                largest_window = largest_window.max(e.wire_len as usize);
+                let table_bytes = if trained { DICTIONARY_TABLE_BYTES } else { 0 };
+                largest_window = largest_window.max(e.wire_len as usize + table_bytes);
                 prefix_len = e.wire_len;
             }
             let valid = match e.coding {
                 Coding::Plain => stored == e.wire_len,
                 Coding::Zstd => stored > 0 && stored < e.wire_len,
+                Coding::TrainedDictionary => {
+                    i % (GROUP_LEN + 1) == 0 && stored > 0 && stored <= e.wire_len
+                }
                 Coding::PrefixZstd => {
                     (1..=MAX_PREFIX as u64).contains(&prefix_len)
                         && stored > 0
@@ -669,7 +844,7 @@ impl<R: Read + Seek> WireArchive<R> {
                 limit: max_wire_len as u64,
             });
         }
-        let mut prefix = &[][..];
+        let mut prefix = None;
         if matches!(entry.coding, Coding::PrefixZstd | Coding::WindowPrefixZstd) {
             let window = group / GROUPS_PER_WINDOW;
             let within = if entry.coding == Coding::WindowPrefixZstd {
@@ -677,8 +852,8 @@ impl<R: Read + Seek> WireArchive<R> {
             } else {
                 group % GROUPS_PER_WINDOW
             };
-            let slot = window % self.cache.len();
-            let cached = &mut self.cache[slot];
+            let cache_slot = window % self.cache.len();
+            let cached = &mut self.cache[cache_slot];
             if cached.index != Some(window) {
                 *cached = CachedWindow {
                     index: Some(window),
@@ -687,15 +862,45 @@ impl<R: Read + Seek> WireArchive<R> {
             }
             if cached.prefixes[within].is_none() {
                 let owner = window * GROUPS_PER_WINDOW + within;
-                cached.prefixes[within] = Some(read_extent(
+                let donor = owner * (GROUP_LEN + 1);
+                let bytes = read_extent(
                     &mut self.reader,
                     &mut self.decoder,
                     &self.entries,
-                    owner * (GROUP_LEN + 1),
-                    &[],
-                )?);
+                    donor,
+                    None,
+                )?;
+                if self.entries[donor].coding == Coding::TrainedDictionary {
+                    let id = zstd_safe::get_dict_id_from_dict(&bytes)
+                        .filter(|id| (DICTIONARY_ID_BASE..=u32::from(u16::MAX)).contains(&id.get()))
+                        .ok_or(Error::LengthMismatch)?;
+                    let pending = CachedPrefix::TrainedBytes { bytes, id };
+                    // A one-off lookup can use the verified donor directly. Cache it
+                    // only after its entropy tables and the selected frame both decode.
+                    let wire = read_extent(
+                        &mut self.reader,
+                        &mut self.decoder,
+                        &self.entries,
+                        slot,
+                        Some(&pending),
+                    )?;
+                    cached.prefixes[within] = Some(pending);
+                    return Ok(wire);
+                }
+                cached.prefixes[within] = Some(CachedPrefix::Raw(bytes));
+            } else if let Some(CachedPrefix::TrainedBytes { bytes, .. }) = &cached.prefixes[within]
+            {
+                // Prepare a private copy for repeated lookups, replacing the original
+                // raw allocation only after the metered allocation succeeds.
+                let budget = bytes.len() + DICTIONARY_TABLE_BYTES;
+                reserve_decode_allocation(budget)?;
+                let dictionary = DDict::try_create(bytes).ok_or(Error::LengthMismatch)?;
+                if dictionary.sizeof() > budget {
+                    return Err(Error::LengthMismatch);
+                }
+                cached.prefixes[within] = Some(CachedPrefix::Trained(dictionary));
             }
-            prefix = cached.prefixes[within].as_deref().unwrap();
+            prefix = cached.prefixes[within].as_ref();
         }
         read_extent(
             &mut self.reader,
@@ -720,14 +925,16 @@ fn read_extent(
     decoder: &mut Option<DCtx<'static>>,
     entries: &[Extent],
     slot: usize,
-    prefix: &[u8],
+    prefix: Option<&CachedPrefix>,
 ) -> Result<Vec<u8>, Error> {
     let e = entries[slot];
     let raw_len = payload_len_to_usize(e.wire_len)?;
     let start = if slot == 0 { 0 } else { entries[slot - 1].end };
     reader.seek(SeekFrom::Start(start))?;
     let stored = read_exact_vec(reader, payload_len_to_usize(e.end - start)?)?;
-    let wire = if e.coding == Coding::Plain {
+    let wire = if e.coding == Coding::Plain
+        || (e.coding == Coding::TrainedDictionary && stored.len() == raw_len)
+    {
         stored
     } else {
         if zstd_safe::find_frame_compressed_size(&stored).ok() != Some(stored.len())
@@ -737,13 +944,13 @@ fn read_extent(
         }
         reserve_decode_allocation(raw_len)?;
         let mut wire = buffer(raw_len)?;
-        // usingDict borrows the prefix only for this frame. It interprets
-        // dictionary magic as a trained dictionary, while an archive prefix
-        // is always raw content, including when its bytes start with that magic.
-        if prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) {
+        if let Some(CachedPrefix::Raw(raw)) = prefix
+            && raw.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes())
+        {
+            // Raw prefix history can start with formatted dictionary magic.
             let mut ctx =
                 DCtx::try_create().ok_or_else(|| io::Error::other("zstd decoder allocation"))?;
-            ctx.ref_prefix(prefix).map_err(zstd_error)?;
+            ctx.ref_prefix(raw).map_err(zstd_error)?;
             ctx.decompress(&mut wire, &stored).map_err(zstd_error)?;
         } else {
             let ctx = match decoder {
@@ -753,8 +960,33 @@ fn read_extent(
                         .ok_or_else(|| io::Error::other("zstd decoder allocation"))?,
                 ),
             };
-            ctx.decompress_using_dict(&mut wire, &stored, prefix)
-                .map_err(zstd_error)?;
+            match prefix {
+                Some(CachedPrefix::TrainedBytes { bytes, id }) => {
+                    if zstd_safe::get_dict_id_from_frame(&stored) != Some(*id) {
+                        return Err(Error::LengthMismatch);
+                    }
+                    let decoded = ctx.decompress_using_dict(&mut wire, &stored, bytes);
+                    if let Err(code) = decoded {
+                        // SAFETY: this pure classifier accepts every zstd result code.
+                        let reason = unsafe { zstd_safe::zstd_sys::ZSTD_getErrorCode(code) };
+                        if reason
+                            == zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_dictionary_corrupted
+                        {
+                            return Err(Error::LengthMismatch);
+                        }
+                    }
+                    decoded
+                }
+                Some(CachedPrefix::Trained(dictionary)) => {
+                    if zstd_safe::get_dict_id_from_frame(&stored) != dictionary.get_dict_id() {
+                        return Err(Error::LengthMismatch);
+                    }
+                    ctx.decompress_using_ddict(&mut wire, &stored, dictionary)
+                }
+                Some(CachedPrefix::Raw(raw)) => ctx.decompress_using_dict(&mut wire, &stored, raw),
+                None => ctx.decompress_using_dict(&mut wire, &stored, &[]),
+            }
+            .map_err(zstd_error)?;
         }
         if wire.len() != raw_len {
             return Err(Error::LengthMismatch);
