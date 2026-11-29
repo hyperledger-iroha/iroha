@@ -194,7 +194,14 @@ impl SlotEncoding {
         self.precision.check_profile(profile)
     }
 
-    fn slots_to_coefficients(&self, values: &mut [u64]) -> Result<(), BgvError> {
+    /// Interpolate a complete vector of canonical slot values in place.
+    pub(super) fn slots_to_coefficients(&self, values: &mut [u64]) -> Result<(), BgvError> {
+        if values.len() != self.slots {
+            return Err(BgvError::LengthMismatch {
+                expected: self.slots,
+                found: values.len(),
+            });
+        }
         inverse_negacyclic_ntt_with(
             values,
             &self.plaintext,
@@ -607,6 +614,21 @@ mod tests {
         let mut padded = values[..3].to_vec();
         padded.resize(16, 0);
         assert_eq!(*encoding.decode(&short).expect("slots"), padded);
+    }
+
+    #[test]
+    fn interpolation_refuses_a_different_slot_count_before_writing() {
+        let profile = split_profile();
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        let mut short = [3; 8];
+        assert_eq!(
+            encoding.slots_to_coefficients(&mut short),
+            Err(BgvError::LengthMismatch {
+                expected: 16,
+                found: 8
+            })
+        );
+        assert_eq!(short, [3; 8]);
     }
 
     #[test]

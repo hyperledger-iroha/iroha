@@ -254,23 +254,27 @@ impl Plaintext {
 
     /// Residues of the centered coefficients over the first `limbs` main primes, coefficient form.
     pub(super) fn centered_residues(&self, profile: &BgvProfile, limbs: usize) -> RnsPoly {
-        let plaintext_modulus = self.precision.modulus();
-        let half = (plaintext_modulus - 1) / 2;
         let mut poly = RnsPoly::zero(limbs, profile.degree());
         for limb in 0..limbs {
-            let prime = profile.main_plan(limb).prime();
-            for (slot, &coefficient) in poly.limb_mut(limb).iter_mut().zip(self.coefficients.iter())
-            {
-                // `coefficient < t < prime`: a value above the half lifts to `coefficient - t`.
-                let negative = greater_than_bit_u64(coefficient, half);
-                *slot = select_u64(
-                    coefficient,
-                    coefficient + (prime - plaintext_modulus),
-                    negative,
-                );
-            }
+            lift_centered_into(
+                self.coefficients(),
+                self.precision.modulus(),
+                profile.main_plan(limb).prime(),
+                poly.limb_mut(limb),
+            );
         }
         poly
+    }
+}
+
+/// Lift canonical plaintext coefficients to one RNS prime, preserving their centered values.
+pub(super) fn lift_centered_into(coefficients: &[u64], modulus: u64, prime: u64, out: &mut [u64]) {
+    assert_eq!(coefficients.len(), out.len());
+    let half = (modulus - 1) / 2;
+    for (slot, &coefficient) in out.iter_mut().zip(coefficients) {
+        // coefficient < modulus < prime. Above the midpoint, lift coefficient - modulus.
+        let negative = greater_than_bit_u64(coefficient, half);
+        *slot = select_u64(coefficient, coefficient + (prime - modulus), negative);
     }
 }
 
@@ -838,6 +842,24 @@ mod tests {
         static FRAME_STAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static FRAME_FAULT: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((usize::MAX, false)) };
         static FRAME_CLEARED_AT_FAULT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn centered_lift_maps_both_sides_of_the_midpoint() {
+        for modulus in [5, 125, 257] {
+            let coefficients: Vec<_> = (0..modulus).collect();
+            let prime = 65537;
+            let mut residues = vec![0; coefficients.len()];
+            lift_centered_into(&coefficients, modulus, prime, &mut residues);
+            for (&coefficient, &residue) in coefficients.iter().zip(&residues) {
+                let centered = if coefficient <= modulus / 2 {
+                    coefficient as i64
+                } else {
+                    coefficient as i64 - modulus as i64
+                };
+                assert_eq!(residue, centered.rem_euclid(prime as i64) as u64);
+            }
+        }
     }
 
     fn frame_reset() {

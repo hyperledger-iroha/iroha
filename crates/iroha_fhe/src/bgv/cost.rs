@@ -68,7 +68,12 @@ impl<'profile> CostModel<'profile> {
     /// Units of one forward transform of one limb: `(n/2) * log2(n)`.
     #[must_use]
     pub fn forward_transform_units(self) -> u64 {
-        self.degree() / 2 * u64::from(self.profile.degree().ilog2())
+        Self::forward_units_for_degree(self.profile.degree())
+    }
+
+    /// Butterfly multiplications for a validated power-of-two transform length.
+    pub(super) fn forward_units_for_degree(degree: usize) -> u64 {
+        word(degree) / 2 * u64::from(degree.ilog2())
     }
 
     /// Units of one inverse transform of one limb: forward plus the scaling by `n^-1`.

@@ -116,7 +116,11 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   dense matrix diagonal, including zeros, using baby-step/giant-step routing
   and recursive aggregation over the actual slot automorphism group. The plan
   selects a fixed schedule from public noise and coefficient/output/scratch
-  byte budgets. Private matrices clear on drop; input/key checks precede their
+  byte budgets. A diagonal over `S` slots represents `f(X^(N/S))`. Its
+  bit-reversed evaluations repeat in groups of `N/S`, so each RNS limb uses
+  an `S`-point transform. Two clearing vectors of `S` words share one
+  allocation across all diagonals and limbs of a request.
+  Private matrices clear on drop; input/key checks precede their
   use. The scratch limit bounds owned ciphertext residue buffers, excluding
   shared-kernel scratch and metadata; it is not a complete application budget
   or a circuit-privacy construction.
