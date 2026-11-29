@@ -56,6 +56,26 @@ Two further pairs used the same generator bases, witness, challenges and blindin
 
 The fixed-input Vesta opening used 1.55% less CPU warm and 0.39% more CPU cold. The seven-opening wallet profiles used fresh proof randomness and shared-host scheduling. Use the eight unprofiled pairs above for the full-wallet estimate.
 
+## Field arithmetic alone
+
+Eight new pairs compared the same baseline executable to its direct child `a7f1e81601`. This child contains only the Pasta arithmetic changes and their tests. Both arms used the original matrix compiler, signed 968f bundle, worker counts and run order. The arithmetic-only executable SHA-256 was `ceb3cf012f44274230cac889ff0770f696aede27b16af7aa653a410da572ffcd`. Its 11 arithmetic unit tests, three independent field oracle tests and four signed-original checks passed.
+
+| Full wallet | Mean elapsed, baseline / arithmetic | Elapsed saved | Mean CPU, baseline / arithmetic | CPU saved |
+|---|---:|---:|---:|---:|
+| Sequential | 98.729 / 97.862 s | 0.866 s (0.88%, 3/4) | 226.812 / 222.053 s | 4.759 s (2.10%, 4/4) |
+| Simultaneous | 115.408 / 112.663 s | 2.745 s (2.38%, 4/4) | 215.649 / 209.633 s | 6.015 s (2.79%, 4/4) |
+
+| Pair | Sequential elapsed (s) | Sequential CPU (s) | Simultaneous elapsed (s) | Simultaneous CPU (s) |
+|---:|---:|---:|---:|---:|
+| 1 | 102.382 / 100.774 | 233.649 / 226.141 | 118.009 / 115.521 | 222.343 / 215.693 |
+| 2 | 99.472 / 94.056 | 225.308 / 219.211 | 118.998 / 116.114 | 224.375 / 218.213 |
+| 3 | 97.660 / 102.673 | 224.529 / 219.801 | 116.269 / 113.693 | 213.858 / 207.378 |
+| 4 | 95.400 / 93.946 | 223.763 / 223.059 | 108.355 / 105.322 | 202.018 / 197.250 |
+
+Each simultaneous pair overlapped for at least 97.19% of the longer process. The field arithmetic serves generator folds and other wallet operations. The two sets of pairs ran at different times on the shared host. For example, the same simultaneous baseline averaged 201.128 s in the combined comparison and 115.408 s here. Each saving uses its own matched baseline.
+
+Regenerating the candidate's Kotodama compiler fixture changed only its source-closure SHA-256. The compiled contract bytes and metadata matched, both JavaScript fixture tests passed, and all 16 Rust artifact-admission tests passed. The signed fixture commit on the candidate branch is `6561d3456f`.
+
 ## Reproduction
 
 To reproduce one wallet arm, check out the desired revision, set `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` to the signed bundle directory, and run this command from the Iroha root. For timing, build once and invoke the resulting release test executable in a fresh process for each arm.
