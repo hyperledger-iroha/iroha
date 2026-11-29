@@ -1826,6 +1826,10 @@ labels of at most eight UTF-8 bytes before building a hash table.
 The `norito::aos` helpers used by adaptive columnar encoders follow the same
 length prefix rules and honor the active `COMPACT_LEN` flag, so embedded AoS
 payloads stay consistent with their parent Norito headers.
+For three- and four-column string or byte rows, the Rust writer sums the active
+length-prefix widths and field sizes before allocating the body. The string
+decoder checks the complete byte-row structure, then validates UTF-8 while
+reusing each name's allocation.
 
 ## Derived Record Layout
 
