@@ -234,8 +234,7 @@ impl ProgramBundleV2 {
             drop,
             drop,
         )?;
-        let sizes =
-            Self::admit_transports(primary_pins[full::RECEIVE], geometry, sides, dimensions)?;
+        let sizes = Self::admit_transports(primary_pins[full::RECEIVE], geometry, sides)?;
         Ok((geometry, sizes))
     }
 
@@ -267,12 +266,7 @@ impl ProgramBundleV2 {
             |tape| primary.push(std::sync::Arc::new(tape)),
             |tape| secondary.push(std::sync::Arc::new(tape)),
         )?;
-        Self::admit_transports(
-            profile.primary[full::RECEIVE],
-            geometry,
-            sides,
-            profile.dimensions,
-        )?;
+        Self::admit_transports(profile.primary[full::RECEIVE], geometry, sides)?;
         let programs = primary
             .into_iter()
             .zip(secondary)
@@ -285,19 +279,11 @@ impl ProgramBundleV2 {
         profile_id: [u8; 32],
         geometry: [ProgramBundleGeometry; 2],
         sides: [ProjectedSide; 2],
-        dimensions: [[u32; 2]; 2],
     ) -> Result<ProgramTransportSizes> {
-        let shapes = sides.each_ref().map(|side| side.shape);
         let profile =
             TrustedProfile::from_sides(profile_id, sides, true).map_err(Error::Rejected)?;
-        let matrices = std::array::from_fn(|side| {
-            let layout = geometry[side];
-            let shape = shapes[side];
-            super::engine::MatrixQueryLayout {
-                words: layout.folded_claim_words - 1,
-                dimensions: dimensions[side].map(|n| n as usize),
-                occupied: [shape.sx, shape.sz()],
-            }
+        let matrices = std::array::from_fn(|side| super::engine::MatrixQueryLayout {
+            words: geometry[side].folded_claim_words - 1,
         });
         let send = crate::payment_wire::admit_send_profile(&profile).map_err(Error::Rejected)?;
         let [receive, later_send] =

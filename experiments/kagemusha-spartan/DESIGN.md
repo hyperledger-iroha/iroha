@@ -380,12 +380,16 @@ A one-proof step reuses the same scalar evaluation for both fresh slots.
 
 **The fold.** A step folds four claims (two incoming accumulators and two fresh claims) into its own accumulator.
 
-1. Take the cubic curve γ through the four points at t = 0..3.
-2. Commit `q = P∘γ` in the first phase. Its degree is `3·(selector bits + X + Y) + 9 + 3·(challenge degrees)`: 186
-   for P and 174 for S at the 11-17 complete p18-s17 layout (SOUNDNESS.md §7.3); 165 belonged to the 64-row research
-   layout.
-3. Check `q(t) = v_t` at t = 0..3.
-4. The new claim is `(γ(β), q(β))`, with β the second-phase challenge. It is published as late io.
+1. Take the masked curve `γ(t) = cubic(t) + Z4(t)·s`: `cubic` passes through the four points at t = 0..3,
+   `Z4(t) = t(t−1)(t−2)(t−3)`, and `s` is a fresh private mask with one field element per coordinate, committed in the
+   first phase.
+2. Commit `q = P∘γ` in the first phase. Its degree is `4·(selector bits + X + Y) + 12 + 4·(challenge degrees)`: 248
+   for P and 232 for S at the 11-17 complete p18-s17 layout (the unmasked cubic gave 186 and 174, SOUNDNESS.md §7.3;
+   165 belonged to the 64-row research layout).
+3. Check `q(t) = v_t` at t = 0..3, where `Z4` vanishes.
+4. The new claim is `(γ(β), q(β))`, with β the second-phase challenge. It is published as late io. For an honest
+   prover's uniform mask and `Z4(β) ≠ 0`, the published point is uniform and independent of the four input claims
+   (`deferral.rs` module note).
 
 A step with one input proof (Send, Load) repeats its two claims, which is sound. `q` is committed before β, and the
 four input equalities make any false input imply a nonzero `q − P∘γ`, so one fold fails with probability at most
@@ -409,10 +413,10 @@ import has to verify them or rely on authenticated compiler output (TODO G5).
 - Every batched q equals the pointwise q.
 - A fold evaluates every kind whose selector times padding is nonzero somewhere on its curve, each on its own
   degree-sized grid, so the largest such program dominates; a kind zero at every point adds nothing and is not run.
-  With five kinds ArchiveSent's selector is `c2`. Every fresh claim of the other kinds has `c2 = 0`, and so does every
-  accumulator folded only from them, so a history without ArchiveSent never runs ArchiveSent's program. In the 968f
-  bundle that program is the largest: 3,049,142 of P's 7,545,038 instructions. The skip depends only on the public
-  claim points; a published accumulator already shows its `c2`.
+  With five kinds ArchiveSent's selector is `c2`. Every fresh claim of the other kinds has `c2 = 0`, but the fold
+  mask makes the curve's `c2` random past the nodes and every inherited accumulator a masked point. So every honest
+  fold runs ArchiveSent's program. Only a mask whose `c2` is zero keeps the skip, and test code builds that mask
+  deliberately. In the 968f bundle that program is the largest: 3,049,142 of P's 7,545,038 instructions.
 - Mac medians of seven interleaved rounds:
 
   | Run | P-recv | S-recv | P-send | S-send |
@@ -428,7 +432,8 @@ import has to verify them or rely on authenticated compiler output (TODO G5).
   under 6%. P's `restrict` took 20.6 s CPU for random claims and 12.1 s for claims with `c2 = 0`; S's took 1.46 s
   and 0.95 s. In back-to-back `two_wallet_round_trip_from_bundle` runs, the skip cut the primary wiring's CPU by
   71% for Load and the first Send (their claims also keep `c1 = 1`, so Receive and Send vanish too) and by 30-41%
-  for the later Send and both Receives. Finalize CPU fell 9-23% per operation. The phone is unmeasured.
+  for the later Send and both Receives. Finalize CPU fell 9-23% per operation. The phone is unmeasured. These are
+  unmasked figures: under the fold mask an honest fold no longer skips ArchiveSent (above).
 - The installed evaluator classifies public scale coefficients once per program. A coefficient whose magnitude fits
   in a `u64` uses a one-word Pasta product. Larger coefficients use a full field product. On the 968f bundle,
   the sum of median CPU times across all ten programs fell from 2.144 s to 2.017 s (6.0%) for 16 points per program.
@@ -449,6 +454,9 @@ import has to verify them or rely on authenticated compiler output (TODO G5).
   A final pair ran after the other local tests finished. The baseline and candidate used 19.92 s and 10.11 s for
   the same wiring, 394.44 s and 387.99 s for the whole process, and 172.80 s and 219.03 s of elapsed time.
   The wiring improvement held across all three comparisons. Section 10.5 measures overall latency with independent wallets.
+  With the fold mask in place, every fold takes the general restriction on its quartic curve, the one-proof
+  layout included, so the line restriction is gone from the code. The line figures in this item were measured
+  on the unmasked canonical program before the mask landed.
 
 ### 7.4 Generator claims
 

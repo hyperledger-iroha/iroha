@@ -33,19 +33,27 @@
 //! the complete selected program set; small component timings do not measure it.
 //!
 //! A circuit folds four claims (the two verified proofs' accumulators and
-//! their two fresh claims) into its own accumulator in one step: the cubic
-//! curve `gamma` through the four points at `t = 0..3`, `q(t) = P(gamma(t))`
-//! committed by its coefficients in the first phase, `q(t) = v_t` checked at
-//! `t = 0..3`, and the new claim `(gamma(beta), q(beta))` at the second-phase
-//! challenge `beta` (the LogUp challenge). If an input claim is false, the
-//! committed `q` differs from `P(gamma(t))`, and `q(beta)` is false except
-//! with probability at most the degree times the full-width challenge's
-//! maximum atom (2/q on P, 1/p on S under the RP57 idealization).
-//! Here `deg q = 3 (b + X + Y) + 9` with `b` the
-//! selectors' total degree (one with two kinds, two otherwise) plus the
-//! challenges' degrees for uniform kinds. The fresh
-//! claims' points are fixed by the verified proof's transcript before the
-//! first phase; so is `r`, which ties the claim to the value the check uses.
+//! their two fresh claims) into its own accumulator in one step: the curve
+//! `gamma(t) = cubic(t) + Z4(t) s`, with `cubic` through the four points at
+//! `t = 0..3`, `Z4(t) = t (t - 1) (t - 2) (t - 3)` and `s` a private mask of
+//! one uniform field element per coordinate; `q(t) = P(gamma(t))` committed
+//! by its coefficients in the first phase together with `s`, `q(t) = v_t`
+//! checked at `t = 0..3` (where `Z4` vanishes, so `gamma` passes through the
+//! four points), and the new claim `(gamma(beta), q(beta))` at the
+//! second-phase challenge `beta` (the LogUp challenge). For an honest
+//! prover's uniform mask and a challenge fixed independently of it with
+//! `Z4(beta) != 0`, the published point `cubic(beta) + Z4(beta) s` is uniform
+//! and independent of the four input claims. The relation enforces neither:
+//! it accepts any `s`, and a transcript `beta` lands on a node with
+//! probability 8/q on P and 4/p on S under the RP57 idealization. If an input
+//! claim is false, the committed `q` differs from `P(gamma(t))`, and
+//! `q(beta)` is false except with probability at most the degree times the
+//! full-width challenge's maximum atom (2/q on P, 1/p on S under the RP57
+//! idealization). Here `deg q = 4 (b + X + Y + 3)` with `b` the selectors'
+//! total degree (one with two kinds, two otherwise) plus four times the
+//! challenges' degrees for uniform kinds. The fresh claims' points are fixed
+//! by the verified proof's transcript before the first phase; so is `r`,
+//! which ties the claim to the value the check uses.
 
 use ff::PrimeField;
 
@@ -223,11 +231,12 @@ impl<F: PrimeField> MatPoly<F> {
             .chain(self.c2_at())
             .collect()
     }
-    /// The degree of `P` along a cubic curve: 3 per degree of the selectors
-    /// and per matrix variable, 9 for rho (cubic), and 3 times the
-    /// challenges' degrees.
+    /// The degree of `P` along the masked fold curve (degree `CURVE_DEGREE`
+    /// in every coordinate): `CURVE_DEGREE` per degree of the selectors and
+    /// per matrix variable, three times that for rho (cubic), and
+    /// `CURVE_DEGREE` times the challenges' degrees.
     pub fn degree(&self) -> usize {
-        3 * self.line_degree()
+        CURVE_DEGREE * self.line_degree()
     }
 
     /// Total degree of the combined polynomial on an affine line.
@@ -293,10 +302,14 @@ impl<F: PrimeField> MatPoly<F> {
         self.weight(k, point) * (rho * a + rho2 * b + rho2 * rho * cc)
     }
     /// Whether kind `k`'s term is zero at every one of `points` for any
-    /// matrices: its matrices need no evaluation there. With five kinds a
-    /// history without ArchiveSent keeps `c2` zero in every claim, so
-    /// ArchiveSent's term vanishes along the whole fold curve; a fresh claim
-    /// at a kind's corner selects that kind alone. The points are public.
+    /// matrices: its matrices need no evaluation there. With five kinds
+    /// ArchiveSent's selector is `c2`. Past the four nodes the masked curve's
+    /// `c2` is the cubic's plus `Z4(t)` times the mask's `c2`, so ArchiveSent's
+    /// term vanishes along the whole curve only when every claim and the mask
+    /// keep `c2` zero; an honest mask is random in every coordinate, and an
+    /// inherited accumulator is itself a masked point. A fresh claim at a
+    /// kind's corner selects that kind alone. The points depend on the
+    /// private mask.
     fn vanishes(&self, k: usize, points: &[impl AsRef<[F]>]) -> bool {
         points
             .iter()
@@ -338,11 +351,12 @@ impl<F: PrimeField> MatPoly<F> {
             .into_iter()
             .sum()
     }
-    /// Degree bound for kind `k`'s matrices along a curve of the given degree.
-    /// The combined polynomial also includes the selector, padding and rho factors.
-    pub fn kind_degree(&self, k: usize, curve_degree: usize) -> usize {
+    /// Degree bound for kind `k`'s matrices along the masked fold curve
+    /// (degree `CURVE_DEGREE`). The combined polynomial also includes the
+    /// selector, padding and rho factors.
+    pub fn kind_degree(&self, k: usize) -> usize {
         let kind = &self.kinds[k];
-        curve_degree * (kind.sx + kind.sz + kind.deg.0 + kind.deg.1)
+        CURVE_DEGREE * (kind.sx + kind.sz + kind.deg.0 + kind.deg.1)
     }
     /// Kind `k`'s `(A, B, C)` at many points at once.
     fn kind_values(&self, k: usize, points: &[Vec<F>]) -> Vec<(F, F, F)> {
@@ -466,9 +480,54 @@ pub fn horner<F: PrimeField>(coefs: &[F], t: F) -> F {
     coefs.iter().rev().fold(F::ZERO, |acc, c| acc * t + c)
 }
 
-/// The curve through the four claims' points at `t`.
+/// The fold curve's degree in `t`: the cubic through the four claims' points
+/// plus the private mask term `Z4(t) s`.
+pub const CURVE_DEGREE: usize = 4;
+
+/// `Z4(t) = t^4 - 6 t^3 + 11 t^2 - 6 t` by monomials `(e, c)` for `c t^e`.
+pub const MASK_WEIGHT_MONOMIALS: [(usize, i64); 4] = [(1, -6), (2, 11), (3, -6), (4, 1)];
+
+/// `Z4(t) = t (t - 1) (t - 2) (t - 3)`, the mask's weight on the fold curve:
+/// zero exactly at the four claims' nodes.
+pub fn mask_weight<F: PrimeField>(t: F) -> F {
+    (0..4u64).map(|i| t - F::from(i)).product()
+}
+
+fn signed<F: PrimeField>(c: i64) -> F {
+    let magnitude = F::from(c.unsigned_abs());
+    if c < 0 { -magnitude } else { magnitude }
+}
+
+/// The cubic through the four claims' points at `t` (the fold curve without
+/// its mask).
 pub fn curve<F: PrimeField>(claims: &[Claim<F>; 4], t: F) -> Vec<F> {
     curve_with(&lagrange4::<F>(), claims, t)
+}
+
+/// The fold curve at `t`: the cubic through the four claims' points plus
+/// `Z4(t) mask`, one mask element per coordinate. It passes through the four
+/// points at `t = 0..3` whatever the mask.
+pub fn masked_curve<F: PrimeField>(claims: &[Claim<F>; 4], mask: &[F], t: F) -> Vec<F> {
+    masked_curve_with(&lagrange4::<F>(), claims, mask, t)
+}
+
+fn masked_curve_with<F: PrimeField>(
+    l: &[[F; 4]; 4],
+    claims: &[Claim<F>; 4],
+    mask: &[F],
+    t: F,
+) -> Vec<F> {
+    assert_eq!(
+        mask.len(),
+        claims[0].point.len(),
+        "one mask element per coordinate"
+    );
+    let weight = mask_weight(t);
+    curve_with(l, claims, t)
+        .into_iter()
+        .zip(mask)
+        .map(|(c, s)| c + weight * *s)
+        .collect()
 }
 
 /// `curve` with the Lagrange basis given.
@@ -549,81 +608,55 @@ fn extend<F: PrimeField>(vals: &[(F, F, F)], n: usize, inv: &[F]) -> Vec<(F, F, 
 }
 
 /// The honest `q = P(gamma(t))` by its `deg q + 1` coefficients, from the
-/// curve's points at `t = 0..=deg q` evaluated together: each kind's
+/// masked curve's points at `t = 0..=deg q` evaluated together: each kind's
 /// matrices only at `kind_degree + 1` of them (their degree along the
 /// curve; no selector, `rho` or padding), extended to the rest. A kind
 /// whose term vanishes at every one of the `deg q + 1` points adds nothing
-/// to them and is not evaluated.
-pub fn restrict<F: PrimeField>(poly: &MatPoly<F>, claims: &[Claim<F>; 4]) -> Vec<F> {
+/// to them and is not evaluated. An honest mask is random in every
+/// coordinate, `c2` included, so past the four nodes ArchiveSent's term
+/// vanishes only where the mask's own `c2` is zero.
+pub fn restrict<F: PrimeField>(poly: &MatPoly<F>, claims: &[Claim<F>; 4], mask: &[F]) -> Vec<F> {
     let d = poly.degree();
     let l = lagrange4::<F>();
     let points: Vec<Vec<F>> = (0..=d)
-        .map(|t| curve_with(&l, claims, F::from(t as u64)))
+        .map(|t| masked_curve_with(&l, claims, mask, F::from(t as u64)))
         .collect();
-    restrict_on_nodes(poly, &points, 3)
-}
-
-/// The restriction to a curve sampled at consecutive integer nodes. Each kind
-/// needs only enough samples for its own matrices along that curve.
-fn restrict_on_nodes<F: PrimeField>(
-    poly: &MatPoly<F>,
-    points: &[Vec<F>],
-    curve_degree: usize,
-) -> Vec<F> {
     let inv = small_inverses::<F>(points.len());
     let mut values = vec![F::ZERO; points.len()];
     for k in 0..poly.kinds.len() {
-        if poly.vanishes(k, points) {
+        if poly.vanishes(k, &points) {
             continue;
         }
-        let m = poly.kind_degree(k, curve_degree) + 1;
+        let m = poly.kind_degree(k) + 1;
         let abc = extend(&poly.kind_values(k, &points[..m]), points.len(), &inv);
-        for ((v, p), e) in values.iter_mut().zip(points).zip(abc) {
+        for ((v, p), e) in values.iter_mut().zip(&points).zip(abc) {
             *v += poly.kind_term(k, p, e);
         }
     }
     interpolate(&values)
 }
 
-/// The same unmasked cubic restriction as `restrict` for the one-proof slot order
-/// `[A, B, A, B]`. Its curve is exactly `A + (B - A) h(t)`, where
-/// `h = L₁ + L₃`. Evaluate the matrices on the affine line first, then
-/// compose with h to recover every coefficient committed by the fold.
-pub(crate) fn restrict_repeated_pair<F: PrimeField>(
-    poly: &MatPoly<F>,
-    first: &[F],
-    second: &[F],
-) -> Vec<F> {
-    assert_eq!(first.len(), poly.n());
-    assert_eq!(second.len(), poly.n());
-    let delta: Vec<_> = first.iter().zip(second).map(|(&a, &b)| b - a).collect();
-    let points: Vec<Vec<F>> = (0..=poly.line_degree())
-        .map(|i| {
-            let u = F::from(i as u64);
-            first.iter().zip(&delta).map(|(&a, &d)| a + u * d).collect()
-        })
-        .collect();
-    let line = restrict_on_nodes(poly, &points, 1);
-    let basis = lagrange4::<F>();
-    let h: [F; 4] = std::array::from_fn(|i| basis[1][i] + basis[3][i]);
-    let values: Vec<_> = (0..=poly.degree())
-        .map(|i| horner(&line, horner(&h, F::from(i as u64))))
-        .collect();
-    interpolate(&values)
-}
-
 /// `restrict` one point at a time (the reference for the batched form).
-pub fn restrict_pointwise<F: PrimeField>(poly: &MatPoly<F>, claims: &[Claim<F>; 4]) -> Vec<F> {
+pub fn restrict_pointwise<F: PrimeField>(
+    poly: &MatPoly<F>,
+    claims: &[Claim<F>; 4],
+    mask: &[F],
+) -> Vec<F> {
     let values: Vec<F> = (0..=poly.degree())
-        .map(|t| poly.eval(&curve(claims, F::from(t as u64))))
+        .map(|t| poly.eval(&masked_curve(claims, mask, F::from(t as u64))))
         .collect();
     interpolate(&values)
 }
 
 /// The folded claim at challenge `beta`.
-pub fn fold_output<F: PrimeField>(claims: &[Claim<F>; 4], q: &[F], beta: F) -> Claim<F> {
+pub fn fold_output<F: PrimeField>(
+    claims: &[Claim<F>; 4],
+    mask: &[F],
+    q: &[F],
+    beta: F,
+) -> Claim<F> {
     Claim {
-        point: curve(claims, beta),
+        point: masked_curve(claims, mask, beta),
         value: horner(q, beta),
     }
 }
@@ -631,8 +664,8 @@ pub fn fold_output<F: PrimeField>(claims: &[Claim<F>; 4], q: &[F], beta: F) -> C
 /// Where the fold's cells sit.
 #[derive(Clone, Copy, Debug)]
 pub struct FoldArrays {
-    /// Instance j per coordinate: the four claims' coordinate j, then the
-    /// folded point's (second phase).
+    /// Instance j per coordinate: the four claims' coordinate j, the folded
+    /// point's (second phase), then the mask's (first phase).
     pub coords: usize,
     /// Instance e per coefficient of q: the coefficient, the Horner sums at
     /// 2 and 3, and at beta (second phase).
@@ -645,6 +678,9 @@ pub struct FoldArrays {
 
 pub const C_P: [usize; 4] = [0, 1, 2, 3];
 pub const C_G: usize = 4;
+/// The private mask, one element per coordinate: a first-phase cell, so it is
+/// committed before `beta`.
+pub const C_M: usize = 5;
 pub const Q_C: usize = 0;
 pub const Q_H2: usize = 1;
 pub const Q_H3: usize = 2;
@@ -661,19 +697,23 @@ fn row_zero<F: PrimeField>(lin: Lin<F>, n: usize) -> [Lin<F>; 3] {
 
 /// The fold of four claims in family `fam` (one instance, `p` range 1): the
 /// arrays, their first-phase rows (the four values against q at 0..3), the
-/// challenge rows (the folded point and q(beta)) and the fill of the
-/// second-phase cells. The claims' coordinates and values are cells; the
-/// caller ties them to their sources (`fix_coords` for constant ones).
+/// challenge rows (the masked folded point and q(beta)) and the fill of the
+/// second-phase cells. The claims'
+/// coordinates and values are cells; the caller ties them to their sources
+/// (`fix_coords` for constant ones). `mask` is the private first-phase mask,
+/// one element per coordinate, and `q` is `P` along the masked curve.
 pub fn fold_arrays<F: Scalar>(
     w: &mut Wiring<F>,
     fam: usize,
     claims: &[Claim<F>; 4],
+    mask: &[F],
     q: &[F],
 ) -> FoldArrays {
     let n = claims[0].point.len();
     let degree = q.len() - 1;
     let one = F::ONE;
     let zero = F::ZERO;
+    assert_eq!(mask.len(), n, "one mask element per coordinate");
     for (t, cl) in claims.iter().enumerate() {
         assert_eq!(cl.point.len(), n, "one dimension");
         assert!(
@@ -681,15 +721,17 @@ pub fn fold_arrays<F: Scalar>(
             "q passes through claim {t}"
         );
     }
-    // Coordinates.
+    // Coordinates: the four claims' points, the folded point (second phase)
+    // and the mask (first phase, never a challenge cell).
     let rc = bits_for(n);
     let nc = 1usize << rc;
-    let mut cv = vec![vec![zero; nc]; 5];
+    let mut cv = vec![vec![zero; nc]; 6];
     for (i, cl) in claims.iter().enumerate() {
         for (j, v) in cl.point.iter().enumerate() {
             cv[C_P[i]][j] = *v;
         }
     }
+    cv[C_M][..n].copy_from_slice(mask);
     let coords = w.push(Array {
         name: "defer coords",
         family: fam,
@@ -697,7 +739,7 @@ pub fn fold_arrays<F: Scalar>(
         r_count: n,
         fixed: false,
         lookups: Vec::new(),
-        widths: vec![255; 5],
+        widths: vec![255; 6],
         rows: Vec::new(),
         values: cv,
     });
@@ -767,8 +809,8 @@ pub fn fold_arrays<F: Scalar>(
         rows: vrows,
         values: vv,
     });
-    // Challenge rows: G = sum_i L_i(beta) P_i; HT_e = C_e + beta HT_(e+1).
-    // NegBeta(e) is -beta^e.
+    // Challenge rows: G = sum_i L_i(beta) P_i + Z4(beta) M;
+    // HT_e = C_e + beta HT_(e+1). NegBeta(e) is -beta^e.
     let l = lagrange4::<F>();
     let term = |src: Src, c: F, len: usize| Term {
         src,
@@ -786,6 +828,9 @@ pub fn fold_arrays<F: Scalar>(
                 g_a.push((term(Src::Own(C_P[i]), -*c, nc), Factor::NegBeta(e)));
             }
         }
+    }
+    for (e, c) in MASK_WEIGHT_MONOMIALS {
+        g_a.push((term(Src::Own(C_M), -signed::<F>(c), nc), Factor::NegBeta(e)));
     }
     let g_row = [
         g_a,
@@ -816,15 +861,20 @@ pub fn fold_arrays<F: Scalar>(
     w.challenge.cells.push((coords, C_G));
     w.challenge.cells.push((qa, Q_HT));
     assert!(w.challenge.fill.is_none(), "one fold per circuit");
-    let (points, qc) = (
+    let (points, qc, private_mask) = (
         claims.iter().map(|c| c.point.clone()).collect::<Vec<_>>(),
         q.to_vec(),
+        mask.to_vec(),
     );
     w.challenge.fill = Some(Box::new(move |ch: &[F]| {
         let beta = ch[1];
         let lw: Vec<F> = (0..4).map(|i| horner(&l[i], beta)).collect();
+        let weight = mask_weight(beta);
         let mut out: Vec<(usize, usize, usize, F)> = (0..n)
-            .map(|j| (coords, C_G, j, (0..4).map(|i| lw[i] * points[i][j]).sum()))
+            .map(|j| {
+                let cubic: F = (0..4).map(|i| lw[i] * points[i][j]).sum();
+                (coords, C_G, j, cubic + weight * private_mask[j])
+            })
             .collect();
         let mut h = F::ZERO;
         for e in (0..=degree).rev() {
@@ -1010,9 +1060,21 @@ pub fn read_output<F: Scalar>(
     }
 }
 
+/// A deterministic public mask for component tests of one dimension. Native
+/// operations draw theirs from `ProofEntropy` (`GeneratorFolds`, one stream per side).
+#[cfg(test)]
+pub(crate) fn test_mask<F: Scalar>(n: usize) -> Vec<F> {
+    let mut rng = crate::fs::SpikeRng::new(b"deferral component test mask");
+    (0..n).map(|_| rng.scalar()).collect()
+}
+
 #[cfg(test)]
 #[path = "deferral_decision_tests.rs"]
 mod decision_tests;
+
+#[cfg(test)]
+#[path = "deferral_mask_tests.rs"]
+mod mask_tests;
 
 #[cfg(test)]
 #[path = "deferral_selector_tests.rs"]
@@ -1082,7 +1144,7 @@ mod tests {
     ) -> (UniformCircuit<Fp>, Instance<Fp>, Witness<Fp>, FoldArrays) {
         let mut w: Wiring<Fp> = Wiring::default();
         let fam = w.family(0, 1);
-        let fold = fold_arrays(&mut w, fam, cl, q);
+        let fold = fold_arrays(&mut w, fam, cl, &test_mask(cl[0].point.len()), q);
         fix_coords(&mut w, &fold, 1, &poly.fixed_coords(0));
         fix_coords(&mut w, &fold, 3, &poly.fixed_coords(1));
         expose(&mut w, fam, &fold, 32);
@@ -1132,16 +1194,16 @@ mod tests {
                 "the curve passes through point {t}"
             );
         }
-        let q = restrict(&poly, &cl);
+        let q = restrict(&poly, &cl, &test_mask(cl[0].point.len()));
         let tau: Fp = rng.scalar();
         assert_eq!(
             horner(&q, tau),
-            poly.eval(&curve(&cl, tau)),
+            poly.eval(&masked_curve(&cl, &test_mask(cl[0].point.len()), tau)),
             "q is P along the curve"
         );
         assert_eq!(
             q,
-            restrict_pointwise(&poly, &cl),
+            restrict_pointwise(&poly, &cl, &test_mask(cl[0].point.len())),
             "the batched q is the pointwise q"
         );
         let inv = small_inverses::<Fp>(40);
@@ -1234,7 +1296,7 @@ mod tests {
             },
             fresh[1].clone(),
         ];
-        let q = restrict(&poly, &cl);
+        let q = restrict(&poly, &cl, &test_mask(cl[0].point.len()));
         assert_eq!(q.len(), poly.degree() + 1, "q has the degree bound");
         for (t, c) in cl.iter().enumerate() {
             assert_eq!(
@@ -1246,10 +1308,14 @@ mod tests {
         let tau: Fp = rng.scalar();
         assert_eq!(
             horner(&q, tau),
-            poly.eval(&curve(&cl, tau)),
+            poly.eval(&masked_curve(&cl, &test_mask(cl[0].point.len()), tau)),
             "q is P along the curve"
         );
-        assert_eq!(q, restrict_pointwise(&poly, &cl), "batched = pointwise");
+        assert_eq!(
+            q,
+            restrict_pointwise(&poly, &cl, &test_mask(cl[0].point.len())),
+            "batched = pointwise"
+        );
     }
 
     fn four_kind_poly() -> MatPoly<Fp> {
@@ -1323,17 +1389,36 @@ mod tests {
             );
         }
         let claims: [Claim<Fp>; 4] = fresh.try_into().unwrap();
-        let q = restrict(&poly, &claims);
-        assert_eq!(q, restrict_pointwise(&poly, &claims));
+        let q = restrict(&poly, &claims, &test_mask(claims[0].point.len()));
+        assert_eq!(
+            q,
+            restrict_pointwise(&poly, &claims, &test_mask(claims[0].point.len()))
+        );
         for _ in 0..4 {
             let beta: Fp = rng.scalar();
-            assert_eq!(horner(&q, beta), poly.eval(&curve(&claims, beta)));
+            assert_eq!(
+                horner(&q, beta),
+                poly.eval(&masked_curve(
+                    &claims,
+                    &test_mask(claims[0].point.len()),
+                    beta
+                ))
+            );
         }
         let mut with_bootstrap_empty = claims.clone();
         with_bootstrap_empty[2] = empty;
-        let q = restrict(&poly, &with_bootstrap_empty);
+        let q = restrict(
+            &poly,
+            &with_bootstrap_empty,
+            &test_mask(with_bootstrap_empty[0].point.len()),
+        );
         let beta: Fp = rng.scalar();
-        let out = fold_output(&with_bootstrap_empty, &q, beta);
+        let out = fold_output(
+            &with_bootstrap_empty,
+            &test_mask(with_bootstrap_empty[0].point.len()),
+            &q,
+            beta,
+        );
         assert_eq!(
             poly.eval(&out.point),
             out.value,
@@ -1356,10 +1441,16 @@ mod tests {
                 point,
             }
         });
-        let q = restrict(&poly, &claims);
+        let q = restrict(&poly, &claims, &test_mask(claims[0].point.len()));
         let mut wiring = Wiring::default();
         let family = wiring.family(0, 1);
-        let fold = fold_arrays(&mut wiring, family, &claims, &q);
+        let fold = fold_arrays(
+            &mut wiring,
+            family,
+            &claims,
+            &test_mask(claims[0].point.len()),
+            &q,
+        );
         for k in 0..4 {
             fix_coords(&mut wiring, &fold, k, &poly.fixed_coords(k));
         }
@@ -1381,7 +1472,10 @@ mod tests {
         let _ = c.instantiate(&c.shape, &ch, Some(&mut filled));
         assert!(holds(&c, &inst, filled.clone(), &ch));
         let output = read_output(&c, &fold, &filled);
-        assert_eq!(output, fold_output(&claims, &q, ch[1]));
+        assert_eq!(
+            output,
+            fold_output(&claims, &test_mask(claims[0].point.len()), &q, ch[1])
+        );
         assert_eq!(poly.eval(&output.point), output.value);
         // Both selector bits matter for the fourth kind under this same VK.
         for coordinate in [0, poly.c1_at().unwrap()] {
@@ -1431,7 +1525,7 @@ mod tests {
         let mut rng = SpikeRng::new(b"defer batched");
         let toy = toy_poly();
         let cl = claims(&toy, &mut rng);
-        let q = restrict(&toy, &cl);
+        let q = restrict(&toy, &cl, &test_mask(cl[0].point.len()));
         let (c, ..) = build(&toy, &cl, &q);
         let c = std::sync::Arc::new(c);
         let (c1, c2) = (c.clone(), c.clone());
@@ -1477,8 +1571,8 @@ mod tests {
         // 1 + degree points: not a multiple of the lanes, so the last group
         // is partial.
         assert_eq!(
-            restrict(&poly, &cl),
-            restrict_pointwise(&poly, &cl),
+            restrict(&poly, &cl, &test_mask(cl[0].point.len())),
+            restrict_pointwise(&poly, &cl, &test_mask(cl[0].point.len())),
             "the batched q is the pointwise q"
         );
         let (regs, slots) = c.plan_registers();
@@ -1553,13 +1647,16 @@ mod tests {
                     if repeated {
                         cl = std::array::from_fn(|_| cl[0].clone());
                     }
-                    let q = restrict(&poly, &cl);
-                    assert_eq!(q, restrict_pointwise(&poly, &cl));
+                    let q = restrict(&poly, &cl, &test_mask(cl[0].point.len()));
+                    assert_eq!(
+                        q,
+                        restrict_pointwise(&poly, &cl, &test_mask(cl[0].point.len()))
+                    );
                     for _ in 0..4 {
                         let t = rng.scalar();
                         assert_eq!(
                             horner(&q, t),
-                            poly.eval(&curve(&cl, t)),
+                            poly.eval(&masked_curve(&cl, &test_mask(cl[0].point.len()), t)),
                             "off-grid evaluation"
                         );
                     }
@@ -1579,7 +1676,7 @@ mod tests {
         let poly = toy_poly();
         let mut rng = SpikeRng::new(b"defer claims");
         let cl = claims(&poly, &mut rng);
-        let q = restrict(&poly, &cl);
+        let q = restrict(&poly, &cl, &test_mask(cl[0].point.len()));
         let (c, inst, wit, fold) = build(&poly, &cl, &q);
         let shape = c.shape;
         let ch: Vec<Fp> = vec![rng.scalar(), rng.scalar()];
@@ -1593,7 +1690,7 @@ mod tests {
         let out = read_output(&c, &fold, &w);
         assert_eq!(
             out,
-            fold_output(&cl, &q, ch[1]),
+            fold_output(&cl, &test_mask(cl[0].point.len()), &q, ch[1]),
             "circuit output equals the native fold"
         );
         assert_eq!(poly.eval(&out.point), out.value, "folded claim holds");

@@ -50,11 +50,17 @@ where
             point,
         }
     });
-    let polynomial = restrict(&poly, &claims);
+    let polynomial = restrict(&poly, &claims, &test_mask(claims[0].point.len()));
     let build = |claims: &[Claim<F<C>>; 4], polynomial: &[F<C>]| {
         let mut wiring = Wiring::default();
         let family = wiring.family(0, 1);
-        let fold = fold_arrays(&mut wiring, family, claims, polynomial);
+        let fold = fold_arrays(
+            &mut wiring,
+            family,
+            claims,
+            &test_mask(claims[0].point.len()),
+            polynomial,
+        );
         fix_coords(&mut wiring, &fold, 1, &poly.fixed_coords(0));
         fix_coords(&mut wiring, &fold, 3, &poly.fixed_coords(1));
         expose(&mut wiring, family, &fold, 32);

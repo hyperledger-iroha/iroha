@@ -10,24 +10,15 @@ use iroha_pasta::{
 };
 use std::ops::Range;
 
-/// Extent of a deferred matrix query. The x and y coordinates unused by
-/// every selected circuit are identically zero, including after folding.
+/// Extent of a deferred matrix query. Every coordinate is transmitted: the
+/// fold's private mask leaves none of them at a constant, padding included.
 pub(in crate::native) struct MatrixQueryLayout {
     pub words: usize,
-    pub dimensions: [usize; 2],
-    pub occupied: [usize; 2],
 }
 
 impl MatrixQueryLayout {
     fn from_polynomial<S: Scalar>(poly: &deferral::MatPoly<S>) -> Self {
-        Self {
-            words: poly.n(),
-            dimensions: [poly.x, poly.y],
-            occupied: [
-                poly.kinds.iter().map(|kind| kind.sx).max().unwrap_or(0),
-                poly.kinds.iter().map(|kind| kind.sz).max().unwrap_or(0),
-            ],
-        }
+        Self { words: poly.n() }
     }
 }
 
@@ -35,7 +26,6 @@ struct Side {
     query: Vec<usize>,
     value: usize,
     generator: Vec<usize>,
-    zeroes: Vec<usize>,
 }
 
 impl Side {
@@ -55,29 +45,15 @@ impl Side {
         let generator = (0..4 + columns)
             .map(|i| offset(generator_claim::IO_START + i))
             .collect::<Result<Vec<_>, _>>()?;
-        // A fresh matrix query pads the unused x/y coordinates with zero. Empty claims do too.
-        // Cubic interpolation through four such claims keeps each of those coordinates at zero.
-        let [x, y] = matrix.dimensions;
-        let [used_x, used_y] = matrix.occupied;
-        if used_x > x || used_y > y || 4 + x + y > query.len() {
-            return Err("invalid Receive matrix query geometry".into());
-        }
-        let zeroes = (4 + used_x..4 + x)
-            .chain(4 + x + used_y..4 + x + y)
-            .map(|i| query[i])
-            .collect();
         Ok(Self {
             query,
             value,
             generator,
-            zeroes,
         })
     }
 
     fn omitted(&self) -> impl Iterator<Item = Range<usize>> + '_ {
-        self.zeroes
-            .iter()
-            .chain(std::iter::once(&self.value))
+        std::iter::once(&self.value)
             .chain(&self.generator[..4])
             .map(|&at| at..at + 32)
     }
@@ -215,16 +191,8 @@ impl Codec {
     }
 
     pub(super) fn pack(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
-        if raw.len() != self.raw_len
-            || !raw.starts_with(&self.prefix)
-            || self
-                .primary
-                .zeroes
-                .iter()
-                .chain(&self.secondary.zeroes)
-                .any(|&at| raw[at..at + 32] != [0; 32])
-        {
-            return Err("Receive pair profile or matrix padding".into());
+        if raw.len() != self.raw_len || !raw.starts_with(&self.prefix) {
+            return Err("Receive pair profile".into());
         }
         let mut reduced = Vec::with_capacity(self.stripped_len);
         for keep in &self.keeps {

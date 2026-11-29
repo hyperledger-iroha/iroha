@@ -70,7 +70,7 @@ fn random(poly: &MatPoly<Fp>, rng: &mut SpikeRng) -> Claim<Fp> {
 /// to satisfy the fold rows): the fold then holds and only the native
 /// decision of the folded claim can refuse it.
 fn bent(poly: &MatPoly<Fp>, claims: &[Claim<Fp>; 4]) -> Vec<Fp> {
-    let mut q = restrict(poly, claims);
+    let mut q = restrict(poly, claims, &test_mask(claims[0].point.len()));
     let l = lagrange4::<Fp>();
     for (t, cl) in claims.iter().enumerate() {
         let off = cl.value - horner(&q, Fp::from(t as u64));
@@ -204,9 +204,13 @@ fn five_kinds_select_installed_corners_and_keep_the_four_kind_profile() {
         random(&five, &mut rng),
         claims[3].clone(),
     ];
-    let q = restrict(&five, &cl);
+    let q = restrict(&five, &cl, &test_mask(cl[0].point.len()));
     assert_eq!(q.len(), five.degree() + 1);
-    assert_eq!(q, restrict_pointwise(&five, &cl), "batched = pointwise");
+    assert_eq!(
+        q,
+        restrict_pointwise(&five, &cl, &test_mask(cl[0].point.len())),
+        "batched = pointwise"
+    );
     for (t, c) in cl.iter().enumerate() {
         assert_eq!(
             horner(&q, Fp::from(t as u64)),
@@ -217,10 +221,10 @@ fn five_kinds_select_installed_corners_and_keep_the_four_kind_profile() {
     let tau: Fp = rng.scalar();
     assert_eq!(
         horner(&q, tau),
-        five.eval(&curve(&cl, tau)),
+        five.eval(&masked_curve(&cl, &test_mask(cl[0].point.len()), tau)),
         "the declared degree bounds P along the curve"
     );
-    let out = fold_output(&cl, &q, rng.scalar());
+    let out = fold_output(&cl, &test_mask(cl[0].point.len()), &q, rng.scalar());
     let mut late = out.point.clone();
     late.push(out.value);
     assert!(matrix_accumulator(&five, &late));
@@ -247,7 +251,7 @@ fn slot_fold(
     let one = Fp::ONE;
     let mut w: Wiring<Fp> = Wiring::default();
     let fam = w.family(0, 1);
-    let fold = fold_arrays(&mut w, fam, claims, q);
+    let fold = fold_arrays(&mut w, fam, claims, &test_mask(claims[0].point.len()), q);
     fix_coords(&mut w, &fold, 3, &poly.fixed_coords(3));
     let io = w.push(Array {
         name: "verified kind words",
@@ -388,13 +392,16 @@ fn archive_sent_slot_words_fold_and_native_decision_select_only_installed_corner
 
     // Genuine: ArchiveSent's proof with its own corner (0, 0, 1).
     let genuine = with_slot(archive.clone());
-    let q = restrict(&five, &genuine);
+    let q = restrict(&five, &genuine, &test_mask(genuine[0].point.len()));
     let (c, inst, wit, fold) = slot_fold(&five, &genuine, &q, [0, 0, 1]);
     assert!(holds(&c, &inst, &wit, &ch), "ArchiveSent's corner holds");
     let mut filled = wit.w.clone();
     let _ = c.instantiate(&c.shape, &ch, Some(&mut filled));
     let output = read_output(&c, &fold, &filled);
-    assert_eq!(output, fold_output(&genuine, &q, ch[1]));
+    assert_eq!(
+        output,
+        fold_output(&genuine, &test_mask(genuine[0].point.len()), &q, ch[1])
+    );
     assert_eq!(five.eval(&output.point), output.value);
     let (verified, decided, late) = prove_and_decide(&c, &inst, &wit, &five);
     assert!(
@@ -447,7 +454,7 @@ fn archive_sent_slot_words_fold_and_native_decision_select_only_installed_corner
             value: five.eval(&point),
             point,
         });
-        let q = restrict(&five, &claims);
+        let q = restrict(&five, &claims, &test_mask(claims[0].point.len()));
         let (c, inst, wit, _) = slot_fold(&five, &claims, &q, bits);
         assert_eq!(c.program_digest(), program);
         assert!(
@@ -461,14 +468,14 @@ fn archive_sent_slot_words_fold_and_native_decision_select_only_installed_corner
         value: five.eval(&point),
         point,
     });
-    let q = restrict(&five, &claims);
+    let q = restrict(&five, &claims, &test_mask(claims[0].point.len()));
     let (c, inst, wit, _) = slot_fold(&five, &claims, &q, [0, 0, 2]);
     assert!(!holds(&c, &inst, &wit, &ch), "non-Boolean c2 refused");
     // Every installed corner holds in the same program.
     for k in 0..MAX_KINDS {
         let mut r2 = SpikeRng::new(format!("installed slot {k}").as_bytes());
         let claims = with_slot(fresh(&five, k, &mut r2));
-        let q = restrict(&five, &claims);
+        let q = restrict(&five, &claims, &test_mask(claims[0].point.len()));
         let (c, inst, wit, _) = slot_fold(&five, &claims, &q, kind_corner(MAX_KINDS, k).unwrap());
         assert_eq!(c.program_digest(), program);
         assert!(holds(&c, &inst, &wit, &ch), "installed kind {k} holds");
