@@ -402,9 +402,7 @@ impl KeyPair {
     /// when the canonical algorithm has no compiled key-generation implementation.
     pub fn try_random_with_algorithm(algorithm: Algorithm) -> Result<Self, Error> {
         match algorithm {
-            Algorithm::Ed25519 => {
-                ed25519::Ed25519Sha512::try_keypair(KeyGenOption::Random).map(Into::into)
-            }
+            Algorithm::Ed25519 => ed25519::Ed25519Sha512::random_keypair().map(Into::into),
             Algorithm::Secp256k1 => {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::Random).map(Into::into)
             }
@@ -520,7 +518,7 @@ impl KeyPair {
     }
 
     fn from_ed25519_seed(seed: Vec<u8>) -> Result<Self, Error> {
-        ed25519::Ed25519Sha512::try_keypair(KeyGenOption::UseSeed(seed)).map(Into::into)
+        ed25519::Ed25519Sha512::keypair_from_seed(seed).map(Into::into)
     }
 
     // Keep the full dispatcher in the library. A caller selecting Ed25519 can
@@ -1016,7 +1014,7 @@ pub fn ed25519_parse_public_key(payload: &[u8]) -> Result<Ed25519ParsedPublicKey
 /// the parse cache. Success and rejection allocate no key backing or error text.
 #[must_use]
 pub fn ed25519_public_key_is_valid(candidate: &[u8; 32]) -> bool {
-    signature::ed25519::Ed25519Sha512::validate_public_key_uncached(candidate).is_ok()
+    signature::ed25519::is_strict_encoding(candidate)
 }
 /// Parse raw Ed25519 signature bytes for admission before storing them as an opaque signature.
 ///

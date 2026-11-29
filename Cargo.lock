@@ -4601,6 +4601,7 @@ dependencies = [
  "ed25519-dalek",
  "elliptic-curve",
  "fastpq_isi",
+ "fiat-crypto",
  "ghash",
  "group 0.13.0",
  "hex",

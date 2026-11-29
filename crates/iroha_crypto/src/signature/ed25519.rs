@@ -7,7 +7,9 @@
 //! [RFC 8032 §5.1.7]: https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7
 //! [Cinal and Sobolewski (2025)]: https://doi.org/10.24425/ijet.2025.153592
 
-use crate::{Error, KeyGenOption, ParseError};
+#[cfg(test)]
+use crate::KeyGenOption;
+use crate::{Error, ParseError};
 use blake2::{Blake2b, digest::consts::U32};
 use core::convert::TryFrom;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -31,6 +33,7 @@ use std::{
 mod public_key;
 mod strict_point;
 pub(crate) use public_key::KeyRejection;
+pub(crate) use strict_point::is_strict_encoding;
 /// Rejection from [`Ed25519Sha512::verify_uncached_with_strict_key`], in check order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UncachedRejection {
@@ -518,7 +521,7 @@ fn singleton_weight(hram: &[u8; 64], s: &[u8; 32]) -> u128 {
 /// canonical, nonidentity, prime-order R, as in the multi-signature parser.
 #[cfg(feature = "ecc-batch")]
 fn singleton_mismatch_is_valid(weight: u128, r: &[u8; 32]) -> bool {
-    weight == 0 && strict_point::decompress_strict_r(r).is_some()
+    weight == 0 && strict_point::is_strict_encoding(r)
 }
 
 /// The admitted point and its original canonical encoding, borrowed for one
@@ -578,26 +581,27 @@ pub struct Ed25519Sha512;
 impl Ed25519Sha512 {
     #[cfg(test)]
     pub fn keypair(option: KeyGenOption<PrivateKey>) -> (PublicKey, PrivateKey) {
-        Self::try_keypair(option).expect("Ed25519 key generation should succeed")
-    }
-    pub fn try_keypair(option: KeyGenOption<PrivateKey>) -> Result<(PublicKey, PrivateKey), Error> {
-        let signing_key = match option {
+        match option {
             #[cfg(feature = "rand")]
-            KeyGenOption::Random => Self::random_private_key()?,
-            KeyGenOption::UseSeed(mut seed) => {
-                let seed_bytes = ed25519_seed_from_material(&seed);
-                seed.zeroize();
-                validate_ed25519_seed_not_all_zero(&seed_bytes)
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
-                PrivateKey::from_bytes(&seed_bytes)
+            KeyGenOption::Random => Self::random_keypair().expect("random key generation"),
+            KeyGenOption::UseSeed(seed) => {
+                Self::keypair_from_seed(seed).expect("seeded key generation")
             }
-            KeyGenOption::FromPrivateKey(ref s) => PrivateKey::clone(s),
-        };
-        Ok((signing_key.verifying_key(), signing_key))
+            KeyGenOption::FromPrivateKey(key) => (key.verifying_key(), key),
+        }
+    }
+    pub(crate) fn keypair_from_seed(mut seed: Vec<u8>) -> Result<(PublicKey, PrivateKey), Error> {
+        let seed_bytes = ed25519_seed_from_material(&seed);
+        seed.zeroize();
+        validate_ed25519_seed_not_all_zero(&seed_bytes)
+            .map_err(|err| Error::KeyGen(err.to_string()))?;
+        let key = PrivateKey::from_bytes(&seed_bytes);
+        Ok((key.verifying_key(), key))
     }
     #[cfg(feature = "rand")]
-    fn random_private_key() -> Result<PrivateKey, Error> {
-        Self::random_private_key_from_rng(&mut SysRng)
+    pub(crate) fn random_keypair() -> Result<(PublicKey, PrivateKey), Error> {
+        let key = Self::random_private_key_from_rng(&mut SysRng)?;
+        Ok((key.verifying_key(), key))
     }
     #[cfg(feature = "rand")]
     fn random_private_key_from_rng<R>(rng: &mut R) -> Result<PrivateKey, Error>
@@ -617,7 +621,7 @@ impl Ed25519Sha512 {
         if let Some(result) = PUBLIC_KEY_PARSE_CACHE.with(|cache| cache.borrow_mut().get(bytes)) {
             return result.map_err(KeyRejection::into_parse_error);
         }
-        let result = public_key::parse_array(bytes).map(PublicKey::from);
+        let result = public_key::parse_array(bytes);
         let outcome = match &result {
             Ok(key) => PublicKeyParseOutcome::valid(*key),
             Err(err) => PublicKeyParseOutcome::invalid(*err),
@@ -627,13 +631,13 @@ impl Ed25519Sha512 {
     }
     /// Validate key bytes without recompressing the point into a dalek key.
     pub(crate) fn validate_public_key_uncached(payload: &[u8]) -> Result<(), KeyRejection> {
-        public_key::parse(payload).map(drop)
+        public_key::validate(public_key::array(payload)?)
     }
     #[cfg(test)]
     pub(crate) fn parse_public_key_uncached(
         payload: &[u8],
     ) -> Result<Ed25519ParsedPublicKey, KeyRejection> {
-        public_key::parse(payload).map(|key| Ed25519ParsedPublicKey(PublicKey::from(key.point)))
+        public_key::parse_array(public_key::array(payload)?).map(Ed25519ParsedPublicKey)
     }
     pub fn parse_private_key(payload: &[u8]) -> Result<PrivateKey, ParseError> {
         match payload.len() {
@@ -695,8 +699,11 @@ impl Ed25519Sha512 {
             *calls = (*calls).saturating_add(1);
         });
         let parsed = Signature::try_from(signature).map_err(|_| Error::BadSignature)?;
-        strict_point::decompress_strict_r(parsed.r_bytes()).ok_or(Error::BadSignature)?;
-        Ok(parsed)
+        if strict_point::is_strict_encoding(parsed.r_bytes()) {
+            Ok(parsed)
+        } else {
+            Err(Error::BadSignature)
+        }
     }
     pub(crate) fn verify_batch_preparsed_signatures_uncached(
         messages: &[&[u8]],
@@ -1099,8 +1106,7 @@ mod test {
     #[test]
     #[cfg(feature = "rand")]
     fn try_keypair_random_signs_and_verifies() {
-        let (pk, sk) =
-            Ed25519Sha512::try_keypair(KeyGenOption::Random).expect("checked random keypair");
+        let (pk, sk) = Ed25519Sha512::random_keypair().expect("checked random keypair");
         let message = b"ed25519 checked random keypair";
         let signature = Ed25519Sha512::sign(message, &sk);
         verify(message, &signature, &pk).expect("signature verifies");
@@ -1772,7 +1778,7 @@ mod test {
     }
     #[test]
     fn try_keypair_rejects_all_zero_seed_material() {
-        let err = Ed25519Sha512::try_keypair(KeyGenOption::UseSeed(vec![0u8; 32]))
+        let err = Ed25519Sha512::keypair_from_seed(vec![0u8; 32])
             .expect_err("all-zero seed material must fail");
         assert!(matches!(
             err,
