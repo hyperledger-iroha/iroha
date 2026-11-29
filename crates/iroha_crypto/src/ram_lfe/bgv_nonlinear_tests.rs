@@ -377,9 +377,9 @@ fn complete_public_plan_matches_independent_integer_transfers_and_counts() {
     );
     assert_eq!(
         plan.bounded().layers[0].routing.coefficient_bytes(),
-        1_177_080
+        588_540
     );
-    assert_eq!(plan.bounded().projection.coefficient_bytes(), 90_112);
+    assert_eq!(plan.bounded().projection.coefficient_bytes(), 45_056);
     assert_eq!(
         RamLfeBgvNonlinearPlanV1::layout_metadata_bytes(RamLfeBgvNonlinearShapeV1::Bounded)
             .unwrap(),
@@ -394,7 +394,7 @@ fn complete_public_plan_matches_independent_integer_transfers_and_counts() {
     }
     assert_eq!(
         RamLfeBgvNonlinearPlanV1::matrix_payload_bytes(RamLfeBgvNonlinearShapeV1::Bounded),
-        18_923_392
+        9_461_696
     );
     let tight = RamLfeBgvNonlinearBudgetV1 {
         owned_residue_bytes: plan.owned_residue_bytes(),
@@ -582,11 +582,14 @@ fn public_levels_budgets_and_known_current_profile_refuse_honestly() {
             profile.plaintext_precision(1).unwrap(),
             &schedule,
             RamLfeBgvNonlinearBudgetV1 {
-                matrix_payload_bytes: 0,
+                matrix_payload_bytes: 9_461_695,
                 ..fixture_budget()
             }
         ),
-        Err(RamLfeBgvNonlinearErrorV1::MatrixBudget { .. })
+        Err(RamLfeBgvNonlinearErrorV1::MatrixBudget {
+            required: 9_461_696,
+            budget: 9_461_695,
+        })
     ));
     for small in [
         RamLfeBgvNonlinearBudgetV1 {
@@ -1351,11 +1354,11 @@ fn complete_public_refresh_plan_reuses_only_exact_shapes_and_counts_all_calls() 
     assert_eq!(plan.output_shape().level(), 0);
     assert_eq!(
         plan.preparation_requirement().retained_payload_bytes,
-        36_238_176
+        26_776_480
     );
     assert_eq!(
         plan.preparation_requirement().peak_payload_bytes,
-        36_642_338
+        27_180_642
     );
     let refresh = plan.bounded().refresh.as_ref().unwrap();
     assert_eq!(plan.bounded().initial_refresh, [Some(0); 21]);

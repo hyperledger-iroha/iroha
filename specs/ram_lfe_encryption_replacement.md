@@ -572,7 +572,7 @@ each. The last column adds one projected noise flood to the output (below).
   to the class maximum. `iroha_crypto::ram_lfe::bgv_affine` now evaluates the
   affine oracle on real RNS-BGV ciphertexts through the shared packed
   BSGS/Horner routing owner. Its fixed 64-by-64 input map and all 64
-  request-specific memory offsets occupy 20,608 bytes of private coefficients.
+  request-specific memory offsets occupy 12,416 bytes of private coefficients.
   Each offset uses all 32 initialized lanes. The tested plan uses 22 Galois
   applications and 126 plaintext products. The default fresh-input path switches
   to the lowest level that admits the complete public arithmetic schedule. An
@@ -621,7 +621,7 @@ each. The last column adds one projected noise flood to the output (below).
   maps execute one, seven and one times. Closed zero-future and embedded-one
   invariants remove the redundant Unit step uniformly, giving 2,871 physical
   steps without changing canonical rank ten, gate membership or descriptor hash.
-  The 957 unique maps plus projection retain 1,962,112 coefficient bytes and
+  The 957 unique maps plus projection retain 981,056 coefficient bytes and
   5,098,896 layout bytes on a 64-bit target. Saved lanes, aliases, dead gates and
   early outputs retain their original canonical forms. Gate `g` stores three
   operand rows of width `97 + g`, covering the base and all predecessor gates.
@@ -635,7 +635,7 @@ each. The last column adds one projected noise flood to the output (below).
   generic 16-layer bounded schedule through the same shared routing owner.
   Each layer routes 21 state/base banks into 60 A/B/C operands and performs all
   20 relinearized products and additions, including zero and carry rows.
-  One fixed public row-support layout retains 18,923,392 private coefficient
+  One fixed public row-support layout retains 9,461,696 private coefficient
   bytes across the sixteen maps and projection. Its shared public metadata
   is 372,704 bytes on this 64-bit host; preparation uses one separately
   budgeted 10,756-byte clearing row. Supported private zeros remain stored.
@@ -678,7 +678,7 @@ each. The last column adds one projected noise flood to the output (below).
   metadata charges each actual core once and every exact descriptor separately;
   retained shared-stage payload is also counted once by actual core identity.
   The nonlinear planner now uses one actual shared core; the bounded witness
-  derives 36,238,176 retained preparation payload bytes and 36,642,338 bytes
+  derives 26,776,480 retained preparation payload bytes and 27,180,642 bytes
   including compiler/row preparation, with typed metadata charged separately.
   Aggregate preparation admits retained class maps/layouts and all admitted
   shared bootstrap preparation and every descriptor, plus sequential
@@ -706,8 +706,8 @@ each. The last column adds one projected noise flood to the output (below).
   28,714 individual modulus switches. The unselected N128/F257/E3 source-zero
   witness retains 640 exact descriptors under one core and derives final bound
   `1094861248`, arithmetic units `73234637760` and scalar-word operations
-  `5767183744`. Its supplied preparation payload is 24,003,088 retained and
-  24,549,010 peak bytes. Public aggregate payload/typed-metadata admission
+  `5767183744`. Its supplied preparation payload is 23,022,032 retained and
+  23,567,954 peak bytes. Public aggregate payload/typed-metadata admission
   precedes private preparation; per-stage caps and exact mixed sources remain
   mandatory. These derived counts do not qualify production cost, full-size
   encrypted execution, security, proofs, circuit privacy or native/SDK delivery.

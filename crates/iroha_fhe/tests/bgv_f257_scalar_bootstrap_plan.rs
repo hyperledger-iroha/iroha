@@ -127,7 +127,7 @@ fn resource_cases() -> [BudgetCase; 30] {
         ),
         case!(decomposition.owned_residue_bytes, Some(409_993_216)),
         case!(decomposition.trace_plaintext_bytes, Some(524_288)),
-        case!(recomposition.routing.coefficient_bytes, Some(66_048)),
+        case!(recomposition.routing.coefficient_bytes, Some(33_024)),
         case!(recomposition.routing.layout_metadata_bytes, None),
         case!(recomposition.routing.preparation_scratch_bytes, Some(516)),
         case!(recomposition.routing.output_residue_bytes, Some(5_242_880)),

@@ -124,7 +124,11 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   first ciphertext component at stride `N/S`. For a complete public layout,
   every diagonal is active and the packed index is the row-major index.
   Sparse map preparation visits the sorted public segments once per row while
-  checking every supplied coefficient in column order.
+  checking every supplied coefficient in column order. The effective public
+  modulus determines the width of every retained coefficient, including bias
+  and supported zeros. Moduli up to 256 use one byte, moduli up to 65,536 use
+  two, and larger moduli use four. The preparation callback uses a separate
+  row of `u32` values and validates them before narrowing.
   Private matrices clear on drop; input/key checks precede their
   use. The scratch limit bounds owned ciphertext residue buffers, excluding
   shared-kernel scratch and metadata; it is not a complete application budget

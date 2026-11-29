@@ -37,7 +37,7 @@ use super::{
     reason = "Every resource ceiling names its explicit byte unit; public fields and payload scopes stay unambiguous."
 )]
 pub struct SlotLinearBudget {
-    /// Maximum bytes of owned matrix and bias coefficients (`u32` scalars).
+    /// Maximum bytes of matrix and bias coefficients at the public precision.
     pub coefficient_bytes: usize,
     /// Maximum resident payload of the immutable shared public layout.
     pub layout_metadata_bytes: usize,
@@ -285,7 +285,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
         }
         let coefficient_count = layout.coefficient_count();
         let coefficient_bytes = coefficient_count
-            .checked_mul(size_of::<u32>())
+            .checked_mul(coefficient_width(first.plaintext_precision().modulus()))
             .ok_or(SlotLinearError::GeometryOverflow)?;
         if coefficient_bytes > budget.coefficient_bytes {
             return Err(SlotLinearError::CoefficientBudget {
@@ -432,9 +432,9 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
     /// Effective prime-power modulus of every canonical scalar coefficient.
     #[must_use]
     pub fn plaintext_modulus(&self) -> u64 {
-        2 * self.encoding.vector_bound().linf + 1
+        self.encoding.plaintext_precision().modulus()
     }
-    /// Number of canonical `u32` coefficients, including the final bias vectors.
+    /// Number of supported coefficients, including the final bias vectors.
     #[must_use]
     pub const fn coefficient_count(&self) -> usize {
         self.coefficient_count
@@ -867,6 +867,115 @@ impl Drop for PreparationRow {
     }
 }
 
+// Every canonical scalar is in [0, modulus). Select one width for the entire
+// map, including supported zeros. Neither its length nor its addresses encode
+// information about the private values.
+const fn coefficient_width(modulus: u64) -> usize {
+    match modulus {
+        ..=256 => 1,
+        257..=65_536 => 2,
+        _ => 4,
+    }
+}
+
+enum PackedCoefficients {
+    U8(Box<[u8]>),
+    U16(Box<[u16]>),
+    U32(Box<[u32]>),
+}
+
+impl PackedCoefficients {
+    fn new(count: usize, modulus: u64) -> Result<Self, SlotLinearError> {
+        fn zeros<T: Copy + Default>(count: usize) -> Result<Box<[T]>, SlotLinearError> {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(count)
+                .map_err(|_| SlotLinearError::Allocation)?;
+            values.resize(count, T::default());
+            Ok(values.into_boxed_slice())
+        }
+        Ok(match coefficient_width(modulus) {
+            1 => Self::U8(zeros(count)?),
+            2 => Self::U16(zeros(count)?),
+            _ => Self::U32(zeros(count)?),
+        })
+    }
+
+    fn get(&self, index: usize) -> u32 {
+        match self {
+            Self::U8(v) => u32::from(v[index]),
+            Self::U16(v) => u32::from(v[index]),
+            Self::U32(v) => v[index],
+        }
+    }
+}
+
+// Narrow only after checking canonicality. The row's public support determines
+// every destination address. Unsupported gaps contain only canonical zeros.
+fn pack_row<T>(
+    dst: &mut [T],
+    values: &[u32],
+    row: usize,
+    segments: Option<&[SlotLinearSegment]>,
+    modulus: u64,
+    narrow: impl Fn(u32) -> T,
+) -> Result<usize, SlotLinearError> {
+    let invalid = |column| BgvError::NonCanonical {
+        index: row * values.len() + column,
+    };
+    let Some(segments) = segments else {
+        if let Some(column) = values.iter().position(|&v| u64::from(v) >= modulus) {
+            return Err(invalid(column).into());
+        }
+        for (to, &value) in dst[..values.len()].iter_mut().zip(values) {
+            *to = narrow(value);
+        }
+        return Ok(values.len());
+    };
+    let check_gap = |start: usize, end: usize| -> Result<(), SlotLinearError> {
+        if let Some(offset) = values[start..end].iter().position(|&v| v != 0) {
+            let column = start + offset;
+            if u64::from(values[column]) >= modulus {
+                return Err(invalid(column).into());
+            }
+            return Err(SlotLinearError::OutsideSupport { row, column });
+        }
+        Ok(())
+    };
+    let mut cursor = 0;
+    let mut packed = 0;
+    for segment in segments {
+        for j in 0..segment.count() {
+            let column = segment.start() + j * segment.stride();
+            check_gap(cursor, column)?;
+            let value = values[column];
+            if u64::from(value) >= modulus {
+                return Err(invalid(column).into());
+            }
+            dst[packed] = narrow(value);
+            packed += 1;
+            cursor = column + 1;
+        }
+    }
+    check_gap(cursor, values.len())?;
+    Ok(packed)
+}
+
+impl Drop for PackedCoefficients {
+    fn drop(&mut self) {
+        fn clear<T: zeroize::DefaultIsZeroes + PartialEq>(values: &mut [T]) {
+            values.zeroize();
+            #[cfg(test)]
+            tests::observe_cleared(values);
+        }
+        match self {
+            Self::U8(v) => clear(v),
+            Self::U16(v) => clear(v),
+            Self::U32(v) => clear(v),
+        }
+    }
+}
+
 /// Private, fixed-size, clearing matrix and bias owner for a public plan.
 ///
 /// Private scalars follow the immutable public support in row/column order.
@@ -878,7 +987,7 @@ pub struct SlotLinearMap<const INPUTS: usize, const OUTPUTS: usize> {
     precision: super::PlaintextPrecision,
     slots: usize,
     layout: SlotLinearLayout<INPUTS, OUTPUTS>,
-    coefficients: Vec<u32>,
+    coefficients: PackedCoefficients,
 }
 
 impl<const INPUTS: usize, const OUTPUTS: usize> fmt::Debug for SlotLinearMap<INPUTS, OUTPUTS> {
@@ -886,14 +995,6 @@ impl<const INPUTS: usize, const OUTPUTS: usize> fmt::Debug for SlotLinearMap<INP
         f.write_str("[REDACTED packed linear map]")
     }
 }
-impl<const INPUTS: usize, const OUTPUTS: usize> Drop for SlotLinearMap<INPUTS, OUTPUTS> {
-    fn drop(&mut self) {
-        self.coefficients.as_mut_slice().zeroize();
-        #[cfg(test)]
-        tests::observe_cleared(&self.coefficients);
-    }
-}
-
 impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
     /// Copy a dense matrix/bias description into the same clearing row owner.
     ///
@@ -953,16 +1054,14 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
         plan: &SlotLinearPlan<INPUTS, OUTPUTS>,
         mut initialize: impl FnMut(usize, &mut [u32]) -> Result<(), SlotLinearError>,
     ) -> Result<Self, SlotLinearError> {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(plan.coefficient_count)
-            .map_err(|_| SlotLinearError::Allocation)?;
-        values.resize(plan.coefficient_count, 0);
         let mut owner = Self {
             precision: plan.encoding.plaintext_precision(),
             slots: plan.slots(),
             layout: plan.layout.clone(),
-            coefficients: values,
+            coefficients: PackedCoefficients::new(
+                plan.coefficient_count,
+                plan.plaintext_modulus(),
+            )?,
         };
         let mut scratch = Vec::new();
         scratch
@@ -977,42 +1076,41 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
         for row in 0..plan.layout.rows() {
             scratch.0.fill(0);
             initialize(row, &mut scratch.0)?;
-            if dense {
-                if let Some(column) = scratch.0.iter().position(|&v| u64::from(v) >= modulus) {
-                    return Err(BgvError::NonCanonical {
-                        index: row * columns + column,
-                    }
-                    .into());
-                }
-                owner.coefficients[packed..packed + columns].copy_from_slice(&scratch.0);
-                packed += columns;
-                continue;
-            }
-            // Validated progressions are disjoint and already in packed order.
-            // Walk them once alongside the callback row, including its bias.
-            let segments = plan
-                .layout
-                .row_segments(row)
-                .ok_or(SlotLinearError::InvalidLayout)?;
-            let mut supported = segments
-                .iter()
-                .flat_map(|s| (0..s.count()).map(move |j| s.start() + j * s.stride()));
-            let mut next = supported.next();
-            for (column, &value) in scratch.0.iter().enumerate() {
-                if u64::from(value) >= modulus {
-                    return Err(BgvError::NonCanonical {
-                        index: row * columns + column,
-                    }
-                    .into());
-                }
-                if next == Some(column) {
-                    owner.coefficients[packed] = value;
-                    packed += 1;
-                    next = supported.next();
-                } else if value != 0 {
-                    return Err(SlotLinearError::OutsideSupport { row, column });
-                }
-            }
+            let segments = if dense {
+                None
+            } else {
+                Some(
+                    plan.layout
+                        .row_segments(row)
+                        .ok_or(SlotLinearError::InvalidLayout)?,
+                )
+            };
+            packed += match &mut owner.coefficients {
+                PackedCoefficients::U8(dst) => pack_row(
+                    &mut dst[packed..],
+                    &scratch.0,
+                    row,
+                    segments,
+                    modulus,
+                    |v| v as u8,
+                ),
+                PackedCoefficients::U16(dst) => pack_row(
+                    &mut dst[packed..],
+                    &scratch.0,
+                    row,
+                    segments,
+                    modulus,
+                    |v| v as u16,
+                ),
+                PackedCoefficients::U32(dst) => pack_row(
+                    &mut dst[packed..],
+                    &scratch.0,
+                    row,
+                    segments,
+                    modulus,
+                    |v| v,
+                ),
+            }?;
         }
         debug_assert_eq!(packed, plan.coefficient_count);
         Ok(owner)
@@ -1024,7 +1122,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
             .map_or(0, |index| {
                 #[cfg(test)]
                 tests::observe_private_read(index);
-                self.coefficients[index]
+                self.coefficients.get(index)
             })
     }
 
@@ -1475,9 +1573,9 @@ mod tests {
             x.set((g + 1, p));
         });
     }
-    pub(super) fn observe_cleared(values: &[u32]) {
-        assert!(values.iter().all(|&x| x == 0));
-        CLEARED.with(|x| x.set(x.get() + values.len()));
+    pub(super) fn observe_cleared<T: Default + PartialEq>(values: &[T]) {
+        assert!(values.iter().all(|x| *x == T::default()));
+        CLEARED.with(|x| x.set(x.get() + std::mem::size_of_val(values)));
     }
     fn profile(primes: usize) -> BgvProfile {
         BgvProfile::new(
@@ -1490,7 +1588,8 @@ mod tests {
             .unwrap()
             .slots();
         SlotLinearBudget {
-            coefficient_bytes: (I * O * s * s + O * s) * size_of::<u32>(),
+            coefficient_bytes: (I * O * s * s + O * s)
+                * coefficient_width(profile.master_plaintext().modulus()),
             layout_metadata_bytes: SlotLinearLayout::<I, O>::metadata_bytes_for(s, O * s).unwrap(),
             preparation_scratch_bytes: (I * s + 1) * size_of::<u32>(),
             output_residue_bytes: O * usize::try_from(
@@ -1802,14 +1901,14 @@ mod tests {
             SlotLinearMap::new(&plan, &coefficients).unwrap_err(),
             SlotLinearError::Bgv(BgvError::NonCanonical { index: 17 })
         );
-        assert_eq!(CLEARED.with(Cell::get) - before, plan.coefficient_count());
+        assert_eq!(CLEARED.with(Cell::get) - before, plan.coefficient_bytes());
         coefficients[17] = 256;
         let owner = SlotLinearMap::new(&plan, &coefficients).unwrap();
         assert_eq!(format!("{owner:?}"), "[REDACTED packed linear map]");
         drop(owner);
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            2 * plan.coefficient_count()
+            2 * plan.coefficient_bytes()
         );
         let error = || -> Result<(), SlotLinearError> {
             let _owner = SlotLinearMap::new(&plan, &coefficients)?;
@@ -1818,7 +1917,7 @@ mod tests {
         assert!(error().is_err());
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            3 * plan.coefficient_count()
+            3 * plan.coefficient_bytes()
         );
         assert!(
             std::panic::catch_unwind(|| {
@@ -1829,7 +1928,7 @@ mod tests {
         );
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            4 * plan.coefficient_count()
+            4 * plan.coefficient_bytes()
         );
     }
 
@@ -2035,6 +2134,115 @@ mod tests {
         assert!(expected <= capacity);
     }
     #[test]
+    fn sparse_packing_reports_the_first_bad_logical_column() {
+        let segments = [
+            SlotLinearSegment::new(1, 2, 2),
+            SlotLinearSegment::new(5, 1, 1),
+        ];
+        let input = [0, 16, 0, 1, 0, 15, 0];
+        let mut packed = [0_u8; 3];
+        assert_eq!(
+            pack_row(&mut packed, &input, 2, Some(&segments), 17, |v| v as u8),
+            Ok(3)
+        );
+        assert_eq!(packed, [16, 1, 15]);
+        for column in 0..input.len() {
+            let mut bad = input;
+            bad[column..].fill(17);
+            assert_eq!(
+                pack_row(&mut packed, &bad, 2, Some(&segments), 17, |v| v as u8),
+                Err(BgvError::NonCanonical {
+                    index: 2 * input.len() + column
+                }
+                .into()),
+            );
+            if column % 2 == 0 {
+                bad[column] = 1;
+                assert_eq!(
+                    pack_row(&mut packed, &bad, 2, Some(&segments), 17, |v| v as u8),
+                    Err(SlotLinearError::OutsideSupport { row: 2, column })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn effective_precision_sizes_and_clears_every_supported_scalar() {
+        for (modulus, width) in [(256, 1), (257, 2), (65_536, 2), (65_537, 4)] {
+            assert_eq!(coefficient_width(modulus), width);
+        }
+        let profile =
+            BgvProfile::new(BgvParameters::derive(4, 17, 4, (50, 4), (60, 2), 2).unwrap()).unwrap();
+        for (exponent, width) in [(1, 1), (2, 2), (4, 4)] {
+            let precision = profile.plaintext_precision(exponent).unwrap();
+            let inputs = [profile.plan_fresh(precision).unwrap()];
+            let slots = SlotEncoding::new(&profile, precision).unwrap().slots();
+            let modulus = u32::try_from(precision.modulus()).unwrap();
+            let sparse = SlotLinearLayout::<1, 1>::new(
+                slots,
+                (0..=slots).collect(),
+                vec![SlotLinearSegment::new(0, 2, slots); slots],
+                usize::MAX,
+            )
+            .unwrap();
+            for layout in [SlotLinearLayout::dense(slots, usize::MAX).unwrap(), sparse] {
+                let count = layout.coefficient_count();
+                let mut limits = budget::<1, 1>(&profile);
+                limits.coefficient_bytes = count * width - 1;
+                assert_eq!(
+                    SlotLinearPlan::with_layout(&profile, &inputs, layout.clone(), limits)
+                        .unwrap_err(),
+                    SlotLinearError::CoefficientBudget {
+                        required: count * width,
+                        budget: count * width - 1,
+                    }
+                );
+                limits.coefficient_bytes += 1;
+                let plan =
+                    SlotLinearPlan::with_layout(&profile, &inputs, layout.clone(), limits).unwrap();
+                assert_eq!(plan.coefficient_bytes(), count * width);
+                assert_eq!(
+                    plan.preparation_scratch_bytes(),
+                    (slots + 1) * size_of::<u32>()
+                );
+                let before = CLEARED.with(Cell::get);
+                let owner = SlotLinearMap::prepare_rows(&plan, |row, values| {
+                    values[0] = row as u32;
+                    values[slots] = modulus - 1;
+                    Ok(())
+                })
+                .unwrap();
+                for row in 0..slots {
+                    assert_eq!(owner.coefficient(row, 0), row as u32);
+                    assert_eq!(owner.coefficient(row, slots), modulus - 1);
+                    for col in 1..slots {
+                        assert_eq!(owner.coefficient(row, col), 0);
+                    }
+                }
+                drop(owner);
+                assert_eq!(CLEARED.with(Cell::get) - before, count * width);
+                let error = SlotLinearMap::prepare_rows(&plan, |row, values| {
+                    values[slots] = if row == slots - 1 {
+                        modulus
+                    } else {
+                        modulus - 1
+                    };
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(
+                    error,
+                    BgvError::NonCanonical {
+                        index: slots * (slots + 1) - 1
+                    }
+                    .into()
+                );
+                assert_eq!(CLEARED.with(Cell::get) - before, 2 * count * width);
+            }
+        }
+    }
+
+    #[test]
     fn row_initializer_is_clearing_fallible_and_profile_bound() {
         let profile = profile(3);
         let plan = plan::<1, 1>(&profile);
@@ -2055,9 +2263,9 @@ mod tests {
         assert_eq!(calls, 128);
         assert_eq!(owner.precision, plan.encoding.plaintext_precision());
         assert_eq!(owner.precision.profile_identity(), profile.identity());
-        assert!(owner.coefficients.iter().all(|&x| x == 256));
+        assert!((0..plan.coefficient_count()).all(|i| owner.coefficients.get(i) == 256));
         drop(owner);
-        assert_eq!(CLEARED.with(Cell::get) - before, plan.coefficient_count());
+        assert_eq!(CLEARED.with(Cell::get) - before, plan.coefficient_bytes());
         assert_eq!(
             SlotLinearMap::prepare_rows(&plan, |row, values| {
                 values.fill(256);
@@ -2072,7 +2280,7 @@ mod tests {
         );
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            2 * plan.coefficient_count()
+            2 * plan.coefficient_bytes()
         );
         assert_eq!(
             SlotLinearMap::prepare_rows(&plan, |row, values| {
@@ -2089,7 +2297,7 @@ mod tests {
         );
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            3 * plan.coefficient_count()
+            3 * plan.coefficient_bytes()
         );
         assert!(
             std::panic::catch_unwind(|| {
@@ -2103,7 +2311,7 @@ mod tests {
         );
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            4 * plan.coefficient_count()
+            4 * plan.coefficient_bytes()
         );
         assert_eq!(ROW_CLEARED.with(Cell::get) - rows_before, 4 * 129);
     }
@@ -2131,7 +2339,7 @@ mod tests {
         let layout = SlotLinearLayout::new(128, offsets, segments, required).unwrap();
         let mut public_budget = budget::<2, 3>(&profile);
         public_budget.layout_metadata_bytes = required;
-        public_budget.coefficient_bytes = layout.coefficient_count() * 4;
+        public_budget.coefficient_bytes = layout.coefficient_count() * size_of::<u16>();
         let compact =
             SlotLinearPlan::with_layout(&profile, &dense.inputs, layout.clone(), public_budget)
                 .unwrap();
@@ -2272,7 +2480,7 @@ mod tests {
         );
         assert_eq!(
             CLEARED.with(Cell::get) - before,
-            2 * compact.coefficient_count()
+            2 * compact.coefficient_bytes()
         );
         assert_eq!(ROW_CLEARED.with(Cell::get) - rows_before, 2 * 257);
     }
@@ -2371,7 +2579,7 @@ mod tests {
         let layout = SlotLinearLayout::<1, 4>::new(128, offsets, segments, 1 << 20).unwrap();
         let mut limits = budget::<1, 4>(&profile);
         limits.layout_metadata_bytes = layout.metadata_bytes();
-        limits.coefficient_bytes = layout.coefficient_count() * 4;
+        limits.coefficient_bytes = layout.coefficient_count() * size_of::<u16>();
         let normal = SlotLinearPlan::with_layout(&profile, &dense.inputs, layout, limits).unwrap();
         let keys = key_set(&profile, &normal);
         let values = std::array::from_fn::<_, 128, _>(|i| ((i * 73 + 256) % 257) as u64);

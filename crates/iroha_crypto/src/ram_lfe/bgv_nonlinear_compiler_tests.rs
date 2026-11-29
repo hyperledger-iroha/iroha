@@ -255,16 +255,16 @@ fn exact_geometry_class_budget_and_original_rank_are_preserved() {
     );
     assert_eq!(
         RamLfeBgvNonlinearShapeV1::Bounded.maximum_layer_payload_bytes(),
-        1_177_080
+        588_540
     );
     assert_eq!(
         RamLfeBgvNonlinearShapeV1::Bounded.projection_payload_bytes(),
-        90_112
+        45_056
     );
     assert_eq!(
         16 * RamLfeBgvNonlinearShapeV1::Bounded.maximum_layer_payload_bytes()
             + RamLfeBgvNonlinearShapeV1::Bounded.projection_payload_bytes(),
-        18_923_392
+        9_461_696
     );
     let program = tape([Op::Output(0)]);
     let before = cleared_cells();

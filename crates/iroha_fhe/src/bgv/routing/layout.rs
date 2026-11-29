@@ -189,9 +189,6 @@ impl<const I: usize, const O: usize> SlotLinearLayout<I, O> {
                 previous = Some(last);
             }
         }
-        coefficient_count
-            .checked_mul(size_of::<u32>())
-            .ok_or(SlotLinearError::GeometryOverflow)?;
         let mut active_diagonals = Vec::new();
         active_diagonals
             .try_reserve_exact(Self::activity_words(slots)?)
@@ -242,9 +239,6 @@ impl<const I: usize, const O: usize> SlotLinearLayout<I, O> {
     /// Refuses invalid geometry, exceeded metadata budget or reservation failure.
     pub fn dense(slots: usize, maximum_metadata_bytes: usize) -> Result<Self, SlotLinearError> {
         let (rows, columns) = Self::geometry(slots)?;
-        rows.checked_mul(columns)
-            .and_then(|x| x.checked_mul(size_of::<u32>()))
-            .ok_or(SlotLinearError::GeometryOverflow)?;
         let required = Self::metadata_bytes_for(slots, rows)?;
         if required > maximum_metadata_bytes {
             return Err(SlotLinearError::LayoutBudget {

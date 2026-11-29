@@ -720,9 +720,10 @@ The public map and the offset both have zero upper rows. Unused encrypted input
 slots cannot affect memory or output. Every request reads all 64 offset rows
 and all 32 lanes, including private zero coefficients.
 
-The shared map retains 4,096 u32 coefficients. The offset owner retains
-2,112 u16 coefficients. Together they use 20,608 bytes. Preparation fills
-the map through its 129-word clearing row. The public 64-by-64 support
+The public F257 precision selects a two-byte width for all 4,096 retained
+map coefficients. The offset owner retains 2,112 u16 coefficients. Together
+they use 12,416 bytes. Preparation fills the map through its clearing row of
+129 u32 values. The public 64-by-64 support
 excludes group diagonals 129 and 255. The tested 8-baby/16-giant split uses
 22 Galois applications and 126 plaintext products. For routing input bound V,
 key-switch bound K at the routing level, and vector l1 bound L, the output
@@ -823,9 +824,9 @@ one actual core, counts every descriptor separately and never widens a source
 bound to force reuse. A class-specific physical-call ceiling bounds the number
 of descriptors. Split typed metadata and supplied retained preparation payload
 are charged once per actual shared allocation. The bounded witness has 21 exact
-descriptors and derives 36,238,176 retained preparation payload bytes and
-36,642,338 bytes including compiler/row preparation; complementary typed
-metadata and the other declared resource scopes remain separate.
+descriptors and derives 26,776,480 retained preparation payload bytes and
+27,180,642 bytes including compiler and row preparation. The plan accounts
+separately for typed metadata and its other declared resource scopes.
 
 Refresh-class coefficient lowering retains all 319 mixed canonical gate
 ordinals (255 nonlinear boundaries plus at most 64 logical Refresh boundaries)
@@ -846,8 +847,8 @@ hash remain unchanged. Saved lanes, aliases, dead boundaries, multiple logical
 refreshes and early output snapshots retain their original canonical forms.
 
 The Refresh compiler retains 543,870 private bytes and uses a 2,052-byte clearing
-row. Its 957 unique stage maps plus projection retain 1,962,112 coefficient bytes;
-their public layout graphs occupy 5,098,896 bytes on a 64-bit target. The plan
+row. Its 957 unique stage maps plus projection retain 981,056 coefficient bytes.
+Their public layout graphs occupy 5,098,896 bytes on a 64-bit target. The plan
 owns 319 public Square maps; the private program owns 638 Initial/Final maps and
 projection. Public-map preparation never constructs or reads a private compiler.
 All 2,871 physical steps execute, with Square reuse admitted only after complete
@@ -862,8 +863,8 @@ The unselected N128/F257/E3 q20x60 Refresh witness accepts an actual level 0
 packed input and retains 640 exact source descriptors under one shared core.
 It derives final level 0 bound `1094861248`, `73234637760` canonical arithmetic
 units and `5767183744` scalar-word operations. Supplied retained preparation
-payload is 24,003,088 bytes and preparation peak is 24,549,010 bytes; typed
-metadata, runtime residues and the other declared scopes remain separate.
+payload is 23,022,032 bytes and preparation peak is 23,567,954 bytes. The plan
+accounts separately for typed metadata, runtime residues and the other declared scopes.
 These are public schedule calculations, not production cost qualification.
 Scalar tests compare emitted rows and all carried banks with the normalizer and
 reference VM. Encrypted diagnostics use the canonical kernel, including maximum
@@ -948,8 +949,8 @@ every layer, is:
 The ten permanent padding positions and all bias columns have empty support.
 The projection's first 64 rows each retain all 352 canonical coordinates; its
 remaining rows are structural zero. This retains `519+5*g` coefficients per
-boundary, or 294,270 u32 values per layer and 22,528 in the projection: exactly
-18,923,392 private bytes for all prepared maps. Every supported private zero is
+boundary, or 294,270 u16 values per layer and 22,528 in the projection. Together
+the prepared maps retain 9,461,696 private bytes. Every supported private zero is
 retained. Preparation rejects any nonzero outside the public support; no actual
 gate kind, depth, coefficient, deadness or output count selects the layout.
 
