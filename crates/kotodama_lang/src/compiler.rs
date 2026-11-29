@@ -8193,10 +8193,14 @@ impl Compiler {
                     terminator @ (Terminator::Return(_)
                     | Terminator::Return2(_, _)
                     | Terminator::ReturnN(_)) => {
-                        let values = match terminator {
-                            Terminator::Return(value) => value.iter().copied().collect::<Vec<_>>(),
-                            Terminator::Return2(first, second) => vec![*first, *second],
-                            Terminator::ReturnN(values) => values.clone(),
+                        let pair;
+                        let values: &[ir::Temp] = match terminator {
+                            Terminator::Return(value) => value.as_slice(),
+                            Terminator::Return2(first, second) => {
+                                pair = [*first, *second];
+                                &pair
+                            }
+                            Terminator::ReturnN(values) => values,
                             _ => unreachable!("return terminator selected above"),
                         };
                         let result_count = values.len().max(1);
@@ -8248,11 +8252,15 @@ impl Compiler {
                         push_word(&mut code, isa.encode_addi(10, scratchd, 0)?);
                         emit_i64_literal_load(&mut code, &literals, 11, result_count as i64);
                         if let Some(label) = shared_epilogue {
-                            let at = reserve_word(&mut code);
-                            jump_fixups.push(JumpFixup {
-                                at,
-                                target_label: label,
-                            });
+                            // C10 can fall through from the final block into the restore.
+                            // The baseline profile pins its emitted instruction bytes.
+                            if next_label.is_some() || isa == Isa::Baseline {
+                                let at = reserve_word(&mut code);
+                                jump_fixups.push(JumpFixup {
+                                    at,
+                                    target_label: label,
+                                });
+                            }
                         } else {
                             frame_emission::emit_epilogue(
                                 isa,

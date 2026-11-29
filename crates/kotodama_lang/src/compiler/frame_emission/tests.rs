@@ -216,6 +216,53 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
     let old = ProgramMetadata::parse(&before.artifact).unwrap();
     let new = ProgramMetadata::parse(&after.artifact).unwrap();
     assert!(after.artifact.len() < before.artifact.len());
+    let code = &after.artifact[new.code_offset..];
+    for name in ["bin_price", "min_quantity", "swap_output_from_gross"] {
+        let budget = after
+            .report
+            .budget_report
+            .iter()
+            .find(|f| f.function_name == name)
+            .unwrap();
+        let words = code[budget.pc_start as usize..budget.pc_end as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect::<Vec<_>>();
+        assert_eq!(words.last(), Some(&Isa::C10.encode_return()), "{name}");
+        let sp_adjustment = words.len() - 2;
+        assert_eq!(
+            instruction::wide::opcode(words[sp_adjustment]),
+            instruction::wide::arithmetic::ADDI
+        );
+        let restores = words[..sp_adjustment]
+            .iter()
+            .rev()
+            .take_while(|word| {
+                instruction::wide::opcode(**word) == instruction::wide::memory::LOAD64
+            })
+            .count();
+        assert!(restores >= 2, "{name} shares saved-register restores");
+        let restore_start = sp_adjustment - restores;
+        assert_eq!(
+            Isa::C10.rd(words[restore_start - 1]),
+            11,
+            "{name} falls through after publishing its result count"
+        );
+        assert!(
+            words[..restore_start - 1]
+                .iter()
+                .enumerate()
+                .any(|(at, &word)| {
+                    instruction::wide::opcode(word) == instruction::wide::control::JAL
+                        && Isa::C10.rd(word) == 0
+                        && at.checked_add_signed(Isa::C10.jal_offset(word) as isize)
+                            == Some(restore_start)
+                }),
+            "{name} earlier return must reach the same restore"
+        );
+    }
     eprintln!(
         "dlmm_frame_emission before_bytes={} after_bytes={} saved_bytes={} before_code={} after_code={} before_cntr={} after_cntr={} before_ltlb={} after_ltlb={} before_hash={} after_hash={}",
         before.artifact.len(),
