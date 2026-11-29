@@ -336,6 +336,15 @@ exercise one, two and three blocks respectively. The 128-byte workload takes
 the new path. The M3 Max timings in the preceding table were measured before
 this change. Its separate native comparison is pending.
 
+### Reading the challenge sampler in SHAKE256 blocks
+
+The FIPS 204 `SampleInBall` implementation reads one 136-byte SHAKE256 rate
+block, takes the first eight bytes for signs, then consumes rejection samples
+in order. It refills the block on demand. The unit tests compare against a
+bytewise reader for all three parameter sets and force rejections across
+block boundaries. The separate native comparison measures the incremental
+effect against the two-block scheduling implementation above.
+
 ## Independent known-answer coverage
 
 The crate retains the six pinned PQClean count-zero responses and also checks a

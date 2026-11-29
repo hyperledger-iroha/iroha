@@ -443,17 +443,27 @@ pub(super) fn hint_weight<const K: usize>(
 pub(super) fn poly_challenge(tau: usize, seed: &[u8]) -> Poly {
     let mut state = Shake256::default();
     state.update(seed);
-    let mut reader = state.finalize_xof();
-    let mut sign_bytes = [0_u8; 8];
-    reader.read(&mut sign_bytes);
-    let mut signs = u64::from_le_bytes(sign_bytes);
+    challenge_from_reader(tau, state.finalize_xof())
+}
+
+/// FIPS 204 SampleInBall reads its sign bits once, then consumes rejection
+/// samples in stream order, squeezing another SHAKE256 block only as needed.
+fn challenge_from_reader(tau: usize, mut reader: impl XofReader) -> Poly {
+    let mut block = [0u8; 136];
+    reader.read(&mut block);
+    let mut signs = u64::from_le_bytes(*block.first_chunk::<8>().expect("SHAKE256 sign bytes"));
+    let mut pos = 8;
     let mut result = Poly::default();
     for i in N - tau..N {
         let selected = loop {
-            let mut encoded = [0_u8; 1];
-            reader.read(&mut encoded);
-            if usize::from(encoded[0]) <= i {
-                break usize::from(encoded[0]);
+            if pos == block.len() {
+                reader.read(&mut block);
+                pos = 0;
+            }
+            let index = usize::from(block[pos]);
+            pos += 1;
+            if index <= i {
+                break index;
             }
         };
         result.coeffs[i] = result.coeffs[selected];
@@ -783,6 +793,69 @@ pub(super) fn pack_hint<const K: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_refills_keep_signs_and_rejection_order() {
+        struct Reader<'a>(&'a mut usize);
+        impl XofReader for Reader<'_> {
+            fn read(&mut self, block: &mut [u8]) {
+                assert_eq!(block.len(), 136);
+                block.fill(255);
+                match *self.0 {
+                    0 => {
+                        block[..8].fill(0xa5);
+                        block[135] = 0;
+                    }
+                    1 => {}
+                    2 => {
+                        for (i, byte) in block.iter_mut().enumerate() {
+                            *byte = (i + 1) as u8;
+                        }
+                    }
+                    _ => panic!("unexpected fourth squeeze"),
+                }
+                *self.0 += 1;
+            }
+        }
+        for tau in [39, 49, 60] {
+            let mut reads = 0;
+            let result = challenge_from_reader(tau, Reader(&mut reads));
+            assert_eq!(reads, 3);
+            for (i, &coeff) in result.coeffs.iter().enumerate() {
+                let expected = if i < tau {
+                    1 - 2 * ((0xa5 >> (i % 8)) & 1)
+                } else {
+                    0
+                };
+                assert_eq!(coeff, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn challenge_matches_bytewise_shake_for_all_parameter_sets() {
+        for (tau, seed_len) in [(39, 32), (49, 48), (60, 64)] {
+            let seed: Vec<_> = (0..seed_len).map(|i| (i * 11 + 5) as u8).collect();
+            let mut sponge = Shake256::default();
+            sponge.update(&seed);
+            let mut reader = sponge.finalize_xof();
+            let mut sign_bits = [0; 8];
+            reader.read(&mut sign_bits);
+            let mut expected = [0; N];
+            for (j, i) in (N - tau..N).enumerate() {
+                let selected = loop {
+                    let mut byte = [0];
+                    reader.read(&mut byte);
+                    if usize::from(byte[0]) <= i {
+                        break usize::from(byte[0]);
+                    }
+                };
+                expected[i] = expected[selected];
+                expected[selected] = 1 - 2 * i32::from((sign_bits[j / 8] >> (j % 8)) & 1);
+            }
+            assert_eq!(poly_challenge(tau, &seed).coeffs, expected);
+        }
+    }
 
     #[test]
     fn uniform_polynomials_match_the_three_byte_shake_sampler() {
