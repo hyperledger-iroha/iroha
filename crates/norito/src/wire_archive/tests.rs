@@ -63,7 +63,7 @@ fn dictionary_choice_charges_its_storage_and_reconstructs_every_wire() {
     }
     let compact = compact_prefix(&[HISTORY[1]], MAX_PREFIX, MIN_REPEAT).unwrap();
     let mut plan = PrefixPlan::default();
-    plan.consider(&rows, &sizes, compact.clone(), &mut independent)
+    plan.consider(&rows, &sizes, compact.clone(), false, &mut independent)
         .unwrap();
     let saving = plan.savings;
     assert!(saving > 0 && plan.relative & 3 == 1);
@@ -75,7 +75,7 @@ fn dictionary_choice_charges_its_storage_and_reconstructs_every_wire() {
             &mut archive.decoder,
             &archive.entries,
             0,
-            &[]
+            None
         )
         .unwrap(),
         compact
@@ -116,7 +116,7 @@ fn unrelated_large_exemplar_keeps_the_more_useful_raw_prefix() {
             &mut archive.decoder,
             &archive.entries,
             0,
-            &[]
+            None
         )
         .unwrap(),
         raw
@@ -613,7 +613,8 @@ fn directory_reader_matches_canonical_decoder_at_varint_boundaries() {
                     Coding::Zstd,
                     Coding::PrefixZstd,
                     Coding::WindowPrefixZstd,
-                ][i % 4],
+                    Coding::TrainedDictionary,
+                ][i % 5],
             })
             .collect();
         let bytes =
@@ -787,4 +788,253 @@ fn small_archives_can_share_history_above_64_kib() {
     for (i, wire) in wires.iter().enumerate().rev() {
         assert_eq!(archive.read(i, wire.len()).unwrap(), *wire);
     }
+}
+
+#[test]
+fn temporal_samples_preserve_the_first_envelope_and_bound_later_interiors() {
+    let short = (0..128).map(|i| i as u8).collect::<Vec<_>>();
+    assert_eq!(temporal_sample(&[], true), &[]);
+    assert_eq!(temporal_sample(&short, false), short);
+    assert_eq!(temporal_sample(&short, true), &short[4..120]);
+    let long = (0..2 * TEMPORAL_SAMPLE_BYTES)
+        .map(|i| i as u8)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        temporal_sample(&long, false),
+        &long[..TEMPORAL_SAMPLE_BYTES]
+    );
+    assert_eq!(
+        temporal_sample(&long, true),
+        &long[512..512 + TEMPORAL_SAMPLE_BYTES]
+    );
+}
+
+#[test]
+fn trained_window_charges_tables_and_rejects_missing_or_wrong_frame_ids() {
+    let rows: Vec<_> = HISTORY
+        .into_iter()
+        .cycle()
+        .take(RECORDS_PER_WINDOW)
+        .collect();
+    let prefix = HISTORY[0];
+    let donor = trained_dictionary(prefix, &rows).unwrap().unwrap();
+    let id = zstd_safe::get_dict_id_from_dict(&donor).unwrap().get();
+    assert_eq!(
+        id,
+        DICTIONARY_ID_BASE | (hardware_crc64(prefix) as u32 & 0x7fff)
+    );
+    assert!(donor.len() <= prefix.len());
+    let bounded: Vec<_> = rows
+        .iter()
+        .map(|s| &s[..s.len().min(TEMPORAL_SAMPLE_BYTES)])
+        .collect();
+    assert_eq!(
+        trained_dictionary(prefix, &bounded).unwrap().as_deref(),
+        Some(donor.as_slice())
+    );
+    assert!(
+        trained_dictionary(prefix, &[&[][..]; RECORDS_PER_WINDOW])
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        trained_dictionary(&prefix[..MAX_PREFIX], &rows)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut other = donor.clone();
+    other[4..8].copy_from_slice(&(id ^ 1).to_le_bytes());
+    let wire = HISTORY[1];
+    let mut bytes = Vec::new();
+    let mut entries = Vec::new();
+    append(
+        &mut bytes,
+        &mut entries,
+        &donor,
+        &donor,
+        Coding::TrainedDictionary,
+    )
+    .unwrap();
+    for (dictionary, trained) in [(&donor[..], true), (&other[..], true), (&[][..], false)] {
+        let mut encoder = FrameEncoder::for_plan(dictionary, trained);
+        let stored = encoder.pack(wire).unwrap();
+        assert!(stored.len() < wire.len());
+        append(
+            &mut bytes,
+            &mut entries,
+            wire,
+            stored,
+            Coding::WindowPrefixZstd,
+        )
+        .unwrap();
+    }
+    // Corrupt the entropy tables but preserve the dictionary ID, outer checksum
+    // and valid record, isolating the donor failure during the first lookup.
+    let mut damaged = bytes.clone();
+    damaged[8..donor.len()].fill(0xff);
+    let mut damaged_entries = entries.clone();
+    damaged_entries[0].checksum = hardware_crc64(&damaged[..donor.len()]);
+    for (data, rows) in [(&mut bytes, entries), (&mut damaged, damaged_entries)] {
+        let index =
+            crate::encode_canonical_with_layout(&Directory { entries: rows }, WireLayout::Dense)
+                .unwrap();
+        data.extend_from_slice(&index);
+        data.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    }
+    let mut malformed = WireArchive::open(Cursor::new(damaged)).unwrap();
+    assert!(matches!(
+        malformed.read(0, wire.len()),
+        Err(Error::LengthMismatch)
+    ));
+    assert!(malformed.cache[0].prefixes[0].is_none());
+
+    let mut reader = WireArchive::open(Cursor::new(bytes)).unwrap();
+    for i in [1, 2] {
+        assert!(matches!(
+            reader.read(i, wire.len()),
+            Err(Error::LengthMismatch)
+        ));
+        assert!(reader.cache[0].prefixes[0].is_none());
+    }
+    // The cap covers reading the donor but cannot also fund the record.
+    let limits = crate::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, donor.len(), 64);
+    let result = crate::core::with_decode_limits_scope(limits, || reader.read(0, wire.len()));
+    assert!(result.is_err());
+    assert!(reader.cache[0].prefixes[0].is_none());
+    assert_eq!(reader.read(0, wire.len()).unwrap(), wire);
+    assert!(matches!(
+        reader.cache[0].prefixes[0],
+        Some(CachedPrefix::TrainedBytes { .. })
+    ));
+    // A second access promotes the validated donor without rereading it. A
+    // constrained allocation attempt must leave the retained bytes available.
+    reader.reader.get_mut()[0] ^= 0xff;
+    let result = crate::core::with_decode_limits_scope(limits, || reader.read(0, wire.len()));
+    assert!(result.is_err());
+    assert!(matches!(
+        reader.cache[0].prefixes[0],
+        Some(CachedPrefix::TrainedBytes { .. })
+    ));
+    assert_eq!(reader.read(0, wire.len()).unwrap(), wire);
+    let Some(CachedPrefix::Trained(prepared)) = &reader.cache[0].prefixes[0] else {
+        panic!("second trained lookup must prepare the dictionary");
+    };
+    assert!(prepared.sizeof() <= donor.len() + DICTIONARY_TABLE_BYTES);
+    for i in [1, 2] {
+        assert!(matches!(
+            reader.read(i, wire.len()),
+            Err(Error::LengthMismatch)
+        ));
+    }
+}
+
+#[test]
+fn prepared_window_cache_counts_table_bytes_and_rejects_malformed_donors() {
+    let windows = CACHE_BYTES / (MAX_WINDOW_PREFIX + DICTIONARY_TABLE_BYTES) + 2;
+    let slots_per_window = RECORDS_PER_WINDOW + GROUPS_PER_WINDOW;
+    let mut rows = Vec::new();
+    for window in 0..windows {
+        for slot in 0..slots_per_window {
+            let donor = slot == 0;
+            rows.push(Extent {
+                end: window as u64 + 1,
+                wire_len: if donor { MAX_WINDOW_PREFIX as u64 } else { 0 },
+                checksum: 0,
+                coding: if donor {
+                    Coding::TrainedDictionary
+                } else {
+                    Coding::Plain
+                },
+            });
+        }
+    }
+    let assemble = |rows| {
+        let index =
+            crate::encode_canonical_with_layout(&Directory { entries: rows }, WireLayout::Dense)
+                .unwrap();
+        let mut bytes = vec![0; windows];
+        bytes.extend_from_slice(&index);
+        bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        bytes
+    };
+    let archive = WireArchive::open(Cursor::new(assemble(rows.clone()))).unwrap();
+    assert_eq!(archive.cache.len(), windows - 2);
+    for slot in [1, GROUP_LEN + 1] {
+        let mut bad = rows.clone();
+        bad[slot].coding = Coding::TrainedDictionary;
+        assert!(WireArchive::open(Cursor::new(assemble(bad))).is_err());
+    }
+    rows[0].wire_len = MAX_PREFIX as u64;
+    assert!(WireArchive::open(Cursor::new(assemble(rows))).is_err());
+}
+
+#[test]
+fn writer_selects_trained_history_when_its_tables_fit_the_cache() {
+    let wires: Vec<_> = HISTORY
+        .into_iter()
+        .cycle()
+        .take(RECORDS_PER_WINDOW)
+        .collect();
+    let mut small = WireArchive::open(Cursor::new(encode(&wires))).unwrap();
+    assert_eq!(small.entries[0].coding, Coding::TrainedDictionary);
+    assert!(
+        small
+            .entries
+            .iter()
+            .any(|e| e.coding == Coding::WindowPrefixZstd)
+    );
+    for i in (0..wires.len()).rev() {
+        assert_eq!(small.read(i, wires[i].len()).unwrap(), wires[i]);
+    }
+    // Empty filler windows change cache admission without adding compression work.
+    let windows = CACHE_BYTES / (MAX_WINDOW_PREFIX + DICTIONARY_TABLE_BYTES) + 1;
+    let mut long_wires = wires.clone();
+    long_wires.resize(windows * RECORDS_PER_WINDOW, &[]);
+    let mut long = WireArchive::open(Cursor::new(encode(&long_wires))).unwrap();
+    assert_ne!(long.entries[0].coding, Coding::TrainedDictionary);
+    assert_eq!(long.cache.len(), windows);
+    assert_eq!(long.read(0, wires[0].len()).unwrap(), wires[0]);
+    assert!(long.read(long.len() - 1, 0).unwrap().is_empty());
+}
+
+#[test]
+fn measured_trained_frames_fit_the_budget_and_match_recompression() {
+    let rows: Vec<_> = HISTORY
+        .into_iter()
+        .cycle()
+        .take(RECORDS_PER_WINDOW)
+        .collect();
+    let dictionary = trained_dictionary(HISTORY[0], &rows).unwrap().unwrap();
+    let mut trial = FrameEncoder::for_plan(&dictionary, true);
+    let measured = HISTORY.map(|wire| trial.pack(wire).unwrap().to_vec());
+    let largest = (0..measured.len())
+        .max_by_key(|&i| measured[i].len())
+        .unwrap();
+    let smallest = (0..measured.len())
+        .min_by_key(|&i| measured[i].len())
+        .unwrap();
+    assert!(measured[largest].len() > measured[smallest].len());
+    // Room for two small frames. The larger middle record must be recompressed,
+    // while the later small frame still fits. Slot 2 represents an independent record.
+    let payload = 2 * measured[smallest].len();
+    let mut cache = MeasuredFrames::new(4, 4 * size_of::<Vec<u8>>() + payload).unwrap();
+    cache.remember(0, &measured[smallest]).unwrap();
+    cache.remember(1, &measured[largest]).unwrap();
+    cache.remember(3, &measured[smallest]).unwrap();
+    assert_eq!(cache.remaining, 0);
+    assert!(cache.frames[1].is_empty() && cache.frames[2].is_empty());
+    let mut emission = FrameEncoder::for_plan(&dictionary, true);
+    for index in [0, 3] {
+        assert_eq!(
+            cache.pack(index, HISTORY[smallest], &mut emission).unwrap(),
+            measured[smallest]
+        );
+        assert!(emission.ctx.is_none() && emission.dictionary.is_none());
+    }
+    assert_eq!(
+        cache.pack(1, HISTORY[largest], &mut emission).unwrap(),
+        measured[largest]
+    );
+    assert!(emission.dictionary.is_some());
 }
