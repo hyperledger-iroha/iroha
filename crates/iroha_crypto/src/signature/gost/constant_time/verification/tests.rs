@@ -288,26 +288,36 @@ fn compare_scalar<const LIMBS: usize>(curve: &CurveParameters<LIMBS>, params: &g
 
 #[test]
 fn shared_subgroup_arithmetic_handles_zero_and_full_width_operands() {
-    for algorithm in ALGORITHMS {
-        let order: Odd<U512> = match curve_for_algorithm(algorithm).unwrap() {
-            CurveSelection::Bits256(curve) => curve.subgroup_order().resize(),
-            CurveSelection::Bits512(curve) => curve.subgroup_order(),
-        };
+    fn check<const N: usize>(order: Odd<Uint<N>>) {
         let q = super::super::uint_to_biguint(order.as_ref());
-        assert!(subgroup_inverse(&U512::ZERO, &order).is_err());
+        let neg_inv = super::super::field::montgomery_neg_inv(&order);
+        assert!(subgroup_inverse(&U512::ZERO, &order.resize()).is_err());
         for a in [
-            U512::ONE,
-            order.as_ref().wrapping_sub(&U512::ONE),
-            U512::MAX,
+            Uint::ZERO,
+            Uint::ONE,
+            order.as_ref().wrapping_sub(&Uint::ONE),
+            Uint::MAX,
         ] {
             let lhs = super::super::uint_to_biguint(&a);
-            for b in [U512::ZERO, U512::ONE, *order.as_ref(), U512::MAX] {
+            for b in [Uint::ZERO, Uint::ONE, *order.as_ref(), Uint::MAX] {
                 let rhs = super::super::uint_to_biguint(&b);
+                let scaled =
+                    super::super::biguint_to_uint(&((&rhs << Uint::<N>::BITS) % &q)).unwrap();
                 assert_eq!(
-                    super::super::uint_to_biguint(&subgroup_product(&a, &b, &order)),
-                    &lhs * rhs % &q
+                    super::super::uint_to_biguint(&subgroup_product(&a, &scaled, &order, neg_inv)),
+                    &lhs * &rhs % &q
                 );
             }
+        }
+    }
+    for algorithm in ALGORITHMS {
+        match curve_for_algorithm(algorithm).unwrap() {
+            CurveSelection::Bits256(curve) => {
+                let order = curve.subgroup_order();
+                check(order);
+                check::<{ U512::LIMBS }>(order.resize());
+            }
+            CurveSelection::Bits512(curve) => check(curve.subgroup_order()),
         }
     }
 }
