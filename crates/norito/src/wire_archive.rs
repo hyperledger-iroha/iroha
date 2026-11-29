@@ -4,6 +4,8 @@
 //! once with [`WireArchive::open`] and request individual records by ordinal.
 //! Records can be copied back to their original wire without deserializing a model.
 
+mod runs;
+
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx, DDict};
@@ -145,28 +147,35 @@ impl Coding {
 struct Extent {
     end: u64,
     wire_len: u64,
+    // Zero for ordinary records and donors, otherwise the original signed length.
+    expanded_len: u64,
     checksum: u64,
     coding: Coding,
 }
 
 #[derive(NoritoSerialize, NoritoDeserialize, NoritoSchema)]
-#[norito_schema(name = "norito.wire_archive.CompactDirectoryV1")]
+#[norito_schema(name = "norito.wire_archive.RecordDirectoryV1")]
 struct Directory {
     table: Vec<u8>,
 }
 
-// Zero still needs a byte. A directory has just two widths, shared by all its rows.
+// Stored and frame lengths always use at least one byte.
 fn width(value: u64) -> usize {
     (u64::BITS - value.leading_zeros()).div_ceil(8).max(1) as usize
 }
 
-fn directory_len(slots: usize, stored_width: usize, wire_width: usize) -> Result<usize, Error> {
-    if !(1..=8).contains(&stored_width) || !(1..=8).contains(&wire_width) {
+fn directory_len(
+    slots: usize,
+    stored_width: usize,
+    wire_width: usize,
+    expanded_width: usize,
+) -> Result<usize, Error> {
+    if !(1..=8).contains(&stored_width) || !(1..=8).contains(&wire_width) || expanded_width > 8 {
         return Err(Error::LengthMismatch);
     }
     let table = slots
-        .checked_mul(stored_width + wire_width + 9)
-        .and_then(|rows| rows.checked_add(2))
+        .checked_mul(stored_width + wire_width + expanded_width + 9)
+        .and_then(|rows| rows.checked_add(3))
         .ok_or(Error::LengthMismatch)?;
     let field = table
         .checked_add(varint_len_prefix_len(table))
@@ -181,22 +190,30 @@ impl Directory {
         let mut previous = 0;
         let mut max_stored = 0;
         let mut max_wire = 0;
+        let mut max_expanded = 0;
         for e in entries {
             let stored = e.end.checked_sub(previous).ok_or(Error::LengthMismatch)?;
             max_stored = max_stored.max(stored);
             max_wire = max_wire.max(e.wire_len);
+            max_expanded = max_expanded.max(e.expanded_len);
             previous = e.end;
         }
         let stored_width = width(max_stored);
         let wire_width = width(max_wire);
-        let frame_len = directory_len(entries.len(), stored_width, wire_width)?;
+        let expanded_width = if max_expanded == 0 {
+            0
+        } else {
+            width(max_expanded)
+        };
+        let frame_len = directory_len(entries.len(), stored_width, wire_width, expanded_width)?;
         payload_len_to_usize(frame_len as u64)?;
         let mut table = buffer(frame_len - Header::SIZE)?;
-        table.extend_from_slice(&[stored_width as u8, wire_width as u8]);
+        table.extend_from_slice(&[stored_width as u8, wire_width as u8, expanded_width as u8]);
         previous = 0;
         for e in entries {
             table.extend_from_slice(&(e.end - previous).to_le_bytes()[..stored_width]);
             table.extend_from_slice(&e.wire_len.to_le_bytes()[..wire_width]);
+            table.extend_from_slice(&e.expanded_len.to_le_bytes()[..expanded_width]);
             table.extend_from_slice(&e.checksum.to_le_bytes());
             table.push(e.coding as u8);
             previous = e.end;
@@ -242,15 +259,18 @@ impl Directory {
     }
 
     fn expand(table: &[u8]) -> Result<Vec<Extent>, Error> {
-        let [stored_width, wire_width, rows @ ..] = table else {
+        let [stored_width, wire_width, expanded_width, rows @ ..] = table else {
             return Err(Error::LengthMismatch);
         };
         let stored_width = usize::from(*stored_width);
         let wire_width = usize::from(*wire_width);
-        if !(1..=8).contains(&stored_width) || !(1..=8).contains(&wire_width) {
+        let expanded_width = usize::from(*expanded_width);
+        if !(1..=8).contains(&stored_width) || !(1..=8).contains(&wire_width) || expanded_width > 8
+        {
             return Err(Error::LengthMismatch);
         }
-        let checksum_at = stored_width + wire_width;
+        let expanded_at = stored_width + wire_width;
+        let checksum_at = expanded_at + expanded_width;
         let stride = checksum_at + 9;
         if !rows.len().is_multiple_of(stride) {
             return Err(Error::LengthMismatch);
@@ -271,14 +291,23 @@ impl Directory {
         // fit inside the row even when only one low-order byte belongs to the integer.
         let stored_mask = u64::MAX >> ((8 - stored_width) * 8);
         let wire_mask = u64::MAX >> ((8 - wire_width) * 8);
+        let expanded_mask = if expanded_width == 0 {
+            0
+        } else {
+            u64::MAX >> ((8 - expanded_width) * 8)
+        };
         let mut end = 0u64;
         let mut max_stored = 0;
         let mut max_wire = 0;
+        let mut max_expanded = 0;
         for row in rows.chunks_exact(stride) {
             let stored = u64::from_le_bytes(row[..8].try_into().unwrap()) & stored_mask;
             let wire_len =
                 u64::from_le_bytes(row[stored_width..stored_width + 8].try_into().unwrap())
                     & wire_mask;
+            let expanded_len =
+                u64::from_le_bytes(row[expanded_at..expanded_at + 8].try_into().unwrap())
+                    & expanded_mask;
             let checksum =
                 u64::from_le_bytes(row[checksum_at..checksum_at + 8].try_into().unwrap());
             let coding = match row[checksum_at + 8] {
@@ -298,13 +327,22 @@ impl Directory {
             entries.push(Extent {
                 end,
                 wire_len,
+                expanded_len,
                 checksum,
                 coding,
             });
             max_stored = max_stored.max(stored);
             max_wire = max_wire.max(wire_len);
+            max_expanded = max_expanded.max(expanded_len);
         }
-        if width(max_stored) != stored_width || width(max_wire) != wire_width {
+        if width(max_stored) != stored_width
+            || width(max_wire) != wire_width
+            || (if max_expanded == 0 {
+                0
+            } else {
+                width(max_expanded)
+            }) != expanded_width
+        {
             return Err(Error::NonCanonicalEncoding);
         }
         Ok(entries)
@@ -624,12 +662,30 @@ fn write_window(
     train: bool,
     first_donor: &mut Option<(Vec<u8>, bool)>,
 ) -> Result<(), Error> {
+    let originals = records;
+    let filtered = records
+        .iter()
+        .map(|wire| runs::pack(wire))
+        .collect::<Result<Vec<_>, _>>()?;
+    let packed_records: Vec<_> = originals
+        .iter()
+        .zip(&filtered)
+        .map(|(&wire, packed)| packed.as_deref().unwrap_or(wire))
+        .collect();
+    let records = packed_records.as_slice();
+    // Independent donors bound the first lookup to one dictionary on windows
+    // where byte packing already removed much of the recurring field layout.
+    let independent_window = filtered.iter().filter(|r| r.is_some()).count() > records.len() / 2;
     let first_window = entries.is_empty();
-    let mut anchor_encoder = first_donor.as_ref().map(|(prefix, trained)| {
-        let mut encoder = FrameEncoder::with_level(prefix, ANCHORED_DONOR_LEVEL);
-        encoder.prepare_dictionary |= *trained;
-        encoder
-    });
+    let mut anchor_encoder =
+        first_donor
+            .as_ref()
+            .filter(|_| !independent_window)
+            .map(|(prefix, trained)| {
+                let mut encoder = FrameEncoder::with_level(prefix, ANCHORED_DONOR_LEVEL);
+                encoder.prepare_dictionary |= *trained;
+                encoder
+            });
     let mut independent = FrameEncoder::new(&[]);
     let mut sizes = [0; RECORDS_PER_WINDOW];
     for (size, wire) in sizes.iter_mut().zip(records) {
@@ -779,14 +835,22 @@ fn write_window(
                 0
             };
             let (packed, coding) = record_body(packed, wire.len() as u64, coding, id);
-            append(writer, entries, wire, packed, coding)?;
+            let ordinal = i * GROUP_LEN + j;
+            append_record(
+                writer,
+                entries,
+                wire,
+                packed,
+                coding,
+                filtered[ordinal].as_ref().map(|_| originals[ordinal]),
+            )?;
         }
     }
     drop(shared_encoder);
     drop(anchor_encoder);
     // Keep the old cache coverage on long streams. The entire supported
     // working set fits before a writer chooses to pin the first window.
-    if first_window && train {
+    if first_window && train && !independent_window {
         let plan = if use_shared {
             &mut shared
         } else {
@@ -854,6 +918,17 @@ fn append(
     packed: &[u8],
     compressed_coding: Coding,
 ) -> Result<(), Error> {
+    append_record(writer, entries, wire, packed, compressed_coding, None)
+}
+
+fn append_record(
+    writer: &mut impl Write,
+    entries: &mut Vec<Extent>,
+    wire: &[u8],
+    packed: &[u8],
+    compressed_coding: Coding,
+    original: Option<&[u8]>,
+) -> Result<(), Error> {
     let coding = if packed.len() < wire.len() || compressed_coding == Coding::TrainedDictionary {
         compressed_coding
     } else {
@@ -867,7 +942,8 @@ fn append(
     entries.push(Extent {
         end,
         wire_len: wire.len() as u64,
-        checksum: hardware_crc64(wire),
+        expanded_len: original.map_or(0, |b| b.len() as u64),
+        checksum: hardware_crc64(original.unwrap_or(wire)),
         coding,
     });
     Ok(())
@@ -885,7 +961,7 @@ pub fn write(mut writer: impl Write, records: &[&[u8]]) -> Result<(), Error> {
         .len()
         .checked_add(records.len().div_ceil(GROUP_LEN))
         .ok_or(Error::LengthMismatch)?;
-    payload_len_to_usize(directory_len(slots, 1, 1)? as u64)?;
+    payload_len_to_usize(directory_len(slots, 1, 1, 0)? as u64)?;
     for wire in records {
         payload_len_to_usize(wire.len() as u64)?;
     }
@@ -992,6 +1068,13 @@ impl<R: Read + Seek> WireArchive<R> {
         for (i, e) in entries.iter().enumerate() {
             let stored = e.end.checked_sub(start).ok_or(Error::LengthMismatch)?;
             if e.end > index_start {
+                return Err(Error::LengthMismatch);
+            }
+            if e.expanded_len != 0
+                && (i % (GROUP_LEN + 1) == 0
+                    || e.expanded_len <= e.wire_len
+                    || e.expanded_len > e.wire_len.saturating_mul(2))
+            {
                 return Err(Error::LengthMismatch);
             }
             if i % (GROUP_LEN + 1) == 0 {
@@ -1151,10 +1234,11 @@ impl<R: Read + Seek> WireArchive<R> {
         let group = index / GROUP_LEN;
         let slot = index + group + 1;
         let entry = self.entries[slot];
-        let len = payload_len_to_usize(entry.wire_len)?;
+        let wire_len = entry.wire_len.max(entry.expanded_len);
+        let len = payload_len_to_usize(wire_len)?;
         if len > max_wire_len {
             return Err(Error::ArchiveLengthExceeded {
-                length: entry.wire_len,
+                length: wire_len,
                 limit: max_wire_len as u64,
             });
         }
@@ -1319,6 +1403,11 @@ fn read_extent(
             return Err(Error::LengthMismatch);
         }
         wire
+    };
+    let wire = if e.expanded_len == 0 {
+        wire
+    } else {
+        runs::restore(&wire, payload_len_to_usize(e.expanded_len)?)?
     };
     if hardware_crc64(&wire) != e.checksum {
         return Err(Error::ChecksumMismatch);

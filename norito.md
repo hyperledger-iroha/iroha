@@ -1952,14 +1952,31 @@ records in ordinal order. For a byte-exact block export, supply each block's
 payload and signatures. The container uses the `compression` feature.
 
 The file contains the stored extents, a canonical uncompressed dense Norito
-frame of type `norito.wire_archive.CompactDirectoryV1`, and the frame's
-length as a little-endian `u64`. Its single `table: Vec<u8>` field starts
-with two width bytes. They give the smallest whole number of bytes (1–8)
-needed for the largest stored extent length and largest original length,
-respectively. Zero uses one byte, including in an empty archive. Each
-fixed-stride row contains those two unsigned little-endian lengths,
-an eight-byte CRC64-XZ of the original extent, and one encoding tag.
-Adding stored lengths in row order gives the exclusive end offsets.
+frame of type `norito.wire_archive.RecordDirectoryV1`, and the frame's
+length as a little-endian `u64`. Its `table: Vec<u8>` field begins with three
+widths for the stored extent length, frame content length and expanded wire
+length. Each uses the smallest whole-byte width for the largest value in
+that column. All-zero stored and frame columns use one byte. An all-zero
+expanded column uses zero bytes. Each fixed-stride row contains the three
+unsigned little-endian lengths, CRC64-XZ of the original bytes and one encoding
+tag. Adding stored lengths in row order gives the exclusive end offsets.
+
+A zero expanded length selects the exact frame content. A nonzero value
+selects a reversible packed record and declares the original signed wire
+length. It must exceed the frame content length and be at most twice that
+length. Dictionary rows always have zero expanded length. The frame content
+of a packed record begins with the byte length of its descriptor stream,
+then the descriptors, then the literals and packed values in wire order.
+Each descriptor contains two canonical unsigned LEB128 integers. The first
+is the number of literals to copy. The second is twice the number of packed
+bytes plus a one-bit kind. Kind zero restores each byte `b` as `[0x01, b]`.
+Kind one restores the two lowercase ASCII hexadecimal digits of each byte,
+high nibble first. Each run contains at least eight packed bytes. After
+consuming every descriptor, copy the remaining literals. Restoration must
+produce exactly the declared expanded length and match the original CRC.
+The Rust reader checks the caller's original-length ceiling before fetching
+the dictionary or allocating the record.
+
 The following tags define the extent encodings. Tag 0 stores plain bytes.
 Tag 1 stores one independent zstd frame. Tag 2 stores a zstd frame using
 the record's group prefix as raw history. Tag 3 stores a zstd frame using
@@ -1970,7 +1987,7 @@ against the file's first dictionary. The first dictionary is independent.
 Tags 7, 8 and 9 store the block stream of a zstd record using the same
 history as tags 1, 2 and 3, respectively. The writer omits a header only
 when its actual bytes exactly equal the checksum-free single-segment zstd
-header for the declared wire length and dictionary ID. The reader rebuilds
+header for the declared frame content length and dictionary ID. The reader rebuilds
 that header in the input buffer. The frame content size uses its shortest
 field and the 2-byte size encodes the length minus 256. Raw history and
 independent records use ID zero. A trained dictionary supplies its verified
@@ -1993,7 +2010,9 @@ dictionary and a stored length strictly below the decoded length. Tag 6
 has the same position and size constraints within its window as tag 4.
 An empty archive has an empty directory.
 
-For each group of at least two records, the Rust writer measures two dictionary
+The writer scans records up to 1 MiB for eligible runs and uses the packed
+representation when it is smaller. It trains and compresses using those
+representations. For each group of at least two records, it measures two dictionary
 candidates. One contains the first half of the second record, capped at 8 KiB.
 For the other, it ranks records by independent stored size, breaking ties by
 ordinal, and samples the record at zero-based rank `floor(3(n−1)/4)`.
@@ -2052,8 +2071,10 @@ windows, each charged its prefix limit plus 32 KiB for prepared tables,
 would exceed the 2 MiB cache.
 
 When all windows fit the trained-dictionary cache budget and the first
-dictionary is nonempty, the writer also tries compressing each later
-window's dictionaries against it at zstd level 19. It selects tag 5 or 6
+dictionary is nonempty, the writer can compress a later window’s dictionaries
+against it at zstd level 19. A window with a majority of packed records uses
+independent dictionaries so its first lookup requires at most one donor.
+A first window with such a majority also skips preparing a cross-window donor. It selects tag 5 or 6
 only when the stored dictionary shrinks. A file using either tag reserves
 the first window's slot in the same cache. There is at most one dependency
 between dictionaries.

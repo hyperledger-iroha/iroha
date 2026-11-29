@@ -56,14 +56,17 @@ fn dictionary_choice_charges_its_storage_and_reconstructs_every_wire() {
     // give the compacted upper-quartile exemplar a measurable net saving.
     let mut rows = [HISTORY[1]; GROUP_LEN];
     rows[1] = b"x";
+    let prepared = runs::pack(HISTORY[1]).unwrap().unwrap();
+    let mut frames = [prepared.as_slice(); GROUP_LEN];
+    frames[1] = rows[1];
     let mut independent = FrameEncoder::new(&[]);
     let mut sizes = [0; GROUP_LEN];
-    for (i, row) in rows.iter().enumerate() {
+    for (i, row) in frames.iter().enumerate() {
         sizes[i] = independent.pack(row).unwrap().len();
     }
-    let compact = compact_prefix(&[HISTORY[1]], MAX_PREFIX, MIN_REPEAT).unwrap();
+    let compact = compact_prefix(&[&prepared], MAX_PREFIX, MIN_REPEAT).unwrap();
     let mut plan = PrefixPlan::default();
-    plan.consider(&rows, &sizes, compact.clone(), false, &mut independent)
+    plan.consider(&frames, &sizes, compact.clone(), false, &mut independent)
         .unwrap();
     let saving = plan.savings;
     assert!(saving > 0 && plan.relative & 3 == 1);
@@ -117,7 +120,8 @@ fn unrelated_large_exemplar_keeps_the_more_useful_raw_prefix() {
         *slot = outlier;
     }
     let mut archive = WireArchive::open(Cursor::new(encode(&rows))).unwrap();
-    let raw = &HISTORY[1][..(HISTORY[1].len() / 2).min(MAX_PREFIX)];
+    let prepared = runs::pack(HISTORY[1]).unwrap().unwrap();
+    let raw = &prepared[..(prepared.len() / 2).min(MAX_PREFIX)];
     assert_eq!(
         read_extent(
             &mut archive.reader,
@@ -134,6 +138,7 @@ fn unrelated_large_exemplar_keeps_the_more_useful_raw_prefix() {
 #[test]
 fn packed_directory_lengths_and_integer_widths_are_minimal() {
     let row = Extent {
+        expanded_len: 0,
         end: u64::MAX,
         wire_len: 11,
         checksum: 99,
@@ -142,7 +147,7 @@ fn packed_directory_lengths_and_integer_widths_are_minimal() {
     for count in [0, 1, 4, 5, 11, 12, 127, 128, 546, 547, 16_383, 16_384] {
         let stored_width = if count == 0 { 1 } else { 8 };
         assert_eq!(
-            directory_len(count, stored_width, 1).unwrap(),
+            directory_len(count, stored_width, 1, 0).unwrap(),
             Directory::encode_index(&vec![row; count]).unwrap().len()
         );
     }
@@ -154,7 +159,7 @@ fn packed_directory_lengths_and_integer_widths_are_minimal() {
             assert_eq!(width(highest + 1), bytes + 1);
         }
     }
-    assert!(directory_len(usize::MAX, 1, 1).is_err());
+    assert!(directory_len(usize::MAX, 1, 1, 0).is_err());
 }
 
 #[test]
@@ -403,6 +408,7 @@ fn directory_rejects_invalid_dictionary_sizes_and_references() {
     // A single byte of unverified compressed body is enough to validate each
     // extent structurally. No decompressor is invoked while opening a directory.
     let empty = Extent {
+        expanded_len: 0,
         end: 0,
         wire_len: 0,
         checksum: 0,
@@ -532,9 +538,9 @@ fn plain_archive_golden() {
     assert_eq!(
         hex,
         concat!(
-            "41424e52543000013f0be0944a0fd73c25da773299e0ffd8001a0000000000000025",
-            "c4493916deb32e00191801010000000000000000000000020248d3b4f2e8c6da0700",
-            "4200000000000000",
+            "41424e52543000017ad3513f0b5d42214a3b72ae04f03bdd001b00000000000000",
+            "5e281b3805c2effa001a190101000000000000000000000000020248d3b4f2e8c6",
+            "da07004300000000000000",
         )
     );
     assert_eq!(
@@ -612,6 +618,7 @@ fn reused_decoder_treats_dictionary_magic_as_raw_prefix_bytes() {
 fn packed_directory_checks_frame_identity_length_checksum_and_budget() {
     let entries = (0..160u64)
         .map(|i| Extent {
+            expanded_len: 0,
             end: i * 733,
             wire_len: i + 811,
             checksum: i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
@@ -661,6 +668,7 @@ fn packed_directory_restores_every_integer_width_and_coding() {
                 .iter()
                 .enumerate()
                 .map(|(i, &coding)| Extent {
+                    expanded_len: 0,
                     end: stored_max,
                     wire_len: wire_max - i as u64,
                     checksum: u64::MAX ^ (1 << i),
@@ -670,7 +678,10 @@ fn packed_directory_restores_every_integer_width_and_coding() {
             let bytes = Directory::encode_index(&rows).unwrap();
             let wrapper: Directory =
                 crate::decode_canonical_with_layout(&bytes, WireLayout::Dense).unwrap();
-            assert_eq!(wrapper.table[..2], [stored_width as u8, wire_width as u8]);
+            assert_eq!(
+                wrapper.table[..3],
+                [stored_width as u8, wire_width as u8, 0]
+            );
             let restored = Directory::decode_index(&bytes).unwrap();
             assert_eq!(restored.len(), rows.len());
             for (e, r) in restored.iter().zip(&rows) {
@@ -681,7 +692,7 @@ fn packed_directory_restores_every_integer_width_and_coding() {
             }
             assert_eq!(
                 bytes.len(),
-                directory_len(rows.len(), stored_width, wire_width).unwrap()
+                directory_len(rows.len(), stored_width, wire_width, 0).unwrap()
             );
         }
     }
@@ -701,20 +712,22 @@ fn packed_directory_rejects_invalid_rows_and_cumulative_overflow() {
         vec![1, 9],
         vec![2, 1],
         vec![1, 2],
-        vec![1, 1, 0],
+        vec![1, 1, 1],
+        vec![1, 1, 9],
+        vec![1, 1, 0, 0],
     ] {
         assert!(Directory::decode_index(&frame(bad)).is_err());
     }
-    assert!(Directory::expand(&[1, 1]).unwrap().is_empty());
-    let mut row = vec![1, 1, 5, 7, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+    assert!(Directory::expand(&[1, 1, 0]).unwrap().is_empty());
+    let mut row = vec![1, 1, 0, 5, 7, 1, 2, 3, 4, 5, 6, 7, 8, 0];
     let decoded = Directory::expand(&row).unwrap();
     assert_eq!(decoded[0].checksum, 0x0807_0605_0403_0201);
     *row.last_mut().unwrap() = 10;
     assert!(Directory::decode_index(&frame(row)).is_err());
-    let mut oversized_width = vec![2, 1];
+    let mut oversized_width = vec![2, 1, 0];
     oversized_width.extend_from_slice(&[1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert!(Directory::decode_index(&frame(oversized_width)).is_err());
-    let mut overflow = vec![8, 1];
+    let mut overflow = vec![8, 1, 0];
     for stored in [u64::MAX, 1] {
         overflow.extend_from_slice(&stored.to_le_bytes());
         overflow.extend_from_slice(&[0; 10]);
@@ -725,6 +738,7 @@ fn packed_directory_rejects_invalid_rows_and_cumulative_overflow() {
 #[test]
 fn packed_directory_field_framing_is_canonical() {
     let bytes = Directory::encode_index(&[Extent {
+        expanded_len: 0,
         end: 17,
         wire_len: 31,
         checksum: 41,
@@ -774,6 +788,7 @@ fn packed_directory_field_framing_is_canonical() {
 fn directory_reader_preserves_enclosing_decode_and_encode_accounting() {
     let bytes = Directory::encode_index(
         &[Extent {
+            expanded_len: 0,
             end: 0,
             wire_len: 0,
             checksum: 0,
@@ -1013,6 +1028,7 @@ fn prepared_window_cache_counts_table_bytes_and_rejects_malformed_donors() {
         for slot in 0..slots_per_window {
             let donor = slot == 0;
             rows.push(Extent {
+                expanded_len: 0,
                 end: window as u64 + 1,
                 wire_len: if donor { MAX_WINDOW_PREFIX as u64 } else { 0 },
                 checksum: 0,
@@ -1114,8 +1130,11 @@ fn measured_trained_frames_fit_the_budget_and_match_recompression() {
 
 #[test]
 fn first_donor_restores_later_window_dictionaries_without_reading_other_records() {
-    let rows: Vec<_> = HISTORY
-        .into_iter()
+    // Preserve the recurring spans while exercising windows with ordinary byte records.
+    let ordinary = HISTORY.map(|w| w.iter().map(|b| b ^ 0x02).collect::<Vec<_>>());
+    let rows: Vec<_> = ordinary
+        .iter()
+        .map(Vec::as_slice)
         .cycle()
         .take(3 * RECORDS_PER_WINDOW)
         .collect();
@@ -1252,6 +1271,7 @@ fn record_body_requires_the_exact_expected_header_and_preserves_other_frames() {
     );
     // An ordinary full frame with the checksum flag still reads through its declared coding.
     let empty = Extent {
+        expanded_len: 0,
         end: 0,
         wire_len: 0,
         checksum: 0,
@@ -1296,6 +1316,7 @@ fn body_record_rejects_changed_lengths_and_truncated_or_trailing_payloads() {
     let emitted = encode(&[wire]);
     let reader = WireArchive::open(Cursor::new(&emitted)).unwrap();
     assert_eq!(reader.entries[1].coding, Coding::ZstdBody);
+    let frame_len = reader.entries[1].wire_len;
     let valid = &emitted[..reader.entries[1].end as usize];
     let assemble = |stored: &[u8], len| {
         let mut entries = reader.entries.clone();
@@ -1308,7 +1329,7 @@ fn body_record_rejects_changed_lengths_and_truncated_or_trailing_payloads() {
         WireArchive::open(Cursor::new(file))
     };
     assert_eq!(
-        assemble(valid, wire.len() as u64)
+        assemble(valid, frame_len)
             .unwrap()
             .read(0, wire.len())
             .unwrap(),
@@ -1316,19 +1337,104 @@ fn body_record_rejects_changed_lengths_and_truncated_or_trailing_payloads() {
     );
     for bad in [&valid[..valid.len() - 1], &([valid, &[0][..]].concat())[..]] {
         assert!(
-            assemble(bad, wire.len() as u64)
+            assemble(bad, frame_len)
                 .unwrap()
                 .read(0, usize::MAX)
                 .is_err()
         );
     }
     assert!(
-        assemble(valid, wire.len() as u64 + 1)
+        assemble(valid, frame_len + 1)
             .unwrap()
             .read(0, usize::MAX)
             .is_err()
     );
-    assert!(assemble(&valid[..2], wire.len() as u64).is_err());
+    assert!(assemble(&valid[..2], frame_len).is_err());
     // The omitted header is charged when checking that this was a shorter frame.
     assert!(assemble(valid, valid.len() as u64 + 1).is_err());
+}
+
+#[test]
+fn packed_runs_restore_odd_hex_tails_and_arbitrary_bytes() {
+    let mut original = vec![0xff, 0, b'F', b'a'];
+    original.extend((0..=255).flat_map(|byte| [1, byte]));
+    original.extend_from_slice(b"0123456789abcdef12345!0123456789ABCDEF");
+    original.extend([0, 1, 0xff]);
+    let packed = runs::pack(&original).unwrap().unwrap();
+    assert!(packed.len() < original.len());
+    assert_eq!(runs::restore(&packed, original.len()).unwrap(), original);
+    for plain in [&[][..], b"123456789abcdef", b"0123456789ABCDEF", &[1; 15]] {
+        assert!(runs::pack(plain).unwrap().is_none());
+    }
+    let mut repeated = vec![0; 1024 * 1024 + 1];
+    repeated[..32].fill(b'a');
+    assert!(runs::pack(&repeated).unwrap().is_none());
+}
+
+#[test]
+fn packed_run_stream_rejects_malformed_descriptors_and_size() {
+    let valid = [2, 0, 16, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert!(runs::restore(&valid, 16).is_ok());
+    for len in 0..valid.len() {
+        assert!(runs::restore(&valid[..len], 16).is_err());
+    }
+    for bad in [
+        &[0][..],
+        &[2, 0, 14],
+        &[1, 0],
+        &[2, 1, 16],
+        &[0x82, 0, 0, 16],
+    ] {
+        assert!(runs::restore(bad, 16).is_err());
+    }
+    assert!(runs::restore(&valid, 15).is_err());
+    assert!(runs::restore(&valid, 17).is_err());
+}
+
+#[test]
+fn filtered_point_reads_bound_original_size_and_verify_original_crc() {
+    let wires: Vec<Vec<u8>> = (0..130u8)
+        .map(|i| {
+            let mut wire = vec![i];
+            wire.extend((0..=255u8).flat_map(|b| [1, b.wrapping_add(i)]));
+            wire.extend_from_slice(b"!deadbeef0123456789abcdef0123456789!");
+            wire
+        })
+        .collect();
+    let refs: Vec<_> = wires.iter().map(Vec::as_slice).collect();
+    let mut bytes = Vec::new();
+    write(&mut bytes, &refs).unwrap();
+    let mut archive = WireArchive::open(Cursor::new(&bytes)).unwrap();
+    assert!(archive.entries.iter().all(|e| !e.coding.is_anchored()));
+    for i in [129, 0, 65, 16, 63] {
+        let wire = &wires[i];
+        let slot = 1 + i + i / GROUP_LEN;
+        assert_eq!(archive.entries[slot].expanded_len, wire.len() as u64);
+        assert_eq!(archive.entries[slot].checksum, hardware_crc64(wire));
+        assert!(matches!(
+            archive.read(i, wire.len() - 1),
+            Err(Error::ArchiveLengthExceeded { .. })
+        ));
+        assert_eq!(&archive.read(i, wire.len()).unwrap(), wire);
+    }
+    archive.entries[1].checksum ^= 1;
+    assert!(matches!(
+        archive.read(0, wires[0].len()),
+        Err(Error::ChecksumMismatch)
+    ));
+    let mut entries = archive.entries.clone();
+    let stored = entries.last().unwrap().end as usize;
+    for slot in [0, 1, 2] {
+        entries[slot].expanded_len = match slot {
+            0 => 1024,
+            1 => entries[slot].wire_len,
+            _ => entries[slot].wire_len * 2 + 1,
+        };
+        let index = Directory::encode_index(&entries).unwrap();
+        let mut corrupt = bytes[..stored].to_vec();
+        corrupt.extend_from_slice(&index);
+        corrupt.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        assert!(WireArchive::open(Cursor::new(corrupt)).is_err());
+        entries[slot] = archive.entries[slot];
+    }
 }

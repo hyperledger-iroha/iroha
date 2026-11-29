@@ -201,20 +201,19 @@ path while keeping outputs deterministic:
   frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
   the caller requests signed wire. The example checks restored wire equality.
 
-  On 13,941 committed blocks from 76 local banking and Mochi runs, 79
-  chain-local archives hold **35,786,296 bytes** including dictionaries,
-  indexes and footers. The previous layout occupied 36,826,969 bytes on
-  the same boundaries. Every restored wire matched its capture-time SHA-256
-  across 257,490,679 signed bytes.
+  On 13,941 committed blocks from 76 local banking and Mochi runs, the same
+  100 chain-local archives fell from 35,788,515 to **34,517,540 bytes**,
+  including dictionaries, indexes and footers. Every restored wire matched
+  its capture-time SHA-256 across 257,490,679 signed bytes.
 
-  Dictionaries in later windows can reuse the first dictionary in the file.
-  Records carry only their zstd block stream when the directory and selected
-  dictionary supply the exact frame header. The index uses the smallest
-  whole-byte widths needed for the stored and decoded lengths in that file.
-  Opening a reader expands these lengths to offsets once. Later lookups
-  address a single record and reuse its cached dictionary. Use the matching
-  `CompactDirectoryV1` reader for these files. Regenerate indexed exports
-  from their original signed wires when adopting this layout.
+  The writer packs runs of length-one byte fields and lowercase hexadecimal
+  digits before dictionary training and compression. Windows where a majority
+  of records benefit use independent dictionaries. On this corpus a fresh
+  reader needs at most one dictionary and the requested record. The
+  `RecordDirectoryV1` index carries the original wire length for packed
+  records. Reads enforce that length limit and verify the restored wire's
+  checksum. Regenerate indexed exports from their original signed wires
+  when adopting this layout.
 
   Reproduce the signed-wire and dense-frame comparison on the three-block
   fixture with
