@@ -326,6 +326,16 @@ valid keys per suite, the depths were 24,648 → 24,328 bytes for ML-DSA-44,
 30,360 → 26,472 for ML-DSA-65 and 44,064 → 30,616 for ML-DSA-87.
 These figures cover this compiler, target and input corpus.
 
+### Scheduling the message representative
+
+For one-shot verification on Arm SHA3, a message representative whose padded
+input occupies two SHAKE256 blocks can share permutation calls with matrix
+expansion. The input is `tr || 0x00 || ctx_len || ctx || message`.
+With the five-byte benchmark context, messages of 64, 128 and 201 bytes
+exercise one, two and three blocks respectively. The 128-byte workload takes
+the new path. The M3 Max timings in the preceding table were measured before
+this change. Its separate native comparison is pending.
+
 ## Independent known-answer coverage
 
 The crate retains the six pinned PQClean count-zero responses and also checks a

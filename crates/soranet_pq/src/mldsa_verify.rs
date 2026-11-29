@@ -96,11 +96,13 @@ impl<const K: usize, const L: usize> Parameters<K, L> {
         let expected = match key {
             #[cfg(all(feature = "simd", target_arch = "aarch64"))]
             Key::Encoded { bytes, rho, .. } if std::arch::is_aarch64_feature_detected!("sha3") => {
-                super::mldsa_primitives::matrix_pair::commitment::<K, L>(
+                use super::mldsa_primitives::matrix_pair;
+                matrix_pair::commitment::<K, L>(
                     rho,
                     &z,
                     bytes,
                     row_bytes,
+                    |out| matrix_pair::pad_two_block_message(context, message, out),
                     message_digest,
                     pack_row,
                 )

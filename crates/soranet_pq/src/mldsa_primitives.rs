@@ -856,27 +856,37 @@ mod tests {
                 super::super::backend::shake256_into(&mut tr, &[&key]);
                 let row_bytes = if K == 4 { 192 } else { 128 };
                 let packed: Vec<u8> = (0..K * row_bytes).map(|i| (i * 7) as u8).collect();
+                let context = b"bench";
+                let message = [0x39; 128];
+                let mut mu = [0; 64];
+                super::super::backend::shake256_into(&mut mu, &[&tr, &[0, 5], context, &message]);
                 let mut expected = [0; 64];
-                super::super::backend::shake256_into(&mut expected, &[&tr, &packed]);
-                let mut packed_rows = 0;
-                let actual = matrix_pair::commitment::<K, L>(
-                    &rho,
-                    &input,
-                    &key,
-                    row_bytes,
-                    |hash| {
-                        assert_eq!(*hash, tr);
-                        *hash
-                    },
-                    |i, poly, out| {
-                        assert_eq!(i, packed_rows);
-                        packed_rows += 1;
-                        assert!(poly == &cached.polys[i]);
-                        out.copy_from_slice(&packed[i * row_bytes..(i + 1) * row_bytes]);
-                    },
-                );
-                assert_eq!(packed_rows, K);
-                assert_eq!(actual, expected);
+                super::super::backend::shake256_into(&mut expected, &[&mu, &packed]);
+                for scheduled in [false, true] {
+                    let mut packed_rows = 0;
+                    let actual = matrix_pair::commitment::<K, L>(
+                        &rho,
+                        &input,
+                        &key,
+                        row_bytes,
+                        |out| {
+                            scheduled && matrix_pair::pad_two_block_message(context, &message, out)
+                        },
+                        |hash| {
+                            assert!(!scheduled, "expected the two-block message to be scheduled");
+                            assert_eq!(hash, &tr);
+                            mu
+                        },
+                        |i, poly, out| {
+                            assert_eq!(i, packed_rows);
+                            packed_rows += 1;
+                            assert!(poly == &cached.polys[i]);
+                            out.copy_from_slice(&packed[i * row_bytes..(i + 1) * row_bytes]);
+                        },
+                    );
+                    assert_eq!(packed_rows, K);
+                    assert_eq!(actual, expected);
+                }
             }
             for (row, row_product) in matrix.iter().zip(&cached.polys) {
                 for i in 0..N {

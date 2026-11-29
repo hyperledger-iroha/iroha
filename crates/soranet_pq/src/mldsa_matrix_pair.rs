@@ -105,6 +105,33 @@ const KEY_RATE: usize = 136;
 const MIN_SQUEEZES: usize = N.div_ceil(RATE_WORDS * 8 / 3);
 type Block = [u8; KEY_RATE];
 
+/// Pad a two-block pure ML-DSA message representative. The zero prefix
+/// allows the key digest to be supplied in the first eight state words.
+pub(in super::super) fn pad_two_block_message(
+    context: &[u8],
+    message: &[u8],
+    input: &mut [u8; 2 * KEY_RATE],
+) -> bool {
+    let Ok(context_len) = u8::try_from(context.len()) else {
+        return false;
+    };
+    let message_start = 66 + usize::from(context_len);
+    let Some(end) = message_start.checked_add(message.len()) else {
+        return false;
+    };
+    if !(KEY_RATE..2 * KEY_RATE).contains(&end) {
+        return false;
+    }
+    input[..65].fill(0);
+    input[65] = context_len;
+    input[66..message_start].copy_from_slice(context);
+    input[message_start..end].copy_from_slice(message);
+    input[end..].fill(0);
+    input[end] = 0x1f;
+    input[2 * KEY_RATE - 1] |= 0x80;
+    true
+}
+
 fn padded_tail(tail: &[u8]) -> Block {
     let mut block = [0; KEY_RATE];
     block[..tail.len()].copy_from_slice(tail);
@@ -193,6 +220,7 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
     response: &PolyVec<L>,
     key: &[u8],
     row_bytes: usize,
+    prepare_message: impl FnOnce(&mut [u8; 2 * KEY_RATE]) -> bool,
     message_digest: impl Fn(&[u8; 64]) -> [u8; 64],
     mut pack_row: impl FnMut(usize, &mut super::Poly, &mut [u8]),
 ) -> [u8; 64] {
@@ -202,11 +230,18 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
     let prefix = matrix_prefix(rho);
     let mut hash = [0; 25];
     let mut transcript = [0; 64 + 1024];
+    // These bytes will hold packed rows after the first pair finishes.
+    let two_blocks = prepare_message(
+        transcript[64..]
+            .first_chunk_mut()
+            .expect("the row buffer holds two SHAKE256 blocks"),
+    );
     let mut absorbed = 0;
     let mut row = super::Poly::default();
     let mut coefficients = [[0; N]; 2];
     let (key_blocks, key_tail) = key.as_chunks::<KEY_RATE>();
     let key_padding = padded_tail(key_tail);
+    let mut paired_mu = false;
     for pair in 0..K / 2 {
         let end = 64 + 2 * pair * row_bytes;
         let mut blocks = if pair == 0 {
@@ -227,13 +262,29 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
         };
         let mut sums = [[0_i64; N]; 2];
         for (column, z) in response.polys.iter().enumerate() {
-            if blocks.len() == 0 {
+            // Once tr is complete, use a fresh SHAKE256 state for mu.
+            // Both matrix streams still need their first squeeze here.
+            let mut mu_blocks;
+            let pending = if pair == 0 && column + 1 == L && blocks.len() == 0 && two_blocks {
+                // Absorption XORs a zero prefix into the key digest already
+                // resident in lanes 0..8. All other lanes start at zero.
+                hash[8..].fill(0);
+                mu_blocks = HashBlocks {
+                    full: transcript[64..64 + 2 * KEY_RATE].as_chunks::<KEY_RATE>().0,
+                    last: None,
+                };
+                paired_mu = true;
+                &mut mu_blocks
+            } else {
+                &mut blocks
+            };
+            if pending.len() == 0 {
                 sample_pair(&prefix, 2 * pair, column, &mut coefficients);
             } else {
                 let states = matrix_pair_states(&prefix, 2 * pair, column);
                 Keccak::new().with_backend(ScheduledPair {
                     hash: &mut hash,
-                    blocks: &mut blocks,
+                    blocks: pending,
                     states,
                     out: &mut coefficients,
                 });
@@ -246,7 +297,13 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
         }
         debug_assert_eq!(blocks.len(), 0);
         if pair == 0 {
-            transcript[..64].copy_from_slice(&message_digest(&digest(&hash)));
+            let hash_output = digest(&hash);
+            let mu = if paired_mu {
+                hash_output
+            } else {
+                message_digest(&hash_output)
+            };
+            transcript[..64].copy_from_slice(&mu);
             hash = [0; 25];
         }
         for (lane, sum) in sums.iter().enumerate() {
@@ -276,6 +333,47 @@ pub(in super::super) fn commitment<const K: usize, const L: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_block_message_matches_shake256_at_block_boundaries() {
+        let tr = core::array::from_fn::<_, 64, _>(|i| (3 * i + 1) as u8);
+        for (context_len, message_len) in [
+            (0, 69),
+            (0, 70),
+            (5, 128),
+            (70, 0),
+            (0, 205),
+            (205, 0),
+            (0, 206),
+            (255, 1024),
+            (256, 0),
+        ] {
+            let context = vec![0xa5; context_len];
+            let message = vec![0x3c; message_len];
+            let mut buffer = [0x7d; 2 * KEY_RATE];
+            let eligible = pad_two_block_message(&context, &message, &mut buffer);
+            let input_len = 66 + context_len + message_len;
+            assert_eq!(eligible, (KEY_RATE..2 * KEY_RATE).contains(&input_len));
+            if eligible {
+                let mut hash = [0; 25];
+                for (word, bytes) in hash.iter_mut().zip(tr.as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*bytes);
+                }
+                Keccak::new().with_f1600(|permute| {
+                    for block in buffer.as_chunks::<KEY_RATE>().0 {
+                        absorb(&mut hash, block);
+                        permute(&mut hash);
+                    }
+                });
+                let mut expected = [0; 64];
+                super::super::super::backend::shake256_into(
+                    &mut expected,
+                    &[&tr, &[0, context_len as u8], &context, &message],
+                );
+                assert_eq!(digest(&hash), expected);
+            }
+        }
+    }
 
     #[test]
     fn scheduled_pair_matches_independent_sponges_at_every_split() {
