@@ -1,8 +1,8 @@
 //! Fixed-width field and point arithmetic for the five admitted GOST parameter sets.
 //!
-//! Coordinate products use the sparse field primes on 512-A/B and Montgomery
-//! arithmetic on the 256-bit sets. Signing adapts its outer
-//! integers to this relation; verification uses borrowed bytes and fixed-width
+//! Coordinate products use sparse-prime reductions on the A and B sets and
+//! Montgomery arithmetic on 256-C. Signing adapts its outer integers to this
+//! relation. Verification uses borrowed bytes and fixed-width
 //! scalars throughout.
 use super::{AffinePoint as OuterAffinePoint, CurveParams as OuterCurveParams};
 use crate::Algorithm;
@@ -15,71 +15,81 @@ use std::{ptr, sync::OnceLock};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
-// For p = 2^512 - c, a product lo + hi * 2^512 reduces to lo + hi * c.
+// The complete canonical moduli determine each reduction identity.
+const PRIME_256_A: U256 = U256::from_be_hex(super::parameters::PARAM_256_A.p);
+const PRIME_256_B: U256 = U256::from_be_hex(super::parameters::PARAM_256_B.p);
+const PRIME_256_C: Odd<U256> = Odd::<U256>::from_be_hex(super::parameters::PARAM_256_C.p);
 const PRIME_512_A: U512 = U512::from_be_hex(super::parameters::PARAM_512_A.p);
-const FOLD_512_A: crypto_bigint::Limb = PRIME_512_A.wrapping_neg().as_limbs()[0];
-// The final correction (c+1)c fits in one word on both limb widths.
-const _: () = assert!(PRIME_512_A.wrapping_neg().bits_vartime() <= 16);
-
-/// Constants for converting and reducing 256-bit Montgomery residues.
-struct Montgomery256 {
-    r2: U256,
-    neg_inv: crypto_bigint::Limb,
-}
+const PRIME_512_B: Odd<U512> = Odd::<U512>::from_be_hex(super::parameters::PARAM_512_B.p);
+const MONTGOMERY_C: FixedMontyParams<{ U256::LIMBS }> = FixedMontyParams::new_vartime(PRIME_256_C);
+const FOLD_256_A: crypto_bigint::Word = PRIME_256_A.wrapping_neg().as_words()[0];
+const OFFSET_256_B: crypto_bigint::Word = PRIME_256_B.as_words()[0];
+const FOLD_512_A: crypto_bigint::Word = PRIME_512_A.wrapping_neg().as_words()[0];
+const OFFSET_512_B: crypto_bigint::Word = PRIME_512_B.as_ref().as_words()[0];
+const LOW_256_A: crypto_bigint::Word = PRIME_256_A.as_words()[0];
+const LOW_256_C: crypto_bigint::Word = PRIME_256_C.as_ref().as_words()[0];
+const _: () =
+    assert!(LOW_256_A != OFFSET_256_B && LOW_256_A != LOW_256_C && OFFSET_256_B != LOW_256_C);
+const R2_256_C: U256 = *MONTGOMERY_C.r2();
+const NEG_INV_256_C: crypto_bigint::Limb = MONTGOMERY_C.mod_neg_inv();
 
 struct CoordinateField<const LIMBS: usize> {
     prime: Odd<Uint<LIMBS>>,
-    montgomery: Option<&'static Montgomery256>,
 }
 
 impl<const LIMBS: usize> CoordinateField<LIMBS> {
-    const fn montgomery_256(&self) -> &Montgomery256 {
-        self.montgomery
-            .expect("256-bit field has Montgomery parameters")
+    const fn is_montgomery(&self) -> bool {
+        LIMBS == U256::LIMBS && self.prime.as_ref().as_words()[0] == LOW_256_C
     }
-
-    #[inline(always)]
-    fn reduce_montgomery(&self, wide: (U256, U256)) -> Uint<LIMBS> {
-        field::reduce_256(
-            wide,
-            &self.prime.as_ref().resize(),
-            self.montgomery_256().neg_inv,
-        )
-        .resize()
-    }
-    // Construction checks the entire prime for each admitted 512-bit set.
     const fn is_512_b(&self) -> bool {
         LIMBS == U512::LIMBS && self.prime.as_ref().as_words()[0] == OFFSET_512_B
     }
-
     const fn modulus(&self) -> &Odd<Uint<LIMBS>> {
         &self.prime
     }
 }
 
-const PRIME_512_B: Odd<U512> = Odd::<U512>::from_be_hex(super::parameters::PARAM_512_B.p);
-const OFFSET_512_B: crypto_bigint::Word = PRIME_512_B.as_ref().as_words()[0];
-const _: () = assert!(
-    matches!(
-        PRIME_512_B.as_ref().cmp_vartime(
-            &U512::ONE
-                .shl_vartime(511)
-                .wrapping_add(&U512::from_word(OFFSET_512_B))
-        ),
-        std::cmp::Ordering::Equal
-    ) && OFFSET_512_B < 256
-);
+#[inline(never)]
+fn reduce_coordinate_256(wide: (U256, U256), prime: &U256) -> U256 {
+    match prime.as_words()[0] {
+        OFFSET_256_B => reduce_sparse_b::<{ U256::LIMBS }, OFFSET_256_B>(wide),
+        LOW_256_A => reduce_sparse_a::<{ U256::LIMBS }, FOLD_256_A>(wide),
+        _ => field::reduce_montgomery(wide, prime, NEG_INV_256_C),
+    }
+}
+
+// Fold low + factor * high. The two carries accumulate the low and high
+// halves of independent limb products, with the high halves shifted one limb.
+#[inline(always)]
+fn fold_high<const N: usize>(
+    low: &mut Uint<N>,
+    high: &Uint<N>,
+    factor: crypto_bigint::Limb,
+) -> crypto_bigint::Limb {
+    use crypto_bigint::{Limb, Word};
+    let mut previous_high = 0;
+    let mut carry_low = false;
+    let mut carry_high = false;
+    for (word, &hi) in low.as_mut_words().iter_mut().zip(high.as_limbs()) {
+        let (lo, upper) = hi.carrying_mul_add(factor, Limb::ZERO, Limb::ZERO);
+        (*word, carry_low) = word.carrying_add(lo.0, carry_low);
+        (*word, carry_high) = word.carrying_add(previous_high, carry_high);
+        previous_high = upper.0;
+    }
+    Limb(previous_high + Word::from(carry_low) + Word::from(carry_high))
+}
 
 #[inline(never)]
-fn reduce_512_a((mut low, high): (U512, U512)) -> U512 {
+fn reduce_sparse_a<const N: usize, const FOLD: crypto_bigint::Word>(
+    (mut low, high): (Uint<N>, Uint<N>),
+) -> Uint<N> {
     use crypto_bigint::{Limb, Word};
-    // For R = 2^512 and p = R-c, L + H*R = L + H*c (mod p).
+    // For R = 2^(N * word_bits) and p = R-c, L + H*R = L + H*c (mod p).
     // Fold the product to k*R + w with 0 <= k <= c.
-    let c = FOLD_512_A;
-    let mut k = Limb::ZERO;
-    for (word, &hi) in low.as_mut_limbs().iter_mut().zip(high.as_limbs()) {
-        (*word, k) = hi.carrying_mul_add(c, *word, k);
-    }
+    // The largest correction FOLD*(FOLD+1) must fit a 32-bit word.
+    const { assert!(FOLD > 0 && FOLD < 65_535) };
+    let c = Limb(FOLD);
+    let k = fold_high(&mut low, &high, c);
     // Now w + k*c < 2p. It reaches p exactly when w + (k+1)c overflows.
     // The correction fits in one word, so overflow requires every upper
     // word of w to be MAX and a carry out of its low word.
@@ -87,34 +97,35 @@ fn reduce_512_a((mut low, high): (U512, U512)) -> U512 {
     let upper = words[1..].iter().fold(Word::MAX, |all, word| all & word);
     let (_, carry) = words[0].overflowing_add((k.0 + 1) * c.0);
     let subtract_p = Word::from((upper == Word::MAX) & carry);
-    low.wrapping_add(&U512::from_word((k.0 + subtract_p) * c.0))
+    low.wrapping_add(&Uint::from_word((k.0 + subtract_p) * c.0))
 }
 
 #[inline(never)]
-fn reduce_512_b((mut low, high): (U512, U512)) -> U512 {
+fn reduce_sparse_b<const N: usize, const OFFSET: crypto_bigint::Word>(
+    (mut low, high): (Uint<N>, Uint<N>),
+) -> Uint<N> {
     use crypto_bigint::Limb;
-    // Put S = low + c * (R - 1 - high), where R=2^512 and c=2*offset.
+    // The largest correction (2*OFFSET)(2*OFFSET+1) must fit a 32-bit word.
+    const { assert!(OFFSET > 0 && OFFSET < 32_768) };
+    // Put S = low + c * (R - 1 - high), where R is the width radix and c=2*offset.
     // Since R = -c (mod p), low + R*high = S + c*(c+1) (mod p).
     // A fixed carry chain gives S = k*R + w, with k <= c.
-    let c = 2 * OFFSET_512_B;
-    let mut carry = Limb::ZERO;
-    for (word, &hi) in low.as_mut_limbs().iter_mut().zip(high.as_limbs()) {
-        (*word, carry) = Limb(!hi.0).carrying_mul_add(Limb(c), *word, carry);
-    }
-    let top = &mut low.as_mut_words()[U512::LIMBS - 1];
+    let c = 2 * OFFSET;
+    let carry = fold_high(&mut low, &!high, Limb(c));
+    let top = &mut low.as_mut_words()[N - 1];
     let top_bit = *top >> (Limb::BITS - 1);
     *top &= crypto_bigint::Word::MAX >> 1;
-    // Fold bit 511 using 2^511 = -offset.  The correction is positive
-    // even at k = c. The corrected value is below 2^511 + c(c+1).
-    let correction = c * (c + 1 - carry.0) - top_bit * OFFSET_512_B;
-    let mut value = low.wrapping_add(&U512::from_word(correction));
-    // Above 2^511, the excess is bounded by c*(c+1), which fits a single
+    // Fold the top bit using R/2 ≡ -offset (mod p).  The correction is positive
+    // even at k = c. The corrected value is below R/2 + c(c+1).
+    let correction = c * (c + 1 - carry.0) - top_bit * OFFSET;
+    let mut value = low.wrapping_add(&Uint::from_word(correction));
+    // Above R/2, the excess is bounded by c*(c+1), which fits a single
     // limb. In that range value >= p iff the low word is at least offset.
     let words = value.as_mut_words();
-    let high_bit = words[U512::LIMBS - 1] >> (Limb::BITS - 1);
-    let reduce = high_bit & crypto_bigint::Word::from(words[0] >= OFFSET_512_B);
-    words[0] = words[0].wrapping_sub(OFFSET_512_B * reduce);
-    words[U512::LIMBS - 1] ^= reduce << (Limb::BITS - 1);
+    let high_bit = words[N - 1] >> (Limb::BITS - 1);
+    let reduce = high_bit & crypto_bigint::Word::from(words[0] >= OFFSET);
+    words[0] = words[0].wrapping_sub(OFFSET * reduce);
+    words[N - 1] ^= reduce << (Limb::BITS - 1);
     value
 }
 
@@ -122,9 +133,9 @@ fn reduce_512_b((mut low, high): (U512, U512)) -> U512 {
 #[inline(never)]
 fn reduce_512(wide: (U512, U512), is_b: bool) -> U512 {
     if is_b {
-        reduce_512_b(wide)
+        reduce_sparse_b::<{ U512::LIMBS }, OFFSET_512_B>(wide)
     } else {
-        reduce_512_a(wide)
+        reduce_sparse_a::<{ U512::LIMBS }, FOLD_512_A>(wide)
     }
 }
 
@@ -165,7 +176,7 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
     }
     fn one(params: &'static CoordinateField<LIMBS>) -> Self {
         Self {
-            residue: if LIMBS == U512::LIMBS {
+            residue: if !params.is_montgomery() {
                 Uint::ONE
             } else {
                 // The admitted primes exceed R/2, so R mod p = R - p.
@@ -180,14 +191,15 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
             value.cmp_vartime(params.modulus().as_ref()),
             std::cmp::Ordering::Less
         ));
-        let residue = if LIMBS == U512::LIMBS {
+        let residue = if !params.is_montgomery() {
             value
         } else {
-            params.reduce_montgomery(
-                value
-                    .resize::<{ U256::LIMBS }>()
-                    .widening_mul(&params.montgomery_256().r2),
+            field::reduce_montgomery(
+                value.resize::<{ U256::LIMBS }>().widening_mul(&R2_256_C),
+                &params.prime.as_ref().resize(),
+                NEG_INV_256_C,
             )
+            .resize()
         };
         Self { residue, params }
     }
@@ -196,11 +208,15 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
         Self::from_canonical(value.rem(params.modulus().as_nz_ref()), params)
     }
     fn as_uint(&self) -> Uint<LIMBS> {
-        if LIMBS == U512::LIMBS {
-            self.residue
+        if self.params.is_montgomery() {
+            field::reduce_montgomery(
+                (self.residue.resize(), U256::ZERO),
+                &self.params.prime.as_ref().resize(),
+                NEG_INV_256_C,
+            )
+            .resize()
         } else {
-            self.params
-                .reduce_montgomery((self.residue.resize(), U256::ZERO))
+            self.residue
         }
     }
     // Share the limb reductions across point formulas to keep code size bounded.
@@ -230,8 +246,11 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
             reduce_512(wide, self.params.is_512_b()).resize()
         } else {
             let a: U256 = self.residue.resize();
-            self.params
-                .reduce_montgomery(a.widening_mul(&rhs.residue.resize::<{ U256::LIMBS }>()))
+            reduce_coordinate_256(
+                a.widening_mul(&rhs.residue.resize::<{ U256::LIMBS }>()),
+                &self.params.prime.as_ref().resize(),
+            )
+            .resize()
         };
         Self { residue, ..*self }
     }
@@ -242,8 +261,11 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
             let wide = a.widening_square();
             reduce_512(wide, self.params.is_512_b()).resize()
         } else {
-            self.params
-                .reduce_montgomery(self.residue.resize::<{ U256::LIMBS }>().widening_square())
+            reduce_coordinate_256(
+                self.residue.resize::<{ U256::LIMBS }>().widening_square(),
+                &self.params.prime.as_ref().resize(),
+            )
+            .resize()
         };
         Self { residue, ..*self }
     }
@@ -255,17 +277,7 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
         }
     }
     fn half(&self) -> Self {
-        let shifted = self.residue.shr_vartime(1);
-        let correction = self
-            .params
-            .modulus()
-            .as_ref()
-            .shr_vartime(1)
-            .wrapping_add(&Uint::ONE);
-        // For odd residues, add (p + 1)/2 after the shift.
-        let adjustment =
-            Uint::conditional_select(&Uint::ZERO, &correction, self.residue.is_odd().into());
-        let residue = shifted.wrapping_add(&adjustment);
+        let residue = field::half(&self.residue, self.params.modulus().as_ref());
         Self { residue, ..*self }
     }
     fn triple(&self) -> Self {
@@ -273,7 +285,7 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
     }
     fn negate(&self) -> Self {
         Self {
-            residue: self.residue.neg_mod(self.params.modulus().as_nz_ref()),
+            residue: field::sub(&Uint::ZERO, &self.residue, self.params.modulus().as_ref()),
             ..*self
         }
     }
@@ -426,7 +438,6 @@ impl<const LIMBS: usize> CurveParameters<LIMBS> {
         }
     }
 
-    #[inline(never)]
     fn mul_generator_x(&self, value: &FieldElement<LIMBS>) -> FieldElement<LIMBS> {
         // curve_from_constants checks the complete generator abscissa fits two bits.
         match self.generator_x() {
@@ -488,20 +499,25 @@ const fn curve_from_constants<const LIMBS: usize>(
     let order = Odd::<Uint<LIMBS>>::from_be_hex(constants.q);
     assert!(constants.scalar_len == Uint::<LIMBS>::BYTES);
     let p = field_params.modulus().as_ref();
-    match field_params.montgomery {
-        None if field_params.is_512_b() => assert!(matches!(
-            p.cmp_vartime(&PRIME_512_B.as_ref().resize()),
-            std::cmp::Ordering::Equal
-        )),
-        None => assert!(
-            LIMBS == U512::LIMBS
-                && matches!(
-                    p.cmp_vartime(&PRIME_512_A.resize()),
-                    std::cmp::Ordering::Equal
-                )
-        ),
-        Some(_) => assert!(LIMBS == U256::LIMBS && p.bits_vartime() == U256::BITS),
-    }
+    // Bind each low-word dispatch to its full reduction identity.
+    let low = p.as_words()[0];
+    let radix_half = Uint::<LIMBS>::ONE.shl_vartime(Uint::<LIMBS>::BITS - 1);
+    let expected = if field_params.is_montgomery() {
+        PRIME_256_C.as_ref().resize()
+    } else if (LIMBS == U256::LIMBS && low == OFFSET_256_B) || field_params.is_512_b() {
+        radix_half.wrapping_add(&Uint::from_word(low))
+    } else {
+        let fold = if LIMBS == U256::LIMBS {
+            FOLD_256_A
+        } else {
+            FOLD_512_A
+        };
+        Uint::from_word(fold).wrapping_neg()
+    };
+    assert!(matches!(
+        p.cmp_vartime(&expected),
+        std::cmp::Ordering::Equal
+    ));
     // Doubling and projective verification require a=-3 and p<2q.
     let a = Uint::from_be_hex(constants.a);
     assert!(matches!(
@@ -542,7 +558,7 @@ const fn curve_from_constants<const LIMBS: usize>(
     order_and_generator[0][0] = (order_and_generator[0][0] & !1) | (gx_word as u8 & 1);
     let curve = CurveParameters {
         field: field_params,
-        generator_y: if LIMBS == U256::LIMBS {
+        generator_y: if field_params.is_montgomery() {
             FixedMontyForm::new(&gy, &montgomery).to_montgomery()
         } else {
             gy
@@ -556,39 +572,22 @@ const fn curve_from_constants<const LIMBS: usize>(
     ));
     curve
 }
-macro_rules! montgomery_curve {
-    ($name:ident, $constants:path) => {
-        static $name: CurveParameters<{ U256::LIMBS }> = {
-            const PRIME: Odd<U256> = Odd::<U256>::from_be_hex($constants.p);
-            const PARAMS: FixedMontyParams<{ U256::LIMBS }> = FixedMontyParams::new_vartime(PRIME);
-            static FIELD: CoordinateField<{ U256::LIMBS }> = CoordinateField {
-                prime: PRIME,
-                montgomery: Some(&Montgomery256 {
-                    r2: *PARAMS.r2(),
-                    neg_inv: PARAMS.mod_neg_inv(),
-                }),
+macro_rules! curve {
+    ($name:ident, $width:ty, $constants:path) => {
+        static $name: CurveParameters<{ <$width>::LIMBS }> = {
+            static FIELD: CoordinateField<{ <$width>::LIMBS }> = CoordinateField {
+                prime: Odd::<$width>::from_be_hex($constants.p),
             };
             curve_from_constants(&$constants, &FIELD)
         };
     };
 }
-montgomery_curve!(CURVE_256_A, super::parameters::PARAM_256_A);
-montgomery_curve!(CURVE_256_B, super::parameters::PARAM_256_B);
-montgomery_curve!(CURVE_256_C, super::parameters::PARAM_256_C);
-static CURVE_512_A: CurveParameters<{ U512::LIMBS }> = {
-    static FIELD: CoordinateField<{ U512::LIMBS }> = CoordinateField {
-        prime: Odd::<U512>::from_be_hex(super::parameters::PARAM_512_A.p),
-        montgomery: None,
-    };
-    curve_from_constants(&super::parameters::PARAM_512_A, &FIELD)
-};
-static CURVE_512_B: CurveParameters<{ U512::LIMBS }> = {
-    static FIELD: CoordinateField<{ U512::LIMBS }> = CoordinateField {
-        prime: PRIME_512_B,
-        montgomery: None,
-    };
-    curve_from_constants(&super::parameters::PARAM_512_B, &FIELD)
-};
+curve!(CURVE_256_A, U256, super::parameters::PARAM_256_A);
+curve!(CURVE_256_B, U256, super::parameters::PARAM_256_B);
+curve!(CURVE_256_C, U256, super::parameters::PARAM_256_C);
+curve!(CURVE_512_A, U512, super::parameters::PARAM_512_A);
+curve!(CURVE_512_B, U512, super::parameters::PARAM_512_B);
+
 enum CurveSelection {
     Bits256(&'static CurveParameters<{ U256::LIMBS }>),
     Bits512(&'static CurveParameters<{ U512::LIMBS }>),
@@ -966,9 +965,13 @@ mod tests {
             assert_eq!(size_of::<AffinePoint<LIMBS>>(), 2 * field_size);
             assert_eq!(size_of::<JacobianPoint<LIMBS>>(), 3 * field_size);
             assert!(field_size < size_of::<FixedMontyForm<LIMBS>>());
-            let curve_bytes = size_of_val(curve)
-                + size_of_val(curve.field_params())
-                + curve.field_params().montgomery.map_or(0, size_of_val);
+            let conversion_bytes = if curve.field_params().is_montgomery() {
+                size_of_val(&R2_256_C) + size_of_val(&NEG_INV_256_C)
+            } else {
+                0
+            };
+            let curve_bytes =
+                size_of_val(curve) + size_of_val(curve.field_params()) + conversion_bytes;
             assert!(
                 curve_bytes <= max_verify_bytes,
                 "{curve_bytes} bytes per curve"
@@ -977,11 +980,12 @@ mod tests {
                 curve_bytes + size_of::<OnceLock<[JacobianPoint<LIMBS>; 2]>>() <= max_total_bytes
             );
         }
-        for curve in [&CURVE_256_A, &CURVE_256_B, &CURVE_256_C] {
-            check(curve, 136, 384);
+        for curve in [&CURVE_256_A, &CURVE_256_B] {
+            check(curve, 88, 336);
         }
-        check(&CURVE_512_A, 176, 616);
-        check(&CURVE_512_B, 176, 616);
+        check(&CURVE_256_C, 128, 376);
+        check(&CURVE_512_A, 168, 608);
+        check(&CURVE_512_B, 168, 608);
     }
 
     #[test]
@@ -1013,76 +1017,125 @@ mod tests {
     }
 
     #[test]
-    fn reduction_512_a_matches_big_integers_across_fold_carries() {
-        let radix = BigUint::one() << U512::BITS;
-        let p = uint_to_biguint(&PRIME_512_A);
-        let c = FOLD_512_A.0;
-        for carry in [0, 1, c / 2, c - 1, c] {
-            // Select w on both sides of w+(carry+1)c = R, including a
-            // low-word carry that stops short of the most significant word.
-            let threshold = &radix - BigUint::from((carry + 1) * c);
-            for w in [
-                BigUint::zero(),
-                &threshold - 1u8,
-                threshold.clone(),
-                &threshold + 1u8,
-                &threshold - (BigUint::one() << crypto_bigint::Limb::BITS),
-                &radix - 1u8,
-            ] {
-                let folded = &radix * carry + w;
-                let high = (&folded / c).min(&radix - 1u8);
-                let low = folded - &high * c;
-                if low < radix {
-                    let reduced = reduce_512_a((
-                        biguint_to_uint(&low).unwrap(),
-                        biguint_to_uint(&high).unwrap(),
-                    ));
-                    assert_eq!(uint_to_biguint(&reduced), ((high << U512::BITS) + low) % &p);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn reduction_512_b_matches_big_integers_at_canonical_boundaries() {
-        let p = uint_to_biguint(PRIME_512_B.as_ref());
-        let radix = BigUint::one() << U512::BITS;
-        let middle = &radix >> 1usize;
-        for high in [
-            U512::ZERO,
-            U512::ONE,
-            PRIME_512_B.as_ref().wrapping_sub(&U512::ONE),
-            *PRIME_512_B.as_ref(),
-            U512::MAX,
-        ] {
-            let upper = uint_to_biguint(&high) << U512::BITS;
-            let upper_mod = &upper % &p;
-            for expected in [
-                BigUint::zero(),
-                BigUint::one(),
-                BigUint::from(OFFSET_512_B),
-                &middle - 1u8,
-                middle.clone(),
-                &middle + 1u8,
-                &p - 2u8,
-                &p - 1u8,
-            ] {
-                // Both low halves map to the requested residue when they fit.
-                let low = (&p + &expected - &upper_mod) % &p;
-                for low in [low.clone(), low + &p] {
-                    if low < radix {
-                        let reduced = reduce_512_b((biguint_to_uint(&low).unwrap(), high));
-                        assert_eq!(uint_to_biguint(&reduced), expected);
+    fn sparse_fold_preserves_the_full_carry() {
+        use crypto_bigint::{Limb, Word};
+        fn check<const N: usize>() {
+            let alternating =
+                Uint::<N>::from_words(std::array::from_fn(
+                    |i| {
+                        if i % 2 == 0 { Word::MAX } else { 0 }
+                    },
+                ));
+            for low in [Uint::ZERO, Uint::ONE, alternating, Uint::MAX] {
+                for high in [Uint::ZERO, alternating, !alternating, Uint::MAX] {
+                    for factor in [
+                        1,
+                        FOLD_256_A,
+                        FOLD_512_A,
+                        2 * OFFSET_256_B,
+                        2 * OFFSET_512_B,
+                    ] {
+                        let mut folded = low;
+                        let carry = fold_high(&mut folded, &high, Limb(factor));
+                        let actual =
+                            (BigUint::from(carry.0) << Uint::<N>::BITS) + uint_to_biguint(&folded);
+                        assert_eq!(
+                            actual,
+                            uint_to_biguint(&low) + uint_to_biguint(&high) * factor
+                        );
                     }
                 }
             }
-            for low in [U512::ZERO, U512::MAX] {
-                assert_eq!(
-                    uint_to_biguint(&reduce_512_b((low, high))),
-                    (&upper + uint_to_biguint(&low)) % &p
-                );
+        }
+        check::<{ U256::LIMBS }>();
+        check::<{ U512::LIMBS }>();
+    }
+
+    #[test]
+    fn sparse_a_reduction_matches_big_integers_across_fold_carries() {
+        fn check<const N: usize, const C: crypto_bigint::Word>(prime: &Uint<N>) {
+            let radix = BigUint::one() << Uint::<N>::BITS;
+            let p = uint_to_biguint(prime);
+            let c = C;
+            for carry in [0, 1, c / 2, c - 1, c] {
+                // Select w on both sides of w+(carry+1)c = R, including a
+                // low-word carry that stops short of the most significant word.
+                let threshold = &radix - BigUint::from((carry + 1) * c);
+                for w in [
+                    BigUint::zero(),
+                    &threshold - 1u8,
+                    threshold.clone(),
+                    &threshold + 1u8,
+                    &threshold - (BigUint::one() << crypto_bigint::Limb::BITS),
+                    &radix - 1u8,
+                ] {
+                    let folded = &radix * carry + w;
+                    let high = (&folded / c).min(&radix - 1u8);
+                    let low = folded - &high * c;
+                    if low < radix {
+                        let reduced = reduce_sparse_a::<N, C>((
+                            biguint_to_uint(&low).unwrap(),
+                            biguint_to_uint(&high).unwrap(),
+                        ));
+                        assert_eq!(
+                            uint_to_biguint(&reduced),
+                            ((high << Uint::<N>::BITS) + low) % &p
+                        );
+                    }
+                }
             }
         }
+        check::<{ U256::LIMBS }, FOLD_256_A>(&PRIME_256_A);
+        check::<{ U512::LIMBS }, FOLD_512_A>(&PRIME_512_A);
+    }
+
+    #[test]
+    fn sparse_b_reduction_matches_big_integers_at_canonical_boundaries() {
+        fn check<const N: usize, const OFFSET: crypto_bigint::Word>(prime: &Uint<N>) {
+            let p = uint_to_biguint(prime);
+            let radix = BigUint::one() << Uint::<N>::BITS;
+            let middle = &radix >> 1usize;
+            for high in [
+                Uint::<N>::ZERO,
+                Uint::<N>::ONE,
+                prime.wrapping_sub(&Uint::<N>::ONE),
+                *prime,
+                Uint::<N>::MAX,
+            ] {
+                let upper = uint_to_biguint(&high) << Uint::<N>::BITS;
+                let upper_mod = &upper % &p;
+                for expected in [
+                    BigUint::zero(),
+                    BigUint::one(),
+                    BigUint::from(OFFSET),
+                    &middle - 1u8,
+                    middle.clone(),
+                    &middle + 1u8,
+                    &p - 2u8,
+                    &p - 1u8,
+                ] {
+                    // Both low halves map to the requested residue when they fit.
+                    let low = (&p + &expected - &upper_mod) % &p;
+                    for low in [low.clone(), low + &p] {
+                        if low < radix {
+                            let reduced = reduce_sparse_b::<N, OFFSET>((
+                                biguint_to_uint(&low).unwrap(),
+                                high,
+                            ));
+                            assert_eq!(uint_to_biguint(&reduced), expected);
+                        }
+                    }
+                }
+                for low in [Uint::<N>::ZERO, Uint::<N>::MAX] {
+                    assert_eq!(
+                        uint_to_biguint(&reduce_sparse_b::<N, OFFSET>((low, high))),
+                        (&upper + uint_to_biguint(&low)) % &p
+                    );
+                }
+            }
+        }
+        check::<{ U256::LIMBS }, OFFSET_256_B>(&PRIME_256_B);
+        check::<{ U512::LIMBS }, OFFSET_512_B>(PRIME_512_B.as_ref());
     }
 
     #[test]

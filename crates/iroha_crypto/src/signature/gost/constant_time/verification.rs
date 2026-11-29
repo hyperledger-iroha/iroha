@@ -232,12 +232,20 @@ fn signed_step<const LIMBS: usize>(
     }
     // H and R are the scaled secant denominator and numerator for P + Q.
     let zz = acc.z.square();
-    let mut r = y2.mul(&acc.z.mul(&zz)).sub(&acc.y);
-    let mut h = match point {
-        Addend::Generator(curve) => curve.mul_generator_x(&zz),
-        Addend::Public(point) => point.x.mul(&zz),
-    }
-    .sub(&acc.x);
+    let scaled_y = y2.mul(&acc.z.mul(&zz));
+    let zero_x = matches!(point, Addend::Generator(curve) if LIMBS == crypto_bigint::U256::LIMBS && curve.generator_x() == 0);
+    // For the 256-C generator choose H = X and reverse R as well. This
+    // negates both the resulting Y and Z, preserving the affine point.
+    let (mut h, mut r) = if zero_x {
+        (acc.x, acc.y.sub(&scaled_y))
+    } else {
+        let u = match point {
+            Addend::Generator(_) if LIMBS == crypto_bigint::U256::LIMBS => zz,
+            Addend::Generator(curve) => curve.mul_generator_x(&zz),
+            Addend::Public(point) => point.x.mul(&zz),
+        };
+        (u.sub(&acc.x), scaled_y.sub(&acc.y))
+    };
     let tangent = bool::from(h.is_zero());
     if tangent {
         if !bool::from(r.is_zero()) || bool::from(acc.y.is_zero()) {
@@ -249,7 +257,6 @@ fn signed_step<const LIMBS: usize>(
         }
         // Substitute the tangent denominator and numerator for P = Q.
         h = acc.y.double();
-        let zz = acc.z.square();
         r = acc.x.sub(&zz).mul(&acc.x.add(&zz)).triple();
     }
     // At the common Jacobian scale ZH, P has coordinates (V,YH³)
@@ -257,12 +264,17 @@ fn signed_step<const LIMBS: usize>(
     let mut z = acc.z.mul(&h);
     let hh = h.square();
     h = h.mul(&hh);
-    let mut v = acc.x.mul(&hh);
-    let mut x = r.square();
-    if !tangent {
-        x = x.sub(&h);
-    }
-    x = x.sub(&v.double());
+    let (mut v, mut x) = if zero_x && !tangent {
+        // U2 = 0 and V = X H² = H³, so X3 = R² - V.
+        (h, r.square().sub(&h))
+    } else {
+        let v = acc.x.mul(&hh);
+        let mut x = r.square().sub(&v.double());
+        if !tangent {
+            x = x.sub(&h);
+        }
+        (v, x)
+    };
     let mut y = h.mul(&acc.y);
     if step == MixedStep::DoubleAndAdd {
         // The second secant joins P to P + Q. Its denominator is D = X-V
@@ -307,12 +319,22 @@ fn matches_signature_x<const LIMBS: usize>(
     lifted < *p && matches(lifted)
 }
 
-// Compute both products at the maximum admitted width, sharing the same
-// order arithmetic for 256- and 512-bit verification.
+// The second factor is a Montgomery residue. REDC returns the product as an
+// ordinary scalar. With scaled < q and a < R the full product is below qR.
 #[inline(never)]
-fn subgroup_product(a: &U512, b: &U512, order: &Odd<U512>) -> U512 {
-    // Reuse the coordinate multiplier for the full-width subgroup product.
-    U512::rem_wide_vartime(super::wide_product_512(a, b), order.as_nz_ref())
+fn subgroup_product<const LIMBS: usize>(
+    a: &Uint<LIMBS>,
+    scaled: &Uint<LIMBS>,
+    order: &Odd<Uint<LIMBS>>,
+    neg_inv: Limb,
+) -> Uint<LIMBS> {
+    let wide = if LIMBS == U512::LIMBS {
+        let (low, high) = super::wide_product_512(&a.resize(), &scaled.resize());
+        (low.resize(), high.resize())
+    } else {
+        a.widening_mul(scaled)
+    };
+    super::field::reduce_montgomery(wide, order.as_ref(), neg_inv)
 }
 
 #[inline(never)]
@@ -331,12 +353,16 @@ fn verification_scalars<const LIMBS: usize>(
     s: &Uint<LIMBS>,
 ) -> Result<(Uint<LIMBS>, Uint<LIMBS>), Error> {
     let order = curve.subgroup_order();
-    let e = message_scalar(order.as_ref(), message).resize();
-    let q = order.resize();
-    let inverse = subgroup_inverse(&e, &q)?;
-    let z1 = subgroup_product(&s.resize(), &inverse, &q);
-    let z2 = subgroup_product(&q.as_ref().wrapping_sub(&r.resize()), &inverse, &q);
-    Ok((z1.resize(), z2.resize()))
+    let digest = message_scalar(order.as_ref(), message);
+    // R is 2^256 or 2^512. REDC(e) = e/R mod q, so inverting it once
+    // supplies R/e for both scalar products without a stored R² mod q.
+    let neg_inv = super::field::montgomery_neg_inv(&order);
+    let scaled_digest =
+        super::field::reduce_montgomery((digest, Uint::ZERO), order.as_ref(), neg_inv);
+    let inverse = subgroup_inverse(&scaled_digest.resize(), &order.resize())?.resize();
+    let z1 = subgroup_product(s, &inverse, &order, neg_inv);
+    let z2 = subgroup_product(&order.as_ref().wrapping_sub(r), &inverse, &order, neg_inv);
+    Ok((z1, z2))
 }
 
 // Keep the reconstructed order off the point multiplication stack.

@@ -1,5 +1,5 @@
-//! Fixed-width modular corrections and the 256-bit Montgomery reducer.
-use crypto_bigint::{Limb, U256, Uint, Word};
+//! Fixed-width modular corrections and Montgomery reduction.
+use crypto_bigint::{Limb, Uint, Word};
 
 #[inline(always)]
 fn difference<const N: usize>(a: &Uint<N>, b: &Uint<N>) -> (Uint<N>, bool) {
@@ -58,22 +58,45 @@ pub(super) fn sub<const N: usize>(a: &Uint<N>, b: &Uint<N>, p: &Uint<N>) -> Uint
     out
 }
 
+pub(super) fn half<const N: usize>(a: &Uint<N>, p: &Uint<N>) -> Uint<N> {
+    let odd = a.as_words()[0] & 1 != 0;
+    // For an odd residue, (p + 1)/2 is (p >> 1) plus the initial carry.
+    let mask = mask(odd);
+    let mut out = a.shr_vartime(1);
+    let p = p.shr_vartime(1);
+    let mut carry = odd;
+    for (word, &correction) in out.as_mut_words().iter_mut().zip(p.as_words()) {
+        (*word, carry) = word.carrying_add(correction & mask, carry);
+    }
+    out
+}
+
 pub(super) fn double<const N: usize>(a: &Uint<N>, p: &Uint<N>) -> Uint<N> {
     let carry = a.as_words()[N - 1] >> (Word::BITS - 1);
     reduce_once(a.shl_vartime(1), carry != 0, p)
 }
 
-// Montgomery REDC for 0 <= x < pR, R = 2^256. A round chooses m so
+/// Negative inverse of the odd modulus modulo one native limb.
+pub(super) fn montgomery_neg_inv<const N: usize>(modulus: &crypto_bigint::Odd<Uint<N>>) -> Limb {
+    crypto_bigint::U64::from_u64(modulus.as_uint_ref().invert_mod_u64()).as_limbs()[0]
+        .wrapping_neg()
+}
+
+// Montgomery REDC for 0 <= x < pR, where R is the integer radix. A round chooses m so
 // low[0] + m*p[0] vanishes modulo the word radix. Add the low and high
 // halves of m*p in separate carry chains, discarding that cancelled word.
 // After all rounds the result is below 2p, so one subtraction suffices.
 #[inline(never)]
-pub(super) fn reduce_256((mut low, high): (U256, U256), p: &U256, neg_inv: Limb) -> U256 {
+pub(super) fn reduce_montgomery<const N: usize>(
+    (mut low, high): (Uint<N>, Uint<N>),
+    p: &Uint<N>,
+    neg_inv: Limb,
+) -> Uint<N> {
     let mut top = 0;
     for &next in high.as_words() {
         let multiplier = low.as_words()[0].wrapping_mul(neg_inv.0);
-        let mut product_low = U256::ZERO;
-        let mut product_high = U256::ZERO;
+        let mut product_low = Uint::<N>::ZERO;
+        let mut product_high = Uint::<N>::ZERO;
         for (i, &word) in p.as_words().iter().enumerate() {
             let (lo, hi) = Limb(multiplier).carrying_mul_add(Limb(word), Limb::ZERO, Limb::ZERO);
             product_low.as_mut_words()[i] = lo.0;
@@ -81,11 +104,11 @@ pub(super) fn reduce_256((mut low, high): (U256, U256), p: &U256, neg_inv: Limb)
         }
         // Two complementary low words sum to one radix unless both are zero.
         let mut carry = low.as_words()[0] != 0;
-        for i in 1..U256::LIMBS {
+        for i in 1..N {
             (low.as_mut_words()[i - 1], carry) =
                 low.as_words()[i].carrying_add(product_low.as_words()[i], carry);
         }
-        (low.as_mut_words()[U256::LIMBS - 1], carry) = next.carrying_add(top, carry);
+        (low.as_mut_words()[N - 1], carry) = next.carrying_add(top, carry);
         top = Word::from(carry);
         carry = false;
         for (word, &upper) in low.as_mut_words().iter_mut().zip(product_high.as_words()) {
@@ -157,11 +180,9 @@ mod tests {
 
     #[test]
     fn montgomery_reduction_accepts_the_full_bounded_wide_input() {
-        let radix = BigUint::one() << U256::BITS;
-        let low_mask = &radix - 1u8;
-        for curve in [&CURVE_256_A, &CURVE_256_B, &CURVE_256_C] {
-            let field = curve.field_params();
-            let prime = field.modulus().as_ref();
+        fn check<const N: usize>(prime: &Uint<N>, neg_inv: Limb) {
+            let radix = BigUint::one() << Uint::<N>::BITS;
+            let low_mask = &radix - 1u8;
             let p = uint_to_biguint(prime);
             let limit = &p * &radix;
             let inverse = radix.modpow(&(&p - 2u8), &p);
@@ -173,18 +194,33 @@ mod tests {
                 &p - 1u8,
             ] {
                 for high in [BigUint::zero(), BigUint::one(), &p >> 1, &p - 2u8, &p - 1u8] {
-                    let x = (&high << U256::BITS) + &low;
+                    let x = (&high << Uint::<N>::BITS) + &low;
                     assert!(x < limit);
                     let wide = (
                         biguint_to_uint(&(&x & &low_mask)).unwrap(),
                         biguint_to_uint(&high).unwrap(),
                     );
                     assert_eq!(
-                        uint_to_biguint(&reduce_256(wide, prime, field.montgomery_256().neg_inv)),
+                        uint_to_biguint(&reduce_montgomery(wide, prime, neg_inv)),
                         (&x * &inverse) % &p
                     );
                 }
             }
+        }
+        for curve in [&CURVE_256_A, &CURVE_256_B, &CURVE_256_C] {
+            let field = curve.field_params();
+            let modulus = field.modulus();
+            check(modulus.as_ref(), montgomery_neg_inv(modulus));
+        }
+        fn check_order<const N: usize>(order: crypto_bigint::Odd<Uint<N>>) {
+            let neg_inv = montgomery_neg_inv(&order);
+            check(order.as_ref(), neg_inv);
+        }
+        for curve in [&CURVE_256_A, &CURVE_256_B, &CURVE_256_C] {
+            check_order(curve.subgroup_order());
+        }
+        for curve in [&CURVE_512_A, &CURVE_512_B] {
+            check_order(curve.subgroup_order());
         }
     }
 }
