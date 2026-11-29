@@ -344,6 +344,7 @@ in order. It refills the block on demand. The unit tests compare against a
 bytewise reader for all three parameter sets and force rejections across
 block boundaries. The separate native comparison measures the incremental
 effect against the two-block scheduling implementation above.
+[Reproduce both distinct-key comparisons](benches/compare/README.md)
 
 ## Independent known-answer coverage
 
