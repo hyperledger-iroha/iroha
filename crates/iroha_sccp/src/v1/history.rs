@@ -91,22 +91,46 @@ impl HistoryAccumulatorV1 {
     ///
     /// Returns [`HistoryError::Full`] when `size = 2^32`.
     pub fn append(&mut self, leaf: &[u8; 32]) -> Result<(), HistoryError> {
-        if self.size >= MAX_HISTORY_SIZE {
-            return Err(HistoryError::Full);
-        }
-        let mut carry = *leaf;
-        let mut height = 0;
-        while (self.size >> height) & 1 == 1 {
-            let left = self
-                .peaks
-                .pop()
-                .expect("a set size bit always has a stored peak");
-            carry = node(&left, &carry);
-            height += 1;
-        }
+        let (retained, carry) = Self::append_carry(self.size, &self.peaks, leaf)?;
+        self.peaks.truncate(retained);
         self.peaks.push(carry);
         self.size += 1;
         Ok(())
+    }
+
+    /// Build the next stored peak vector directly from the borrowed current state.
+    /// Only peaks that survive the binary carry are copied.
+    ///
+    /// # Errors
+    /// Rejects malformed stored parts or an append past the maximum history size.
+    pub fn appended_peaks(
+        size: u64,
+        peaks: &[[u8; 32]],
+        leaf: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, HistoryError> {
+        Self::validate_parts(size, peaks.len())?;
+        let (retained, carry) = Self::append_carry(size, peaks, leaf)?;
+        let mut next = Vec::with_capacity(retained + 1);
+        next.extend_from_slice(&peaks[..retained]);
+        next.push(carry);
+        Ok(next)
+    }
+
+    // Carries merge the trailing one bits of the old size, smallest peak first.
+    fn append_carry(
+        size: u64,
+        peaks: &[[u8; 32]],
+        leaf: &[u8; 32],
+    ) -> Result<(usize, [u8; 32]), HistoryError> {
+        if size >= MAX_HISTORY_SIZE {
+            return Err(HistoryError::Full);
+        }
+        let retained = peaks.len() - size.trailing_ones() as usize;
+        let carry = peaks[retained..]
+            .iter()
+            .rev()
+            .fold(*leaf, |right, left| node(left, &right));
+        Ok((retained, carry))
     }
 
     /// `history_root(size)`: the right-bagged peaks, or zero when empty.
@@ -271,6 +295,38 @@ mod tests {
         assert_eq!(
             accumulator.root(),
             node(&accumulator.peaks()[0], &accumulator.peaks()[1])
+        );
+    }
+
+    #[test]
+    fn borrowed_append_matches_tree_peaks_across_carries_and_rejects_invalid_parts() {
+        let all = leaves(514);
+        let mut peaks = Vec::new();
+        for (index, leaf) in all.iter().enumerate() {
+            let size = index as u64;
+            peaks = HistoryAccumulatorV1::appended_peaks(size, &peaks, leaf).unwrap();
+            assert_eq!(peaks.len(), (size + 1).count_ones() as usize);
+            assert_eq!(
+                HistoryAccumulatorV1::root_from_parts(size + 1, &peaks).unwrap(),
+                history_root(&all[..=index]).unwrap()
+            );
+        }
+        let leaf = [0; 32];
+        assert_eq!(
+            HistoryAccumulatorV1::appended_peaks(0, &[leaf], &leaf),
+            Err(HistoryError::PeakCountMismatch)
+        );
+        assert_eq!(
+            HistoryAccumulatorV1::appended_peaks(MAX_HISTORY_SIZE, &[], &leaf),
+            Err(HistoryError::PeakCountMismatch)
+        );
+        assert_eq!(
+            HistoryAccumulatorV1::appended_peaks(MAX_HISTORY_SIZE, &[leaf], &leaf),
+            Err(HistoryError::Full)
+        );
+        assert_eq!(
+            HistoryAccumulatorV1::appended_peaks(MAX_HISTORY_SIZE + 1, &[], &leaf),
+            Err(HistoryError::SizeTooLarge)
         );
     }
 
