@@ -1312,16 +1312,16 @@ rejected in the configured Torii base URL. Request and polling deadlines cover
 headers, response-body reads/cancellation, and asynchronous status callbacks.
 Requests omit ambient credentials and referrers and reject redirects.
 
-The built-in Connect path keeps session proof keys separate from transaction
-signing keys. With the native account owner, Connect verifies the approval proof and returns its
-`accountId`, 32-byte X25519 `walletPublicKey`, and 64-byte `signature`.
-`walletPublicKey` authenticates the Connect session proof; it is not the
-Ed25519 transaction key. Each approval consumer receives an immutable wrapper
-with detached proof-byte copies, so one consumer cannot rewrite verified state
-seen by another. On this built-in path, `NexusAppClient.awaitApproval()` accepts
-only that exact data-only `Uint8Array` proof shape, projects `accountId` into the
-Nexus approval state, and derives the Ed25519 controller key from the canonical
-I105 account. An injected `connectTransport.awaitApproval` instead returns the
+The built-in Connect path returns the verified `accountId`, typed `networkId`,
+32-byte Ed25519 `signingPublicKey`, 32-byte X25519 `walletPublicKey`, and
+64-byte `signature`. Each consumer receives a frozen approval object with
+detached copies of the proof bytes. `NexusAppClient.awaitApproval()` validates
+the proof fields and checks the network against the session preview. A detached
+session without a preview must supply the expected `networkId` in the client
+configuration. If the approval includes a Torii-inspected
+`nativeIdentity`, the facade verifies its account, network, and Torii URL before
+admitting the account. The X25519 key authenticates the Connect session. The
+canonical I105 account supplies the Ed25519 controller key. An injected `connectTransport.awaitApproval` instead returns the
 custom `{accountId, signingPublicKey?}` approval shape and must not forward the
 browser proof's `walletPublicKey`, `signature`, or a replacement `session`.
 The facade enriches a copy of the exact caller session after binding the

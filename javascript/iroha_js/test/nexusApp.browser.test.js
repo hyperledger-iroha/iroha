@@ -918,11 +918,18 @@ test("browser Nexus aborts an uncooperative Fetch implementation via intrinsics"
   assert.equal(fetches, 1);
 });
 
-test("browser Nexus hard-bounds stalled bodies, cancellation, and callbacks", async () => {
+test("browser Nexus hard-bounds stalled bodies, cancellation, and callbacks", { timeout: 5_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   for (const scenario of ["body", "cancel"]) {
     let stalledOperations = 0;
+    const started = Promise.withResolvers();
+    const stall = () => {
+      stalledOperations += 1;
+      started.resolve();
+      return new Promise(() => {});
+    };
     const client = new NexusAppClient({
-    chainDiscriminant: fixtureChainDiscriminant,
+      chainDiscriminant: fixtureChainDiscriminant,
       toriiBaseUrl: "https://torii.example",
       fetchImpl() {
         if (scenario === "body") {
@@ -935,21 +942,13 @@ test("browser Nexus hard-bounds stalled bodies, cancellation, and callbacks", as
                   : null;
               },
             },
-            arrayBuffer() {
-              stalledOperations += 1;
-              return new Promise(() => {});
-            },
+            arrayBuffer: stall,
           };
         }
         if (scenario === "cancel") {
           return {
             ...mockResponse(404),
-            body: {
-              cancel() {
-                stalledOperations += 1;
-                return new Promise(() => {});
-              },
-            },
+            body: { cancel: stall },
           };
         }
         throw new Error(`unexpected scenario: ${scenario}`);
@@ -959,20 +958,14 @@ test("browser Nexus hard-bounds stalled bodies, cancellation, and callbacks", as
       intervalMs: 0,
       timeoutMs: 5,
     });
-    const outcome = await Promise.race([
-      pending.then(
-        () => ({ resolved: true }),
-        (error) => ({ error }),
-      ),
-      new Promise((resolve) =>
-        setTimeout(() => resolve({ timedOut: true }), 500),
-      ),
-    ]);
-    assert.ok(outcome.error instanceof Error, `${scenario} must reject`);
-    assert.match(
-      outcome.error.message,
-      /state-resolved Applied finality within 5ms/u,
+    const rejected = assert.rejects(
+      pending,
+      (error) =>
+        error instanceof Error && /state-resolved Applied finality within 5ms/u.test(error.message),
     );
+    await started.promise;
+    t.mock.timers.tick(5);
+    await rejected;
     assert.equal(stalledOperations, 1, scenario);
   }
 

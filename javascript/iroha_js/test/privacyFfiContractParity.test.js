@@ -39,19 +39,26 @@ test("JavaScript, Python, and the Rust data model pin one canonical protocol ord
 });
 
 test("native SDK archives expose local compiled profiles without synthesizing readiness", () => {
+  const profiles = source("crates/iroha_core_privacy/src/privacy_profiles.rs");
+  assert.match(profiles, /protocols:\s*PrivacyRuntimeProtocolIdV1::EXACT12_PROTOCOLS\b/u);
+
   for (const path of [
     "crates/connect_norito_bridge/src/lib.rs",
     "crates/iroha_js_host/src/lib.rs",
     "python/iroha_python/iroha_python_rs/src/lib.rs",
   ]) {
     const rust = source(path);
-    const productionRust = rust.split(/\n#\[cfg\(test\)\]\nmod tests\s*\{/u, 1)[0];
-    assert.match(rust, /PrivacyCompiledProfileCatalogV1/);
-    assert.match(rust, /PrivacyProtocolIdV1::ALL/);
-    assert.match(rust, /compiled_privacy_profile_catalog_v1/);
-    assert.match(
-      rust,
-      /validate_local_privacy_compiled_profile_catalog_archive_v1/,
+    // Some hosts define exports after the test module. Its raw fixture strings
+    // also contain unindented braces, so look for a following top-level item.
+    const productionRust = rust.replace(
+      /\n#\[cfg\(test\)\]\nmod tests\s*\{[\s\S]*?\n\}\n(?=\n|#\[|pub |fn |use |include!|\/\/\/|$)/u,
+      "\n",
+    );
+    assert.ok(productionRust.includes("PrivacyCompiledProfileCatalogV1"), path);
+    assert.ok(productionRust.includes("compiled_privacy_profile_catalog_v1()"), path);
+    assert.ok(
+      productionRust.includes("validate_local_privacy_compiled_profile_catalog_archive_v1("),
+      path,
     );
     assert.doesNotMatch(
       productionRust,
