@@ -1096,25 +1096,33 @@ impl SignatureDecodeAttempt {
         let original = self.decoded.as_ref().expect("completed original decode");
         // This rechecks the original address, length, whole-wire hash and pool, without
         // reentering the canonical field walker or issuing new decode counters.
-        let custody = self
+        let original_control = self
             .decoder
-            .proposal_custody(source, original)
+            .retains_signature_custody(source, original)
             .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
         // HC131 mutates only this physical-control obligation. The same source,
         // pool, canonical wire and current authority checks remain mandatory.
-        if (!cfg!(all(test, sumeragi_core_mutation = "HC131")) && !custody.signatures)
+        if (!cfg!(all(test, sumeragi_core_mutation = "HC131")) && !original_control)
             || !original.signatures_admitted_to(budget)
         {
             return Err(payload::PayloadError::SignatureCustodyInvariant(
                 "completed proposal lost its original signature custody".into(),
             ));
         }
-        if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !custody.penalty_actions {
+        let original_actions = self
+            .decoder
+            .retains_npos_penalty_action_custody(source, original)
+            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
+        if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
             return Err(payload::PayloadError::SignatureCustodyInvariant(
                 "completed proposal lost its original penalty-action custody".into(),
             ));
         }
-        if !cfg!(all(test, sumeragi_core_mutation = "HC460")) && !custody.parent_service {
+        let original_parent = self
+            .decoder
+            .retains_parent_service_custody(source, original)
+            .map_err(|error| payload::PayloadError::SignatureCustodyInvariant(error.to_string()))?;
+        if !cfg!(all(test, sumeragi_core_mutation = "HC460")) && !original_parent {
             return Err(payload::PayloadError::SignatureCustodyInvariant(
                 "completed proposal lost its original parent-QC custody".into(),
             ));
@@ -1175,29 +1183,43 @@ impl SignatureDecodeAttempt {
         }
         // Check the same ordinary decoder's source identity without entering the retry
         // path, walking fields again, or replacing the returned graph.
-        let reason = match self.decoder.proposal_custody(source, original) {
-            Err(_) => "returned proposal lost its original decoder source custody",
-            Ok(custody)
-                if !cfg!(all(test, sumeragi_core_mutation = "HC131")) && !custody.signatures =>
+        match self.decoder.retains_signature_custody(source, original) {
+            Ok(original_control)
+                if original_control || cfg!(all(test, sumeragi_core_mutation = "HC131")) =>
             {
-                "returned proposal lost its original decoder source custody"
+                let original_actions = self
+                    .decoder
+                    .retains_npos_penalty_action_custody(source, original);
+                if matches!(original_actions, Ok(true))
+                    || cfg!(all(test, sumeragi_core_mutation = "HC458"))
+                {
+                    let original_parent = self
+                        .decoder
+                        .retains_parent_service_custody(source, original);
+                    if matches!(original_parent, Ok(true))
+                        || cfg!(all(test, sumeragi_core_mutation = "HC460"))
+                    {
+                        Ok(())
+                    } else {
+                        self.returned_refusal = Some(ReturnedDecodedRefusal::SourceMismatch);
+                        Err(PublicationError::RecoveryRequired(
+                            "returned proposal lost its original parent-QC custody".into(),
+                        ))
+                    }
+                } else {
+                    self.returned_refusal = Some(ReturnedDecodedRefusal::SourceMismatch);
+                    Err(PublicationError::RecoveryRequired(
+                        "returned proposal lost its original penalty-action custody".into(),
+                    ))
+                }
             }
-            Ok(custody)
-                if !cfg!(all(test, sumeragi_core_mutation = "HC458"))
-                    && !custody.penalty_actions =>
-            {
-                "returned proposal lost its original penalty-action custody"
+            _ => {
+                self.returned_refusal = Some(ReturnedDecodedRefusal::SourceMismatch);
+                Err(PublicationError::RecoveryRequired(
+                    "returned proposal lost its original decoder source custody".into(),
+                ))
             }
-            Ok(custody)
-                if !cfg!(all(test, sumeragi_core_mutation = "HC460"))
-                    && !custody.parent_service =>
-            {
-                "returned proposal lost its original parent-QC custody"
-            }
-            Ok(_) => return Ok(()),
-        };
-        self.returned_refusal = Some(ReturnedDecodedRefusal::SourceMismatch);
-        Err(PublicationError::RecoveryRequired(reason.into()))
+        }
     }
 }
 

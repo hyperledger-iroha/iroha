@@ -13,24 +13,19 @@ use crypto_bigint::{Limb, Odd, U512};
 use streebog::{Digest, Streebog256, Streebog512};
 use subtle::ConstantTimeEq;
 
-/// Fixed diagnostic data for a rejected borrowed public-key envelope.
+/// Public-key error and the algorithm selected by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeyRejection {
-    /// The algorithm has no GOST parameter identity.
-    Unsupported(Algorithm),
-    /// The exact coordinate pair width does not match its parameter set.
-    Length {
-        /// Canonical diagnostic name from the parameter owner.
-        name: &'static str,
-        /// Exact required pair width.
-        expected: usize,
-        /// Caller-owned slice length.
-        actual: usize,
-    },
-    /// Both coordinates are encoded as zero.
-    AllZero(&'static str),
-    /// A coordinate is noncanonical or fails the existing curve equation.
-    NotOnCurve(&'static str),
+pub(crate) struct KeyRejection {
+    algorithm: Algorithm,
+    reason: KeyRejectionReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRejectionReason {
+    Unsupported,
+    Length { expected: usize, actual: usize },
+    AllZero,
+    NotOnCurve,
 }
 
 impl KeyRejection {
@@ -38,19 +33,20 @@ impl KeyRejection {
     pub(crate) fn into_parse_error(self) -> ParseError {
         // TODO: fund these public diagnostic Strings, including any subsequent
         // Norito Message conversion, before materializing them.
-        ParseError::Invalid(match self {
-            Self::Unsupported(algorithm) => {
+        let algorithm = self.algorithm;
+        ParseError::Invalid(match self.reason {
+            KeyRejectionReason::Unsupported => {
                 format!("algorithm {algorithm:?} is not a supported GOST parameter set")
             }
-            Self::Length {
-                name,
-                expected,
-                actual,
-            } => {
-                format!("public key for {name} must be {expected} bytes, got {actual}")
+            KeyRejectionReason::Length { expected, actual } => format!(
+                "public key for Algorithm::{algorithm:?} must be {expected} bytes, got {actual}"
+            ),
+            KeyRejectionReason::AllZero => {
+                format!("public key for Algorithm::{algorithm:?} must not be all zero")
             }
-            Self::AllZero(name) => format!("public key for {name} must not be all zero"),
-            Self::NotOnCurve(name) => format!("public key is not on the curve for {name}"),
+            KeyRejectionReason::NotOnCurve => {
+                format!("public key is not on the curve for Algorithm::{algorithm:?}")
+            }
         })
     }
 }
@@ -58,38 +54,49 @@ impl KeyRejection {
 fn parse_point<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     payload: &[u8],
-) -> Result<AffinePoint<LIMBS>, KeyRejection> {
+) -> Result<AffinePoint<LIMBS>, KeyRejectionReason> {
     let expected = Uint::<LIMBS>::BYTES * 2;
     if payload.len() != expected {
-        return Err(KeyRejection::Length {
-            name: curve.name,
+        return Err(KeyRejectionReason::Length {
             expected,
             actual: payload.len(),
         });
     }
     if payload.iter().all(|&byte| byte == 0) {
-        return Err(KeyRejection::AllZero(curve.name));
+        return Err(KeyRejectionReason::AllZero);
     }
     let (x_bytes, y_bytes) = payload.split_at(Uint::<LIMBS>::BYTES);
     let x = Uint::<LIMBS>::from_le_slice(x_bytes);
     let y = Uint::<LIMBS>::from_le_slice(y_bytes);
     let modulus = curve.field_params().modulus().as_ref();
     if x >= *modulus || y >= *modulus {
-        return Err(KeyRejection::NotOnCurve(curve.name));
+        return Err(KeyRejectionReason::NotOnCurve);
     }
     let point = AffinePoint {
-        x: FieldElement::from_uint(x, curve.field_params()),
-        y: FieldElement::from_uint(y, curve.field_params()),
+        x: FieldElement::from_canonical(x, curve.field_params()),
+        y: FieldElement::from_canonical(y, curve.field_params()),
     };
-    let lhs = point.y.square();
-    let rhs = point
-        .x
-        .square()
-        .mul(&point.x)
-        .sub(&point.x.triple())
-        .add(&curve.b);
+    let gy = curve.generator_y();
+    let lhs = point.y.sub(&gy).mul(&point.y.add(&gy));
+    let x = &point.x;
+    let one = FieldElement::one(curve.field_params());
+    // x³−3x−(g³−3g), with g in 0..=3. For g=1 or 2 this factors
+    // as a square times a linear term.
+    let rhs = match curve.generator_x() {
+        0 => x.square().sub(&one.triple()).mul(x),
+        1 => x.sub(&one).square().mul(&x.add(&one.double())),
+        2 => x.add(&one).square().mul(&x.sub(&one.double())),
+        _ => x
+            .square()
+            .mul(x)
+            .sub(&x.triple())
+            .sub(&FieldElement::from_canonical(
+                Uint::from_u8(18),
+                curve.field_params(),
+            )),
+    };
     if !bool::from(lhs.ct_eq(&rhs)) {
-        return Err(KeyRejection::NotOnCurve(curve.name));
+        return Err(KeyRejectionReason::NotOnCurve);
     }
     Ok(point)
 }
@@ -98,17 +105,15 @@ pub(in crate::signature::gost) fn validate_public_key(
     algorithm: Algorithm,
     payload: &[u8],
 ) -> Result<(), KeyRejection> {
-    match curve_for_algorithm(algorithm).ok_or(KeyRejection::Unsupported(algorithm))? {
-        CurveSelection::Bits256(curve) => parse_point(curve, payload).map(drop),
-        CurveSelection::Bits512(curve) => parse_point(curve, payload).map(drop),
+    match curve_for_algorithm(algorithm) {
+        Some(CurveSelection::Bits256(curve)) => parse_point(curve, payload).map(drop),
+        Some(CurveSelection::Bits512(curve)) => parse_point(curve, payload).map(drop),
+        None => Err(KeyRejectionReason::Unsupported),
     }
+    .map_err(|reason| KeyRejection { algorithm, reason })
 }
 
-fn reduce_digest<const LIMBS: usize>(
-    curve: &CurveParameters<LIMBS>,
-    digest: &Uint<LIMBS>,
-) -> Uint<LIMBS> {
-    let q = curve.scalar_modulus();
+fn reduce_digest<const LIMBS: usize>(q: &Uint<LIMBS>, digest: &Uint<LIMBS>) -> Uint<LIMBS> {
     // Every admitted order has the top bit set, so the digest is below 2q.
     let reduced = if digest >= q {
         digest.wrapping_sub(q)
@@ -123,10 +128,7 @@ fn reduce_digest<const LIMBS: usize>(
 }
 
 #[inline(never)]
-fn message_scalar<const LIMBS: usize>(
-    curve: &CurveParameters<LIMBS>,
-    message: &[u8],
-) -> Uint<LIMBS> {
+fn message_scalar<const LIMBS: usize>(q: &Uint<LIMBS>, message: &[u8]) -> Uint<LIMBS> {
     // The canonical existing relation reverses the digest before little-endian
     // decoding, which is exactly big-endian decoding of the original digest.
     let digest = if Uint::<LIMBS>::BYTES == 32 {
@@ -134,7 +136,7 @@ fn message_scalar<const LIMBS: usize>(
     } else {
         Uint::from_be_slice(Streebog512::digest(message).as_slice())
     };
-    reduce_digest(curve, &digest)
+    reduce_digest(q, &digest)
 }
 
 // Only verification calls this variable-time multiplication. Its digits depend
@@ -294,14 +296,14 @@ fn matches_signature_x<const LIMBS: usize>(
     }
     let zz = sum.z.square();
     let matches = |x| {
-        let x = FieldElement::from_uint(x, curve.field_params());
+        let x = FieldElement::from_canonical(x, curve.field_params());
         bool::from(sum.x.ct_eq(&x.mul(&zz)))
     };
     if matches(*r) {
         return true;
     }
     // Saturation maps an overflowing lift to MAX, which fails the strict bound.
-    let lifted = r.saturating_add(curve.scalar_modulus());
+    let lifted = r.saturating_add(curve.subgroup_order().as_ref());
     lifted < *p && matches(lifted)
 }
 
@@ -309,7 +311,8 @@ fn matches_signature_x<const LIMBS: usize>(
 // order arithmetic for 256- and 512-bit verification.
 #[inline(never)]
 fn subgroup_product(a: &U512, b: &U512, order: &Odd<U512>) -> U512 {
-    a.mul_mod_vartime(b, order.as_nz_ref())
+    // Reuse the coordinate multiplier for the full-width subgroup product.
+    U512::rem_wide_vartime(super::wide_product_512(a, b), order.as_nz_ref())
 }
 
 #[inline(never)]
@@ -327,14 +330,29 @@ fn verification_scalars<const LIMBS: usize>(
     r: &Uint<LIMBS>,
     s: &Uint<LIMBS>,
 ) -> Result<(Uint<LIMBS>, Uint<LIMBS>), Error> {
-    let e = message_scalar(curve, message).resize();
-    let q = curve.order.resize();
+    let order = curve.subgroup_order();
+    let e = message_scalar(order.as_ref(), message).resize();
+    let q = order.resize();
     let inverse = subgroup_inverse(&e, &q)?;
     let z1 = subgroup_product(&s.resize(), &inverse, &q);
     let z2 = subgroup_product(&q.as_ref().wrapping_sub(&r.resize()), &inverse, &q);
     Ok((z1.resize(), z2.resize()))
 }
 
+// Keep the reconstructed order off the point multiplication stack.
+#[inline(never)]
+fn valid_signature_scalars<const LIMBS: usize>(
+    curve: &CurveParameters<LIMBS>,
+    r: &Uint<LIMBS>,
+    s: &Uint<LIMBS>,
+) -> bool {
+    let order = curve.subgroup_order();
+    let q = order.as_ref();
+    r != &Uint::ZERO && r < q && s != &Uint::ZERO && s < q
+}
+
+// Keep each fixed-width verification frame separate from the algorithm dispatch.
+#[inline(never)]
 fn verify<const LIMBS: usize>(
     curve: &CurveParameters<LIMBS>,
     message: &[u8],
@@ -347,8 +365,7 @@ fn verify<const LIMBS: usize>(
     let (r_bytes, s_bytes) = signature.split_at(Uint::<LIMBS>::BYTES);
     let r = Uint::<LIMBS>::from_le_slice(r_bytes);
     let s = Uint::<LIMBS>::from_le_slice(s_bytes);
-    let q = curve.scalar_modulus();
-    if r == Uint::ZERO || &r >= q || s == Uint::ZERO || &s >= q {
+    if !valid_signature_scalars(curve, &r, &s) {
         return Err(Error::BadSignature);
     }
     let point = parse_point(curve, public).map_err(|_| Error::BadSignature)?;
@@ -369,9 +386,12 @@ pub(in crate::signature::gost) fn verify_bytes(
 ) -> Result<(), Error> {
     match curve_for_algorithm(algorithm).ok_or_else(|| {
         Error::KeyGen(
-            KeyRejection::Unsupported(algorithm)
-                .into_parse_error()
-                .to_string(),
+            KeyRejection {
+                algorithm,
+                reason: KeyRejectionReason::Unsupported,
+            }
+            .into_parse_error()
+            .to_string(),
         )
     })? {
         CurveSelection::Bits256(curve) => verify(curve, message, signature, public),

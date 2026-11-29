@@ -1319,30 +1319,26 @@ rejected in the configured Torii base URL. Request and polling deadlines cover
 headers, response-body reads/cancellation, and asynchronous status callbacks.
 Requests omit ambient credentials and referrers and reject redirects.
 
-The built-in browser Connect session returns a verified approval with five
-required fields and one optional field. `accountId` names the wallet account.
-`networkId` is the SDK's branded `NetworkId`. The three byte fields are the
-32-byte Ed25519 controller `signingPublicKey`, the 32-byte X25519 session
-`walletPublicKey`, and the 64-byte Ed25519 approval `signature`. Each consumer
-receives a frozen wrapper with its own `Uint8Array` copy of each byte field.
-When the session uses Torii's native account inspector, it also returns the
-inspector's opaque `nativeIdentity`.
+The built-in browser Connect session returns a frozen approval with the wallet
+`accountId`, a branded `networkId`, and three proof fields. Each consumer gets
+its own copy of the 32-byte Ed25519 controller `signingPublicKey`, the 32-byte
+X25519 session `walletPublicKey`, and the 64-byte Ed25519 approval `signature`.
+A session using Torii's native account inspector also returns its opaque
+`nativeIdentity`.
 
-On the built-in path, `NexusAppClient.awaitApproval()` checks the exact
-data-only proof fields and binds the network to the session preview or the
-configured network when supplied. If the approval includes `nativeIdentity`,
-the facade verifies it against the approved account, network and configured
-Connect or Torii endpoint. Native account admission checks the approved Ed25519
-signing key against the canonical I105 account for the configured chain
-discriminant. The facade adds this account and signing key to a copy of the
-caller's session.
+`NexusAppClient.awaitApproval()` checks the proof fields and binds the approved
+network to the session preview. For a detached session without a preview, supply
+the expected `networkId` in the client configuration. When `nativeIdentity` is
+present, the facade verifies its account, network, and issuing Torii URL.
+Account admission checks the signing key against the canonical I105 account's
+Ed25519 controller for the configured chain discriminant.
 
-An injected `connectTransport.awaitApproval` returns only the account and
-optional signing key as `{ accountId, signingPublicKey? }`. The caller's
-session owns the transport state and the native account owner checks its
-Ed25519 controller. For
-`finalizeAndSubmit(..., { wait: true, signal })`, an already-aborted signal is
-rejected before finalization, and the signal is checked again after
+An injected `connectTransport.awaitApproval` returns `{ accountId, signingPublicKey? }`.
+The caller owns the session in both paths. The facade adds the approved account
+and signing key to a copy of that session.
+
+With `finalizeAndSubmit(..., { wait: true, signal })`, an already-aborted signal
+is rejected before finalization, and the signal is checked again after
 finalization and capability capture but before Torii submission. Wait-enabled
 injected Torii clients must provide `waitForTransactionStatus`; the facade
 enforces the wait signal and deadline even if that client does not. Retry logic

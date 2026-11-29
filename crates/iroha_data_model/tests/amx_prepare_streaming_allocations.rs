@@ -334,26 +334,28 @@ pub fn measured<T>(operation: impl FnOnce() -> T) -> (T, [usize; 3]) {
 #[test]
 fn exact_layout_denial_keeps_original_reallocation_alive() {
     let layout = Layout::from_size_align(37, 8).unwrap();
+    // Exercise the allocator callbacks directly. The optimizer may elide calls
+    // through the global allocation shims, including an allocation used only for a null check.
     // SAFETY: selected failures return null. Every successful pointer below is freed
     // with its original layout; failed realloc does not relinquish the old pointer.
     let (ordinary, denied) =
-        with_exact_allocation_denial(layout, || unsafe { std::alloc::alloc(layout) });
+        with_exact_allocation_denial(layout, || unsafe { ALLOCATOR.alloc(layout) });
     assert!(denied && ordinary.is_null());
     let (zeroed, denied) =
-        with_exact_allocation_denial(layout, || unsafe { std::alloc::alloc_zeroed(layout) });
+        with_exact_allocation_denial(layout, || unsafe { ALLOCATOR.alloc_zeroed(layout) });
     assert!(denied && zeroed.is_null());
-    let original = unsafe { std::alloc::alloc(layout) };
+    let original = unsafe { ALLOCATOR.alloc(layout) };
     assert!(!original.is_null());
     unsafe { original.write(0xA7) };
     let observation = PhysicalObservation::start();
     let requested = Layout::from_size_align(73, 8).unwrap();
     let (replacement, denied) = with_exact_allocation_denial(requested, || unsafe {
-        std::alloc::realloc(original, layout, requested.size())
+        ALLOCATOR.realloc(original, layout, requested.size())
     });
     assert!(denied && replacement.is_null());
     assert_eq!(unsafe { original.read() }, 0xA7);
     assert_eq!(observation.snapshot().retirements(original as usize), 0);
-    unsafe { std::alloc::dealloc(original, layout) };
+    unsafe { ALLOCATOR.dealloc(original, layout) };
     assert_eq!(observation.snapshot().retirements(original as usize), 1);
 }
 

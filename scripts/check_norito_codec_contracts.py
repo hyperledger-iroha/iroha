@@ -353,6 +353,14 @@ def validate_codegen(sources: dict[str, str]) -> None:
             end = closing_brace(masked, match.end() - 1)
             strict_blocks.append(compact(item.raw_body[match.end():end]))
     require(bool(strict_blocks) and all("norito::json::Error::unknown_field(" in block for block in strict_blocks), "codegen.strict_json_rejection")
+    indexed = operation(sources, JSON_PARSER, "visit_indexed_object_fields")
+    require(
+        any("letdeny_unknown_fields=container_attrs.deny_unknown_fields;" in item.code
+            and ".visit_indexed_object_fields(#names,&[#(#entries),*],#deny_unknown_fields," in item.code
+            for item in json_roots)
+        and "Err(_)ifdeny_unknown_fields=>returnErr(Error::unknown_field(key))" in indexed.code,
+        "codegen.strict_indexed_fields",
+    )
     envelope = operation(sources, JSON_PARSER, "parse_tagged_fields")
     require(
         any(".parse_tagged_fields(#tag_lit,#content_lit,#deny_unknown_fields)?" in item.code for item in json_roots)

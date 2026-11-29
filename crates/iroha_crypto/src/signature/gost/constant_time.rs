@@ -1,14 +1,14 @@
 //! Fixed-width field and point arithmetic for the five admitted GOST parameter sets.
 //!
-//! Coordinate products use RustCrypto’s pseudo-Mersenne reduction on 512-A and
-//! Montgomery arithmetic on the other four curves. Signing adapts its outer
+//! Coordinate products use the sparse field primes on 512-A/B and Montgomery
+//! arithmetic on the 256-bit sets. Signing adapts its outer
 //! integers to this relation; verification uses borrowed bytes and fixed-width
 //! scalars throughout.
 use super::{AffinePoint as OuterAffinePoint, CurveParams as OuterCurveParams};
 use crate::Algorithm;
 use crypto_bigint::{
     Odd, U256, U512, Uint,
-    modular::{ConstMontyForm, ConstMontyParams, FixedMontyForm, FixedMontyParams},
+    modular::{FixedMontyForm, FixedMontyParams},
 };
 use num_bigint::BigUint;
 use std::{ptr, sync::OnceLock};
@@ -18,41 +18,138 @@ use zeroize::Zeroize;
 // For p = 2^512 - c, a product lo + hi * 2^512 reduces to lo + hi * c.
 const PRIME_512_A: U512 = U512::from_be_hex(super::parameters::PARAM_512_A.p);
 const FOLD_512_A: crypto_bigint::Limb = PRIME_512_A.wrapping_neg().as_limbs()[0];
-const _: () = assert!(PRIME_512_A.wrapping_neg().bits_vartime() <= crypto_bigint::Limb::BITS);
+// The final correction (c+1)c fits in one word on both limb widths.
+const _: () = assert!(PRIME_512_A.wrapping_neg().bits_vartime() <= 16);
 
-/// Field additions read the prime directly. Montgomery fields point into the
-/// same parameter block for both multiplication and addition.
+/// Constants for converting and reducing 256-bit Montgomery residues.
+struct Montgomery256 {
+    r2: U256,
+    neg_inv: crypto_bigint::Limb,
+}
+
 struct CoordinateField<const LIMBS: usize> {
-    prime: &'static Odd<Uint<LIMBS>>,
-    montgomery: Option<&'static FixedMontyParams<LIMBS>>,
+    prime: Odd<Uint<LIMBS>>,
+    montgomery: Option<&'static Montgomery256>,
 }
 
 impl<const LIMBS: usize> CoordinateField<LIMBS> {
-    const fn montgomery(params: &'static FixedMontyParams<LIMBS>) -> Self {
-        Self {
-            prime: params.modulus(),
-            montgomery: Some(params),
-        }
+    const fn montgomery_256(&self) -> &Montgomery256 {
+        self.montgomery
+            .expect("256-bit field has Montgomery parameters")
     }
 
-    const fn modulus(&self) -> &'static Odd<Uint<LIMBS>> {
-        self.prime
-    }
-}
-
-crypto_bigint::const_monty_params!(PrimeB512, U512, super::parameters::PARAM_512_B.p);
-
-// Width is checked at dispatch. Both operands already use the selected
-// coordinate field's Montgomery radix, including on 32-bit targets.
-fn mul_montgomery_512_b<const LIMBS: usize>(a: &Uint<LIMBS>, b: &Uint<LIMBS>) -> Uint<LIMBS> {
-    debug_assert_eq!(LIMBS, U512::LIMBS);
-    type Monty = ConstMontyForm<PrimeB512, { U512::LIMBS }>;
-    Monty::from_montgomery(a.resize())
-        .mul(&Monty::from_montgomery(b.resize()))
-        .to_montgomery()
+    #[inline(always)]
+    fn reduce_montgomery(&self, wide: (U256, U256)) -> Uint<LIMBS> {
+        field::reduce_256(
+            wide,
+            &self.prime.as_ref().resize(),
+            self.montgomery_256().neg_inv,
+        )
         .resize()
+    }
+    // Construction checks the entire prime for each admitted 512-bit set.
+    const fn is_512_b(&self) -> bool {
+        LIMBS == U512::LIMBS && self.prime.as_ref().as_words()[0] == OFFSET_512_B
+    }
+
+    const fn modulus(&self) -> &Odd<Uint<LIMBS>> {
+        &self.prime
+    }
 }
 
+const PRIME_512_B: Odd<U512> = Odd::<U512>::from_be_hex(super::parameters::PARAM_512_B.p);
+const OFFSET_512_B: crypto_bigint::Word = PRIME_512_B.as_ref().as_words()[0];
+const _: () = assert!(
+    matches!(
+        PRIME_512_B.as_ref().cmp_vartime(
+            &U512::ONE
+                .shl_vartime(511)
+                .wrapping_add(&U512::from_word(OFFSET_512_B))
+        ),
+        std::cmp::Ordering::Equal
+    ) && OFFSET_512_B < 256
+);
+
+#[inline(never)]
+fn reduce_512_a((mut low, high): (U512, U512)) -> U512 {
+    use crypto_bigint::{Limb, Word};
+    // For R = 2^512 and p = R-c, L + H*R = L + H*c (mod p).
+    // Fold the product to k*R + w with 0 <= k <= c.
+    let c = FOLD_512_A;
+    let mut k = Limb::ZERO;
+    for (word, &hi) in low.as_mut_limbs().iter_mut().zip(high.as_limbs()) {
+        (*word, k) = hi.carrying_mul_add(c, *word, k);
+    }
+    // Now w + k*c < 2p. It reaches p exactly when w + (k+1)c overflows.
+    // The correction fits in one word, so overflow requires every upper
+    // word of w to be MAX and a carry out of its low word.
+    let words = low.as_words();
+    let upper = words[1..].iter().fold(Word::MAX, |all, word| all & word);
+    let (_, carry) = words[0].overflowing_add((k.0 + 1) * c.0);
+    let subtract_p = Word::from((upper == Word::MAX) & carry);
+    low.wrapping_add(&U512::from_word((k.0 + subtract_p) * c.0))
+}
+
+#[inline(never)]
+fn reduce_512_b((mut low, high): (U512, U512)) -> U512 {
+    use crypto_bigint::Limb;
+    // Put S = low + c * (R - 1 - high), where R=2^512 and c=2*offset.
+    // Since R = -c (mod p), low + R*high = S + c*(c+1) (mod p).
+    // A fixed carry chain gives S = k*R + w, with k <= c.
+    let c = 2 * OFFSET_512_B;
+    let mut carry = Limb::ZERO;
+    for (word, &hi) in low.as_mut_limbs().iter_mut().zip(high.as_limbs()) {
+        (*word, carry) = Limb(!hi.0).carrying_mul_add(Limb(c), *word, carry);
+    }
+    let top = &mut low.as_mut_words()[U512::LIMBS - 1];
+    let top_bit = *top >> (Limb::BITS - 1);
+    *top &= crypto_bigint::Word::MAX >> 1;
+    // Fold bit 511 using 2^511 = -offset.  The correction is positive
+    // even at k = c. The corrected value is below 2^511 + c(c+1).
+    let correction = c * (c + 1 - carry.0) - top_bit * OFFSET_512_B;
+    let mut value = low.wrapping_add(&U512::from_word(correction));
+    // Above 2^511, the excess is bounded by c*(c+1), which fits a single
+    // limb. In that range value >= p iff the low word is at least offset.
+    let words = value.as_mut_words();
+    let high_bit = words[U512::LIMBS - 1] >> (Limb::BITS - 1);
+    let reduce = high_bit & crypto_bigint::Word::from(words[0] >= OFFSET_512_B);
+    words[0] = words[0].wrapping_sub(OFFSET_512_B * reduce);
+    words[U512::LIMBS - 1] ^= reduce << (Limb::BITS - 1);
+    value
+}
+
+// Share the dispatch and the widened temporary between multiplication and squaring.
+#[inline(never)]
+fn reduce_512(wide: (U512, U512), is_b: bool) -> U512 {
+    if is_b {
+        reduce_512_b(wide)
+    } else {
+        reduce_512_a(wide)
+    }
+}
+
+#[inline(never)]
+fn wide_product_512(x: &U512, y: &U512) -> (U512, U512) {
+    use crypto_bigint::Limb;
+    if U512::LIMBS != 8 {
+        return x.widening_mul(y);
+    }
+    // Four half-width schoolbook products expose independent work on 64-bit limbs.
+    // In radix 2^256, the cross terms overlap the two central digits.
+    let (x0, x1): (U256, U256) = x.split();
+    let (y0, y1): (U256, U256) = y.split();
+    let (low, mid_low) = x0.widening_mul(&y0);
+    let (mid_high, high) = x1.widening_mul(&y1);
+    let middle = mid_low.concat(&mid_high);
+    let (middle, carry1) = middle.carrying_add(&x0.concatenating_mul(&y1), Limb::ZERO);
+    let (middle, carry2) = middle.carrying_add(&x1.concatenating_mul(&y0), Limb::ZERO);
+    let high = high.wrapping_add(&U256::from_word(carry1.0 + carry2.0));
+    let (mid_low, mid_high): (U256, U256) = middle.split();
+    (low.concat(&mid_low), mid_high.concat(&high))
+}
+
+#[path = "constant_time/field.rs"]
+mod field;
 /// A reduced coordinate and a reference to its curve’s field.
 #[derive(Clone, Copy)]
 struct FieldElement<const LIMBS: usize> {
@@ -68,26 +165,42 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
     }
     fn one(params: &'static CoordinateField<LIMBS>) -> Self {
         Self {
-            residue: match params.montgomery {
-                Some(m) => *m.one(),
-                None => Uint::ONE,
+            residue: if LIMBS == U512::LIMBS {
+                Uint::ONE
+            } else {
+                // The admitted primes exceed R/2, so R mod p = R - p.
+                params.modulus().as_ref().wrapping_neg()
             },
             params,
         }
     }
-    const fn from_uint(value: Uint<LIMBS>, params: &'static CoordinateField<LIMBS>) -> Self {
-        Self {
-            residue: match params.montgomery {
-                Some(m) => FixedMontyForm::new(&value, m).to_montgomery(),
-                None => value.add_mod_special(&Uint::ZERO, FOLD_512_A),
-            },
-            params,
-        }
+    // Callers check the public coordinate bound or supply a canonical curve constant.
+    fn from_canonical(value: Uint<LIMBS>, params: &'static CoordinateField<LIMBS>) -> Self {
+        debug_assert!(matches!(
+            value.cmp_vartime(params.modulus().as_ref()),
+            std::cmp::Ordering::Less
+        ));
+        let residue = if LIMBS == U512::LIMBS {
+            value
+        } else {
+            params.reduce_montgomery(
+                value
+                    .resize::<{ U256::LIMBS }>()
+                    .widening_mul(&params.montgomery_256().r2),
+            )
+        };
+        Self { residue, params }
+    }
+    #[cfg(test)]
+    fn from_uint(value: Uint<LIMBS>, params: &'static CoordinateField<LIMBS>) -> Self {
+        Self::from_canonical(value.rem(params.modulus().as_nz_ref()), params)
     }
     fn as_uint(&self) -> Uint<LIMBS> {
-        match self.params.montgomery {
-            Some(m) => FixedMontyForm::from_montgomery(self.residue, m).retrieve(),
-            None => self.residue,
+        if LIMBS == U512::LIMBS {
+            self.residue
+        } else {
+            self.params
+                .reduce_montgomery((self.residue.resize(), U256::ZERO))
         }
     }
     // Share the limb reductions across point formulas to keep code size bounded.
@@ -95,9 +208,7 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
     fn add(&self, rhs: &Self) -> Self {
         debug_assert!(ptr::eq(self.params, rhs.params));
         Self {
-            residue: self
-                .residue
-                .add_mod(&rhs.residue, self.params.modulus().as_nz_ref()),
+            residue: field::add(&self.residue, &rhs.residue, self.params.modulus().as_ref()),
             ..*self
         }
     }
@@ -105,60 +216,56 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
     fn sub(&self, rhs: &Self) -> Self {
         debug_assert!(ptr::eq(self.params, rhs.params));
         Self {
-            residue: self
-                .residue
-                .sub_mod(&rhs.residue, self.params.modulus().as_nz_ref()),
+            residue: field::sub(&self.residue, &rhs.residue, self.params.modulus().as_ref()),
             ..*self
         }
     }
+    #[inline(never)]
     fn mul(&self, rhs: &Self) -> Self {
         debug_assert!(ptr::eq(self.params, rhs.params));
-        let residue = match self.params.montgomery {
-            None => self.residue.mul_mod_special(&rhs.residue, FOLD_512_A),
-            Some(_) if LIMBS == U512::LIMBS => mul_montgomery_512_b(&self.residue, &rhs.residue),
-            Some(m) => Self::mul_dynamic(&self.residue, &rhs.residue, m),
+        let residue = if LIMBS == U512::LIMBS {
+            let a: U512 = self.residue.resize();
+            let b: U512 = rhs.residue.resize();
+            let wide = wide_product_512(&a, &b);
+            reduce_512(wide, self.params.is_512_b()).resize()
+        } else {
+            let a: U256 = self.residue.resize();
+            self.params
+                .reduce_montgomery(a.widening_mul(&rhs.residue.resize::<{ U256::LIMBS }>()))
         };
         Self { residue, ..*self }
     }
     #[inline(never)]
-    fn mul_dynamic(a: &Uint<LIMBS>, b: &Uint<LIMBS>, m: &FixedMontyParams<LIMBS>) -> Uint<LIMBS> {
-        FixedMontyForm::from_montgomery(*a, m)
-            .mul(&FixedMontyForm::from_montgomery(*b, m))
-            .to_montgomery()
-    }
     fn square(&self) -> Self {
-        if LIMBS != U512::LIMBS
-            && let Some(m) = self.params.montgomery
-        {
-            return Self {
-                residue: FixedMontyForm::from_montgomery(self.residue, m)
-                    .square()
-                    .to_montgomery(),
-                ..*self
-            };
-        }
-        self.mul(self)
+        let residue = if LIMBS == U512::LIMBS {
+            let a: U512 = self.residue.resize();
+            let wide = a.widening_square();
+            reduce_512(wide, self.params.is_512_b()).resize()
+        } else {
+            self.params
+                .reduce_montgomery(self.residue.resize::<{ U256::LIMBS }>().widening_square())
+        };
+        Self { residue, ..*self }
     }
     #[inline(never)]
     fn double(&self) -> Self {
         Self {
-            residue: self.residue.double_mod(self.params.modulus().as_nz_ref()),
+            residue: field::double(&self.residue, self.params.modulus().as_ref()),
             ..*self
         }
     }
     fn half(&self) -> Self {
-        let residue = match self.params.montgomery {
-            Some(m) => FixedMontyForm::from_montgomery(self.residue, m)
-                .div_by_2()
-                .to_montgomery(),
-            None => {
-                // For odd x, x/2 in the field is floor(x/2) + (p+1)/2.
-                let half_up = PRIME_512_A.shr_vartime(1).wrapping_add(&U512::ONE).resize();
-                let add =
-                    Uint::conditional_select(&Uint::ZERO, &half_up, self.residue.is_odd().into());
-                self.residue.shr_vartime(1).wrapping_add(&add)
-            }
-        };
+        let shifted = self.residue.shr_vartime(1);
+        let correction = self
+            .params
+            .modulus()
+            .as_ref()
+            .shr_vartime(1)
+            .wrapping_add(&Uint::ONE);
+        // For odd residues, add (p + 1)/2 after the shift.
+        let adjustment =
+            Uint::conditional_select(&Uint::ZERO, &correction, self.residue.is_odd().into());
+        let residue = shifted.wrapping_add(&adjustment);
         Self { residue, ..*self }
     }
     fn triple(&self) -> Self {
@@ -174,14 +281,11 @@ impl<const LIMBS: usize> FieldElement<LIMBS> {
         self.residue.ct_eq(&Uint::ZERO)
     }
     fn invert(&self) -> Option<Self> {
-        let residue = match self.params.montgomery {
-            None => self.residue.invert_odd_mod(self.params.prime).into_option(),
-            Some(m) => FixedMontyForm::from_montgomery(self.residue, m)
-                .invert()
-                .into_option()
-                .map(|inv| inv.to_montgomery()),
-        }?;
-        Some(Self { residue, ..*self })
+        let inverse = self
+            .as_uint()
+            .invert_odd_mod(self.params.modulus())
+            .into_option()?;
+        Some(Self::from_canonical(inverse, self.params))
     }
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
         debug_assert!(ptr::eq(a.params, b.params));
@@ -299,16 +403,33 @@ impl<const LIMBS: usize> JacobianPoint<LIMBS> {
     }
 }
 struct CurveParameters<const LIMBS: usize> {
-    b: FieldElement<LIMBS>,
+    field: &'static CoordinateField<LIMBS>,
     generator_y: Uint<LIMBS>,
-    generator_x: u8,
-    order: Odd<Uint<LIMBS>>,
-    name: &'static str,
+    // The low half of q in little-endian order, with its known odd bit
+    // repurposed for the low bit of the generator abscissa.
+    order_and_generator: [[u8; crypto_bigint::Limb::BYTES / 2]; LIMBS],
 }
 impl<const LIMBS: usize> CurveParameters<LIMBS> {
+    // b = gy² - gx(gx² - 3). Each admitted generator has gx in 0..=3,
+    // so the signed correction has magnitude at most 18.
+    #[cfg(test)]
+    fn coefficient_b(&self) -> FieldElement<LIMBS> {
+        let gx = i32::from(self.generator_x());
+        let delta = gx * (gx * gx - 3);
+        let correction =
+            FieldElement::from_canonical(Uint::from_u32(delta.unsigned_abs()), self.field);
+        let y_squared = self.generator_y().square();
+        if delta < 0 {
+            y_squared.add(&correction)
+        } else {
+            y_squared.sub(&correction)
+        }
+    }
+
+    #[inline(never)]
     fn mul_generator_x(&self, value: &FieldElement<LIMBS>) -> FieldElement<LIMBS> {
         // curve_from_constants checks the complete generator abscissa fits two bits.
-        match self.generator_x {
+        match self.generator_x() {
             0 => FieldElement::zero(self.field_params()),
             1 => *value,
             2 => value.double(),
@@ -327,21 +448,38 @@ impl<const LIMBS: usize> CurveParameters<LIMBS> {
             y: self.generator_y(),
         }
     }
+    // Keep construction temporaries out of the joint multiplication stack frame.
+    #[inline(never)]
     fn generator(&self) -> JacobianPoint<LIMBS> {
         JacobianPoint::from_affine(&self.affine_generator(), self.field_params())
     }
-    fn scalar_modulus(&self) -> &Uint<LIMBS> {
-        self.order.as_ref()
+    // The 256-bit generators have x in {0,1}, the 512-bit ones in {2,3}.
+    const fn generator_x(&self) -> u8 {
+        let low_bit = self.order_and_generator[0][0] & 1;
+        if LIMBS == U512::LIMBS {
+            2 + low_bit
+        } else {
+            low_bit
+        }
+    }
+    // Share the reconstruction across scalar range checks and arithmetic.
+    #[inline(never)]
+    const fn subgroup_order(&self) -> Odd<Uint<LIMBS>> {
+        // Only the B sets need bit zero of the prime's upper half raised.
+        // In 256-A/B the generator bit is one; in 256-C it is zero.
+        // In 512-A that bit is already one. Construction checks the full order.
+        let mut bytes = self.field.modulus().as_ref().to_le_bytes();
+        let (low, high) = bytes.as_mut_slice().split_at_mut(Uint::<LIMBS>::BYTES / 2);
+        low.copy_from_slice(self.order_and_generator.as_flattened());
+        high[0] |= if LIMBS == U512::LIMBS { 1 } else { low[0] & 1 };
+        low[0] |= 1;
+        Uint::from_le_slice(bytes.as_slice())
+            .to_odd()
+            .expect_copied("the low bit is set")
     }
     fn field_params(&self) -> &'static CoordinateField<LIMBS> {
-        self.b.params
+        self.field
     }
-}
-const fn fe_from_hex<const LIMBS: usize>(
-    hex: &str,
-    params: &'static CoordinateField<LIMBS>,
-) -> FieldElement<LIMBS> {
-    FieldElement::from_uint(Uint::<LIMBS>::from_be_hex(hex), params)
 }
 const fn curve_from_constants<const LIMBS: usize>(
     constants: &super::parameters::CurveConstants,
@@ -349,9 +487,12 @@ const fn curve_from_constants<const LIMBS: usize>(
 ) -> CurveParameters<LIMBS> {
     let order = Odd::<Uint<LIMBS>>::from_be_hex(constants.q);
     assert!(constants.scalar_len == Uint::<LIMBS>::BYTES);
-    // The doubling and projective verification formulas require a=-3 and p<2q.
     let p = field_params.modulus().as_ref();
     match field_params.montgomery {
+        None if field_params.is_512_b() => assert!(matches!(
+            p.cmp_vartime(&PRIME_512_B.as_ref().resize()),
+            std::cmp::Ordering::Equal
+        )),
         None => assert!(
             LIMBS == U512::LIMBS
                 && matches!(
@@ -359,12 +500,9 @@ const fn curve_from_constants<const LIMBS: usize>(
                     std::cmp::Ordering::Equal
                 )
         ),
-        Some(_) if LIMBS == U512::LIMBS => assert!(matches!(
-            p.cmp_vartime(&PrimeB512::PARAMS.modulus().as_ref().resize()),
-            std::cmp::Ordering::Equal
-        )),
-        Some(_) => {}
+        Some(_) => assert!(LIMBS == U256::LIMBS && p.bits_vartime() == U256::BITS),
     }
+    // Doubling and projective verification require a=-3 and p<2q.
     let a = Uint::from_be_hex(constants.a);
     assert!(matches!(
         a.cmp_vartime(&p.wrapping_sub(&Uint::from_u64(3))),
@@ -378,35 +516,79 @@ const fn curve_from_constants<const LIMBS: usize>(
     assert!(order.as_ref().bits_vartime() == Uint::<LIMBS>::BITS);
     let gx = Uint::<LIMBS>::from_be_hex(constants.gx);
     assert!(gx.bits_vartime() <= 2);
-    CurveParameters {
-        b: fe_from_hex(constants.b, field_params),
-        generator_x: gx.as_words()[0] as u8,
-        generator_y: fe_from_hex(constants.gy, field_params).residue,
-        order,
-        name: constants.name,
-    }
+    // Check the generator equation against the literal b before omitting b
+    // from the runtime curve. Both small operands are at most 27.
+    let gx_word = gx.as_words()[0];
+    let modulus = field_params.modulus();
+    let gy = Uint::from_be_hex(constants.gy);
+    assert!(matches!(gy.cmp_vartime(p), std::cmp::Ordering::Less));
+    let montgomery = FixedMontyParams::new_vartime(*modulus);
+    let gy_squared = FixedMontyForm::new(&gy, &montgomery).square().retrieve();
+    let b = gy_squared
+        .add_mod(&Uint::from_word(3 * gx_word), modulus.as_nz_ref())
+        .sub_mod(
+            &Uint::from_word(gx_word * gx_word * gx_word),
+            modulus.as_nz_ref(),
+        );
+    assert!(matches!(
+        b.cmp_vartime(&Uint::from_be_hex(constants.b)),
+        std::cmp::Ordering::Equal
+    ));
+    let mut order_and_generator = [[0u8; crypto_bigint::Limb::BYTES / 2]; LIMBS];
+    let order_bytes = order.as_ref().to_le_bytes();
+    order_and_generator
+        .as_flattened_mut()
+        .copy_from_slice(order_bytes.as_slice().split_at(Uint::<LIMBS>::BYTES / 2).0);
+    order_and_generator[0][0] = (order_and_generator[0][0] & !1) | (gx_word as u8 & 1);
+    let curve = CurveParameters {
+        field: field_params,
+        generator_y: if LIMBS == U256::LIMBS {
+            FixedMontyForm::new(&gy, &montgomery).to_montgomery()
+        } else {
+            gy
+        },
+        order_and_generator,
+    };
+    assert!(curve.generator_x() as crypto_bigint::Word == gx_word);
+    assert!(matches!(
+        curve.subgroup_order().as_ref().cmp_vartime(order.as_ref()),
+        std::cmp::Ordering::Equal
+    ));
+    curve
 }
 macro_rules! montgomery_curve {
-    ($name:ident, $uint:ty, $constants:path) => {
-        static $name: CurveParameters<{ <$uint>::LIMBS }> = {
-            static FIELD: CoordinateField<{ <$uint>::LIMBS }> = CoordinateField::montgomery(
-                &FixedMontyParams::new_vartime(Odd::<$uint>::from_be_hex($constants.p)),
-            );
+    ($name:ident, $constants:path) => {
+        static $name: CurveParameters<{ U256::LIMBS }> = {
+            const PRIME: Odd<U256> = Odd::<U256>::from_be_hex($constants.p);
+            const PARAMS: FixedMontyParams<{ U256::LIMBS }> = FixedMontyParams::new_vartime(PRIME);
+            static FIELD: CoordinateField<{ U256::LIMBS }> = CoordinateField {
+                prime: PRIME,
+                montgomery: Some(&Montgomery256 {
+                    r2: *PARAMS.r2(),
+                    neg_inv: PARAMS.mod_neg_inv(),
+                }),
+            };
             curve_from_constants(&$constants, &FIELD)
         };
     };
 }
-montgomery_curve!(CURVE_256_A, U256, super::parameters::PARAM_256_A);
-montgomery_curve!(CURVE_256_B, U256, super::parameters::PARAM_256_B);
-montgomery_curve!(CURVE_256_C, U256, super::parameters::PARAM_256_C);
+montgomery_curve!(CURVE_256_A, super::parameters::PARAM_256_A);
+montgomery_curve!(CURVE_256_B, super::parameters::PARAM_256_B);
+montgomery_curve!(CURVE_256_C, super::parameters::PARAM_256_C);
 static CURVE_512_A: CurveParameters<{ U512::LIMBS }> = {
     static FIELD: CoordinateField<{ U512::LIMBS }> = CoordinateField {
-        prime: &Odd::<U512>::from_be_hex(super::parameters::PARAM_512_A.p),
+        prime: Odd::<U512>::from_be_hex(super::parameters::PARAM_512_A.p),
         montgomery: None,
     };
     curve_from_constants(&super::parameters::PARAM_512_A, &FIELD)
 };
-montgomery_curve!(CURVE_512_B, U512, super::parameters::PARAM_512_B);
+static CURVE_512_B: CurveParameters<{ U512::LIMBS }> = {
+    static FIELD: CoordinateField<{ U512::LIMBS }> = CoordinateField {
+        prime: PRIME_512_B,
+        montgomery: None,
+    };
+    curve_from_constants(&super::parameters::PARAM_512_B, &FIELD)
+};
 enum CurveSelection {
     Bits256(&'static CurveParameters<{ U256::LIMBS }>),
     Bits512(&'static CurveParameters<{ U512::LIMBS }>),
@@ -709,7 +891,7 @@ mod tests {
             params.name
         );
         assert_eq!(
-            uint_to_biguint(curve.scalar_modulus()),
+            uint_to_biguint(curve.subgroup_order().as_ref()),
             params.q,
             "{} q",
             params.name
@@ -721,7 +903,7 @@ mod tests {
             params.name
         );
         assert_eq!(
-            uint_to_biguint(&curve.b.as_uint()),
+            uint_to_biguint(&curve.coefficient_b().as_uint()),
             params.b,
             "{} b",
             params.name
@@ -744,7 +926,7 @@ mod tests {
         curve: &CurveParameters<LIMBS>,
         params: &OuterCurveParams,
     ) {
-        let order = uint_to_biguint(curve.scalar_modulus());
+        let order = uint_to_biguint(curve.subgroup_order().as_ref());
         let generator = params.generator();
         assert!(super::super::is_on_curve(params, &generator));
         assert!(
@@ -784,15 +966,9 @@ mod tests {
             assert_eq!(size_of::<AffinePoint<LIMBS>>(), 2 * field_size);
             assert_eq!(size_of::<JacobianPoint<LIMBS>>(), 3 * field_size);
             assert!(field_size < size_of::<FixedMontyForm<LIMBS>>());
-            let modulus_bytes = match curve.field_params().montgomery {
-                Some(m) => {
-                    assert!(ptr::eq(m.modulus(), curve.field_params().prime));
-                    size_of_val(m)
-                }
-                None => size_of_val(curve.field_params().prime),
-            };
-            let curve_bytes =
-                size_of_val(curve) + size_of_val(curve.field_params()) + modulus_bytes;
+            let curve_bytes = size_of_val(curve)
+                + size_of_val(curve.field_params())
+                + curve.field_params().montgomery.map_or(0, size_of_val);
             assert!(
                 curve_bytes <= max_verify_bytes,
                 "{curve_bytes} bytes per curve"
@@ -802,10 +978,111 @@ mod tests {
             );
         }
         for curve in [&CURVE_256_A, &CURVE_256_B, &CURVE_256_C] {
-            check(curve, 256, 504);
+            check(curve, 136, 384);
         }
-        check(&CURVE_512_A, 304, 744);
-        check(&CURVE_512_B, 448, 888);
+        check(&CURVE_512_A, 176, 616);
+        check(&CURVE_512_B, 176, 616);
+    }
+
+    #[test]
+    fn wide_product_512_preserves_carries_between_halves() {
+        let half = U256::MAX.resize::<{ U512::LIMBS }>();
+        let upper = half.shl_vartime(U256::BITS);
+        let operands = [
+            U512::ZERO,
+            U512::ONE,
+            half,
+            upper,
+            half.wrapping_add(&U512::ONE),
+            upper.bitor(&U512::ONE),
+            // This pair produces a carry on both cross-term additions.
+            U512::MAX.wrapping_sub(&U512::ONE.shl_vartime(U256::BITS)),
+            U512::MAX.wrapping_sub(&U512::from_u8(2).shl_vartime(U256::BITS)),
+            U512::MAX.wrapping_sub(&U512::ONE),
+            U512::MAX,
+        ];
+        for x in operands {
+            for y in operands {
+                let (lo, hi) = wide_product_512(&x, &y);
+                assert_eq!(
+                    (uint_to_biguint(&hi) << U512::BITS) + uint_to_biguint(&lo),
+                    uint_to_biguint(&x) * uint_to_biguint(&y),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reduction_512_a_matches_big_integers_across_fold_carries() {
+        let radix = BigUint::one() << U512::BITS;
+        let p = uint_to_biguint(&PRIME_512_A);
+        let c = FOLD_512_A.0;
+        for carry in [0, 1, c / 2, c - 1, c] {
+            // Select w on both sides of w+(carry+1)c = R, including a
+            // low-word carry that stops short of the most significant word.
+            let threshold = &radix - BigUint::from((carry + 1) * c);
+            for w in [
+                BigUint::zero(),
+                &threshold - 1u8,
+                threshold.clone(),
+                &threshold + 1u8,
+                &threshold - (BigUint::one() << crypto_bigint::Limb::BITS),
+                &radix - 1u8,
+            ] {
+                let folded = &radix * carry + w;
+                let high = (&folded / c).min(&radix - 1u8);
+                let low = folded - &high * c;
+                if low < radix {
+                    let reduced = reduce_512_a((
+                        biguint_to_uint(&low).unwrap(),
+                        biguint_to_uint(&high).unwrap(),
+                    ));
+                    assert_eq!(uint_to_biguint(&reduced), ((high << U512::BITS) + low) % &p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduction_512_b_matches_big_integers_at_canonical_boundaries() {
+        let p = uint_to_biguint(PRIME_512_B.as_ref());
+        let radix = BigUint::one() << U512::BITS;
+        let middle = &radix >> 1usize;
+        for high in [
+            U512::ZERO,
+            U512::ONE,
+            PRIME_512_B.as_ref().wrapping_sub(&U512::ONE),
+            *PRIME_512_B.as_ref(),
+            U512::MAX,
+        ] {
+            let upper = uint_to_biguint(&high) << U512::BITS;
+            let upper_mod = &upper % &p;
+            for expected in [
+                BigUint::zero(),
+                BigUint::one(),
+                BigUint::from(OFFSET_512_B),
+                &middle - 1u8,
+                middle.clone(),
+                &middle + 1u8,
+                &p - 2u8,
+                &p - 1u8,
+            ] {
+                // Both low halves map to the requested residue when they fit.
+                let low = (&p + &expected - &upper_mod) % &p;
+                for low in [low.clone(), low + &p] {
+                    if low < radix {
+                        let reduced = reduce_512_b((biguint_to_uint(&low).unwrap(), high));
+                        assert_eq!(uint_to_biguint(&reduced), expected);
+                    }
+                }
+            }
+            for low in [U512::ZERO, U512::MAX] {
+                assert_eq!(
+                    uint_to_biguint(&reduce_512_b((low, high))),
+                    (&upper + uint_to_biguint(&low)) % &p
+                );
+            }
+        }
     }
 
     #[test]
@@ -813,7 +1090,7 @@ mod tests {
         let mut rng = rng_from_seed(b"gost-512-products".to_vec());
         for curve in [&CURVE_512_A, &CURVE_512_B] {
             let params = curve.field_params();
-            let q = uint_to_biguint(curve.scalar_modulus());
+            let q = uint_to_biguint(curve.subgroup_order().as_ref());
             let p = uint_to_biguint(params.modulus().as_ref());
             for _ in 0..64 {
                 let mut lhs = [0_u8; U512::BYTES];
@@ -828,7 +1105,8 @@ mod tests {
                 let rhs = BigUint::from_bytes_le(&rhs);
                 assert_eq!(uint_to_biguint(&a.mul(&b).as_uint()), (&lhs * &rhs) % &p);
                 assert_eq!(uint_to_biguint(&a.square().as_uint()), (&lhs * &lhs) % &p);
-                let modulus = curve.order.as_nz_ref();
+                let order = curve.subgroup_order();
+                let modulus = order.as_nz_ref();
                 assert_eq!(
                     uint_to_biguint(&x.mul_mod_vartime(&y, modulus)),
                     (&lhs * &rhs) % &q

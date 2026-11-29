@@ -24,9 +24,7 @@ impl Kura {
             .checked_sub(1)
             .ok_or(Error::CanonicalBlockWireMismatch { height })?;
         let count = store.read_exact_durable_index_count()?;
-        if height > count
-            || Self::read_durable_hash_at_height(&mut store, height)? != Some(canonical_hash)
-        {
+        if height > count || store.read_block_hash(position)? != canonical_hash {
             return Err(Error::CanonicalBlockWireMismatch { height });
         }
         let slot = store.read_block_index(position)?;
@@ -48,7 +46,7 @@ impl Kura {
             || confirmed.start != slot.start
             || confirmed.length != slot.length
             || store.read_exact_durable_index_count()? != count
-            || Self::read_durable_hash_at_height(&mut store, height)? != Some(canonical_hash)
+            || store.read_block_hash(position)? != canonical_hash
         {
             return Err(Error::CanonicalBlockWireMismatch { height });
         }

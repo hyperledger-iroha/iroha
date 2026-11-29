@@ -32,6 +32,8 @@ const SUFFIX: &str = ".pending-finality";
 
 /// One separately bounded native frame, plus its finite binding/signature envelope.
 pub(super) const MAX_PENDING_RECORD_BYTES: usize = MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024;
+// Norito's CPU storage encoder uses zstd level 6, whose largest preset window is 2 MiB.
+const MAX_ENVELOPE_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 /// Hard admission ceiling; configured admission may be smaller.
 pub(super) const MAX_PENDING_RECORDS: usize =
     iroha_config::parameters::defaults::amx_relay::MAX_PENDING_FINALITY_WALKS;
@@ -193,6 +195,62 @@ struct Body {
 struct Envelope {
     body: Vec<u8>,
     signature: Signature,
+}
+
+impl Envelope {
+    // The storage decoder charges the expanded payload and the two owned byte fields.
+    // Keep headroom for alignment copies within Norito's existing input-derived budget.
+    fn fits_storage_decode(stored: usize, expanded: usize) -> bool {
+        expanded.saturating_mul(4)
+            <= norito::canonical_decode_limits(stored).max_total_allocated_bytes()
+    }
+
+    fn storage_bytes(&self) -> Result<Vec<u8>> {
+        let canonical_len = norito::canonical_frame_len(self)?;
+        if canonical_len > MAX_PENDING_RECORD_BYTES {
+            return Err(CustodyError::Capacity);
+        }
+        // Small reservation/identity records need no compression work. Large checkpoints
+        // embed canonical certificates whose repeated fields can share a zstd dictionary.
+        if canonical_len >= 4096 {
+            let stored = norito::to_storage_bytes(self)?;
+            if stored.len() < canonical_len
+                && Self::fits_storage_decode(stored.len(), canonical_len)
+            {
+                return Ok(stored);
+            }
+        }
+        Ok(norito::encode_canonical(self)?)
+    }
+
+    fn read_storage(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PENDING_RECORD_BYTES {
+            return Err(CustodyError::Capacity);
+        }
+        let header = norito::core::Header::read(bytes)?;
+        if header.layout() != norito::core::WireLayout::Dense {
+            return Ok(norito::decode_canonical(bytes)?);
+        }
+        let expanded = usize::try_from(header.length)
+            .ok()
+            .and_then(|len| len.checked_add(norito::core::Header::SIZE))
+            .ok_or(CustodyError::Capacity)?;
+        if expanded > MAX_PENDING_RECORD_BYTES || !Self::fits_storage_decode(bytes.len(), expanded)
+        {
+            return Err(CustodyError::Capacity);
+        }
+        let envelope: Self = norito::decode_storage_bytes_bounded(
+            bytes,
+            MAX_PENDING_RECORD_BYTES,
+            MAX_ENVELOPE_WINDOW_BYTES,
+        )?;
+        // Dense field prefixes may be shorter. Preserve the original custody limit on the
+        // canonical envelope, even for a locally rewritten, correctly signed graph.
+        if norito::canonical_frame_len(&envelope)? > MAX_PENDING_RECORD_BYTES {
+            return Err(CustodyError::Capacity);
+        }
+        Ok(envelope)
+    }
 }
 
 pub(super) struct LoadedProgress {
@@ -483,10 +541,7 @@ impl PendingCustody {
         else {
             return Ok(None);
         };
-        let envelope: Envelope = norito::decode_canonical_with_limits(
-            &bytes,
-            norito::canonical_decode_limits(bytes.len()),
-        )?;
+        let envelope = Envelope::read_storage(&bytes)?;
         let signed = domain_digest(SIGN_DOMAIN, &[&envelope.body]);
         envelope
             .signature
@@ -899,10 +954,7 @@ impl PendingCustody {
         )
         .map_err(CustodyError::Signing)?;
         let envelope = Envelope { body, signature };
-        if norito::canonical_frame_len(&envelope)? > MAX_PENDING_RECORD_BYTES {
-            return Err(CustodyError::Capacity);
-        }
-        let bytes = norito::encode_canonical(&envelope)?;
+        let bytes = envelope.storage_bytes()?;
         let lock = self.acquire()?;
         let mut inventory = self.inventory()?;
         let current = self.recorded(slot)?;

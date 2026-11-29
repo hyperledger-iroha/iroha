@@ -1857,6 +1857,24 @@ including `transparent` and `untagged`, are rejected rather than ignored.
 Tuple newtypes therefore keep the ordinary tuple layout; changing that layout
 requires a deliberately specified and tested wire-format change.
 
+For named structs without flattened fields, `JsonDeserialize` checks the
+object's resource limits before visiting its keys in input order. With at least
+eight decoded fields, the derive stores distinct names in declaration order in
+one UTF-8 string. Each table entry holds a 16-bit end offset and a 16-bit index
+into declaration order for lexical lookup. The reader first compares the decoded
+key to the next declared name, then uses binary search on a miss. This accepts
+arbitrary input order, including escaped names. Smaller records and records
+exceeding 65,535 fields or total name bytes use direct string comparisons.
+Indexed records use one bit per distinct wire name to reject a second
+occurrence before reading its value.
+
+Lexical preflight and unescaped key reads scan ordinary string content eight
+bytes at a time. Preflight limits each scan to the first byte that could exceed
+the decoded string budget, preserving the exact refusal offset and byte count.
+Integer writers share a decimal formatter that emits two digits per division
+by 100. Checked writers send a leading minus sign separately, write zero as
+a single character, and send each nonzero magnitude as a single string.
+
 Named enum fields honor `#[norito(json = "module")]` and
 `#[norito(with = "module")]` in both `JsonDeserialize` and explicit `FastJson`
 derives, matching their serializers. A helper-owned field does not require its
@@ -1898,8 +1916,11 @@ level 6 on payloads of at least 32 bytes and keeps the smaller representation,
 with plain bytes winning ties. Inputs through 128 KiB use a known-size
 compressor. Larger inputs stream. Each record carries its own complete Norito
 header and can be decoded with `norito::decode_from_bytes` from that record's
-bytes alone. The normal schema, checksum and decode limits apply. Trusted
-high-expansion records can use `decode_from_bytes_with_limits` with a
+bytes alone. The normal schema, checksum and decode limits apply.
+`decode_storage_bytes_bounded` reads one dense storage record with an explicit
+ceiling on the stored and expanded frame sizes and a separate zstd window
+ceiling. The stored size still bounds the cumulative allocation allowance.
+Trusted high-expansion records can use `decode_from_bytes_with_limits` with a
 finite budget supplied by their owner. To reproduce
 the signed wire, encode the restored value with its canonical model encoder.
 Kura uses the canonical `SignedBlockWire` for block persistence and distribution.

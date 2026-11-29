@@ -232,6 +232,22 @@ impl RnsPoly {
         Ok(())
     }
 
+    /// Add the product of two evaluation-form polynomials directly to this accumulator.
+    pub(super) fn add_evaluation_product<'plan>(
+        &mut self,
+        lhs: &Self,
+        rhs: &Self,
+        plan_of: impl Fn(usize) -> &'plan NegacyclicPlan,
+    ) -> Result<(), BgvError> {
+        self.check_same_shape(lhs)?;
+        self.check_same_shape(rhs)?;
+        for index in 0..self.limbs() {
+            let plan: &NegacyclicPlan = plan_of(index);
+            plan.pointwise_mul_add_assign(self.limb_mut(index), lhs.limb(index), rhs.limb(index))?;
+        }
+        Ok(())
+    }
+
     /// The image under `X -> X^power` in coefficient form; `power` is already validated.
     pub(super) fn automorphism<'plan>(
         &self,
@@ -356,6 +372,11 @@ pub(super) mod tests {
         let mut rhs_eval = rhs.clone();
         product.forward(plan_of).expect("forward");
         rhs_eval.forward(plan_of).expect("forward");
+        let mut accumulated = product.clone();
+        accumulated
+            .add_evaluation_product(&product, &rhs_eval, plan_of)
+            .expect("accumulate");
+        accumulated.inverse(plan_of).expect("inverse");
         product
             .pointwise_mul_assign(&rhs_eval, plan_of)
             .expect("product");
@@ -377,6 +398,10 @@ pub(super) mod tests {
             assert_eq!(
                 product.limb(limb),
                 polynomial::negacyclic_mul_mod_schoolbook(lhs.limb(limb), rhs.limb(limb), 8, prime)
+            );
+            assert_eq!(
+                accumulated.limb(limb),
+                polynomial::add_mod(lhs.limb(limb), product.limb(limb), prime)
             );
             let mut expected = vec![0_u64; 8];
             automorphism::apply_into(lhs.limb(limb), 5, prime, &mut expected).expect("reference");
@@ -411,6 +436,14 @@ pub(super) mod tests {
         assert_eq!(poly.add_assign(&short, plan_of), mismatch);
         assert_eq!(poly.sub_assign(&short, plan_of), mismatch);
         assert_eq!(poly.pointwise_mul_assign(&short, plan_of), mismatch);
+        assert_eq!(
+            poly.add_evaluation_product(&short, &sample(2), plan_of),
+            mismatch
+        );
+        assert_eq!(
+            poly.add_evaluation_product(&sample(2), &short, plan_of),
+            mismatch
+        );
         assert_eq!(poly, sample(1));
         // A degree that differs from the plan is a kernel error.
         let mut wrong = RnsPoly::zero(2, 4);

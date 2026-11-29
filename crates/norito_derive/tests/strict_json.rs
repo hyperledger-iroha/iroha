@@ -215,17 +215,25 @@ fn object_fields_keep_borrowed_and_escaped_keys_at_the_enclosing_cursor() {
     let input = r#"[{"plain":{"v\u0061lue":7},"e\u0073caped":{}},false]"#;
     let mut parser = json::Parser::new(input);
     parser.expect(b'[').unwrap();
-    assert!(matches!(
-        parser.next_object_field(true).unwrap(),
-        Some(json::KeyRef::Borrowed("plain"))
-    ));
-    assert_eq!(StrictInner::json_deserialize(&mut parser).unwrap().value, 7);
-    assert!(matches!(
-        parser.next_object_field(false).unwrap(),
-        Some(json::KeyRef::Owned(key)) if key == "escaped"
-    ));
-    StrictEmpty::json_deserialize(&mut parser).unwrap();
-    assert!(parser.next_object_field(false).unwrap().is_none());
+    let mut count = 0;
+    parser
+        .visit_object_fields(&mut |parser, key| {
+            match key {
+                json::KeyRef::Borrowed("plain") => {
+                    assert_eq!(count, 0);
+                    assert_eq!(StrictInner::json_deserialize(parser)?.value, 7);
+                }
+                json::KeyRef::Owned(key) if key == "escaped" => {
+                    assert_eq!(count, 1);
+                    StrictEmpty::json_deserialize(parser)?;
+                }
+                key => panic!("unexpected key {}", key.as_str()),
+            }
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 2);
     assert_eq!(parser.input_from_pos(), ",false]");
 
     let input = r#"{"child":{"value":1,"v\u0061lue":false},"children":[]}"#;
@@ -247,6 +255,214 @@ fn named_decode_allows_a_const_parameter_named_like_the_first_field_flag() {
 
     let record = json::from_json::<Record<true>>(r#"{"value":7}"#).unwrap();
     assert_eq!(record.value, 7);
+}
+
+#[test]
+fn wide_objects_dispatch_exact_names_before_decoding_the_value() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[norito(deny_unknown_fields)]
+    struct Wide {
+        z: u8,
+        ab: u8,
+        #[norito(rename = "π")]
+        pi: u8,
+        #[norito(rename = "")]
+        empty: u8,
+        abc: u8,
+        a: u8,
+        b: u8,
+        aa: u8,
+    }
+
+    let input = r#"{"\u03c0":3,"":4,"aa":8,"ab":2,"a":6,"abc":5,"z":1,"b":7}"#;
+    assert_eq!(
+        json::from_json::<Wide>(input).unwrap(),
+        Wide {
+            z: 1,
+            ab: 2,
+            pi: 3,
+            empty: 4,
+            abc: 5,
+            a: 6,
+            b: 7,
+            aa: 8
+        }
+    );
+    for unknown in ["aaa", "abcd", "zz"] {
+        let input = format!(r#"{{"{unknown}":false}}"#);
+        assert_unknown_field(json::from_json::<Wide>(&input).unwrap_err(), unknown);
+    }
+    let mut parser = json::Parser::new(r#"{"ab":1,"a\u0062":false}"#);
+    assert_duplicate_field(Wide::json_deserialize(&mut parser).unwrap_err(), "ab");
+    assert_eq!(parser.input_from_pos(), "false}");
+}
+
+#[test]
+fn indexed_duplicate_checks_span_words_and_precede_custom_decoding() {
+    mod counted {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use norito::json::{Error, JsonDeserialize, Parser};
+
+        pub(super) static CALLS: AtomicUsize = AtomicUsize::new(0);
+        pub(super) fn deserialize(parser: &mut Parser<'_>) -> Result<u8, Error> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            u8::json_deserialize(parser)
+        }
+    }
+
+    macro_rules! record {
+        ($($name:ident),+) => {
+            #[derive(Debug, JsonDeserialize)]
+            struct Record {
+                $(#[norito(default)] $name: u8,)+
+                #[norito(default, with = "counted")] last: u8,
+            }
+            impl Record {
+                fn total(&self) -> u8 { self.last $(+ self.$name)+ }
+            }
+        };
+    }
+    record!(
+        a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15, a16, a17,
+        a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35,
+        a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53,
+        a54, a55, a56, a57, a58, a59, a60, a61, a62, a63
+    );
+    let value = json::from_json::<Record>(r#"{"a63":1,"last":2,"a00":3}"#).unwrap();
+    assert_eq!(value.total(), 6);
+    for key in ["a00", "a63", "last"] {
+        let input = format!(r#"{{"last":1,"a00":2,"unknown":[],"a63":3,"{key}":false}}"#);
+        let mut parser = json::Parser::new(&input);
+        assert_duplicate_field(Record::json_deserialize(&mut parser).unwrap_err(), key);
+        assert_eq!(parser.input_from_pos(), "false}");
+    }
+    assert_eq!(
+        counted::CALLS.load(core::sync::atomic::Ordering::Relaxed),
+        4
+    );
+}
+
+#[test]
+fn indexed_fields_resume_after_unknown_missing_and_out_of_order_names() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    struct Wide {
+        #[norito(rename = "π")]
+        first: u8,
+        #[norito(rename = "π", default)]
+        shadowed: u8,
+        b: u8,
+        c: u8,
+        #[norito(default)]
+        d: u8,
+        e: u8,
+        f: u8,
+        g: u8,
+    }
+    let expected = Wide {
+        first: 1,
+        shadowed: 0,
+        b: 2,
+        c: 3,
+        d: 0,
+        e: 5,
+        f: 6,
+        g: 7,
+    };
+    for input in [
+        r#"{"π":1,"future":{"π":99},"b":2,"c":3,"e":5,"f":6,"g":7}"#,
+        r#"{"g":7,"e":5,"f":6,"future":[],"\u03c0":1,"b":2,"c":3}"#,
+    ] {
+        assert_eq!(json::from_json::<Wide>(input).unwrap(), expected);
+    }
+    let mut parser = json::Parser::new(r#"{"π":1,"future":[],"\u03c0":false}"#);
+    assert_duplicate_field(Wide::json_deserialize(&mut parser).unwrap_err(), "π");
+    assert_eq!(parser.input_from_pos(), "false}");
+}
+
+#[test]
+fn unit_enum_validates_payload_after_resolving_the_tag() {
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        Alpha,
+        #[norito(rename = "β")]
+        Beta,
+    }
+    assert_eq!(
+        json::from_json::<Unit>(r#"{"kind":"Alpha","payload":null}"#).unwrap(),
+        Unit::Alpha
+    );
+    assert_eq!(
+        json::from_json::<Unit>(r#"{"payload": null ,"kind":"\u03b2"}"#).unwrap(),
+        Unit::Beta
+    );
+    assert!(matches!(
+        json::from_json::<Unit>(r#"{"kind":"β","payload":true}"#),
+        Err(Error::ExpectedNull { .. })
+    ));
+    assert!(
+        matches!(json::from_json::<Unit>(r#"{"kind":"other","payload":true}"#),
+        Err(Error::Message(text)) if text == "unknown JSON enum variant")
+    );
+}
+
+#[test]
+fn unit_variant_constructor_allows_a_caller_named_str() {
+    use std::ffi::CStr as str;
+    #[derive(Debug, PartialEq, JsonDeserialize)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        Alpha,
+    }
+    let input: &str = c"{\"kind\":\"Alpha\",\"payload\":null}";
+    assert_eq!(
+        json::from_json::<Unit>(input.to_str().unwrap()).unwrap(),
+        Unit::Alpha
+    );
+}
+
+#[test]
+fn malformed_unit_payload_does_not_drop_an_unaccepted_enum() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(JsonDeserialize)]
+    #[norito(tag = "kind", content = "payload")]
+    enum Unit {
+        Alpha,
+        Beta,
+    }
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for kind in ["Alpha", "Beta", "Unknown"] {
+        let input = format!(r#"{{"kind":"{kind}","payload":false}}"#);
+        assert!(json::from_json::<Unit>(&input).is_err());
+        assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+    }
+    let value = json::from_json::<Unit>(r#"{"kind":"Beta","payload":null}"#).unwrap();
+    assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+    drop(value);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn plain_unicode_key_borrows_the_original_utf8_after_a_nonzero_start() {
+    let text = r#"π"long field λ name" : 0"#;
+    let (key, suffix) = {
+        let mut parser = json::Parser::new_at(text, "π".len());
+        let key = parser.parse_key().unwrap();
+        (key, parser.input_from_pos())
+    };
+    let json::KeyRef::Borrowed(key) = key else {
+        panic!("unescaped key should be borrowed");
+    };
+    assert_eq!(key, "long field λ name");
+    assert_eq!(key.as_ptr(), text["π\"".len()..].as_ptr());
+    assert_eq!(suffix, " 0");
 }
 
 #[test]

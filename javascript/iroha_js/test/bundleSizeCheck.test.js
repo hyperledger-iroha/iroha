@@ -568,7 +568,11 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
     [],
   );
   const inputs = Object.keys(result.metafile.inputs);
-  for (const owner of ["dist/anonymousBallot.js", "dist/sccpRead.js", "dist/toriiErrorEnvelope.js"]) {
+  for (const owner of [
+    "dist/anonymousBallot.js",
+    "dist/sccpRead.js",
+    "dist/toriiErrorEnvelope.js",
+  ]) {
     assert.ok(inputs.includes(owner), owner);
   }
   assert.equal(inputs.length, 130);
@@ -664,7 +668,11 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       );
     }
     if (target.label === "toriiClient.js") {
-      for (const owner of ["src/kagemushaWalletRead.js", "src/sccpRead.js", "src/toriiErrorEnvelope.js"]) {
+      for (const owner of [
+        "src/kagemushaWalletRead.js",
+        "src/sccpRead.js",
+        "src/toriiErrorEnvelope.js",
+      ]) {
         assert.ok(Object.hasOwn(result.metafile.inputs, owner), owner);
       }
       const replicationInput = Object.keys(result.metafile.inputs).filter((input) =>
@@ -693,6 +701,14 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       assert.deepEqual(
         splitMetrics.lazyChunks.map(({ specifier }) => specifier),
         ["./toriiOptional.js", "./sumeragiTyped.js"],
+      );
+    }
+    if (target.label === "nexusApp.js (browser)") {
+      assert.ok(
+        result.metafile.inputs["dist/connect.browser.js"]?.imports.some(
+          ({ path }) => path === "dist/nativeAccountInspection.js",
+        ),
+        "browser Connect must use the shared native account identity validator",
       );
     }
     assert.deepEqual(actual, expected.get(target.label), target.label);

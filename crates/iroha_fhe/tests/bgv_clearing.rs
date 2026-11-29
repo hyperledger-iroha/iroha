@@ -42,6 +42,7 @@ use iroha_fhe::bgv::{
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    hint::black_box,
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -255,7 +256,8 @@ fn the_probe_sees_cleared_and_uncleared_blocks() {
         coin_blocks: 0,
         coin_uncleared: 0,
     };
-    let plain = vec![7_u64; DEGREE / 2];
+    // The plain controls must materialize their contents even in optimized builds.
+    let plain = black_box(vec![7_u64; DEGREE / 2]);
     let ((), observation) = observe(POLYNOMIAL_BYTES, move || drop(plain));
     assert_eq!(
         observation,
@@ -270,7 +272,7 @@ fn the_probe_sees_cleared_and_uncleared_blocks() {
     let ((), observation) = observe(POLYNOMIAL_BYTES, move || drop(clearing));
     assert_eq!(observation, Observation { freed: 1, ..none });
     // Blocks below the minimum are not counted.
-    let small = vec![7_u64; DEGREE / 2 - 1];
+    let small = black_box(vec![7_u64; DEGREE / 2 - 1]);
     let ((), observation) = observe(POLYNOMIAL_BYTES, move || drop(small));
     assert_eq!(observation, none);
     // A block of the coin-state size is counted on its own, cleared or not. No polynomial
@@ -279,7 +281,7 @@ fn the_probe_sees_cleared_and_uncleared_blocks() {
         assert!(COIN_STATE_BYTES > POLYNOMIAL_BYTES);
         assert!(!COIN_STATE_BYTES.is_multiple_of(POLYNOMIAL_BYTES));
     }
-    let stale = vec![0x5A_u8; COIN_STATE_BYTES];
+    let stale = black_box(vec![0x5A_u8; COIN_STATE_BYTES]);
     let ((), observation) = observe(POLYNOMIAL_BYTES, move || drop(stale));
     assert_eq!(
         observation,
@@ -301,6 +303,41 @@ fn the_probe_sees_cleared_and_uncleared_blocks() {
             ..none
         }
     );
+}
+
+#[test]
+fn slot_encoding_setup_is_allocation_free_and_each_mask_clears_one_degree_sized_block() {
+    let profile = profile();
+    let (encoding, allocations) =
+        count_allocations(|| SlotEncoding::new(&profile, profile.master_plaintext()).unwrap());
+    assert_eq!(allocations, 0);
+
+    let bytes = profile.degree() * size_of::<u64>();
+    for slot in [0, encoding.slots() - 1] {
+        // Adjacent minimum sizes distinguish an exact N-word allocation from
+        // a larger allocation holding only N initialized words.
+        for (minimum, freed) in [(bytes, 1), (bytes + 1, 0)] {
+            let ((words, allocations), observation) = observe(minimum, || {
+                let (mask, allocations) = count_allocations(|| {
+                    black_box(encoding.slot_mask(&profile, black_box(slot)).unwrap())
+                });
+                let words = mask.coefficients().len();
+                drop(mask);
+                (words, allocations)
+            });
+            assert_eq!(words, profile.degree());
+            assert_eq!(allocations, 1);
+            assert_eq!(
+                observation,
+                Observation {
+                    freed,
+                    uncleared: 0,
+                    coin_blocks: 0,
+                    coin_uncleared: 0
+                }
+            );
+        }
+    }
 }
 
 #[test]

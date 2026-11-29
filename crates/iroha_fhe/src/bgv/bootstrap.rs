@@ -729,7 +729,7 @@ impl BootstrapPlan {
         let outer_shapes = mul(7, shape_value_bound(profile)?)?;
         let trace = add(
             super::metadata::transfer_scratch(profile)?,
-            super::metadata::encoding_scratch(slots)?,
+            size_of::<SlotEncoding>(),
         )?;
         let program_scratch = add(
             program.geometry().preparation_scratch_bytes,

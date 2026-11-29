@@ -179,7 +179,7 @@ pub fn execute_record(
         return Err(refuse("the revision's supply cap would be exceeded"));
     }
     // Step 7: leaf capacity.
-    if leaves::leaf_count_at(world, height) >= leaves::MAX_LEAVES_PER_BLOCK as usize {
+    if leaves::block_at_capacity(world, height) {
         return Err(refuse(
             "the block already holds the maximum number of leaves",
         ));

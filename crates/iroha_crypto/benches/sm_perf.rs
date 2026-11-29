@@ -6,8 +6,8 @@ use chacha20poly1305::{
 };
 use criterion::{BenchmarkId, Criterion, Throughput};
 use iroha_crypto::{
-    Algorithm, KeyPair, PrivateKey, Signature,
-    sm::{Sm2PrivateKey, Sm3Digest, Sm4Key, SmIntrinsicPolicy},
+    Algorithm, KeyPair, PrivateKey, PublicKey, Signature,
+    sm::{Sm2PrivateKey, Sm2PublicKey, Sm3Digest, Sm4Key, SmIntrinsicPolicy},
 };
 use sha2::{Digest, Sha256};
 use std::{hint::black_box, time::Duration};
@@ -40,6 +40,16 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
         });
     });
     sign_group.finish();
+    let mut keygen = c.benchmark_group("sm2_key_derivation");
+    let seed = b"iroha-sm2-bench-seed";
+    let pair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Sm2).unwrap();
+    keygen.bench_function("seeded_pair", |b| {
+        b.iter(|| KeyPair::try_from_seed(black_box(seed).to_vec(), Algorithm::Sm2).unwrap())
+    });
+    keygen.bench_function("compact_public", |b| {
+        b.iter(|| PublicKey::from_private_key(black_box(pair.private_key())).unwrap())
+    });
+    keygen.finish();
     let mut verify_group = c.benchmark_group("sm2_vs_ed25519_verify");
     verify_group.sample_size(60);
     verify_group.measurement_time(Duration::from_secs(6));
@@ -65,6 +75,85 @@ fn bench_sm2_vs_ed25519(c: &mut Criterion) {
     c.bench_function("sm2_signature_der", |b| {
         b.iter(|| black_box(&sm2_signature).try_as_der().unwrap());
     });
+
+    let mut export = c.benchmark_group("sm2_key_export");
+    export.bench_function("prefixed_text", |b| {
+        b.iter(|| black_box(&sm2_public).try_to_prefixed_string().unwrap())
+    });
+    let long_id_key =
+        Sm2PublicKey::from_sec1_bytes("z".repeat(8191), &sm2_public.to_sec1_bytes(false)).unwrap();
+    export.bench_function("prefixed_text_max_id", |b| {
+        b.iter(|| black_box(&long_id_key).try_to_prefixed_string().unwrap())
+    });
+    export.bench_function("public_der", |b| {
+        b.iter(|| black_box(&sm2_public).to_public_key_der().unwrap())
+    });
+    export.bench_function("public_pem", |b| {
+        b.iter(|| black_box(&sm2_public).to_public_key_pem().unwrap())
+    });
+    for (label, key) in [("default_id", &sm2_public), ("max_id", &long_id_key)] {
+        let raw = iroha_crypto::sm::encode_sm2_private_key_payload(
+            key.distid(),
+            &sm2_private.secret_bytes(),
+        )
+        .unwrap();
+        let exposed =
+            iroha_crypto::ExposedPrivateKey(PrivateKey::from_bytes(Algorithm::Sm2, &raw).unwrap());
+        export.bench_function(BenchmarkId::new("private_bare", label), |b| {
+            b.iter(|| black_box(&exposed).try_to_multihash_string().unwrap())
+        });
+        export.bench_function(BenchmarkId::new("private_prefixed", label), |b| {
+            b.iter(|| black_box(&exposed).try_to_prefixed_string().unwrap())
+        });
+    }
+    export.finish();
+
+    let literal = hex::encode(sm2_signature.as_bytes());
+    c.bench_function("sm2_signature_from_hex", |b| {
+        b.iter(|| iroha_crypto::Sm2Signature::from_hex(black_box(&literal)).unwrap())
+    });
+
+    let mut import = c.benchmark_group("sm2_key_import");
+    for (label, key) in [("default_id", &sm2_public), ("max_id", &long_id_key)] {
+        for (form, compressed) in [("sec1_hex", false), ("sec1_hex_compressed", true)] {
+            let text = hex::encode(key.to_sec1_bytes(compressed));
+            import.bench_function(BenchmarkId::new(form, label), |b| {
+                b.iter(|| Sm2PublicKey::from_hex(key.distid(), black_box(&text)).unwrap())
+            });
+        }
+        let encoded = key.try_to_prefixed_string().unwrap();
+        import.bench_function(BenchmarkId::new("public", label), |b| {
+            b.iter(|| black_box(encoded.as_str()).parse::<PublicKey>().unwrap())
+        });
+        let payload = iroha_crypto::sm::encode_sm2_private_key_payload(
+            key.distid(),
+            &sm2_private.secret_bytes(),
+        )
+        .unwrap();
+        let private = PrivateKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
+        let encoded = iroha_crypto::ExposedPrivateKey(private)
+            .try_to_prefixed_string()
+            .unwrap();
+        import.bench_function(BenchmarkId::new("private", label), |b| {
+            b.iter(|| black_box(encoded.as_str()).parse::<PrivateKey>().unwrap())
+        });
+    }
+    import.finish();
+
+    let malformed = iroha_crypto::Sm2Signature {
+        r: [0; 32],
+        s: [0; 32],
+    };
+    let mut reject = c.benchmark_group("sm2_reject_zero_scalar");
+    for (label, key) in [("default_id", &sm2_public), ("max_id", &long_id_key)] {
+        reject.bench_function(label, |b| {
+            b.iter(|| {
+                key.verify(black_box(message), black_box(&malformed))
+                    .unwrap_err()
+            })
+        });
+    }
+    reject.finish();
 
     let mut identity_group = c.benchmark_group("sm2_identity");
     let sec1 = sm2_public.to_sec1_bytes(false);
@@ -190,7 +279,7 @@ fn bench_sm4_gcm_sizes(c: &mut Criterion) {
     let key = Sm4Key::new([0x11; 16]);
     let nonce = [0x22; 12];
     let aad = [0x33; 16];
-    for len in [63, 64, 128, 1024, 4097, 65536] {
+    for len in [1, 16, 31, 32, 33, 63, 64, 128, 1024, 4097, 65536] {
         let message = vec![0x44; len];
         let (ciphertext, tag) = key.encrypt_gcm(&nonce, &aad, &message).unwrap();
         group.throughput(Throughput::Bytes(len as u64));
@@ -229,26 +318,28 @@ fn bench_sm4_ccm(c: &mut Criterion) {
     let key = Sm4Key::new([0x11; 16]);
     let nonce: &[u8] = &[0x22; 12];
     let aad = [0x33; 16];
-    let plaintext = [0x44; 1024];
-    group.throughput(Throughput::Bytes(plaintext.len() as u64));
-    let (ciphertext, tag) = key.encrypt_ccm(nonce, &aad, &plaintext, 16).unwrap();
-    group.bench_function("encrypt", |b| {
-        b.iter(|| {
-            key.encrypt_ccm(black_box(nonce), &aad, black_box(&plaintext), black_box(16))
+    for len in [1, 16, 17, 32, 33, 63, 64, 128, 1024, 65536] {
+        let plaintext = vec![0x44; len];
+        group.throughput(Throughput::Bytes(len as u64));
+        let (ciphertext, tag) = key.encrypt_ccm(nonce, &aad, &plaintext, 16).unwrap();
+        group.bench_function(BenchmarkId::new("encrypt", len), |b| {
+            b.iter(|| {
+                key.encrypt_ccm(black_box(nonce), &aad, black_box(&plaintext), black_box(16))
+                    .unwrap()
+            });
+        });
+        group.bench_function(BenchmarkId::new("decrypt", len), |b| {
+            b.iter(|| {
+                key.decrypt_ccm(
+                    black_box(nonce),
+                    &aad,
+                    black_box(&ciphertext),
+                    black_box(&tag),
+                )
                 .unwrap()
+            });
         });
-    });
-    group.bench_function("decrypt", |b| {
-        b.iter(|| {
-            key.decrypt_ccm(
-                black_box(nonce),
-                &aad,
-                black_box(&ciphertext),
-                black_box(&tag),
-            )
-            .unwrap()
-        });
-    });
+    }
     group.finish();
 }
 

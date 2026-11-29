@@ -186,7 +186,7 @@ fn scalar(
 #[test]
 fn fixed_refresh_geometry_support_and_all_public_stage_indices() {
     assert_eq!(SHAPE.class(), RamLfeClassV1::Refresh);
-    assert_eq!(SHAPE.private_payload_bytes(), 850_110);
+    assert_eq!(SHAPE.private_payload_bytes(), 543_870);
     assert_eq!(SHAPE.maximum_layer_payload_bytes(), 5_232);
     assert_eq!(SHAPE.projection_payload_bytes(), 106_496);
     assert_eq!(SHAPE.preparation_scratch_bytes(), 2_052);
@@ -285,13 +285,12 @@ fn mixed_refreshes_preserve_copied_lanes_aliases_early_outputs_and_dead_gates() 
     );
     for gate in 0..normal.gate_count() {
         for operand in 0..3 {
+            let row = compiler.operand(gate, operand);
+            assert_eq!(row.len(), RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate);
             if let Some(form) = normal.gate_operand(gate, operand) {
-                assert_eq!(&compiler.operand(gate, operand)[..form.len()], form);
-                assert!(
-                    compiler.operand(gate, operand)[form.len()..]
-                        .iter()
-                        .all(|&x| x == 0)
-                );
+                assert_eq!(row, form);
+            } else {
+                assert!(row.iter().all(|&x| x == 0));
             }
         }
     }
@@ -619,14 +618,20 @@ fn exact_stage_support_and_class_preflight_precede_private_rows() {
     let (_, empty) = compile(&tape([Op::Output(0)]));
     empty.prepare_layer(stage(0, MODES[0]), &initial).unwrap();
     assert_eq!(tests::WRITES.with(Cell::get), private_trace);
-    let mut corrupted = RamLfeBgvNonlinearCompilerV1::from_normal_form(&normal, bytes).unwrap();
-    corrupted.private[97] = 1; // Future/current target is outside initial operand support.
-    assert!(matches!(
-        corrupted.prepare_layer(stage(0, MODES[0]), &initial),
-        Err(RamLfeBgvNonlinearCompileErrorV1::Routing(
-            SlotLinearError::OutsideSupport { .. }
-        ))
-    ));
+    // The compact operand excludes its own target. The public support check
+    // independently refuses an emitted Initial row that sets that target.
+    assert_eq!(compiler.operand(0, 0).len(), RAM_LFE_V1_NORMAL_BASE_COLUMNS);
+    let bad = SlotLinearMap::prepare_rows(&initial, |row, values| {
+        compiler.fill_refresh_row(0, MODES[0], row, values);
+        if row == 0 {
+            values[0] = 1;
+        }
+        Ok(())
+    });
+    assert_eq!(
+        bad.unwrap_err(),
+        SlotLinearError::OutsideSupport { row: 0, column: 0 }
+    );
     let last = plan(stage(318, MODES[2]));
     compiler.prepare_layer(stage(318, MODES[2]), &last).unwrap();
     let profile =

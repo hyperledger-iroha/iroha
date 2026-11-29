@@ -67,6 +67,36 @@ mod block_hash_ranges {
     }
 
     #[test]
+    fn point_hash_matches_the_range_from_any_cursor_and_rejects_corruption() {
+        let (directory, mut store, expected) = fixture(3);
+        for (position, hash) in expected.iter().enumerate() {
+            set_hash_cursor(&mut store, 7);
+            assert_eq!(store.read_block_hash(position as u64).unwrap(), *hash);
+            #[cfg(unix)]
+            assert_eq!(hash_cursor(&mut store), 7);
+            assert_eq!(
+                store.read_block_hashes(position as u64, 1).unwrap(),
+                [*hash]
+            );
+        }
+        for position in [3, u64::MAX] {
+            assert_range_error(&store.read_block_hash(position).unwrap_err(), position, 1);
+        }
+
+        let mut bytes = std::fs::read(directory.path().join(HASHES_FILE_NAME)).unwrap();
+        bytes[Hash::LENGTH * 2 - 1] &= !1;
+        std::fs::write(directory.path().join(HASHES_FILE_NAME), bytes).unwrap();
+        for error in [
+            store.read_block_hash(1).unwrap_err(),
+            store.read_block_hashes(1, 1).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Error::IO(ref source, _) if source.kind() == ErrorKind::InvalidData)
+            );
+        }
+    }
+
+    #[test]
     fn checked_range_preserves_empty_and_exact_end_semantics() {
         assert_eq!(checked_block_hash_read_range(0, 0, 0).unwrap(), (0, 0));
         assert_eq!(checked_block_hash_read_range(2, 0, 64).unwrap(), (64, 0));

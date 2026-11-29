@@ -118,6 +118,132 @@ allocations totaling 264 bytes. For two full-width integers needing no sign
 padding, the 70-byte result went from 68 to 33 ns and from three allocations
 to one. The public Criterion case is `sm2_signature_der`.
 
+### SM2 key generation and signing on Apple M3 Max
+
+The baseline is `ec2a8a5048`. The two macOS arm64 release binaries used rustc
+1.99.1, 16 codegen units, LTO off, and `iroha_crypto` with features `sm,rand`
+and defaults disabled. Each of 25 pairs ran the binaries in alternating order.
+The first row times the first seeded key pair in each fresh process. Warm
+rows time 48 calls per sample. Times are separate thread CPU medians and
+speedups are medians of the paired ratios. The same synthetic seeds and
+messages produced identical public-key and deterministic signature bytes.
+
+| Public API operation | Before | After | Paired speedup | Heap allocations per call, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| First seeded pair | 401 µs | 307 µs | 1.30× | 15 → 5 |
+| Warm seeded pair | 400 µs | 79.7 µs | 4.69× | 14 → 4 |
+| Derive compact public key | 185 µs | 77.4 µs | 2.38× | 4 → 1 |
+| Derive owned verifying key | 184 µs | 78.2 µs | 2.35× | 2 → 1 |
+| Deterministic sign, 48 bytes | 372 µs | 180 µs | 2.16× | 1 → 1 |
+
+For the standard 16-byte identifier, warm seeded generation requested 364
+heap bytes per call, down from 942. Compact derivation requested only the
+84 bytes retained by the public key, down from 199. The typed private key
+shrank from 56 to 48 inline bytes and shares the standard identifier. A
+custom identifier retains its exact UTF-8 bytes in an owned slice.
+
+The constant-time fixed-generator table adds 25,352 bytes of writable static
+data to the measured arm64 executable. The first fixed-base operation
+initializes it, accounting for the difference between the cold and warm
+operations. Iroha's verification-only path continues to use its public
+two-scalar multiplication. The Criterion group `sm2_key_derivation` covers
+seeded generation and compact derivation, and `sm2_vs_ed25519_sign/sm2_sign`
+covers signing.
+
+Fixed-base precomputation also appears in Huang, Zhong and Xiao's 2026
+SM2 hardware study. The software figures above measure RustCrypto's
+signed radix-16 table on this host.
+[Hardware study](https://doi.org/10.3390/electronics15173866),
+[RustCrypto SM2 feature](https://docs.rs/crate/sm2/0.14.0/features#precomputed-tables).
+
+### SM4-CCM counter groups on Apple M3 Max
+
+On AArch64 the SM4-CCM counter phase uses the four-lane NEON kernel shared
+with GCM. Each block keeps CCM's A1 origin and nonce bits, including the
+nonce bytes in the low word for 12- and 13-byte nonces. CBC-MAC consumes
+the original plaintext in order. The per-message header shrank from 48 to
+16 bytes on this target by retaining only B0, which also encodes the tag
+width and all information needed to derive A0.
+[NIST SP 800-38C](https://csrc.nist.gov/pubs/sp/800/38/c/upd1/final)
+
+Against `ec2a8a5048`, the median paired speedups for 1 KiB with a 12-byte
+nonce were 1.60× for both seal and open. At 64 KiB with an 8-byte nonce,
+both operations were 1.65× faster. The 32-byte case with a 13-byte nonce
+stayed within 1% of parity. The harness used 31 alternating thread-CPU-time
+pairs with rustc 1.99.1 at `opt-level=3`, a 16-byte tag and 16 bytes of AAD.
+The public Criterion group `sm4_ccm` covers 63 bytes through 64 KiB.
+
+### SM2 parsing and key export on Apple M3 Max
+
+The baseline is `bbd87a35f3`. Two arm64 release binaries used rustc 1.99.1,
+16 codegen units, LTO off, and the `sm,rand` features with defaults disabled.
+Each of 25 samples ran the binaries in alternating order. Times are median
+thread CPU time per call and speedups are median paired ratios. The allocator
+counted calls on each public API. The prefixed text and PEM outputs matched
+byte for byte. The `sm2_key_export` Criterion group exercises both identifier
+lengths and public DER and PEM export.
+
+| Operation | Before | After | Paired speedup | Heap allocations per call |
+| --- | ---: | ---: | ---: | ---: |
+| Parse compact key, 16-byte ID | 446 ns | 356 ns | 1.25× | 1 → 1 |
+| Parse compact key, 8,191-byte ID | 805 ns | 687 ns | 1.16× | 1 → 1 |
+| Format prefixed text, 16-byte ID | 414 ns | 209 ns | 2.01× | 3 → 1 |
+| Format prefixed text, 8,191-byte ID | 23.54 µs | 4.44 µs | 5.53× | 3 → 1 |
+| Export public DER | 466 ns | 266 ns | 1.74× | 2 → 1 |
+| Export public PEM | 777 ns | 475 ns | 1.65× | 8 → 2 |
+| Import public PEM | 2.65 µs | 2.19 µs | 1.21× | 2 → 2 |
+| Export private PEM | 71.16 µs | 77.52 µs | 0.95× | 10 → 3 |
+
+Compact parsing stores one borrow of the validated envelope. The parsed
+key occupies 88 bytes on this target, down from 104. SEC1 decoding checks
+the field bounds and curve equation. The fixed tag identifies the original
+canonical coordinates for hashing. Prefixed export reads the ID and point
+directly into the final string. With the standard ID the allocator requested
+176 bytes, down from 324. With the maximum ID it requested 16,528 bytes,
+down from 24,851. Public DER reuses its encoded buffer. PEM export uses
+the PKCS#8/SPKI encoder with LF line endings and 64-character Base64 lines.
+Private PEM export requested 488 bytes, down from 1,290. Its paired speed
+ratio had an interquartile range of 0.86–1.02, spanning parity.
+
+A separate trial shared the eight odd generator multiples in a 776-byte
+slot. The paired interquartile ranges for full signature verification
+included parity on both owned and compact keys. Production retains the
+existing interleaved multiplication.
+
+### SM4 NEON S-box and short counter groups on Apple M3 Max
+
+The baseline is `bbd87a35f3`. These are thread CPU times for the SM4 NEON
+helper, built with rustc 1.99.1 at `opt-level=3` on macOS arm64. Times are
+independent medians and speedups are medians of 31 alternating paired samples.
+Each counter call includes the key schedule and in-place XOR.
+
+| Operation | Before | After | Paired speedup |
+| --- | ---: | ---: | ---: |
+| Single-block encrypt | 252.5 ns | 238.8 ns | 1.06× |
+| Single-block decrypt | 440.9 ns | 417.0 ns | 1.06× |
+| Four counters, 64 bytes | 394.9 ns | 236.0 ns | 1.64× |
+| Eight counters, 128 bytes | 448.7 ns | 436.9 ns | 1.04× |
+| 1 KiB of counters | 2.53 µs | 2.40 µs | 1.06× |
+| 64 KiB of counters | 151 µs | 142 µs | 1.06× |
+
+The four table lookups can execute independently because their 64-byte
+domains are disjoint. A single four-counter group streams the keys through
+its round loop and needs no materialized 128-byte schedule. The key schedule
+computes each CK word with four parallel byte additions as specified in
+[the SM4 key schedule](https://datatracker.ietf.org/doc/html/draft-ribose-cfrg-sm4-10#section-7.3.2).
+
+A separate comparison of the complete Rust GCM operations used 15 alternating
+pairs, 16-byte AAD and a 16-byte tag. At 64 bytes, seal and open were 1.12× and
+1.19× faster. At 64 KiB, both were 1.054× faster. The 128- and 192-byte seals
+were 1.4% and 1.2% slower. CCM seal gained 1.07× at 64 bytes and was within
+1% of parity at 64 KiB.
+
+The standalone arm64 Mach-O helper object shrank from 4,272 to 3,776 section
+bytes including alignment, with embedded LLVM bitcode disabled. A stripped
+executable that calls all three operations had 384 fewer bytes in
+`__TEXT,__const` and 192 more in `__TEXT,__text`. Segment alignment kept its
+file length at 342,224 bytes in both builds.
+
 ### SM Performance Snapshot (Apple Silicon)
 
 Benchmarks compare scalar, runtime auto-detection, and forced NEON runs (medians, µs).

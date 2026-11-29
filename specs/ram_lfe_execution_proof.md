@@ -824,7 +824,7 @@ bound to force reuse. A class-specific physical-call ceiling bounds the number
 of descriptors. Split typed metadata and supplied retained preparation payload
 are charged once per actual shared allocation. The bounded witness has 21 exact
 descriptors and derives 36,238,176 retained preparation payload bytes and
-36,838,178 bytes including compiler/row preparation; complementary typed
+36,642,338 bytes including compiler/row preparation; complementary typed
 metadata and the other declared resource scopes remain separate.
 
 Refresh-class coefficient lowering retains all 319 mixed canonical gate
@@ -845,7 +845,7 @@ establishes these invariants. Canonical rank ten, class admission and descriptor
 hash remain unchanged. Saved lanes, aliases, dead boundaries, multiple logical
 refreshes and early output snapshots retain their original canonical forms.
 
-The Refresh compiler retains 850,110 private bytes and uses a 2,052-byte clearing
+The Refresh compiler retains 543,870 private bytes and uses a 2,052-byte clearing
 row. Its 957 unique stage maps plus projection retain 1,962,112 coefficient bytes;
 their public layout graphs occupy 5,098,896 bytes on a 64-bit target. The plan
 owns 319 public Square maps; the private program owns 638 Initial/Final maps and
@@ -862,7 +862,7 @@ The unselected N128/F257/E3 q20x60 Refresh witness accepts an actual level 0
 packed input and retains 640 exact source descriptors under one shared core.
 It derives final level 0 bound `1094861248`, `73234637760` canonical arithmetic
 units and `5767183744` scalar-word operations. Supplied retained preparation
-payload is 24,003,088 bytes and preparation peak is 24,855,250 bytes; typed
+payload is 24,003,088 bytes and preparation peak is 24,549,010 bytes; typed
 metadata, runtime residues and the other declared scopes remain separate.
 These are public schedule calculations, not production cost qualification.
 Scalar tests compare emitted rows and all carried banks with the normalizer and
@@ -962,7 +962,7 @@ under the actual odd-unit slot action modulo256; they are shared layout data,
 never derived from private coefficient values. All sixteen
 layer plans and maps share one layout allocation. Per-object handles, other public plan/shape metadata and allocator headers are
 excluded. One clearing 10,756-byte row scratch is budgeted
-separately during preparation; the compiler's 589,246-byte private source and
+separately during preparation; the compiler's 393,406-byte private source and
 borrowed normal form are separate from those individual payload figures.
 The aggregate nonlinear plan additionally admits compiler-plus-row preparation
 alongside all retained class maps/layouts and the one shared bootstrap
@@ -990,7 +990,9 @@ products instead of 161,280; projection uses 2,632 instead of 2,688. The full
 schedule without the redundant input/output masks uses 1,100,920 plaintext products,
 1,101,240 ciphertext additions, 11,844 Galois applications, 320 ciphertext
 products and 1,425 single-prime switches. The full baby cache remains and is
-charged; only nonempty giant leaves receive inverse transforms. All counts and
+charged; only nonempty giant leaves receive inverse transforms. After the first
+diagonal initializes a leaf, each further diagonal accumulates its product
+directly into the two evaluation-domain components. All counts and
 per-output shapes are derived before private preparation from public layout,
 profile, levels and selected split. The seven keys are still preflighted even
 when a public layout uses fewer of them. Other public layouts/splits have their
@@ -1205,6 +1207,11 @@ class, refuses what class membership refuses, and returns the private normal
 form (`RamLfeNormalFormV1`). That owner holds the gates with their operand
 forms, the output forms, the forms the registers and lanes hold at the end,
 the multiplication depth and the class accounting.
+Gate `g` can read only the `97 + g` columns that already exist. The owner
+packs three rows of that width per gate and reserves their triangular sum
+once per class. The maximum gate-operand payload is 342,720 bytes for
+`bounded.v1` and 489,984 bytes for `refresh.v1`. Output and machine rows
+retain the full class width.
 `RamLfeNormalFormV1::evaluate` and
 `evaluate_final_state` run it on plaintext. `RamLfeNormalShapeV1::of` is the
 largest normal form of a class and `RamLfeNormalRoleV1::of` the role of an

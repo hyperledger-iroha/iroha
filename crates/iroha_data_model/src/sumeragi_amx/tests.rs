@@ -559,6 +559,64 @@ fn sumeragi_amx_write_proof_matches_the_certified_write_root() {
 }
 
 #[test]
+fn write_path_matches_independent_blake2b_vector() {
+    use hex_literal::hex;
+
+    // Independently folded with marked BLAKE2b-256 and integer path keys:
+    // at level l, clear bit (255-l) to group children by their parent.
+    let writes: &[(&[u8], &[u8])] = &[
+        (b"fee", b"paid"),
+        (b"nonce", b"old"),
+        (b"escrow", b"closed"),
+        (b"", b""),
+        (b"nonce", &[8]),
+    ];
+    let expected_root = hex!("0d888968629690e2fc16debaf9248403276088663f86742264ee9f1ca17fb7c1");
+    let (proof, value) = AmxWriteProofV1::from_writes(writes.iter().copied(), b"nonce").unwrap();
+    assert_eq!(value, [8]);
+    assert_eq!(
+        <[u8; 32]>::from(write_set_root(writes.iter().copied()).unwrap()),
+        expected_root
+    );
+    assert_eq!(
+        <[u8; 32]>::from(proof.root(b"nonce", &value).unwrap()),
+        expected_root
+    );
+    assert_eq!(
+        proof.present,
+        hex!("00000000000000000000000000000000000000000000000000000000000000e0")
+    );
+    assert_eq!(
+        proof.siblings,
+        [
+            hex!("15011699b88edc4dcd060f5718e580e799c6cc5845252085bba4f1512e301287"),
+            hex!("3d30c382a64c2ad7f8d5de7692b90975f4f7826c8b62434c667e4c1b495511f1"),
+            hex!("5bb9b61d8c9065f91a0b52f0398907d8383973de5e83ecffcd03235c33967c8d"),
+        ]
+    );
+}
+
+#[test]
+fn write_path_checks_the_final_sibling_and_exact_bitmap_population() {
+    let empty: [u8; 32] = Hash::new([]).into();
+    let key: &[u8] = b"key";
+    let value: &[u8] = b"value";
+    let root = write_set_root([(key, value)]).unwrap();
+    // Explicitly supplied empty hashes are valid V1 inputs. The producer omits them.
+    let mut path = AmxWriteProofV1 {
+        present: [0xff; 32],
+        siblings: vec![empty; 256],
+    };
+    assert_eq!(path.root(key, value).unwrap(), root);
+    path.siblings[255][31] &= !1;
+    assert!(matches!(path.root(key, value), Err(AmxError::Proof(reason))
+        if reason == "sibling is not a chain hash"));
+    path.siblings.push(empty);
+    assert!(matches!(path.root(key, value), Err(AmxError::Proof(reason))
+        if reason == "sibling count differs from the bitmap"));
+}
+
+#[test]
 fn sumeragi_amx_record_proof_construction_requires_the_complete_certified_write_set() {
     let context = fixture(4);
     let tx = transaction(&[DS1, DS2], 50, 1).id().unwrap();
@@ -712,6 +770,41 @@ fn sumeragi_amx_tracker_verifies_records_under_the_tracked_committee_only() {
     let mut oversized = proof;
     oversized.block.commit_qc = vec![0; MAX_AMX_QC_BYTES + 1];
     assert!(tracker.verify_record(&oversized).is_err());
+}
+
+#[test]
+fn amx_block_reuses_only_the_exact_epoch_outside_an_enclosing_decode_budget() {
+    use crate::sumeragi::epoch::validation_counts::calls;
+    use crate::sumeragi_finality::CertifiedResultScope;
+
+    let context = fixture(4);
+    let tracker = AmxForeignInstanceV1::new(
+        instance(DS1),
+        context.clone(),
+        CertifiedResultScope::NonGlobal,
+    )
+    .unwrap();
+    let block = certify(instance(DS1), &context, 3, &[], None, 3);
+    let before = calls();
+    let verified = tracker.verify_block(&block).unwrap();
+    let ordinary_calls = calls() - before;
+    let before = calls();
+    let bounded = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || tracker.verify_block(&block),
+    )
+    .unwrap();
+    assert_eq!(verified, bounded);
+    assert_eq!(calls() - before, ordinary_calls + 1);
+
+    let mut other = tracker.clone();
+    other.instance = instance(DS2);
+    let before = calls();
+    assert!(
+        matches!(other.verify_block(&block), Err(AmxError::Proof(reason))
+        if reason == "the block belongs to another instance")
+    );
+    assert_eq!(calls(), before);
 }
 
 #[test]

@@ -402,9 +402,7 @@ impl KeyPair {
     /// when the canonical algorithm has no compiled key-generation implementation.
     pub fn try_random_with_algorithm(algorithm: Algorithm) -> Result<Self, Error> {
         match algorithm {
-            Algorithm::Ed25519 => {
-                ed25519::Ed25519Sha512::try_keypair(KeyGenOption::Random).map(Into::into)
-            }
+            Algorithm::Ed25519 => ed25519::Ed25519Sha512::random_keypair().map(Into::into),
             Algorithm::Secp256k1 => {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::Random).map(Into::into)
             }
@@ -439,12 +437,8 @@ impl KeyPair {
                 let private =
                     sm::Sm2PrivateKey::try_random(sm::Sm2PublicKey::default_distid(), &mut rng)
                         .map_err(|err| Error::KeyGen(err.to_string()))?;
-                let public_key = private
-                    .try_public_key()
-                    .and_then(Sm2PublicKey::into_compact)
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
                 let private_key = PrivateKey(Box::new(Secret::new(PrivateKeyInner::Sm2(private))));
-                KeyPair::new(public_key, private_key)
+                Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
             Algorithm::MlDsa => Err(Error::UnsupportedImplementation(
@@ -515,11 +509,24 @@ impl KeyPair {
     /// internally consistent key pair from the seed material. Returns
     /// [`Error::UnsupportedImplementation`] when its key-generation implementation
     /// is unavailable, after zeroizing the moved seed.
+    #[inline]
     pub fn try_from_seed(seed: Vec<u8>, algorithm: Algorithm) -> Result<Self, Error> {
+        if algorithm == Algorithm::Ed25519 {
+            return Self::from_ed25519_seed(seed);
+        }
+        Self::from_selected_seed(seed, algorithm)
+    }
+
+    fn from_ed25519_seed(seed: Vec<u8>) -> Result<Self, Error> {
+        ed25519::Ed25519Sha512::keypair_from_seed(seed).map(Into::into)
+    }
+
+    // Keep the full dispatcher in the library. A caller selecting Ed25519 can
+    // link its single derivation without copying other backends into the caller.
+    #[inline(never)]
+    fn from_selected_seed(seed: Vec<u8>, algorithm: Algorithm) -> Result<Self, Error> {
         match algorithm {
-            Algorithm::Ed25519 => {
-                ed25519::Ed25519Sha512::try_keypair(KeyGenOption::UseSeed(seed)).map(Into::into)
-            }
+            Algorithm::Ed25519 => Self::from_ed25519_seed(seed),
             Algorithm::Secp256k1 => {
                 secp256k1::EcdsaSecp256k1Sha256::try_keypair(KeyGenOption::UseSeed(seed))
                     .map(Into::into)
@@ -557,16 +564,11 @@ impl KeyPair {
             #[cfg(feature = "sm")]
             Algorithm::Sm2 => {
                 let seed = Zeroizing::new(seed);
-                let private_inner =
+                let private =
                     sm::Sm2PrivateKey::from_seed(Sm2PublicKey::default_distid(), seed.as_slice())
                         .map_err(|err| Error::KeyGen(err.to_string()))?;
-                let public_key = private_inner
-                    .try_public_key()
-                    .and_then(Sm2PublicKey::into_compact)
-                    .map_err(|err| Error::KeyGen(err.to_string()))?;
-                let private_key =
-                    PrivateKey(Box::new(Secret::new(PrivateKeyInner::Sm2(private_inner))));
-                KeyPair::new(public_key, private_key)
+                let private_key = PrivateKey(Box::new(Secret::new(PrivateKeyInner::Sm2(private))));
+                Self::from_private_key(private_key)
             }
             #[cfg(not(feature = "pqc"))]
             Algorithm::MlDsa => {
@@ -623,6 +625,7 @@ impl KeyPair {
     ///
     /// Deterministic derivation does not add entropy. Production callers must
     /// supply secret seed material with at least 256 bits of entropy.
+    #[inline]
     pub fn from_seed(seed: Vec<u8>, algorithm: Algorithm) -> Self {
         Self::try_from_seed(seed, algorithm)
             .expect("seeded key generation should succeed for supported algorithms")
@@ -731,6 +734,14 @@ impl KeyPair {
             return KeyPair::new(public_key, private_key);
         }
         let public_key = PublicKey::from_private_key(&private_key)?;
+        #[cfg(feature = "sm")]
+        if private_key.algorithm() == Algorithm::Sm2 {
+            // SM2 derivation already produces the canonical point for this scalar and DistID.
+            return Ok(Self {
+                public_key,
+                private_key,
+            });
+        }
         Self::new(public_key, private_key)
     }
 }
@@ -745,7 +756,10 @@ impl From<PrivateKey> for KeyPair {
 impl From<(ed25519::PublicKey, ed25519::PrivateKey)> for KeyPair {
     fn from((public_key, private_key): (ed25519::PublicKey, ed25519::PrivateKey)) -> Self {
         Self {
-            public_key: PublicKey::new(PublicKeyFull::Ed25519(public_key)),
+            public_key: PublicKey(PublicKeyCompact::new(
+                Algorithm::Ed25519,
+                public_key.as_bytes(),
+            )),
             private_key: PrivateKey(Box::new(Secret::new(PrivateKeyInner::Ed25519(private_key)))),
         }
     }
@@ -822,7 +836,7 @@ impl PublicKeyMaterial<'_> {
 /// Used only for signature verification.
 #[derive(Clone)]
 enum PublicKeyFull {
-    Ed25519(ed25519::PublicKey),
+    Ed25519(Ed25519ParsedPublicKey),
     Secp256k1(secp256k1::PublicKey),
     #[cfg(feature = "bls")]
     BlsNormal {
@@ -843,7 +857,7 @@ fn parse_public_key_material(
     record_public_key_validation_call();
     match algorithm {
         Algorithm::Ed25519 => {
-            ed25519::Ed25519Sha512::parse_public_key(payload).map(PublicKeyFull::Ed25519)
+            Ed25519ParsedPublicKey::parse_cached(payload).map(PublicKeyFull::Ed25519)
         }
         Algorithm::Secp256k1 => {
             secp256k1::EcdsaSecp256k1Sha256::parse_public_key(payload).map(PublicKeyFull::Secp256k1)
@@ -968,17 +982,13 @@ impl Zeroize for PublicKeyCompact {
         self.algorithm_and_payload = ConstVec::from(bytes);
     }
 }
-/// Parsed Ed25519 public key for hot-path verification reuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ed25519ParsedPublicKey(signature::ed25519::PublicKey);
+pub use signature::ed25519::Ed25519ParsedPublicKey;
 /// Reusable scratch storage for Ed25519 batch verification.
 #[derive(Debug, Default)]
 pub struct Ed25519BatchScratch<'a> {
     public_keys: Vec<signature::ed25519::PublicKey>,
     signatures: Vec<ed25519_dalek::Signature>,
     miss_messages: Vec<&'a [u8]>,
-    miss_raw_signatures: Vec<&'a [u8]>,
-    miss_original_indices: Vec<usize>,
 }
 impl Ed25519BatchScratch<'_> {
     /// Clear retained scratch contents while keeping allocated capacity.
@@ -986,15 +996,6 @@ impl Ed25519BatchScratch<'_> {
         self.public_keys.clear();
         self.signatures.clear();
         self.miss_messages.clear();
-        self.miss_raw_signatures.clear();
-        self.miss_original_indices.clear();
-    }
-}
-impl Ed25519ParsedPublicKey {
-    /// Raw canonical Ed25519 public-key bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
     }
 }
 // Batch verification helpers (deterministic), exposed for admission-time grouping
@@ -1004,9 +1005,7 @@ impl Ed25519ParsedPublicKey {
 /// # Errors
 /// Returns [`Error::Parse`] if the key payload is not a canonical, non-weak Ed25519 public key.
 pub fn ed25519_parse_public_key(payload: &[u8]) -> Result<Ed25519ParsedPublicKey, Error> {
-    signature::ed25519::Ed25519Sha512::parse_public_key(payload)
-        .map(Ed25519ParsedPublicKey)
-        .map_err(Error::from)
+    Ed25519ParsedPublicKey::parse_cached(payload).map_err(Error::from)
 }
 /// Check a fixed Ed25519 public-key candidate against the canonical strict key relation.
 ///
@@ -1015,7 +1014,7 @@ pub fn ed25519_parse_public_key(payload: &[u8]) -> Result<Ed25519ParsedPublicKey
 /// the parse cache. Success and rejection allocate no key backing or error text.
 #[must_use]
 pub fn ed25519_public_key_is_valid(candidate: &[u8; 32]) -> bool {
-    signature::ed25519::Ed25519Sha512::parse_public_key_uncached_for_decode(candidate).is_ok()
+    signature::ed25519::is_strict_encoding(candidate)
 }
 /// Parse raw Ed25519 signature bytes for admission before storing them as an opaque signature.
 ///
@@ -1098,15 +1097,17 @@ pub fn ed25519_verify_batch_preparsed_deterministic(
 }
 /// Deterministic Ed25519 batch verification wrapper using pre-parsed public keys and caller scratch.
 ///
-/// Reusing `scratch` avoids allocating the dalek key slice for every chunk or
-/// deterministic bisection probe in block validation.
+/// Only uncached tuples need verification. A singleton uses one unweighted curve
+/// equation. With `ecc-batch`, a mismatch also checks the deterministic weight
+/// to preserve the weighted verifier's verdict. Two or more misses share scratch
+/// across chunks and bisection probes.
 ///
 /// # Errors
 /// Returns `Err(Error::BadSignature)` if any tuple fails verification, if signatures have invalid
 /// length, if the input slices have mismatched lengths, or if the input is empty.
 pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Result<(), Error> {
@@ -1119,7 +1120,7 @@ pub fn ed25519_verify_batch_preparsed_deterministic_with_scratch<'a>(
 }
 fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Result<(), Error> {
@@ -1129,61 +1130,42 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
         return Err(Error::BadSignature);
     }
     scratch.clear();
-    scratch
-        .miss_original_indices
-        .try_reserve(messages.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .miss_messages
-        .try_reserve(messages.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .miss_raw_signatures
-        .try_reserve(signatures.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .public_keys
-        .try_reserve(public_keys.len())
-        .map_err(|_| Error::BadSignature)?;
-    scratch
-        .signatures
-        .try_reserve(signatures.len())
-        .map_err(|_| Error::BadSignature)?;
-    let mut cached_hits = 0usize;
-    for (idx, ((message, signature), public_key)) in messages
+    let mut misses = messages
         .iter()
-        .zip(signatures.iter())
-        .zip(public_keys.iter())
-        .enumerate()
-    {
-        if signature::ed25519::is_verify_ok_cached(&public_key.0, message, signature) {
-            cached_hits = cached_hits.saturating_add(1);
-            continue;
-        }
-        scratch.miss_original_indices.push(idx);
-        scratch.miss_messages.push(message);
-        scratch.miss_raw_signatures.push(signature);
+        .copied()
+        .zip(signatures.iter().copied())
+        .zip(public_keys)
+        .filter(|((message, signature), key)| {
+            !signature::ed25519::is_verify_ok_cached(key.as_dalek(), message, signature)
+        });
+    let Some(first) = misses.next() else {
+        return Ok(());
+    };
+    let Some(second) = misses.next() else {
+        let ((message, signature), key) = first;
+        return key.verify_batch_singleton(message, signature);
+    };
+
+    for ((message, signature), key) in [first, second].into_iter().chain(misses) {
+        let parsed = signature::ed25519::Ed25519Sha512::parse_signature(signature)?;
         scratch
             .signatures
-            .push(signature::ed25519::Ed25519Sha512::parse_signature(
-                signature,
-            )?);
-        scratch.public_keys.push(public_key.0);
-    }
-    if scratch.miss_original_indices.is_empty() {
-        return Ok(());
-    }
-    if cached_hits == 0 {
-        return signature::ed25519::Ed25519Sha512::verify_batch_preparsed_signatures_uncached(
-            messages,
-            signatures,
-            &scratch.signatures,
-            &scratch.public_keys,
-        );
+            .try_reserve(1)
+            .map_err(|_| Error::BadSignature)?;
+        scratch
+            .public_keys
+            .try_reserve(1)
+            .map_err(|_| Error::BadSignature)?;
+        scratch
+            .miss_messages
+            .try_reserve(1)
+            .map_err(|_| Error::BadSignature)?;
+        scratch.signatures.push(parsed);
+        scratch.public_keys.push(*key.as_dalek());
+        scratch.miss_messages.push(message);
     }
     signature::ed25519::Ed25519Sha512::verify_batch_preparsed_signatures_uncached(
         &scratch.miss_messages,
-        &scratch.miss_raw_signatures,
         &scratch.signatures,
         &scratch.public_keys,
     )
@@ -1196,7 +1178,7 @@ fn ed25519_verify_batch_preparsed_deterministic_with_scratch_inner<'a>(
 #[must_use]
 pub fn ed25519_first_bad_preparsed_deterministic_with_scratch<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Option<(usize, String)> {
@@ -1209,7 +1191,7 @@ pub fn ed25519_first_bad_preparsed_deterministic_with_scratch<'a>(
 }
 fn ed25519_first_bad_preparsed_deterministic_with_scratch_inner<'a>(
     messages: &[&'a [u8]],
-    signatures: &[&'a [u8]],
+    signatures: &[&[u8]],
     public_keys: &[Ed25519ParsedPublicKey],
     scratch: &mut Ed25519BatchScratch<'a>,
 ) -> Option<(usize, String)> {
@@ -1914,11 +1896,14 @@ impl PublicKeyCompact {
         algorithm as u8
     }
     fn new(algorithm: Algorithm, payload: &[u8]) -> Self {
-        // Use stable discriminants matching `Algorithm::try_from(u8)` below.
-        let algorithm = Self::algorithm_tag(algorithm);
-        let mut bytes = Vec::with_capacity(1 + payload.len());
-        bytes.push(algorithm);
-        bytes.extend_from_slice(payload);
+        Self::from_payload_parts(algorithm, [payload])
+    }
+    fn from_payload_parts<const N: usize>(algorithm: Algorithm, parts: [&[u8]; N]) -> Self {
+        let mut bytes = Vec::with_capacity(1 + parts.iter().map(|part| part.len()).sum::<usize>());
+        bytes.push(Self::algorithm_tag(algorithm));
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
         Self {
             algorithm_and_payload: ConstVec::new(bytes),
         }
@@ -2078,9 +2063,12 @@ impl PublicKey {
     pub fn from_private_key(private_key: &PrivateKey) -> Result<Self, Error> {
         use crate::secrecy::ExposeSecret;
         let inner = match private_key.0.expose_secret() {
-            PrivateKeyInner::Ed25519(secret) => PublicKeyFull::Ed25519(
-                ed25519::Ed25519Sha512::keypair(KeyGenOption::FromPrivateKey(secret.clone())).0,
-            ),
+            PrivateKeyInner::Ed25519(secret) => {
+                return Ok(Self(PublicKeyCompact::new(
+                    Algorithm::Ed25519,
+                    secret.verifying_key().as_bytes(),
+                )));
+            }
             PrivateKeyInner::Secp256k1(secret) => PublicKeyFull::Secp256k1(
                 secp256k1::EcdsaSecp256k1Sha256::keypair(KeyGenOption::FromPrivateKey(
                     secret.clone(),
@@ -2110,8 +2098,7 @@ impl PublicKey {
             #[cfg(feature = "sm")]
             PrivateKeyInner::Sm2(key) => {
                 return key
-                    .try_public_key()
-                    .and_then(Sm2PublicKey::into_compact)
+                    .try_compact_public_key()
                     .map_err(|err| Error::KeyGen(err.to_string()));
             }
         };
@@ -2190,22 +2177,7 @@ impl PublicKey {
         // invariant. Formatting can therefore use the retained canonical
         // bytes directly without consulting algorithm-specific parse caches.
         let (algorithm, payload) = self.structural_components()?;
-        let digest_function = multihash::public_key_digest_function(algorithm);
-        let output_len = canonical_public_key_multihash_hex_len(digest_function, payload.len())
-            .ok_or_else(|| {
-                ParseError::Invalid("public-key multihash length overflow".to_owned())
-            })?;
-        let mut output = String::new();
-        output.try_reserve_exact(output_len).map_err(|_| {
-            ParseError::Invalid("failed to allocate public-key multihash".to_owned())
-        })?;
-        push_lower_varint_hex(digest_function, &mut output);
-        push_lower_varint_hex(payload.len() as u64, &mut output);
-        for byte in payload {
-            push_string_hex_byte(*byte, b"0123456789ABCDEF", &mut output);
-        }
-        debug_assert_eq!(output.len(), output_len);
-        Ok(output)
+        multihash::encode_public_key_parts(algorithm, false, [payload])
     }
     fn malformed_compact_marker(&self) -> String {
         format!(
@@ -2225,7 +2197,7 @@ impl PublicKey {
     /// canonical multihash string.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
         let (algorithm, payload) = self.structural_components()?;
-        Ok(multihash::encode_public_key_prefixed(algorithm, payload))
+        multihash::encode_public_key_parts(algorithm, true, [payload])
     }
     /// Format as an algorithm-prefixed multihash string (e.g., "ed25519:...").
     pub fn to_prefixed_string(&self) -> String {
@@ -2234,44 +2206,6 @@ impl PublicKey {
     }
 }
 
-fn canonical_public_key_multihash_hex_len(
-    mut digest_function: u64,
-    payload_len: usize,
-) -> Option<usize> {
-    let mut header_bytes = 1_usize;
-    while digest_function >= 0x80 {
-        digest_function >>= 7;
-        header_bytes = header_bytes.checked_add(1)?;
-    }
-    let mut encoded_len = u64::try_from(payload_len).ok()?;
-    header_bytes = header_bytes.checked_add(1)?;
-    while encoded_len >= 0x80 {
-        encoded_len >>= 7;
-        header_bytes = header_bytes.checked_add(1)?;
-    }
-    header_bytes
-        .checked_add(payload_len)
-        .and_then(|bytes| bytes.checked_mul(2))
-}
-
-fn push_lower_varint_hex(mut value: u64, output: &mut String) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        push_string_hex_byte(byte, b"0123456789abcdef", output);
-        if value == 0 {
-            return;
-        }
-    }
-}
-
-fn push_string_hex_byte(byte: u8, alphabet: &[u8; 16], output: &mut String) {
-    output.push(char::from(alphabet[usize::from(byte >> 4)]));
-    output.push(char::from(alphabet[usize::from(byte & 0x0f)]));
-}
 impl core::hash::Hash for PublicKey {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         match self.try_to_bytes() {
@@ -2345,10 +2279,7 @@ impl fmt::Display for PublicKey {
         if let Ok((algorithm, payload)) = self.structural_components() {
             fmt_lower_varint_hex(multihash::public_key_digest_function(algorithm), f)?;
             fmt_lower_varint_hex(payload.len() as u64, f)?;
-            for byte in payload {
-                write!(f, "{byte:02X}")?;
-            }
-            Ok(())
+            multihash::fmt_upper_hex(payload, f)
         } else {
             f.write_str("invalid-public-key:")?;
             for byte in self.0.algorithm_and_payload.as_ref() {
@@ -2478,8 +2409,7 @@ impl norito::json::JsonDeserialize for PrivateKey {
 impl FromStr for PublicKey {
     type Err = ParseError;
     fn from_str(key: &str) -> Result<Self, Self::Err> {
-        let (algorithm, payload) = multihash::decode_public_key_str(key)?;
-        Self::from_bytes(algorithm, &payload)
+        multihash::with_public_key_str(key, Self::from_bytes)
     }
 }
 
@@ -2944,9 +2874,7 @@ impl norito::json::JsonSerialize for KeyPair {
 impl FromStr for PrivateKey {
     type Err = ParseError;
     fn from_str(key: &str) -> Result<Self, Self::Err> {
-        let (algorithm, payload) = multihash::decode_private_key_str(key)?;
-        let payload = Zeroizing::new(payload);
-        PrivateKey::from_bytes(algorithm, payload.as_slice())
+        multihash::with_private_key_str(key, Self::from_bytes)
     }
 }
 impl ZeroizeOnDrop for PrivateKeyInner {}
@@ -3031,22 +2959,34 @@ impl FromStr for ExposedPrivateKey {
     }
 }
 impl ExposedPrivateKey {
+    fn encode_text(&self, prefixed: bool) -> Result<String, ParseError> {
+        #[cfg(feature = "sm")]
+        {
+            use crate::secrecy::ExposeSecret as _;
+            let private = &self.0;
+            if let PrivateKeyInner::Sm2(key) = private.0.expose_secret() {
+                return key.encode_private_multihash(prefixed);
+            }
+        }
+        let (algorithm, payload) = self.0.try_to_bytes()?;
+        let payload = Zeroizing::new(payload);
+        multihash::encode_private_key_parts(algorithm, prefixed, [payload.as_slice()])
+    }
+
     fn malformed_private_key_marker(&self) -> String {
         format!("invalid-private-key:{}", self.0.algorithm().as_static_str())
     }
     /// Format as a canonical bare private-key multihash hex string.
+    ///
+    /// For SM2 the encoder borrows the identifier and private scalar and
+    /// writes them directly into the returned string.
     ///
     /// # Errors
     ///
     /// Returns [`ParseError`] if the private-key payload cannot be encoded as a
     /// canonical multihash string.
     pub fn try_to_multihash_string(&self) -> Result<String, ParseError> {
-        let (algorithm, payload) = self.0.try_to_bytes()?;
-        let payload = Zeroizing::new(payload);
-        Ok(multihash::encode_private_key_string(
-            algorithm,
-            payload.as_slice(),
-        ))
+        self.encode_text(false)
     }
     fn normalize(&self) -> String {
         self.try_to_multihash_string()
@@ -3059,12 +2999,7 @@ impl ExposedPrivateKey {
     /// Returns [`ParseError`] if the private-key payload cannot be encoded as a
     /// canonical multihash string.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
-        let (algorithm, payload) = self.0.try_to_bytes()?;
-        let payload = Zeroizing::new(payload);
-        Ok(multihash::encode_private_key_prefixed(
-            algorithm,
-            payload.as_slice(),
-        ))
+        self.encode_text(true)
     }
     /// Format as an algorithm-prefixed multihash string (e.g., "ml-dsa:...").
     pub fn to_prefixed_string(&self) -> String {

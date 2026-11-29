@@ -623,8 +623,11 @@ each. The last column adds one projected noise flood to the output (below).
   steps without changing canonical rank ten, gate membership or descriptor hash.
   The 957 unique maps plus projection retain 1,962,112 coefficient bytes and
   5,098,896 layout bytes on a 64-bit target. Saved lanes, aliases, dead gates and
-  early outputs retain their original canonical forms. The compiler payload is
-  850,110 bytes and its clearing row is 2,052 bytes. Handles, layout construction,
+  early outputs retain their original canonical forms. Gate `g` stores three
+  operand rows of width `97 + g`, covering the base and all predecessor gates.
+  Each class reserves its full triangular operand buffer, including dead gates
+  and private zeros. The Refresh compiler payload is 543,870 bytes and its
+  clearing row is 2,052 bytes. Handles, layout construction,
   allocator overhead and ciphertext resources remain separate. Scalar tests
   cover every boundary and unchanged bank; arbitrary encrypted state cannot
   enter the closed runtime. Preparation supplies no committed lowering proof.
@@ -675,7 +678,7 @@ each. The last column adds one projected noise flood to the output (below).
   metadata charges each actual core once and every exact descriptor separately;
   retained shared-stage payload is also counted once by actual core identity.
   The nonlinear planner now uses one actual shared core; the bounded witness
-  derives 36,238,176 retained preparation payload bytes and 36,838,178 bytes
+  derives 36,238,176 retained preparation payload bytes and 36,642,338 bytes
   including compiler/row preparation, with typed metadata charged separately.
   Aggregate preparation admits retained class maps/layouts and all admitted
   shared bootstrap preparation and every descriptor, plus sequential
@@ -704,7 +707,7 @@ each. The last column adds one projected noise flood to the output (below).
   witness retains 640 exact descriptors under one core and derives final bound
   `1094861248`, arithmetic units `73234637760` and scalar-word operations
   `5767183744`. Its supplied preparation payload is 24,003,088 retained and
-  24,855,250 peak bytes. Public aggregate payload/typed-metadata admission
+  24,549,010 peak bytes. Public aggregate payload/typed-metadata admission
   precedes private preparation; per-stage caps and exact mixed sources remain
   mandatory. These derived counts do not qualify production cost, full-size
   encrypted execution, security, proofs, circuit privacy or native/SDK delivery.

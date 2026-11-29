@@ -12,6 +12,55 @@ fn envelope(distid: &str) -> (Sm2PrivateKey, Vec<u8>) {
 }
 
 #[test]
+fn sm2_sec1_hex_matches_binary_point_validation_and_hex_errors_take_precedence() {
+    use crate::Sm2PublicKey;
+    let oversized_id = "x".repeat(8192);
+    for len in [0, 1, 32, 33, 64, 65, 66, 4096] {
+        for tag in [0, 2, 3, 4, 5, 255] {
+            let mut bytes = vec![0; len];
+            if let Some(first) = bytes.first_mut() {
+                *first = tag;
+            }
+            for id in ["", oversized_id.as_str()] {
+                let expected = Sm2PublicKey::from_sec1_bytes(id, &bytes);
+                assert_eq!(
+                    Sm2PublicKey::from_hex(id, hex::encode_upper(&bytes)),
+                    expected,
+                );
+            }
+        }
+    }
+    for text in ["0", "x0", "á", &format!("{}z0", "00".repeat(4096))] {
+        let err = hex::decode(text).unwrap_err();
+        assert_eq!(
+            Sm2PublicKey::from_hex(&oversized_id, text),
+            Err(ParseError::Invalid(format!("invalid hex: {err}"))),
+        );
+    }
+}
+
+#[test]
+fn sm2_rejects_invalid_public_scalars_before_computing_za() {
+    let point = ProjectivePoint::generator().to_affine();
+    let one = Scalar::from(1u64);
+    let zero_sum = Signature::from_scalars(one.to_bytes(), (-one).to_bytes()).unwrap();
+    for signature in [
+        &[0u8; 63][..],
+        &[0; 64],
+        &[0xff; 64],
+        &zero_sum.to_bytes()[..],
+    ] {
+        let result = verify(
+            &point,
+            || panic!("unexpected identity hash"),
+            b"message",
+            signature,
+        );
+        assert!(matches!(result, Err(Error::BadSignature)));
+    }
+}
+
+#[test]
 fn shared_standard_prefix_binds_each_point_and_spellings_remain_distinct() {
     assert_eq!(
         identity_hash(SM2_DISTID_INITIAL, &AffinePoint::IDENTITY),
@@ -72,6 +121,52 @@ fn borrowed_identity_and_payload_retain_original_bytes_at_every_boundary() {
         key.verify(b"identity boundary", &signature.as_bytes())
             .unwrap();
     }
+}
+
+#[test]
+fn canonical_parser_accepts_only_valid_uncompressed_coordinates() {
+    let (_, payload) = envelope("id");
+    let start = payload.len() - 65;
+    for tag in 0..=u8::MAX {
+        let mut encoded = payload.clone();
+        encoded[start] = tag;
+        assert_eq!(
+            parse_public_payload(&encoded).is_ok(),
+            tag == 4,
+            "tag {tag}"
+        );
+    }
+    // Test the field modulus in either coordinate and the maximum 256-bit value.
+    // SEC1 decoding must reject values outside the canonical field.
+    let modulus =
+        hex_literal::hex!("FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF");
+    // x=0 has y²=B. Encoding that same residue as x=p is noncanonical
+    // even though a decoder that reduced x modulo p would find a valid point.
+    let mut zero_x = payload.clone();
+    zero_x[start + 1..start + 33].fill(0);
+    zero_x[start + 33..].copy_from_slice(&hex_literal::hex!(
+        "FD4511E81736A60F07E88A83D6CF5A167FAE6D1A9C9330E76E232E00F5CDC154"
+    ));
+    assert!(parse_public_payload(&zero_x).is_ok());
+    zero_x[start + 1..start + 33].copy_from_slice(&modulus);
+    assert_eq!(
+        parse_public_payload(&zero_x).unwrap_err(),
+        KeyRejection::InvalidPoint
+    );
+    for coordinate in [start + 1, start + 33] {
+        for outside in [modulus, [0xff; 32]] {
+            let mut encoded = payload.clone();
+            encoded[coordinate..coordinate + 32].copy_from_slice(&outside);
+            assert_eq!(
+                parse_public_payload(&encoded).unwrap_err(),
+                KeyRejection::InvalidPoint
+            );
+        }
+    }
+    assert_eq!(
+        core::mem::size_of::<BorrowedKey>(),
+        core::mem::size_of::<&[u8]>() + core::mem::size_of::<PublicKey>()
+    );
 }
 
 #[test]

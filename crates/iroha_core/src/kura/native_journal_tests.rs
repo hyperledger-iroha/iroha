@@ -16,6 +16,106 @@ fn journal_image(store: &BlockStore) -> Vec<Vec<u8>> {
     .to_vec()
 }
 
+const JOURNAL_NAMES: [&str; 4] = [
+    DATA_FILE_NAME,
+    INDEX_FILE_NAME,
+    HASHES_FILE_NAME,
+    COUNT_FILE_NAME,
+];
+
+fn journal_directory_fixture() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("canonical");
+    std::fs::create_dir(&directory).unwrap();
+    for name in JOURNAL_NAMES {
+        std::fs::write(directory.join(name), name.as_bytes()).unwrap();
+    }
+    (root, directory)
+}
+
+#[test]
+fn canonical_sidecar_directory_binds_the_direct_store_root() {
+    let (_root, directory) = journal_directory_fixture();
+    let (path, metadata) = Kura::canonical_sidecar_directory_for(&directory, &directory)
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, directory.canonicalize().unwrap());
+    assert!(Kura::sidecar_directory_binding_unchanged(
+        &metadata,
+        &secure_file_metadata::from_path(&directory).unwrap(),
+    ));
+    #[cfg(unix)]
+    {
+        let alias = directory.with_file_name("alias");
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+        assert!(
+            matches!(Kura::canonical_sidecar_directory_for(&alias, &alias),
+            Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData)
+        );
+    }
+}
+
+#[test]
+fn canonical_journal_snapshot_shares_directory_resolution_and_matches_individual_leaves() {
+    let (root, directory) = journal_directory_fixture();
+    SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|probe| probe.set(Some(0)));
+    let result = Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {});
+    assert_eq!(
+        SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|probe| probe.take()),
+        Some(2)
+    );
+    let journals = result.unwrap();
+    for (name, actual) in JOURNAL_NAMES.into_iter().zip([
+        &journals.data,
+        &journals.index,
+        &journals.hashes,
+        &journals.commit_marker,
+    ]) {
+        let individual =
+            Kura::regular_sidecar_metadata_for(root.path(), &directory.join(name), &directory)
+                .unwrap()
+                .unwrap();
+        assert!(Kura::stable_sidecar_metadata_unchanged(actual, &individual));
+    }
+}
+
+#[test]
+fn canonical_journal_snapshot_accepts_sibling_publication_and_rejects_a_replaced_directory() {
+    let (root, directory) = journal_directory_fixture();
+    Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {
+        std::fs::write(directory.join("other-publication"), b"sibling").unwrap();
+    })
+    .unwrap();
+    let replaced =
+        Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {
+            std::fs::rename(&directory, root.path().join("original")).unwrap();
+            std::fs::create_dir(&directory).unwrap();
+            for name in JOURNAL_NAMES {
+                std::fs::write(directory.join(name), name.as_bytes()).unwrap();
+            }
+        });
+    assert!(
+        matches!(replaced, Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == directory)
+    );
+}
+
+#[test]
+fn canonical_journal_snapshot_rejects_missing_and_multiply_linked_markers() {
+    let (root, directory) = journal_directory_fixture();
+    let marker = directory.join(COUNT_FILE_NAME);
+    let original = directory.join("original-marker");
+    std::fs::rename(&marker, &original).unwrap();
+    let snapshot =
+        || Kura::canonical_block_store_metadata_with_observer(root.path(), &directory, || {});
+    assert!(
+        matches!(snapshot(), Err(Error::IO(error, path)) if error.kind() == ErrorKind::NotFound && path == marker)
+    );
+    std::fs::hard_link(&original, &marker).unwrap();
+    assert!(
+        matches!(snapshot(), Err(Error::IO(error, path)) if error.kind() == ErrorKind::InvalidData && path == marker)
+    );
+}
+
 #[test]
 fn strict_native_journal_audit_preserves_valid_original_bytes() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();

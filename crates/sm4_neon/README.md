@@ -17,15 +17,25 @@ Overview
     fall back to the scalar RustCrypto implementation.
 - Encryption generates each round key from the four preceding words and
   consumes it immediately. Decryption expands the 32 keys once and consumes
-  them in reverse order.
-- The block rounds keep their state in NEON registers. A `TBL` lookup and
-  three `TBX` lookups select from the four quarters of the published S-box.
-  The tables load directly from its 256 read-only bytes. The scalar key
-  schedule uses the same S-box.
-- For GCM, each NEON lane encrypts a different counter. Two sets of four
-  counters can run independent round chains. One 128-byte round-key schedule
-  serves the full groups and is zeroized when the call returns. The caller
-  resumes the portable counter at the returned block offset for the tail.
+  them in reverse order. The key schedule generates CK by advancing its
+  four packed bytes by 28 independently, modulo 256.
+- The block rounds keep their state in NEON registers. Four independent
+  `TBL` lookups each cover 64 bytes of the published S-box. Exactly one
+  quarter contains each byte index, and out-of-range lookups yield zero,
+  so XOR combines the four results. The scalar key schedule uses the same S-box.
+- For GCM records of at most 32 bytes, one set of four lanes encrypts the
+  zero block, the tag counter and the first two payload counters. The short
+  path generates its round keys as it goes.
+- For CCM records of at most 32 bytes, the four lanes encrypt the first CBC-MAC
+  block B0, the tag counter A0 and the payload counters A1 and A2. The CBC-MAC
+  of the associated data and plaintext continues from the encrypted B0.
+- For GCM and CCM, each NEON lane encrypts a different counter. Two sets of four
+  counters run independent round chains using a shared 128-byte round-key
+  schedule that is zeroized after the pairs. A final group of four counters
+  consumes its round keys as they are generated. The caller
+  advances the portable counter by the number of blocks consumed to process
+  the tail. Each group uses the same 96-bit prefix. A request that crosses
+  the low 32-bit counter boundary leaves the buffer untouched for the caller.
 - A scalar parity test runs when the crate is compiled for `aarch64` to ensure
   deterministic behaviour against the crate's own portable GM/T 0002‑2012
   reference rounds.

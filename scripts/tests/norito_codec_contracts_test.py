@@ -108,6 +108,8 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_codegen, GATE.JSON_PARSER, "required_field", "Error::missing_field(key)", "Error::unknown_field(key)", "codegen.structured_missing_fields"),
             (GATE.validate_codegen, GATE.JSON_BOUNDED, "write_json_named_field", "write_json_field_value(value, output)", "Ok(())", "codegen.bounded_json_field_dispatch"),
             (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json_write", "attrs.named_field_writer(&key, quote!(&self.#fname))", "quote!()", "codegen.bounded_json_field_dispatch"),
+            (GATE.validate_codegen, GATE.JSON_PARSER, "visit_indexed_object_fields", "Err(_) if deny_unknown_fields", "Err(_) if false", "codegen.strict_indexed_fields"),
+            (GATE.validate_codegen, GATE.DERIVE, "derive_struct_json_deserialize", "#(#entries),*], #deny_unknown_fields", "#(#entries),*], false", "codegen.strict_indexed_fields"),
             (GATE.validate_codegen, GATE.JSON_PARSER, "parse_tagged_fields", "else if deny_unknown_fields", "else if false", "codegen.strict_enum_envelope"),
             (GATE.validate_identity, GATE.IDENTITY, "uncached_frame_hash", "T::frame_name()", "T::nominal_name()", "identity.frame_hash_uses_declared_name"),
             (GATE.validate_identity, GATE.IDENTITY, "frame_hash", "frame_hash_memo::cached(uncached_frame_hash::<T>)", "crate::core::schema_hash_for_name(&T::nominal_name())", "identity.frame_hash_uses_declared_name"),

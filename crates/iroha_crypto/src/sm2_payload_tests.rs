@@ -72,6 +72,37 @@ fn public_payload_keeps_canonical_uncompressed_point_and_identifier() {
 }
 
 #[test]
+fn derived_public_keys_match_variable_base_multiplication_and_exact_identifiers() {
+    // Exercise sparse, dense and near-order scalars on the fixed-base path.
+    let mut one = [0; 32];
+    one[31] = 1;
+    let near_order = hex!("FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54122");
+    for (raw, id) in [
+        (one, ""),
+        ([0x80; 32], SM2_DISTID_INITIAL),
+        ([0x55; 32], "署名者-é"),
+        (near_order, "a"),
+    ] {
+        let secret = SecretKey::from_slice(&raw).unwrap();
+        let expected = (sm2::ProjectivePoint::GENERATOR * *secret.to_nonzero_scalar().as_ref())
+            .to_affine()
+            .to_sec1_point(false);
+        let mut private = Sm2PrivateKey::from_bytes(id, &raw).unwrap();
+        let owned = private.try_public_key().unwrap();
+        assert_eq!(owned.distid(), id);
+        assert_eq!(owned.to_sec1_bytes(false), expected.as_bytes());
+        let compact = private.try_compact_public_key().unwrap();
+        assert_eq!(
+            compact.to_bytes(),
+            (Algorithm::Sm2, payload(id, expected.as_bytes()).as_slice())
+        );
+        private.zeroize();
+        assert!(private.try_public_key().is_err());
+        assert!(private.try_compact_public_key().is_err());
+    }
+}
+
+#[test]
 fn private_payload_retains_owned_identity_after_borrowed_envelope_drops() {
     let distid = "署名者-é";
     let original = Sm2PrivateKey::from_seed(distid, b"borrowed private envelope").unwrap();

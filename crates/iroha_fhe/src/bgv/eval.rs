@@ -201,9 +201,7 @@ impl BgvProfile {
         d0.pointwise_mul_assign(&b0, plan_of)?;
         let mut d1 = a0;
         d1.pointwise_mul_assign(&b1, plan_of)?;
-        let mut cross = a1.clone();
-        cross.pointwise_mul_assign(&b0, plan_of)?;
-        d1.add_assign(&cross, plan_of)?;
+        d1.add_evaluation_product(&a1, &b0, plan_of)?;
         let mut d2 = a1;
         d2.pointwise_mul_assign(&b1, plan_of)?;
         let mut components = vec![d0, d1, d2];

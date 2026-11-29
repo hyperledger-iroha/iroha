@@ -26,10 +26,13 @@ use sm2::{
     PublicKey as Sm2EcPublicKey, SecretKey,
     dsa::{Signature as Sm2RawSignature, SigningKey, VerifyingKey},
     elliptic_curve::sec1::ToSec1Point,
-    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey},
+    pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use sm4::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit as Sm4BlockKeyInit};
-use std::sync::{OnceLock, RwLock};
+use std::{
+    borrow::Cow,
+    sync::{OnceLock, RwLock},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 const SM2_DISTID_INITIAL: &str = "1234567812345678";
 const SM2_EQUATION_A_BYTES: [u8; 32] =
@@ -59,51 +62,6 @@ fn distid_len_prefix(distid: &str) -> Result<[u8; SM2_DISTID_LEN_BYTES], ParseEr
 fn split_sm2_payload(payload: &[u8]) -> Result<(&str, &[u8]), ParseError> {
     verification::split_payload(payload).map_err(verification::KeyRejection::into_parse_error)
 }
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    const PEM_WRAP: usize = 64;
-    let encoded = base64_encode(der);
-    let mut pem = String::new();
-    pem.push_str("-----BEGIN ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    for start in (0..encoded.len()).step_by(PEM_WRAP) {
-        let end = start.saturating_add(PEM_WRAP).min(encoded.len());
-        pem.push_str(&encoded[start..end]);
-        pem.push('\n');
-    }
-    pem.push_str("-----END ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    pem
-}
-const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    let (chunks, rem) = data.as_chunks::<3>();
-    for chunk in chunks {
-        let n = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
-        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[(n & 0x3F) as usize] as char);
-    }
-    if !rem.is_empty() {
-        let mut n = u32::from(rem[0]) << 16;
-        if rem.len() == 2 {
-            n |= u32::from(rem[1]) << 8;
-        }
-        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if rem.len() == 2 {
-            out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        } else {
-            out.push('=');
-            out.push('=');
-        }
-    }
-    out
-}
 fn distid_lock() -> &'static RwLock<String> {
     static LOCK: OnceLock<RwLock<String>> = OnceLock::new();
     LOCK.get_or_init(|| RwLock::new(SM2_DISTID_INITIAL.to_owned()))
@@ -111,7 +69,8 @@ fn distid_lock() -> &'static RwLock<String> {
 /// SM2 private key wrapper retaining the distinguishing ID (`distid`) used during signing.
 #[derive(Clone)]
 pub struct Sm2PrivateKey {
-    distid: String,
+    // None denotes the fixed standard identifier, independent of the configurable generation default.
+    custom_distid: Option<Box<str>>,
     secret: Secret<Zeroizing<[u8; 32]>>,
 }
 /// Wrapper around an SM2 verifying key (public key).
@@ -154,9 +113,6 @@ impl Sm2PublicKey {
         Self::write_default_distid(distid);
         Ok(())
     }
-    pub(crate) fn from_verifying_key(key: VerifyingKey) -> Self {
-        Self(key)
-    }
     /// Construct a public key from SEC1-encoded bytes.
     ///
     /// # Errors
@@ -165,6 +121,9 @@ impl Sm2PublicKey {
         let distid = distid.as_ref();
         let point = verification::parse_point(distid, bytes)
             .map_err(verification::KeyRejection::into_parse_error)?;
+        Self::from_point(distid, point)
+    }
+    fn from_point(distid: &str, point: Sm2EcPublicKey) -> Result<Self, ParseError> {
         VerifyingKey::new(distid, point)
             .map(Self)
             .map_err(|_| ParseError::Invalid("invalid SM2 public key".to_owned()))
@@ -174,9 +133,12 @@ impl Sm2PublicKey {
     /// # Errors
     /// Returns [`ParseError`] when the string is not valid hex or the key is malformed.
     pub fn from_hex(distid: impl AsRef<str>, bytes: impl AsRef<str>) -> Result<Self, ParseError> {
-        let raw = hex::decode(bytes.as_ref())
+        let pairs = crate::multihash::checked_hex_pairs(bytes.as_ref().as_bytes())
             .map_err(|err| ParseError::Invalid(format!("invalid hex: {err}")))?;
-        Self::from_sec1_bytes(distid, &raw)
+        let distid = distid.as_ref();
+        let point = verification::parse_hex_point(distid, pairs)
+            .map_err(verification::KeyRejection::into_parse_error)?;
+        Self::from_point(distid, point)
     }
     /// Export the public key as SEC1 bytes.
     pub fn to_sec1_bytes(&self, compressed: bool) -> Vec<u8> {
@@ -192,24 +154,21 @@ impl Sm2PublicKey {
     /// Returns [`ParseError`] when the PEM cannot be decoded or contains an invalid SM2 key.
     pub fn from_public_key_pem(distid: impl AsRef<str>, pem: &str) -> Result<Self, ParseError> {
         use sm2::pkcs8::DecodePublicKey;
-        let encoded_point = Sm2EcPublicKey::from_public_key_pem(pem)
-            .map_err(|err| {
-                ParseError::Invalid(format!("failed to decode SM2 public key PEM: {err}"))
-            })?
-            .to_sec1_point(false);
-        Self::from_sec1_bytes(distid, encoded_point.as_bytes())
+        let point = Sm2EcPublicKey::from_public_key_pem(pem).map_err(|err| {
+            ParseError::Invalid(format!("failed to decode SM2 public key PEM: {err}"))
+        })?;
+        let distid = distid.as_ref();
+        validate_distid(distid)?;
+        Self::from_point(distid, point)
     }
     /// Export the public key as a `SubjectPublicKeyInfo` DER document.
     ///
     /// # Errors
     /// Returns [`ParseError`] when the key cannot be encoded.
     pub fn to_public_key_der(&self) -> Result<Vec<u8>, ParseError> {
-        let public = Sm2EcPublicKey::from_affine(*self.0.as_affine()).map_err(|_| {
-            ParseError::Invalid("failed to project SM2 public key into affine coordinates".into())
-        })?;
-        public
+        self.0
             .to_public_key_der()
-            .map(|doc| doc.as_bytes().to_vec())
+            .map(|doc| doc.into_vec())
             .map_err(|err| {
                 ParseError::Invalid(format!("failed to encode SM2 public key to DER: {err}"))
             })
@@ -219,8 +178,9 @@ impl Sm2PublicKey {
     /// # Errors
     /// Returns [`ParseError`] when the key cannot be encoded.
     pub fn to_public_key_pem(&self) -> Result<String, ParseError> {
-        self.to_public_key_der()
-            .map(|der| encode_pem("PUBLIC KEY", &der))
+        self.0.to_public_key_pem(LineEnding::LF).map_err(|err| {
+            ParseError::Invalid(format!("failed to encode SM2 public key to PEM: {err}"))
+        })
     }
     /// Fallibly format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
     /// embedding the distinguishing identifier alongside the SEC1 payload.
@@ -229,12 +189,14 @@ impl Sm2PublicKey {
     /// Returns [`ParseError`] when the public key payload cannot be encoded into
     /// the canonical SM2 multihash form.
     pub fn try_to_prefixed_string(&self) -> Result<String, ParseError> {
-        let sec1 = self.to_sec1_bytes(false);
-        let payload = encode_sm2_public_key_payload(self.distid(), &sec1)?;
-        Ok(crate::multihash::encode_public_key_prefixed(
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        let sec1 = self.0.to_sec1_point(false);
+        crate::multihash::encode_public_key_parts(
             Algorithm::Sm2,
-            &payload,
-        ))
+            true,
+            [&prefix, distid.as_bytes(), sec1.as_bytes()],
+        )
     }
     /// Format as an algorithm-prefixed multihash string (e.g., `sm2:...`),
     /// embedding the distinguishing identifier alongside the SEC1 payload.
@@ -253,24 +215,15 @@ impl Sm2PublicKey {
     /// Returns [`Error::BadSignature`] when verification fails.
     /// The canonical SM2 relation is independent of optional OpenSSL SM3/SM4 acceleration.
     pub fn verify(&self, message: &[u8], signature: &Sm2Signature) -> Result<(), Error> {
-        let identity_hash = verification::identity_hash(self.distid(), self.0.as_affine())
-            .map_err(|_| Error::BadSignature)?;
+        let point = self.0.as_affine();
         verification::verify(
-            self.0.as_affine(),
-            &identity_hash,
+            point,
+            || verification::identity_hash(self.distid(), point).map_err(|_| Error::BadSignature),
             message,
             &signature.as_bytes(),
         )
     }
 
-    pub(crate) fn into_compact(self) -> Result<crate::PublicKey, ParseError> {
-        let encoded = self.0.to_sec1_point(false);
-        let payload = encode_sm2_public_key_payload(self.distid(), encoded.as_bytes())?;
-        Ok(crate::PublicKey(crate::PublicKeyCompact::new(
-            Algorithm::Sm2,
-            &payload,
-        )))
-    }
     /// Borrow the inner SM2 verifying key.
     pub fn as_inner(&self) -> &VerifyingKey {
         &self.0
@@ -289,8 +242,7 @@ impl Sm2PublicKey {
 }
 impl PartialEq for Sm2PublicKey {
     fn eq(&self, other: &Self) -> bool {
-        self.distid() == other.distid()
-            && self.0.to_sec1_point(false) == other.0.to_sec1_point(false)
+        self.distid() == other.distid() && self.0.as_affine() == other.0.as_affine()
     }
 }
 impl Eq for Sm2PublicKey {}
@@ -309,6 +261,13 @@ impl Sm2PrivateKey {
     /// # Errors
     /// Returns [`ParseError`] when the slice is not exactly 32 bytes or contains an invalid scalar.
     pub fn from_bytes(distid: impl Into<String>, secret: &[u8]) -> Result<Self, ParseError> {
+        Self::parse_secret(|| Cow::Owned(distid.into()), secret)
+    }
+
+    fn parse_secret<'a>(
+        distid: impl FnOnce() -> Cow<'a, str>,
+        secret: &[u8],
+    ) -> Result<Self, ParseError> {
         if secret.len() != 32 {
             return Err(ParseError::Invalid(
                 "SM2 private key must be 32 bytes".into(),
@@ -319,16 +278,19 @@ impl Sm2PrivateKey {
                 "SM2 private key material must not be all zero".into(),
             ));
         }
-        let distid = distid.into();
+        let distid = distid();
         validate_distid(&distid)?;
         let mut buf = Zeroizing::new([0u8; 32]);
         buf.copy_from_slice(secret);
         SecretKey::from_slice(buf.as_ref())
             .map_err(|_| ParseError::Invalid("invalid SM2 private key".into()))?;
-        Ok(Self {
-            distid,
-            secret: Secret::new(buf),
-        })
+        Ok(Self::from_validated_scalar(distid, buf))
+    }
+    fn from_validated_scalar(distid: Cow<'_, str>, secret: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            custom_distid: (distid != Sm2PublicKey::DEFAULT_DISTID).then(|| Box::from(distid)),
+            secret: Secret::new(secret),
+        }
     }
     /// Parse an SM2 private key from a PKCS#8 PEM document.
     ///
@@ -362,8 +324,8 @@ impl Sm2PrivateKey {
                     "SM2 RNG returned all-zero seed material".to_owned(),
                 ));
             }
-            if let Ok(private) = Self::from_bytes(distid.clone(), secret.as_ref()) {
-                return Ok(private);
+            if SecretKey::from_slice(secret.as_ref()).is_ok() {
+                return Ok(Self::from_validated_scalar(distid.into(), secret));
             }
         }
         Err(ParseError::Invalid(
@@ -396,10 +358,9 @@ impl Sm2PrivateKey {
             let mut digest = hasher.finalize();
             let mut candidate = Zeroizing::new([0u8; 32]);
             candidate.copy_from_slice(&digest[..32]);
-            let key = Self::from_bytes(distid.clone(), candidate.as_ref());
             digest.zeroize();
-            if let Ok(key) = key {
-                return Ok(key);
+            if SecretKey::from_slice(candidate.as_ref()).is_ok() {
+                return Ok(Self::from_validated_scalar(distid.into(), candidate));
             }
             counter = counter
                 .checked_add(1)
@@ -411,6 +372,20 @@ impl Sm2PrivateKey {
             }
         }
     }
+    pub(super) fn encode_private_multihash(&self, prefixed: bool) -> Result<String, ParseError> {
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        crate::multihash::encode_private_key_parts(
+            Algorithm::Sm2,
+            prefixed,
+            [
+                &prefix,
+                distid.as_bytes(),
+                self.secret.expose_secret().as_ref(),
+            ],
+        )
+    }
+
     /// Return the canonical 32-byte representation of the private scalar.
     pub fn secret_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -419,7 +394,9 @@ impl Sm2PrivateKey {
     }
     /// Borrow the distinguishing identifier used for signing operations.
     pub fn distid(&self) -> &str {
-        &self.distid
+        self.custom_distid
+            .as_deref()
+            .unwrap_or(Sm2PublicKey::DEFAULT_DISTID)
     }
     /// Derive the SM2 public key corresponding to this private key.
     pub fn public_key(&self) -> Sm2PublicKey {
@@ -430,10 +407,23 @@ impl Sm2PrivateKey {
     ///
     /// # Errors
     /// Returns [`ParseError`] if the stored secret or distinguishing identifier
-    /// can no longer be rebuilt into an SM2 signing key.
+    /// can no longer be used to derive an SM2 public key.
     pub fn try_public_key(&self) -> Result<Sm2PublicKey, ParseError> {
-        Ok(Sm2PublicKey::from_verifying_key(
-            self.try_signing_key()?.verifying_key().clone(),
+        VerifyingKey::new(self.distid(), self.secret_key()?.public_key())
+            .map(Sm2PublicKey)
+            .map_err(|_| {
+                ParseError::Invalid("invalid SM2 private key or distinguishing identifier".into())
+            })
+    }
+    pub(crate) fn try_compact_public_key(&self) -> Result<crate::PublicKey, ParseError> {
+        let point = self.secret_key()?.public_key().to_sec1_point(false);
+        let distid = self.distid();
+        let prefix = distid_len_prefix(distid)?;
+        Ok(crate::PublicKey(
+            crate::PublicKeyCompact::from_payload_parts(
+                Algorithm::Sm2,
+                [&prefix, distid.as_bytes(), point.as_bytes()],
+            ),
         ))
     }
     /// Sign a message with this private key using SM2 DSA.
@@ -472,8 +462,14 @@ impl Sm2PrivateKey {
     /// # Errors
     /// Returns [`ParseError`] when encoding fails.
     pub fn to_pkcs8_pem(&self) -> Result<String, ParseError> {
-        self.to_pkcs8_der()
-            .map(|der| encode_pem("PRIVATE KEY", &der))
+        self.secret_key()?
+            .to_pkcs8_pem(LineEnding::LF)
+            .map(|mut pem| core::mem::take(&mut *pem))
+            .map_err(|err| {
+                ParseError::Invalid(format!(
+                    "failed to encode SM2 private key to PKCS#8 PEM: {err}"
+                ))
+            })
     }
     fn secret_key(&self) -> Result<SecretKey, ParseError> {
         SecretKey::from_slice(self.secret.expose_secret().as_ref())
@@ -481,7 +477,7 @@ impl Sm2PrivateKey {
     }
     fn try_signing_key(&self) -> Result<SigningKey, ParseError> {
         let secret = self.secret_key()?;
-        SigningKey::new(&self.distid, &secret).map_err(|_| {
+        SigningKey::new(self.distid(), &secret).map_err(|_| {
             ParseError::Invalid("invalid SM2 private key or distinguishing identifier".into())
         })
     }
@@ -546,19 +542,9 @@ pub fn encode_sm2_private_key_payload(distid: &str, secret: &[u8]) -> Result<Vec
 /// Returns [`ParseError`] when the payload is malformed, the key bytes are invalid,
 /// or the encoding is not canonical.
 pub fn decode_sm2_public_key_payload(payload: &[u8]) -> Result<Sm2PublicKey, ParseError> {
-    let (distid, rest) = split_sm2_payload(payload)?;
-    if rest.len() != SM2_PUBLIC_KEY_UNCOMPRESSED_LEN {
-        return Err(ParseError::Invalid(format!(
-            "SM2 public key payload must be {SM2_PUBLIC_KEY_UNCOMPRESSED_LEN} bytes"
-        )));
-    }
-    let key = Sm2PublicKey::from_sec1_bytes(distid, rest)?;
-    if key.0.to_sec1_point(false).as_bytes() != rest {
-        return Err(ParseError::Invalid(
-            "non-canonical SM2 public key encoding".into(),
-        ));
-    }
-    Ok(key)
+    let (distid, point) = verification::parse_public_payload(payload)
+        .map_err(verification::KeyRejection::into_parse_error)?;
+    Sm2PublicKey::from_point(distid, point)
 }
 /// Decode an SM2 private key payload that embeds the distinguishing identifier.
 ///
@@ -571,11 +557,11 @@ pub fn decode_sm2_private_key_payload(payload: &[u8]) -> Result<Sm2PrivateKey, P
             "SM2 private key payload must be {SM2_PRIVATE_KEY_LEN} bytes"
         )));
     }
-    Sm2PrivateKey::from_bytes(distid, rest)
+    Sm2PrivateKey::parse_secret(|| Cow::Borrowed(distid), rest)
 }
 impl PartialEq for Sm2PrivateKey {
     fn eq(&self, other: &Self) -> bool {
-        self.distid == other.distid
+        self.custom_distid == other.custom_distid
             && self.secret.expose_secret().as_ref() == other.secret.expose_secret().as_ref()
     }
 }
@@ -657,14 +643,22 @@ impl Sm2Signature {
     }
     /// Construct a signature from a hex string (canonical r∥s).
     ///
+    /// Both letter cases are accepted. Valid input is decoded into a fixed
+    /// 64-byte buffer without a heap allocation.
+    ///
     /// # Errors
     /// Returns [`ParseError`] when the string is not valid hex or the signature is malformed.
     pub fn from_hex(hex_str: impl AsRef<str>) -> Result<Self, ParseError> {
-        let bytes = hex::decode(hex_str.as_ref())
+        let pairs = crate::multihash::checked_hex_pairs(hex_str.as_ref().as_bytes())
             .map_err(|err| ParseError::Invalid(format!("invalid hex: {err}")))?;
-        let bytes: [u8; Self::LENGTH] = bytes.try_into().map_err(|_| {
-            ParseError::Invalid(format!("expected {} bytes for SM2 signature", Self::LENGTH))
-        })?;
+        if pairs.len() != Self::LENGTH {
+            return Err(ParseError::Invalid(format!(
+                "expected {} bytes for SM2 signature",
+                Self::LENGTH
+            )));
+        }
+        let mut bytes = [0; Self::LENGTH];
+        crate::multihash::decode_hex_pairs(pairs, &mut bytes);
         Self::from_bytes(&bytes)
     }
     /// Construct from an existing `sm2::Signature`.
@@ -1076,15 +1070,34 @@ mod sm_accel {
         Unsupported,
     }
     #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
-    pub(super) fn xor_gcm_groups(
+    pub(super) fn ccm_initial_blocks(
         key: &[u8; 16],
-        nonce: &[u8; 12],
+        b0: &[u8; 16],
+        a0: &[u8; 16],
+    ) -> Option<[[u8; 16]; 4]> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::ccm_initial_blocks(key, b0, a0)
+    }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn gcm_initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> Option<[[u8; 16]; 4]> {
+        if !neon::is_enabled() {
+            return None;
+        }
+        sm4_neon::gcm_initial_blocks(key, nonce)
+    }
+    #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
+    pub(super) fn xor_ctr32_groups(
+        key: &[u8; 16],
+        prefix: &[u8; 12],
+        first: u32,
         groups: &mut [[u8; 64]],
     ) -> Option<u32> {
         if !neon::is_enabled() {
             return None;
         }
-        sm4_neon::xor_gcm_groups(key, nonce, groups)
+        sm4_neon::xor_ctr32_groups(key, prefix, first, groups)
     }
     pub fn neon_enabled() -> bool {
         #[cfg(all(feature = "sm-neon", target_arch = "aarch64"))]
@@ -1233,10 +1246,16 @@ mod sm_accel {
                 "runtime disable must bypass NEON acceleration"
             );
             let mut groups = [[0x5a; 64]; 1];
-            assert_eq!(super::xor_gcm_groups(&key, &[0; 12], &mut groups), None);
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &[0; 12], 2, &mut groups),
+                None
+            );
             assert_eq!(groups, [[0x5a; 64]]);
             drop(guard);
-            assert_eq!(super::xor_gcm_groups(&key, &[0; 12], &mut groups), Some(5));
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &[0; 12], 2, &mut groups),
+                Some(4)
+            );
             let resumed = super::neon::encrypt_block(&key, &block)
                 .expect("acceleration should resume after guard drop");
             assert_eq!(
@@ -2619,22 +2638,33 @@ mod tests {
         assert_eq!(decoded.to_sec1_bytes(false), public.to_sec1_bytes(false));
     }
     #[test]
-    fn sm2_pem_wrapping_uses_ascii_base64_string_slices() {
-        let der = [0x42_u8; 49];
-        let pem = encode_pem("TEST OBJECT", &der);
-        let lines = pem.lines().collect::<Vec<_>>();
-        assert_eq!(lines.first().copied(), Some("-----BEGIN TEST OBJECT-----"));
-        assert_eq!(lines.last().copied(), Some("-----END TEST OBJECT-----"));
-        assert_eq!(
-            lines.get(1).map(|line| line.len()),
-            Some(64),
-            "first base64 PEM line must be wrapped at 64 characters"
-        );
-        assert_eq!(
-            lines.get(2).map(|line| line.len()),
-            Some(4),
-            "remaining base64 PEM line must preserve the tail"
-        );
+    fn sm2_pem_labels_wrapping_and_line_endings_match_der() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let private = Sm2PrivateKey::from_seed("export", b"SM2 PEM wrapping").unwrap();
+        let public = private.public_key();
+        for (label, pem, der) in [
+            (
+                "PUBLIC KEY",
+                public.to_public_key_pem().unwrap(),
+                public.to_public_key_der().unwrap(),
+            ),
+            (
+                "PRIVATE KEY",
+                private.to_pkcs8_pem().unwrap(),
+                private.to_pkcs8_der().unwrap(),
+            ),
+        ] {
+            let mut body = vec![0; der.len().div_ceil(3) * 4];
+            let written = STANDARD.encode_slice(&der, &mut body).unwrap();
+            assert_eq!(written, body.len());
+            let mut expected = format!("-----BEGIN {label}-----\n");
+            for line in body.chunks(64) {
+                expected.push_str(std::str::from_utf8(line).unwrap());
+                expected.push('\n');
+            }
+            expected.push_str(&format!("-----END {label}-----\n"));
+            assert_eq!(pem, expected);
+        }
     }
     #[test]
     fn sm2_compute_z_matches_annex_example() {

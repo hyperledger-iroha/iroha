@@ -931,19 +931,22 @@ pub mod json {
     }
 
     impl Error {
-        #[inline]
+        #[cold]
+        #[inline(never)]
         pub fn missing_field(field: impl Into<String>) -> Self {
             Self::MissingField {
                 field: field.into(),
             }
         }
-        #[inline]
+        #[cold]
+        #[inline(never)]
         pub fn duplicate_field(field: impl Into<String>) -> Self {
             Self::DuplicateField {
                 field: field.into(),
             }
         }
-        #[inline]
+        #[cold]
+        #[inline(never)]
         pub fn unknown_field(field: impl Into<String>) -> Self {
             Self::UnknownField {
                 field: field.into(),
@@ -1021,7 +1024,7 @@ pub mod json {
     #[doc(hidden)]
     pub use bounded::{
         write_json_container, write_json_field_prefix, write_json_field_value,
-        write_json_named_field, write_json_variant_header,
+        write_json_named_field, write_json_unit_variant, write_json_variant_header,
     };
     pub use bounded_frame_hex::{write_canonical_json_hex_to, write_frame_json_hex_to};
     #[doc(hidden)]
@@ -3628,23 +3631,36 @@ pub mod json {
             _ => None,
         }
     }
+    const U128_DECIMAL_DIGITS: usize = 39;
+
+    /// Write digit pairs backwards, using one wide division per pair.
+    #[inline(never)]
+    fn format_u128_decimal(mut value: u128, buffer: &mut [u8; U128_DECIMAL_DIGITS]) -> &str {
+        let mut start = buffer.len();
+        while value >= 100 {
+            let pair = (value % 100) as u8;
+            value /= 100;
+            start -= 2;
+            buffer[start] = b'0' + pair / 10;
+            buffer[start + 1] = b'0' + pair % 10;
+        }
+        let leading = value as u8;
+        start -= 1;
+        buffer[start] = b'0' + leading % 10;
+        if leading >= 10 {
+            start -= 1;
+            buffer[start] = b'0' + leading / 10;
+        }
+        // SAFETY: every byte in this suffix was written above as an ASCII digit.
+        unsafe { std::str::from_utf8_unchecked(&buffer[start..]) }
+    }
+
     #[inline]
-    fn write_u128_json(out: &mut String, mut v: u128) {
-        const BUF_LEN: usize = 39; // ceil(log10(2^128))
-        let mut buf = [0u8; BUF_LEN];
-        let mut i = buf.len();
-        if v == 0 {
-            out.push('0');
-            return;
-        }
-        while v > 0 {
-            let d = (v % 10) as u8;
-            v /= 10;
-            i -= 1;
-            buf[i] = b'0' + d;
-        }
-        unsafe {
-            out.push_str(std::str::from_utf8_unchecked(&buf[i..]));
+    fn write_u128_json(out: &mut String, value: u128) {
+        if value < 10 {
+            out.push(char::from(b'0' + value as u8));
+        } else {
+            out.push_str(format_u128_decimal(value, &mut [0; U128_DECIMAL_DIGITS]));
         }
     }
     #[inline]
@@ -4795,6 +4811,7 @@ pub mod json {
         /// Returns the field's decoding error, or a duplicate-field error before
         /// reading the value when the field was already present.
         #[doc(hidden)]
+        #[inline(never)]
         pub fn parse_named_field<T: JsonDeserialize>(
             &mut self,
             slot: &mut Option<T>,
@@ -4803,6 +4820,19 @@ pub mod json {
             if slot.is_some() {
                 return Err(Error::duplicate_field(key));
             }
+            self.parse_field_value(slot)
+        }
+
+        /// Decode a field into its slot after its wire name was accepted.
+        ///
+        /// # Errors
+        /// Propagates the value decoder's error without updating the slot.
+        #[doc(hidden)]
+        #[inline(never)]
+        pub fn parse_field_value<T: JsonDeserialize>(
+            &mut self,
+            slot: &mut Option<T>,
+        ) -> Result<(), Error> {
             *slot = Some(T::json_deserialize(self)?);
             Ok(())
         }
@@ -4811,28 +4841,76 @@ pub mod json {
         pub fn preflight_array_entries(&mut self) -> Result<usize, Error> {
             self.preflight_container_entries(b'[')
         }
-        /// Read the next key of a derived JSON object, consuming its colon.
+        /// Visit a derived object's fields in input order after checking its resource limits.
         ///
-        /// Pass `first` when entering the object so its entries are checked before
-        /// reading any fields. After decoding each value, pass `false` to consume
-        /// the delimiter. A closing brace ends the object and returns `None`.
+        /// The callback starts at the value following each key and consumes that value.
         ///
         /// # Errors
-        /// Propagates lexical, resource-limit, key, and delimiter errors.
+        /// Propagates the first preflight, key, value, or delimiter error.
         #[doc(hidden)]
-        pub fn next_object_field(&mut self, first: bool) -> Result<Option<KeyRef<'a>>, Error> {
-            if first {
-                self.preflight_object_entries()?;
-                self.expect(b'{')?;
-                if self.try_consume_char(b'}')? {
-                    return Ok(None);
-                }
-            } else if !self.try_consume_char(b',')? {
-                self.expect(b'}')?;
-                return Ok(None);
+        pub fn visit_object_fields(
+            &mut self,
+            field: &mut dyn FnMut(&mut Self, KeyRef<'a>) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            self.preflight_object_entries()?;
+            self.expect(b'{')?;
+            if self.try_consume_char(b'}')? {
+                return Ok(());
             }
-            self.parse_key().map(Some)
+            loop {
+                let key = self.parse_key()?;
+                field(self, key)?;
+                if !self.try_consume_char(b',')? {
+                    return self.expect(b'}');
+                }
+            }
         }
+        /// Dispatch known fields to their declaration indices after object preflight.
+        ///
+        /// Entry `i` holds the end of name `i` in `names` and the declaration
+        /// index of the `i`th name in lexical order. The derive supplies distinct
+        /// names, valid UTF-8 boundaries, and one zeroed bit per distinct name.
+        ///
+        /// # Errors
+        /// Propagates the original preflight, field, unknown-key or delimiter error.
+        #[doc(hidden)]
+        pub fn visit_indexed_object_fields(
+            &mut self,
+            names: &str,
+            entries: &[(u16, u16)],
+            deny_unknown_fields: bool,
+            seen: &mut [u64],
+            read: &mut dyn FnMut(&mut Self, u16) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            let name_at = |index: usize| {
+                let start = if index == 0 { 0 } else { entries[index - 1].0 };
+                &names.as_bytes()[usize::from(start)..usize::from(entries[index].0)]
+            };
+            let mut next = 0;
+            self.visit_object_fields(&mut |parser, key| {
+                let key = key.as_str();
+                let index = if next < entries.len() && name_at(next) == key.as_bytes() {
+                    next as u16
+                } else {
+                    match entries.binary_search_by(|&(_, index)| {
+                        name_at(usize::from(index)).cmp(key.as_bytes())
+                    }) {
+                        Ok(position) => entries[position].1,
+                        Err(_) if deny_unknown_fields => return Err(Error::unknown_field(key)),
+                        Err(_) => return parser.skip_value_lexical(),
+                    }
+                };
+                let word = &mut seen[usize::from(index) / 64];
+                let mask = 1u64 << (index % 64);
+                if *word & mask != 0 {
+                    return Err(Error::duplicate_field(key));
+                }
+                *word |= mask;
+                next = usize::from(index) + 1;
+                read(parser, index)
+            })
+        }
+
         /// Borrow the exact source spelling of the next JSON value.
         ///
         /// The value boundary is found with the allocation-free bounded lexical scanner. This is
@@ -5135,66 +5213,41 @@ pub mod json {
             &mut self,
             parse_owned: impl FnOnce(&mut Parser<'a>) -> Result<B, E>,
         ) -> Result<KeyRef<'a, B>, E> {
-            self.skip_ws();
-            let pre = self.i;
             self.expect(b'"')?;
             let start = self.i;
-            let bytes = self.s;
-            let mut i = start;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'"' {
-                    // No escapes encountered; borrow directly from input
-                    let slice = &bytes[start..i];
-                    self.i = i + 1;
-                    // Consume the mandatory colon after the key
-                    self.skip_ws();
-                    match self.bump() {
-                        Some(b':') => {}
-                        _ => {
-                            let (byte, line, col) = self.pos_meta(self.i);
-                            return Err(Error::WithPos {
-                                msg: "expected :",
-                                byte,
-                                line,
-                                col,
-                            }
-                            .into());
-                        }
-                    }
-                    let st = std::str::from_utf8(slice).map_err(|_| Error::InvalidUtf8)?;
-                    check_json_string_length(st.len())?;
-                    return Ok(KeyRef::Borrowed(st));
-                }
-                if b == b'\\' || b < 0x20 {
-                    break;
-                }
-                i += 1;
+            let end = start + preflight::plain_string_prefix(&self.s[start..]);
+            if self.s.get(end) == Some(&b'"') {
+                self.i = end + 1;
+                self.consume_key_colon()?;
+                // Both endpoints adjoin ASCII quotes in the original UTF-8 input.
+                let key = &self.input()[start..end];
+                check_json_string_length(key.len())?;
+                return Ok(KeyRef::Borrowed(key));
             }
             // Slow path: re-parse from the opening quote using the general string parser
-            let mut tmp = Parser::new_at(
-                // SAFETY: Parser holds the same original string underlying `self.s`.
-                unsafe { std::str::from_utf8_unchecked(self.s) },
-                pre,
-            );
+            let mut tmp = Parser::new_at(self.input(), start - 1);
             let s = parse_owned(&mut tmp)?;
             self.i = tmp.i;
-            // Consume the mandatory colon after the key
-            self.skip_ws();
-            match self.bump() {
-                Some(b':') => {}
-                _ => {
-                    let (byte, line, col) = self.pos_meta(self.i);
-                    return Err(Error::WithPos {
-                        msg: "expected :",
-                        byte,
-                        line,
-                        col,
-                    }
-                    .into());
-                }
-            }
+            self.consume_key_colon()?;
             Ok(KeyRef::Owned(s))
+        }
+        fn consume_key_colon(&mut self) -> Result<(), Error> {
+            // Compact JSON places the colon immediately after the closing quote.
+            if self.peek() == Some(b':') {
+                self.i += 1;
+                return Ok(());
+            }
+            self.skip_ws();
+            if self.bump() == Some(b':') {
+                return Ok(());
+            }
+            let (byte, line, col) = self.pos_meta(self.i);
+            Err(Error::WithPos {
+                msg: "expected :",
+                byte,
+                line,
+                col,
+            })
         }
     }
     /// Trait for types that can be deserialized from JSON using the simple parser.
@@ -9520,7 +9573,18 @@ where
 }
 /// Deserialize an object from a stream, validating header and checksum without
 /// buffering the entire input.
-pub fn deserialize_stream<R: Read, T>(mut reader: R) -> Result<T, Error>
+pub fn deserialize_stream<R: Read, T>(reader: R) -> Result<T, Error>
+where
+    T: NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    deserialize_stream_with_window(reader, None)
+}
+
+fn deserialize_stream_with_window<R: Read, T>(
+    mut reader: R,
+    window_log_max: Option<u32>,
+) -> Result<T, Error>
 where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
@@ -9566,6 +9630,9 @@ where
             #[cfg(feature = "compression")]
             {
                 let mut decoder = zstd::Decoder::new(reader)?.single_frame();
+                if let Some(log) = window_log_max {
+                    decoder.window_log_max(log)?;
+                }
                 let mut buf = [0u8; 64 * 1024];
                 let mut remaining = payload_len;
                 while remaining > 0 {
@@ -9587,7 +9654,7 @@ where
             }
             #[cfg(not(feature = "compression"))]
             {
-                let _ = reader;
+                let _ = (reader, window_log_max);
                 return Err(std::io::Error::other("compression support disabled").into());
             }
         }

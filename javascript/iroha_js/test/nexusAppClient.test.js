@@ -703,12 +703,16 @@ test("NexusAppClient accepts the complete default browser Connect approval proof
       };
     },
   };
-  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
-
-  const approval = await client.awaitApproval({
-    sid: "sid-browser-proof",
-    appSession,
+  const detachedSession = { sid: "sid-browser-proof", appSession };
+  const clientWithoutNetwork = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  await assert.rejects(clientWithoutNetwork.awaitApproval(detachedSession), {
+    code: "invalid_wallet_approval",
   });
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    networkId: fixtureNetworkId,
+  });
+  const approval = await client.awaitApproval(detachedSession);
 
   assert.equal(approval.accountId, fixture.transfer_input.authority);
   assert.deepEqual(approval.signingPublicKey, fixturePublicKey);

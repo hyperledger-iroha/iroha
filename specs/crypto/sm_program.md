@@ -49,13 +49,23 @@ uses the original coordinate bytes when it computes the SM2 identity digest
 and curve constants. Each key supplies its own coordinates, and every other
 identifier uses its exact bytes and bit length.
 
+SM2 signing and public-key derivation use RustCrypto's shared constant-time
+fixed-generator table. Deriving a compact public key writes the identifier
+and uncompressed point directly into its final buffer. Each private key
+captures the identifier selected at construction. Keys with the standard
+identifier borrow its fixed bytes, and other keys own their identifier.
+
 The ARM SM3 helper borrows full message blocks, uses a rolling schedule and
 reuses one 64-byte padding block. Portable SM4-GCM uses RustCrypto CTR and
 GHASH with a detached tag. On AArch64 with SM4 NEON enabled, complete
 64-byte groups use four parallel counters, and the portable counter
-handles the final 0–63 bytes. Decryption authenticates borrowed ciphertext before
-allocating plaintext. SM4-CCM builds its two initial blocks once per message
-and shares one implementation across the seven nonce and seven tag sizes.
+handles the final 0–63 bytes. Decryption authenticates borrowed ciphertext
+before allocating plaintext. SM4-CCM retains its 16-byte B0 header, derives A0
+from its nonce and length flags and shares one implementation across the seven
+nonce and seven tag sizes.
+On AArch64, CCM also runs complete counter groups through the NEON kernel,
+starting at A1. Its full-width portable counter handles the tail or a request
+that crosses the low 32-bit counter boundary.
 The SM4 regression suite checks exact ciphertext and tags against
 [RFC 8998 Appendix A](https://www.rfc-editor.org/rfc/rfc8998.html#appendix-A).
 

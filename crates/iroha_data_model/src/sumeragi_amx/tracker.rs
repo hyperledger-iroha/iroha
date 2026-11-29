@@ -33,8 +33,8 @@ use crate::{
     DeriveJsonDeserialize, DeriveJsonSerialize,
     sumeragi::epoch::ValidatorEpochContextV1,
     sumeragi_finality::{
-        CertifiedResultScope, CertifiedResultV1, ExecutionResultCommitment, FinalityValidator,
-        MAX_RESULT_PREIMAGE_BYTES, ProofCrypto, core_epoch, result_of_preimage,
+        CertifiedResultScope, CertifiedResultV1, EpochValidationScope, ExecutionResultCommitment,
+        MAX_RESULT_PREIMAGE_BYTES, ProofCrypto, result_of_preimage,
     },
 };
 
@@ -215,11 +215,14 @@ impl AmxForeignInstanceV1 {
                 .map(|index| &decision_contexts[index])
                 .map_err(|_| error)
         })?;
-        let epoch = core_epoch(context).map_err(|error| AmxError::Anchor(error.to_string()))?;
         need(
             header.instance.0 == self.instance,
             "the block belongs to another instance",
         )?;
+        let mut validation = EpochValidationScope::new();
+        let epoch = validation
+            .core_epoch(context)
+            .map_err(|error| AmxError::Anchor(error.to_string()))?;
         need(
             header.epoch == epoch.id && epoch.contains(header.height),
             "the block is outside its tracked epoch context",
@@ -227,23 +230,23 @@ impl AmxForeignInstanceV1 {
         let qc: Qc =
             norito::core::classify_decode_attempt(|| norito::decode_canonical(&block.commit_qc))
                 .map_err(|error| super::proof_codec_error(error, "commit certificate"))?;
-        let validators: Vec<FinalityValidator> = context
-            .committee
-            .iter()
-            .map(|member| FinalityValidator {
-                public_key: member.validator.public_key().clone(),
-                proof_of_possession: member.proof_of_possession.clone(),
-            })
-            .collect();
-        let (crypto, committee) =
-            ProofCrypto::new(&validators).map_err(|error| AmxError::Anchor(error.to_string()))?;
-        let block_hash = header.hash(&crypto);
         need(
             qc.kind == VoteKind::Commit
                 && qc.instance == header.instance
                 && qc.epoch == header.epoch
-                && qc.height == header.height
-                && qc.block_hash == block_hash,
+                && qc.height == header.height,
+            "the certificate is not a CommitQC of this header",
+        )?;
+        let (crypto, committee) = ProofCrypto::from_keys(context.committee.iter().map(|member| {
+            (
+                member.validator.public_key(),
+                member.proof_of_possession.as_slice(),
+            )
+        }))
+        .map_err(|error| AmxError::Anchor(error.to_string()))?;
+        let block_hash = header.hash(&crypto);
+        need(
+            qc.block_hash == block_hash,
             "the certificate is not a CommitQC of this header",
         )?;
         Verifier::new(&crypto, &header.instance, &epoch.id, &committee)
@@ -255,8 +258,17 @@ impl AmxForeignInstanceV1 {
         )?;
         // AMX tracks both the global coordinator and foreign roots. Preserve the original
         // registered scope; the offered X cannot select or widen that authority.
-        let certified_result = CertifiedResultV1::decode(&block.result_preimage, self.result_scope)
-            .map_err(super::certified_result_error)?;
+        // An enclosing decoder owns the cumulative allowance for both original passes.
+        // Outside such a scope, exact epoch equality can reuse the tracked BLS validation.
+        if norito::core::decode_limits_active() {
+            validation = EpochValidationScope::new();
+        }
+        let certified_result = CertifiedResultV1::decode_with_validation(
+            &block.result_preimage,
+            self.result_scope,
+            &mut validation,
+        )
+        .map_err(super::certified_result_error)?;
         let commitment = certified_result.commitment();
         need(
             commitment.height == header.height && commitment.schedule.current == *context,

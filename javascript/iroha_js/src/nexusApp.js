@@ -525,7 +525,8 @@ function projectBrowserConnectApproval(value, preview, config) {
       preview, "networkId", "Connect preview", "invalid_wallet_approval",
     )?.value;
     const expectedNetwork = previewNetwork ?? config.networkId;
-    if (expectedNetwork !== undefined && !approval.networkId.equals(expectedNetwork)) {
+    networkIdBytes(expectedNetwork, "expected browser Connect session networkId");
+    if (!approval.networkId.equals(expectedNetwork)) {
       throw new TypeError("browser Connect approval belongs to another network");
     }
     if (Object.hasOwn(approval, "nativeIdentity")) {

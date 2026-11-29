@@ -143,6 +143,122 @@ fn publish(
 }
 
 #[test]
+fn checkpoint_storage_restores_exact_signed_bytes_and_uses_file_digest_for_cas() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("pending");
+    let native = NativeFinalityFixture::new();
+    let owner = open(&path, &native, 1);
+    let slot = Slot::LiveApproval;
+    let stored_digest = publish(&owner, &slot, None, Progress::LiveApproval, &native).unwrap();
+    let stored = owner
+        .directory
+        .read_optional(LIVE, MAX_PENDING_RECORD_BYTES)
+        .unwrap()
+        .unwrap();
+    let header = norito::core::Header::read(stored.as_slice()).unwrap();
+    assert_eq!(header.layout(), norito::core::WireLayout::Dense);
+    assert_eq!(header.compression, norito::Compression::Zstd);
+    let envelope = Envelope::read_storage(&stored).unwrap();
+    let canonical = norito::encode_canonical(&envelope).unwrap();
+    assert!(stored.len() <= canonical.len() / 2);
+    assert_eq!(domain_digest(DIGEST_DOMAIN, &[&stored]), stored_digest);
+    drop(owner);
+    let owner = open(&path, &native, 1);
+    let restored = owner.load(&slot).unwrap().unwrap();
+    assert_eq!(restored.tip.unwrap().height(), native.latest().height());
+    assert_eq!(restored.digest, stored_digest);
+
+    // An issued canonical record remains recoverable byte-for-byte. Its physical CAS
+    // token still names its own original, even when both forms bind the same signed body.
+    owner
+        .directory
+        .write_atomic(LIVE, &canonical, PublishMode::Replace)
+        .unwrap();
+    let canonical_digest = domain_digest(DIGEST_DOMAIN, &[&canonical]);
+    assert_ne!(canonical_digest, stored_digest);
+    let restored = owner.load(&slot).unwrap().unwrap();
+    assert_eq!(restored.digest, canonical_digest);
+    assert_eq!(restored.tip.unwrap().height(), native.latest().height());
+    assert!(matches!(
+        publish(
+            &owner,
+            &slot,
+            Some(&stored_digest),
+            Progress::LiveApproval,
+            &native
+        ),
+        Err(CustodyError::Conflict)
+    ));
+    publish(
+        &owner,
+        &slot,
+        Some(&canonical_digest),
+        Progress::LiveApproval,
+        &native,
+    )
+    .unwrap();
+}
+
+#[test]
+fn storage_envelope_checks_expansion_before_allocation_and_consumes_exactly_one_frame() {
+    let envelope = Envelope {
+        body: (0_u32..16384).flat_map(u32::to_le_bytes).collect(),
+        signature: Signature::try_new(key(75).private_key(), b"storage bounds").unwrap(),
+    };
+    let stored = envelope.storage_bytes().unwrap();
+    let header = norito::core::Header::read(stored.as_slice()).unwrap();
+    assert_eq!(header.compression, norito::Compression::Zstd);
+    let mut trailing = stored.clone();
+    trailing.push(0);
+    assert!(Envelope::read_storage(&trailing).is_err());
+    assert!(Envelope::read_storage(&stored[..stored.len() - 1]).is_err());
+    let mut concatenated = stored.clone();
+    concatenated.extend_from_slice(&stored[norito::core::Header::SIZE..]);
+    assert!(Envelope::read_storage(&concatenated).is_err());
+    let mut forged = stored[..norito::core::Header::SIZE].to_vec();
+    forged[23..31].copy_from_slice(&(MAX_PENDING_RECORD_BYTES as u64).to_le_bytes());
+    assert!(matches!(
+        Envelope::read_storage(&forged),
+        Err(CustodyError::Capacity)
+    ));
+    forged[23..31].copy_from_slice(&(1_u64 << 20).to_le_bytes());
+    assert!(matches!(
+        Envelope::read_storage(&forged),
+        Err(CustodyError::Capacity)
+    ));
+
+    // The complete body exceeds eight times the file size. Structural limits follow
+    // the checked expanded header while the allocation budget still follows the file.
+    let mut seed = 0x82b7_u32;
+    let block: Vec<_> = (0..8192)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    let repeated = Envelope {
+        body: block.repeat(12),
+        signature: envelope.signature.clone(),
+    };
+    let stored = repeated.storage_bytes().unwrap();
+    assert!((9 * stored.len()..16 * stored.len()).contains(&repeated.body.len()));
+    assert_eq!(Envelope::read_storage(&stored).unwrap().body, repeated.body);
+
+    // A highly compressible original can exceed a short physical frame's decoder budget.
+    // Publication keeps an independently readable original under the same hard bound.
+    let oversized_expansion = Envelope {
+        body: vec![0; 256 * 1024],
+        ..envelope
+    };
+    let stored = oversized_expansion.storage_bytes().unwrap();
+    let decoded = Envelope::read_storage(&stored).unwrap();
+    assert_eq!(decoded.body, oversized_expansion.body);
+    assert_eq!(decoded.signature, oversized_expansion.signature);
+}
+
+#[test]
 fn signed_pending_slots_reserve_capacity_and_resume_originals_when_full() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");
@@ -301,7 +417,7 @@ fn signed_pending_custody_refuses_key_source_root_purpose_and_byte_substitution(
         ),
         Err(CustodyError::Binding)
     ));
-    let mut envelope: Envelope = norito::decode_canonical(&original).unwrap();
+    let mut envelope = Envelope::read_storage(&original).unwrap();
     envelope.signature = Signature::try_new(
         owner.key.private_key(),
         &domain_digest(b"different-local-purpose", &[&envelope.body]),

@@ -6,7 +6,7 @@
 //! budgets, with deterministic ties by smaller owned scratch. Dimensions, input
 //! shapes, key accesses and arithmetic counts belong to the immutable public plan.
 //! Baby residue buffers are transformed once per request; diagonal products are
-//! accumulated in evaluation form and only completed giant leaves are inverted.
+//! accumulated directly into each evaluation-form leaf, then the completed leaf is inverted.
 //! No request-dependent transformed storage survives this call. The owner prepares
 //! private matrices outside an observable request. This is arithmetic only:
 //! input/key authentication, scalar-subalgebra membership, circuit privacy and
@@ -209,7 +209,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
             size_of::<Vec<u32>>(),
             mul(bits, size_of::<u32>())?,
             super::metadata::transfer_scratch(profile)?,
-            super::metadata::encoding_scratch(slots)?,
+            size_of::<SlotEncoding>(),
         ])?;
         Ok(super::PlanMetadataRequirement {
             inline_bytes: size_of::<Self>(),
@@ -753,46 +753,52 @@ impl NttCiphertext {
         })
     }
 
-    fn multiply_plain(
+    fn accumulate_plain_product(
         &self,
         profile: &BgvProfile,
         plaintext: &Plaintext,
-    ) -> Result<Self, BgvError> {
-        if &self.identity != profile.identity() {
+        partial: &mut Option<Self>,
+    ) -> Result<(), BgvError> {
+        if &self.identity != profile.identity()
+            || partial
+                .as_ref()
+                .is_some_and(|sum| sum.identity != self.identity)
+        {
             return Err(BgvError::ProfileMismatch);
         }
         plaintext.check_profile(profile)?;
         self.shape
             .plaintext_precision()
             .check_same(plaintext.plaintext_precision())?;
-        let shape = profile.plan_mul_plain(&self.shape, plaintext.bound())?;
+        let product = profile.plan_mul_plain(&self.shape, plaintext.bound())?;
+        let shape = match partial {
+            Some(sum) => profile.plan_add(&sum.shape, &product)?,
+            None => product,
+        };
         let plan_of = |limb| profile.main_plan(limb);
-        let mut multiplier = plaintext.centered_residues(profile, shape.level() + 1);
+        let limbs = shape.level() + 1;
+        let mut multiplier = plaintext.centered_residues(profile, limbs);
         multiplier.forward(plan_of)?;
         #[cfg(test)]
-        tests::observe_transforms(shape.level() + 1, 0);
-        let mut components = self.components.clone();
-        for component in &mut components {
-            component.pointwise_mul_assign(&multiplier, plan_of)?;
+        tests::observe_transforms(limbs, 0);
+        if let Some(sum) = partial {
+            for (accumulator, image) in sum.components.iter_mut().zip(&self.components) {
+                accumulator.add_evaluation_product(image, &multiplier, plan_of)?;
+            }
+            sum.shape = shape;
+            #[cfg(test)]
+            tests::observe_addition();
+        } else {
+            let mut components = self.components.clone();
+            for component in &mut components {
+                component.pointwise_mul_assign(&multiplier, plan_of)?;
+            }
+            *partial = Some(Self {
+                identity: self.identity,
+                shape,
+                components,
+            });
         }
-        Ok(Self {
-            identity: self.identity,
-            shape,
-            components,
-        })
-    }
-
-    fn add_assign(&mut self, profile: &BgvProfile, other: &Self) -> Result<(), BgvError> {
-        if &self.identity != profile.identity() || other.identity != self.identity {
-            return Err(BgvError::ProfileMismatch);
-        }
-        let shape = profile.plan_add(&self.shape, &other.shape)?;
-        for (left, right) in self.components.iter_mut().zip(&other.components) {
-            left.add_assign(right, |limb| profile.main_plan(limb))?;
-        }
-        self.shape = shape;
-        #[cfg(test)]
-        tests::observe_addition();
         Ok(())
     }
 
@@ -1108,17 +1114,13 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
                         ));
                     }
                     let diagonal = plan.encoding.encode(profile, weights)?;
-                    let product = images[input_bank * plan.baby_count() + baby]
-                        .multiply_plain(profile, &diagonal)?;
+                    images[input_bank * plan.baby_count() + baby].accumulate_plain_product(
+                        profile,
+                        &diagonal,
+                        &mut partial,
+                    )?;
                     #[cfg(test)]
                     tests::observe_product();
-                    partial = Some(match partial {
-                        None => product,
-                        Some(mut sum) => {
-                            sum.add_assign(profile, &product)?;
-                            sum
-                        }
-                    });
                 }
             }
             return partial
@@ -2507,19 +2509,23 @@ mod tests {
         let image = NttCiphertext::from_ciphertext(&profile, expected.clone()).unwrap();
         let wrong_plain = Plaintext::constant(&wrong, wrong.master_plaintext(), 1).unwrap();
         assert!(matches!(
-            image.multiply_plain(&wrong, &wrong_plain),
+            image.accumulate_plain_product(&wrong, &wrong_plain, &mut None),
             Err(BgvError::ProfileMismatch)
         ));
-        let mut another = NttCiphertext::from_ciphertext(&profile, expected.clone()).unwrap();
+        let wrong_keys = key_set(&wrong, &self::plan::<1, 1>(&wrong));
+        let wrong_image =
+            NttCiphertext::from_ciphertext(&wrong, encrypt(&wrong, &wrong_keys, &[1; 128], 43))
+                .unwrap();
+        let mut partial = Some(wrong_image);
+        let plain = Plaintext::constant(&profile, profile.master_plaintext(), 1).unwrap();
         assert_eq!(
-            another.add_assign(&wrong, &image),
+            image.accumulate_plain_product(&profile, &plain, &mut partial),
             Err(BgvError::ProfileMismatch)
         );
         assert!(matches!(
             image.into_ciphertext(&wrong),
             Err(BgvError::ProfileMismatch)
         ));
-        drop(another);
         let triple = profile.tensor(&expected, &expected).unwrap();
         let before = super::super::poly::tests::cleared_words();
         assert!(matches!(
@@ -2531,6 +2537,34 @@ mod tests {
             words / 2 * 3
         );
     }
+    #[test]
+    fn accumulated_diagonals_only_retire_the_plaintext_multiplier() {
+        let profile = profile(3);
+        let plan = plan::<1, 1>(&profile);
+        let keys = key_set(&profile, &plan);
+        let input = encrypt(&profile, &keys, &[256; 128], 47);
+        let mask = Plaintext::constant(&profile, profile.master_plaintext(), 256).unwrap();
+        let product = profile.mul_plain(&input, &mask).unwrap();
+        let expected = profile.add(&product, &product).unwrap();
+        let image = NttCiphertext::from_ciphertext(&profile, input).unwrap();
+        let mut partial = None;
+        image
+            .accumulate_plain_product(&profile, &mask, &mut partial)
+            .unwrap();
+        let before = super::super::poly::tests::cleared_words();
+        image
+            .accumulate_plain_product(&profile, &mask, &mut partial)
+            .unwrap();
+        assert_eq!(
+            super::super::poly::tests::cleared_words() - before,
+            (profile.top_level() + 1) * profile.degree()
+        );
+        assert_eq!(
+            partial.unwrap().into_ciphertext(&profile).unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn prepared_map_and_ntt_owner_refuse_cross_precision_before_private_reads() {
         let profile =
@@ -2570,7 +2604,8 @@ mod tests {
             fixtures::encrypt(&profile, &keys.public, &low_plaintext, &mut entropy).unwrap();
         let ntt = NttCiphertext::from_ciphertext(&profile, low_input).unwrap();
         assert_eq!(
-            ntt.multiply_plain(&profile, &plaintext).err(),
+            ntt.accumulate_plain_product(&profile, &plaintext, &mut None)
+                .err(),
             Some(BgvError::PlaintextPrecisionMismatch)
         );
     }

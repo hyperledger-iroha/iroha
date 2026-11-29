@@ -33,7 +33,9 @@ use thiserror::Error;
 use super::{
     RAM_LFE_V1_BOUNDED_MAX_RANK, RAM_LFE_V1_MAX_INSTRUCTIONS, RAM_LFE_V1_MAX_OUTPUTS,
     RAM_LFE_V1_NORMAL_BASE_COLUMNS, RAM_LFE_V1_PLAINTEXT_MODULUS, RAM_LFE_V1_REFRESH_MAX_REFRESHES,
-    RamLfeClassV1, RamLfeNormalFormV1, RamLfeNormalGateKindV1, clearing::ClearingArray,
+    RamLfeClassV1, RamLfeNormalFormV1, RamLfeNormalGateKindV1,
+    clearing::ClearingArray,
+    normal_form::{gate_operand_offset, gate_operand_range},
 };
 
 const SLOTS: usize = 128;
@@ -48,7 +50,7 @@ const BASE_BANK: usize = PHYSICAL;
 const ONE: usize = BASE_BANK + 96;
 const ROW_CELLS: usize = INPUT_BANKS * SLOTS;
 const COLUMNS: usize = RAM_LFE_V1_NORMAL_BASE_COLUMNS + GATES;
-const OPERAND_CELLS: usize = GATES * 3 * COLUMNS;
+const OPERAND_CELLS: usize = gate_operand_offset(GATES);
 const OUTPUT_CELLS: usize = RAM_LFE_V1_MAX_OUTPUTS * COLUMNS;
 const KINDS: usize = OPERAND_CELLS + OUTPUT_CELLS;
 const READY: usize = KINDS + GATES;
@@ -59,7 +61,7 @@ const REFRESH_COLUMNS: usize = RAM_LFE_V1_NORMAL_BASE_COLUMNS + REFRESH_GATES;
 const REFRESH_PHYSICAL: usize = 384;
 const REFRESH_BASE: usize = REFRESH_PHYSICAL;
 const REFRESH_ONE: usize = REFRESH_BASE + 96;
-const REFRESH_OPERANDS: usize = REFRESH_GATES * 3 * REFRESH_COLUMNS;
+const REFRESH_OPERANDS: usize = gate_operand_offset(REFRESH_GATES);
 const REFRESH_KINDS: usize = REFRESH_OPERANDS + RAM_LFE_V1_MAX_OUTPUTS * REFRESH_COLUMNS;
 const REFRESH_PRIVATE_CELLS: usize = REFRESH_KINDS + REFRESH_GATES;
 const MODULUS: u16 = RAM_LFE_V1_PLAINTEXT_MODULUS;
@@ -224,7 +226,7 @@ impl RamLfeBgvNonlinearShapeV1 {
         }
     }
     const fn operands(self) -> usize {
-        self.gates() * 3 * self.columns()
+        gate_operand_offset(self.gates())
     }
     const fn kinds(self) -> usize {
         self.operands() + RAM_LFE_V1_MAX_OUTPUTS * self.columns()
@@ -515,7 +517,8 @@ impl DerefMut for PrivateForms {
 /// One immutable compiler bound to the original admitted nonlinear class.
 ///
 /// Canonical operands, stored aliases and ordered output snapshots are copied
-/// once into class-sized clearing storage. Every gate keeps its mixed ordinal,
+/// once into class-sized clearing storage. Gate `g` reserves three operand rows
+/// over the base columns and its `g` predecessors. Every gate keeps its mixed ordinal,
 /// including Refresh, dead and zero gates. Coefficients may be inspected only
 /// during owner-side preparation outside observable encrypted requests.
 pub struct RamLfeBgvNonlinearCompilerV1 {
@@ -594,11 +597,11 @@ impl RamLfeBgvNonlinearCompilerV1 {
                 let form = normal
                     .gate_operand(gate, operand)
                     .ok_or(RamLfeBgvNonlinearCompileErrorV1::InvalidNormalForm)?;
-                if form.len() > RAM_LFE_V1_NORMAL_BASE_COLUMNS + gate {
+                let row = gate_operand_range(gate, operand);
+                if form.len() != row.len() {
                     return Err(RamLfeBgvNonlinearCompileErrorV1::InvalidNormalForm);
                 }
-                let start = (gate * 3 + operand) * shape.columns();
-                compiler.private[start..start + form.len()].copy_from_slice(form);
+                compiler.private[row].copy_from_slice(form);
             }
             if shape == RamLfeBgvNonlinearShapeV1::Refresh {
                 continue;
@@ -724,8 +727,7 @@ impl RamLfeBgvNonlinearCompilerV1 {
     }
 
     fn operand(&self, gate: usize, operand: usize) -> &[u16] {
-        let start = (gate * 3 + operand) * self.shape.columns();
-        &self.private[start..start + self.shape.columns()]
+        &self.private[gate_operand_range(gate, operand)]
     }
 
     fn form_depth(&self, form: &[u16]) -> u16 {

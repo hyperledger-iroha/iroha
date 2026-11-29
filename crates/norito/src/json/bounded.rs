@@ -1,5 +1,8 @@
 //! Count-first, allocation-bounded JSON serialization.
-use super::{JsonObjectKey, JsonSerialize, MAX_JSON_VALUE_NESTING_DEPTH, Value, native};
+use super::{
+    JsonObjectKey, JsonSerialize, MAX_JSON_VALUE_NESTING_DEPTH, U128_DECIMAL_DIGITS, Value,
+    format_u128_decimal, native,
+};
 use std::{
     alloc::{Layout, alloc},
     collections::{BTreeMap, BTreeSet},
@@ -581,18 +584,36 @@ pub fn write_json_object_key_to<K: JsonObjectKey + ?Sized>(
 /// # Errors
 /// Propagates the first refusal and leaves every successfully entered container.
 #[doc(hidden)]
+#[inline]
 pub fn write_json_container(
     output: &mut dyn JsonWriteSink,
     open: char,
     close: char,
-    contents: &dyn Fn(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+    contents: impl FnOnce(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+) -> Result<(), BoundedJsonError> {
+    begin_json_container(output, open)?;
+    let result = contents(output);
+    finish_json_container(output, close, result)
+}
+
+fn begin_json_container(
+    output: &mut dyn JsonWriteSink,
+    open: char,
 ) -> Result<(), BoundedJsonError> {
     output.begin_container()?;
-    let result = (|| {
-        output.push(open)?;
-        contents(output)?;
-        output.push(close)
-    })();
+    if let Err(error) = output.push(open) {
+        output.end_container();
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn finish_json_container(
+    output: &mut dyn JsonWriteSink,
+    close: char,
+    contents: Result<(), BoundedJsonError>,
+) -> Result<(), BoundedJsonError> {
+    let result = contents.and_then(|()| output.push(close));
     output.end_container();
     result
 }
@@ -675,23 +696,30 @@ pub fn write_json_variant_header(
     output.push_str(if null_payload { "\":null" } else { "\":" })
 }
 
+/// Write a complete tagged enum with a null payload.
+///
+/// # Errors
+/// Returns the first refusal from the sink.
+#[doc(hidden)]
+pub fn write_json_unit_variant(
+    output: &mut dyn JsonWriteSink,
+    tag: &str,
+    variant: &str,
+    content: &str,
+) -> Result<(), BoundedJsonError> {
+    write_json_container(output, '{', '}', |output| {
+        write_json_variant_header(output, tag, variant, content, true)
+    })
+}
+
 fn visit_u128_text<E>(
-    mut value: u128,
+    value: u128,
     mut visitor: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
-    const BUFFER_LEN: usize = 39;
-    let mut buffer = [0_u8; BUFFER_LEN];
-    let mut start = buffer.len();
     if value == 0 {
         return visitor("0");
     }
-    while value > 0 {
-        start -= 1;
-        buffer[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    // SAFETY: the populated suffix contains only ASCII decimal digits.
-    visitor(unsafe { std::str::from_utf8_unchecked(&buffer[start..]) })
+    visitor(format_u128_decimal(value, &mut [0; U128_DECIMAL_DIGITS]))
 }
 fn visit_i64_text<E>(value: i64, mut visitor: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     if value < 0 {
@@ -700,22 +728,13 @@ fn visit_i64_text<E>(value: i64, mut visitor: impl FnMut(&str) -> Result<(), E>)
     visit_u128_text(u128::from(value.unsigned_abs()), visitor)
 }
 fn write_u128_to<S: JsonWriteSink + ?Sized>(
-    mut value: u128,
+    value: u128,
     output: &mut S,
 ) -> Result<(), BoundedJsonError> {
-    const BUF_LEN: usize = 39;
-    let mut buffer = [0_u8; BUF_LEN];
-    let mut start = buffer.len();
     if value == 0 {
         return output.push('0');
     }
-    while value > 0 {
-        start -= 1;
-        buffer[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    // SAFETY: the buffer suffix contains only ASCII decimal digits.
-    output.push_str(unsafe { std::str::from_utf8_unchecked(&buffer[start..]) })
+    output.push_str(format_u128_decimal(value, &mut [0; U128_DECIMAL_DIGITS]))
 }
 fn write_i64_to<S: JsonWriteSink + ?Sized>(
     value: i64,
@@ -1374,6 +1393,66 @@ mod tests {
             r#"{"kind":"named","payload":{"note":"ok","enabled":true}}"#
         );
     }
+    #[test]
+    fn decimal_boundaries_match_for_ordinary_values_and_object_keys() {
+        let powers = (0..=38).flat_map(|exponent| {
+            let power = 10_u128.pow(exponent);
+            [power - 1, power, power + 1]
+        });
+        for value in powers.chain([u128::MAX - 1, u128::MAX]) {
+            let expected = value.to_string();
+            let mut buffer = [0xff; U128_DECIMAL_DIGITS];
+            assert_eq!(format_u128_decimal(value, &mut buffer), expected);
+            let mut output = String::new();
+            super::super::write_u128_json(&mut output, value);
+            assert_eq!(output, expected);
+            let mut calls = 0;
+            visit_u128_text(value, |chunk| {
+                calls += 1;
+                assert_eq!(chunk, expected);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn checked_decimal_writes_preserve_chunk_boundaries() {
+        #[derive(Debug, PartialEq)]
+        enum Append {
+            Char(char),
+            Text(String),
+        }
+        #[derive(Default)]
+        struct RecordingSink(Vec<Append>);
+        impl JsonWriteSink for RecordingSink {
+            fn push(&mut self, value: char) -> Result<(), BoundedJsonError> {
+                self.0.push(Append::Char(value));
+                Ok(())
+            }
+            fn push_str(&mut self, text: &str) -> Result<(), BoundedJsonError> {
+                self.0.push(Append::Text(text.into()));
+                Ok(())
+            }
+        }
+        let mut sink = RecordingSink::default();
+        write_u128_to(0, &mut sink).unwrap();
+        write_u128_to(7, &mut sink).unwrap();
+        write_u128_to(u128::MAX, &mut sink).unwrap();
+        write_i64_to(i64::MIN, &mut sink).unwrap();
+        assert_eq!(
+            sink.0,
+            [
+                Append::Char('0'),
+                Append::Text("7".into()),
+                Append::Text(u128::MAX.to_string()),
+                Append::Char('-'),
+                Append::Text(i64::MIN.unsigned_abs().to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn u128_value_respects_the_exact_output_budget() {
         let value = Value::from(u128::MAX);

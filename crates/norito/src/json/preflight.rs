@@ -422,6 +422,34 @@ struct StringProfile {
     capacity_bytes: usize,
     escaped: bool,
 }
+
+/// Count the initial bytes that JSON string decoding copies verbatim.
+pub(super) fn plain_string_prefix(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::from_le_bytes([1; 8]);
+    const HIGH_BITS: u64 = u64::from_le_bytes([0x80; 8]);
+    let mut rest = bytes;
+    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+        let word = u64::from_le_bytes(*chunk);
+        // XOR with 2 permutes the controls within 0..32 and maps a quote to
+        // 32. One comparison against 33 thus recognizes both classes.
+        let controls_or_quote =
+            (word ^ u64::from_le_bytes([2; 8])).wrapping_sub(u64::from_le_bytes([33; 8]));
+        let slash = (word ^ u64::from_le_bytes([b'\\'; 8])).wrapping_sub(ONES);
+        // Both XOR masks preserve the ASCII high bit. A subtraction borrow
+        // can mark a later lane, so use only the first match in byte order.
+        let special = (controls_or_quote | slash) & !word & HIGH_BITS;
+        if special != 0 {
+            return bytes.len() - rest.len() + special.trailing_zeros() as usize / 8;
+        }
+        rest = tail;
+    }
+    bytes.len() - rest.len()
+        + rest
+            .iter()
+            .position(|&byte| matches!(byte, b'"' | b'\\' | 0..=0x1f))
+            .unwrap_or(rest.len())
+}
+
 struct Scanner<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -696,6 +724,22 @@ impl<'a> Scanner<'a> {
         let mut decoded_bytes = 0usize;
         let mut escaped = false;
         loop {
+            // A plain byte costs one decoded byte. Probe at most through the
+            // first refusal so its offset and charge match scalar decoding.
+            let limit = self.limits.max_decoded_string_bytes;
+            let remaining = &self.bytes[self.offset..];
+            let probe_len = remaining
+                .len()
+                .min((limit - decoded_bytes).saturating_add(1));
+            let plain = plain_string_prefix(&remaining[..probe_len]);
+            self.offset += plain;
+            decoded_bytes += plain;
+            self.enforce(
+                JsonPreflightResource::DecodedStringBytes,
+                decoded_bytes,
+                limit,
+            )?;
+
             let byte = self
                 .bump()
                 .ok_or_else(|| self.error(JsonPreflightSyntax::InvalidString))?;
@@ -712,8 +756,7 @@ impl<'a> Scanner<'a> {
                         _ => return Err(self.error(JsonPreflightSyntax::InvalidEscape)),
                     }
                 }
-                0x00..=0x1f => return Err(self.error(JsonPreflightSyntax::InvalidString)),
-                _ => 1,
+                _ => return Err(self.error(JsonPreflightSyntax::InvalidString)),
             };
             decoded_bytes = self.checked_add(decoded_bytes, added)?;
             self.enforce(
@@ -991,6 +1034,99 @@ mod tests {
             1 << 16,
             MAX_JSON_VALUE_NESTING_DEPTH,
         )
+    }
+    #[test]
+    fn plain_string_prefix_matches_scalar_for_every_byte_and_lane() {
+        for position in 0..24 {
+            for byte in 0..=u8::MAX {
+                // Spaces exercise subtraction borrows; high bytes belong to
+                // ordinary UTF-8 content from the string scanner's perspective.
+                let mut bytes = *b" ABC\x80\xfe\xbf  ABC\x80\xfe\xbf  ABC\x80\xfe\xbf ";
+                bytes[position] = byte;
+                for length in [position, position + 1, bytes.len()] {
+                    let input = &bytes[..length];
+                    let expected = input
+                        .iter()
+                        .position(|&b| matches!(b, 0..=0x1f | b'"' | b'\\'))
+                        .unwrap_or(length);
+                    assert_eq!(plain_string_prefix(input), expected);
+                }
+            }
+        }
+    }
+    #[test]
+    fn string_prefix_ignores_subtraction_borrows_after_the_first_match() {
+        // Adjacent bytes exercise carry propagation for both word comparisons.
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let word = [0xff, b'A', a, b, b'!', b' ', 0xff, b'Z'];
+                let expected = word
+                    .iter()
+                    .position(|&byte| matches!(byte, 0..=31 | b'"' | b'\\'));
+                assert_eq!(plain_string_prefix(&word), expected.unwrap_or(word.len()));
+            }
+        }
+    }
+    #[test]
+    fn string_runs_keep_exact_resource_and_syntax_refusals() {
+        let input = br#""abcdefgh\uD834\uDD1Eijklmnop\tqr""#;
+        let mut limits = generous();
+        for (limit, attempted, offset) in [
+            (0, 1, 2),
+            (7, 8, 9),
+            (8, 12, 21),
+            (11, 12, 21),
+            (12, 13, 22),
+            (19, 20, 29),
+            (20, 21, 31),
+            (21, 22, 32),
+            (22, 23, 33),
+        ] {
+            limits.max_decoded_string_bytes = limit;
+            assert_eq!(
+                preflight_slice(input, limits),
+                Err(JsonPreflightError::resource(
+                    JsonPreflightResource::DecodedStringBytes,
+                    attempted,
+                    limit,
+                    offset
+                ))
+            );
+        }
+        limits.max_decoded_string_bytes = 23;
+        let profile = preflight_slice(input, limits).unwrap();
+        assert_eq!(profile.decoded_string_bytes(), 23);
+        assert_eq!(profile.encoded_string_bytes(), input.len());
+        assert_eq!(profile.max_escaped_string_capacity_bytes(), 23);
+
+        limits.max_decoded_string_bytes = 8;
+        for (input, syntax, offset) in [
+            (&b"\"abcdefgh"[..], JsonPreflightSyntax::InvalidString, 9),
+            (
+                &b"\"abcdefgh\x01"[..],
+                JsonPreflightSyntax::InvalidString,
+                10,
+            ),
+            (
+                &br#""abcdefgh\x""#[..],
+                JsonPreflightSyntax::InvalidEscape,
+                11,
+            ),
+        ] {
+            assert_eq!(
+                preflight_slice(input, limits),
+                Err(JsonPreflightError::syntax(offset, syntax))
+            );
+        }
+        assert_eq!(
+            preflight_slice("\"abcdefghπ\"".as_bytes(), limits),
+            Err(JsonPreflightError::resource(
+                JsonPreflightResource::DecodedStringBytes,
+                9,
+                8,
+                10
+            ))
+        );
     }
     #[test]
     fn preserves_actionable_container_syntax_classes() {

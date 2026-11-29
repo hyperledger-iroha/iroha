@@ -1134,9 +1134,11 @@ test("createConnectAppSession handles approval and sign success", async () => {
 
   const nexusApproval = await new NexusAppClient({
     chainDiscriminant: 753,
+    networkId: NetworkId.fromBytes(new Uint8Array(32).fill(3)),
   }).awaitApproval({
     sid: preview.sidBase64Url,
     appSession: session,
+    preview,
   });
   assert.equal(nexusApproval.accountId, account.accountId);
   assert.deepEqual(nexusApproval.signingPublicKey, Buffer.from(account.publicKey));
@@ -2030,13 +2032,15 @@ test("browser-only Connect verifies approval and raw signature using native Tori
   }));
   const approval = await session.waitForApproval();
   assert.equal(approval.accountId, account.accountId);
-  const project = (networkId) => new browser.NexusAppClient({
-    baseUrl: "https://taira.sora.org", chainDiscriminant: 753, networkId,
+  const project = (networkId, baseUrl = "https://taira.sora.org") => new browser.NexusAppClient({
+    baseUrl, chainDiscriminant: 753, networkId,
   }).awaitApproval({ sid: preview.sidBase64Url, appSession: session });
   await assert.rejects(project(browser.NetworkId.parse(preview.networkId.literal)), (error) =>
     error.code === "invalid_account_id" && error.cause?.nativeStatus === "browser_unavailable");
   await assert.rejects(project(browser.NetworkId.fromBytes(new Uint8Array(32).fill(3))), (error) =>
     error.code === "invalid_wallet_approval" && error.cause?.message.includes("another network"));
+  await assert.rejects(project(preview.networkId, "https://other-torii.example"), (error) =>
+    error.code === "invalid_wallet_approval" && error.cause?.message.includes("exact account, network and Torii URL"));
   const auth = await browser.createConnectCanonicalRequestAuth(session);
   const message = Uint8Array.of(1, 2, 3);
   const signature = auth.sign({ message });

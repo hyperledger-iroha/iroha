@@ -2872,6 +2872,20 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   Proof construction rejects a write set whose path does not match the canonical result's
   ordinary-write root; omitted mandatory context writes therefore fail before relay. The
   receiving tracker separately authenticates the certificate and its result-preimage binding.
+  The AMX proof builders sort key digests once in tree-bit order. The portable builder
+  splits contiguous ranges at their first differing bit and hashes through every unary
+  level. The funded archive reader folds adjacent sibling pairs in place using one
+  charged node per original write. Both keep the last write of each key. Verification
+  checks the bitmap population and all sibling hash markers before hashing the value.
+  Run `cargo bench -p iroha_data_model --bench amx_write_proof` for root construction,
+  proof construction, verification and malformed-path rejection costs.
+  The AMX tracker checks the source instance before validating the epoch. When every context
+  field, ordered key and proof of possession matches, the certified-result check can reuse
+  the epoch validation from the same proof. An enclosing decoder still charges both passes
+  against its cumulative allowance. The tracker verifies the current certificate's exact
+  quorum, aggregate signature and result binding on every read.
+  Run `cargo bench -p iroha_data_model --features test-fixtures,transparent_api --bench amx_certified_block`
+  to measure verification and wrong-instance rejection on a signed four-validator block.
   The mandatory native context archive retains each root executor's complete original write
   sets. `iroha_core::sumeragi::amx::amx_record_proof` authenticates the exact historical carrier
   and archive root before serving records, including after deadline pruning and certified
