@@ -308,3 +308,135 @@ fn stable_bounded_sidecar_read_refuses_post_admission_fifo_without_a_writer() {
     );
     assert_eq!(early, Ok(true), "FIFO must be refused without any writer");
 }
+
+#[cfg(unix)]
+#[test]
+fn bounded_commit_marker_walks_the_occupied_leaf_at_each_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let path = root.join(super::COUNT_FILE_NAME);
+    std::fs::write(&path, b"marker").unwrap();
+    let direct = super::Kura::observe_canonical_marker(&root, &path)
+        .unwrap()
+        .unwrap();
+    let general = super::Kura::admit_regular_sidecar_metadata(&root, &path, &root)
+        .unwrap()
+        .unwrap();
+    assert!(super::Kura::stable_sidecar_metadata_unchanged(
+        &direct, &general
+    ));
+
+    super::SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|count| count.set(Some(0)));
+    let snapshot = super::Kura::read_regular_sidecar_snapshot_for(&root, &path, &root, 6);
+    let walks = super::SIDECAR_DIRECTORY_CANONICALIZATIONS.with(|count| count.take());
+    assert_eq!(snapshot.unwrap().unwrap().bytes, b"marker");
+    assert_eq!(walks, Some(0), "the leaf walk already resolved its parent");
+
+    let replacement = root.join("replacement");
+    std::fs::write(&replacement, b"marker").unwrap();
+    let changed = super::Kura::read_regular_sidecar_snapshot_for_with_admission_hook(
+        &root,
+        &path,
+        &root,
+        6,
+        || std::fs::rename(&replacement, &path).unwrap(),
+    );
+    assert!(
+        matches!(changed, Err(super::Error::IO(error, _)) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_commit_marker_preserves_ancestor_alias_and_rejects_linked_leaf() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let parent = base.join("parent");
+    let root = parent.join("store");
+    std::fs::create_dir_all(&root).unwrap();
+    let real = root.join(super::COUNT_FILE_NAME);
+    std::fs::write(&real, b"marker").unwrap();
+    let alias = base.join("alias");
+    symlink(&parent, &alias).unwrap();
+    let root = alias.join("store");
+    let path = root.join(super::COUNT_FILE_NAME);
+    assert!(
+        super::Kura::observe_canonical_marker(&root, &path)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        super::Kura::read_regular_sidecar_bytes_for(&root, &path, &root, 6)
+            .unwrap()
+            .unwrap(),
+        b"marker"
+    );
+    let original = parent.join("saved");
+    std::fs::rename(&real, &original).unwrap();
+    std::fs::hard_link(&original, &real).unwrap();
+    assert!(
+        matches!(super::Kura::read_regular_sidecar_bytes_for(&root, &path, &root, 6),
+        Err(super::Error::IO(error, _)) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+    std::fs::remove_file(&real).unwrap();
+    symlink(&original, &real).unwrap();
+    assert!(
+        matches!(super::Kura::read_regular_sidecar_bytes_for(&root, &path, &root, 6),
+        Err(super::Error::IO(error, _)) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+    std::fs::remove_file(&real).unwrap();
+    assert!(
+        super::Kura::read_regular_sidecar_bytes_for(&root, &path, &root, 6)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bounded_commit_marker_observes_ancestor_attribute_permissions() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let ancestor = std::fs::canonicalize(temp.path()).unwrap().join("ancestor");
+    let root = ancestor.join("journal");
+    std::fs::create_dir_all(&root).unwrap();
+    let marker = root.join(super::COUNT_FILE_NAME);
+    std::fs::write(&marker, b"marker").unwrap();
+    // Search permission still permits a lookup of the descendant. The platform
+    // resolver also requests read-attribute access on intermediate directories.
+    let result = super::Kura::read_regular_sidecar_snapshot_for_with_admission_hook(
+        &root,
+        &marker,
+        &root,
+        6,
+        || {
+            assert!(
+                Command::new("/bin/chmod")
+                    .args(["+a", "everyone deny readattr"])
+                    .arg(&ancestor)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        },
+    );
+    let canonical = std::fs::canonicalize(&marker);
+    let parent_error = std::fs::canonicalize(&root).err();
+    assert!(
+        Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(&ancestor)
+            .status()
+            .unwrap()
+            .success()
+    );
+    match canonical {
+        Ok(_) => assert_eq!(result.unwrap().unwrap().bytes, b"marker"),
+        Err(error) => {
+            let expected_path = if parent_error.is_some() { root } else { marker };
+            assert!(matches!(result, Err(super::Error::IO(actual, observed))
+                if actual.kind() == error.kind() && observed == expected_path));
+        }
+    }
+}
