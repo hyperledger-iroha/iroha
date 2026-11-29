@@ -8,7 +8,20 @@ ENV IROHA_HOME /opt/iroha
 ENV IROHA_BUILD /opt/iroha/build
 
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && \
+# apt does not retry failed fetches by default; archive.ubuntu.com
+# intermittently returns 5xx/timeouts in CI. Enable per-file retries and
+# provide apt-update-retry (5 attempts with backoff) for index updates.
+RUN echo 'Acquire::Retries "5"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' \
+        > /etc/apt/apt.conf.d/99iroha-retries && \
+    printf '%s\n' '#!/bin/sh' \
+        'for i in 1 2 3 4 5; do' \
+        '    apt-get update && exit 0' \
+        '    [ "$i" -eq 5 ] && exit 1' \
+        '    echo "apt-get update attempt $i failed, retrying..."' \
+        '    sleep $((i * 15))' \
+        'done' > /usr/local/bin/apt-update-retry && \
+    chmod +x /usr/local/bin/apt-update-retry && \
+    apt-update-retry && \
     apt-get -y --no-install-recommends install \
             apt-utils software-properties-common wget gpg-agent \
             libtool \
