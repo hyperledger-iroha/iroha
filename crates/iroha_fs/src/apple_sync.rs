@@ -36,13 +36,43 @@ struct Device {
 
 static DEVICES: Mutex<BTreeMap<u64, Device>> = Mutex::new(BTreeMap::new());
 
+fn barrier(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: the descriptor stays open for the call; F_BARRIERFSYNC reads no argument.
+        if unsafe { fcntl(file.as_raw_fd(), F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// A same-device directory sync completes this write without a process-wide fence.
+pub(crate) fn before_rename(file: &File) -> io::Result<()> {
+    match barrier(file) {
+        Err(error)
+            if matches!(
+                rustix::io::Errno::from_io_error(&error),
+                Some(
+                    rustix::io::Errno::NOTSUP
+                        | rustix::io::Errno::OPNOTSUPP
+                        | rustix::io::Errno::INVAL
+                        | rustix::io::Errno::NOTTY
+                )
+            ) =>
+        {
+            file.sync_all()
+        }
+        result => result,
+    }
+}
+
 /// Order `file`'s data and metadata before any later I/O on its device without waiting for
 /// media, and record the device for the next [`fence`].
 pub(super) fn ordered(file: &File) -> io::Result<()> {
-    // SAFETY: the descriptor stays open for the call; F_BARRIERFSYNC reads no argument.
-    if unsafe { fcntl(file.as_raw_fd(), F_BARRIERFSYNC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
+    barrier(file)?;
     let metadata = file.metadata()?;
     let mut devices = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
     match devices.get_mut(&metadata.dev()) {

@@ -19,6 +19,10 @@ impl<T> RetainedGossip<T> {
     pub fn new(payload: T, retention: PeerMessageRetentionGuard) -> Self {
         Self { payload, retention }
     }
+    /// The authenticated transport hop that supplied this complete message.
+    pub(crate) fn authenticated_via(&self) -> &iroha_model_base::peer::PeerId {
+        self.retention.authenticated_via()
+    }
     pub(crate) fn payload(&self) -> &T {
         &self.payload
     }

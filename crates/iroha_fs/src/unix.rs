@@ -23,7 +23,7 @@ mod apple_acl;
 mod apple_inventory;
 #[cfg(target_vendor = "apple")]
 #[path = "apple_sync.rs"]
-mod apple_sync;
+pub(super) mod apple_sync;
 #[cfg(all(target_vendor = "apple", test))]
 #[path = "unix/apple_sync_tests.rs"]
 mod apple_sync_tests;

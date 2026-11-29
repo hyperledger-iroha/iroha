@@ -187,7 +187,7 @@ impl HotPathFixture {
     /// A deferred attempt would measure a refusal, so it fails the sample instead.
     pub fn receive(&self, batch: TransactionGossip) {
         self.gossiper
-            .admit_transaction_gossip(&batch)
+            .admit_transaction_gossip(&batch, &mut Vec::new())
             .expect("benchmark gossip admission completes without deferral");
     }
 

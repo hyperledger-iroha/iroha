@@ -1936,6 +1936,10 @@ impl Queue {
     pub(crate) fn holds_entrypoint_frame(&self, frame_digest: &Hash) -> bool {
         self.pending_order.lock().holds_frame(frame_digest)
     }
+    /// The admitted identity of a resident input with this exact canonical frame digest.
+    pub(crate) fn resident_hash_for_frame(&self, frame: &Hash) -> Option<EntrypointHash> {
+        self.pending_order.lock().resident_hash_for_frame(frame)
+    }
     /// Privacy projection of this manifest identity in the observed State pool.
     /// A refusal leaves the accepted source and owner unchanged.
     fn admission_privacy_registry_for(
@@ -10401,10 +10405,13 @@ pub mod tests {
         let hash = tx.hash_as_entrypoint();
         let frame = Hash::new(tx.entrypoint_bytes().as_slice());
         assert!(!queue.holds_entrypoint_frame(&frame));
+        assert_eq!(queue.resident_hash_for_frame(&frame), None);
         queue.push(tx, state.view()).expect("push input");
         assert!(queue.holds_entrypoint_frame(&frame));
+        assert_eq!(queue.resident_hash_for_frame(&frame), Some(hash));
         assert!(!queue.holds_entrypoint_frame(&Hash::new(b"another canonical frame")));
         assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+        assert_eq!(queue.resident_hash_for_frame(&frame), None);
         assert!(
             !queue.holds_entrypoint_frame(&frame),
             "removal retires the frame digest with its admission"

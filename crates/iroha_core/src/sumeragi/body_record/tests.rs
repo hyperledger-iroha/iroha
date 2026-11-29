@@ -10,6 +10,7 @@ use iroha_sumeragi::{
 
 use super::*;
 use crate::sumeragi::crypto::{BlsCrypto, KeyPairSigner};
+use crate::sumeragi::durable_record_codec::FixedWriter;
 use iroha_crypto::{Algorithm, KeyPair};
 
 pub fn fixture(size: usize) -> (AvailableBody, AvailabilitySource, AllocationBudget) {
@@ -94,7 +95,7 @@ pub fn decode_record(
 
 #[test]
 fn borrowed_write_matches_the_one_owned_record_and_restores_exact_signed_material() {
-    for size in [1, 1025, 23572] {
+    for size in [1, 1025, 23572, 985572] {
         let (body, source, budget) = fixture(size);
         let payload_pointer = body.payload().as_slice().as_ptr();
         let frame_pointer = body.availability().as_slice().as_ptr();
@@ -107,7 +108,11 @@ fn borrowed_write_matches_the_one_owned_record_and_restores_exact_signed_materia
         let expected_length = norito::canonical_frame_len(&owned).unwrap();
         let reserved = budget.reserved_bytes();
         let mut prepared = PreparedBodyWrite::new(body);
-        let encoded = prepared.prepare(&budget).unwrap();
+        let encoded = {
+            let _foreign =
+                norito::core::DecodeFlagsGuard::enter(norito::core::WireLayout::Dense.code());
+            prepared.prepare(&budget).unwrap()
+        };
         assert_eq!(encoded, expected);
         assert_eq!(encoded.len(), expected_length);
         assert_eq!(budget.reserved_bytes(), reserved + expected_length);

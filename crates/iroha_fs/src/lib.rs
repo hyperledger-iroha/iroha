@@ -109,6 +109,23 @@ pub fn sync_file_ordered(file: &File) -> io::Result<()> {
     platform::sync_file_ordered(file)
 }
 
+/// Order the contents of a staged file before its rename in the same directory.
+/// The caller must sync that directory durably after renaming and before acknowledging publication.
+/// On Apple a device write barrier followed by that full directory sync needs only one cache flush.
+///
+/// # Errors
+/// Returns the I/O failure if the file contents cannot be ordered before publication.
+pub fn sync_file_before_rename(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        platform::apple_sync::before_rename(file)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
+}
+
 /// Persist every ordered sync of this process, as a commit point needs before anything that
 /// depends on it leaves the process.
 ///

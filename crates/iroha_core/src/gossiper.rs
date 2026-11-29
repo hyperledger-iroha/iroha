@@ -62,6 +62,9 @@ const GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS: usize = 8;
 // A large complete admission input occupies the relay for longer than an ordinary
 // default-sized gossip frame. Pace retries by the bytes actually posted to peers.
 const GOSSIP_RESEND_PACING_QUANTUM_BYTES: usize = 256 * 1024;
+// Spend up to four ordinary retry windows on a large frame. Above that delay,
+// retain the existing one-tick-per-quantum allowance for very large frames.
+const MAX_GOSSIP_RESEND_WINDOWS: u64 = 4;
 fn tx_gossip_relay_drop_count() -> u64 {
     iroha_p2p::network::subscriber_queue_full_count()
         .saturating_add(iroha_p2p::network::post_overflow_tx_gossip_count())
@@ -624,7 +627,8 @@ impl TransactionGossiper {
         let frames = frame_bytes
             .max(1)
             .div_ceil(GOSSIP_RESEND_PACING_QUANTUM_BYTES);
-        base.max(u64::try_from(frames).unwrap_or(u64::MAX))
+        let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+        frames.max(base.saturating_mul(frames.min(MAX_GOSSIP_RESEND_WINDOWS)))
     }
     fn remember_peer_recent_sends(
         &mut self,
@@ -1365,15 +1369,33 @@ impl TransactionGossiper {
     }
     /// Borrow the authenticated original while its worker retains transport credit for retry.
     fn handle_retained_gossip(
-        &self,
+        &mut self,
         message: &RetainedGossip<Arc<TransactionGossip>>,
     ) -> Result<(), ExecutionDeferred> {
-        self.admit_transaction_gossip(message.payload())
+        let mut large_frames = Vec::new();
+        let result = self.admit_transaction_gossip(message.payload(), &mut large_frames);
+        // The immediate sender supplied these bytes, even when it forwarded another
+        // peer's message. Only remember a full frame the local queue actually retains.
+        let peer = message.authenticated_via();
+        for (frame, bytes) in large_frames {
+            if let Some(hash) = self.queue.resident_hash_for_frame(&frame) {
+                let key = PeerRecentSendKey::new(hash);
+                // Ingress continues while backpressure pauses the outgoing tick. At the
+                // cache budget, let the ordinary relay send and repair policy take over.
+                if !self.peer_recently_seen_all_keys(peer, &[key])
+                    && self.peer_recent_ring.iter().map(Vec::len).sum::<usize>()
+                        < GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT
+                {
+                    self.remember_peer_recent_sends(std::slice::from_ref(peer), &[key], bytes);
+                }
+            }
+        }
+        result
     }
-    /// One completed physical attempt using the production receive path.
+    /// One completed admission attempt using a synthetic payload.
     #[cfg(test)]
     fn handle_transaction_gossip(&self, gossip: Arc<TransactionGossip>) {
-        self.handle_retained_gossip(&RetainedGossip::synthetic_for_test(gossip))
+        self.admit_transaction_gossip(&gossip, &mut Vec::new())
             .expect("fixture gossip attempt must complete");
     }
     fn reject_oversized_incoming_batch(
@@ -1412,9 +1434,10 @@ impl TransactionGossiper {
     fn admit_transaction_gossip(
         &self,
         gossip: &TransactionGossip,
+        large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
         let mut enqueued = 0_usize;
-        let admitted = self.admit_transaction_gossip_entries(gossip, &mut enqueued);
+        let admitted = self.admit_transaction_gossip_entries(gossip, &mut enqueued, large_frames);
         if enqueued > 0 {
             self.queue.publish_teu_backlog_with_state(&self.state);
         }
@@ -1426,6 +1449,7 @@ impl TransactionGossiper {
         &self,
         gossip: &TransactionGossip,
         enqueued: &mut usize,
+        large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
         struct MaterializedGossipCandidate {
             entrypoint: TransactionEntrypoint,
@@ -1700,8 +1724,12 @@ impl TransactionGossiper {
             // Skip filter only: a byte-identical canonical frame is exactly an input this node
             // already holds. Every other frame is decoded canonically below and identified by
             // its decoded entrypoint, never by these transport bytes.
-            let frame_digest = Hash::new(tx.payload().as_slice());
-            if !batch_seen_frames.insert(frame_digest)
+            let frame_digest = Hash::new(tx.encoded.as_slice());
+            let first_frame = batch_seen_frames.insert(frame_digest);
+            if first_frame && tx.encoded.len() > GOSSIP_RESEND_PACING_QUANTUM_BYTES {
+                large_frames.push((frame_digest, tx.encoded.len()));
+            }
+            if !first_frame
                 || self.queue.holds_entrypoint_frame(&frame_digest)
                 || tx.hash().is_some_and(|known| {
                     batch_seen_hashes.contains(&known)
@@ -2494,7 +2522,8 @@ impl GossipTransaction {
     fn is_entrypoint_materialized(&self) -> bool {
         self.entrypoint.get().is_some()
     }
-    /// Borrow the exact canonical transaction entrypoint frame.
+    /// Share the exact canonical transaction entrypoint frame with a test.
+    #[cfg(test)]
     fn payload(&self) -> Arc<Vec<u8>> {
         Arc::clone(&self.encoded)
     }
@@ -3758,6 +3787,16 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         let peer: PeerId = (*PEER_KEYPAIR).public_key().clone().into();
         let (signed, _) = build_transaction("large-frame-pacing");
         let key = ordinary_send_key(signed.hash_as_entrypoint());
+        let quantum = GOSSIP_RESEND_PACING_QUANTUM_BYTES;
+        for (bytes, expected_ticks) in [
+            (1, 8),
+            (quantum, 8),
+            (quantum + 1, 16),
+            (960 * 1024, 32),
+            (8 * 1024 * 1024, 32),
+        ] {
+            assert_eq!(gossiper.peer_recent_ttl_ticks(bytes), expected_ticks);
+        }
         let frame_bytes = 10 * 1024 * 1024;
         let ttl = gossiper.peer_recent_ttl_ticks(frame_bytes);
         assert_eq!(ttl, 40);
@@ -4491,7 +4530,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
     }
     #[test]
     fn gossip_before_initial_policy_retains_original_source_then_retries_without_rejection() {
-        let gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
         // Explicit pre-initialization component fixture, not a permitted production removal.
         let budget = gossiper
             .state
@@ -4555,8 +4594,96 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
     }
 
     #[test]
+    fn large_gossip_echo_suppression_requires_the_actual_sender_and_resident_frame() {
+        use iroha_model_base::peer::Peer;
+        use iroha_p2p::peer::message::PeerMessage;
+
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).unwrap());
+        let via = Peer::new(
+            "127.0.0.1:9911".parse().unwrap(),
+            BOB_KEYPAIR.public_key().clone(),
+        );
+        let origin = Peer::new(
+            "127.0.0.1:9912".parse().unwrap(),
+            ALICE_KEYPAIR.public_key().clone(),
+        );
+        let retained = |txs: Vec<GossipTransaction>| {
+            let route = GossipRoute {
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+            };
+            let message = Arc::new(TransactionGossip {
+                routes: vec![route; txs.len()],
+                plans: vec![default_plan(); txs.len()],
+                txs,
+                plane: GossipPlane::Public,
+            });
+            let mut envelope = PeerMessage::new(via.clone(), NetworkMessage::Health, 1);
+            // Model a relay that preserved the payload's semantic origin.
+            envelope.peer = origin.clone();
+            let (_, _, _, _, guard) = envelope.into_parts();
+            RetainedGossip::new(message, guard)
+        };
+
+        let (large, _) = build_transaction(&"l".repeat(300 * 1024));
+        let large_hash = large.hash_as_entrypoint();
+        let large_key = ordinary_send_key(large_hash);
+        let (small, _) = build_transaction("small gossip keeps its normal relay policy");
+        let small_key = ordinary_send_key(small.hash_as_entrypoint());
+        let message = retained(vec![large.into(), small.into()]);
+        let frame_len = message.payload().txs[0].encoded.len();
+        assert!(frame_len > GOSSIP_RESEND_PACING_QUANTUM_BYTES);
+        assert_eq!(message.authenticated_via(), via.id());
+
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert_eq!(gossiper.queue.queued_len(), 2);
+        assert!(gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[small_key]));
+        assert!(!gossiper.peer_recently_seen_all_keys(origin.id(), &[large_key]));
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert_eq!(
+            gossiper
+                .peer_recent_ring
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>(),
+            1
+        );
+
+        gossiper.gossip_tick = gossiper.peer_recent_ttl_ticks(frame_len);
+        gossiper.expire_peer_recent_suppression();
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        // Even a locally cached identity cannot establish possession of different bytes.
+        let other_frame =
+            GossipTransaction::lazy_from_encoded(Arc::new(vec![0; frame_len]), large_hash);
+        gossiper
+            .handle_retained_gossip(&retained(vec![other_frame]))
+            .unwrap();
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        // Backpressure can pause expiry ticks while authenticated ingress keeps arriving.
+        // Stale markers occupying the ring must still count against its receive budget.
+        let stale = PeerRecentSuppressionEntry {
+            peer_id: origin.id().clone(),
+            key: small_key,
+            expires_tick: gossiper.gossip_tick,
+        };
+        gossiper.peer_recent_ring[0].resize(GOSSIP_KNOWN_ENTRYPOINT_HASH_CACHE_LIMIT, stale);
+        gossiper.handle_retained_gossip(&message).unwrap();
+        assert!(!gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        gossiper.peer_recent_ring[0].clear();
+        // A lazy, byte-identical repeat proves possession again without a second admission.
+        let lazy = decode_gossip_message(message.payload());
+        assert!(lazy.txs[0].hash().is_none());
+        gossiper
+            .handle_retained_gossip(&retained(lazy.txs))
+            .unwrap();
+        assert!(gossiper.peer_recently_seen_all_keys(via.id(), &[large_key]));
+        assert_eq!(gossiper.queue.queued_len(), 2);
+    }
+
+    #[test]
     fn admitted_peer_gossip_reuses_original_frame_for_regossip() {
-        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        let mut gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
         let (signed, _) = build_transaction("original peer frame through queue");
         let hash = signed.hash_as_entrypoint();
         let decoded = decode_gossip_message(&TransactionGossip {

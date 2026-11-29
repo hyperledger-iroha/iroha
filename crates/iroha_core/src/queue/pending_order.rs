@@ -100,6 +100,13 @@ impl PendingOrderIndex {
         self.frames.contains_key(frame)
     }
 
+    /// The admitted identity of the input retaining this exact canonical frame.
+    pub(super) fn resident_hash_for_frame(&self, frame: &Hash) -> Option<EntrypointHash> {
+        self.fifo
+            .get(self.frames.get(frame)?)
+            .map(|entry| entry.hash)
+    }
+
     /// Take the next advisory window of at most `max` resident inputs in admission order.
     ///
     /// Returns the window and whether further resident inputs follow it. The cursor always

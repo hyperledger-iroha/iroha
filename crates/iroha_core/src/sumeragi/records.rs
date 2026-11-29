@@ -3,8 +3,8 @@
 //! Layout:
 //!
 //! - `<records_dir>/<instance hex>/<H(key) hex>.record`: one file per `(instance, key)` holding
-//!   the exact `SafetyRecord::encode` bytes, replaced atomically (temp file, fsync, rename,
-//!   directory fsync);
+//!   the exact `SafetyRecord::encode` bytes, replaced atomically (ordered staged data, rename,
+//!   durable directory sync);
 //! - `<records_dir>/store_id`: the random 128-bit store id, written the same way;
 //! - the installation log, a separate append-only file **outside** `records_dir` (in the node's
 //!   key store): one length-prefixed Norito entry per key installation and per `(instance, key)`
@@ -134,9 +134,9 @@ pub fn create_dir_durable(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
     parent.map_or(Ok(()), |parent| sync_dir(faults, parent))
 }
 
-/// Replace `dir/name` with `bytes` atomically and durably: write and fsync `dir/name.tmp`,
-/// rename it over `dir/name`, fsync `dir`. A failure at any step leaves the old file (or none)
-/// in place, never a partial one.
+/// Replace `dir/name` atomically. Order the complete staging file before its same-directory
+/// rename and sync the directory durably before reporting success. A failed final sync may
+/// leave the complete replacement visible, and a retry still has to make it durable.
 ///
 /// # Errors
 /// The injected or I/O failure at the step that failed.
@@ -144,14 +144,22 @@ pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -
     let temp = dir.join(format!("{name}.{TEMP_SUFFIX}"));
     let target = dir.join(name);
     faults.before(FsStep::CreateTemp, &temp)?;
-    let mut file = File::create(&temp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // The staged data must belong to the entry renamed on this directory's device.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    let mut file = options.open(&temp)?;
     let (head, tail) = bytes.split_at(bytes.len() / 2);
     faults.before(FsStep::WriteTemp, &temp)?;
     file.write_all(head)?;
     faults.before(FsStep::WriteTempRest, &temp)?;
     file.write_all(tail)?;
     faults.before(FsStep::SyncFile, &temp)?;
-    file.sync_all()?;
+    iroha_fs::sync_file_before_rename(&file)?;
     drop(file);
     faults.before(FsStep::Rename, &target)?;
     fs::rename(&temp, &target)?;
@@ -872,10 +880,26 @@ mod tests {
         let fail = CrashAt::transient(4, enospc);
         assert!(write_atomic(&*fail, &dir, "f", b"two").is_err());
         assert_eq!(fs::read(dir.join("f")).unwrap(), b"one");
+        // The file can be visible after rename while its publication still needs a retry.
+        let fail = CrashAt::transient(5, eio);
+        assert!(write_atomic(&*fail, &dir, "f", b"three").is_err());
+        assert_eq!(fs::read(dir.join("f")).unwrap(), b"three");
         write_atomic(&NoFaults, &dir, "f", b"three").unwrap();
         assert_eq!(fs::read(dir.join("f")).unwrap(), b"three");
         sync_dir(&NoFaults, &dir).unwrap();
         assert!(NoFaults.before(FsStep::Remove, &dir).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_record_refuses_a_redirected_staging_file() {
+        let node = Node::new();
+        let dir = node.dir.path();
+        fs::write(dir.join("unrelated"), b"original").unwrap();
+        std::os::unix::fs::symlink(dir.join("unrelated"), dir.join("record.tmp")).unwrap();
+        assert!(write_atomic(&NoFaults, dir, "record", b"replacement").is_err());
+        assert_eq!(fs::read(dir.join("unrelated")).unwrap(), b"original");
+        assert!(!dir.join("record").exists());
     }
 
     /// `ENOSPC` and `EIO` at any step of a record write fail the write without leaving a
