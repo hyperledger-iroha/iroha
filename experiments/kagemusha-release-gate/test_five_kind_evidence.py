@@ -1001,6 +1001,25 @@ class Strictness(Fixture):
         self.assertNotIn("closing_run", ev)
         self.assertNotIn("sizes", ev)
 
+    def test_ignored_lockfile_inside_the_tree_still_fails(self):
+        # A lockfile the revision's own .gitignore excludes is still a build
+        # input under --locked; only a tracked lockfile is part of the
+        # reviewed candidate.
+        runtime = self.repo / fk.EXPERIMENT / "device" / "runtime"
+        runtime.mkdir(parents=True)
+        (runtime / ".gitignore").write_text("/target/\n/Cargo.lock\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "device runtime")
+        self.recommit()
+        exported = self.tree / fk.EXPERIMENT / "device" / "runtime"
+        exported.mkdir(parents=True)
+        (exported / ".gitignore").write_text("/target/\n/Cargo.lock\n")
+        (exported / "Cargo.lock").write_text("# resolved outside the revision\n")
+        ev, _ = self.build(code=1)
+        self.assertEqual(ev["candidate"]["build_tree"]["extra_paths"],
+                         [fk.EXPERIMENT + "/device/runtime/Cargo.lock"])
+        self.assertEqual(self.gate(ev, "candidate").status, rg.FAIL)
+
     def test_nested_output_named_directories_are_not_hidden(self):
         for rel in (fk.EXPERIMENT + "/src/output", "crates/target"):
             (self.tree / rel).mkdir(parents=True)

@@ -156,7 +156,10 @@ test invocation, can supply this evidence.
   - any untracked addition, except the experiment's known `target/` and
     `output/` directories and `__pycache__/`.
 
-  Cargo configuration found above the tree is recorded, not compared. This
+  A file the revision's own `.gitignore` excludes is not exempt. For
+  example, the device runtime's `Cargo.lock` pins the wallet stage's
+  `--locked` build, so it must be tracked in the candidate. Cargo
+  configuration found above the tree is recorded, not compared. This
   comparison shows what the directory holds; only the stage records tie a
   tree to the run.
 - **Originals.** A sealed fixture receipt must list the three software
