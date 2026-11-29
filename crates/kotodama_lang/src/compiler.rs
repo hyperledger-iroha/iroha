@@ -287,7 +287,6 @@ fn lowering_diagnostic_bundle(
             .collect(),
     )
 }
-#[derive(Clone)]
 struct FunctionDebugSeed {
     name: String,
     location: super::ast::SourceLocation,
@@ -321,7 +320,7 @@ impl CompileReport {
     pub fn render_source_map_json(&self) -> Result<String, json::Error> {
         let entries = self
             .symbolized_source_map()
-            .iter()
+            .into_iter()
             .map(|entry| {
                 report_json_object([
                     (
@@ -340,10 +339,7 @@ impl CompileReport {
                             },
                         ),
                     ),
-                    (
-                        "function_name",
-                        json::Value::from(entry.function_name.clone()),
-                    ),
+                    ("function_name", json::Value::from(entry.function_name)),
                     ("pc_start", json::Value::from(entry.pc_start)),
                     ("pc_end", json::Value::from(entry.pc_end)),
                     (
@@ -351,7 +347,6 @@ impl CompileReport {
                         entry
                             .source
                             .source_path
-                            .clone()
                             .map_or(json::Value::Null, json::Value::from),
                     ),
                     (
@@ -2929,9 +2924,21 @@ mod test_mode_tests {
     #[test]
     fn compile_report_sidecars_are_hash_bound_and_preserve_locations() {
         let source = include_str!("compiler/fixtures/v1/c195.ko");
-        let (_artifact, _manifest, mut report) = Compiler::new_c10()
+        let (artifact, _manifest, mut report) = Compiler::new_c10()
             .compile_source_with_manifest_and_report(source)
             .expect("compile sidecar fixture");
+        let parsed = ProgramMetadata::parse(&artifact).expect("parse sidecar fixture");
+        let code_len = (artifact.len() - parsed.code_offset) as u64;
+        assert_eq!(report.source_map.last().unwrap().pc_end, code_len);
+        assert_eq!(report.source_map.len(), report.budget_report.len());
+        for (function, budget) in report.source_map.iter().zip(&report.budget_report) {
+            assert_eq!(function.function_name, budget.function_name);
+            assert_eq!(
+                (function.pc_start, function.pc_end),
+                (budget.pc_start, budget.pc_end)
+            );
+            assert_eq!(Some(&function.source), budget.source.as_ref());
+        }
         let source_file = crate::source::SourceFile::new(
             crate::source::SourceId(0),
             "contracts/sidecar.ko",
@@ -2970,6 +2977,21 @@ mod test_mode_tests {
                 .expect("parse budget sidecar");
         assert_eq!(source_map["sidecar_version"].as_u64(), Some(1));
         assert_eq!(source_map["kind"].as_str(), Some("source-map"));
+        let entries = source_map["entries"]
+            .as_array()
+            .expect("source-map entries");
+        let symbolized = report.symbolized_source_map();
+        assert_eq!(entries.len(), symbolized.len());
+        for (entry, location) in entries.iter().zip(symbolized) {
+            assert_eq!(
+                entry["function_name"].as_str(),
+                Some(location.function_name.as_str())
+            );
+            assert_eq!(
+                entry["source_path"].as_str(),
+                location.source.source_path.as_deref()
+            );
+        }
         assert_eq!(
             source_map["artifact_hash"].as_str(),
             Some(report.artifact_hash.to_string().as_str())
@@ -8808,11 +8830,11 @@ impl Compiler {
         // Keep emitting compiler-owned fallback hints for those paths and let
         // the scheduler's dynamic prepass/conservative fallback serialize them.
         // Final layout assembly
-        let mut out = meta_bytes;
-        let header_len = out.len();
-        if self.opts.mode == CompilerMode::Production {
-            out.extend_from_slice(&contract_interface.encode_section());
-        }
+        let header_len = meta_bytes.len();
+        let mut out = match self.opts.mode {
+            CompilerMode::Production => contract_interface.encode_section_with_prefix(meta_bytes),
+            CompilerMode::Test => meta_bytes,
+        };
         if !key_order.is_empty() {
             let section_start = out.len();
             out.extend_from_slice(&LITERAL_SECTION_MAGIC);
@@ -8843,6 +8865,8 @@ impl Compiler {
         }
         let code_start = out.len();
         out.extend_from_slice(&code);
+        let code_len = code.len();
+        drop(code);
         // Optional debug: dump compiled image as hex for tests/debugging when requested.
         if cfg!(any(test, debug_assertions)) && std::env::var_os("IVM_COMPILER_DEBUG").is_some() {
             let mut pairs: Vec<_> = func_start_offsets.iter().collect();
@@ -8872,12 +8896,12 @@ impl Compiler {
         let compile_report = build_compile_report(
             isa,
             metadata::contract_code_hash(&out),
-            &function_debug_seeds,
-            &statement_seeds,
-            code.len(),
+            function_debug_seeds,
+            statement_seeds,
+            code_len,
             source_name.as_deref(),
             &typed.source_files,
-            hint_diagnostics.clone(),
+            hint_diagnostics,
         );
         Ok(CompilationArtifacts {
             bytes: out,
@@ -9084,18 +9108,17 @@ impl Compiler {
 fn build_compile_report(
     isa: Isa,
     artifact_hash: iroha_crypto::Hash,
-    function_debug_seeds: &[FunctionDebugSeed],
-    statement_seeds: &[statement_sources::Seed],
+    mut function_debug_seeds: Vec<FunctionDebugSeed>,
+    statement_seeds: Vec<statement_sources::Seed>,
     code_len: usize,
     source_path: Option<&str>,
     source_files: &BTreeMap<crate::source::SourceId, crate::source::SourceFile>,
     access_hint_diagnostics: AccessHintDiagnostics,
 ) -> CompileReport {
-    let mut entries = function_debug_seeds.to_vec();
-    entries.sort_by_key(|seed| seed.pc_start);
-    let mut source_map = Vec::new();
-    let mut budget_report = Vec::with_capacity(entries.len());
-    for seed in &entries {
+    function_debug_seeds.sort_by_key(|seed| seed.pc_start);
+    let mut source_map = Vec::with_capacity(function_debug_seeds.len());
+    let mut budget_report = Vec::with_capacity(function_debug_seeds.len());
+    for seed in function_debug_seeds {
         let pc_end = seed.pc_end.min(code_len as u64);
         let function_range = seed.source;
         let source =
@@ -9109,7 +9132,7 @@ fn build_compile_report(
             source: source.clone(),
         });
         budget_report.push(EmbeddedFunctionBudgetReportV1 {
-            function_name: seed.name.clone(),
+            function_name: seed.name,
             pc_start: seed.pc_start,
             pc_end,
             bytecode_bytes,
@@ -9122,9 +9145,9 @@ fn build_compile_report(
         });
     }
     let statement_map = statement_seeds
-        .iter()
+        .into_iter()
         .map(|seed| EmbeddedSourceMapEntryV1 {
-            function_name: seed.function_name.clone(),
+            function_name: seed.function_name,
             pc_start: seed.start as u64,
             pc_end: seed.end.min(code_len) as u64,
             source: embedded_source_location(
