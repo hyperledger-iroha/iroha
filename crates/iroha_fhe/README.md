@@ -119,7 +119,12 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   byte budgets. A diagonal over `S` slots represents `f(X^(N/S))`. Its
   bit-reversed evaluations repeat in groups of `N/S`, so each RNS limb uses
   an `S`-point transform. Two clearing vectors of `S` words share one
-  allocation across all diagonals and limbs of a request.
+  allocation across all diagonals and limbs of a request. The bias uses the
+  same slot workspace and embeds its centered coefficients directly into the
+  first ciphertext component at stride `N/S`. For a complete public layout,
+  every diagonal is active and the packed index is the row-major index.
+  Sparse map preparation visits the sorted public segments once per row while
+  checking every supplied coefficient in column order.
   Private matrices clear on drop; input/key checks precede their
   use. The scratch limit bounds owned ciphertext residue buffers, excluding
   shared-kernel scratch and metadata; it is not a complete application budget

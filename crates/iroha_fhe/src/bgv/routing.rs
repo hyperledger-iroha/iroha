@@ -806,7 +806,12 @@ impl NttCiphertext {
         };
         for limb in 0..limbs {
             let plan: &crate::ntt_plan::NegacyclicPlan = profile.main_plan(limb);
-            lift_centered_into(weights, precision.modulus(), plan.prime(), evaluations);
+            lift_centered_into(
+                weights,
+                precision.modulus(),
+                plan.prime(),
+                evaluations.iter_mut(),
+            );
             plan.forward_subring(evaluations)?;
             for (to, from) in sum.components.iter_mut().zip(&self.components) {
                 if first {
@@ -965,25 +970,51 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
             .map_err(|_| SlotLinearError::Allocation)?;
         scratch.resize(plan.layout.columns(), 0);
         let mut scratch = PreparationRow(scratch);
+        let columns = plan.layout.columns();
+        let modulus = plan.plaintext_modulus();
+        let dense = plan.coefficient_count == plan.layout.rows() * columns;
+        let mut packed = 0;
         for row in 0..plan.layout.rows() {
             scratch.0.fill(0);
             initialize(row, &mut scratch.0)?;
-            for (column, &value) in scratch.0.iter().enumerate() {
-                if u64::from(value) >= plan.plaintext_modulus() {
+            if dense {
+                if let Some(column) = scratch.0.iter().position(|&v| u64::from(v) >= modulus) {
                     return Err(BgvError::NonCanonical {
-                        index: row * plan.layout.columns() + column,
+                        index: row * columns + column,
                     }
                     .into());
                 }
-                match plan.layout.coefficient_index(row, column) {
-                    Some(at) => owner.coefficients[at] = value,
-                    None if value != 0 => {
-                        return Err(SlotLinearError::OutsideSupport { row, column });
+                owner.coefficients[packed..packed + columns].copy_from_slice(&scratch.0);
+                packed += columns;
+                continue;
+            }
+            // Validated progressions are disjoint and already in packed order.
+            // Walk them once alongside the callback row, including its bias.
+            let segments = plan
+                .layout
+                .row_segments(row)
+                .ok_or(SlotLinearError::InvalidLayout)?;
+            let mut supported = segments
+                .iter()
+                .flat_map(|s| (0..s.count()).map(move |j| s.start() + j * s.stride()));
+            let mut next = supported.next();
+            for (column, &value) in scratch.0.iter().enumerate() {
+                if u64::from(value) >= modulus {
+                    return Err(BgvError::NonCanonical {
+                        index: row * columns + column,
                     }
-                    None => {}
+                    .into());
+                }
+                if next == Some(column) {
+                    owner.coefficients[packed] = value;
+                    packed += 1;
+                    next = supported.next();
+                } else if value != 0 {
+                    return Err(SlotLinearError::OutsideSupport { row, column });
                 }
             }
         }
+        debug_assert_eq!(packed, plan.coefficient_count);
         Ok(owner)
     }
 
@@ -1042,12 +1073,14 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
                 tests::observe_read(index);
                 *to = u64::from(self.coefficient(bank * self.slots + slot, INPUTS * self.slots));
             }
-            // Start with the bias embedding, not zero followed by an add.
-            let bias = plan.encoding.encode(profile, weights)?;
-            output.push(Ciphertext::trivial(
+            // The bias also lies in the slot subring. Scatter its S centered
+            // coefficients straight into the first ciphertext component.
+            plan.encoding.slots_to_coefficients(weights)?;
+            output.push(Ciphertext::trivial_subring(
                 profile,
-                &bias,
+                self.precision,
                 plan.outputs[bank].level(),
+                weights,
             )?);
         }
         let babies = plan.baby_count();
@@ -1111,14 +1144,8 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
     ) -> Result<Option<Ciphertext>, SlotLinearError> {
         let giant_keys = &plan.generators[plan.baby_bits..];
         if step == giant_keys.len() {
-            // Euler's theorem on the public power-of-two modulus: phi(2N)=N.
-            // Only its induced slot permutation is applied to private masks.
-            let inverse = u32::try_from(crate::modular::mod_pow_u64(
-                u64::from(giant),
-                profile.degree() as u64 - 1,
-                2 * profile.degree() as u64,
-            ))
-            .map_err(|_| BgvError::Kernel)?;
+            // The low bits of the word inverse give the inverse modulo 2S.
+            let inverse = crate::constant_time::inverse_odd_u64(u64::from(giant)) as u32;
             let mut partial: Option<NttCiphertext> = None;
             for input_bank in 0..INPUTS {
                 for (baby, &element) in plan.baby_elements.iter().enumerate() {
@@ -1129,9 +1156,11 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
                     if !self.layout.diagonal_active(out_bank, input_bank, diagonal) {
                         continue;
                     }
-                    for (slot, to) in scratch[..self.slots].iter_mut().enumerate() {
-                        let row = plan.encoding.slot_source(inverse, slot)?;
-                        let column = plan.encoding.slot_source(element, slot)?;
+                    let rows = plan.encoding.slot_sources(inverse)?;
+                    let columns = plan.encoding.slot_sources(element)?;
+                    for (to, (row, column)) in
+                        scratch[..self.slots].iter_mut().zip(rows.zip(columns))
+                    {
                         #[cfg(test)]
                         let index = ((out_bank * INPUTS + input_bank) * self.slots + row)
                             * self.slots
@@ -2223,6 +2252,8 @@ mod tests {
             SlotLinearMap::prepare_rows(&compact, |row, values| {
                 if row == 0 {
                     values[0] = 1;
+                    // The earlier unsupported coordinate takes precedence.
+                    values[1] = u32::MAX;
                 }
                 Ok(())
             })

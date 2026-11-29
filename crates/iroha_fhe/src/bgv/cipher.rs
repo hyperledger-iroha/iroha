@@ -254,24 +254,50 @@ impl Plaintext {
 
     /// Residues of the centered coefficients over the first `limbs` main primes, coefficient form.
     pub(super) fn centered_residues(&self, profile: &BgvProfile, limbs: usize) -> RnsPoly {
-        let mut poly = RnsPoly::zero(limbs, profile.degree());
-        for limb in 0..limbs {
-            lift_centered_into(
-                self.coefficients(),
-                self.precision.modulus(),
-                profile.main_plan(limb).prime(),
-                poly.limb_mut(limb),
-            );
-        }
-        poly
+        centered_subring_residues(profile, self.precision, limbs, self.coefficients(), 1)
     }
 }
 
+/// Lift f(X^stride) directly into its coefficient-domain RNS component.
+fn centered_subring_residues(
+    profile: &BgvProfile,
+    precision: PlaintextPrecision,
+    limbs: usize,
+    coefficients: &[u64],
+    stride: usize,
+) -> RnsPoly {
+    debug_assert_eq!(
+        coefficients.len().checked_mul(stride),
+        Some(profile.degree())
+    );
+    let mut poly = RnsPoly::zero(limbs, profile.degree());
+    for limb in 0..limbs {
+        let prime = profile.main_plan(limb).prime();
+        let out = poly.limb_mut(limb);
+        if stride == 1 {
+            lift_centered_into(coefficients, precision.modulus(), prime, out.iter_mut());
+        } else {
+            lift_centered_into(
+                coefficients,
+                precision.modulus(),
+                prime,
+                out.iter_mut().step_by(stride),
+            );
+        }
+    }
+    poly
+}
+
 /// Lift canonical plaintext coefficients to one RNS prime, preserving their centered values.
-pub(super) fn lift_centered_into(coefficients: &[u64], modulus: u64, prime: u64, out: &mut [u64]) {
+pub(super) fn lift_centered_into<'a>(
+    coefficients: &[u64],
+    modulus: u64,
+    prime: u64,
+    out: impl ExactSizeIterator<Item = &'a mut u64>,
+) {
     assert_eq!(coefficients.len(), out.len());
     let half = (modulus - 1) / 2;
-    for (slot, &coefficient) in out.iter_mut().zip(coefficients) {
+    for (slot, &coefficient) in out.zip(coefficients) {
         // coefficient < modulus < prime. Above the midpoint, lift coefficient - modulus.
         let negative = greater_than_bit_u64(coefficient, half);
         *slot = select_u64(coefficient, coefficient + (prime - modulus), negative);
@@ -400,9 +426,36 @@ impl Ciphertext {
         plaintext: &Plaintext,
         level: usize,
     ) -> Result<Self, BgvError> {
-        plaintext.check_profile(profile)?;
-        let shape = profile.plan_trivial(plaintext.plaintext_precision(), level)?;
-        let c0 = plaintext.centered_residues(profile, level + 1);
+        Self::trivial_subring(
+            profile,
+            plaintext.plaintext_precision(),
+            level,
+            plaintext.coefficients(),
+        )
+    }
+
+    /// Embed canonical coefficients f(X^(N/S)) without a dense plaintext allocation.
+    pub(super) fn trivial_subring(
+        profile: &BgvProfile,
+        precision: PlaintextPrecision,
+        level: usize,
+        coefficients: &[u64],
+    ) -> Result<Self, BgvError> {
+        let shape = profile.plan_trivial(precision, level)?;
+        let slots = coefficients.len();
+        if !slots.is_power_of_two() || slots > profile.degree() {
+            return Err(BgvError::LengthMismatch {
+                expected: profile.degree(),
+                found: slots,
+            });
+        }
+        let c0 = centered_subring_residues(
+            profile,
+            precision,
+            level + 1,
+            coefficients,
+            profile.degree() / slots,
+        );
         let c1 = RnsPoly::zero(level + 1, profile.degree());
         Ok(Self::from_shape(profile, shape, vec![c0, c1]))
     }
@@ -845,12 +898,64 @@ mod tests {
     }
 
     #[test]
+    fn trivial_subring_matches_full_embedding_at_each_precision_and_level() {
+        let parameters = super::super::BgvParameters::derive(5, 5, 3, (50, 3), (60, 2), 2).unwrap();
+        let profile = BgvProfile::new(parameters).unwrap();
+        for exponent in 1..=3 {
+            let precision = profile.plaintext_precision(exponent).unwrap();
+            let t = precision.modulus();
+            for size in [1, 2, 8, profile.degree()] {
+                let values: Vec<_> = (0..size)
+                    .map(|i| [t - 1, 0, t / 2, t / 2 + 1][i % 4])
+                    .collect();
+                let mut expanded = vec![0; profile.degree()];
+                for (at, &value) in expanded
+                    .iter_mut()
+                    .step_by(profile.degree() / size)
+                    .zip(&values)
+                {
+                    *at = value;
+                }
+                let dense = Plaintext::new(&profile, precision, expanded).unwrap();
+                for level in 0..=profile.top_level() {
+                    let compact =
+                        Ciphertext::trivial_subring(&profile, precision, level, &values).unwrap();
+                    assert_eq!(
+                        compact,
+                        Ciphertext::trivial(&profile, &dense, level).unwrap()
+                    );
+                    for limb in 0..=level {
+                        let q = profile.main_plan(limb).prime();
+                        for (&got, &c) in compact.components()[0]
+                            .limb(limb)
+                            .iter()
+                            .zip(dense.coefficients())
+                        {
+                            assert_eq!(got, if c <= t / 2 { c } else { q - (t - c) });
+                        }
+                    }
+                }
+            }
+            for size in [0, 3, 2 * profile.degree()] {
+                assert_eq!(
+                    Ciphertext::trivial_subring(&profile, precision, 0, &vec![0; size])
+                        .unwrap_err(),
+                    BgvError::LengthMismatch {
+                        expected: profile.degree(),
+                        found: size
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
     fn centered_lift_maps_both_sides_of_the_midpoint() {
         for modulus in [5, 125, 257] {
             let coefficients: Vec<_> = (0..modulus).collect();
             let prime = 65537;
             let mut residues = vec![0; coefficients.len()];
-            lift_centered_into(&coefficients, modulus, prime, &mut residues);
+            lift_centered_into(&coefficients, modulus, prime, residues.iter_mut());
             for (&coefficient, &residue) in coefficients.iter().zip(&residues) {
                 let centered = if coefficient <= modulus / 2 {
                     coefficient as i64

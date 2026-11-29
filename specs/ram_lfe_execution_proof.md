@@ -999,7 +999,12 @@ places the `D` copies of each value together. Interpolation and centered
 lifting therefore need only two reusable `S`-word vectors, processing one
 RNS prime at a time. Each diagonal transform costs `(S/2) log2(S)`
 butterfly multiplications per limb. Cached ciphertext transforms and the
-two component products still cover the full ring. All counts and
+two component products still cover the full ring. The bias is embedded
+directly at stride `D` in the coefficient basis. An odd Galois element `a`
+reads slot `a*j + (a-1)/2 mod S` at destination `j`. Its inverse modulo
+`2S` is the low-bit projection of its odd-word inverse. A complete public
+support covers every odd diagonal, and its retained offsets are exactly
+row-major even when the public rows contain multiple segments. All counts and
 per-output shapes are derived before private preparation from public layout,
 profile, levels and selected split. The seven keys are still preflighted even
 when a public layout uses fewer of them. Other public layouts/splits have their

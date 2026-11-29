@@ -474,8 +474,6 @@
       "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
       "crates/iroha_crypto/src/fhe_bfv.rs": ["packed_plaintext_evaluation_points"],
       "crates/iroha_fhe/src/accel/avx2.rs": ["cyclic_ntt"],
-      "crates/iroha_fhe/src/bgv/routing.rs": ["SlotLinearMap::fold_giants"],
-      "crates/iroha_fhe/src/bgv/routing/layout.rs": ["SlotLinearLayout::new"],
       "crates/iroha_fhe/src/modular.rs": ["is_prime_u64", "is_primitive_root_of_order", "mod_inv_prime_u64", "primitive_root_of_order_with_candidate_limit"],
       "crates/iroha_fhe/src/ntt.rs": ["root_for_length"],
       "crates/iroha_fhe/src/rns.rs": ["reconstruct_coefficient"],
@@ -1474,6 +1472,7 @@
      "add_mod_canonical_u64",
      "equal_bit_u64",
      "greater_than_bit_u64",
+     "inverse_odd_u64",
      "reduce_once_u64",
      "select_i64",
      "select_u64",
@@ -1568,6 +1567,17 @@
      }
     },
     {"path": "crates/iroha_fhe/src/constant_time.rs", "symbol": "FixedModulus", "role": "canonical"},
+    {
+     "path": "crates/iroha_fhe/src/constant_time.rs",
+     "symbol": "inverse_odd_u64",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {
+      "crates/iroha_fhe/src/bgv/routing.rs": ["SlotLinearMap::fold_giants"],
+      "crates/iroha_fhe/src/bgv/routing/layout.rs": ["SlotLinearLayout::new"],
+      "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::derive"]
+     }
+    },
     {
      "path": "crates/iroha_fhe/src/constant_time.rs",
      "symbol": "FixedModulus::derive",
@@ -6696,6 +6706,7 @@
      "Ciphertext::profile_identity",
      "Ciphertext::to_bytes",
      "Ciphertext::trivial",
+     "Ciphertext::trivial_subring",
      "Plaintext::bound",
      "Plaintext::centered_residues",
      "Plaintext::check_profile",
@@ -6716,6 +6727,7 @@
      "SecretKey::decrypt",
      "SecretKey::inner_product",
      "centered_magnitude",
+     "centered_subring_residues",
      "decode_inner_product",
      "frame_reserve",
      "lift_centered_into",
@@ -6857,6 +6869,7 @@
      "SlotEncoding::slot_count",
      "SlotEncoding::slot_mask",
      "SlotEncoding::slot_source",
+     "SlotEncoding::slot_sources",
      "SlotEncoding::slots",
      "SlotEncoding::slots_to_coefficients",
      "SlotEncoding::spread",

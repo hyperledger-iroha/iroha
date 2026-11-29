@@ -420,12 +420,24 @@ impl SlotEncoding {
                 slots: self.slots,
             });
         }
+        self.slot_sources(element)?
+            .nth(slot)
+            .ok_or(BgvError::Kernel)
+    }
+
+    /// Source indices under one odd Galois element, in destination-slot order.
+    pub(super) fn slot_sources(
+        &self,
+        element: u32,
+    ) -> Result<impl ExactSizeIterator<Item = usize> + use<>, BgvError> {
         if element.is_multiple_of(2) {
             return Err(BgvError::InvalidGaloisElement);
         }
-        let order = 2 * self.slots as u64;
-        let exponent = (u64::from(element) % order) * (2 * slot as u64 + 1) % order;
-        usize::try_from((exponent - 1) / 2).map_err(|_| BgvError::Kernel)
+        // (a*(2j+1)-1)/2 = a*j + (a-1)/2 modulo the power of two S.
+        let step = element as usize;
+        let start = step >> 1;
+        let mask = self.slots - 1;
+        Ok((0..self.slots).map(move |j| step.wrapping_mul(j).wrapping_add(start) & mask))
     }
 
     /// The Galois elements of the doubling broadcast, in application order.
@@ -737,6 +749,29 @@ mod tests {
         let all = encoding.prefix_mask(&profile, 128).expect("mask");
         assert_eq!(all.coefficients()[0], 1);
         assert!(all.coefficients()[1..].iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn affine_slot_walk_matches_every_odd_exponent() {
+        let profile = sparse_profile();
+        let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+        let slots = encoding.slots() as u64;
+        for element in (1..2 * slots as u32)
+            .step_by(2)
+            .chain([u32::MAX, u32::MAX - 2])
+        {
+            let indices = encoding.slot_sources(element).unwrap();
+            assert_eq!(indices.len(), encoding.slots());
+            for (j, i) in indices.enumerate() {
+                let exponent = u64::from(element) * (2 * j as u64 + 1) % (2 * slots);
+                assert_eq!(i as u64, (exponent - 1) / 2);
+                assert_eq!(encoding.slot_source(element, j), Ok(i));
+            }
+        }
+        assert_eq!(
+            encoding.slot_sources(4).err(),
+            Some(BgvError::InvalidGaloisElement)
+        );
     }
 
     #[test]
