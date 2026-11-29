@@ -200,21 +200,20 @@ path while keeping outputs deterministic:
   frame with `decode_from_bytes::<SignedBlock>`, and use `encode_wire()` when
   the caller requests signed wire. The example checks restored wire equality.
 
-  On 13,941 distinct committed blocks from 76 local four-validator banking
-  and Mochi runs, the indexed signed wires occupy **37,924,313 bytes**, down
-  from 38,969,990. That includes the stored dictionaries, indexes and footers.
-  Of 258 files, 234 shrank, 23 tied and one grew by 12 bytes. The files occupied
-  38,477,824 allocated bytes on the benchmark APFS volume. An independent
-  decoder matched all 13,941 capture-time SHA-256 hashes across 257,490,679
-  signed bytes and compared 13,810 blocks with their original Kura files.
+  On 13,941 committed blocks from 76 local four-validator banking and Mochi
+  runs, the indexed signed wires occupy **37,559,936 bytes**, including all
+  dictionaries, indexes and footers. This saves 364,377 bytes against the
+  preceding 37,924,313-byte export. Sampling the interiors of later records
+  reduced stored dictionaries by 1,592,446 bytes and increased stored record
+  frames by 1,228,069 bytes. The exporter compared every restored wire with
+  its original input across 257,490,679 signed bytes.
 
-  In two paired release runs of 97,587 shuffled reads per version, resident
-  medians averaged 2.21 µs before and 2.90 µs after. The corresponding p95
-  values were 9.00 and 8.54 µs. Opening a resident archive took 0.79 µs
-  at the median, down from 12.54 µs. Opening and returning the first block
-  took 51.17 µs, versus 50.88 µs. On the longest chain (2,153 blocks in
-  one file), the median open and first read with macOS file caching bypassed
-  took 521 µs, down from 944 µs.
+  Using the same release reader on each export, three paired runs made
+  292,761 shuffled lookups per version. The mean of the resident read
+  medians was 2.67 µs before and 2.64 µs after. The corresponding p95
+  values were 8.00 and 7.78 µs. Opening a resident archive and returning
+  its first requested block took 45.50 µs at the median, down from
+  49.57 µs.
 
   Reproduce the signed-wire and dense-frame comparison on the three-block
   fixture with

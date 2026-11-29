@@ -1977,7 +1977,12 @@ The second skips repeats of at least 128 bytes. Its byte limit is
 64-record windows in the complete file. When the window has at least 32
 records and the limit exceeds 56 KiB, it also samples the sixteen odd
 thirty-second points. Each fractional point `q/d` selects the zero-based
-ordinal `floor((n−1)q/d)` in a window of `n` records.
+ordinal `floor((n−1)q/d)` in a window of `n` records. The midpoint contributes its
+first 16 KiB. For each later exemplar of the 128-byte-repeat candidate,
+skip `min(floor(length/32), 512)` leading bytes and
+`min(floor(length/16), 1536)` trailing bytes, then take up to 16 KiB from
+the remaining interval. The 80-byte-repeat candidate uses the leading
+16 KiB of every exemplar.
 
 The writer uses zstd level 6 for independent records and dictionaries up to
 8 KiB, and level 9 for records encoded against larger shared dictionaries.

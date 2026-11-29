@@ -788,3 +788,22 @@ fn small_archives_can_share_history_above_64_kib() {
         assert_eq!(archive.read(i, wire.len()).unwrap(), *wire);
     }
 }
+
+#[test]
+fn temporal_samples_preserve_the_first_envelope_and_bound_later_interiors() {
+    let short = (0..128).map(|i| i as u8).collect::<Vec<_>>();
+    assert_eq!(temporal_sample(&[], true), &[]);
+    assert_eq!(temporal_sample(&short, false), short);
+    assert_eq!(temporal_sample(&short, true), &short[4..120]);
+    let long = (0..2 * TEMPORAL_SAMPLE_BYTES)
+        .map(|i| i as u8)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        temporal_sample(&long, false),
+        &long[..TEMPORAL_SAMPLE_BYTES]
+    );
+    assert_eq!(
+        temporal_sample(&long, true),
+        &long[512..512 + TEMPORAL_SAMPLE_BYTES]
+    );
+}

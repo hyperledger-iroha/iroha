@@ -358,6 +358,20 @@ fn window_prefix_limit(record_count: usize) -> usize {
     (CACHE_BYTES / windows).clamp(BASE_WINDOW_PREFIX, MAX_WINDOW_PREFIX)
 }
 
+// Subsequent exemplars emphasize their interiors. The first keeps the edges
+// available for matching recurring envelopes, while shorter samples can cover
+// more records under the same decoded prefix limit.
+fn temporal_sample(wire: &[u8], interior: bool) -> &[u8] {
+    let sample = if interior {
+        let start = (wire.len() / 32).min(512);
+        let end = wire.len() - (wire.len() / 16).min(1536);
+        &wire[start..end]
+    } else {
+        wire
+    };
+    &sample[..sample.len().min(TEMPORAL_SAMPLE_BYTES)]
+}
+
 fn write_window(
     writer: &mut impl Write,
     entries: &mut Vec<Extent>,
@@ -400,20 +414,20 @@ fn write_window(
             &mut independent,
         )?;
         // The first fifteen ranks bisect the window down to sixteenths.
-        let temporal = TEMPORAL_RANKS.map(|q| {
-            let wire = records[(records.len() - 1) * q / 32];
-            &wire[..wire.len().min(TEMPORAL_SAMPLE_BYTES)]
-        });
         // Longer retained matches can be cheaper to encode in the stored donor.
         let count = if records.len() >= 32 && prefix_limit > BASE_WINDOW_PREFIX {
-            temporal.len()
+            TEMPORAL_RANKS.len()
         } else {
             15
         };
-        for (limit, min_repeat, count) in [
-            (BASE_WINDOW_PREFIX, TEMPORAL_MIN_REPEAT, 15),
-            (prefix_limit, 128, count),
+        for (limit, min_repeat, count, interior) in [
+            (BASE_WINDOW_PREFIX, TEMPORAL_MIN_REPEAT, 15, false),
+            (prefix_limit, 128, count, true),
         ] {
+            let temporal = std::array::from_fn::<_, { TEMPORAL_RANKS.len() }, _>(|i| {
+                let wire = records[(records.len() - 1) * TEMPORAL_RANKS[i] / 32];
+                temporal_sample(wire, interior && i != 0)
+            });
             shared.consider(
                 records,
                 sizes,
