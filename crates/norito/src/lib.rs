@@ -1013,6 +1013,7 @@ pub mod json {
     mod bounded_frame_hex;
     mod canonical;
     mod canonical_base64;
+    mod escape;
     #[doc(hidden)]
     pub use canonical::validate_canonical_json_with_buffer;
     mod validated;
@@ -1075,21 +1076,19 @@ pub mod json {
             super::to_value(value)
         }
     }
-    // Native, serde-free JSON types and helpers
-    #[inline]
+    // Diagnostic columns count bytes, even for offsets inside a UTF-8 scalar.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn pos_from_offset(s: &str, pos: usize) -> (usize, usize, usize) {
-        let bytes = s.as_bytes();
-        let mut line = 1usize;
-        let mut col = 1usize;
-        let mut i = 0usize;
-        while i < pos && i < bytes.len() {
-            if bytes[i] == b'\n' {
+        let mut line = 1;
+        let mut col = 1;
+        for &byte in &s.as_bytes()[..pos.min(s.len())] {
+            if byte == b'\n' {
                 line += 1;
                 col = 1;
             } else {
                 col += 1;
             }
-            i += 1;
         }
         (pos, line, col)
     }
@@ -3107,9 +3106,28 @@ pub mod json {
                 let mut rendered = String::new();
                 write_json_string(&input, &mut rendered);
                 assert_eq!(rendered, expected, "padding {padding}");
-                let mut charwise = String::new();
-                write_json_string_charwise(&input, &mut charwise);
-                assert_eq!(charwise, expected, "charwise padding {padding}");
+                let checked = to_json_bounded(&input, expected.len()).unwrap();
+                assert_eq!(checked, expected, "checked padding {padding}");
+            }
+        }
+        #[test]
+        fn diagnostic_positions_count_bytes_and_preserve_the_requested_offset() {
+            let input = "é\n🦀\r\nz";
+            let parser = Parser::new(input);
+            for (offset, line, column) in [
+                (0, 1, 1),
+                (1, 1, 2),
+                (2, 1, 3),
+                (3, 2, 1),
+                (4, 2, 2),
+                (7, 2, 5),
+                (8, 2, 6),
+                (9, 3, 1),
+                (10, 3, 2),
+                (usize::MAX, 3, 2),
+            ] {
+                assert_eq!(pos_from_offset(input, offset), (offset, line, column));
+                assert_eq!(parser.pos_meta(offset), (offset, line, column));
             }
         }
         #[test]
@@ -3118,6 +3136,61 @@ pub mod json {
             write_json_string("a\u{000b}b", &mut rendered);
             assert_eq!(rendered, "\"a\\u000bb\"");
         }
+        #[test]
+        fn unicode_escapes_preserve_write_boundaries_and_error_positions() {
+            let input = r#""A\u0062\uD83D\uDE80\u0000Z""#;
+            let mut parser = Parser::new(input);
+            let chunks = parser
+                .parse_string_with_output(
+                    |_| Ok(Vec::new()),
+                    |chunks, offset, bytes| {
+                        chunks.push((offset, bytes.to_vec()));
+                        Ok::<_, Error>(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                chunks,
+                [(0, "A"), (1, "b"), (2, "🚀"), (6, "\0"), (7, "Z")]
+                    .map(|(offset, text)| (offset, text.as_bytes().to_vec()))
+            );
+            assert_eq!(parser.position(), input.len());
+            assert_eq!(Parser::new(input).skip_string_bounded(8).unwrap(), 8);
+
+            for (input, label, byte, skip_end) in [
+                (r#""\u123"#, "eof hex", 6, 6),
+                (r#""\u0x00""#, "invalid hex", 4, 5),
+                (r#""\uDC00""#, "unexpected low surrogate", 6, 7),
+                (r#""\uD800""#, "expected low surrogate", 7, 7),
+                (r#""\uD800\x""#, "expected \\u for low surrogate", 9, 9),
+                (r#""\uD800\u12"#, "eof hex", 11, 11),
+                (r#""\uD800\uDC0x""#, "invalid hex", 12, 13),
+                (r#""\uD800\u0041""#, "invalid low surrogate", 12, 13),
+            ] {
+                let mut parser = Parser::new(input);
+                let mut skip = Parser::new(input);
+                for error in [
+                    parser.parse_string().unwrap_err(),
+                    skip.skip_string().unwrap_err(),
+                ] {
+                    let actual = match error {
+                        Error::EofHex { byte, line, col } => ("eof hex", byte, line, col),
+                        Error::InvalidHex { byte, line, col } => ("invalid hex", byte, line, col),
+                        Error::WithPos {
+                            msg,
+                            byte,
+                            line,
+                            col,
+                        } => (msg, byte, line, col),
+                        other => panic!("unexpected diagnostic for {input:?}: {other:?}"),
+                    };
+                    assert_eq!(actual, (label, byte, 1, byte + 1));
+                }
+                assert_eq!(parser.position(), 1, "preflight refused {input:?}");
+                assert_eq!(skip.position(), skip_end, "{input:?}");
+            }
+        }
+
         #[test]
         fn unescape_json_string_preserves_utf8_bytes() {
             let raw = format!("price: {}\\nend", '\u{00A2}');
@@ -3226,295 +3299,12 @@ pub mod json {
             unsafe { std::str::from_utf8_unchecked(&self.buf[start..end]) }
         }
     }
-    /// Serialize a JSON string with proper escaping into `out`.
-    fn write_json_string_charwise(s: &str, out: &mut String) {
+    /// Serialize a JSON string with canonical escaping into an existing destination.
+    pub fn write_json_string(s: &str, out: &mut String) {
         out.reserve(s.len() + 2);
         out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{08}' => out.push_str("\\b"),
-                '\u{0C}' => out.push_str("\\f"),
-                c if (c as u32) < 0x20 => {
-                    out.push_str("\\u00");
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.push(HEX[((c as u32 >> 4) & 0xF) as usize] as char);
-                    out.push(HEX[(c as u32 & 0xF) as usize] as char);
-                }
-                _ => out.push(ch),
-            }
-        }
+        escape::write_content(s, out);
         out.push('"');
-    }
-    pub fn write_json_string(s: &str, out: &mut String) {
-        if !s.is_ascii() {
-            write_json_string_charwise(s, out);
-            return;
-        }
-        // aarch64 NEON fast path using LUT classification + chunked copy
-        #[cfg(all(
-            feature = "simd-accel",
-            target_arch = "aarch64",
-            target_feature = "neon"
-        ))]
-        {
-            unsafe fn write_neon(s: &str, out: &mut String) {
-                use core::arch::aarch64::*;
-                unsafe {
-                    out.reserve(s.len() + 2);
-                    out.push('"');
-                    let bytes = s.as_bytes();
-                    let mut i = 0usize;
-                    let lut_lo = vld1q_u8([0u8; 16].as_ptr()); // not used; we do compares instead
-                    let _ = lut_lo; // silence unused
-                    while i < bytes.len() {
-                        // Load 16 bytes or less
-                        let rem = bytes.len() - i;
-                        if rem >= 16 {
-                            let v = vld1q_u8(bytes.as_ptr().add(i));
-                            let is_quote = vceqq_u8(v, vdupq_n_u8(b'"'));
-                            let is_bslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
-                            let ctrl = vcltq_u8(v, vdupq_n_u8(0x20));
-                            let specials = vorrq_u8(vorrq_u8(is_quote, is_bslash), ctrl);
-                            let mut mask = 0u16;
-                            let msb = vshrq_n_u8(specials, 7);
-                            let mut tmp = [0u8; 16];
-                            vst1q_u8(tmp.as_mut_ptr(), msb);
-                            for (j, value) in tmp.iter().enumerate() {
-                                mask |= ((value & 1) as u16) << j;
-                            }
-                            if mask == 0 {
-                                // No specials in this block; copy raw
-                                out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 16]));
-                                i += 16;
-                                continue;
-                            } else {
-                                // Copy up to first special, then handle escape
-                                let tz = mask.trailing_zeros() as usize;
-                                if tz > 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + tz]));
-                                    i += tz;
-                                }
-                            }
-                        }
-                        // Scalar escape for the special
-                        let b = bytes[i];
-                        match b {
-                            b'"' => out.push_str("\\\""),
-                            b'\\' => out.push_str("\\\\"),
-                            b'\n' => out.push_str("\\n"),
-                            b'\r' => out.push_str("\\r"),
-                            b'\t' => out.push_str("\\t"),
-                            0x08 => out.push_str("\\b"),
-                            0x0C => out.push_str("\\f"),
-                            c if c < 0x20 => {
-                                out.push_str("\\u00");
-                                const HEX: &[u8; 16] = b"0123456789abcdef";
-                                out.push(HEX[(c >> 4) as usize] as char);
-                                out.push(HEX[(c & 0x0F) as usize] as char);
-                            }
-                            _ => {
-                                // Should not happen; caught by NEON mask as non-special
-                                out.push(b as char);
-                            }
-                        }
-                        i += 1;
-                    }
-                    out.push('"');
-                }
-            }
-            unsafe {
-                write_neon(s, out);
-            }
-        }
-        // x86_64 AVX2 fast path using vector compares + movemask
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        {
-            unsafe fn write_avx2(s: &str, out: &mut String) {
-                use core::arch::x86_64::*;
-                unsafe {
-                    out.reserve(s.len() + 2);
-                    out.push('"');
-                    let bytes = s.as_bytes();
-                    let mut i = 0usize;
-                    let v_quote = _mm256_set1_epi8(b'"' as i8);
-                    let v_bslash = _mm256_set1_epi8(b'\\' as i8);
-                    while i < bytes.len() {
-                        let rem = bytes.len() - i;
-                        if rem >= 32 {
-                            let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
-                            let is_q = _mm256_cmpeq_epi8(v, v_quote);
-                            let is_b = _mm256_cmpeq_epi8(v, v_bslash);
-                            // ctrl < 0x20: compare signed; emulate by subtracting 0x20 and test negative
-                            let ctrl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), v);
-                            let specials = _mm256_or_si256(_mm256_or_si256(is_q, is_b), ctrl);
-                            let mask = _mm256_movemask_epi8(specials) as u32;
-                            if mask == 0 {
-                                out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
-                                i += 32;
-                                continue;
-                            } else {
-                                let tz = mask.trailing_zeros() as usize;
-                                if tz > 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + tz]));
-                                    i += tz;
-                                }
-                            }
-                        }
-                        let b = bytes[i];
-                        match b {
-                            b'"' => out.push_str("\\\""),
-                            b'\\' => out.push_str("\\\\"),
-                            b'\n' => out.push_str("\\n"),
-                            b'\r' => out.push_str("\\r"),
-                            b'\t' => out.push_str("\\t"),
-                            0x08 => out.push_str("\\b"),
-                            0x0C => out.push_str("\\f"),
-                            c if c < 0x20 => {
-                                out.push_str("\\u00");
-                                const HEX: &[u8; 16] = b"0123456789abcdef";
-                                out.push(HEX[(c >> 4) as usize] as char);
-                                out.push(HEX[(c & 0x0F) as usize] as char);
-                            }
-                            _ => out.push(b as char),
-                        }
-                        i += 1;
-                    }
-                    out.push('"');
-                }
-            }
-            unsafe {
-                write_avx2(s, out);
-            }
-            return;
-        }
-        // x86_64 AVX2 runtime path when binary is not compiled with avx2 by default
-        #[cfg(all(
-            target_arch = "x86_64",
-            feature = "simd-accel",
-            not(target_feature = "avx2")
-        ))]
-        {
-            if std::is_x86_feature_detected!("avx2") {
-                #[target_feature(enable = "avx2")]
-                unsafe fn write_avx2_rt(s: &str, out: &mut String) {
-                    use core::arch::x86_64::*;
-                    unsafe {
-                        out.reserve(s.len() + 2);
-                        out.push('"');
-                        let bytes = s.as_bytes();
-                        let mut i = 0usize;
-                        let v_quote = _mm256_set1_epi8(b'"' as i8);
-                        let v_bslash = _mm256_set1_epi8(b'\\' as i8);
-                        while i < bytes.len() {
-                            let rem = bytes.len() - i;
-                            if rem >= 32 {
-                                let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
-                                let is_q = _mm256_cmpeq_epi8(v, v_quote);
-                                let is_b = _mm256_cmpeq_epi8(v, v_bslash);
-                                // ctrl < 0x20: compare signed; emulate by subtracting 0x20 and test negative
-                                let ctrl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), v);
-                                let specials = _mm256_or_si256(_mm256_or_si256(is_q, is_b), ctrl);
-                                let mask = _mm256_movemask_epi8(specials) as u32;
-                                if mask == 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
-                                    i += 32;
-                                    continue;
-                                } else {
-                                    let tz = mask.trailing_zeros() as usize;
-                                    if tz > 0 {
-                                        out.push_str(std::str::from_utf8_unchecked(
-                                            &bytes[i..i + tz],
-                                        ));
-                                        i += tz;
-                                    }
-                                }
-                            }
-                            let b = bytes[i];
-                            match b {
-                                b'"' => out.push_str("\\\""),
-                                b'\\' => out.push_str("\\\\"),
-                                b'\n' => out.push_str("\\n"),
-                                b'\r' => out.push_str("\\r"),
-                                b'\t' => out.push_str("\\t"),
-                                0x08 => out.push_str("\\b"),
-                                0x0C => out.push_str("\\f"),
-                                c if c < 0x20 => {
-                                    out.push_str("\\u00");
-                                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                                    out.push(HEX[(c >> 4) as usize] as char);
-                                    out.push(HEX[(c & 0x0F) as usize] as char);
-                                }
-                                _ => out.push(b as char),
-                            }
-                            i += 1;
-                        }
-                        out.push('"');
-                    }
-                }
-                unsafe {
-                    write_avx2_rt(s, out);
-                }
-                return;
-            }
-        }
-        #[cfg(not(any(
-            all(
-                feature = "simd-accel",
-                target_arch = "aarch64",
-                target_feature = "neon"
-            ),
-            all(
-                feature = "simd-accel",
-                target_arch = "x86_64",
-                target_feature = "avx2"
-            )
-        )))]
-        {
-            // Scalar fallback: chunked copy + escape
-            out.reserve(s.len() + 2);
-            out.push('"');
-            let bytes = s.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let mut j = i;
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    if b == b'"' || b == b'\\' || b < 0x20 {
-                        break;
-                    }
-                    j += 1;
-                }
-                if j > i {
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[i..j]) });
-                }
-                if j == bytes.len() {
-                    break;
-                }
-                match bytes[j] {
-                    b'"' => out.push_str("\\\""),
-                    b'\\' => out.push_str("\\\\"),
-                    b'\n' => out.push_str("\\n"),
-                    b'\r' => out.push_str("\\r"),
-                    b'\t' => out.push_str("\\t"),
-                    0x08 => out.push_str("\\b"),
-                    0x0C => out.push_str("\\f"),
-                    c if c < 0x20 => {
-                        out.push_str("\\u00");
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
-                        out.push(HEX[(c >> 4) as usize] as char);
-                        out.push(HEX[(c & 0x0F) as usize] as char);
-                    }
-                    _ => unreachable!(),
-                }
-                i = j + 1;
-            }
-            out.push('"');
-        }
     }
     /// A type whose values have one injective canonical JSON object-key text.
     ///
@@ -4019,22 +3809,10 @@ pub mod json {
 
         #[inline]
         fn pos_meta(&self, pos: usize) -> (usize, usize, usize) {
-            let bytes = self.s;
-            let mut line = 1usize;
-            let mut col = 1usize;
-            let mut i = 0usize;
-            while i < pos && i < bytes.len() {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    col = 1;
-                } else {
-                    col += 1;
-                }
-                i += 1;
-            }
-            (pos, line, col)
+            pos_from_offset(self.input(), pos)
         }
-        #[inline]
+        #[cold]
+        #[inline(never)]
         fn err_at(&self, pos: usize, msg: &'static str) -> Error {
             let (byte, line, col) = self.pos_meta(pos);
             Error::WithPos {
@@ -4044,7 +3822,8 @@ pub mod json {
                 col,
             }
         }
-        #[inline]
+        #[cold]
+        #[inline(never)]
         fn err_unexpected_char(&self) -> Error {
             let (byte, line, col) = self.pos_meta(self.i.min(self.s.len()));
             let found = if self.i < self.s.len() {
@@ -4412,122 +4191,10 @@ pub mod json {
                             b'r' => output.push(b'\r')?,
                             b't' => output.push(b'\t')?,
                             b'u' => {
-                                let mut hi: u32 = 0;
-                                for _ in 0..4 {
-                                    let h = self.bump().ok_or_else(|| {
-                                        let (byte, line, col) = self.pos_meta(self.i);
-                                        Error::EofHex { byte, line, col }
-                                    })?;
-                                    hi = (hi << 4)
-                                        | match h {
-                                            b'0'..=b'9' => (h - b'0') as u32,
-                                            b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                            b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                            _ => {
-                                                let (byte, line, col) = self.pos_meta(self.i - 1);
-                                                return Err((Error::InvalidHex {
-                                                    byte,
-                                                    line,
-                                                    col,
-                                                })
-                                                .into());
-                                            }
-                                        };
-                                }
-                                if (0xD800..=0xDBFF).contains(&hi) {
-                                    // Expect a following \uDC00..\uDFFF low surrogate
-                                    if self.peek() != Some(b'\\') {
-                                        let (byte, line, col) = self.pos_meta(self.i);
-                                        return Err((Error::WithPos {
-                                            msg: "expected low surrogate",
-                                            byte,
-                                            line,
-                                            col,
-                                        })
-                                        .into());
-                                    }
-                                    self.bump();
-                                    if self.bump() != Some(b'u') {
-                                        let (byte, line, col) = self.pos_meta(self.i);
-                                        return Err((Error::WithPos {
-                                            msg: "expected \\u for low surrogate",
-                                            byte,
-                                            line,
-                                            col,
-                                        })
-                                        .into());
-                                    }
-                                    let mut lo: u32 = 0;
-                                    for _ in 0..4 {
-                                        let h = self.bump().ok_or_else(|| {
-                                            let (byte, line, col) = self.pos_meta(self.i);
-                                            Error::EofHex { byte, line, col }
-                                        })?;
-                                        lo = (lo << 4)
-                                            | match h {
-                                                b'0'..=b'9' => (h - b'0') as u32,
-                                                b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                                b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                                _ => {
-                                                    let (byte, line, col) =
-                                                        self.pos_meta(self.i - 1);
-                                                    return Err((Error::InvalidHex {
-                                                        byte,
-                                                        line,
-                                                        col,
-                                                    })
-                                                    .into());
-                                                }
-                                            };
-                                    }
-                                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                                        let (byte, line, col) = self.pos_meta(self.i - 1);
-                                        return Err((Error::WithPos {
-                                            msg: "invalid low surrogate",
-                                            byte,
-                                            line,
-                                            col,
-                                        })
-                                        .into());
-                                    }
-                                    let cp: u32 = 0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00));
-                                    if let Some(ch) = char::from_u32(cp) {
-                                        let mut buf = [0u8; 4];
-                                        let n = ch.encode_utf8(&mut buf).len();
-                                        output.extend_from_slice(&buf[..n])?;
-                                    } else {
-                                        let (byte, line, col) = self.pos_meta(self.i - 1);
-                                        return Err((Error::WithPos {
-                                            msg: "invalid codepoint",
-                                            byte,
-                                            line,
-                                            col,
-                                        })
-                                        .into());
-                                    }
-                                } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                    let (byte, line, col) = self.pos_meta(self.i - 1);
-                                    return Err((Error::WithPos {
-                                        msg: "unexpected low surrogate",
-                                        byte,
-                                        line,
-                                        col,
-                                    })
-                                    .into());
-                                } else if let Some(ch) = char::from_u32(hi) {
-                                    let mut buf = [0u8; 4];
-                                    let n = ch.encode_utf8(&mut buf).len();
-                                    output.extend_from_slice(&buf[..n])?;
-                                } else {
-                                    let (byte, line, col) = self.pos_meta(self.i - 1);
-                                    return Err((Error::WithPos {
-                                        msg: "invalid codepoint",
-                                        byte,
-                                        line,
-                                        col,
-                                    })
-                                    .into());
-                                }
+                                let scalar = self.read_unicode_escape()?;
+                                let mut utf8 = [0; 4];
+                                output
+                                    .extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes())?;
                             }
                             _ => {
                                 let (byte, line, col) = self.pos_meta(self.i - 1);
@@ -4647,57 +4314,7 @@ pub mod json {
                         })?;
                         match esc {
                             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => 1,
-                            b'u' => {
-                                let hi = self.skip_string_hex_quad()?;
-                                if (0xD800..=0xDBFF).contains(&hi) {
-                                    if self.peek() != Some(b'\\') {
-                                        let (byte, line, col) = self.pos_meta(self.i);
-                                        return Err(Error::WithPos {
-                                            msg: "expected low surrogate",
-                                            byte,
-                                            line,
-                                            col,
-                                        });
-                                    }
-                                    self.bump();
-                                    if self.bump() != Some(b'u') {
-                                        let (byte, line, col) = self.pos_meta(self.i);
-                                        return Err(Error::WithPos {
-                                            msg: "expected \\u for low surrogate",
-                                            byte,
-                                            line,
-                                            col,
-                                        });
-                                    }
-                                    let lo = self.skip_string_hex_quad()?;
-                                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                                        let (byte, line, col) =
-                                            self.pos_meta(self.i.saturating_sub(1));
-                                        return Err(Error::WithPos {
-                                            msg: "invalid low surrogate",
-                                            byte,
-                                            line,
-                                            col,
-                                        });
-                                    }
-                                    let scalar = 0x1_0000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                                    char::from_u32(scalar)
-                                        .expect("validated JSON surrogate pair")
-                                        .len_utf8()
-                                } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                    let (byte, line, col) = self.pos_meta(self.i.saturating_sub(1));
-                                    return Err(Error::WithPos {
-                                        msg: "unexpected low surrogate",
-                                        byte,
-                                        line,
-                                        col,
-                                    });
-                                } else {
-                                    char::from_u32(hi)
-                                        .expect("validated non-surrogate JSON scalar")
-                                        .len_utf8()
-                                }
-                            }
+                            b'u' => self.read_unicode_escape()?.len_utf8(),
                             _ => {
                                 let (byte, line, col) = self.pos_meta(self.i.saturating_sub(1));
                                 return Err(Error::WithPos {
@@ -4749,7 +4366,34 @@ pub mod json {
             }
             Ok(decoded_bytes)
         }
-        fn skip_string_hex_quad(&mut self) -> Result<u32, Error> {
+        // The introducer has been consumed. Both passes need the same scalar
+        // and must leave the cursor at the same byte on a malformed escape.
+        #[inline(never)]
+        fn read_unicode_escape(&mut self) -> Result<char, Error> {
+            let first = self.read_hex_quad()?;
+            let value = match first {
+                0xD800..=0xDBFF => {
+                    if self.peek() != Some(b'\\') {
+                        return Err(self.err_at(self.i, "expected low surrogate"));
+                    }
+                    self.bump();
+                    if self.bump() != Some(b'u') {
+                        return Err(self.err_at(self.i, "expected \\u for low surrogate"));
+                    }
+                    let low = self.read_hex_quad()?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(self.err_at(self.i - 1, "invalid low surrogate"));
+                    }
+                    0x1_0000 + ((first - 0xD800) << 10) + (low - 0xDC00)
+                }
+                0xDC00..=0xDFFF => {
+                    return Err(self.err_at(self.i - 1, "unexpected low surrogate"));
+                }
+                _ => first,
+            };
+            char::from_u32(value).ok_or_else(|| self.err_at(self.i - 1, "invalid codepoint"))
+        }
+        fn read_hex_quad(&mut self) -> Result<u32, Error> {
             let mut value = 0u32;
             for _ in 0..4 {
                 let hex = self.bump().ok_or_else(|| {

@@ -3,14 +3,16 @@ use super::*;
 fn concrete_recursive_field_does_not_create_a_cyclic_bound() {
     let mut generics = Generics::default();
     let field: syn::Type = syn::parse_quote!(Box<Expr>);
-    add_bound(&mut generics, &field, quote!(DemoTrait));
+    add_bound(&mut generics, &field, || {
+        panic!("concrete field requested bound tokens")
+    });
     assert!(generics.where_clause.is_none());
 }
 #[test]
 fn nested_generic_field_keeps_its_required_bound() {
     let mut generics: Generics = syn::parse_quote!(<'a, T, const N: usize>);
     let field: syn::Type = syn::parse_quote!(Cow<'a, [T; N]>);
-    add_bound(&mut generics, &field, quote!(DemoTrait));
+    add_bound(&mut generics, &field, || quote!(DemoTrait));
     let predicates = generics
         .where_clause
         .as_ref()
@@ -25,14 +27,16 @@ fn nested_generic_field_keeps_its_required_bound() {
 fn lifetime_only_field_gets_no_type_param_bound() {
     let mut generics: Generics = syn::parse_quote!(<'world>);
     let field: syn::Type = syn::parse_quote!(StorageBlock<'world, AccountId, Account>);
-    add_type_param_bound(&mut generics, &field, quote!(DemoTrait));
+    add_type_param_bound(&mut generics, &field, || {
+        panic!("lifetime-only field requested a type bound")
+    });
     assert!(generics.where_clause.is_none());
 }
 #[test]
 fn lifetime_only_field_keeps_lifetime_sensitive_bound() {
     let mut generics: Generics = syn::parse_quote!(<'a>);
     let field: syn::Type = syn::parse_quote!(&'a [u8]);
-    add_bound(&mut generics, &field, quote!(DemoTrait));
+    add_bound(&mut generics, &field, || quote!(DemoTrait));
     let predicates = generics
         .where_clause
         .as_ref()
@@ -46,7 +50,7 @@ fn lifetime_only_field_keeps_lifetime_sensitive_bound() {
 fn type_param_field_keeps_type_param_bound() {
     let mut generics: Generics = syn::parse_quote!(<'a, T>);
     let field: syn::Type = syn::parse_quote!(Cow<'a, [T]>);
-    add_type_param_bound(&mut generics, &field, quote!(DemoTrait));
+    add_type_param_bound(&mut generics, &field, || quote!(DemoTrait));
     let predicates = generics
         .where_clause
         .as_ref()

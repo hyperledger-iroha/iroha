@@ -1883,6 +1883,8 @@ occurrence before reading its value.
 Lexical preflight and unescaped key reads scan ordinary string content eight
 bytes at a time. Preflight limits each scan to the first byte that could exceed
 the decoded string budget, preserving the exact refusal offset and byte count.
+The ordinary string and object-key writers copy UTF-8 runs up to the next ASCII
+escape. NEON and AVX2 builds can skip whole blocks before locating that byte.
 Integer writers share a decimal formatter that emits two digits per division
 by 100. Checked writers send a leading minus sign separately, write zero as
 a single character, and send each nonzero magnitude as a single string.

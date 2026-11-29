@@ -71,14 +71,15 @@ fn token_stream_mentions_generic(tokens: TokenStream2, generic_names: &[syn::Ide
 }
 
 /// Add a trait bound to the generated `where` clause when the field type
-/// depends on one of the container's generic parameters.
+/// depends on one of the container's generic parameters. Construct the
+/// bound tokens only when the generated implementation actually needs them.
 ///
 /// Concrete field types are checked directly while compiling the generated
 /// implementation, so repeating their trait obligations in a `where` clause
 /// is unnecessary. More importantly, such bounds turn a valid concrete
 /// recursive type such as `enum Expr { Nested(Box<Expr>) }` into the cyclic
 /// obligation `Box<Expr>: Trait -> Expr: Trait -> Box<Expr>: Trait`.
-fn add_bound(generics: &mut Generics, ty: &syn::Type, bound: TokenStream2) {
+fn add_bound(generics: &mut Generics, ty: &syn::Type, bound: fn() -> TokenStream2) {
     add_bound_for_params(generics, ty, bound, true);
 }
 
@@ -90,16 +91,19 @@ fn add_bound(generics: &mut Generics, ty: &syn::Type, bound: TokenStream2) {
 /// fields would otherwise get one `where` predicate per field, and the compiler
 /// re-checks that whole parameter environment for every obligation inside the
 /// generated implementation.
-fn add_type_param_bound(generics: &mut Generics, ty: &syn::Type, bound: TokenStream2) {
+fn add_type_param_bound(generics: &mut Generics, ty: &syn::Type, bound: fn() -> TokenStream2) {
     add_bound_for_params(generics, ty, bound, false);
 }
 
 fn add_bound_for_params(
     generics: &mut Generics,
     ty: &syn::Type,
-    bound: TokenStream2,
+    bound: fn() -> TokenStream2,
     include_lifetimes: bool,
 ) {
+    if generics.params.is_empty() {
+        return;
+    }
     let generic_names = generics
         .params
         .iter()
@@ -117,6 +121,7 @@ fn add_bound_for_params(
         return;
     }
     let where_clause = generics.make_where_clause();
+    let bound = bound();
     let pred: syn::WherePredicate = parse_quote!(#ty: #bound);
     where_clause.predicates.push(pred);
 }
@@ -1071,11 +1076,9 @@ fn struct_serialize_calls(
     active_struct_fields(fields)
         .map(|field| {
             let member = &field.member;
-            add_bound(
-                generics,
-                &field.field.ty,
-                quote!(norito::core::SerializePayload),
-            );
+            add_bound(generics, &field.field.ty, || {
+                quote!(norito::core::SerializePayload)
+            });
             if field.attrs.flatten {
                 quote! {
                     norito::core::SerializePayload::serialize(&self.#member, writer)?;
@@ -1206,7 +1209,7 @@ fn derive_enum_serialize(
                             if FieldAttr::parse_validated(&f.attrs).skip {
                                 return None;
                             }
-                            add_bound(&mut r#gen, &f.ty, quote!(norito::core::SerializePayload));
+                            add_bound(&mut r#gen, &f.ty, || quote!(norito::core::SerializePayload));
                             Some(enum_field_serialize(b, &f.ty))
                         });
 
@@ -1259,7 +1262,7 @@ fn derive_enum_serialize(
                         return None;
                     }
                     let name = f.ident.as_ref().unwrap();
-                    add_bound(&mut r#gen, &f.ty, quote!(norito::core::SerializePayload));
+                    add_bound(&mut r#gen, &f.ty, || quote!(norito::core::SerializePayload));
                     Some(enum_field_serialize(name, &f.ty))
                 });
                 arms.push(quote! {
@@ -1521,7 +1524,7 @@ fn json_flatten_parts(
                     "#[norito(skip)] cannot be combined with #[norito(default)]",
                 ));
             }
-            add_bound(&mut generics, ty, quote!(::core::default::Default));
+            add_bound(&mut generics, ty, || quote!(::core::default::Default));
             finals.push(quote! { #field_ident: ::core::default::Default::default() });
             continue;
         }
@@ -1567,7 +1570,7 @@ fn json_flatten_parts(
         let default = if let Some(path) = &attrs.default_fn {
             Some(quote! { (#path)() })
         } else if attrs.default {
-            add_bound(&mut generics, ty, quote!(::core::default::Default));
+            add_bound(&mut generics, ty, || quote!(::core::default::Default));
             Some(quote! { ::core::default::Default::default() })
         } else {
             None
@@ -2806,7 +2809,7 @@ fn derive_struct_json_deserialize(
                         ));
                     }
                     // Skipped fields are filled from Default
-                    add_bound(&mut r#gen, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut r#gen, &f.ty, || quote!(::core::default::Default));
                     finals.push(quote! { #field_ident: ::core::default::Default::default() });
                     continue;
                 }
@@ -2837,7 +2840,7 @@ fn derive_struct_json_deserialize(
                 let value = if let Some(path) = &attrs.default_fn {
                     quote! { #var_ident.unwrap_or_else(|| (#path)()) }
                 } else if attrs.default {
-                    add_bound(&mut r#gen, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut r#gen, &f.ty, || quote!(::core::default::Default));
                     quote! { #var_ident.unwrap_or_default() }
                 } else if is_option_type(&f.ty) && !attrs.required {
                     quote! { #var_ident.unwrap_or(::core::option::Option::None) }
@@ -2912,7 +2915,7 @@ fn derive_struct_json_deserialize(
                 let attrs = FieldAttr::parse_validated(&f.attrs);
                 let var_ident = format_ident!("__norito_tuple_{idx}");
                 if attrs.skip {
-                    add_bound(&mut gen_local, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut gen_local, &f.ty, || quote!(::core::default::Default));
                     finals.push(quote! { ::core::default::Default::default() });
                     match_arms.push(quote! {
                         #idx => {
@@ -2938,7 +2941,7 @@ fn derive_struct_json_deserialize(
                 let default_expr = if let Some(path) = &attrs.default_fn {
                     Some(quote! { (#path)() })
                 } else if attrs.default {
-                    add_bound(&mut gen_local, &f.ty, quote!(::core::default::Default));
+                    add_bound(&mut gen_local, &f.ty, || quote!(::core::default::Default));
                     Some(quote! { ::core::default::Default::default() })
                 } else {
                     None
@@ -3099,6 +3102,7 @@ fn derive_enum_json_deserialize(
 
     let mut r#gen = generics.clone();
     let mut arms = Vec::new();
+    let mut unit_constructors = Vec::new();
 
     let unit_only = !data.variants.is_empty()
         && data
@@ -3112,7 +3116,15 @@ fn derive_enum_json_deserialize(
         let variant_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
         match &variant.fields {
             Fields::Unit if unit_only => {
-                arms.push(quote!(#variant_lit => || Self::#v_ident));
+                let index = arms.len();
+                arms.push(quote!(#variant_lit => #index));
+                // Every accepted tag has a declaration index. The last arm
+                // covers the sole remaining index without a panic path.
+                if index + 1 == data.variants.len() {
+                    unit_constructors.push(quote!(_ => Self::#v_ident));
+                } else {
+                    unit_constructors.push(quote!(#index => Self::#v_ident));
+                }
             }
             Fields::Unit => {
                 arms.push(quote! {
@@ -3314,12 +3326,12 @@ fn derive_enum_json_deserialize(
     ));
     let dispatch = if unit_only {
         quote! {
-            let tag: (fn() -> Self, _) = (match tag.as_str() {
+            let tag = (match tag.as_str() {
                 #(#arms,)*
                 _ => return Err(#unknown),
             }, tag.as_str());
             norito::json::Parser::parse_unit_variant(__norito_content_str, tag.1)?;
-            Ok((tag.0)())
+            Ok(match tag.0 { #(#unit_constructors,)* })
         }
     } else {
         quote! { match tag.as_str() { #(#arms,)* _ => Err(#unknown) } }

@@ -539,24 +539,10 @@ pub fn visit_json_display_text<T: fmt::Display + ?Sized>(
     }
     formatted.map_err(|_| BoundedJsonError::Unsupported)
 }
-fn write_json_string_content(value: &str, output: &mut String) {
-    let result: Result<(), core::convert::Infallible> =
-        visit_json_string_content(value, |content| {
-            match content {
-                JsonStringContent::Character(character) => output.push(character),
-                JsonStringContent::Text(text) => output.push_str(text),
-            }
-            Ok(())
-        });
-    match result {
-        Ok(()) => {}
-        Err(error) => match error {},
-    }
-}
 fn write_json_object_key<K: JsonObjectKey + ?Sized>(key: &K, output: &mut String) {
     output.push('"');
     let result: Result<(), core::convert::Infallible> = key.visit_json_key_text(|chunk| {
-        write_json_string_content(chunk, output);
+        super::escape::write_content(chunk, output);
         Ok(())
     });
     match result {
