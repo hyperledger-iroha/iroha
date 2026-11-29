@@ -6122,10 +6122,8 @@ impl Compiler {
                             ..
                         } => {
                             let destinations = match instr {
-                                Instr::InvokeEntrypointAs { dest, .. } => {
-                                    dest.iter().copied().collect::<Vec<_>>()
-                                }
-                                Instr::InvokeEntrypointAsMulti { dests, .. } => dests.clone(),
+                                Instr::InvokeEntrypointAs { dest, .. } => dest.as_slice(),
+                                Instr::InvokeEntrypointAsMulti { dests, .. } => dests.as_slice(),
                                 _ => unreachable!("test invocation selected above"),
                             };
                             let result_words = destinations.len().max(1);
@@ -6301,10 +6299,8 @@ impl Compiler {
                             let at = reserve_word(&mut code);
                             call_fixups.push((at, callee.clone(), func.name.clone()));
                             let destinations = match instr {
-                                Instr::Call { dest, .. } => {
-                                    dest.iter().copied().collect::<Vec<_>>()
-                                }
-                                Instr::CallMulti { dests, .. } => dests.clone(),
+                                Instr::Call { dest, .. } => dest.as_slice(),
+                                Instr::CallMulti { dests, .. } => dests.as_slice(),
                                 _ => unreachable!("call instruction selected above"),
                             };
                             if !destinations.is_empty()

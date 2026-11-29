@@ -245,9 +245,13 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
             .count();
         assert!(restores >= 2, "{name} shares saved-register restores");
         let restore_start = sp_adjustment - restores;
+        let result_count = words[restore_start - 1];
         assert_eq!(
-            Isa::C10.rd(words[restore_start - 1]),
-            11,
+            (
+                instruction::wide::opcode(result_count),
+                Isa::C10.rd(result_count)
+            ),
+            (instruction::wide::memory::LDI64, 11),
             "{name} falls through after publishing its result count"
         );
         assert!(
