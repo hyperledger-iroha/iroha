@@ -28,6 +28,34 @@ fn initial_blocks(key: &[u8; 16], nonce: &[u8; 12]) -> [[u8; 16]; 4] {
     result
 }
 
+/// Encrypt CCM's B0 and the first three counter blocks in four independent lanes.
+/// The supplied A0 has zeroes in its L-byte counter field (at least two bytes).
+pub fn ccm_initial_blocks(key: &[u8; 16], b0: &[u8; 16], a0: &[u8; 16]) -> Option<[[u8; 16]; 4]> {
+    if !is_supported() {
+        return None;
+    }
+    // SAFETY: the runtime check above establishes NEON support.
+    Some(unsafe { initial_ccm(key, b0, a0) })
+}
+
+#[target_feature(enable = "neon")]
+fn initial_ccm(key: &[u8; 16], b0: &[u8; 16], a0: &[u8; 16]) -> [[u8; 16]; 4] {
+    let (mac, _) = b0.as_chunks::<4>();
+    let (ctr, _) = a0.as_chunks::<4>();
+    let mut words = core::array::from_fn(|i| {
+        vsetq_lane_u32::<0>(
+            u32::from_be_bytes(mac[i]),
+            vdupq_n_u32(u32::from_be_bytes(ctr[i])),
+        )
+    });
+    // A0, A1 and A2 use the same nonce for every legal value of L.
+    // SAFETY: the literal array contains four u32 counter offsets.
+    words[3] = vaddq_u32(words[3], unsafe { vld1q_u32([0, 0, 1, 2].as_ptr()) });
+    let mut result = [[0; 16]; 4];
+    xor_transposed(&mut result, encrypt_group(key, words));
+    result
+}
+
 /// XOR 64-byte groups with consecutive counters under the supplied 96-bit prefix.
 /// Returns the number of blocks consumed. Counter wrap or unavailable NEON
 /// returns `None` before any byte is modified.

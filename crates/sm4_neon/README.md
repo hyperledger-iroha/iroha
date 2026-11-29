@@ -26,6 +26,9 @@ Overview
 - For GCM records of at most 32 bytes, one set of four lanes encrypts the
   zero block, the tag counter and the first two payload counters. The short
   path generates its round keys as it goes.
+- For CCM records of at most 32 bytes, the four lanes encrypt the first CBC-MAC
+  block B0, the tag counter A0 and the payload counters A1 and A2. The CBC-MAC
+  of the associated data and plaintext continues from the encrypted B0.
 - For GCM and CCM, each NEON lane encrypts a different counter. Two sets of four
   counters run independent round chains using a shared 128-byte round-key
   schedule that is zeroized after the pairs. A final group of four counters

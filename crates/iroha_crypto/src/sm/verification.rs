@@ -74,10 +74,36 @@ pub fn split_payload(payload: &[u8]) -> Result<(&str, &[u8]), KeyRejection> {
 }
 
 pub fn parse_point(distid: &str, bytes: &[u8]) -> Result<PublicKey, KeyRejection> {
+    check_point_shape(distid, bytes.len(), || bytes.iter().all(|byte| *byte == 0))?;
+    decode_point(bytes)
+}
+
+pub(super) fn parse_hex_point(distid: &str, pairs: &[[u8; 2]]) -> Result<PublicKey, KeyRejection> {
+    check_point_shape(distid, pairs.len(), || {
+        pairs.iter().all(|pair| pair == b"00")
+    })?;
+    let mut raw = [0; SM2_PUBLIC_KEY_UNCOMPRESSED_LEN];
+    let bytes = &mut raw[..pairs.len()];
+    crate::multihash::decode_hex_pairs(pairs, bytes);
+    decode_point(bytes)
+}
+
+fn check_point_shape(
+    distid: &str,
+    len: usize,
+    all_zero: impl FnOnce() -> bool,
+) -> Result<(), KeyRejection> {
     identity_bits(distid)?;
-    if !bytes.is_empty() && bytes.iter().all(|byte| *byte == 0) {
+    if len != 0 && all_zero() {
         return Err(KeyRejection::ZeroKey);
     }
+    if len > SM2_PUBLIC_KEY_UNCOMPRESSED_LEN {
+        return Err(KeyRejection::InvalidPoint);
+    }
+    Ok(())
+}
+
+fn decode_point(bytes: &[u8]) -> Result<PublicKey, KeyRejection> {
     if bytes.len() == SM2_PUBLIC_KEY_UNCOMPRESSED_LEN
         && bytes.first() == Some(&4)
         && bytes[1..].iter().all(|byte| *byte == 0)
@@ -171,7 +197,7 @@ impl<'a> BorrowedKey<'a> {
     pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Error> {
         verify(
             self.point.as_affine(),
-            &self.identity_hash(),
+            || Ok(self.identity_hash()),
             message,
             signature,
         )
@@ -184,7 +210,7 @@ impl<'a> BorrowedKey<'a> {
 /// There is no ECDSA, backend-specific or cache-based verdict.
 pub fn verify(
     point: &AffinePoint,
-    identity_hash: &[u8; 32],
+    identity_hash: impl FnOnce() -> Result<[u8; 32], Error>,
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), Error> {
@@ -194,7 +220,7 @@ pub fn verify(
     if bool::from(t.is_zero()) {
         return Err(Error::BadSignature);
     }
-    let digest: [u8; 32] = Sm3::new_with_prefix(identity_hash)
+    let digest: [u8; 32] = Sm3::new_with_prefix(identity_hash()?)
         .chain_update(message)
         .finalize()
         .into();

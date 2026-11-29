@@ -12,6 +12,55 @@ fn envelope(distid: &str) -> (Sm2PrivateKey, Vec<u8>) {
 }
 
 #[test]
+fn sm2_sec1_hex_matches_binary_point_validation_and_hex_errors_take_precedence() {
+    use crate::Sm2PublicKey;
+    let oversized_id = "x".repeat(8192);
+    for len in [0, 1, 32, 33, 64, 65, 66, 4096] {
+        for tag in [0, 2, 3, 4, 5, 255] {
+            let mut bytes = vec![0; len];
+            if let Some(first) = bytes.first_mut() {
+                *first = tag;
+            }
+            for id in ["", oversized_id.as_str()] {
+                let expected = Sm2PublicKey::from_sec1_bytes(id, &bytes);
+                assert_eq!(
+                    Sm2PublicKey::from_hex(id, hex::encode_upper(&bytes)),
+                    expected,
+                );
+            }
+        }
+    }
+    for text in ["0", "x0", "á", &format!("{}z0", "00".repeat(4096))] {
+        let err = hex::decode(text).unwrap_err();
+        assert_eq!(
+            Sm2PublicKey::from_hex(&oversized_id, text),
+            Err(ParseError::Invalid(format!("invalid hex: {err}"))),
+        );
+    }
+}
+
+#[test]
+fn sm2_rejects_invalid_public_scalars_before_computing_za() {
+    let point = ProjectivePoint::generator().to_affine();
+    let one = Scalar::from(1u64);
+    let zero_sum = Signature::from_scalars(one.to_bytes(), (-one).to_bytes()).unwrap();
+    for signature in [
+        &[0u8; 63][..],
+        &[0; 64],
+        &[0xff; 64],
+        &zero_sum.to_bytes()[..],
+    ] {
+        let result = verify(
+            &point,
+            || panic!("unexpected identity hash"),
+            b"message",
+            signature,
+        );
+        assert!(matches!(result, Err(Error::BadSignature)));
+    }
+}
+
+#[test]
 fn shared_standard_prefix_binds_each_point_and_spellings_remain_distinct() {
     assert_eq!(
         identity_hash(SM2_DISTID_INITIAL, &AffinePoint::IDENTITY),
