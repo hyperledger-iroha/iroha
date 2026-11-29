@@ -142,11 +142,31 @@ pub fn neg(a: &Point) -> Point {
 
 /// Complete scalar multiplication (handles the identity internally).
 pub fn mul(base: &Point, k: &BigUint) -> Option<Point> {
-    let point = affine(base)?;
-    let reduced = k % &*SCALAR_MODULUS;
-    let scalar = Scalar::from_repr(field_bytes(&reduced).expect("reduced scalar fits 32 bytes"))
-        .expect("scalar below the group order");
-    coordinates(ProjectivePoint::from(point) * scalar)
+    if k < &*SCALAR_MODULUS
+        && let Some(point) = affine(base)
+    {
+        let scalar = Scalar::from_repr(field_bytes(k).expect("reduced scalar fits 32 bytes"))
+            .expect("scalar below the group order");
+        return coordinates(ProjectivePoint::from(point) * scalar);
+    }
+    let mut acc: Option<Point> = None;
+    for i in (0..k.bits()).rev() {
+        acc = acc.map(|a| double(&a));
+        if k.bit(i) {
+            acc = Some(match acc {
+                None => base.clone(),
+                Some(a) if a.x == base.x => {
+                    if a.y == base.y {
+                        double(&a)
+                    } else {
+                        return None;
+                    }
+                }
+                Some(a) => add(&a, base),
+            });
+        }
+    }
+    acc
 }
 
 pub fn mul_signed(base: &Point, k: &BigInt) -> Option<Point> {
@@ -203,15 +223,22 @@ pub(crate) fn verified_point(
     let w = inv(s, &n);
     let u1 = z * &w % &n;
     let u2 = r * &w % &n;
-    let key = affine(q)?;
-    let scalar = |u: &BigUint| {
-        Scalar::from_repr(field_bytes(u).expect("reduced P-256 scalar fits 32 bytes"))
-            .expect("scalar below the group order")
+    let point = if let Some(key) = affine(q) {
+        let scalar = |u: &BigUint| {
+            Scalar::from_repr(field_bytes(u).expect("reduced P-256 scalar fits 32 bytes"))
+                .into_option()
+                .expect("scalar below the group order")
+        };
+        let sum = ProjectivePoint::lincomb(&[
+            (ProjectivePoint::GENERATOR, scalar(&u1)),
+            (ProjectivePoint::from(key), scalar(&u2)),
+        ]);
+        coordinates(sum)?
+    } else {
+        // Protocol callers validate their keys. Direct arithmetic callers can
+        // supply raw coordinates, on which the original affine formulas operate.
+        add_any(mul(&generator(), &u1), mul(q, &u2))?
     };
-    let point = coordinates(ProjectivePoint::lincomb(&[
-        (ProjectivePoint::GENERATOR, scalar(&u1)),
-        (ProjectivePoint::from(key), scalar(&u2)),
-    ]))?;
     (&point.x % &n == *r).then_some((u1, u2, point))
 }
 
@@ -466,6 +493,11 @@ mod tests {
         // u1 G + u2 Q = (n - 1)G + G is the identity.
         rejects(&g, &(&n - 1u32), &BigUint::one(), &BigUint::one());
 
+        // Arbitrary coordinates can reach the arithmetic API directly.
+        // Match its affine reference on off-curve and oversized coordinates.
+        let w = inv(&sig.s, &n);
+        let u1 = &z * &w % &n;
+        let u2 = &sig.r * &w % &n;
         for key in [
             Point {
                 x: g.x.clone(),
@@ -476,8 +508,12 @@ mod tests {
                 y: g.y.clone(),
             },
         ] {
-            rejects(&key, &z, &sig.r, &sig.s);
-            assert!(mul(&key, &BigUint::one()).is_none());
+            let affine =
+                add_any(mul(&g, &u1), mul(&key, &u2)).filter(|point| &point.x % &n == sig.r);
+            assert_eq!(
+                verified_point(&key, &z, &sig.r, &sig.s).map(|v| v.2),
+                affine
+            );
         }
     }
 }

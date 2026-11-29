@@ -9,7 +9,7 @@ gadget or recursion code.
 
 | Module | What it provides |
 | --- | --- |
-| `field` | `Fp`, `Fq`: 4x64-bit Montgomery arithmetic specialised to the Pasta moduli (no-carry CIOS multiplication and squaring), `ff` 0.14 `PrimeField`, `PrimeFieldBits`, `FromUniformBytes<64>`, `WithSmallOrderMulGroup<3>`; constant-time Fermat `invert`, safegcd `invert_vartime`, `batch_invert`, table-based `sqrt` |
+| `field` | `Fp`, `Fq`: 4x64-bit Montgomery arithmetic specialised to the Pasta moduli (no-carry CIOS multiplication and squaring, constant-time `PastaField::mul_u64` for an integer coefficient), `ff` 0.14 `PrimeField`, `PrimeFieldBits`, `FromUniformBytes<64>`, `WithSmallOrderMulGroup<3>`; constant-time Fermat `invert`, safegcd `invert_vartime`, `batch_invert`, table-based `sqrt` |
 | `curve` | Pallas `Ep`/`EpAffine`, Vesta `Eq`/`EqAffine`: complete Renes-Costello-Batina formulas, compressed encodings, GLV decomposition and endomorphism, hash-to-curve (simplified SWU + 3-isogeny), batch normalisation and lockstep batch multiplication; `group` 0.14 traits |
 | `msm` | `msm_public`, `msm_secret` (batch-affine signed-digit Pippenger on the caller's Rayon pool), `FixedBaseTable`, per-kernel `MemoryBudget`, process-wide `SharedMemoryBudget` |
 | `fold` | lockstep batch-affine GLV generator fold (`G[i] + u * G[i + h]`): `fold_generators_vartime`, `fold_generators_with` (precomputed `FoldChallenge`), `fold_generators_reference` (complete formulas) |
@@ -20,7 +20,7 @@ gadget or recursion code.
 ## Rules
 
 - Encodings, seeded sampling, square roots, hash-to-curve and parameter bytes
-  are identical to `pasta_curves` 0.6.1 and the vendored halo2 stack.
+  are identical to `pasta_curves` 0.5.2 and the vendored halo2 stack.
   `pasta_curves` is a dev-dependency used only as a differential oracle; it
   never appears in this crate's public API.
 - Results are deterministic: exact integer arithmetic, identical on aarch64 and
@@ -45,10 +45,10 @@ gadget or recursion code.
   reduction weights each running sum by the exact following gap using complete
   curve formulas; dense windows retain linear summation. Occupancy includes
   affine and overflow contributions, including cancellation. Ordinary secret
-  MSMs plan for 255-bit scalars. At full width the Pasta field type guarantees
-  the bound. For narrower bounds, `BoundedSecretScalars` checks every scalar
-  before the secret kernel can use fewer windows. The caller chooses the bound
-  from public protocol data. Constant-time secret inversion and scratch clearing remain
+  MSMs plan for 255-bit scalars. `BoundedSecretScalars` validates every canonical
+  integer against a caller-selected public bound before the same secret kernel
+  can use fewer windows. Bounds must come from public protocol data, never a
+  witness maximum. Constant-time secret inversion and scratch clearing remain
   unchanged; this does not make bucket access constant-time.
 - Memory budgets are charged for everything a kernel holds at once (fixed-base
   tables include their construction scratch), and whether a kernel fits a
