@@ -20,8 +20,8 @@ use thiserror::Error;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{
-    BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys, Plaintext, SlotEncoding,
-    SwitchingKeyKind, cost::CostModel, poly::RnsPoly,
+    BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys, SlotEncoding,
+    SwitchingKeyKind, cipher::lift_centered_into, cost::CostModel, poly::RnsPoly,
 };
 
 /// Public byte ceilings for the owned buffers of a packed linear map.
@@ -359,10 +359,9 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
         let mut noise_error = None;
         for baby_bits in 0..=bits {
             let babies = 1_usize << baby_bits;
-            // A transformed leaf retains its partial and current product; its
-            // one-polynomial plaintext multiplier fits the third ciphertext
-            // allowance. Horner addition still needs three local ciphertexts.
-            // Every retained giant-left ancestor adds one further buffer.
+            // A leaf accumulates in place. Horner addition needs three local
+            // ciphertexts and each retained giant-left ancestor adds one more.
+            // The reusable plaintext encoding scratch is budgeted separately.
             let scratch = INPUTS
                 .checked_mul(babies)
                 .and_then(|x| x.checked_add(bits - baby_bits + 3))
@@ -490,8 +489,8 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
 
     /// Deterministic word-multiplication units of this routing schedule.
     ///
-    /// Includes one forward transform per cached component, one per diagonal
-    /// multiplier, two inverses per giant leaf, all pointwise products and
+    /// Includes one full forward transform per cached component, one slot-length
+    /// transform per diagonal multiplier, two inverses per giant leaf, all pointwise products and
     /// Galois key switches. Uses the existing cost model's units; additions,
     /// encoding plaintext slot vectors, allocation, clearing and copies are
     /// excluded. This is an arithmetic count, not a measured runtime or a
@@ -509,16 +508,19 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearPlan<INPUTS, OUTPUTS> 
             .checked_mul(word(self.baby_count())?)
             .ok_or(SlotLinearError::GeometryOverflow)?;
         let leaves = word(self.nonempty_leaves)?;
-        let forwards = babies
-            .checked_mul(2)
-            .and_then(|x| x.checked_add(products))
-            .ok_or(SlotLinearError::GeometryOverflow)?;
         let inverses = leaves
             .checked_mul(2)
             .ok_or(SlotLinearError::GeometryOverflow)?;
         let level = self.inputs[0].level();
         let model = CostModel::new(profile);
-        let forward = forwards.checked_mul(model.forward_transform_units());
+        let forward = babies
+            .checked_mul(2)
+            .and_then(|x| x.checked_mul(model.forward_transform_units()))
+            .and_then(|cached| {
+                cached.checked_add(
+                    products.checked_mul(CostModel::forward_units_for_degree(self.slots()))?,
+                )
+            });
         let inverse = inverses.checked_mul(model.inverse_transform_units());
         let pointwise = products
             .checked_mul(2)
@@ -753,10 +755,14 @@ impl NttCiphertext {
         })
     }
 
-    fn accumulate_plain_product(
+    /// Interpolate a prepared diagonal in the first half of scratch. If D = N/S,
+    /// its plaintext polynomial is f(X^D). In bit-reversed NTT order, each
+    /// of the S evaluations of f repeats D times consecutively in each limb.
+    fn accumulate_slot_product(
         &self,
         profile: &BgvProfile,
-        plaintext: &Plaintext,
+        encoding: &SlotEncoding,
+        scratch: &mut [u64],
         partial: &mut Option<Self>,
     ) -> Result<(), BgvError> {
         if &self.identity != profile.identity()
@@ -766,38 +772,65 @@ impl NttCiphertext {
         {
             return Err(BgvError::ProfileMismatch);
         }
-        plaintext.check_profile(profile)?;
-        self.shape
-            .plaintext_precision()
-            .check_same(plaintext.plaintext_precision())?;
-        let product = profile.plan_mul_plain(&self.shape, plaintext.bound())?;
-        let shape = match partial {
+        let precision = encoding.plaintext_precision();
+        precision.check_profile(profile)?;
+        self.shape.plaintext_precision().check_same(precision)?;
+        let slots = encoding.slots();
+        if scratch.len() != 2 * slots {
+            return Err(BgvError::LengthMismatch {
+                expected: 2 * slots,
+                found: scratch.len(),
+            });
+        }
+        let product = profile.plan_mul_plain(&self.shape, encoding.vector_bound())?;
+        let shape = match partial.as_ref() {
             Some(sum) => profile.plan_add(&sum.shape, &product)?,
             None => product,
         };
-        let plan_of = |limb| profile.main_plan(limb);
         let limbs = shape.level() + 1;
-        let mut multiplier = plaintext.centered_residues(profile, limbs);
-        multiplier.forward(plan_of)?;
-        #[cfg(test)]
-        tests::observe_transforms(limbs, 0);
-        if let Some(sum) = partial {
-            for (accumulator, image) in sum.components.iter_mut().zip(&self.components) {
-                accumulator.add_evaluation_product(image, &multiplier, plan_of)?;
+        let (weights, evaluations) = scratch.split_at_mut(slots);
+        // Map preparation already verified every weight is canonical. Interpolation
+        // yields S canonical coefficients, so the public vector bound applies.
+        encoding.slots_to_coefficients(weights)?;
+        let first = partial.is_none();
+        let sum = match partial {
+            Some(sum) => {
+                sum.shape = shape;
+                sum
             }
-            sum.shape = shape;
-            #[cfg(test)]
-            tests::observe_addition();
-        } else {
-            let mut components = self.components.clone();
-            for component in &mut components {
-                component.pointwise_mul_assign(&multiplier, plan_of)?;
-            }
-            *partial = Some(Self {
+            None => partial.insert(Self {
                 identity: self.identity,
                 shape,
-                components,
-            });
+                components: self.components.clone(),
+            }),
+        };
+        for limb in 0..limbs {
+            let plan: &crate::ntt_plan::NegacyclicPlan = profile.main_plan(limb);
+            lift_centered_into(
+                weights,
+                precision.modulus(),
+                plan.prime(),
+                evaluations.iter_mut(),
+            );
+            plan.forward_subring(evaluations)?;
+            for (to, from) in sum.components.iter_mut().zip(&self.components) {
+                if first {
+                    plan.pointwise_subring_mul_assign(to.limb_mut(limb), evaluations)?;
+                } else {
+                    plan.pointwise_subring_mul_add_assign(
+                        to.limb_mut(limb),
+                        from.limb(limb),
+                        evaluations,
+                    )?;
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            tests::observe_transforms(limbs, 0);
+            if !first {
+                tests::observe_addition();
+            }
         }
         Ok(())
     }
@@ -937,25 +970,51 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
             .map_err(|_| SlotLinearError::Allocation)?;
         scratch.resize(plan.layout.columns(), 0);
         let mut scratch = PreparationRow(scratch);
+        let columns = plan.layout.columns();
+        let modulus = plan.plaintext_modulus();
+        let dense = plan.coefficient_count == plan.layout.rows() * columns;
+        let mut packed = 0;
         for row in 0..plan.layout.rows() {
             scratch.0.fill(0);
             initialize(row, &mut scratch.0)?;
-            for (column, &value) in scratch.0.iter().enumerate() {
-                if u64::from(value) >= plan.plaintext_modulus() {
+            if dense {
+                if let Some(column) = scratch.0.iter().position(|&v| u64::from(v) >= modulus) {
                     return Err(BgvError::NonCanonical {
-                        index: row * plan.layout.columns() + column,
+                        index: row * columns + column,
                     }
                     .into());
                 }
-                match plan.layout.coefficient_index(row, column) {
-                    Some(at) => owner.coefficients[at] = value,
-                    None if value != 0 => {
-                        return Err(SlotLinearError::OutsideSupport { row, column });
+                owner.coefficients[packed..packed + columns].copy_from_slice(&scratch.0);
+                packed += columns;
+                continue;
+            }
+            // Validated progressions are disjoint and already in packed order.
+            // Walk them once alongside the callback row, including its bias.
+            let segments = plan
+                .layout
+                .row_segments(row)
+                .ok_or(SlotLinearError::InvalidLayout)?;
+            let mut supported = segments
+                .iter()
+                .flat_map(|s| (0..s.count()).map(move |j| s.start() + j * s.stride()));
+            let mut next = supported.next();
+            for (column, &value) in scratch.0.iter().enumerate() {
+                if u64::from(value) >= modulus {
+                    return Err(BgvError::NonCanonical {
+                        index: row * columns + column,
                     }
-                    None => {}
+                    .into());
+                }
+                if next == Some(column) {
+                    owner.coefficients[packed] = value;
+                    packed += 1;
+                    next = supported.next();
+                } else if value != 0 {
+                    return Err(SlotLinearError::OutsideSupport { row, column });
                 }
             }
         }
+        debug_assert_eq!(packed, plan.coefficient_count);
         Ok(owner)
     }
 
@@ -1001,10 +1060,12 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
         output
             .try_reserve_exact(OUTPUTS)
             .map_err(|_| SlotLinearError::Allocation)?;
-        let mut weights = Zeroizing::new(vec![0_u64; self.slots]);
+        // One plaintext slot vector and one transformed RNS limb for the whole request.
+        let mut scratch = Zeroizing::new(vec![0_u64; 2 * self.slots]);
         #[cfg(test)]
         let matrix_count = INPUTS * OUTPUTS * self.slots * self.slots;
         for bank in 0..OUTPUTS {
+            let weights = &mut scratch[..self.slots];
             for (slot, to) in weights.iter_mut().enumerate() {
                 #[cfg(test)]
                 let index = matrix_count + bank * self.slots + slot;
@@ -1012,12 +1073,14 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
                 tests::observe_read(index);
                 *to = u64::from(self.coefficient(bank * self.slots + slot, INPUTS * self.slots));
             }
-            // Start with the bias embedding, not zero followed by an add.
-            let bias = plan.encoding.encode(profile, &weights)?;
-            output.push(Ciphertext::trivial(
+            // The bias also lies in the slot subring. Scatter its S centered
+            // coefficients straight into the first ciphertext component.
+            plan.encoding.slots_to_coefficients(weights)?;
+            output.push(Ciphertext::trivial_subring(
                 profile,
-                &bias,
+                self.precision,
                 plan.outputs[bank].level(),
+                weights,
             )?);
         }
         let babies = plan.baby_count();
@@ -1051,7 +1114,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
         }
         for (bank, accumulator) in output.iter_mut().enumerate() {
             let folded =
-                self.fold_giants(profile, plan, keys, &transformed, bank, 0, 1, &mut weights)?;
+                self.fold_giants(profile, plan, keys, &transformed, bank, 0, 1, &mut scratch)?;
             if let Some(folded) = folded {
                 *accumulator = profile.add(accumulator, &folded)?;
                 #[cfg(test)]
@@ -1077,18 +1140,12 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
         out_bank: usize,
         step: usize,
         giant: u32,
-        weights: &mut [u64],
+        scratch: &mut [u64],
     ) -> Result<Option<Ciphertext>, SlotLinearError> {
         let giant_keys = &plan.generators[plan.baby_bits..];
         if step == giant_keys.len() {
-            // Euler's theorem on the public power-of-two modulus: phi(2N)=N.
-            // Only its induced slot permutation is applied to private masks.
-            let inverse = u32::try_from(crate::modular::mod_pow_u64(
-                u64::from(giant),
-                profile.degree() as u64 - 1,
-                2 * profile.degree() as u64,
-            ))
-            .map_err(|_| BgvError::Kernel)?;
+            // The low bits of the word inverse give the inverse modulo 2S.
+            let inverse = crate::constant_time::inverse_odd_u64(u64::from(giant)) as u32;
             let mut partial: Option<NttCiphertext> = None;
             for input_bank in 0..INPUTS {
                 for (baby, &element) in plan.baby_elements.iter().enumerate() {
@@ -1099,9 +1156,11 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
                     if !self.layout.diagonal_active(out_bank, input_bank, diagonal) {
                         continue;
                     }
-                    for (slot, to) in weights.iter_mut().enumerate() {
-                        let row = plan.encoding.slot_source(inverse, slot)?;
-                        let column = plan.encoding.slot_source(element, slot)?;
+                    let rows = plan.encoding.slot_sources(inverse)?;
+                    let columns = plan.encoding.slot_sources(element)?;
+                    for (to, (row, column)) in
+                        scratch[..self.slots].iter_mut().zip(rows.zip(columns))
+                    {
                         #[cfg(test)]
                         let index = ((out_bank * INPUTS + input_bank) * self.slots + row)
                             * self.slots
@@ -1113,10 +1172,10 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
                             input_bank * self.slots + column,
                         ));
                     }
-                    let diagonal = plan.encoding.encode(profile, weights)?;
-                    images[input_bank * plan.baby_count() + baby].accumulate_plain_product(
+                    images[input_bank * plan.baby_count() + baby].accumulate_slot_product(
                         profile,
-                        &diagonal,
+                        &plan.encoding,
+                        scratch,
                         &mut partial,
                     )?;
                     #[cfg(test)]
@@ -1136,7 +1195,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
             out_bank,
             step + 1,
             giant,
-            weights,
+            scratch,
         )?;
         let generator = giant_keys[step];
         let composed =
@@ -1150,7 +1209,7 @@ impl<const INPUTS: usize, const OUTPUTS: usize> SlotLinearMap<INPUTS, OUTPUTS> {
             out_bank,
             step + 1,
             composed,
-            weights,
+            scratch,
         )?;
         #[cfg(test)]
         tests::fail_retained_siblings(step, left.is_some(), right.is_some())?;
@@ -1182,7 +1241,7 @@ mod tests {
 
     use super::*;
     use crate::bgv::{
-        BgvParameters, KeySet,
+        BgvParameters, KeySet, Plaintext,
         fixtures::{self, FixtureEntropy},
     };
     use std::cell::{Cell, RefCell};
@@ -2193,6 +2252,8 @@ mod tests {
             SlotLinearMap::prepare_rows(&compact, |row, values| {
                 if row == 0 {
                     values[0] = 1;
+                    // The earlier unsupported coordinate takes precedence.
+                    values[1] = u32::MAX;
                 }
                 Ok(())
             })
@@ -2437,7 +2498,10 @@ mod tests {
             );
             assert_eq!(TRANSFORMS.with(Cell::get), transforms);
             let model = CostModel::new(&profile);
-            let expected_units = transforms.0 as u64 * model.forward_transform_units()
+            let slot_butterflies = (plan.slots() / 2) as u64 * u64::from(plan.slots().ilog2());
+            let expected_units = (2 * plan.baby_count() * limbs) as u64
+                * model.forward_transform_units()
+                + (plan.plaintext_products() * limbs) as u64 * slot_butterflies
                 + transforms.1 as u64 * model.inverse_transform_units()
                 + 2 * plan.plaintext_products() as u64 * limbs as u64 * profile.degree() as u64
                 + plan.galois_applications() as u64
@@ -2507,9 +2571,9 @@ mod tests {
         assert_eq!(super::super::poly::tests::cleared_words() - before, words);
         let wrong = super::tests::profile(4);
         let image = NttCiphertext::from_ciphertext(&profile, expected.clone()).unwrap();
-        let wrong_plain = Plaintext::constant(&wrong, wrong.master_plaintext(), 1).unwrap();
+        let wrong_encoding = SlotEncoding::new(&wrong, wrong.master_plaintext()).unwrap();
         assert!(matches!(
-            image.accumulate_plain_product(&wrong, &wrong_plain, &mut None),
+            image.accumulate_slot_product(&wrong, &wrong_encoding, &mut [], &mut None),
             Err(BgvError::ProfileMismatch)
         ));
         let wrong_keys = key_set(&wrong, &self::plan::<1, 1>(&wrong));
@@ -2517,9 +2581,8 @@ mod tests {
             NttCiphertext::from_ciphertext(&wrong, encrypt(&wrong, &wrong_keys, &[1; 128], 43))
                 .unwrap();
         let mut partial = Some(wrong_image);
-        let plain = Plaintext::constant(&profile, profile.master_plaintext(), 1).unwrap();
         assert_eq!(
-            image.accumulate_plain_product(&profile, &plain, &mut partial),
+            image.accumulate_slot_product(&profile, &plan.encoding, &mut [], &mut partial),
             Err(BgvError::ProfileMismatch)
         );
         assert!(matches!(
@@ -2538,31 +2601,49 @@ mod tests {
         );
     }
     #[test]
-    fn accumulated_diagonals_only_retire_the_plaintext_multiplier() {
-        let profile = profile(3);
-        let plan = plan::<1, 1>(&profile);
-        let keys = key_set(&profile, &plan);
-        let input = encrypt(&profile, &keys, &[256; 128], 47);
-        let mask = Plaintext::constant(&profile, profile.master_plaintext(), 256).unwrap();
-        let product = profile.mul_plain(&input, &mask).unwrap();
-        let expected = profile.add(&product, &product).unwrap();
-        let image = NttCiphertext::from_ciphertext(&profile, input).unwrap();
-        let mut partial = None;
-        image
-            .accumulate_plain_product(&profile, &mask, &mut partial)
+    fn compact_diagonals_match_dense_products_and_reuse_one_limb() {
+        for (log_degree, prime, exponent) in [(7, 257, 1), (8, 257, 1), (9, 257, 2), (5, 5, 3)] {
+            let profile = BgvProfile::new(
+                BgvParameters::derive(log_degree, prime, exponent, (50, 4), (60, 2), 2).unwrap(),
+            )
             .unwrap();
-        let before = super::super::poly::tests::cleared_words();
-        image
-            .accumulate_plain_product(&profile, &mask, &mut partial)
-            .unwrap();
-        assert_eq!(
-            super::super::poly::tests::cleared_words() - before,
-            (profile.top_level() + 1) * profile.degree()
-        );
-        assert_eq!(
-            partial.unwrap().into_ciphertext(&profile).unwrap(),
-            expected
-        );
+            let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).unwrap();
+            let slots = encoding.slots();
+            let modulus = encoding.plaintext_precision().modulus();
+            let mut entropy = FixtureEntropy::new([47; 64]);
+            let keys = fixtures::key_set(&profile, &[], &mut entropy).unwrap();
+            let weights: Vec<_> = (0..slots)
+                .map(|i| (modulus - 1 + 31 * i as u64) % modulus)
+                .collect();
+            let mask = encoding.encode(&profile, &weights).unwrap();
+            let input = fixtures::encrypt(&profile, &keys.public, &mask, &mut entropy).unwrap();
+            let product = profile.mul_plain(&input, &mask).unwrap();
+            let expected = profile.add(&product, &product).unwrap();
+            let image = NttCiphertext::from_ciphertext(&profile, input).unwrap();
+            let mut partial = None;
+            let mut scratch = Zeroizing::new(vec![0; 2 * slots]);
+            assert_eq!(
+                image.accumulate_slot_product(&profile, &encoding, &mut scratch[1..], &mut partial),
+                Err(BgvError::LengthMismatch {
+                    expected: 2 * slots,
+                    found: 2 * slots - 1
+                })
+            );
+            assert!(partial.is_none());
+            let before = super::super::poly::tests::cleared_words();
+            for _ in 0..2 {
+                scratch[..slots].copy_from_slice(&weights);
+                image
+                    .accumulate_slot_product(&profile, &encoding, &mut scratch, &mut partial)
+                    .unwrap();
+            }
+            // Neither product allocates a temporary RNS polynomial.
+            assert_eq!(super::super::poly::tests::cleared_words(), before);
+            assert_eq!(
+                partial.unwrap().into_ciphertext(&profile).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -2604,7 +2685,7 @@ mod tests {
             fixtures::encrypt(&profile, &keys.public, &low_plaintext, &mut entropy).unwrap();
         let ntt = NttCiphertext::from_ciphertext(&profile, low_input).unwrap();
         assert_eq!(
-            ntt.accumulate_plain_product(&profile, &plaintext, &mut None)
+            ntt.accumulate_slot_product(&profile, &high_plan.encoding, &mut [], &mut None)
                 .err(),
             Some(BgvError::PlaintextPrecisionMismatch)
         );

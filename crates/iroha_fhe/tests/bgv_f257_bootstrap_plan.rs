@@ -132,7 +132,7 @@ fn f257_complete_current_bootstrap_plan_and_level_zero_carry_match_integer_oracl
     assert_eq!(plan.payload().stream_owned_residue_bytes, 654_311_424);
     assert_eq!(
         plan.payload().canonical_arithmetic_units,
-        12_346_604_126_208
+        11_351_023_157_248
     );
     assert_eq!(plan.payload().scalar_word_operations, 573_104_324_608);
     let mut exact = budget();

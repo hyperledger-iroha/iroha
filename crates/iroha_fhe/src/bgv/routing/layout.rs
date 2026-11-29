@@ -196,28 +196,30 @@ impl<const I: usize, const O: usize> SlotLinearLayout<I, O> {
         active_diagonals
             .try_reserve_exact(Self::activity_words(slots)?)
             .map_err(|_| SlotLinearError::Allocation)?;
-        active_diagonals.resize(Self::activity_words(slots)?, 0_u64);
-        let order = u64::try_from(2 * slots).map_err(|_| SlotLinearError::GeometryOverflow)?;
         let words = slots.div_ceil(64);
-        for row in 0..rows {
-            // Euler inverse in the power-of-two odd-unit group. SlotEncoding's
-            // actual lifted Galois action reduces to this same action modulo2S.
-            let inverse = crate::modular::mod_pow_u64(
-                (2 * (row % slots) + 1) as u64,
-                slots as u64 - 1,
-                order,
-            );
-            for segment in &segments[row_offsets[row]..row_offsets[row + 1]] {
-                for offset in 0..segment.count {
-                    let column = segment.start + offset * segment.stride;
-                    if column == columns - 1 {
-                        continue;
-                    } // Bias is not a matrix diagonal.
-                    let unit = (((2 * (column % slots) + 1) as u128 * u128::from(inverse))
-                        % u128::from(order)) as usize;
-                    let bit = (unit - 1) / 2;
-                    let pair = row / slots * I + column / slots;
-                    active_diagonals[pair * words + bit / 64] |= 1_u64 << (bit % 64);
+        if coefficient_count == rows * columns {
+            // A complete row hits every odd-unit diagonal in every input bank.
+            // Keep unused bits in the final word zero when S is below 64.
+            let full_word = u64::MAX >> (64 - slots.min(64));
+            active_diagonals.resize(Self::activity_words(slots)?, full_word);
+        } else {
+            active_diagonals.resize(Self::activity_words(slots)?, 0_u64);
+            for row in 0..rows {
+                let inverse = crate::constant_time::inverse_odd_u64((2 * (row % slots) + 1) as u64);
+                for segment in &segments[row_offsets[row]..row_offsets[row + 1]] {
+                    for offset in 0..segment.count {
+                        let column = segment.start + offset * segment.stride;
+                        if column == columns - 1 {
+                            continue;
+                        } // Bias is not a matrix diagonal.
+                        // Divide the odd-unit action by two algebraically. Only the
+                        // low log2(S) bits of the public slot index are needed.
+                        let bit = ((inverse >> 1).wrapping_add(inverse.wrapping_mul(column as u64))
+                            as usize)
+                            & (slots - 1);
+                        let pair = row / slots * I + column / slots;
+                        active_diagonals[pair * words + bit / 64] |= 1_u64 << (bit % 64);
+                    }
                 }
             }
         }
@@ -314,6 +316,11 @@ impl<const I: usize, const O: usize> SlotLinearLayout<I, O> {
     /// Public packed index, or `None` for a structural zero/out-of-range position.
     #[must_use]
     pub fn coefficient_index(&self, row: usize, column: usize) -> Option<usize> {
+        let rows = self.rows();
+        let columns = self.columns();
+        if self.coefficient_count() == rows * columns {
+            return (row < rows && column < columns).then(|| row * columns + column);
+        }
         for segment in self.row_segments(row)? {
             if column < segment.start {
                 return None;
@@ -331,6 +338,39 @@ impl<const I: usize, const O: usize> SlotLinearLayout<I, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_rows_split_into_segments_have_dense_indices_and_activity() {
+        for slots in [2, 8, 64, 128] {
+            let columns = 2 * slots + 1;
+            let offsets = (0..=slots).map(|row| 2 * row).collect();
+            let segments = (0..slots)
+                .flat_map(|_| {
+                    [
+                        SlotLinearSegment::new(0, slots, 1),
+                        SlotLinearSegment::new(slots, columns - slots, 1),
+                    ]
+                })
+                .collect();
+            let layout =
+                SlotLinearLayout::<2, 1>::new(slots, offsets, segments, usize::MAX).unwrap();
+            for row in 0..slots {
+                for column in 0..columns {
+                    assert_eq!(
+                        layout.coefficient_index(row, column),
+                        Some(row * columns + column)
+                    );
+                }
+            }
+            assert_eq!(layout.coefficient_index(usize::MAX, 0), None);
+            assert_eq!(layout.coefficient_index(0, usize::MAX), None);
+            for input in 0..2 {
+                for odd in (1..2 * slots as u32).step_by(2) {
+                    assert!(layout.diagonal_active(0, input, odd));
+                }
+            }
+        }
+    }
 
     #[test]
     fn public_segments_preserve_canonical_coordinates_and_shared_equality() {

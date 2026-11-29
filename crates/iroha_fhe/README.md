@@ -116,7 +116,16 @@ production bootstrap qualification remain unfinished. Trusted local threshold op
   dense matrix diagonal, including zeros, using baby-step/giant-step routing
   and recursive aggregation over the actual slot automorphism group. The plan
   selects a fixed schedule from public noise and coefficient/output/scratch
-  byte budgets. Private matrices clear on drop; input/key checks precede their
+  byte budgets. A diagonal over `S` slots represents `f(X^(N/S))`. Its
+  bit-reversed evaluations repeat in groups of `N/S`, so each RNS limb uses
+  an `S`-point transform. Two clearing vectors of `S` words share one
+  allocation across all diagonals and limbs of a request. The bias uses the
+  same slot workspace and embeds its centered coefficients directly into the
+  first ciphertext component at stride `N/S`. For a complete public layout,
+  every diagonal is active and the packed index is the row-major index.
+  Sparse map preparation visits the sorted public segments once per row while
+  checking every supplied coefficient in column order.
+  Private matrices clear on drop; input/key checks precede their
   use. The scratch limit bounds owned ciphertext residue buffers, excluding
   shared-kernel scratch and metadata; it is not a complete application budget
   or a circuit-privacy construction.
@@ -377,8 +386,8 @@ six squares, with 39 independent BigInt CRT/convolution checks of every
 coefficient and actual phase bound. The fixed 18-wave schedule returns at
 level 3; lowering to level 1, squaring and lowering to level 0 gives bound
 `2183540320`, which admits the next refresh. Its scoped streaming residue peak
-is `1622016` bytes, and each bootstrap declares `102490880` canonical arithmetic
-units plus `7559680` explicit scalar-word operations. This small-ring fixture
+is `1622016` bytes. The current planner charges `98657024` canonical arithmetic
+units and `7559680` explicit scalar-word operations per bootstrap. This small-ring fixture
 does not establish full-size execution, production parameters or security.
 
 A historical `Ring` public-planner test admitted the complete pipeline at
@@ -405,9 +414,9 @@ main primes and two 60-bit special primes with the recorded generic matrix
 bounds. Its 18-wave schedule returns at level 4. Ordinary switching to level 2,
 squaring, then switching to level 0 yields bound `5588487865142`, which satisfies
 the strict carry condition for the next refresh. The same schedule can repeat
-from that actual source shape. Its bootstrap counters are `11423263096832`
+from that actual source shape. The current planner charges `10462012506112`
 canonical arithmetic units and `539348762624` explicit scalar-word operations.
-Including the output drops, square and source drops gives `11423296061440`
+Including the output drops, square and source drops gives `10462045470720`
 canonical units, retaining the declared exclusions above. This public diagnostic generates
 no keys or ciphertexts and establishes no minimal prime count, security level
 or full-size encrypted execution.
