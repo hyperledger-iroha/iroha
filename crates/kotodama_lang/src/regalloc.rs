@@ -187,13 +187,16 @@ impl ArgumentRegisterClobbers {
                 .contains(&(candidate.end, candidate.temp))
     }
 }
-fn update_tuple_definitions(tuple_defs: &mut HashMap<Temp, Vec<Temp>>, instruction: &Instr) {
+fn update_tuple_definitions<'a>(
+    tuple_defs: &mut HashMap<Temp, &'a [Temp]>,
+    instruction: &'a Instr,
+) {
     match instruction {
         Instr::TuplePack { dest, items } => {
-            tuple_defs.insert(*dest, items.clone());
+            tuple_defs.insert(*dest, items);
         }
         Instr::Copy { dest, src } => {
-            if let Some(items) = tuple_defs.get(src).cloned() {
+            if let Some(&items) = tuple_defs.get(src) {
                 tuple_defs.insert(*dest, items);
             } else {
                 tuple_defs.remove(dest);
@@ -204,7 +207,7 @@ fn update_tuple_definitions(tuple_defs: &mut HashMap<Temp, Vec<Temp>>, instructi
                 .get(tuple)
                 .and_then(|items| items.get(*index))
                 .and_then(|item| tuple_defs.get(item))
-                .cloned();
+                .copied();
             if let Some(items) = child_items {
                 tuple_defs.insert(*dest, items);
             } else {
@@ -214,13 +217,13 @@ fn update_tuple_definitions(tuple_defs: &mut HashMap<Temp, Vec<Temp>>, instructi
         _ => {}
     }
 }
-fn extend_virtual_tuple_liveness(live: &mut HashSet<Temp>, tuple_defs: &HashMap<Temp, Vec<Temp>>) {
+fn extend_virtual_tuple_liveness(live: &mut HashSet<Temp>, tuple_defs: &HashMap<Temp, &[Temp]>) {
     if tuple_defs.is_empty() {
         return;
     }
     let mut pending = live.iter().copied().collect::<Vec<_>>();
     while let Some(tuple) = pending.pop() {
-        if let Some(items) = tuple_defs.get(&tuple) {
+        if let Some(&items) = tuple_defs.get(&tuple) {
             for item in items {
                 if live.insert(*item) {
                     pending.push(*item);
@@ -233,7 +236,7 @@ fn collect_argument_register_clobbers(
     function: &Function,
     block_ends: &[usize],
     live_out: Vec<HashSet<Temp>>,
-    tuple_defs: &HashMap<Temp, Vec<Temp>>,
+    tuple_defs: &HashMap<Temp, &[Temp]>,
 ) -> ArgumentRegisterClobbers {
     let mut clobbers = ArgumentRegisterClobbers::default();
     for ((block, &end), mut pending) in function.blocks.iter().zip(block_ends).zip(live_out).rev() {
@@ -333,7 +336,7 @@ pub(crate) fn allocate_with_splitting(func: &Function) -> AllocationPlan {
 }
 fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegisterClobbers) {
     let mut intervals: HashMap<Temp, Interval> = HashMap::new();
-    let mut tuple_defs: HashMap<Temp, Vec<Temp>> = HashMap::new();
+    let mut tuple_defs = HashMap::new();
     let mut position: usize = 0;
     let block_count = func.blocks.len();
     let mut label_to_idx: HashMap<Label, usize> = HashMap::new();
@@ -385,8 +388,8 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
             }
         }
     }
-    extend_tuple_intervals(&mut intervals, &tuple_defs);
     let clobbers = collect_argument_register_clobbers(func, &block_end_pos, live_out, &tuple_defs);
+    extend_tuple_intervals(&mut intervals, tuple_defs);
     let mut interval_list: Vec<Interval> = intervals.into_values().collect();
     let rematerialized = rematerialized::numeric_literal_homes(func);
     interval_list.retain(|interval| !rematerialized.contains(&interval.temp));
@@ -880,44 +883,31 @@ fn assign_spill_slots(
 }
 fn extend_tuple_intervals(
     intervals: &mut HashMap<Temp, Interval>,
-    tuple_defs: &HashMap<Temp, Vec<Temp>>,
+    mut tuple_defs: HashMap<Temp, &[Temp]>,
 ) {
-    fn extend_tuple_items(
-        tuple: Temp,
-        tuple_end: usize,
-        intervals: &mut HashMap<Temp, Interval>,
-        tuple_defs: &HashMap<Temp, Vec<Temp>>,
-        visiting: &mut HashSet<Temp>,
-    ) {
-        if !visiting.insert(tuple) {
-            return;
-        }
-        if let Some(items) = tuple_defs.get(&tuple) {
-            for item in items {
-                intervals
-                    .entry(*item)
-                    .and_modify(|iv| {
-                        if iv.end < tuple_end {
-                            iv.end = tuple_end;
-                        }
-                    })
-                    .or_insert(Interval {
-                        temp: *item,
-                        start: tuple_end,
-                        end: tuple_end,
-                    });
-                extend_tuple_items(*item, tuple_end, intervals, tuple_defs, visiting);
+    // A field must stay live until the latest use of any tuple that contains it.
+    // Visit the latest-ending roots first so each tuple can be expanded just once.
+    let mut roots: Vec<_> = tuple_defs
+        .keys()
+        .map(|&tuple| (tuple, intervals[&tuple].end))
+        .collect();
+    roots.sort_unstable_by_key(|&(_, end)| Reverse(end));
+    let mut pending = Vec::new();
+    for (root, end) in roots {
+        let Some(fields) = tuple_defs.remove(&root) else {
+            continue;
+        };
+        pending.push(fields);
+        while let Some(fields) = pending.pop() {
+            for field in fields {
+                // The IR operand scan records every TuplePack field before this pass.
+                let interval = intervals.get_mut(field).expect("tuple field interval");
+                interval.end = interval.end.max(end);
+                if let Some(nested) = tuple_defs.remove(field) {
+                    pending.push(nested);
+                }
             }
         }
-        visiting.remove(&tuple);
-    }
-    let mut visiting: HashSet<Temp> = HashSet::new();
-    let tuples: Vec<(Temp, usize)> = tuple_defs
-        .keys()
-        .filter_map(|tuple| intervals.get(tuple).map(|iv| (*tuple, iv.end)))
-        .collect();
-    for (tuple, tuple_end) in tuples {
-        extend_tuple_items(tuple, tuple_end, intervals, tuple_defs, &mut visiting);
     }
 }
 fn add_def(intervals: &mut HashMap<Temp, Interval>, temp: Temp, pos: usize) {
@@ -1895,6 +1885,90 @@ pub(crate) fn visit_instr_defs<F: FnMut(Temp)>(instruction: &Instr, mut visit: F
 mod tests {
     use super::*;
     use crate::ir::{self, BasicBlock, Instr, Terminator};
+
+    #[test]
+    fn tuple_aliases_borrow_the_defining_pack_until_replaced() {
+        let [field, inner, outer, copy, projection] = [0, 1, 2, 3, 4].map(Temp);
+        let instructions = [
+            Instr::TuplePack {
+                dest: inner,
+                items: vec![field, field],
+            },
+            Instr::TuplePack {
+                dest: outer,
+                items: vec![inner],
+            },
+            Instr::Copy {
+                dest: copy,
+                src: inner,
+            },
+            Instr::TupleGet {
+                dest: projection,
+                tuple: outer,
+                index: 0,
+            },
+            Instr::TuplePack {
+                dest: inner,
+                items: vec![],
+            },
+            Instr::Copy {
+                dest: copy,
+                src: field,
+            },
+            Instr::TupleGet {
+                dest: projection,
+                tuple: outer,
+                index: 1,
+            },
+        ];
+        let mut definitions = HashMap::new();
+        for instruction in &instructions[..5] {
+            update_tuple_definitions(&mut definitions, instruction);
+        }
+        let Instr::TuplePack { items, .. } = &instructions[0] else {
+            unreachable!()
+        };
+        for alias in [copy, projection] {
+            assert!(std::ptr::eq(definitions[&alias], items.as_slice()));
+        }
+        assert!(definitions[&inner].is_empty());
+        for instruction in &instructions[5..] {
+            update_tuple_definitions(&mut definitions, instruction);
+        }
+        assert!(!definitions.contains_key(&copy));
+        assert!(!definitions.contains_key(&projection));
+    }
+
+    #[test]
+    fn shared_and_cyclic_tuple_fields_inherit_the_latest_reachable_end() {
+        let [early, late, shared, nested, leaf, long_leaf, isolated] =
+            [0, 1, 2, 3, 4, 5, 6].map(Temp);
+        let fields: [(Temp, &[Temp]); 4] = [
+            (early, &[shared, shared]),
+            (late, &[shared]),
+            (shared, &[nested, long_leaf]),
+            (nested, &[shared, leaf]),
+        ];
+        let mut intervals = HashMap::new();
+        for (temp, end) in [15, 60, 20, 10, 30, 100, 12].into_iter().enumerate() {
+            add_def(&mut intervals, Temp(temp), temp);
+            add_use(&mut intervals, Temp(temp), end);
+        }
+        extend_tuple_intervals(&mut intervals, HashMap::from(fields));
+        for (temp, end) in [
+            (early, 15),
+            (late, 60),
+            (shared, 60),
+            (nested, 60),
+            (leaf, 60),
+            (long_leaf, 100),
+            (isolated, 12),
+        ] {
+            let interval = intervals[&temp];
+            assert_eq!((interval.start, interval.end), (temp.0, end));
+        }
+    }
+
     #[test]
     fn clobber_summary_distinguishes_live_tuple_fields_from_unstaged_operands() {
         let field = Temp(0);
