@@ -844,31 +844,27 @@ fn build_split_segments(
     }
     segments
 }
-fn expire_stack_intervals(
-    current_start: usize,
-    active: &mut Vec<(usize, usize)>,
-    free_slots: &mut BinaryHeap<Reverse<usize>>,
-) {
-    // `active` is kept in descending end-position order, so expired slots are
-    // removed from the end without shifting the remaining entries.
-    while active.last().is_some_and(|(end, _)| *end < current_start) {
-        let (_, slot) = active.pop().expect("active stack entry exists");
-        free_slots.push(Reverse(slot));
-    }
-}
 fn assign_spill_slots(
     intervals: &[Interval],
     spilled: &HashSet<Temp>,
 ) -> (HashMap<Temp, usize>, usize) {
     let mut slots = HashMap::with_capacity(spilled.len());
-    let mut active: Vec<(usize, usize)> = Vec::new();
+    let mut active = BinaryHeap::<Reverse<(usize, usize)>>::new();
     let mut free_slots: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
     let mut next_slot = 0usize;
     for interval in intervals
         .iter()
         .filter(|interval| spilled.contains(&interval.temp))
     {
-        expire_stack_intervals(interval.start, &mut active, &mut free_slots);
+        // Intervals include their endpoints. Release every expired slot before
+        // choosing the smallest free offset, regardless of expiration order.
+        while let Some(&Reverse((end, slot))) = active.peek() {
+            if end >= interval.start {
+                break;
+            }
+            active.pop();
+            free_slots.push(Reverse(slot));
+        }
         let slot = free_slots.pop().map_or_else(
             || {
                 let slot = next_slot;
@@ -878,10 +874,7 @@ fn assign_spill_slots(
             |Reverse(slot)| slot,
         );
         slots.insert(interval.temp, slot);
-        active.push((interval.end, slot));
-        active.sort_unstable_by(|left, right| {
-            right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1))
-        });
+        active.push(Reverse((interval.end, slot)));
     }
     (slots, next_slot)
 }
@@ -3031,5 +3024,25 @@ mod tests {
         assert_ne!(slots[&long], slots[&early]);
         assert_eq!(slots[&early], slots[&late]);
         assert_eq!(high_water, 16);
+    }
+    #[test]
+    fn spill_slots_reuse_the_lowest_offset_after_expiration() {
+        // Slot 8 expires before slot 0. Both are free at position 4, while
+        // the value ending at position 4 must keep its slot for that position.
+        let lifetimes = [(0, 3), (0, 1), (0, 4), (4, 6), (4, 4), (4, 5), (5, 5)];
+        let intervals: Vec<_> = lifetimes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (start, end))| Interval {
+                temp: Temp(i),
+                start,
+                end,
+            })
+            .collect();
+        let spilled = intervals.iter().map(|iv| iv.temp).collect();
+        let (slots, high_water) = assign_spill_slots(&intervals, &spilled);
+        let offsets: Vec<_> = intervals.iter().map(|iv| slots[&iv.temp]).collect();
+        assert_eq!(offsets, [0, 8, 16, 0, 8, 24, 8]);
+        assert_eq!(high_water, 32);
     }
 }
