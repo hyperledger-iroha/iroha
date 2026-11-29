@@ -14,6 +14,15 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use super::{UncachedRejection, public_key};
 
 pub(super) fn available() -> bool {
+    // Graviola 0.4.5's scalar kernels use MULX and ADCX/ADOX. Check their
+    // CPUID bits explicitly, including when a hypervisor masks features.
+    #[cfg(target_arch = "x86_64")]
+    if !(std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("adx")
+        && std::is_x86_feature_detected!("ssse3"))
+    {
+        return false;
+    }
     graviola::util::is_cpu_supported()
 }
 
