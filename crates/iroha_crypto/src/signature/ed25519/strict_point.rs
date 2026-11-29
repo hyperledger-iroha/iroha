@@ -304,7 +304,8 @@ mod tests {
         }
         let mut accepted = 0_usize;
         for bytes in boundary_encodings() {
-            let actual = parse_array(&bytes).map(|key| key.to_bytes());
+            let actual = crate::test_allocations::without_allocations(|| parse_array(&bytes))
+                .map(|key| key.to_bytes());
             accepted += usize::from(actual.is_ok());
             assert_eq!(
                 actual,

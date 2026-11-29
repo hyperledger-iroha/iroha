@@ -2,6 +2,7 @@
 
 use super::{PublicKey, ValidatedPublicPoint, strict_point};
 use crate::ParseError;
+use curve25519_dalek::edwards::CompressedEdwardsY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyRejection {
@@ -59,11 +60,14 @@ pub(super) fn validate(bytes: &[u8; 32]) -> Result<(), KeyRejection> {
     if bytes.iter().all(|&b| b == 0) {
         return Err(KeyRejection::AllZero);
     }
-    let key = PublicKey::from_bytes(bytes).map_err(|_| KeyRejection::Encoding)?;
+    // The point decoder returns Option, so malformed inputs need no boxed dalek error.
+    let point = CompressedEdwardsY(*bytes)
+        .decompress()
+        .ok_or(KeyRejection::Encoding)?;
     if !strict_point::is_canonical_encoding(bytes) {
         return Err(KeyRejection::NonCanonical);
     }
-    if key.is_weak() {
+    if point.is_small_order() {
         return Err(KeyRejection::SmallOrder);
     }
     Err(KeyRejection::Torsion)
