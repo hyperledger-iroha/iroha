@@ -1476,10 +1476,12 @@ produce the same semantic result as the scalar path or fall back:
   portable CRC64-XZ fallback; any mismatch marks the helper unavailable and the
   call is recomputed on CPU.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
-  the portable fallback. Targets whose SIMD kernel fails the check use the
-  portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
-  16-byte blocks at any input alignment, with eight independent accumulators
-  per 128-byte group. The portable tail processes eight bytes together when available.
+  the portable fallback. On CPUs with PCLMULQDQ or PMULL, the kernel processes
+  full 128-byte blocks in eight parallel lanes. It folds the remaining 16-byte
+  words and an optional 8-byte word over GF(2) before Barrett reduction. At most
+  seven trailing bytes need table lookups. Targets whose SIMD kernel fails the
+  check use the portable slicing-by-16 tables instead.
+  The portable tail processes eight bytes together when available.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1784,21 +1786,34 @@ NCB payloads are exact and canonical:
 - Bitset padding bits (flags and presence) must be zero.
 - Trailing bytes after the NCB payload are rejected.
 
-For `(u64, str, u32, bool)` blocks the automatic encoder chooses the shorter
-of the two existing name encodings, with offsets winning ties. Let `T` be the
-sum of all UTF-8 name lengths, `U` the sum for distinct names, and `D` the
-distinct count. Both representations start and end at four-byte boundaries.
-After cancelling the common row-count-dependent words, a dictionary saves
-space exactly when `ceil(U / 4) + D + 1 < ceil(T / 4)`. The comparison applies
-when both blob lengths fit their `u32` offsets. If only the dictionary blob
-fits, the encoder uses it when eligible. The automatic search stops when
-the dictionary's lower bound reaches the cost of eligible offsets or its
-distinct count would exceed the 1,024-entry cap. Explicit dictionary requests
-retain the cap and use first-occurrence code order. For up to four distinct
-labels of at most eight UTF-8 bytes, the encoder searches those labels directly.
-A longer label or a fifth distinct label switches lookups to a hash table
-with the same code order. The descriptor identifies the emitted representation.
-The tagged adaptive helper can choose AoS when neither NCB representation fits.
+For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
+automatic name encoding compares the existing offsets and dictionary layouts.
+Let `n` be the number of names (only `Name` variants for enum rows), `d` the
+distinct name count, `B` the total UTF-8 byte length and `U` the UTF-8 byte
+length of the distinct names. Including padding before the following u32
+column, offsets cost `n + 1 + ceil(B/4)` four-byte words.
+A dictionary costs `n + d + 2 + ceil(U/4)` words, including its entry count,
+offsets and row codes. Ties use offsets. The encoder assigns codes in order
+of first occurrence. The four-column shape has a 1,024-entry dictionary cap
+for automatic and explicit selection. Enum rows allow any representable
+dictionary size and also support explicitly forcing either layout. Their
+adaptive encoder can use a dictionary when the repeated names exceed the
+32-bit offset range, or AoS when neither column representation fits.
+The descriptor records the chosen column layout.
+
+For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
+varint bytes between consecutive codes, including codes separated by `Name`
+rows. The first code occupies four bytes in either layout. For `c >= 2`
+codes, delta coding wins only when the remaining varints total less than
+`4 * (c - 1)` bytes. Each delta occupies one to five bytes. With `s` bytes
+saved so far and `r` deltas left, the final savings lie in `[s - r, s + 3r]`.
+The encoder can stop counting once that interval decides the layout. Ties,
+empty columns and single codes use raw u32s.
+
+For four-column string rows, an overflowing plain name blob can still use
+a dictionary if its offsets fit. The tagged adaptive helper can use AoS
+when neither NCB representation fits. Lookups scan up to four distinct
+labels of at most eight UTF-8 bytes before building a hash table.
 
 ## AoS Ad-hoc (Adaptive Columnar)
 
