@@ -38,16 +38,25 @@ class CompilerRunnerTests(unittest.TestCase):
                 (output / file).touch()
         elif name.endswith("::rederive_four_variable_fixed_point_public_profile"):
             previous = Path(env[runner.INPUTS[3]])
-            self.assertEqual(previous.name, "final.round-1.unqualified.norito")
+            self.assertEqual(previous.name, "final.round-4.unqualified.norito")
             self.assertTrue(previous.is_file())
             self.assertFalse(previous.samefile(Path(env["KAGEMUSHA_SPARTAN_ARCHIVE_FINAL"])))
             output.write_bytes(b"test inspection")
         else:
             self.assertEqual(name, runner.COMPILER + "fixed_point::compile_five_kind_wallet_program_bundle_group_four")
             output.mkdir()
-            output.with_suffix(".round-1.unqualified.norito").write_bytes(b"test programs")
+            # One changing round, the first equality and its confirming round.
+            self.write_rounds(output, (b"earlier programs",) + (b"test programs",) * 3)
             (output / "program-bundle.norito").write_bytes(b"test programs")
             (output / "public-program-profile.json").write_bytes(b"test inspection")
+
+    @staticmethod
+    def write_rounds(final, tapes):
+        for old in final.parent.glob(final.name + ".round-*"):
+            old.unlink()
+        for n, data in enumerate(tapes, start=1):
+            final.with_suffix(f".round-{n}.unqualified.norito").write_bytes(data)
+        return final.with_suffix(f".round-{len(tapes)}.unqualified.norito")
 
     def run_mocked_compiler(self, supplied=(), bundle=None):
         with (patch.dict(os.environ, dict(supplied), clear=True),
@@ -89,22 +98,42 @@ class CompilerRunnerTests(unittest.TestCase):
         bundle = self.output / "program-bundle.norito"
         bundle.write_bytes(b"final programs")
         (self.output / "public-program-profile.json").write_bytes(b"compiler profile")
-        first = self.output.with_suffix(".round-1.unqualified.norito")
-        second = self.output.with_suffix(".round-2.unqualified.norito")
-        second.hardlink_to(bundle)
+        last = self.output.with_suffix(".round-3.unqualified.norito")
+        last.hardlink_to(bundle)
         with self.assertRaisesRegex(ValueError, "missing consecutive"):
             runner.recheck_fixed_point(self.output, {})
-        first.write_bytes(b"prior programs")
+        for n in (1, 2):
+            self.output.with_suffix(f".round-{n}.unqualified.norito").write_bytes(bundle.read_bytes())
         with self.assertRaisesRegex(ValueError, "aliases"):
             runner.recheck_fixed_point(self.output, {})
-        second.unlink()
-        second.write_bytes(bundle.read_bytes())
+        last.unlink()
+        last.write_bytes(bundle.read_bytes())
         def changed_profile(crate, name, env):
-            self.assertEqual(Path(env[runner.INPUTS[3]]), second)
+            self.assertEqual(Path(env[runner.INPUTS[3]]), last)
             Path(env[runner.TEST_OUTPUT]).write_bytes(b"substituted profile")
         with (patch.object(runner, "test_case", changed_profile),
               self.assertRaisesRegex(ValueError, "independently derived")):
             runner.recheck_fixed_point(self.output, {})
+
+    def test_recheck_needs_exactly_three_identical_final_rounds(self):
+        self.output.mkdir()
+        (self.output / "program-bundle.norito").write_bytes(b"F")
+        def reached(crate, name, env):
+            raise LookupError("rederive")
+        for tapes, accepted in (
+                ((b"A", b"F", b"F", b"F"), True),
+                ((b"F", b"F", b"F"), True),
+                ((b"A", b"B", b"F", b"F", b"F"), True),
+                ((b"A", b"F", b"F"), False),   # the first equal pair, unconfirmed
+                ((b"F", b"F"), False),
+                ((b"F",) * 4, False),
+                ((b"A", b"A", b"F", b"F", b"F"), False),
+                ((b"A", b"F", b"F", b"G"), False)):
+            self.write_rounds(self.output, tapes)
+            with patch.object(runner, "test_case", reached), self.subTest(tapes=tapes):
+                with self.assertRaisesRegex(LookupError if accepted else ValueError,
+                                            "rederive" if accepted else "exactly three identical"):
+                    runner.recheck_fixed_point(self.output, {})
 
     def test_existing_output_and_partial_fixture_fail_before_cargo(self):
         with patch.dict(os.environ, {runner.INPUTS[0]: str(self.root)}, clear=True):
