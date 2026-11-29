@@ -379,11 +379,10 @@ engine's ABI and gas-schedule descriptors with the fixture bytes and their hashe
 - `VMError::InvalidOpcode` widened from `u8` to `u16` so the baseline can report its original value
   (the low 16 bits of the word). C10 values, texts and debug forms are unchanged; the diagnostic
   context keeps its `u8` slot and drops a baseline value that does not fit.
-- The baseline's proof-trace producers are not reconstructed: a baseline run with ZK trace
-  collection, an active scoped register logger, `TraceMode::DeltaRegisters`, native execution
-  packets or a diagnostic step recorder is refused locally with
-  `ExecutionDeferred(TraceOwnerUnavailable)`. The corpus covers none of them; consensus execution
-  requests none of them.
+- The baseline engine records local PC and register-delta traces. A request for ZK trace
+  collection, a scoped register logger, native execution packets, or a diagnostic step recorder
+  still returns `ExecutionDeferred(TraceOwnerUnavailable)`. The corpus covers none of these
+  requests, and consensus execution requests none of them.
 - The same artifact bytes prepared under two engines are distinct prepared-cache entries.
 - Raw code (`IVM::load_code`, no header) always installs the C10 interface profile; the baseline
   engine runs only artifacts with a baseline header.
@@ -733,12 +732,9 @@ selected dispatch, catalog entry, draft route and activation tests) is not publi
   when a cached artifact's profile was not selected by the executing root (phase 2's
   `require_prepared_policy` fallback). Fixed here (As built, "Warm and cold caches agree"); it was
   reachable only with the runtime-lifecycle profile selected in one root and not in another.
-- `koto test --trace` (`TraceMode::DeltaRegisters`) on a default (baseline) build is refused
-  locally (`ExecutionDeferred(TraceOwnerUnavailable)`): the baseline engine does not reconstruct
-  the proof-trace and step-recorder producers (phase 3). `kotodama_toolchain`'s
-  `coverage_and_trace_attribute_runtime_and_test_steps_separately` fails on this since phase 4; it
-  is left failing and visible (a fix compiles traced test runs for C10 or reconstructs the
-  baseline producers).
+- Local `koto test trace` records the selected engine's register deltas. On the baseline
+  engine the first row captures all 256 registers and their confidentiality tags. Later rows
+  record the registers whose values or tags changed.
 - The guard's artifact-map rule is stricter: a row the ABI V1 carrier leaves out must carry a
   declared profile hash. `test_artifact_map_carrier_owners_exclude_other_engine_rows` now
   declares the other engine's profile instead of leaving its row undeclared.
