@@ -48,17 +48,17 @@ pub(super) fn parse_array(bytes: &[u8; 32]) -> Result<PublicKey, KeyRejection> {
     let point = CompressedEdwardsY(*bytes)
         .decompress()
         .ok_or(KeyRejection::Encoding)?;
-    // Dalek compresses the point when constructing the key. Reuse those bytes
-    // for the canonicality check, including the sign bit when x is zero.
-    let key = PublicKey::from(point);
-    if key.as_bytes() != bytes {
+    // ZIP-215 accepts encodings excluded by Iroha's canonical key relation.
+    // Exactly `point.compress() != bytes`, without the field inversion.
+    if !super::strict_point::is_canonical_encoding(bytes) {
         return Err(KeyRejection::NonCanonical);
     }
     if point.is_small_order() {
         return Err(KeyRejection::SmallOrder);
     }
-    if !point.is_torsion_free() {
+    // Exactly `!point.is_torsion_free()`; the key is public, so no ladder is needed.
+    if !super::strict_point::is_torsion_free_vartime(&point) {
         return Err(KeyRejection::Torsion);
     }
-    Ok(key)
+    Ok(PublicKey::from(point))
 }

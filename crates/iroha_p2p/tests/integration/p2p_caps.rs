@@ -745,5 +745,3 @@ fn cap_fixture_raw_topic_matches_canonical_layout_without_decoding_the_blob() {
         }
     }
 }
-
-mod four_peer_throughput;

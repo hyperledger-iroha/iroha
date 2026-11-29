@@ -11,6 +11,7 @@ use iroha_data_model::da::{
 use iroha_model_base::topology::LaneId;
 #[cfg(test)]
 use norito::decode_from_bytes;
+#[cfg(test)]
 use norito::to_bytes;
 #[cfg(test)]
 use std::path::Path;
@@ -411,8 +412,8 @@ pub fn canonicalize_bundle(
     bundle: DaPinIntentBundle,
 ) -> (DaPinIntentBundle, Vec<PinIntentDropReason>) {
     let mut drops = Vec::new();
-    let version = bundle.version;
-    let mut intents = bundle.intents;
+    let version = bundle.version();
+    let mut intents = bundle.into_untrusted_intents();
     sort_pin_intents(&mut intents);
     let mut by_key = BTreeMap::<PinIntentKey, (DaPinIntent, usize)>::new();
     for (idx, intent) in intents.into_iter().enumerate() {
@@ -490,9 +491,11 @@ pub fn canonicalize_bundle(
         })
         .map(|(_, (intent, _))| intent)
         .collect();
-    let mut canonical = DaPinIntentBundle::new(intents);
-    canonical.version = version;
-    (canonical, drops)
+    // The map emits one intent per (lane, epoch, sequence) in canonical key order.
+    (
+        DaPinIntentBundle::from_untrusted_parts(version, intents),
+        drops,
+    )
 }
 /// Reasons why a DA pin intent was dropped while canonicalizing a bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,9 +556,9 @@ fn sort_pin_intents(intents: &mut [DaPinIntent]) {
             *intent.storage_ticket.as_bytes(),
             *intent.manifest_hash.as_bytes(),
             intent.alias.clone(),
-            to_bytes(&intent.authorization)
+            norito::encode_canonical(&intent.authorization)
                 .expect("DA ingest authorization must have a canonical Norito encoding"),
-            to_bytes(&intent.pin_scope_authorization)
+            norito::encode_canonical(&intent.pin_scope_authorization)
                 .expect("DA pin-scope authorization must have a canonical Norito encoding"),
         )
     });
@@ -858,12 +861,26 @@ mod tests {
         }
     }
     #[test]
+    fn canonicalize_preserves_the_advertised_version_and_sorts_unique_keys() {
+        let first = sample_intent(1, 1);
+        let second = sample_intent(2, 2);
+        let version = DaPinIntentBundle::VERSION_V1 + 1;
+        let input =
+            DaPinIntentBundle::from_untrusted_parts(version, vec![second.clone(), first.clone()]);
+
+        let (canonical, drops) = canonicalize_bundle(input);
+
+        assert!(drops.is_empty());
+        assert_eq!(canonical.version(), version);
+        assert_eq!(canonical.intents(), &[first, second]);
+    }
+    #[test]
     fn canonicalize_drops_zero_manifest() {
         let mut zero = sample_intent(1, 1);
         zero.manifest_hash = ManifestDigest::new([0; 32]);
         let bundle = DaPinIntentBundle::new(vec![zero.clone(), sample_intent(2, 2)]);
         let (canonical, drops) = canonicalize_bundle(bundle);
-        assert_eq!(canonical.intents.len(), 1);
+        assert_eq!(canonical.intents().len(), 1);
         assert!(drops.contains(&PinIntentDropReason::ZeroManifest {
             lane: zero.lane_id.as_u32(),
             epoch: zero.epoch,
@@ -879,8 +896,8 @@ mod tests {
         second.manifest_hash = ManifestDigest::new([0x22; 32]);
         let bundle = DaPinIntentBundle::new(vec![first.clone(), second.clone()]);
         let (canonical, drops) = canonicalize_bundle(bundle);
-        assert_eq!(canonical.intents.len(), 1);
-        assert_eq!(canonical.intents[0].storage_ticket, second.storage_ticket);
+        assert_eq!(canonical.intents().len(), 1);
+        assert_eq!(canonical.intents()[0].storage_ticket, second.storage_ticket);
         assert!(drops.iter().any(|drop| matches!(
             drop,
             PinIntentDropReason::AliasSuperseded {
@@ -900,8 +917,8 @@ mod tests {
         second.manifest_hash = ManifestDigest::new([0x22; 32]);
         let bundle = DaPinIntentBundle::new(vec![first.clone(), second.clone()]);
         let (canonical, drops) = canonicalize_bundle(bundle);
-        assert_eq!(canonical.intents.len(), 1);
-        assert_eq!(canonical.intents[0].manifest_hash, second.manifest_hash);
+        assert_eq!(canonical.intents().len(), 1);
+        assert_eq!(canonical.intents()[0].manifest_hash, second.manifest_hash);
         assert!(drops.iter().any(|drop| matches!(
             drop,
             PinIntentDropReason::DuplicateIntent {
@@ -927,9 +944,9 @@ mod tests {
         second.manifest_hash = ManifestDigest::new([0x33; 32]);
         let bundle = DaPinIntentBundle::new(vec![first.clone(), second.clone()]);
         let (canonical, drops) = canonicalize_bundle(bundle);
-        assert_eq!(canonical.intents.len(), 1);
-        assert_eq!(canonical.intents[0].storage_ticket, second.storage_ticket);
-        assert_eq!(canonical.intents[0].manifest_hash, second.manifest_hash);
+        assert_eq!(canonical.intents().len(), 1);
+        assert_eq!(canonical.intents()[0].storage_ticket, second.storage_ticket);
+        assert_eq!(canonical.intents()[0].manifest_hash, second.manifest_hash);
         assert!(drops.iter().any(|drop| matches!(
             drop,
             PinIntentDropReason::DuplicateIntent {

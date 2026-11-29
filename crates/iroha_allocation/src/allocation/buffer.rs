@@ -62,6 +62,94 @@ impl From<AllocationRefusal> for ChargedBufferError {
     }
 }
 
+/// An exact prepaid backing charge held across a physical allocator refusal.
+/// A successful allocation moves its charge into the returned buffer and empties the slot.
+#[derive(Default, Debug)]
+pub struct PendingBufferCharge(Option<AllocationCharge>);
+
+/// Failure to allocate from a reusable backing-charge slot.
+#[derive(Debug)]
+pub enum RetainedBufferError {
+    /// Original finite-pool refusal or physical failure for the requested bytes.
+    Allocation(ChargedBufferError),
+    /// A pending charge belongs to another pool or exact layout.
+    Destination,
+}
+
+impl std::fmt::Display for RetainedBufferError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Allocation(error) => error.fmt(formatter),
+            Self::Destination => {
+                formatter.write_str("pending backing charge has another pool or layout")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RetainedBufferError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Allocation(error) => Some(error),
+            Self::Destination => None,
+        }
+    }
+}
+
+impl PendingBufferCharge {
+    /// Whether this slot is empty or retains a charge from the exact original pool.
+    #[must_use]
+    pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|charge| charge.belongs_to(budget))
+    }
+
+    /// Original layout held after an allocator refusal; empty before admission or after transfer.
+    #[must_use]
+    pub fn layout(&self) -> Option<Layout> {
+        self.0.as_ref().map(AllocationCharge::layout)
+    }
+
+    /// Reserve an exact array once, retaining its charge if the allocator refuses the backing.
+    ///
+    /// # Errors
+    /// Preserves the original pool/allocator failure. An attempted change of pool, size or
+    /// alignment returns a local destination mismatch and leaves the original charge in place.
+    pub fn allocate<T>(
+        &mut self,
+        capacity: usize,
+        budget: &AllocationBudget,
+    ) -> Result<ChargedBuffer<T>, RetainedBufferError> {
+        let layout = Layout::array::<T>(capacity).map_err(|_| {
+            RetainedBufferError::Allocation(ChargedBufferError::Admission(
+                AllocationRefusal::DemandOverflow,
+            ))
+        })?;
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|charge| !charge.belongs_to(budget) || charge.layout() != layout)
+        {
+            return Err(RetainedBufferError::Destination);
+        }
+        let charge = match self.0.take() {
+            Some(charge) => charge,
+            None => budget
+                .try_reserve(layout)
+                .map_err(|e| RetainedBufferError::Allocation(ChargedBufferError::Admission(e)))?
+                .try_split(layout)
+                .expect("just reserved the exact array layout"),
+        };
+        ChargedBuffer::allocate(capacity, layout, charge).map_err(|charge| {
+            self.0 = Some(charge);
+            RetainedBufferError::Allocation(ChargedBufferError::Allocator {
+                requested_bytes: layout.size(),
+            })
+        })
+    }
+}
+
 /// Refusal to construct a buffer from one original prepaid allocation charge.
 ///
 /// The constructor returns the same charge separately on every error. These

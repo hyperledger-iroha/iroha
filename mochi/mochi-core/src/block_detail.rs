@@ -4,13 +4,16 @@
 //! the canonical JSON and wire frame stay available for copying. The projection re-validates
 //! nothing: signatures, finality and execution belong to the stream and to Core.
 
-use crate::{encode_lower_hex, torii::ToriiError};
+use crate::torii::ToriiError;
 use futures::StreamExt as _;
 use iroha::client::AccountClient;
 use iroha_data_model::{
     block::{
         SignedBlock,
-        execution_output::{ExecutionOutputV1, PipelineExecutionOutputV2, TimeExecutionOutputV2},
+        execution_output::{
+            ExecutionOutputV1, ExecutionSourceC10V1, PipelineExecutionOutputV2,
+            TimeExecutionOutputV2, TransactionRejectionRef, TransactionResultRef,
+        },
     },
     isi::{
         BurnBox, CustomInstruction, ExecuteTrigger, GrantBox, Instruction, InstructionBox, Log,
@@ -19,11 +22,12 @@ use iroha_data_model::{
     },
     transaction::{
         Executable, ExecutableBatchItem, SignedTransaction, TransactionDomain,
-        TransactionEntrypoint, TransactionResult,
+        TransactionEntrypoint,
     },
 };
 use norito::json;
 use std::{
+    fmt::Write as _,
     num::{NonZeroU32, NonZeroU64},
     panic::{AssertUnwindSafe, catch_unwind},
     time::Duration,
@@ -74,17 +78,23 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    fn of(result: &TransactionResult) -> Self {
+    fn of(result: TransactionResultRef<'_>) -> Self {
         match result.as_ref() {
             Ok(steps) => Self::Applied {
                 trigger_steps: steps.len(),
                 transfer_receipts: result.batch_transfer_outcomes().len(),
                 fee_receipt: result.nexus_fee_receipt().is_some(),
             },
-            Err(reason) => Self::Rejected {
-                reason: error_chain(reason),
-                detail: format!("{reason:#?}"),
-            },
+            Err(reason) => {
+                let (error, detail): (&dyn std::error::Error, String) = match reason {
+                    TransactionRejectionRef::Baseline(reason) => (reason, format!("{reason:#?}")),
+                    TransactionRejectionRef::C10(reason) => (reason, format!("C10({reason:#?})")),
+                };
+                Self::Rejected {
+                    reason: error_chain(error),
+                    detail,
+                }
+            }
         }
     }
 
@@ -286,7 +296,7 @@ impl BlockDetail {
             .signatures()
             .map(|signature| BlockSignatureRow {
                 validator: signature.index(),
-                signature: encode_lower_hex(signature.signature().payload()),
+                signature: lower_hex(signature.signature().payload()),
             })
             .collect();
         let transactions = block
@@ -298,31 +308,37 @@ impl BlockDetail {
             .execution_outputs()
             .iter()
             .enumerate()
-            .filter_map(|(output_index, output)| match output {
-                // Network rows and governance block-start rows are not trigger invocations.
-                ExecutionOutputV1::Network(_)
-                | ExecutionOutputV1::NetworkWithLifecycle(_)
-                | ExecutionOutputV1::GovernanceBlockStart(_) => None,
-                ExecutionOutputV1::Pipeline(row)
-                | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 {
-                    execution: row,
-                    ..
-                }) => Some(InvocationRow {
+            .filter_map(|(output_index, output)| {
+                let (kind, trigger) = match output {
+                    ExecutionOutputV1::Network(_)
+                    | ExecutionOutputV1::NetworkWithLifecycle(_)
+                    | ExecutionOutputV1::GovernanceBlockStart(_) => return None,
+                    ExecutionOutputV1::Pipeline(row)
+                    | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 {
+                        execution: row,
+                        ..
+                    }) => ("Pipeline trigger", &row.invocation.trigger),
+                    ExecutionOutputV1::Time(row)
+                    | ExecutionOutputV1::TimeWithLifecycle(TimeExecutionOutputV2 {
+                        execution: row,
+                        ..
+                    }) => ("Time trigger", &row.invocation.trigger),
+                    ExecutionOutputV1::C10(row) => match &row.source {
+                        ExecutionSourceC10V1::Network(_) => return None,
+                        ExecutionSourceC10V1::Pipeline { invocation, .. } => {
+                            ("Pipeline trigger", &invocation.trigger)
+                        }
+                        ExecutionSourceC10V1::Time { invocation, .. } => {
+                            ("Time trigger", &invocation.trigger)
+                        }
+                    },
+                };
+                Some(InvocationRow {
                     output_index,
-                    kind: "Pipeline trigger",
-                    trigger: row.invocation.trigger.trigger_id.to_string(),
-                    outcome: Outcome::of(&row.result),
-                }),
-                ExecutionOutputV1::Time(row)
-                | ExecutionOutputV1::TimeWithLifecycle(TimeExecutionOutputV2 {
-                    execution: row,
-                    ..
-                }) => Some(InvocationRow {
-                    output_index,
-                    kind: "Time trigger",
-                    trigger: row.invocation.trigger.trigger_id.to_string(),
-                    outcome: Outcome::of(&row.result),
-                }),
+                    kind,
+                    trigger: trigger.trigger_id.to_string(),
+                    outcome: Outcome::of(output.result()),
+                })
             })
             .collect();
         Self {
@@ -353,7 +369,7 @@ impl BlockDetail {
                 .into_iter()
                 .map(|(label, bytes)| BlockField {
                     label,
-                    value: (!bytes.is_empty()).then(|| encode_lower_hex(bytes)),
+                    value: (!bytes.is_empty()).then(|| lower_hex(bytes)),
                 })
                 .collect()
             }),
@@ -388,8 +404,8 @@ fn transaction_row(
     };
     let output = u32::try_from(index)
         .ok()
-        .and_then(|input| block.network_output_at(input));
-    let outcome = output.map_or(Outcome::Missing, |(_, row)| Outcome::of(&row.result));
+        .and_then(|input| block.network_execution_output_at(input));
+    let outcome = output.map_or(Outcome::Missing, |(_, row)| Outcome::of(row.result()));
     let (executable, instructions) = signed.map_or_else(
         || (String::new(), Vec::new()),
         |tx| executable(tx.instructions()),
@@ -425,12 +441,12 @@ fn transaction_row(
             })
             .unwrap_or_default(),
         fee_payment: signed.and_then(|tx| compact(tx.fee_payment_intent())),
-        signature: signed.map(|tx| encode_lower_hex(tx.signature().0.payload())),
+        signature: signed.map(|tx| lower_hex(tx.signature().0.payload())),
         multisig_signatures: signed
             .and_then(SignedTransaction::multisig_signatures)
             .map_or(0, |bundle| bundle.signatures.len()),
-        // A network input's result is the output at its own position.
-        output_index: output.is_some().then_some(index),
+        // A governance prefix can shift the explicit Network output position.
+        output_index: output.and_then(|(position, _)| usize::try_from(position).ok()),
         outcome,
     }
 }
@@ -535,6 +551,15 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
 // Serializers of untrusted blocks are guarded like the state explorer's.
 fn compact<T: json::JsonSerialize + ?Sized>(value: &T) -> Option<String> {
     catch_unwind(AssertUnwindSafe(|| json::to_json(value)))
@@ -569,7 +594,7 @@ pub fn output_json(block: &SignedBlock, index: usize) -> Option<String> {
 /// The canonical `SignedBlockWire` frame as lowercase hex.
 #[must_use]
 pub fn block_wire_hex(block: &SignedBlock) -> Option<String> {
-    block.encode_wire().ok().map(|wire| encode_lower_hex(&wire))
+    block.encode_wire().ok().map(|wire| lower_hex(&wire))
 }
 
 /// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time in milliseconds.
@@ -784,7 +809,7 @@ mod tests {
         assert_eq!(signature.validator, 0);
         assert_eq!(
             signature.signature,
-            encode_lower_hex(block.signatures().next().unwrap().signature().payload())
+            lower_hex(block.signatures().next().unwrap().signature().payload())
         );
         assert!(
             signature
@@ -810,7 +835,7 @@ mod tests {
         assert_eq!(row.executable, "1 instruction");
         assert_eq!(
             row.signature,
-            Some(encode_lower_hex(transaction.signature().0.payload()))
+            Some(lower_hex(transaction.signature().0.payload()))
         );
         assert_eq!(row.output_index, Some(0));
         assert_eq!(
@@ -978,7 +1003,7 @@ mod tests {
         assert_eq!(output_json(&block, 1), None);
         assert_eq!(
             block_wire_hex(&block),
-            Some(encode_lower_hex(&block.encode_wire().unwrap()))
+            Some(lower_hex(&block.encode_wire().unwrap()))
         );
     }
 

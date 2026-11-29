@@ -380,6 +380,10 @@ impl ReleaseNotification {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.sequence = state.sequence.saturating_add(1);
             state.poisoned |= poisoned;
+            // Late registrations check the sequence under this same lock.
+            if state.waiters.first.is_none() && state.threads.first.is_none() {
+                return;
+            }
             (state.sequence, state.capacity_sequence.is_none())
         };
         if physical_threads {

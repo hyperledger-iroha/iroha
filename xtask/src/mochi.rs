@@ -30,7 +30,6 @@ use std::{
 };
 use walkdir::WalkDir;
 mod developer_smoke;
-mod gzip;
 #[cfg(test)]
 mod network_profile_tests;
 #[cfg(test)]
@@ -1262,31 +1261,26 @@ fn create_archive(
         return Err("bundle root must be the requested direct child of the output root".into());
     }
     let parent = OwnerDirectory::open(output_root)?;
-    // The compressor writes through the exclusively created descriptor. Failed output
-    // remains private for diagnosis.
+    // Tar writes only the exclusively created inherited descriptor. It cannot truncate an
+    // existing archive or race a pathname substitution. Failed output remains private for
+    // diagnosis; neither a partial archive nor an already complete bundle is reported success.
     let file = RetainedFile::create_new_private(&archive_path)?;
     // Capture the output namespace after this expected new entry. Tar creates no more names;
     // moving the original output root away and back must not authenticate a different tree.
     let namespace = ReaderDirectory::open(parent.path())?;
     let namespace_snapshot = namespace.snapshot()?;
     let mut tar = Command::new("tar");
-    tar.arg("-cf").arg("-");
+    tar.arg("-czf").arg("-");
     // macOS copyfile metadata creates extra AppleDouble members outside the inventory.
     // Preserve the packaged file bytes without importing host-only extended attributes.
     #[cfg(target_os = "macos")]
     tar.args(["--no-mac-metadata", "--no-xattrs"]);
-    let mut child = tar
+    let status = tar
         .arg("-C")
         .arg(output_root)
         .arg(bundle_name)
-        .stdout(Stdio::piped())
-        .spawn()?;
-    // Close the pipe on a write error before reaping tar, including when it is still
-    // producing a large member. Both compression and tar must finish successfully.
-    let stream = child.stdout.take().expect("tar stdout was piped");
-    let compressed = gzip::write_archive(stream, file.file());
-    let status = child.wait()?;
-    compressed?;
+        .stdout(Stdio::from(file.file().try_clone()?))
+        .status()?;
     if !status.success() {
         return Err(format!("tar archive creation exited with status {status:?}").into());
     }
@@ -2496,18 +2490,6 @@ mod tests {
         let error = validate_mochi_help_output("MOCHI usage:\nmochi sandbox serve [options]")
             .expect_err("retired supervisor CLI must not pass bundle smoke");
         assert_eq!(error, format!("missing `{MOCHI_HELP_HEADER}`"));
-    }
-    #[test]
-    fn failed_tar_refuses_archive_even_after_gzip_finishes() {
-        let root = tempdir().unwrap();
-        let output = root.path().canonicalize().unwrap();
-        let error = create_archive(&output, "missing", &output.join("missing"))
-            .err()
-            .expect("missing input must fail publication");
-        assert!(
-            error.to_string().contains("tar archive creation exited"),
-            "{error}"
-        );
     }
     #[test]
     fn create_archive_packages_bundle_directory() {

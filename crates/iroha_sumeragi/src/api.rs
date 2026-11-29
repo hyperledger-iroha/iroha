@@ -647,7 +647,7 @@ pub struct Footprint {
     pub sync_bytes: usize,
     /// Peer table entries.
     pub peers: usize,
-    /// Applied headers represented in the demotion window.
+    /// Recent committed headers.
     pub recent_headers: usize,
     /// Height configurations held.
     pub configs: usize,

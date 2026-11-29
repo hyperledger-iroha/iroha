@@ -679,3 +679,40 @@ fn partially_allocated_composition_unwind_defers_refunds_past_outer_guard() {
     assert_eq!(observer.wakes.load(SeqCst), 1);
     assert!(released.as_mut().poll(&mut context).is_ready());
 }
+
+#[test]
+fn pending_buffer_charge_survives_refusal_and_only_funds_the_same_layout_and_pool() {
+    use iroha_allocation::{PendingBufferCharge, RetainedBufferError};
+
+    let _serial = serial_observation();
+    let layout = Layout::array::<u16>(53).unwrap();
+    let pool = AllocationBudget::new(layout.size());
+    let other = AllocationBudget::new(layout.size());
+    let mut pending = PendingBufferCharge::default();
+    observe_next(layout.size(), true, &pool);
+    let refused = pending.allocate::<u16>(53, &pool);
+    assert!(
+        matches!(refused, Err(RetainedBufferError::Allocation(ChargedBufferError::Allocator {requested_bytes})) if requested_bytes == layout.size())
+    );
+    assert!(pending.belongs_to(&pool));
+    assert!(!pending.belongs_to(&other));
+    assert_eq!(pending.layout(), Some(layout));
+    assert_eq!(pool.reserved_bytes(), layout.size());
+    assert!(matches!(
+        pending.allocate::<u16>(53, &other),
+        Err(RetainedBufferError::Destination)
+    ));
+    assert!(matches!(
+        pending.allocate::<u8>(layout.size(), &pool),
+        Err(RetainedBufferError::Destination)
+    ));
+    assert_eq!(pending.layout(), Some(layout));
+    pool.set_limit_bytes(0);
+    observe_next(layout.size(), false, &pool);
+    let actual = pending.allocate::<u16>(53, &pool).unwrap();
+    assert_eq!(pending.layout(), None);
+    assert!(actual.belongs_to(&pool));
+    assert_eq!(pool.reserved_bytes(), layout.size());
+    drop(actual);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

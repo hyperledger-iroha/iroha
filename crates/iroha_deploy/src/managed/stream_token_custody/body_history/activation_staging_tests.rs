@@ -78,11 +78,7 @@ pub(super) fn after_write(point: Point, history: &BodyHistory) -> Result<()> {
     hit(point, history, None)
 }
 fn fixture() -> Fixture {
-    // The predecessor's midpoint is selected near admission. Leave a full signing window
-    // for persisting its native request before exercising the decoder and activation hooks.
-    let fixture = Fixture::predecessor_with_renewal_validity(
-        2 * crate::managed::native_operation::test_support::EXPIRY_FIXTURE_WINDOW_MS,
-    );
+    let fixture = Fixture::predecessor_with_renewal_validity(8_000);
     fixture.wait_renewable();
     fixture
 }

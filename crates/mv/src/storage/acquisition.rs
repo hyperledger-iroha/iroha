@@ -185,7 +185,10 @@ impl<'a, K: Key, V: Value> crate::BlockAcquisition for BlockAcquisitionSlot<'a, 
                 };
             }
         }
-        revert.clear();
+        // A clear replaces even an empty root. The writer still publishes its version.
+        if !revert.is_empty() {
+            revert.clear();
+        }
         block.failed = false;
         self.complete = true;
     }
