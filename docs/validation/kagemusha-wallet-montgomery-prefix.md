@@ -26,6 +26,38 @@ Sequential pair 2 contributed 33.759 s of the 55.207 s total elapsed saving acro
 
 A separate dense-multiplication trial timed ordinary folds of 16,384 generators for six recorded wallet challenges. Each cell aggregates six order-balanced pairs. CPU time fell 4.85% and 3.56% for Vesta with three and six workers respectively, and 0.96% and 4.20% for Pallas. These reduced-size folds isolate the arithmetic change. The wallet table measures the combined candidate.
 
+## Where the wallet spent its time
+
+Two additional six-worker wallet pairs ran in opposite orders with profiling enabled. Each process made seven primary Vesta openings and seven secondary Pallas openings. Values below are mean totals per wallet round trip. The opening CPU column comes from OS sampling. The nested generator-fold timers measure elapsed time and include two cold table preparations where indicated.
+
+| Profiled stage | Baseline | Candidate | Saving |
+|---|---:|---:|---:|
+| Primary opening, elapsed | 23.825 s | 16.670 s | 7.155 s (30.03%) |
+| Primary opening, sampled CPU | 46.080 s | 44.215 s | 1.865 s (4.05%) |
+| Primary generator folds, including preparation | 11.436 s | 7.625 s | 3.811 s (33.33%) |
+| Primary generator folds after round one | 8.126 s | 4.826 s | 3.300 s (40.61%) |
+| Secondary opening, elapsed | 11.165 s | 9.710 s | 1.455 s (13.03%) |
+| Secondary opening, sampled CPU | 21.345 s | 20.560 s | 0.785 s (3.68%) |
+| Primary matrix compilation, elapsed | 13.465 s | 8.610 s | 4.855 s (36.06%) |
+| Secondary matrix compilation, elapsed | 0.700 s | 0.530 s | 0.170 s (24.29%) |
+
+Primary opening CPU was 48.34 / 44.71 s in the first pair and 43.82 / 43.72 s in the reversed pair. All 14 matrix compilations per process had identical instruction, shared-operation, constant-pool and prefix-product counts across their matched arms. The largest primary prefix memo allocation across those compilations grew from 11,698,176 to 12,242,368 bytes. Across the unprofiled wallet pairs, the seven finalization steps together accounted for 12.913 s of sequential and 4.645 s of simultaneous mean elapsed savings.
+
+## Fixed-input opening checks
+
+Two further pairs used the same generator bases, witness, challenges and blinding stream for each revision. Both processes independently verified all four full-width openings in both orders. Every emitted proof, next transcript challenge and next blinding scalar matched its archived bytes. Each cold run prepared its table and opened without an inherited claim. The warm run reused the table and included one inherited claim.
+
+| Curve and inputs | Mean elapsed, baseline / candidate | Mean process CPU, baseline / candidate |
+|---|---:|---:|
+| Vesta, 262,144 columns, cold | 5.256 / 4.936 s | 6.638 / 6.664 s |
+| Vesta, 262,144 columns, warm | 4.623 / 6.093 s | 6.077 / 5.983 s |
+| Pallas, 131,072 columns, cold | 3.363 / 3.626 s | 3.528 / 3.625 s |
+| Pallas, 131,072 columns, warm | 2.689 / 3.654 s | 3.129 / 3.179 s |
+
+The fixed-input Vesta opening used 1.55% less CPU warm and 0.39% more CPU cold. The seven-opening wallet profiles used fresh proof randomness and shared-host scheduling. Use the eight unprofiled pairs above for the full-wallet estimate.
+
+## Reproduction
+
 To reproduce one wallet arm, check out the desired revision, set `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` to the signed bundle directory, and run this command from the Iroha root. For timing, build once and invoke the resulting release test executable in a fresh process for each arm.
 
 ```sh
