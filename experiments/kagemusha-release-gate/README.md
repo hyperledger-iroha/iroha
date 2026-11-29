@@ -81,7 +81,7 @@ python3 -I -B five_kind_evidence.py build \
   --run-result <run result naming the outputs' digests> \
   --originals-receipt <sealed fixture>/receipt.json \
   --input-record <record of the four input groups> \
-  --reproduction <commit>=<another pass's build.log> \
+  --reproduction <commit>=<another pass's log>[,<its rederive log>] \
   --inputs <sourced caps, budget and authority JSON> \
   --output <new evidence.json>
 python3 -I -B five_kind_evidence.py verify <evidence.json>
@@ -138,14 +138,19 @@ test invocation, can supply this evidence.
 - **Producing run.** The harness's stage records of the compile and rederive
   invocations:
   - each sits beside its invocation's log (`<stage>.json` and
-    `<stage>.log`), has a valid tree id and image digest, names its output
-    and shows a pass;
+    `<stage>.log`), has a valid tree id and image digest (`imageSha256` or
+    `image.sha256`; if both are given they must agree), names its output and
+    shows a pass;
+  - a `sourceCommit`, when given, must be the revision;
+  - when the rederive record lists its `env`, it must have read this run's
+    last round and final bundle;
   - both share one compiler image and source tree, which must be the
     revision's own tree; otherwise the candidate fails, and the differing
     paths are listed when the repository holds the tree;
   - the run result (`--run-result`) must name the same tree and the digest
-    of every round file, the final bundle and the independent profile, so
-    the outputs and the reload belong to this run.
+    of every round file (by base name or exact path), the final bundle and
+    the independent profile, so the outputs and the reload belong to this
+    run. A `commit`, when given, must be the revision.
 
   The tree id is the harness's statement, so a match is an attestation.
   Without a run result the producing run is reported as not run.
@@ -166,9 +171,16 @@ test invocation, can supply this evidence.
   fixture groups (`software-device` with the issuer's three files, `wallet`
   and `originals`). `originals` must hold what `export_compiler_originals.py`
   writes and nothing else: four capsule/completion pairs and at least two
-  distinct IPM1 originals. Each listed file is re-hashed inside the
-  receipt's directory. The test-scheme manifest signature is not checked
-  here.
+  distinct IPM1 originals.
+  - Each group lives beside the receipt, or where its `directories` map
+    names it. A group beside the receipt must not lead outside it, and group
+    names must be plain names.
+  - Each listed file is re-hashed, and every file present in a group must be
+    listed, so no input escapes hashing. Symlinks are refused.
+  - A receipt `sourceTree` or `sourceCommit`, when given, must be the
+    producing run's tree and the revision.
+
+  The test-scheme manifest signature is not checked here.
 - **Input record.** The harness's record of the runner's four input groups:
   - the three fixture groups must be subtrees of the one receipt whose
     digest the record names, with the same file counts;
@@ -177,19 +189,33 @@ test invocation, can supply this evidence.
     producing run's tree;
   - the record must name the candidate bundle, the producing tree and the
     receipt's digest.
-- **Reproductions.** A `--reproduction REV=LOG` is another pass whose outputs
-  are gone. Its revision must be on the branch and contain the compiler.
-  The `result.json` beside its log must name that revision as its `source`,
-  exit 0 and, when it names a program, the candidate. The log must hold one
-  passing compile invocation and one passing rederive invocation, showing:
+- **Reproductions.** A `--reproduction REV=LOG[,LOG]` is another pass. Its
+  logs are the attestation; its outputs are not compared. Its revision must
+  be on the branch and contain the compiler.
+  - Each log is bound by the stage record `<log>.json` beside it, by a
+    `result.json` in its directory, or both. Every record present is
+    checked: a stage record must name a test its log runs, the revision as
+    `sourceCommit`, its tree, and a pass. A `result.json` must name the
+    revision as `source`, exit 0 and, when it names a program, the
+    candidate.
+  - Both the compile and the rederive invocation must be covered: by the
+    stage record of that test, or by the log's `result.json`.
+  - When they sit in two logs, their stage records must show one run: the
+    same compiler image, and a rederive that read this compile's last round
+    and final bundle.
+
+  The logs must hold one passing compile invocation and one passing
+  rederive invocation, showing:
   - exactly the same rounds, every retained round before the last by
     BLAKE3 and size, and the candidate as its last changed round;
   - the candidate pins;
   - its own distinct fresh Payment for every round after the first and for
     the closing chain.
 
-  A pass sharing any of those Payments with the producing run, or with
-  another credited pass, is not independent. Round 1 starts from the
+  A pass sharing any of those Payments, its compile log or a log file (hard
+  links included) with the producing run or another credited pass is not
+  independent. A deterministic rederive log may legitimately be
+  byte-identical across passes. Round 1 starts from the
   retained originals, so an equal round-1 Payment is recorded as evidence
   that the pass used the same originals.
 - **Revision.** The candidate revision must be on the named local branch; a
@@ -216,7 +242,8 @@ test invocation, can supply this evidence.
     run `five_kind_evidence.py verify` on the bundle.
   - `verify` compares the whole document with a rebuild, JSON types
     included, so a bundle carrying evidence the adapter cannot produce never
-    verifies.
+    verifies. The bundle records the SHA-256 of both tools, so evidence
+    built by another version reports a mismatch.
   - Each recorded branch head must exist and still be on its branch. The
     revision's ancestry and the compiler's presence are recomputed at that
     head, so later commits neither break honest evidence nor rescue a

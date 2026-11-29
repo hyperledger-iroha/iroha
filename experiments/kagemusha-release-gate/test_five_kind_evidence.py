@@ -1180,6 +1180,221 @@ class ProducingRun(Fixture):
         self.assertNotIn("sizes", ev)
 
 
+class HarnessLayouts(Fixture):
+    """The BPNG pipeline's record layouts bind as strictly as the first."""
+
+    def test_nested_image_digest_and_matching_commit_are_accepted(self):
+        for stage, out in ((fk.COMPILE_TEST, self.final),
+                           (fk.REDERIVE_TEST, self.independent)):
+            path = self.stage_record(stage, out, sourceCommit=self.commit)
+            doc = json.loads(path.read_text())
+            doc["image"] = {"sha256": doc.pop("imageSha256")}
+            path.write_text(json.dumps(doc))
+        ev, _ = self.build(code=0)
+        rec = self.source(ev, "producing run")
+        self.assertEqual(rec["outcome"], "attested", rec.get("detail"))
+        self.assertEqual(rec["image_sha256"], "c" * 64)
+
+    def test_stage_naming_another_commit_differs(self):
+        self.stage_record(fk.COMPILE_TEST, self.final, sourceCommit="f" * 40)
+        ev, _ = self.build(code=1)
+        self.assertIn(f"{fk.COMPILE_TEST}: built from commit {'f' * 40}, not "
+                      "the revision",
+                      self.source(ev, "producing run")["detail"])
+
+    def test_run_result_with_full_round_paths_binds(self):
+        rounds = [{"file": str(p), "sha256": fk.sha256(p.read_bytes())}
+                  for p in sorted(self.run_dir.glob("final.round-*"))]
+        self.run_result = self.write_run_result(rounds=rounds,
+                                                commit=self.commit)
+        ev, _ = self.build(code=0)
+        self.assertEqual(self.source(ev, "producing run")["outcome"],
+                         "attested")
+        self.run_result = self.write_run_result(rounds=rounds,
+                                                commit="f" * 40)
+        ev, _ = self.build(code=1)
+        self.assertTrue(any("names commit" in d for d in
+                            self.source(ev, "producing run")["detail"]))
+
+    def test_receipt_may_place_its_groups_elsewhere(self):
+        sealed = self.receipt_path.parent
+        gate = self.tmp / "gate"
+        gate.mkdir()
+        doc = json.loads(self.receipt_path.read_text())
+        doc["directories"] = {top: str(sealed / top) for top in doc["files"]}
+        doc["sourceTree"] = self.tree_id
+        self.receipt_path = gate / "receipt.json"
+        self.receipt_path.write_text(json.dumps(doc))
+        record = self.input_doc()
+        for top_key, top in fk.RECEIPT_GROUPS.items():
+            entry = record["verifiedInputDirectories"][top_key]
+            entry["directory"] = record["inputs"][top_key] = str(sealed / top)
+        self.input_record = self.write_input_record(record)
+        ev, _ = self.build(code=0)
+        rec = self.source(ev, "authenticated originals receipt")
+        self.assertEqual(rec["outcome"], "verified", rec["problems"])
+        self.assertEqual(self.source(ev, "compiler input record")["outcome"],
+                         "attested")
+
+    def test_receipt_of_another_tree_differs(self):
+        doc = json.loads(self.receipt_path.read_text())
+        doc["sourceTree"] = "a" * 40
+        self.receipt_path.write_text(json.dumps(doc))
+        self.input_record = self.write_input_record()
+        ev, _ = self.build(code=1)
+        self.assertTrue(any("the receipt names tree" in d for d in
+                            self.source(ev, "compiler input record")["detail"]))
+
+    def pipeline_pass(self, commit=None, name="pipeline-pass", image="d",
+                      read_from=None):
+        """A second pipeline pass: one log per stage, each with its record."""
+        work = self.tmp / name
+        work.mkdir(exist_ok=True)
+        final = work / "final"
+        source = read_from or final
+        n = len(self.rounds)
+        logs = []
+        for stage, text, output, env in (
+                (fk.COMPILE_TEST, compile_log(self.rounds, payment="6"),
+                 final, {}),
+                (fk.REDERIVE_TEST, rederive_log("f"),
+                 work / "independent-profile.json",
+                 {"KAGEMUSHA_SPARTAN_ARCHIVE_FINAL":
+                  str(source / "program-bundle.norito"),
+                  "KAGEMUSHA_SPARTAN_ARCHIVE_PREVIOUS":
+                  str(source.with_suffix(f".round-{n}.unqualified.norito"))})):
+            log = work / (stage.split("_")[-1] + ".log")
+            log.write_text(text)
+            log.with_suffix(".json").write_text(json.dumps({
+                "stage": stage, "sourceCommit": commit or self.commit,
+                "sourceTree": self.tree_id,
+                "image": {"sha256": (image if stage == fk.COMPILE_TEST
+                                     else "d") * 64},
+                "output": str(output), "env": env, "exitCode": 0,
+                "passed": True}))
+            logs.append(log)
+        return f"{self.commit}={logs[0]},{logs[1]}"
+
+    def test_two_log_pass_bound_by_its_stage_records(self):
+        self.repro = None
+        ev, out = self.build("--reproduction", self.pipeline_pass(), code=0)
+        rec = self.source(ev, "independent reproduction")
+        self.assertEqual(rec["outcome"], "attested", rec["detail"])
+        self.assertEqual(len(rec["logs"]), 2)
+        self.assertEqual(len(rec["pass_records"]), 2)
+        self.assertEqual(self.gate(ev, "candidate").status, rg.PASS)
+        self.assertEqual(fk.verify(out), [])
+
+    def test_two_log_pass_of_another_commit_differs(self):
+        self.repro = None
+        ev, _ = self.build("--reproduction",
+                           self.pipeline_pass(commit="f" * 40), code=1)
+        rec = self.source(ev, "independent reproduction")
+        self.assertEqual(rec["outcome"], "differs")
+        self.assertTrue(any("names revision" in d for d in rec["detail"]))
+
+    def test_compile_and_rederive_from_two_runs_differ(self):
+        self.repro = None
+        other = self.tmp / "other-run" / "final"
+        ev, _ = self.build("--reproduction",
+                           self.pipeline_pass(read_from=other), code=1)
+        self.assertIn("the rederive read another run's bundle",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_compile_and_rederive_with_two_images_differ(self):
+        self.repro = None
+        ev, _ = self.build("--reproduction", self.pipeline_pass(image="e"),
+                           code=1)
+        self.assertIn("the compile and rederive name different compiler "
+                      "images",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_combined_log_needs_a_record_for_each_invocation(self):
+        self.repro.with_suffix(".json").write_text(json.dumps({
+            "stage": fk.COMPILE_TEST, "sourceCommit": self.commit,
+            "sourceTree": self.tree_id, "imageSha256": "d" * 64,
+            "output": "x", "exitCode": 0, "passed": True}))
+        (self.repro.parent / "result.json").unlink()
+        ev, _ = self.build(code=1)
+        self.assertIn("no record binds its rederive invocation to the "
+                      "revision",
+                      self.source(ev, "independent reproduction")["detail"])
+
+    def test_passing_stage_record_cannot_hide_a_failed_result(self):
+        self.repro.with_suffix(".json").write_text(json.dumps({
+            "stage": fk.COMPILE_TEST, "sourceCommit": self.commit,
+            "sourceTree": self.tree_id, "imageSha256": "d" * 64,
+            "output": "x", "exitCode": 0, "passed": True}))
+        self.write_pass_result(exit=1)
+        ev, _ = self.build(code=1)
+        rec = self.source(ev, "independent reproduction")
+        self.assertEqual(rec["outcome"], "differs")
+        self.assertIn("its result record does not show exit 0", rec["detail"])
+
+    def test_hard_link_to_the_producing_log_is_the_producing_run(self):
+        linked = self.tmp / "pass" / "linked.log"
+        os.link(self.log, linked)
+        ev, _ = self.build("--reproduction",
+                           f"{self.commit}={linked},{self.rederive}", code=1)
+        recs = [s for s in ev["candidate"]["sources"]
+                if s["role"] == "independent reproduction"]
+        self.assertTrue(any("this is the producing run, not a separate pass"
+                            in r["detail"] for r in recs))
+
+    def test_conflicting_image_encodings_differ(self):
+        path = self.stage_record(fk.COMPILE_TEST, self.final,
+                                 image={"sha256": "e" * 64})
+        ev, _ = self.build(code=1)
+        self.assertIn(f"{fk.COMPILE_TEST}: the compiler image is not a 64-hex "
+                      "digest", self.source(ev, "producing run")["detail"])
+
+    def test_producing_rederive_must_read_this_runs_bundle(self):
+        self.stage_record(fk.REDERIVE_TEST, self.independent, env={
+            "KAGEMUSHA_SPARTAN_ARCHIVE_FINAL": str(self.tmp / "x.norito"),
+            "KAGEMUSHA_SPARTAN_ARCHIVE_PREVIOUS": str(self.tmp / "y.norito")})
+        ev, _ = self.build(code=1)
+        self.assertTrue(any("read another bundle" in d for d in
+                            self.source(ev, "producing run")["detail"]))
+
+    def test_receipt_identity_fields_are_checked(self):
+        for changes, want in (({"sourceTree": None}, "the receipt names tree"),
+                              ({"sourceCommit": "f" * 40},
+                               "the receipt names commit")):
+            doc = json.loads(self.receipt_path.read_text())
+            doc.pop("sourceTree", None)
+            doc.pop("sourceCommit", None)
+            doc.update(changes)
+            self.receipt_path.write_text(json.dumps(doc))
+            self.input_record = self.write_input_record()
+            argv, out = self.args()
+            self.assertEqual(quiet_main(argv), 1)
+            detail = self.source(json.loads(out.read_text()),
+                                 "compiler input record")["detail"]
+            self.assertTrue(any(want in d for d in detail), detail)
+
+    def test_unlisted_and_escaping_receipt_files_differ(self):
+        sealed = self.receipt_path.parent
+        (sealed / "wallet" / "complete-payment.bin").write_bytes(b"unlisted")
+        outside = self.tmp / "outside-originals"
+        shutil.copytree(sealed / "originals", outside)
+        shutil.rmtree(sealed / "originals")
+        (sealed / "originals").symlink_to(outside)
+        self.input_record = None
+        ev, _ = self.build(code=1)
+        problems = self.source(ev, "authenticated originals receipt")[
+            "problems"]
+        self.assertIn("wallet/complete-payment.bin: present but not listed",
+                      problems)
+        self.assertIn("originals: escapes the receipt directory", problems)
+
+    def test_changed_adapter_is_reported_by_verify(self):
+        _, out = self.build(code=0)
+        ev = json.loads(out.read_text())
+        ev["adapter"]["source_sha256"]["release_gate.py"] = "0" * 64
+        out.write_text(json.dumps(ev))
+        self.assertTrue(any("source_sha256" in p for p in fk.verify(out)))
+
+
 class InputRecord(Fixture):
     ROLE = "compiler input record"
 
