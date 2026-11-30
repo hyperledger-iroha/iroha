@@ -217,7 +217,12 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
     let new = ProgramMetadata::parse(&after.artifact).unwrap();
     assert!(after.artifact.len() < before.artifact.len());
     let code = &after.artifact[new.code_offset..];
-    for name in ["bin_price", "min_quantity", "swap_output_from_gross"] {
+    for name in [
+        "bin_price",
+        "min_quantity",
+        "swap_output_from_gross",
+        "native_range_governor_tick",
+    ] {
         let budget = after
             .report
             .budget_report
@@ -245,27 +250,39 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
             .count();
         assert!(restores >= 2, "{name} shares saved-register restores");
         let restore_start = sp_adjustment - restores;
-        let result_count = words[restore_start - 1];
-        assert_eq!(
-            (
-                instruction::wide::opcode(result_count),
-                Isa::C10.rd(result_count)
-            ),
-            (instruction::wide::memory::LDI64, 11),
-            "{name} falls through after publishing its result count"
-        );
-        assert!(
-            words[..restore_start - 1]
-                .iter()
-                .enumerate()
-                .any(|(at, &word)| {
-                    instruction::wide::opcode(word) == instruction::wide::control::JAL
-                        && Isa::C10.rd(word) == 0
-                        && at.checked_add_signed(Isa::C10.jal_offset(word) as isize)
-                            == Some(restore_start)
-                }),
-            "{name} earlier return must reach the same restore"
-        );
+        let publishes_result_count = |word| {
+            instruction::wide::opcode(word) == instruction::wide::memory::LDI64
+                && Isa::C10.rd(word) == 11
+        };
+        let is_jump = |word| {
+            instruction::wide::opcode(word) == instruction::wide::control::JAL
+                && Isa::C10.rd(word) == 0
+        };
+        let last = words[restore_start - 1];
+        let return_jumps = words[..restore_start]
+            .windows(2)
+            .enumerate()
+            .filter(|(at, pair)| {
+                publishes_result_count(pair[0])
+                    && is_jump(pair[1])
+                    && (at + 1).checked_add_signed(Isa::C10.jal_offset(pair[1]) as isize)
+                        == Some(restore_start)
+            })
+            .count();
+        if name == "native_range_governor_tick" {
+            // The final block jumps back into the loop. No return can fall through it.
+            assert!(is_jump(last) && Isa::C10.jal_offset(last) < 0);
+            assert_eq!(return_jumps, 3, "{name} must keep all three return jumps");
+        } else {
+            assert!(
+                publishes_result_count(last),
+                "{name} final return falls through"
+            );
+            assert!(
+                return_jumps >= 1,
+                "{name} earlier return must jump to the restore"
+            );
+        }
     }
     eprintln!(
         "dlmm_frame_emission before_bytes={} after_bytes={} saved_bytes={} before_code={} after_code={} before_cntr={} after_cntr={} before_ltlb={} after_ltlb={} before_hash={} after_hash={}",
