@@ -22,8 +22,13 @@ blake2 = { workspace = true }
 # Column- and row-parallel proving.
 rayon = { workspace = true }
 thiserror = { workspace = true }
-# Process CPU time for the optional per-phase timing report, without `unsafe`.
+
+[target.'cfg(unix)'.dependencies]
+# Process CPU time for the optional per-phase timing report.
 rustix = { version = "1.1.4", features = ["time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Benchmark artifact checksums only; never used by the proof protocol.

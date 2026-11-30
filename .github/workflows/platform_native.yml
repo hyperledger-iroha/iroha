@@ -15,6 +15,7 @@ on:
       - "crates/iroha_config_base/**"
       - "crates/iroha_operation_journal/**"
       - "crates/iroha_fhe/**"
+      - "crates/iroha_execution_stark/**"
       - "crates/iroha_core_privacy/**"
       - "crates/ivm/**"
       - "crates/iroha_measurement/**"
@@ -493,6 +494,13 @@ jobs:
           if host != "x86_64-pc-windows-msvc":
               raise SystemExit("consumer checks require native Windows MSVC")
           PYTHON
+      - name: Execute native process CPU timing and proof parity tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p iroha_execution_stark --lib -- --exact \
+            prover::process_cpu_clock_advances_with_work tests::phase_timings_preserve_proof_bytes \
+            2>&1 | tee target/platform-consumers/process-cpu.log
+          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' target/platform-consumers/process-cpu.log
       - name: Compile actual TestNetwork, integration and CLI test consumers
         # Compilation only: runtime, process-custody and release-corridor gates
         # remain separate. The cold-settlement feature keeps its consumer compiled.
