@@ -40,7 +40,7 @@ BUILD_EFFICIENCY_PROVENANCE_TEST = (
     "scripts/tests/check_build_efficiency_provenance_test.py"
 )
 RESULT_CONSUMERS = (
-    "BINARY_FREE", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
+    "STANDARD", "SWAP", "NETWORK", "BUILD", "CONSISTENCY", "KOTODAMA", "PYTESTS",
     "PARLIAMENT",
 )
 REQUIRED_NUMERIC_TEST_COMMANDS = (
@@ -444,6 +444,8 @@ def _aggregate_results(environment: dict[str, str]) -> subprocess.CompletedProce
 
     job = _job_block(PR_WORKFLOW.read_text(encoding="utf-8"), "rust_required")
     script = textwrap.dedent(job.split("        run: |\n", 1)[1])
+    selections = (environment.get("STANDARD_SELECTED"), environment.get("SWAP_SELECTED"))
+    environment = {"BINARY_FREE_SELECTED": str("true" in selections).lower(), **environment}
     return subprocess.run(
         ["bash", "-c", script], env={**os.environ, **environment},
         capture_output=True, text=True, check=False,
@@ -459,6 +461,22 @@ def test_required_aggregate_accepts_only_explicit_success_or_skip(selected: bool
         environment[f"{name}_SELECTED"] = str(selected).lower()
         environment[f"{name}_RESULT"] = "success" if selected else "skipped"
     assert _aggregate_results(environment).returncode == 0
+
+
+@pytest.mark.parametrize("standard,swap", [(False, False), (False, True), (True, False), (True, True)])
+def test_required_aggregate_matches_original_binary_free_selection(standard, swap) -> None:
+    """The two resource pools must cover the independently selected binary-free work."""
+    environment = {"CLASSIFIER_RESULT": "success", "SOURCE_GUARDS_RESULT": "success"}
+    for name in RESULT_CONSUMERS:
+        selected = {"STANDARD": standard, "SWAP": swap}.get(name, False)
+        environment[f"{name}_SELECTED"] = str(selected).lower()
+        environment[f"{name}_RESULT"] = "success" if selected else "skipped"
+    environment["BINARY_FREE_SELECTED"] = str(standard or swap).lower()
+    assert _aggregate_results(environment).returncode == 0
+    environment["BINARY_FREE_SELECTED"] = str(not (standard or swap)).lower()
+    assert _aggregate_results(environment).returncode != 0
+    environment["BINARY_FREE_SELECTED"] = ""
+    assert _aggregate_results(environment).returncode != 0
 
 
 @pytest.mark.parametrize("result", ("failure", "cancelled", "skipped", ""))
@@ -874,33 +892,38 @@ def _validate_pr_parity(workflow: str) -> list[str]:
                 "and Cargo-facing checks"
             )
 
-    affected_job = _job_block(workflow, "rust_affected")
-    if not affected_job:
-        errors.append("PR workflow is missing affected Rust validation")
-    else:
+    for job_name, pool in (("rust_affected", "standard"), ("rust_affected_swap", "swap")):
+        affected_job = _job_block(workflow, job_name)
         normalized_affected = _normalized(affected_job)
-        affected_requirements = (
-            "matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_free_matrix) }}",
-            "if: needs.rust_changes.outputs.has_binary_free_rust == 'true'",
+        affected_requirements = [
+            f"matrix: ${{{{ fromJSON(needs.rust_changes.outputs.{pool}_matrix) }}}}",
+            f"if: needs.rust_changes.outputs.has_{pool}_rust == 'true'",
             "needs: [rust_changes, ci_image]",
+            "image: ${{ needs.ci_image.outputs.image }}",
             "uses: actions-rust-lang/setup-rust-toolchain@"
             f"{SETUP_RUST_TOOLCHAIN_COMMIT}",
             'cache: "false"',
             f"toolchain: {PINNED_RUST}",
             f"shared-key: rust-lane-{PINNED_RUST}-${{{{ matrix.lane }}}}",
-            "if: matrix.lane == 'execution'",
-            COMPILE_UNIT_GUARD_COMMAND,
-            "if: always() && matrix.lane == 'execution'",
-            "name: compile-units-${{ matrix.lane }}",
-            f"path: {COMPILE_UNIT_REPORT}",
-            "if-no-files-found: error",
             'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" '
             "--checks clippy,build,test,doc",
-        )
+        ]
+        if pool == "swap":
+            affected_requirements.extend((
+                "uses: ./.github/actions/start-core-test-container",
+                "if: matrix.compile_unit_budget",
+                "docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests " + COMPILE_UNIT_GUARD_COMMAND,
+                "docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS",
+                "iroha-core-tests python3 scripts/rust_ci.py run",
+                "if: always() && matrix.compile_unit_budget",
+                "name: compile-units-${{ matrix.lane }}",
+                f"path: {COMPILE_UNIT_REPORT}",
+                "if-no-files-found: error",
+            ))
         for requirement in affected_requirements:
             if requirement not in normalized_affected:
                 errors.append(
-                    f"PR affected Rust job is missing required behavior: {requirement}"
+                    f"PR affected Rust job is missing required behavior: {job_name}: {requirement}"
                 )
         if "pre_build" in affected_job or "TEST_NETWORK_BIN_" in affected_job:
             errors.append("PR binary-free Rust job must not depend on prebuilt network binaries")
@@ -966,8 +989,14 @@ def _validate_pr_parity(workflow: str) -> list[str]:
         normalized_required = _normalized(required_job)
         for requirement in (
             "if: always()",
-            "needs: [rust_changes, rust_source_guards, rust_affected, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
+            "needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]",
             "SOURCE_GUARDS_RESULT: ${{ needs.rust_source_guards.result }}",
+            "BINARY_FREE_SELECTED: ${{ needs.rust_changes.outputs.has_binary_free_rust }}",
+            'test "$BINARY_FREE_SELECTED" = "$pool_selected"',
+            "STANDARD_RESULT: ${{ needs.rust_affected.result }}",
+            "STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}",
+            "SWAP_RESULT: ${{ needs.rust_affected_swap.result }}",
+            "SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}",
             'test "$SOURCE_GUARDS_RESULT" = success',
             'test "$CLASSIFIER_RESULT" = success',
             "true:success|false:skipped) return 0",
@@ -1775,7 +1804,7 @@ def test_release_workflow_guard_rejects_weakening(
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_affected",
+                "rust_affected_swap",
                 "--artifact-scope workspace",
                 "--artifact-scope all",
             ),
@@ -1793,8 +1822,8 @@ def test_release_workflow_guard_rejects_weakening(
         (
             lambda workflow: _replace_once_in_job(
                 workflow,
-                "rust_affected",
-                "if: matrix.lane == 'execution'",
+                "rust_affected_swap",
+                "if: matrix.compile_unit_budget",
                 "if: false",
             ),
             "PR affected Rust job is missing required behavior",

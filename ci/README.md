@@ -22,6 +22,13 @@ workspace reverse-dependency graph. The PR workflow runs locked Clippy, build,
 test, and documentation commands for the resulting package sets, then exposes
 one required aggregate result.
 
+Binary-free execution packages run in separate data-model, IVM/Kotodama,
+KAGEMUSHA proof, and general execution jobs. Each selected package keeps its
+supported feature plan and all four checks. These jobs and binary-free jobs
+containing `iroha_core` use the qualified CI image after the host provisions
+16 GiB of additional swap. One selected execution job enforces the data-model
+compile-unit budget even when the selection omits the model itself.
+
 Torii integration tests require its explicit `test-fixtures` feature. The routed
 test command enables it whenever Torii is selected; a direct full Torii run uses
 `cargo test -p iroha_torii --features test-fixtures`. Owning mutation checks use

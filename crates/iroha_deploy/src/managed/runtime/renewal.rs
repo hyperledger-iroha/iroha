@@ -228,9 +228,9 @@ pub(super) fn reconcile(
         deadline: budget.deadline()?,
     };
     let mut turn = budget.call(|deadline| {
-        let mut custody = live.open_custody(prepared)?;
+        let custody = live.open_custody(prepared)?;
         GeneratedRenewalTurn::begin(
-            &mut custody,
+            &custody,
             &policies.provider(provider)?.custody,
             Fees::from_options(&options)?,
             minimum,

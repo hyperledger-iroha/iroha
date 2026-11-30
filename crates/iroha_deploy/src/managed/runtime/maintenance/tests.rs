@@ -209,7 +209,7 @@ fn aggregate_refresh_expired_input_refuses_without_partially_replacing_original_
 
 #[test]
 fn overdue_untouched_providers_keep_their_turn_when_one_native_read_fails() {
-    let mono = Instant::now();
+    let mono = Instant::now() + Duration::from_secs(8);
     let utc = now_ms().unwrap();
     let long = signed_window(utc, 86_400_000);
     let mut timings = [0, 5_000, 8_000].map(|offset| {
@@ -217,7 +217,7 @@ fn overdue_untouched_providers_keep_their_turn_when_one_native_read_fails() {
             utc + 86_400_000,
             long,
             long,
-            mono - Duration::from_millis(offset),
+            mono.checked_sub(Duration::from_millis(offset)).unwrap(),
             utc - offset,
         )
         .unwrap()
@@ -250,17 +250,18 @@ fn due_order_uses_either_clock_and_preserves_original_order_on_ties() {
     assert_eq!(oldest_due_slot(timings.iter(), now, utc), Some(0));
     timings[2].next_utc = utc - 5_000;
     assert_eq!(oldest_due_slot(timings.iter(), now, utc), Some(2));
-    timings[1].next_monotonic = now - Duration::from_secs(6);
+    timings[1].next_monotonic = now.checked_sub(Duration::from_secs(6)).unwrap();
     assert_eq!(oldest_due_slot(timings.iter(), now, utc), Some(1));
 }
 
 #[test]
 fn grouped_native_read_keeps_another_owners_overdue_signed_publication_ahead_of_retry() {
-    let mono = Instant::now();
+    let overdue = Instant::now();
+    let mono = overdue + Duration::from_secs(2);
     let utc = now_ms().unwrap();
     let long = signed_window(utc, 86_400_000);
     let mut old = Timing::select(utc + 60_000, long, long, mono, utc).unwrap();
-    old.next_monotonic = mono - Duration::from_secs(2);
+    old.next_monotonic = overdue;
     old.next_utc = utc - 2_000;
     let fresh = Timing::select(utc + 60_000, long, long, mono, utc).unwrap();
     let mut untouched = fresh;

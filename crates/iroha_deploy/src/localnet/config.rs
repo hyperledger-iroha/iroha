@@ -111,7 +111,7 @@ pub(super) struct Layout<'a> {
 pub(super) fn storage_workers_per_peer(host_cpus: usize) -> i64 {
     // Match the pipeline's automatic eight-worker ceiling on larger hosts.
     let share = host_cpus / usize::from(MANAGED_PEERS);
-    share.clamp(1, 8) as i64
+    i64::try_from(share.clamp(1, 8)).expect("the worker count is between one and eight")
 }
 
 impl Layout<'_> {

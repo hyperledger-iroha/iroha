@@ -334,6 +334,10 @@ jobs:
       has_binary_free_rust: ${{ steps.classify.outputs.has_binary_free_rust }}
       has_binary_rust: ${{ steps.classify.outputs.has_binary_rust }}
       binary_free_matrix: ${{ steps.classify.outputs.binary_free_matrix }}
+      has_standard_rust: ${{ steps.classify.outputs.has_standard_rust }}
+      has_swap_rust: ${{ steps.classify.outputs.has_swap_rust }}
+      standard_matrix: ${{ steps.classify.outputs.standard_matrix }}
+      swap_matrix: ${{ steps.classify.outputs.swap_matrix }}
       binary_matrix: ${{ steps.classify.outputs.binary_matrix }}
       has_binaries: ${{ steps.classify.outputs.has_binaries }}
       binaries: ${{ steps.classify.outputs.binaries }}
@@ -525,7 +529,7 @@ jobs:
 
   rust_affected:
     name: Rust ${{ matrix.lane }} (${{ matrix.package_count }} packages)
-    if: needs.rust_changes.outputs.has_binary_free_rust == 'true'
+    if: needs.rust_changes.outputs.has_standard_rust == 'true'
     needs: [rust_changes, ci_image]
     runs-on: ubuntu-24.04
     container:
@@ -533,7 +537,7 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_free_matrix) }}
+      matrix: ${{ fromJSON(needs.rust_changes.outputs.standard_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -562,9 +566,40 @@ jobs:
         if: matrix.lane == 'services'
         shell: bash
         run: bash ci/install_arch_fontconfig.sh
+      - name: Run locked affected checks
+        run: >
+          python3 scripts/rust_ci.py run
+          --packages "${{ matrix.packages }}"
+          --checks clippy,build,test,doc
+
+  rust_affected_swap:
+    name: Rust ${{ matrix.lane }} (${{ matrix.package_count }} packages)
+    if: needs.rust_changes.outputs.has_swap_rust == 'true'
+    needs: [rust_changes, ci_image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: rust-lane-1.99.1-${{ matrix.lane }}
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Enforce data-model compile-unit budget
-        if: matrix.lane == 'execution'
+        if: matrix.compile_unit_budget
         run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests
           python3 scripts/check_compile_unit_budget.py
           --locked
           --lib
@@ -576,14 +611,20 @@ jobs:
           --budget-min-growth 3
           --json-out target/ci/iroha-data-model-compile-units.json
       - name: Upload data-model compile-unit evidence
-        if: always() && matrix.lane == 'execution'
+        if: always() && matrix.compile_unit_budget
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
       - name: Run locked affected checks
-        run: >
+        env:
+          IROHA_CLI_DIR: ${{ github.workspace }}/test
+        run: >-
+          docker exec --env CARGO_BUILD_WARNINGS=deny
+          --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
+          --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
@@ -645,15 +686,18 @@ jobs:
   rust_required:
     name: Required affected Rust validation
     if: always()
-    needs: [rust_changes, rust_source_guards, rust_affected, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
+    needs: [rust_changes, rust_source_guards, rust_affected, rust_affected_swap, rust_network, pre_build, consistency, kotodama_docs, pytests, sora_parliament_lifecycle]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate dynamic Rust lane results
         env:
           SOURCE_GUARDS_RESULT: ${{ needs.rust_source_guards.result }}
           CLASSIFIER_RESULT: ${{ needs.rust_changes.result }}
-          BINARY_FREE_RESULT: ${{ needs.rust_affected.result }}
           BINARY_FREE_SELECTED: ${{ needs.rust_changes.outputs.has_binary_free_rust }}
+          STANDARD_RESULT: ${{ needs.rust_affected.result }}
+          STANDARD_SELECTED: ${{ needs.rust_changes.outputs.has_standard_rust }}
+          SWAP_RESULT: ${{ needs.rust_affected_swap.result }}
+          SWAP_SELECTED: ${{ needs.rust_changes.outputs.has_swap_rust }}
           NETWORK_RESULT: ${{ needs.rust_network.result }}
           NETWORK_SELECTED: ${{ needs.rust_changes.outputs.has_binary_rust }}
           BUILD_RESULT: ${{ needs.pre_build.result }}
@@ -676,7 +720,13 @@ jobs:
               *) echo "Unexpected selected/result pair: $1:$2" >&2; return 1 ;;
             esac
           }
-          check_result "$BINARY_FREE_SELECTED" "$BINARY_FREE_RESULT"
+          pool_selected=false
+          if [[ "$STANDARD_SELECTED" == true || "$SWAP_SELECTED" == true ]]; then
+            pool_selected=true
+          fi
+          test "$BINARY_FREE_SELECTED" = "$pool_selected"
+          check_result "$STANDARD_SELECTED" "$STANDARD_RESULT"
+          check_result "$SWAP_SELECTED" "$SWAP_RESULT"
           check_result "$NETWORK_SELECTED" "$NETWORK_RESULT"
           check_result "$BUILD_SELECTED" "$BUILD_RESULT"
           check_result "$CONSISTENCY_SELECTED" "$CONSISTENCY_RESULT"

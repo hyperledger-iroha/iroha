@@ -413,11 +413,12 @@ fn slow_advertisement_does_not_consume_another_providers_discovery_window() {
         },
     )
     .unwrap();
-    assert!(
-        starts
-            .into_iter()
-            .all(|start| elapsed.get() - start < freshness)
-    );
+    assert!(starts.into_iter().all(|start| {
+        elapsed
+            .get()
+            .checked_sub(start)
+            .is_some_and(|age| age < freshness)
+    }));
 
     let observations = Cell::new(0);
     let result = observe_published_gateways(
