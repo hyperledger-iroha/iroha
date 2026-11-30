@@ -4464,6 +4464,7 @@
         "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
         "every_builtin_codegen_matches_its_registry_operation_syscalls",
+        "message_entries_preserve_order_and_reuse_owned_strings",
         "declared_authorization_inventory_is_authenticated_in_artifact_and_manifest",
         "scoped_permission_grants_emit_canonical_name_pointer_operations",
         "ordinary_enums_keep_distinct_public_call_json_and_durable_state_schemas",
@@ -4509,7 +4510,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "dfb44b033af6daa1f7242d15fc65ffaaebcaa2fb4f3612c32fb6547cda38ec75"
+      "test_names_sha256": "a4880d8cb145a308add8864374760518b9d9c860e3f3022397e5c26cc9968b9f"
     },
     {
       "external_fixtures": [],
@@ -4925,5 +4926,5 @@
       "test_names_sha256": "cb555c333d8754cf1079a9f7b9c0a2b5085c27876cd79e8241e94f3ba79c86bd"
     }
   ],
-  "test_inventory_sha256": "f183884c6580cf13b89bc97a1c0491a01653277daf0653038a2cb5597e1ab078"
+  "test_inventory_sha256": "81fa6afe85b295be6aa89fba58e44ccf26e774ed21c980ed0d9efee246c88505"
 }
