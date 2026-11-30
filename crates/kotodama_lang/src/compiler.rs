@@ -4197,7 +4197,7 @@ impl Compiler {
             let pointer_from_word = isa.encode_scall(syscalls::SYSCALL_POINTER_FROM_NORITO);
             let pointer_from_bytes = pointer_from_word.to_le_bytes();
             let emit_split_reloads = |position: usize,
-                                      tuples: &HashMap<ir::Temp, Vec<ir::Temp>>,
+                                      tuples: &HashMap<ir::Temp, &[ir::Temp]>,
                                       code: &mut Vec<u8>|
              -> Result<(), String> {
                 for reload in alloc.reloads_at(position) {
@@ -4417,9 +4417,8 @@ impl Compiler {
             let mut block_offsets: HashMap<usize, usize> = HashMap::new();
             let mut jump_fixups: Vec<JumpFixup> = Vec::new();
             let mut branch_fixups: Vec<BranchFixup> = Vec::new();
-            // Tuple materialization map per function
-            let mut tuple_map: std::collections::HashMap<ir::Temp, Vec<ir::Temp>> =
-                Default::default();
+            // Each virtual tuple refers to the field operands of its defining IR pack.
+            let mut tuple_map: HashMap<ir::Temp, &[ir::Temp]> = HashMap::new();
             let mut next_allocation_position = 0usize;
             for (block_index, bb) in func.blocks.iter().enumerate() {
                 let mut statement_cursor = statement_sources.block(func_idx, bb.label, &func.name);
@@ -4540,42 +4539,36 @@ impl Compiler {
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::TuplePack { dest, items } => {
-                            tuple_map.insert(*dest, items.clone());
-                            // no code
+                            tuple_map.insert(*dest, items);
                         }
                         Instr::TupleGet { dest, tuple, index } => {
                             // rd = item(index)
                             let (rd, spilled, imm) = dst_reg(dest);
-                            let tuple_items = tuple_map.get(tuple).cloned();
-                            if let Some(items) = tuple_items {
-                                if let Some(src_t) = items.get(*index) {
-                                    if let Some(child_items) = tuple_map.get(src_t).cloned() {
-                                        // Selecting a nested product only selects its leaf view;
-                                        // no aggregate register or stack slot exists to copy.
-                                        tuple_map.insert(*dest, child_items);
-                                        continue;
-                                    }
-                                    if let (Some(kind), Some(literal)) = (
-                                        dataref_kind_map.get(&(func_idx, *src_t)).copied(),
-                                        string_map.get(&(func_idx, *src_t)),
-                                    ) {
-                                        let key = literal_data_key(src_t, kind, literal);
-                                        emit_literal_load(&mut code, &literals, rd, key);
-                                    } else {
-                                        let rs = src_reg(src_t, scratch1, &mut code)?;
-                                        emit_addi(isa, &mut code, rd, rs, 0);
-                                    }
-                                    tuple_map.remove(dest);
+                            let field = tuple_map
+                                .get(tuple)
+                                .copied()
+                                .and_then(|items| items.get(*index));
+                            if let Some(src_t) = field {
+                                if let Some(&child_items) = tuple_map.get(src_t) {
+                                    // Nested products select a view over the original IR operands.
+                                    tuple_map.insert(*dest, child_items);
+                                    continue;
+                                }
+                                if let (Some(kind), Some(literal)) = (
+                                    dataref_kind_map.get(&(func_idx, *src_t)).copied(),
+                                    string_map.get(&(func_idx, *src_t)),
+                                ) {
+                                    let key = literal_data_key(src_t, kind, literal);
+                                    emit_literal_load(&mut code, &literals, rd, key);
                                 } else {
-                                    // Out of bounds: move zero
-                                    emit_addi(isa, &mut code, rd, 0, 0);
-                                    tuple_map.remove(dest);
+                                    let rs = src_reg(src_t, scratch1, &mut code)?;
+                                    emit_addi(isa, &mut code, rd, rs, 0);
                                 }
                             } else {
-                                // Unknown tuple: move zero
+                                // Unknown tuple or out-of-bounds index.
                                 emit_addi(isa, &mut code, rd, 0, 0);
-                                tuple_map.remove(dest);
                             }
+                            tuple_map.remove(dest);
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::Binary {
@@ -4822,7 +4815,7 @@ impl Compiler {
                             spill_back(dest, rd, spilled, imm, &mut code)?;
                         }
                         Instr::Copy { dest, src } => {
-                            if let Some(items) = tuple_map.get(src).cloned() {
+                            if let Some(&items) = tuple_map.get(src) {
                                 tuple_map.insert(*dest, items);
                                 continue;
                             }
