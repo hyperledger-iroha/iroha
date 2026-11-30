@@ -1821,6 +1821,16 @@ a dictionary if its offsets fit. The tagged adaptive helper can use AoS
 when neither NCB representation fits. Lookups scan up to four distinct
 labels of at most eight UTF-8 bytes before building a hash table.
 
+For Rust four-column `(u64, &[u8], u32, bool)` rows, the adaptive encoder
+compares the existing AoS and NCB bodies at every row count. Up to 64 rows
+the size probe chooses AoS on ties. Above 64 rows the encoder calculates
+the sizes before writing and keeps NCB on ties. If the count or concatenated
+byte blob exceeds the NCB `u32` limit, the adaptive encoder uses AoS.
+For a byte field of length `L`, the AoS body pays its active length prefix
+in addition to the payload. The NCB body aligns the ID column to eight bytes and the offsets
+and values to four bytes. It packs the flags into bits and writes offsets and
+borrowed payloads directly into the sized output buffer.
+
 ## AoS Ad-hoc (Adaptive Columnar)
 
 The `norito::aos` helpers used by adaptive columnar encoders follow the same

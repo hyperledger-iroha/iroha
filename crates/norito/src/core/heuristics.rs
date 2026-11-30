@@ -31,8 +31,8 @@ pub struct Heuristics {
     ///
     /// For row counts `<= aos_ncb_small_n`, adaptive encoders will do a two-pass
     /// size probe (encode both AoS and NCB and pick the smaller). For row counts
-    /// `> aos_ncb_small_n`, encoders will choose NCB directly (subject to minor
-    /// content heuristics for deltas/dictionaries inside NCB). Defaults to 64.
+    /// `> aos_ncb_small_n`, most shapes choose NCB directly. Four-column byte
+    /// rows compare the exact body lengths and retain NCB on ties. Defaults to 64.
     pub aos_ncb_small_n: usize,
     /// Columnar 4-column combos (u64, &str/bytes, u32, bool):
     /// If the number of rows is less than or equal to this threshold and there exists

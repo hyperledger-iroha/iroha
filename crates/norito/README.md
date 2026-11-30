@@ -114,6 +114,9 @@ compression, and columnar-layout micro-benchmarks.
 - `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- adaptive_u64_str_bool`
   measures three-column string encoding for sequential and widely separated IDs
   across six 1,024-row workloads. It prints the encoded size of each workload.
+- `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- four_column_byte_rows`
+  compares forced NCB and adaptive encoding for 1,024 byte rows with nearby or
+  widely spaced integer values. It reports the encoded byte lengths and tags.
 - `cargo bench -p norito --features bench-internal --bench ncb_vs_aos -- aos_string_rows`
   measures encoding and decoding of three- and four-column AoS bodies with
   text or byte fields at 8, 64 and 1,024 rows.

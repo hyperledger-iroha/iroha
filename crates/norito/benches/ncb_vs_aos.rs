@@ -169,6 +169,53 @@ fn bench_adaptive_encode(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(feature = "bench-internal")]
+fn bench_four_column_byte_rows(c: &mut Criterion) {
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("four_column_byte_rows");
+    let fields: Vec<_> = (0..1024)
+        .map(|i| [i as u8, (i >> 8) as u8, 0, 0xff])
+        .collect();
+    group.throughput(criterion::Throughput::Elements(fields.len() as u64));
+    for (case, wide_ids, wide_values) in [
+        ("nearby", false, false),
+        ("wide_ids", true, false),
+        ("wide_ids_and_values", true, true),
+    ] {
+        let rows: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let id = if wide_ids {
+                    [0, u64::MAX][i % 2]
+                } else {
+                    i as u64
+                };
+                let value = if wide_values {
+                    [0, u32::MAX][i % 2]
+                } else {
+                    i as u32
+                };
+                (id, field.as_slice(), value, i % 3 == 1)
+            })
+            .collect();
+        let adaptive = ncb::encode_rows_u64_bytes_u32_bool_adaptive(&rows);
+        eprintln!(
+            "four-column bytes {case}: {} bytes, adaptive tag {}",
+            adaptive.len(),
+            adaptive[0]
+        );
+        group.bench_function(BenchmarkId::new("adaptive", case), |b| {
+            b.iter(|| ncb::encode_rows_u64_bytes_u32_bool_adaptive(black_box(&rows)))
+        });
+        group.bench_function(BenchmarkId::new("ncb", case), |b| {
+            b.iter(|| ncb::encode_ncb_u64_bytes_u32_bool(black_box(&rows)))
+        });
+    }
+    group.finish();
+}
+
+#[cfg(feature = "bench-internal")]
 fn bench_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_u64_str_bool");
     for &n in &[1usize, 8, 64, 512, 4096] {
@@ -429,7 +476,8 @@ criterion_group!(
     bench_encode,
     bench_decode,
     bench_adaptive_encode,
-    bench_aos_string_rows
+    bench_aos_string_rows,
+    bench_four_column_byte_rows
 );
 #[cfg(feature = "bench-internal")]
 criterion_main!(benches);
