@@ -1327,20 +1327,17 @@ mod tests {
     #[test]
     fn native_json_state_conversion_is_bounded_and_stack_safe_at_256_schema_nodes() {
         // Construct the VM on the harness stack. The worker bounds JSON traversal and cleanup.
-        let mut vm = Box::new(IVM::new(u64::MAX));
+        let mut fixture = Box::new(IVM::new(u64::MAX));
         std::thread::Builder::new()
             .name("json-state-small-stack".to_owned())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let (list_schema, list_handle) = nested_list_fixture(
-                    &mut vm,
-                    MAX_STATE_VALUE_NODES - 1,
-                    StateValueKindV1::Bool,
-                    1,
-                );
+                let vm = fixture.as_mut();
+                let (list_schema, list_handle) =
+                    nested_list_fixture(vm, MAX_STATE_VALUE_NODES - 1, StateValueKindV1::Bool, 1);
                 let mut stats = BuildStats::default();
                 let value = convert_state_schema(
-                    &vm,
+                    vm,
                     &list_schema,
                     &[list_handle],
                     CoreHost::resolve_code_tlv_addr,
@@ -1360,10 +1357,10 @@ mod tests {
                 drop(value);
                 let option_schema =
                     nested_option_schema(MAX_STATE_VALUE_NODES - 1, StateValueKindV1::Bool);
-                let option_handle = nested_some_options(&mut vm, MAX_STATE_VALUE_NODES - 1, 1);
+                let option_handle = nested_some_options(vm, MAX_STATE_VALUE_NODES - 1, 1);
                 let mut stats = BuildStats::default();
                 let option_value = convert_state_schema(
-                    &vm,
+                    vm,
                     &option_schema,
                     &[option_handle],
                     CoreHost::resolve_code_tlv_addr,
@@ -1380,10 +1377,10 @@ mod tests {
                 assert_eq!(stats.collection_elements, MAX_STATE_VALUE_NODES - 1);
                 drop(option_value);
                 let (too_deep, too_deep_handle) =
-                    nested_list_fixture(&mut vm, MAX_STATE_VALUE_NODES, StateValueKindV1::Bool, 1);
+                    nested_list_fixture(vm, MAX_STATE_VALUE_NODES, StateValueKindV1::Bool, 1);
                 assert!(matches!(
                     convert_state_schema(
-                        &vm,
+                        vm,
                         &too_deep,
                         &[too_deep_handle],
                         CoreHost::resolve_code_tlv_addr,
@@ -1395,15 +1392,15 @@ mod tests {
                     nested_option_schema(MAX_STATE_VALUE_NODES - 1, StateValueKindV1::Bool);
                 let option_layout =
                     crate::sum::SumLayoutV1::option(1).expect("unary Option layout");
-                let malformed_inner = crate::sum::allocate_words(&mut vm, option_layout, 0, &[])
+                let malformed_inner = crate::sum::allocate_words(vm, option_layout, 0, &[])
                     .expect("innermost Option::none");
                 vm.store_u64(malformed_inner + 8, 1)
                     .expect("forge inactive Option payload");
                 let malformed_outer =
-                    nested_some_options(&mut vm, MAX_STATE_VALUE_NODES - 2, malformed_inner);
+                    nested_some_options(vm, MAX_STATE_VALUE_NODES - 2, malformed_inner);
                 assert!(matches!(
                     convert_state_schema(
-                        &vm,
+                        vm,
                         &malformed_schema,
                         &[malformed_outer],
                         CoreHost::resolve_code_tlv_addr,
@@ -1432,11 +1429,12 @@ mod tests {
     #[test]
     fn build_json_deep_success_and_later_invalid_sibling_cleanup_are_stack_safe() {
         // Construct the VM on the harness stack. The worker bounds JSON traversal and cleanup.
-        let mut vm = Box::new(IVM::new(u64::MAX));
+        let mut fixture = Box::new(IVM::new(u64::MAX));
         std::thread::Builder::new()
             .name("json-build-small-stack".to_owned())
             .stack_size(128 * 1024)
             .spawn(move || {
+                let vm = fixture.as_mut();
                 let nesting = njson::MAX_JSON_VALUE_NESTING_DEPTH - 1;
                 let expected = Json::from_raw_json(format!(
                     "{}true{}",
@@ -1449,7 +1447,7 @@ mod tests {
 
                 {
                     let (state_schema, state_handle) = nested_list_fixture(
-                        &mut vm,
+                        vm,
                         nesting,
                         StateValueKindV1::Bool,
                         1,
@@ -1459,8 +1457,8 @@ mod tests {
                             schema: state_schema,
                         }],
                     };
-                    install_build_inputs(&mut vm, &schema, &[state_handle]);
-                    build_json(&mut vm, CoreHost::resolve_code_tlv_addr)
+                    install_build_inputs(vm, &schema, &[state_handle]);
+                    build_json(vm, CoreHost::resolve_code_tlv_addr)
                         .expect("build and drop a state-list value at the JSON nesting limit");
                     let output = vm
                         .validate_tlv(vm.register(10))
@@ -1471,15 +1469,15 @@ mod tests {
 
                 {
                     let state_schema = nested_option_schema(nesting, StateValueKindV1::Bool);
-                    let state_handle = nested_some_options(&mut vm, nesting, 1);
+                    let state_handle = nested_some_options(vm, nesting, 1);
                     let expected = Json::from_raw_json(format!(
                         "{}true{}", "{\"some\":".repeat(nesting), "}".repeat(nesting)
                     )).expect("valid tagged deep Option JSON");
                     let schema = JsonConstructionSchemaV1 {
                         nodes: vec![JsonConstructionNodeV1::Value { schema: state_schema }],
                     };
-                    install_build_inputs(&mut vm, &schema, &[state_handle]);
-                    build_json(&mut vm, CoreHost::resolve_code_tlv_addr)
+                    install_build_inputs(vm, &schema, &[state_handle]);
+                    build_json(vm, CoreHost::resolve_code_tlv_addr)
                         .expect("build and drop tagged Options at the JSON nesting limit");
                     assert_eq!(
                         vm.validate_tlv(vm.register(10)).unwrap().payload,
@@ -1497,8 +1495,8 @@ mod tests {
                         schema: leaf(StateValueKindV1::Bool),
                     });
                     let schema = JsonConstructionSchemaV1 { nodes };
-                    install_build_inputs(&mut vm, &schema, &[1]);
-                    build_json(&mut vm, CoreHost::resolve_code_tlv_addr)
+                    install_build_inputs(vm, &schema, &[1]);
+                    build_json(vm, CoreHost::resolve_code_tlv_addr)
                         .expect("walk and drop construction nodes at the JSON nesting limit");
                     let output = vm
                         .validate_tlv(vm.register(10))
@@ -1514,17 +1512,17 @@ mod tests {
                                 schema: nested_option_schema(wrappers, StateValueKindV1::Bool),
                             }],
                         };
-                        let handle = nested_some_options(&mut vm, wrappers, 1);
-                        install_build_inputs(&mut vm, &schema, &[handle]);
+                        let handle = nested_some_options(vm, wrappers, 1);
+                        install_build_inputs(vm, &schema, &[handle]);
                         let before = vm.register(10);
-                        assert!(matches!(build_json(&mut vm, CoreHost::resolve_code_tlv_addr), Err(VMError::Trap(VmTrap::DecodeError))));
+                        assert!(matches!(build_json(vm, CoreHost::resolve_code_tlv_addr), Err(VMError::Trap(VmTrap::DecodeError))));
                         assert_eq!(vm.register(10), before, "over-limit tagged JSON is never published");
                     }
                 }
 
                 {
                     let deep_schema = nested_option_schema(MAX_STATE_VALUE_NODES - 1, StateValueKindV1::Bool);
-                    let deep_handle = nested_some_options(&mut vm, MAX_STATE_VALUE_NODES - 1, 1);
+                    let deep_handle = nested_some_options(vm, MAX_STATE_VALUE_NODES - 1, 1);
                     let schema = JsonConstructionSchemaV1 {
                         nodes: vec![
                             JsonConstructionNodeV1::Array { arity: 2 },
@@ -1536,8 +1534,8 @@ mod tests {
                             },
                         ],
                     };
-                    install_build_inputs(&mut vm, &schema, &[deep_handle, 2]);
-                    assert!(matches!(build_json(&mut vm, CoreHost::resolve_code_tlv_addr), Err(VMError::Trap(VmTrap::DecodeError))), "the valid deep first sibling must be cleaned up after the later invalid Bool");
+                    install_build_inputs(vm, &schema, &[deep_handle, 2]);
+                    assert!(matches!(build_json(vm, CoreHost::resolve_code_tlv_addr), Err(VMError::Trap(VmTrap::DecodeError))), "the valid deep first sibling must be cleaned up after the later invalid Bool");
                 }
             })
             .expect("spawn small-stack JSON build test")
