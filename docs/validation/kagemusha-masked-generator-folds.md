@@ -2,7 +2,7 @@
 
 Control tree `8b76be9b1ff79c98b58fa737118151e038535e1b` and signed candidate `8e2f9d74b3c3072ab57d259b408bc4053d793832` ran the same signed wallet program with the quartic fold mask. Each fresh process installed two independent engines, bootstrapped both wallets, loaded 100 and sent 10 out and back. Both recipients verified the fresh 10,231-byte Payments. Final balances were 100 and 0.
 
-Across four profiled pairs the primary generator folds saved 2.183 CPU-seconds per wallet round trip (9.81%) after charging both cold table builds. The full wallet used less CPU in seven of the eight unprofiled pairs.
+Across four profiled pairs the primary generator folds saved 2.183 CPU-seconds per wallet round trip (9.81%) after charging both cold table builds. Simultaneous full-wallet CPU improved in all four pairs. Sequential CPU improved in four of eight pairs across two cohorts, with a 3.67% saving in the first cohort and a 0.71% increase in the confirmation.
 
 ## Full wallet round trip
 
@@ -27,6 +27,21 @@ Cells below give baseline / candidate seconds. Overlap is the shared fraction of
 In sequential pair 2 the candidate took 8.694 more CPU-seconds and 217.498 more elapsed seconds. The one-minute host load averaged 258.7 during that candidate arm and 403.7 during its control arm. The comparison does not isolate the cause of this reversal.
 
 Mean peak resident memory (baseline / candidate) was 913.9 / 1026.8 MiB sequentially and 1034.8 / 1058.8 MiB simultaneously.
+
+## Sequential confirmation
+
+After the first sequential cohort included one reversal, a second cohort ran four new pairs with the same binaries, signed fixture, arm order and six workers. The pair count and order were recorded before launch. All eight processes completed, with 16 further distinct Payments verified.
+
+Mean CPU was 303.378 / 305.520 seconds, a 0.71% increase with the candidate lower in 1/4 pairs. Mean elapsed time was 302.089 / 309.697 seconds, a 2.52% increase with the candidate lower in 2/4 pairs.
+
+| Pair | First arm | CPU, baseline / candidate (s) | Elapsed, baseline / candidate (s) |
+|---:|---|---:|---:|
+| 1 | Baseline | 311.159 / 318.074 | 338.221 / 427.734 |
+| 2 | Candidate | 295.040 / 314.316 | 251.478 / 312.234 |
+| 3 | Candidate | 304.297 / 304.948 | 334.782 / 318.622 |
+| 4 | Baseline | 303.015 / 284.742 | 283.875 / 180.196 |
+
+Across all eight unprofiled sequential pairs, mean CPU was 334.924 / 329.277 seconds (1.69% lower, 4/8 pairs). Mean elapsed time was 395.802 / 387.360 seconds (2.13% lower, 5/8 pairs). The two sequential cohorts disagree on the direction of the full-wallet CPU change. The unprofiled runs measured process-wide CPU and cannot attribute that variation to a wallet operation.
 
 ## Primary generator-fold CPU
 
