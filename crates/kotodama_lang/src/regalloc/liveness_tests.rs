@@ -144,3 +144,59 @@ fn clobber_scan_keeps_successor_values_and_releases_disconnected_staged_operands
     let (_, clobbers) = collect_allocation_inputs(&function);
     assert_eq!(clobbers.forbidden_homes, HashSet::from([live_after_call]));
 }
+
+#[test]
+fn singleton_returns_and_self_loop_preserve_intervals_and_call_clobbers() {
+    let [argument, result, copy] = [0, 1, 2].map(Temp);
+    let entry = Label(19);
+    for (terminator, ends) in [
+        (Terminator::Return(None), [0, 1, 1]),
+        (Terminator::Return(Some(argument)), [2, 1, 1]),
+        (Terminator::Return2(result, copy), [0, 2, 2]),
+        (Terminator::ReturnN(vec![copy, argument, result]), [2, 2, 2]),
+        // The next iteration reads the staged argument again.
+        (Terminator::Jump(entry), [2, 1, 1]),
+    ] {
+        let function = Function {
+            name: "singleton".into(),
+            params: vec![],
+            entry,
+            location: crate::ast::SourceLocation { line: 1, column: 1 },
+            blocks: vec![BasicBlock {
+                label: entry,
+                instrs: vec![
+                    Instr::Call {
+                        dest: Some(result),
+                        callee: "callee".into(),
+                        args: vec![argument],
+                    },
+                    Instr::Copy {
+                        dest: copy,
+                        src: result,
+                    },
+                ],
+                terminator,
+            }],
+        };
+        let (intervals, clobbers) = collect_allocation_inputs(&function);
+        let spans: Vec<_> = intervals
+            .iter()
+            .map(|iv| (iv.temp, iv.start, iv.end))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (argument, 0, ends[0]),
+                (result, 0, ends[1]),
+                (copy, 1, ends[2])
+            ]
+        );
+        let forbidden = if ends[0] == 2 {
+            HashSet::from([argument])
+        } else {
+            HashSet::new()
+        };
+        assert_eq!(clobbers.forbidden_homes, forbidden);
+        assert_eq!(clobbers.positions, [0]);
+    }
+}

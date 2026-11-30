@@ -123,6 +123,18 @@ pub const MAX_RETURN_VALUES: usize = ivm_abi::call::MAX_CALL_WORDS_V1;
 pub const SP_REG: usize = 31;
 // Pool of allocatable registers (see policy above)
 const ALLOC_POOL: &[usize] = &[2, 3, 4, 5, 6, 7, 8, 9, 23, 24];
+const PRESERVED_MASK: u32 = register_mask(ALLOC_POOL);
+const CALLER_MASK: u32 = register_mask(&CALLER_CLOBBERED_REGS);
+
+const fn register_mask(registers: &[usize]) -> u32 {
+    let mut mask = 0;
+    let mut index = 0;
+    while index < registers.len() {
+        mask |= 1u32 << registers[index];
+        index += 1;
+    }
+    mask
+}
 #[derive(Clone, Copy, Debug)]
 struct Interval {
     temp: Temp,
@@ -348,10 +360,17 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
     let mut position: usize = 0;
     let block_count = func.blocks.len();
     let mut label_to_idx: HashMap<Label, usize> = HashMap::new();
-    for (idx, block) in func.blocks.iter().enumerate() {
-        label_to_idx.insert(block.label, idx);
-    }
-    let live_in = {
+    let live_in = if let [block] = func.blocks.as_slice()
+        && matches!(
+            block.terminator,
+            Terminator::Return(_) | Terminator::Return2(..) | Terminator::ReturnN(_)
+        ) {
+        // A returning singleton has no edges that can query a successor's live-in set.
+        Vec::new()
+    } else {
+        for (idx, block) in func.blocks.iter().enumerate() {
+            label_to_idx.insert(block.label, idx);
+        }
         let mut block_uses = Vec::with_capacity(block_count);
         let mut block_defs = Vec::with_capacity(block_count);
         let mut predecessors = vec![Vec::new(); block_count];
@@ -414,28 +433,17 @@ fn collect_allocation_inputs(func: &Function) -> (Vec<Interval>, ArgumentRegiste
     interval_list.sort_by_key(|iv| (iv.start, iv.temp.0));
     (interval_list, clobbers)
 }
-fn register_allowed_for_interval(register: usize, can_use_argument_register: bool) -> bool {
-    ALLOC_POOL.contains(&register)
-        || can_use_argument_register && CALLER_CLOBBERED_REGS.contains(&register)
-}
-fn take_preferred_free_register(
-    free_registers: &mut Vec<usize>,
-    can_use_argument_register: bool,
-) -> Option<usize> {
-    let preferred = CALLER_CLOBBERED_REGS
-        .iter()
-        .rev()
-        .filter(|_| can_use_argument_register)
-        .chain(ALLOC_POOL.iter().rev());
-    for register in preferred.copied() {
-        if let Some(index) = free_registers
-            .iter()
-            .position(|candidate| *candidate == register)
-        {
-            return Some(free_registers.swap_remove(index));
-        }
+fn take_preferred_free_register(free: &mut u32, allowed: u32) -> Option<usize> {
+    let eligible = *free & allowed;
+    if eligible == 0 {
+        return None;
     }
-    None
+    // Prefer caller-saved homes, then the highest register within the class.
+    let caller = eligible & CALLER_MASK;
+    let preferred = if caller != 0 { caller } else { eligible };
+    let register = preferred.ilog2() as usize;
+    *free &= !(1u32 << register);
+    Some(register)
 }
 fn allocate_intervals(
     func: &Function,
@@ -448,27 +456,25 @@ fn allocate_intervals(
         frame_size: 0,
     };
     let mut active: Vec<(usize, Temp, usize)> = Vec::new();
-    let mut free_regs = ALLOC_POOL
-        .iter()
-        .chain(CALLER_CLOBBERED_REGS.iter())
-        .copied()
-        .collect::<Vec<_>>();
+    let mut free_regs = PRESERVED_MASK | CALLER_MASK;
     let mut spilled = HashSet::new();
     for interval in interval_list.iter().copied() {
         expire_old_intervals(interval.start, &mut active, &mut free_regs);
-        let can_use_argument_register = !clobbers.forbidden_homes.contains(&interval.temp);
-        if let Some(reg) = take_preferred_free_register(&mut free_regs, can_use_argument_register) {
+        let allowed = if clobbers.forbidden_homes.contains(&interval.temp) {
+            PRESERVED_MASK
+        } else {
+            PRESERVED_MASK | CALLER_MASK
+        };
+        if let Some(reg) = take_preferred_free_register(&mut free_regs, allowed) {
             allocation.regs.insert(interval.temp, reg);
             active.push((interval.end, interval.temp, reg));
-            active.sort_by_key(|(end, _, _)| *end);
             continue;
         }
         if let Some((idx, _, _, _)) = active
             .iter()
             .enumerate()
             .filter_map(|(index, (end, temp, register))| {
-                register_allowed_for_interval(*register, can_use_argument_register)
-                    .then_some((index, *end, *temp, *register))
+                (allowed & (1u32 << *register) != 0).then_some((index, *end, *temp, *register))
             })
             .max_by_key(|(_, end, temp, register)| (*end, temp.0, *register))
         {
@@ -476,10 +482,8 @@ fn allocate_intervals(
             if spill_end > interval.end {
                 spilled.insert(spill_temp);
                 allocation.regs.remove(&spill_temp);
-                active.remove(idx);
+                active[idx] = (interval.end, interval.temp, spill_reg);
                 allocation.regs.insert(interval.temp, spill_reg);
-                active.push((interval.end, interval.temp, spill_reg));
-                active.sort_by_key(|(end, _, _)| *end);
                 continue;
             }
         }
@@ -954,17 +958,14 @@ fn add_use(intervals: &mut HashMap<Temp, Interval>, temp: Temp, pos: usize) {
 fn expire_old_intervals(
     current_start: usize,
     active: &mut Vec<(usize, Temp, usize)>,
-    free_regs: &mut Vec<usize>,
+    free_regs: &mut u32,
 ) {
-    let mut idx = 0;
-    while idx < active.len() {
-        if active[idx].0 < current_start {
-            free_regs.push(active[idx].2);
-            active.remove(idx);
-        } else {
-            idx += 1;
+    active.retain(|&(end, _, register)| {
+        if end < current_start {
+            *free_regs |= 1u32 << register;
         }
-    }
+        end >= current_start
+    });
 }
 fn block_uses_defs(block: &BasicBlock) -> (HashSet<Temp>, HashSet<Temp>) {
     let mut uses = HashSet::new();
@@ -3014,6 +3015,72 @@ mod tests {
         let expected_second = CALLER_CLOBBERED_REGS[CALLER_CLOBBERED_REGS.len() - 2];
         assert_eq!(alloc.regs.get(&dest0), Some(&expected_first));
         assert_eq!(alloc.regs.get(&dest1), Some(&expected_second));
+    }
+
+    #[test]
+    fn free_register_mask_matches_pool_preference_for_all_register_pairs() {
+        let preference: Vec<_> = CALLER_CLOBBERED_REGS
+            .iter()
+            .rev()
+            .chain(ALLOC_POOL.iter().rev())
+            .copied()
+            .collect();
+        for &first in &preference {
+            for &second in &preference {
+                for allowed in [PRESERVED_MASK, PRESERVED_MASK | CALLER_MASK] {
+                    let mut free = register_mask(&[first, second]);
+                    for &expected in &preference {
+                        if [first, second].contains(&expected)
+                            && (allowed != PRESERVED_MASK || ALLOC_POOL.contains(&expected))
+                        {
+                            assert_eq!(
+                                take_preferred_free_register(&mut free, allowed),
+                                Some(expected)
+                            );
+                        }
+                    }
+                    assert_eq!(take_preferred_free_register(&mut free, allowed), None);
+                    assert_eq!(free, register_mask(&[first, second]) & !allowed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn home_register_eviction_and_reuse_respect_ties_and_inclusive_endpoints() {
+        let function = Function {
+            name: "register_pressure".into(),
+            params: vec![],
+            blocks: vec![],
+            entry: Label(0),
+            location: crate::ast::SourceLocation { line: 1, column: 1 },
+        };
+        let count = ALLOC_POOL.len() + CALLER_CLOBBERED_REGS.len();
+        let mut intervals: Vec<_> = (0..count)
+            .map(|i| Interval {
+                temp: Temp(i),
+                start: 0,
+                end: 10,
+            })
+            .collect();
+        // With every register occupied, the short preserved-only interval evicts
+        // the highest-numbered temporary among equally long eligible intervals.
+        for (i, (start, end)) in [(1, 4), (4, 10), (5, 5)].into_iter().enumerate() {
+            intervals.push(Interval {
+                temp: Temp(count + i),
+                start,
+                end,
+            });
+        }
+        let clobbers = ArgumentRegisterClobbers {
+            forbidden_homes: (count..count + 3).map(Temp).collect(),
+            ..Default::default()
+        };
+        let allocation = allocate_intervals(&function, &intervals, &clobbers);
+        assert_eq!(allocation.regs[&Temp(count)], ALLOC_POOL[0]);
+        assert_eq!(allocation.regs[&Temp(count + 2)], ALLOC_POOL[0]);
+        assert_eq!(allocation.stack[&Temp(count - 1)], 0);
+        assert_eq!(allocation.stack[&Temp(count + 1)], 8);
     }
     #[test]
     fn reuses_spill_slots_for_non_overlapping_pressure_phases() {
