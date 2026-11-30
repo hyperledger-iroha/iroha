@@ -50,9 +50,9 @@ public struct KagemushaWalletSuffixUnloadRequestV1: Sendable {
         (1...4_096).contains(beneficiary.count) else { throw KagemushaWalletErrorV1.invalidInput }
     }
     self.requestID = Data(requestID); self.amount = amount
-    self.quote = quote
-    self.certificates = certificates
-    self.beneficiary = beneficiary
+    self.quote = quote.map { Data($0) }
+    self.certificates = certificates.map { Data($0) }
+    self.beneficiary = beneficiary.map { Data($0) }
   }
 }
 
