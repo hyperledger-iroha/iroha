@@ -19,7 +19,7 @@ def main():
     primes.require(manifest['schema'] == 'kagemusha.pasta.algebra-certificate-sources.v1', 'source manifest schema')
     expected_sources = {f'crates/iroha_pasta/src/{name}.rs' for name in
                         ('curve/hash_to_curve','curve/pallas','curve/vesta','field/fp','field/fq',
-                         'field/mod','field/cios')}
+                         'field/mod','field/cios','field/sqrt')}
     expected_files = {'check.py','primes.py','auxiliary.py','test_certificates.py',
                       'supplied_primes.json','README.md','cover.py','test_cover_hypotheses.py',
                       'REGULARITY.md'}

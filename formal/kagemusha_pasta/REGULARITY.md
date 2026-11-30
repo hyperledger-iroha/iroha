@@ -15,7 +15,7 @@ current fixed-setup indistinguishability, recursive privacy or C12 completion.
 ## Binding to the native construction
 
 `source_manifest.json` binds hash_to_curve.rs, both curve and field declarations,
-and field/mod.rs plus field/cios.rs. The latter define canonical parity and
+and the field, Montgomery and square-root implementations. The field sources define canonical parity and
 `from_raw` as conversion of ordinary little-endian limbs into Montgomery form.
 The checker reads canonical p, A, B=1265, Z=−13 and the thirteen isogeny
 coefficients from these source constants; it does not prove the complete Rust

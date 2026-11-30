@@ -239,6 +239,7 @@ class CommittedFold(unittest.TestCase):
             'crates/iroha_plonk_recursion/src/fold_tape.rs',
             'crates/iroha_plonk_recursion/src/purpose.rs',
             'crates/iroha_plonk_recursion/src/claim.rs',
+            'crates/iroha_plonk/src/contract.rs',
             'crates/iroha_plonk/src/transcript/mod.rs',
             'crates/iroha_plonk/src/transcript/pipa_r.rs',
             'crates/iroha_plonk/src/pcs/ipa/mod.rs',

@@ -171,6 +171,20 @@ fn main() {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // Resolve both paths: macOS may alias the temporary root through /var, and Windows
+        // canonicalization adds a verbatim path prefix. Only restore this fixture's own child.
+        let associated = matches!(
+            (fs::canonicalize(self.owner.path()), fs::canonicalize(self.root.path())),
+            (Ok(owner), Ok(root)) if owner == root.join("published")
+        );
+        if !associated {
+            // Never panic a second time during test failure unwinding.
+            assert!(
+                std::thread::panicking(),
+                "the owner directory left its temporary root"
+            );
+            return;
+        }
         // All release owners in these tests are dropped before their fixture. Restoring
         // access here only removes this test's disposable namespace; production never
         // repairs or deletes a partially sealed publication.
@@ -214,15 +228,6 @@ impl Drop for Fixture {
                         .output();
                 }
             }
-        }
-        // Keep the owner and temporary root used above visibly associated. The owner retains
-        // the resolved path (macOS reaches the temporary directory through
-        // `/var -> private/var`), so compare it with the resolved root. A drop that runs
-        // during a failing test's unwind must not panic again and abort the binary.
-        let associated = fs::canonicalize(self.root.path())
-            .is_ok_and(|root| self.owner.path().starts_with(root));
-        if !std::thread::panicking() {
-            assert!(associated, "the owner directory left its temporary root");
         }
     }
 }

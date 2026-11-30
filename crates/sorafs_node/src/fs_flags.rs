@@ -44,7 +44,7 @@ pub(crate) fn set_directory_no_follow_flags(options: &mut OpenOptions) {
 /// Target `O_NOFOLLOW` bit.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn platform_no_follow_flag() -> i32 {
-    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+    rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
 }
 /// Target `O_NOFOLLOW` bit.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -55,7 +55,7 @@ pub(crate) const fn platform_no_follow_flag() -> i32 {
 /// Target `O_DIRECTORY` bit.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn platform_directory_only_flag() -> i32 {
-    rustix::fs::OFlags::DIRECTORY.bits() as i32
+    rustix::fs::OFlags::DIRECTORY.bits().cast_signed()
 }
 /// Target `O_DIRECTORY` bit.
 #[cfg(any(target_os = "macos", target_os = "ios"))]

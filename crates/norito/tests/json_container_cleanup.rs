@@ -147,12 +147,12 @@ fn container_body_runs_only_after_the_opening_delimiter_and_preserves_its_error(
     let reject = |_: &mut dyn JsonWriteSink| panic!("body ran before its delimiter");
     sink.depth_limit = Some(INHERITED_DEPTH + 1);
     assert_eq!(
-        json::write_json_container(&mut sink, '[', ']', &reject),
+        json::write_json_container(&mut sink, '[', ']', reject),
         Err(BoundedJsonError::Unsupported)
     );
     sink.depth_limit = None;
     assert_eq!(
-        json::write_json_container(&mut sink, '[', ']', &reject),
+        json::write_json_container(&mut sink, '[', ']', reject),
         Err(BoundedJsonError::BodyTooLarge)
     );
     sink.limit = usize::MAX;

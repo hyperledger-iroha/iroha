@@ -63,7 +63,7 @@ and D before alpha, z and zeta, then each of the 16 L/R pairs before its actual
 round challenge. It takes 54 primitive calls across 19 squeezes on either
 curve. The separate Exact digest takes `36+floor(35m/2)` calls for Pallas and
 `20+floor(19m/2)` for Vesta, where m is the input count. These controls cover Exact binding only.
-The Exact API refuses `WrapperVesta`. The separate bounded Terminal controls
+The Exact controls include the Pallas and Vesta fold-wrap purposes. Each uses its own eight-byte tag and permits a nonempty list on its assigned curve. The Exact API refuses `WrapperVesta`. The separate bounded Terminal controls
 below derive their projection from genuinely verified reference-proof originals;
 they do not grant native TerminalFrame admission.
 
