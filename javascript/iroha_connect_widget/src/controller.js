@@ -432,7 +432,7 @@ export class IrohaConnectController extends EventTarget {
     active.closed = true;
     active.detach?.();
     try {
-      active.appSession?.close(reason);
+      await active.appSession?.close(reason);
     } catch {
       // Closing is best-effort; the relay also expires abandoned sessions.
     }
