@@ -268,18 +268,64 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
                     && (at + 1).checked_add_signed(Isa::C10.jal_offset(pair[1]) as isize)
                         == Some(restore_start)
             })
-            .count();
+            .map(|(at, _)| at + 1)
+            .collect::<Vec<_>>();
+        if name == "min_quantity" {
+            let pc = |word: usize| budget.pc_start + 4 * word as u64;
+            let restore_pc = pc(restore_start);
+            assert_eq!(return_jumps.len(), 1);
+            for (word, expected) in [
+                (return_jumps[0], "return left;"),
+                (restore_start - 1, "return right;"),
+            ] {
+                let statement = after
+                    .report
+                    .statement_map
+                    .iter()
+                    .find(|entry| entry.pc_start <= pc(word) && pc(word) < entry.pc_end)
+                    .expect("each source return owns its final emitted word");
+                assert_eq!(statement.function_name, name);
+                let span = &statement.source;
+                assert_eq!(
+                    &source[span.byte_start as usize..span.byte_end as usize],
+                    expected
+                );
+            }
+            // Multiple returns share the restores. Their instructions have function provenance.
+            assert!(after.report.statement_map.iter().all(|statement| {
+                statement.pc_end <= restore_pc || statement.pc_start >= budget.pc_end
+            }));
+            let symbolized = after.report.symbolized_source_map();
+            let restore = symbolized
+                .iter()
+                .find(|entry| entry.pc_start == restore_pc && entry.pc_end == budget.pc_end)
+                .expect("generated restore through JALR has one function source range");
+            assert_eq!(restore.function_name, name);
+            assert_eq!(Some(&restore.source), budget.source.as_ref());
+            let next_callable = after
+                .contract_interface
+                .callables
+                .iter()
+                .map(|callable| callable.entry_pc)
+                .filter(|&start| start > budget.pc_start)
+                .min();
+            assert_eq!(next_callable, Some(budget.pc_end));
+        }
         if name == "native_range_governor_tick" {
             // The final block jumps back into the loop. No return can fall through it.
             assert!(is_jump(last) && Isa::C10.jal_offset(last) < 0);
-            assert_eq!(return_jumps, 3, "{name} must keep all three return jumps");
+            assert_eq!(
+                return_jumps.len(),
+                3,
+                "{name} must keep all three return jumps"
+            );
         } else {
             assert!(
                 publishes_result_count(last),
                 "{name} final return falls through"
             );
             assert!(
-                return_jumps >= 1,
+                !return_jumps.is_empty(),
                 "{name} earlier return must jump to the restore"
             );
         }
