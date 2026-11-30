@@ -462,6 +462,7 @@ impl PreparedArchive {
             tag: Fp::from(TAG),
             credit: self.descriptor[0],
             descriptor: self.descriptor,
+            #[cfg(test)]
             results: [Fp::ONE; 4],
             core_path,
             adjusted_path,

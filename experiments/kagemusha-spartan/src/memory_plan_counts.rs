@@ -4,11 +4,10 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-enum Source<'a> {
+enum Source {
     One,
     Own(usize),
-    Link(usize, usize, &'a [Option<usize>]),
-    Identity(usize, usize, usize),
+    Cell(usize, usize),
     All(usize, usize),
 }
 #[derive(Clone, Copy)]
@@ -18,7 +17,9 @@ enum Coefficients<'a, F> {
 }
 #[derive(Clone, Copy)]
 struct TermRef<'a, F> {
-    source: Source<'a>,
+    source: Source,
+    #[cfg(test)]
+    link_map: Option<&'a [Option<usize>]>,
     coefficients: Coefficients<'a, F>,
 }
 impl<'a, F: Scalar> TermRef<'a, F> {
@@ -26,17 +27,24 @@ impl<'a, F: Scalar> TermRef<'a, F> {
         let source = match &term.src {
             Src::One => Source::One,
             Src::Own(k) => Source::Own(*k),
-            Src::Link { array, cell, map } => Source::Link(*array, *cell, map),
+            Src::Link { array, cell, .. } => Source::Cell(*array, *cell),
             Src::All { array, cell } => Source::All(*array, *cell),
         };
         Self {
             source,
+            #[cfg(test)]
+            link_map: match &term.src {
+                Src::Link { map, .. } => Some(map),
+                _ => None,
+            },
             coefficients: Coefficients::Slice(&term.coef),
         }
     }
-    fn ones(source: Source<'a>, n: usize) -> Self {
+    fn ones(source: Source, n: usize) -> Self {
         Self {
             source,
+            #[cfg(test)]
+            link_map: None,
             coefficients: Coefficients::Ones(n),
         }
     }
@@ -46,6 +54,7 @@ impl<'a, F: Scalar> TermRef<'a, F> {
             Coefficients::Ones(n) => n,
         }
     }
+    #[cfg(test)]
     fn at(self, r: usize) -> F {
         match self.coefficients {
             Coefficients::Slice(v) => v[r],
@@ -178,10 +187,12 @@ impl<F: Scalar> UniformCircuit<F> {
                             b.extend(tuple.iter().flatten().map(TermRef::borrowed));
                             let rhs = if let Some(&(x, k)) = self.lookup_mask_col.get(&(a, *index))
                             {
-                                TermRef::ones(Source::Identity(x, k, n), n)
+                                TermRef::ones(Source::Cell(x, k), n)
                             } else if let Some(on) = self.lookup_mask.get(&(a, *index)) {
                                 TermRef {
                                     source: Source::One,
+                                    #[cfg(test)]
+                                    link_map: None,
                                     coefficients: Coefficients::Slice(on),
                                 }
                             } else {
@@ -197,7 +208,7 @@ impl<F: Scalar> UniformCircuit<F> {
                             let mut b = vec![TermRef::ones(Source::One, n)];
                             b.extend(
                                 (0..self.arrays[*va].cells())
-                                    .map(|k| TermRef::ones(Source::Identity(*va, k, n), n)),
+                                    .map(|k| TermRef::ones(Source::Cell(*va, k), n)),
                             );
                             [
                                 vec![TermRef::ones(Source::Own(1), n)],
@@ -253,7 +264,7 @@ impl<F: Scalar> UniformCircuit<F> {
                                 None
                             }
                             Source::Own(k) => Some((a, k)),
-                            Source::Link(a2, k2, _) | Source::Identity(a2, k2, _) => Some((a2, k2)),
+                            Source::Cell(a2, k2) => Some((a2, k2)),
                         };
                         if let Some((a2, k2)) = target {
                             let block = &mut blocks[a2][k2];
@@ -262,8 +273,7 @@ impl<F: Scalar> UniformCircuit<F> {
                             #[cfg(test)]
                             if matches!(scope, PlanScope::CountMatrixEntries) {
                                 for r in 0..term.len() {
-                                    if matches!(term.source, Source::Link(_, _, map) if map[r].is_none())
-                                    {
+                                    if term.link_map.is_some_and(|map| map[r].is_none()) {
                                         continue;
                                     }
                                     if !self.r_present(a, r) {

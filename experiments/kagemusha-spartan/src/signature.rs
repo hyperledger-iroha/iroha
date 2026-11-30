@@ -652,9 +652,8 @@ mod tests {
         monetary_state,
         operation_auth::{
             self,
-            tests::{Built, expose, finish, holds, predecessor, proof},
+            tests::{Built, expose, finish, holds, predecessor},
         },
-        r1cs::Circuit,
         receipt,
         statement::{self, Kind},
     };

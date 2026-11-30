@@ -18,12 +18,17 @@ use crate::{
     fs::SpikeRng,
     full::{VerifiedPredecessor, Wiring},
     indexed_map::{self, InsertWitness},
-    monetary_state::{self, StateCells},
+    monetary_state::StateCells,
+    send_arithmetic::Source,
+    statement::StatementCells,
+    uniform::{Lin, constant, own, plus, scaled},
+};
+#[cfg(test)]
+use crate::{
+    monetary_state,
     operation_auth::{self, CurrentCredential},
     receipt::{self, AuthenticatedReceipt, PaymentDigest},
-    send_arithmetic::Source,
-    statement::{self, Kind, StatementCells},
-    uniform::{Lin, constant, own, plus, scaled},
+    statement::{self, Kind},
 };
 
 pub const ORDINARY_BYTES: usize = 282;
@@ -43,30 +48,23 @@ pub struct Witness {
     pub recovery: InsertWitness<32>,
 }
 
+#[cfg(test)]
 pub struct LoadOperation<R> {
-    before: StateCells,
     after: StateCells,
-    statement: StatementCells,
     credential: CurrentCredential,
+    statement: StatementCells,
     receipt: R,
     lineage: [Source; context::LINEAGE_FIELDS],
     context: [Source; context::FIELDS],
-    table: [Source; 4],
 }
+#[cfg(test)]
 pub type CompleteLoad = LoadOperation<AuthenticatedReceipt>;
+#[cfg(test)]
 pub type PreparedLoad = LoadOperation<receipt::PreparedBody>;
+#[cfg(test)]
 impl<R> LoadOperation<R> {
-    pub fn before(&self) -> &StateCells {
-        &self.before
-    }
-    pub fn after(&self) -> &StateCells {
-        &self.after
-    }
     pub fn statement(&self) -> &StatementCells {
         &self.statement
-    }
-    pub fn credential(&self) -> &CurrentCredential {
-        &self.credential
     }
     pub fn receipt(&self) -> &R {
         &self.receipt
@@ -80,22 +78,18 @@ impl<R> LoadOperation<R> {
     pub fn context(&self) -> [Source; context::FIELDS] {
         self.context
     }
-    pub fn table(&self) -> [Source; 4] {
-        self.table
-    }
     fn with_receipt<T>(self, receipt: T) -> LoadOperation<T> {
         LoadOperation {
-            before: self.before,
             after: self.after,
-            statement: self.statement,
             credential: self.credential,
+            statement: self.statement,
             receipt,
             lineage: self.lineage,
             context: self.context,
-            table: self.table,
         }
     }
 }
+#[cfg(test)]
 impl PreparedLoad {
     pub fn body(&self) -> &receipt::PreparedBody {
         &self.receipt
@@ -256,6 +250,7 @@ fn append_ordinary(w: &mut Wiring<Fp>, family: usize, bytes: &[u8; ORDINARY_BYTE
     }
 }
 
+#[cfg(test)]
 pub fn append(
     w: &mut Wiring<Fp>,
     family: usize,
@@ -277,6 +272,7 @@ pub fn append(
 
 /// Exact same monetary/map/authentication relation before hardware Advance.
 /// Native must also perform the required genesis-rooted finality verification.
+#[cfg(test)]
 pub fn append_preparation(
     w: &mut Wiring<Fp>,
     family: usize,
@@ -296,6 +292,7 @@ pub fn append_preparation(
     Ok(operation.with_receipt(receipt))
 }
 
+#[cfg(test)]
 fn append_relation(
     w: &mut Wiring<Fp>,
     family: usize,
@@ -320,14 +317,12 @@ fn append_relation(
     join_recovery(w, family, &insertion, entry, None);
     let lineage = lineage(&after, predecessor);
     Ok(LoadOperation {
-        before,
         after,
-        statement,
         credential,
+        statement,
         receipt: (),
         lineage,
         context: predecessor.context(),
-        table: predecessor.table(),
     })
 }
 
@@ -362,6 +357,7 @@ pub(crate) fn lineage(
 /// placements: the inactive branch proves `dummy_ordinary` and
 /// `dummy_recovery`, joined to nothing.
 pub(crate) enum Placement {
+    #[cfg(test)]
     Alone,
     Branch {
         enable: Lin<Fp>,
@@ -417,6 +413,7 @@ pub(crate) fn append_branch(
         _ => c.eq(a, b),
     };
     let (contested_core, contested_rest): (&[usize], &[usize]) = match placement {
+        #[cfg(test)]
         Placement::Alone => (&[], &[]),
         Placement::Branch { core, rest, .. } => (core, rest),
     };

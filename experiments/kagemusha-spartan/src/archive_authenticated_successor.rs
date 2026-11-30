@@ -185,6 +185,7 @@ impl Inputs<'_> {
             tag: Fp::from(u64::from(KagemushaWalletOperationKindV1::ArchiveSent.tag())),
             credit: descriptor[0],
             descriptor,
+            #[cfg(test)]
             results: [Fp::ONE; 4],
             core_path,
             adjusted_path,

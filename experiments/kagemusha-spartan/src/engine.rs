@@ -1807,6 +1807,7 @@ fn share_wiring_coefficients<S: Scalar + std::hash::Hash>(
     }
 }
 
+#[cfg(test)]
 fn build<S: Scalar + zeroize::Zeroize>(
     w: full::Wiring<S>,
     target: &UniformCircuit<S>,
@@ -2345,6 +2346,7 @@ impl NativeEngine {
             kind: full::SEND,
         };
         Ok(IncomingCandidate {
+            #[cfg(test)]
             payment_digest: d.digests.payment,
             profile,
             proof_digest: d.digests.proof,

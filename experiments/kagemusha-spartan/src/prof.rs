@@ -83,6 +83,7 @@ pub fn resident_and_footprint() -> (u64, u64) {
 /// CPU seconds of this process so far (user and system, every thread). Under a
 /// loaded host a kernel's CPU time moves far less than its wall time.
 #[cfg(unix)]
+#[cfg(test)]
 pub fn process_cpu_seconds() -> f64 {
     #[cfg(target_vendor = "apple")]
     type Usec = i32;
@@ -114,7 +115,7 @@ pub fn process_cpu_seconds() -> f64 {
 }
 
 /// CPU seconds of this process: unavailable here, 0.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 pub fn process_cpu_seconds() -> f64 {
     0.0
 }

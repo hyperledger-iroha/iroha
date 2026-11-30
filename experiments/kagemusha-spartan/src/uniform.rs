@@ -391,7 +391,6 @@ struct Block {
     base: usize,
     lo: usize,
     hi: usize,
-    m: usize,
 }
 
 impl Block {
@@ -566,7 +565,7 @@ use fixed_values::FixedValues;
 mod proving_memory;
 #[path = "public_retention.rs"]
 mod public_retention;
-pub use proving_memory::{PREPARATION_CHECK_ROWS, PhaseMemoryAccounting, ProvingMemoryAccounting};
+pub use proving_memory::PREPARATION_CHECK_ROWS;
 
 /// A linear combination's value at slot `i` of array `a`, from the arrays'
 /// values (multiplicities are counted before the layout exists).
@@ -1442,7 +1441,6 @@ fn place(
                 base: start * cols + (s0 << c),
                 lo: c + g,
                 hi: cols_bits,
-                m,
             }
         } else {
             let size = 1usize << m;
@@ -1470,7 +1468,6 @@ fn place(
                 base: row * cols + (s << c) + offset,
                 lo: m,
                 hi: cols_bits,
-                m,
             }
         };
         blocks_out[a][k] = block;
@@ -1580,6 +1577,7 @@ impl<F: Scalar> UniformCircuit<F> {
     }
 
     /// The constraint row of template row `j` of instance `i` of array `a`.
+    #[cfg(test)]
     pub fn row_index(&self, a: usize, j: usize, i: usize) -> usize {
         self.row_base[a][j] + i
     }
@@ -2386,8 +2384,7 @@ impl<F: Scalar> UniformCircuit<F> {
                     Block {
                         base: 0,
                         lo: 0,
-                        hi: 0,
-                        m: 0
+                        hi: 0
                     };
                     arr.cells()
                 ]
@@ -2406,12 +2403,12 @@ impl<F: Scalar> UniformCircuit<F> {
         let pl_min = target.map_or(0, |t| t.pl);
         // The fixed rows the constants need (a target may ask for more).
         let mut natural_fixed;
-        let mut fixed_rows = 0;
-        let mut p1_rows = 0;
+        let mut fixed_rows;
+        let mut p1_rows;
         let pl_rows;
-        let mut p2_rows = 0;
+        let p2_rows;
         let mut row_bits = target.map_or(2, |t| t.row_bits);
-        let mut stripe_c = 0;
+        let stripe_c;
         let (shape, bounds) = 'shape: loop {
             let s = Shape {
                 label,
@@ -2598,7 +2595,6 @@ impl<F: Scalar> UniformCircuit<F> {
                 base: (1usize << shape.sw()) + off,
                 lo: m,
                 hi: shape.col_bits,
-                m,
             };
         }
         if let Some((wa, _)) = wallet {
@@ -2613,7 +2609,6 @@ impl<F: Scalar> UniformCircuit<F> {
                     base: base + (k << m),
                     lo: m,
                     hi: shape.col_bits,
-                    m,
                 };
             }
         }
@@ -2974,6 +2969,7 @@ impl<F: Scalar> UniformCircuit<F> {
     }
 
     /// The (array, template row, instance) owning constraint row `x`.
+    #[cfg(test)]
     pub fn row_owner(&self, x: usize) -> Option<(usize, usize, usize)> {
         for (a, bases) in self.row_base.iter().enumerate() {
             for (j, b) in bases.iter().enumerate() {
@@ -2994,12 +2990,14 @@ impl<F: Scalar> UniformCircuit<F> {
     }
 
     /// The entry array of export site `e` (cells: multiplicity, helper).
+    #[cfg(test)]
     pub fn export_array(&self, e: usize) -> usize {
         self.exports[e].1
     }
 
     /// The index column array of site array `a` (one cell per site: its
     /// exports, then its imports, in declaration order).
+    #[cfg(test)]
     pub fn index_array(&self, a: usize) -> Option<usize> {
         self.index_arrays
             .iter()
@@ -3099,6 +3097,7 @@ impl<F: Scalar> UniformCircuit<F> {
     }
 
     /// [`Self::ypos`] for a term as the prover reads it.
+    #[cfg(test)]
     fn ypos_view(&self, a: usize, src: SrcView<'_>, i: usize) -> Option<usize> {
         match src {
             SrcView::One => Some(1 << self.shape.sw()),
@@ -4239,6 +4238,7 @@ impl<F: Scalar> UniformCircuit<F> {
     }
 
     /// One array's part of `A~, B~, C~` (its own compiled program).
+    #[cfg(test)]
     pub fn evals_of(&self, a: usize, rx: &[F], ry: &[F], ch: &[F]) -> (F, F, F) {
         let k = if self.logup() { 2 } else { 0 };
         let inputs: Vec<F> = rx.iter().chain(ry).chain(&ch[..k]).copied().collect();
@@ -4898,11 +4898,13 @@ impl<F: Scalar> UniformCircuit<F> {
 
     /// Every matrix entry `(matrix, x, y, value)` (tests and the sparse
     /// comparison).
+    #[cfg(test)]
     pub fn entries(&self, ch: &[F]) -> Vec<(usize, usize, usize, F)> {
         self.entries_of(ch, None)
     }
 
     /// The entries of every array, or of one.
+    #[cfg(test)]
     pub fn entries_of(&self, ch: &[F], only: Option<usize>) -> Vec<(usize, usize, usize, F)> {
         // Selecting one array must not clone and instantiate every other
         // array. Streaming matrix audits call this once per array; the old
@@ -7943,7 +7945,7 @@ pub(crate) mod tests {
         assert_eq!(low_bits(width), usize::MAX);
         assert_eq!(low_bits(0), 0);
         for (lo, hi, m) in [(0, width - 1, 1), (3, 3, 6), (2, 8, 7), (7, 0, 7)] {
-            let block = Block { base: 0, lo, hi, m };
+            let block = Block { base: 0, lo, hi };
             for target in 0..(1 << m) {
                 for first in 0..=m {
                     let positions: Vec<_> = (first..m).map(|t| block.wbit(t)).collect();

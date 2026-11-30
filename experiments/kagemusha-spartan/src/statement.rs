@@ -21,8 +21,29 @@ pub enum Kind {
     Archive,
     Unload,
     RefreshCredential,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the fixed statement schema includes this refresh subtype"
+        )
+    )]
     RefreshSchemePolicy,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the fixed statement schema includes this refresh subtype"
+        )
+    )]
     RefreshQuotaShare,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the fixed statement schema includes this refresh subtype"
+        )
+    )]
     RefreshTimeAnchor,
     Retiring,
 }
@@ -578,6 +599,16 @@ mod tests {
         assert!(holds(&build(Kind::RefreshCredential, &v)));
         v[18] += Fp::ONE;
         assert!(!holds(&build(Kind::RefreshCredential, &v)));
+        for (kind, tag) in [
+            (Kind::RefreshSchemePolicy, 2),
+            (Kind::RefreshQuotaShare, 3),
+            (Kind::RefreshTimeAnchor, 4),
+        ] {
+            v[17] = Fp::from(tag);
+            assert!(holds(&build(kind, &v)));
+            v[17] = Fp::ONE;
+            assert!(!holds(&build(kind, &v)));
+        }
         v = fixture("send");
         v[16] = Fp::from(8);
         v[8] = Fp::from(2);

@@ -10,7 +10,8 @@
 //! verifier gadgets' rows, unchanged.
 
 use ff::{Field, PrimeField};
-use group::{Curve, Group};
+#[cfg(test)]
+use group::Group;
 use iroha_pasta::{PastaAffine, PastaCurve};
 
 use crate::uniform::{Array, Lin, constant, link, own, plus, scaled};
@@ -175,7 +176,6 @@ fn bits_for(len: usize) -> usize {
 pub struct Ladder<F> {
     pub arrays: Vec<Array<F>>,
     pub results: Vec<(F, F)>,
-    pub scalars: Vec<F>,
 }
 
 fn grid<F: PrimeField>(cells: usize, slots: usize) -> Vec<Vec<F>> {
@@ -207,7 +207,7 @@ pub fn endoscale<C: PastaCurve>(
     let mut base = grid(2, 1 << pi);
     let mut init = grid(7, 1 << pi);
     let mut step = grid(10, 1 << (pi + rho));
-    let (mut results, mut scalars) = (Vec::new(), Vec::new());
+    let mut results = Vec::new();
     for (p, (point, bits)) in inputs.iter().enumerate() {
         assert_eq!(bits.len(), 2 * steps, "one bit count per array");
         let (x, y) = coords(point);
@@ -253,7 +253,6 @@ pub fn endoscale<C: PastaCurve>(
                         "endoscale steps reproduce the group arithmetic"
                     );
                     results.push(acc);
-                    scalars.push(t);
                 }
             }
         }
@@ -358,11 +357,7 @@ pub fn endoscale<C: PastaCurve>(
             values: step,
         },
     ];
-    Ladder {
-        arrays,
-        results,
-        scalars,
-    }
+    Ladder { arrays, results }
 }
 
 /// `[2c + 2^m + 1] P` from `c`'s `m` bits (verifier `var_mul`): `acc = 2P`, then
@@ -392,7 +387,7 @@ pub fn var_mul<C: PastaCurve>(
     let mut init = grid(4, 1 << pi);
     let mut step = grid(8, 1 << (pi + rho));
     let mut tail = grid(12, 1 << (pi + 2));
-    let (mut results, mut scalars) = (Vec::new(), Vec::new());
+    let mut results = Vec::new();
     for (p, (point, bits)) in inputs.iter().enumerate() {
         assert_eq!(bits.len(), m, "one bit count per array");
         let (x, y) = coords(point);
@@ -464,7 +459,6 @@ pub fn var_mul<C: PastaCurve>(
             }
         }
         results.push(acc);
-        scalars.push(t);
     }
     let base_pt = |nn: usize| Pt {
         x: link(base_a, 0, vec![Some(0); nn], one),
@@ -602,11 +596,7 @@ pub fn var_mul<C: PastaCurve>(
             values: tail,
         },
     ];
-    Ladder {
-        arrays,
-        results,
-        scalars,
-    }
+    Ladder { arrays, results }
 }
 
 /// Variable- and fixed-base multiplications in one family, sharing
@@ -844,7 +834,7 @@ pub fn fixed_mul<C: PastaCurve>(
     base_point: &C,
     bits: &[Vec<bool>],
 ) -> Ladder<C::Base> {
-    let (first_a, step_a, tail_a, end_a) = (first, first + 1, first + 2, first + 3);
+    let (first_a, step_a, tail_a) = (first, first + 1, first + 2);
     let nbits = bits[0].len();
     let windows = nbits.div_ceil(2);
     let steps = windows - 3;
@@ -873,7 +863,7 @@ pub fn fixed_mul<C: PastaCurve>(
     let mut step = grid(9, 1 << (pi + rho));
     let mut tail = grid(9, 1 << (pi + 1));
     let mut end = grid(5, 1 << pi);
-    let (mut results, mut scalars) = (Vec::new(), Vec::new());
+    let mut results = Vec::new();
     let pick =
         |t: &[(C::Base, C::Base); 4], b0: bool, b1: bool| t[usize::from(b0) + 2 * usize::from(b1)];
     for (p, kb) in bits.iter().enumerate() {
@@ -953,7 +943,6 @@ pub fn fixed_mul<C: PastaCurve>(
             "fixed_mul windows reproduce the group arithmetic"
         );
         results.push((x3, y3));
-        scalars.push(t);
     }
     // The selected point of window j from (b0, b1, both), as per-r constants.
     let select = |b0: Lin<C::Base>,
@@ -1149,11 +1138,7 @@ pub fn fixed_mul<C: PastaCurve>(
             values: end,
         },
     ];
-    Ladder {
-        arrays,
-        results,
-        scalars,
-    }
+    Ladder { arrays, results }
 }
 
 #[cfg(test)]

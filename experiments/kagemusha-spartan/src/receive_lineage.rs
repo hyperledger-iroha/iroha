@@ -161,6 +161,7 @@ pub struct ReceiveMapWitness<const D: usize = 32> {
 
 pub struct ReceiveEffects {
     pub valid: Source,
+    #[cfg(test)]
     pub nonmembership: Source,
     pub burned_total: Source,
     pub pending_root: Source,
@@ -259,6 +260,7 @@ pub fn append_effects<const D: usize>(
     w.push(joins.a);
     ReceiveEffects {
         valid: port(local, valid),
+        #[cfg(test)]
         nonmembership: port(local, absent),
         burned_total: port(local, burn),
         pending_root: previous.pending_root,

@@ -35,9 +35,13 @@ pub struct SignedFeeSchedule {
 /// These ports add fee/epoch checks only; the operation still owes every other
 /// state, map, control, receipt and predecessor constraint.
 pub struct FeeCells {
+    #[cfg(test)]
     pub local: usize,
+    #[cfg(test)]
     pub has_schedule: usize,
+    #[cfg(test)]
     pub held_digest: usize,
+    #[cfg(test)]
     pub fee: usize,
 }
 
@@ -552,9 +556,13 @@ pub fn append_held(
         &mut rng,
     );
     FeeCells {
+        #[cfg(test)]
         local,
+        #[cfg(test)]
         has_schedule: present,
+        #[cfg(test)]
         held_digest: held,
+        #[cfg(test)]
         fee: requested_fee.cell,
     }
 }
