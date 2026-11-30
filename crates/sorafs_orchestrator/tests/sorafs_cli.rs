@@ -1509,9 +1509,11 @@ fn storage_prepare_composes_large_directory_and_rejects_late_asset_substitution(
         .arg(format!("--summary-out={}", rejected_summary.display()))
         .assert()
         .failure();
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr);
     assert!(
-        String::from_utf8_lossy(&refused.get_output().stderr)
-            .contains("payload chunk-plan commitment does not match the canonical manifest")
+        stderr.contains("payload does not match the canonical manifest")
+            && stderr.contains("chunk_digest_sha3_256"),
+        "expected the chunk-plan commitment refusal, got: {stderr}"
     );
     assert!(refused.get_output().stdout.is_empty());
     for path in [&rejected_payload, &rejected_files, &rejected_summary] {

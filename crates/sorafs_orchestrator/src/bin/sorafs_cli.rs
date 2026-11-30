@@ -12,6 +12,8 @@ mod fetch_spool;
 mod pdp;
 #[path = "sorafs_cli/recover_da.rs"]
 mod recover_da;
+#[path = "sorafs_cli/source_payload.rs"]
+mod source_payload;
 use base64::{
     Engine,
     engine::general_purpose::{
@@ -65,12 +67,13 @@ use reqwest::{
     redirect::Policy as RedirectPolicy,
 };
 use sha3::{Digest, Sha3_256};
+#[cfg(test)]
+use sorafs_car::compute_por_root;
 use sorafs_car::set_no_follow_flag;
 use sorafs_car::{
     CarBuildPlan, CarChunk, CarStreamingWriter, CarVerifier, CarWriteError, ChunkFetchSpec,
     FileEntry, FilePlan, StoredChunk,
     chunker_registry::{self, ChunkerProfileDescriptor},
-    compute_por_root,
     fetch_plan::{chunk_fetch_plan_from_json, chunk_fetch_plan_to_string},
     gateway::{GatewayFetchConfig, GatewayFetchContext, GatewayProviderInput},
     multi_fetch::{ProviderMetadata, RangeCapability, StreamBudget},
@@ -519,32 +522,14 @@ fn car_pack(raw_args: Vec<String>) -> Result<(), String> {
     let descriptor = chunker_registry::lookup_by_handle(handle).ok_or_else(|| {
         format!("unknown chunker profile handle `{handle}`; see `sorafs_manifest_builder --list-chunker-profiles` for options")
     })?;
-    let metadata =
-        fs::metadata(&input_path).map_err(|err| format!("failed to stat input: {err}"))?;
-    if metadata.is_dir() {
-        build_from_directory(
-            &input_path,
-            descriptor,
-            &car_path,
-            plan_out.as_ref(),
-            summary_out.as_ref(),
-            handle,
-        )
-    } else if metadata.is_file() {
-        build_from_file(
-            &input_path,
-            descriptor,
-            &car_path,
-            plan_out.as_ref(),
-            summary_out.as_ref(),
-            handle,
-        )
-    } else {
-        Err(format!(
-            "input `{}` is neither a regular file nor directory",
-            input_path.display()
-        ))
-    }
+    emit_car_and_artifacts(
+        &input_path,
+        descriptor,
+        handle,
+        &car_path,
+        plan_out.as_ref(),
+        summary_out.as_ref(),
+    )
 }
 struct DeployClientConfig {
     torii_url: Option<String>,
@@ -1082,67 +1067,21 @@ fn build_deploy_artifacts(
     let descriptor = chunker_registry::lookup_by_handle(handle).ok_or_else(|| {
         format!("unknown chunker profile handle `{handle}`; refresh the SoraFS chunker registry")
     })?;
-    let metadata = fs::metadata(payload_path)
-        .map_err(|err| format!("failed to stat payload `{}`: {err}", payload_path.display()))?;
-    let (input_summary, mut plan, payload_cursor): (InputSummary, CarBuildPlan, Cursor<Vec<u8>>) =
-        if metadata.is_dir() {
-            let (plan, payload) =
-                CarBuildPlan::from_directory_with_profile(payload_path, descriptor.profile)
-                    .map_err(|err| format!("failed to build directory payload plan: {err}"))?;
-            (
-                InputSummary::Directory {
-                    path: payload_path.to_path_buf(),
-                    file_count: plan.files.len() as u64,
-                },
-                plan,
-                Cursor::new(payload),
-            )
-        } else if metadata.is_file() {
-            let payload =
-                read_file_bounded(payload_path, PREPARED_STORAGE_MAX_PAYLOAD_BYTES, "payload")?;
-            let plan = CarBuildPlan::single_file_with_profile(&payload, descriptor.profile)
-                .map_err(|err| format!("failed to chunk payload: {err}"))?;
-            (
-                InputSummary::File {
-                    path: payload_path.to_path_buf(),
-                    bytes: payload.len() as u64,
-                },
-                plan,
-                Cursor::new(payload),
-            )
-        } else {
-            return Err(format!(
-                "payload `{}` is neither a regular file nor directory",
-                payload_path.display()
-            ));
-        };
-    if plan.content_length > PREPARED_STORAGE_MAX_PAYLOAD_BYTES {
-        return Err(format!(
-            "deployment payload exceeds the {PREPARED_STORAGE_MAX_PAYLOAD_BYTES}-byte preparation limit"
-        ));
-    }
-    let car_file = open_output_file(car_path)?;
-    let mut writer = BufWriter::new(car_file);
-    let mut payload_reader = payload_cursor;
-    let por_root = compute_por_root(payload_reader.get_ref(), &plan)
-        .map_err(|err| format!("failed to derive payload PoR root: {err}"))?;
-    let stats = CarStreamingWriter::new(&plan)
-        .write_from_reader(&mut payload_reader, &mut writer)
-        .map_err(format_car_error)?;
-    writer
-        .flush()
-        .map_err(|err| format!("failed to flush `{}`: {err}", car_path.display()))?;
-    let plan_specs = plan
+    let mut input = source_payload::open(payload_path, descriptor.profile)?;
+    let por_root = source_payload::por_root(&mut input)?;
+    let stats = source_payload::write_car(&mut input, car_path)?;
+    let plan_specs = input
+        .plan
         .try_chunk_fetch_specs()
         .map_err(|err| format!("failed to derive chunk fetch plan: {err}"))?;
-    let plan_json = chunk_fetch_plan_to_string(&plan)
+    let plan_json = chunk_fetch_plan_to_string(&input.plan)
         .map_err(|err| format!("failed to render chunk plan JSON: {err}"))?;
     write_text(plan_path, plan_json.as_bytes())?;
     let pack_summary = render_summary(
-        &input_summary,
+        &source_payload::summary(payload_path, &input),
         descriptor,
         handle,
-        &plan,
+        &input.plan,
         &stats,
         por_root,
         car_path,
@@ -1168,7 +1107,7 @@ fn build_deploy_artifacts(
         .chunking_profile(chunking_profile)
         .chunk_digest_sha3_256(chunk_digest_sha3)
         .por_root(por_root)
-        .content_length(plan.content_length)
+        .content_length(input.plan.content_length)
         .car_digest(car_digest)
         .car_size(stats.car_size)
         .pin_policy(match negotiated_policy {
@@ -1198,77 +1137,21 @@ fn build_deploy_artifacts(
     let manifest_digest = manifest
         .digest()
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
-    // Carry the exact bytes written to the CAR into publication and gateway verification.
-    let payload_bytes = payload_reader.into_inner();
-    validate_prepared_storage_payload(&manifest, &plan, &payload_bytes)?;
-    let (storage_files, payload_kind) = match input_summary {
-        InputSummary::Directory { .. } => (Some(storage_file_inventory(&plan)), "directory"),
-        InputSummary::File { .. } => (None, "file"),
-    };
-    let gateway_expectations =
-        build_gateway_expectations(storage_files.as_deref(), &payload_bytes)?;
-    let payload_digest_hex = hex_encode(blake3_hash(&payload_bytes).as_bytes());
-    let root_cid_hex = hex_encode(&root_cid);
-    let root_cid_base32 = encode_content_cid_base32(&root_cid);
-    plan.chunks.shrink_to_fit();
+    // Publication and gateway checks use this verified source; a later change refuses.
+    source_payload::verify(&manifest, &mut input)?;
+    let gateway_expectations = source_payload::gateway_expectations(&input);
+    let payload_kind = source_payload::kind(&input);
     Ok(DeployPackArtifacts {
-        plan,
-        payload: deploy_prepared::DeployPayload::Memory(Cursor::new(payload_bytes)),
+        payload_digest_hex: hex_encode(input.plan.payload_digest.as_bytes()),
+        plan: input.plan,
+        payload: deploy_prepared::DeployPayload::Source(Box::new(input.payload)),
         manifest,
         manifest_digest_hex: hex_encode(manifest_digest.as_bytes()),
-        root_cid_hex,
-        root_cid_base32,
+        root_cid_hex: hex_encode(&root_cid),
+        root_cid_base32: encode_content_cid_base32(&root_cid),
         gateway_expectations,
         payload_kind,
-        payload_digest_hex,
     })
-}
-fn build_gateway_expectations(
-    files: Option<&[StorageFileEntryOwned]>,
-    payload_bytes: &[u8],
-) -> Result<Vec<GatewayExpectation>, String> {
-    if let Some(entries) = files {
-        if entries.windows(2).any(|pair| pair[0].path >= pair[1].path) {
-            return Err("prepared file inventory is not in canonical path order".to_owned());
-        }
-        let mut expectations = Vec::new();
-        let mut offset = 0_usize;
-        for entry in entries {
-            let size = usize::try_from(entry.size)
-                .map_err(|_| "prepared file size exceeds host limits".to_owned())?;
-            let end = offset
-                .checked_add(size)
-                .ok_or_else(|| "prepared file offset overflow".to_owned())?;
-            let bytes = payload_bytes
-                .get(offset..end)
-                .ok_or_else(|| "prepared file inventory exceeds payload".to_owned())?;
-            let expected = GatewayExpectation {
-                path: Some(entry.path.clone()),
-                bytes: entry.size,
-                blake3_hex: hex_encode(blake3_hash(bytes).as_bytes()),
-            };
-            if entry.path.as_slice() == ["index.html"] {
-                expectations.insert(
-                    0,
-                    GatewayExpectation {
-                        path: None,
-                        ..expected.clone()
-                    },
-                );
-            }
-            expectations.push(expected);
-            offset = end;
-        }
-        if offset != payload_bytes.len() {
-            return Err("prepared file inventory does not cover the payload".to_owned());
-        }
-        return Ok(expectations);
-    }
-    Ok(vec![GatewayExpectation {
-        path: None,
-        bytes: payload_bytes.len() as u64,
-        blake3_hex: hex_encode(blake3_hash(payload_bytes).as_bytes()),
-    }])
 }
 /// Print the `iroha tx prepare` stdin JSON that retires one registered manifest digest.
 ///
@@ -2811,94 +2694,40 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
     }
     Ok(())
 }
-fn build_from_file(
-    input: &Path,
-    descriptor: &ChunkerProfileDescriptor,
-    car_out: &Path,
-    plan_out: Option<&PathBuf>,
-    summary_out: Option<&PathBuf>,
-    handle: &str,
-) -> Result<(), String> {
-    let payload = fs::read(input)
-        .map_err(|err| format!("failed to read payload `{}`: {err}", input.display()))?;
-    let plan = CarBuildPlan::single_file_with_profile(&payload, descriptor.profile)
-        .map_err(|err| format!("failed to chunk payload: {err}"))?;
-    emit_car_and_artifacts(
-        InputSummary::File {
-            path: input.to_path_buf(),
-            bytes: payload.len() as u64,
-        },
-        descriptor,
-        handle,
-        plan,
-        Cursor::new(payload),
-        car_out,
-        plan_out,
-        summary_out,
-    )
-}
-fn build_from_directory(
-    input: &Path,
-    descriptor: &ChunkerProfileDescriptor,
-    car_out: &Path,
-    plan_out: Option<&PathBuf>,
-    summary_out: Option<&PathBuf>,
-    handle: &str,
-) -> Result<(), String> {
-    let (plan, payload) = CarBuildPlan::from_directory_with_profile(input, descriptor.profile)
-        .map_err(|err| format!("failed to build directory plan: {err}"))?;
-    emit_car_and_artifacts(
-        InputSummary::Directory {
-            path: input.to_path_buf(),
-            file_count: plan.files.len() as u64,
-        },
-        descriptor,
-        handle,
-        plan,
-        Cursor::new(payload),
-        car_out,
-        plan_out,
-        summary_out,
-    )
-}
-#[allow(clippy::too_many_arguments)]
 fn emit_car_and_artifacts(
-    input: InputSummary,
+    path: &Path,
     descriptor: &ChunkerProfileDescriptor,
     handle: &str,
-    mut plan: CarBuildPlan,
-    mut payload: Cursor<Vec<u8>>,
     car_out: &Path,
     plan_out: Option<&PathBuf>,
     summary_out: Option<&PathBuf>,
 ) -> Result<(), String> {
-    let por_root = compute_por_root(payload.get_ref(), &plan)
-        .map_err(|err| format!("failed to derive payload PoR root: {err}"))?;
-    let car_file = open_output_file(car_out)?;
-    let mut writer = BufWriter::new(car_file);
-    let stats = CarStreamingWriter::new(&plan)
-        .write_from_reader(&mut payload, &mut writer)
-        .map_err(format_car_error)?;
-    writer
-        .flush()
-        .map_err(|err| format!("failed to flush `{}`: {err}", car_out.display()))?;
+    let mut input = source_payload::open(path, descriptor.profile)?;
+    let por_root = source_payload::por_root(&mut input)?;
+    let stats = source_payload::write_car(&mut input, car_out)?;
     if stats.chunk_profile != descriptor.profile {
         return Err("emitted CAR used unexpected chunk profile".to_string());
     }
     if let Some(plan_path) = plan_out {
-        let spec_json = chunk_fetch_plan_to_string(&plan)
+        let spec_json = chunk_fetch_plan_to_string(&input.plan)
             .map_err(|err| format!("failed to render chunk plan: {err}"))?;
         write_text(plan_path, spec_json.as_bytes())?;
     }
-    let summary = render_summary(&input, descriptor, handle, &plan, &stats, por_root, car_out)?;
+    let summary = render_summary(
+        &source_payload::summary(path, &input),
+        descriptor,
+        handle,
+        &input.plan,
+        &stats,
+        por_root,
+        car_out,
+    )?;
     let rendered =
         to_string_pretty(&summary).map_err(|err| format!("failed to render summary: {err}"))?;
     println!("{rendered}");
     if let Some(summary_path) = summary_out {
         write_text(summary_path, rendered.as_bytes())?;
     }
-    // Drop payload bytes held in the plan to free memory before returning.
-    plan.chunks.shrink_to_fit();
     Ok(())
 }
 fn render_summary(
@@ -14502,9 +14331,6 @@ struct StorageFileEntryOwned {
     path: Vec<String>,
     size: u64,
 }
-type PreparedStoragePayload = (Vec<u8>, Option<Vec<StorageFileEntryOwned>>, &'static str);
-const PREPARED_STORAGE_MAX_PAYLOAD_BYTES: u64 =
-    sorafs_car::DEFAULT_CHUNK_STORE_MAX_ESTIMATED_HEAP_BYTES as u64;
 fn manifest_root_cid_hex(manifest: &ManifestV1) -> Result<String, String> {
     let root_cid = ManifestRootCid::try_from_slice(&manifest.root_cid)
         .map_err(|err| format!("manifest root_cid is not canonical: {err}"))?;
@@ -14610,14 +14436,13 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
     let manifest_digest_hex = hex_encode(manifest_digest.as_bytes());
     let manifest_id_hex = manifest_root_cid_hex(&manifest)?;
-    let (payload_bytes, files, payload_kind) =
-        load_prepared_storage_payload(&payload_path, &manifest)?;
-    let payload_bytes_len = u64::try_from(payload_bytes.len())
-        .map_err(|_| "payload exceeds host limits".to_string())?;
+    let mut input = source_payload::open_for_manifest(&payload_path, &manifest)?;
+    let files = source_payload::storage_files(&input);
+    let payload_kind = source_payload::kind(&input);
     let payload_file_count = files.as_ref().map_or(0_u64, |entries| {
         u64::try_from(entries.len()).unwrap_or(u64::MAX)
     });
-    write_bytes(&payload_out, &payload_bytes)?;
+    source_payload::write_payload(&mut input, &payload_out)?;
     let files_value = storage_files_to_json_value(files.as_deref());
     let files_rendered = to_string_pretty(&files_value)
         .map_err(|err| format!("failed to render storage files JSON: {err}"))?;
@@ -14628,7 +14453,7 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
     insert_value!(summary["payload_out"] = payload_out.display().to_string());
     insert_value!(summary["files_out"] = files_out.display().to_string());
     insert_value!(summary["payload_kind"] = payload_kind);
-    insert_value!(summary["payload_bytes"] = payload_bytes_len);
+    insert_value!(summary["payload_bytes"] = input.plan.content_length);
     insert_value!(summary["payload_file_count"] = payload_file_count);
     insert_value!(summary["manifest_digest_hex"] = manifest_digest_hex);
     insert_value!(summary["manifest_id_hex"] = manifest_id_hex);
@@ -14643,91 +14468,6 @@ fn storage_prepare(raw_args: Vec<String>) -> Result<(), String> {
     println!("{rendered}");
     if let Some(path) = summary_out {
         write_text(&path, rendered.as_bytes())?;
-    }
-    Ok(())
-}
-fn load_prepared_storage_payload(
-    input: &Path,
-    manifest: &ManifestV1,
-) -> Result<PreparedStoragePayload, String> {
-    let (plan, payload, kind) = load_prepared_storage_plan(input, manifest)?;
-    let files = (kind == "directory").then(|| storage_file_inventory(&plan));
-    Ok((payload, files, kind))
-}
-
-fn storage_file_inventory(plan: &CarBuildPlan) -> Vec<StorageFileEntryOwned> {
-    plan.files
-        .iter()
-        .map(|file| StorageFileEntryOwned {
-            path: file.path.clone(),
-            size: file.size,
-        })
-        .collect()
-}
-fn load_prepared_storage_plan(
-    input: &Path,
-    manifest: &ManifestV1,
-) -> Result<(CarBuildPlan, Vec<u8>, &'static str), String> {
-    if manifest.content_length > PREPARED_STORAGE_MAX_PAYLOAD_BYTES {
-        return Err(format!(
-            "manifest payload exceeds the bounded preparation limit ({PREPARED_STORAGE_MAX_PAYLOAD_BYTES} bytes)"
-        ));
-    }
-    let metadata = fs::symlink_metadata(input)
-        .map_err(|err| format!("failed to access payload `{}`: {err}", input.display()))?;
-    let profile = chunk_profile_from_manifest(manifest)?;
-    if metadata.is_dir() {
-        let (plan, payload) = CarBuildPlan::from_directory_with_profile(input, profile)
-            .map_err(|err| format!("failed to build directory payload plan: {err}"))?;
-        validate_prepared_storage_payload(manifest, &plan, &payload)?;
-        return Ok((plan, payload, "directory"));
-    }
-    if metadata.is_file() {
-        let payload = read_file_bounded(input, manifest.content_length, "payload")?;
-        let plan = CarBuildPlan::single_file_with_profile(&payload, profile)
-            .map_err(|err| format!("failed to build file payload plan: {err}"))?;
-        validate_prepared_storage_payload(manifest, &plan, &payload)?;
-        return Ok((plan, payload, "file"));
-    }
-    Err("payload input must be a file or directory".to_string())
-}
-fn validate_prepared_storage_payload(
-    manifest: &ManifestV1,
-    plan: &CarBuildPlan,
-    payload: &[u8],
-) -> Result<(), String> {
-    if manifest.content_length != plan.content_length
-        || manifest.content_length != payload.len() as u64
-    {
-        return Err("payload length does not match the canonical manifest".to_owned());
-    }
-    let specs = plan
-        .try_chunk_fetch_specs()
-        .map_err(|error| format!("invalid prepared chunk plan: {error}"))?;
-    if chunk_digest_sha3_from_specs(&specs) != manifest.chunk_digest_sha3_256 {
-        return Err(
-            "payload chunk-plan commitment does not match the canonical manifest".to_owned(),
-        );
-    }
-    if compute_por_root(payload, plan)
-        .map_err(|error| format!("failed to reproduce prepared PoR root: {error}"))?
-        != manifest.por_root
-    {
-        return Err("payload PoR root does not match the canonical manifest".to_owned());
-    }
-    let mut reader = payload;
-    let stats = CarStreamingWriter::new(plan)
-        .write_from_reader(&mut reader, &mut io::sink())
-        .map_err(format_car_error)?;
-    if stats.root_cids.as_slice() != [manifest.root_cid.clone()]
-        || stats.dag_codec != manifest.dag_codec.0
-        || stats.car_size != manifest.car_size
-        || stats.car_archive_digest.as_bytes() != &manifest.car_digest
-    {
-        return Err(
-            "payload paths, root CID, or canonical CAR commitment do not match the manifest"
-                .to_owned(),
-        );
     }
     Ok(())
 }
@@ -14862,6 +14602,14 @@ fn manifest_proposal(raw_args: Vec<String>) -> Result<(), String> {
     println!("wrote {}", proposal_out.display());
     Ok(())
 }
+/// Commitments reproduced from one complete CAR archive.
+struct VerifiedCar {
+    stats: sorafs_car::CarWriteStats,
+    payload_digest: [u8; 32],
+    chunk_digest: [u8; 32],
+    chunk_count: usize,
+    payload_bytes: u64,
+}
 fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut car_path: Option<PathBuf> = None;
@@ -14904,7 +14652,6 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     let manifest_digest = manifest
         .digest()
         .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
-    let car_bytes = read_file_bounded(&car_path, manifest.car_size, "CAR archive")?;
     let mut resolved_plan = if let Some(source) = chunk_plan_source {
         let plan_json = source.read()?;
         let chunker_handle = chunker_handle_from_profile(&manifest.chunking).to_handle();
@@ -14912,41 +14659,58 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     } else {
         None
     };
-    if let Some(path) = payload_path.as_ref() {
+    let verified = if let Some(path) = payload_path.as_ref() {
         // Fetch envelopes bind chunks and complete payload bytes, but do not
-        // contain file paths. Reuse native bounded source acquisition to retain
-        // the full layout, then bind its paths, PoR and exact CAR to the manifest.
-        let (plan, _payload, _) = load_prepared_storage_plan(path, &manifest)?;
+        // contain file paths. Plan the source to recover the full layout, then
+        // bind its paths, PoR and exact CAR to the manifest.
+        let mut input = source_payload::open(path, chunk_profile_from_manifest(&manifest)?)?;
         if let Some(supplied) = resolved_plan.as_ref()
-            && (supplied.plan.payload_digest != plan.payload_digest
-                || supplied.plan.content_length != plan.content_length
-                || supplied.plan.chunks != plan.chunks)
+            && (supplied.plan.payload_digest != input.plan.payload_digest
+                || supplied.plan.content_length != input.plan.content_length
+                || supplied.plan.chunks != input.plan.chunks)
         {
             return Err("chunk plan does not match the authenticated source payload".to_owned());
         }
+        let stats = source_payload::verify_car(&manifest, &mut input, &car_path)?.stats;
+        let verified = VerifiedCar {
+            stats,
+            payload_digest: *input.plan.payload_digest.as_bytes(),
+            chunk_digest: sorafs_car::compute_chunk_plan_digest_sha3(&input.plan.chunks),
+            chunk_count: input.plan.chunks.len(),
+            payload_bytes: input.plan.content_length,
+        };
         resolved_plan = Some(PlanWithHandle {
-            plan,
+            plan: input.plan,
             chunker_handle: chunker_handle_from_profile(&manifest.chunking).to_handle(),
         });
-    }
-    let report = if let Some(plan_with_handle) = resolved_plan.as_ref() {
-        CarVerifier::verify_full_car_with_plan(&manifest, &plan_with_handle.plan, &car_bytes)
+        verified
     } else {
-        CarVerifier::verify_full_car(&manifest, &car_bytes)
-    }
-    .map_err(|err| format!("failed to verify CAR archive: {err}"))?;
-    let payload_digest_hex = hex_encode(report.chunk_store.payload_digest().as_bytes());
-    let chunk_digest_sha3 = chunk_digest_sha3_from_chunks(report.chunk_store.chunks());
-    let chunk_digest_hex = hex_encode(chunk_digest_sha3);
-    let car_payload_digest_hex = hex_encode(report.stats.car_payload_digest.as_bytes());
-    let car_digest_hex = hex_encode(report.stats.car_archive_digest.as_bytes());
+        let car_bytes = read_file_bounded(&car_path, manifest.car_size, "CAR archive")?;
+        let report = if let Some(plan_with_handle) = resolved_plan.as_ref() {
+            CarVerifier::verify_full_car_with_plan(&manifest, &plan_with_handle.plan, &car_bytes)
+        } else {
+            CarVerifier::verify_full_car(&manifest, &car_bytes)
+        }
+        .map_err(|err| format!("failed to verify CAR archive: {err}"))?;
+        VerifiedCar {
+            payload_digest: *report.chunk_store.payload_digest().as_bytes(),
+            chunk_digest: chunk_digest_sha3_from_chunks(report.chunk_store.chunks()),
+            chunk_count: report.chunk_store.chunks().len(),
+            payload_bytes: report.chunk_store.payload_len(),
+            stats: report.stats,
+        }
+    };
+    let payload_digest_hex = hex_encode(verified.payload_digest);
+    let chunk_digest_hex = hex_encode(verified.chunk_digest);
+    let car_payload_digest_hex = hex_encode(verified.stats.car_payload_digest.as_bytes());
+    let car_digest_hex = hex_encode(verified.stats.car_archive_digest.as_bytes());
     let mut summary = Map::new();
     insert_value!(summary["manifest_path"] = manifest_path.display().to_string());
     insert_value!(summary["car_path"] = car_path.display().to_string());
     if let Some(path) = payload_path {
         insert_value!(summary["payload_path"] = path.display().to_string());
     }
-    insert_value!(summary["chunk_count"] = report.chunk_store.chunks().len() as u64);
+    insert_value!(summary["chunk_count"] = verified.chunk_count as u64);
     if let Some(label) = chunk_plan_label {
         insert_value!(summary["chunk_plan_source"] = label);
     }
@@ -14955,13 +14719,13 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
             summary["chunk_plan_chunk_count"] = plan_with_handle.plan.chunks.len() as u64
         );
     }
-    insert_value!(summary["payload_bytes"] = report.chunk_store.payload_len());
+    insert_value!(summary["payload_bytes"] = verified.payload_bytes);
     insert_value!(summary["payload_digest_hex"] = payload_digest_hex);
     insert_value!(summary["chunk_digest_sha3_hex"] = chunk_digest_hex);
     insert_value!(summary["car_payload_digest_hex"] = car_payload_digest_hex);
     insert_value!(summary["car_digest_hex"] = car_digest_hex.clone());
     insert_value!(summary["manifest_car_digest_hex"] = car_digest_hex);
-    insert_value!(summary["car_size"] = report.stats.car_size);
+    insert_value!(summary["car_size"] = verified.stats.car_size);
     insert_value!(
         summary["chunker_handle"] = format!(
             "{}.{}@{}",
@@ -14972,7 +14736,7 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
     insert_json!(summary["pin_policy"] = Value::Object(pin_policy_json(&manifest.pin_policy)));
     insert_json!(
         summary["root_cids_hex"] = Value::Array(
-            report
+            verified
                 .stats
                 .root_cids
                 .iter()
@@ -14980,9 +14744,9 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
                 .collect(),
         )
     );
-    insert_value!(summary["dag_codec"] = report.stats.dag_codec);
+    insert_value!(summary["dag_codec"] = verified.stats.dag_codec);
     insert_value!(summary["chunker_profile_id"] = u64::from(manifest.chunking.profile_id.0));
-    insert_value!(summary["car_payload_bytes"] = report.stats.payload_bytes);
+    insert_value!(summary["car_payload_bytes"] = verified.stats.payload_bytes);
     let summary_value = Value::Object(summary);
     let rendered = to_string_pretty(&summary_value)
         .map_err(|err| format!("failed to render summary: {err}"))?;
