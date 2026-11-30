@@ -9852,32 +9852,48 @@ fn propagate_transitive_access_hints(
             }
         }
     }
-    // Snapshot-based fixed point is deterministic and naturally handles SCCs.
-    // Every iteration only adds set members, so termination is guaranteed even
-    // if a malformed/pre-semantic IR graph contains recursion.
+    if callees.iter().all(IndexSet::is_empty) {
+        return;
+    }
+    propagate_hint_keys(&callees, access_sets, |set| &mut set.reads);
+    propagate_hint_keys(&callees, access_sets, |set| &mut set.writes);
+    propagate_hint_keys(&callees, hint_skips, |skips| skips);
+}
+
+fn propagate_hint_keys<T>(
+    callees: &[IndexSet<usize>],
+    rows: &mut [T],
+    keys: impl Fn(&mut T) -> &mut IndexSet<String>,
+) {
+    if rows.iter_mut().all(|row| keys(row).is_empty()) {
+        return;
+    }
+    let mut new_keys = vec![0..0; rows.len()];
     loop {
-        let access_snapshot = access_sets.to_vec();
-        let skip_snapshot = hint_skips.to_vec();
-        let mut changed = false;
-        for caller_index in 0..ir_prog.functions.len() {
-            for &callee_index in &callees[caller_index] {
-                let before = (
-                    access_sets[caller_index].reads.len(),
-                    access_sets[caller_index].writes.len(),
-                    hint_skips[caller_index].len(),
-                );
-                access_sets[caller_index].union_with(&access_snapshot[callee_index]);
-                hint_skips[caller_index].extend(skip_snapshot[callee_index].iter().cloned());
-                let after = (
-                    access_sets[caller_index].reads.len(),
-                    access_sets[caller_index].writes.len(),
-                    hint_skips[caller_index].len(),
-                );
-                changed |= before != after;
-            }
+        // Each IndexSet only appends. Freeze the ends for this round so a
+        // caller sees additions in callee order even when the graph is cyclic.
+        for (range, row) in new_keys.iter_mut().zip(&mut *rows) {
+            *range = range.end..keys(row).len();
         }
-        if !changed {
-            break;
+        if new_keys.iter().all(|range| range.is_empty()) {
+            return;
+        }
+        for (caller, targets) in callees.iter().enumerate() {
+            for &callee in targets {
+                let range = &new_keys[callee];
+                if caller == callee || range.is_empty() {
+                    continue;
+                }
+                let [destination, source] = rows
+                    .get_disjoint_mut([caller, callee])
+                    .expect("distinct caller and callee indices");
+                let destination = keys(destination);
+                for key in &keys(source).as_slice()[range.clone()] {
+                    if !destination.contains(key) {
+                        destination.insert(key.clone());
+                    }
+                }
+            }
         }
     }
 }

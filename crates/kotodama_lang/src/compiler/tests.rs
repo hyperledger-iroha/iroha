@@ -1614,19 +1614,39 @@ fn access_hints_propagate_transitively_through_helper_calls() {
 fn access_hint_fixed_point_handles_recursive_ir_cycles() {
     let program = ir::Program {
         functions: vec![
-            call_graph_function("left", vec![direct_call("right")]),
-            call_graph_function("right", vec![direct_call("left")]),
+            call_graph_function(
+                "left",
+                vec![
+                    direct_call("right"),
+                    direct_call("middle"),
+                    direct_call("left"),
+                ],
+            ),
+            call_graph_function("right", vec![direct_call("leaf"), direct_call("left")]),
+            call_graph_function("middle", vec![direct_call("tail"), direct_call("leaf")]),
+            call_graph_function("leaf", vec![direct_call("left")]),
+            call_graph_function("tail", vec![direct_call("middle")]),
         ],
     };
-    let mut access_sets = vec![super::AccessSets::default(); 2];
+    let mut access_sets = vec![super::AccessSets::default(); program.functions.len()];
     access_sets[0].reads.insert("state:left".to_owned());
     access_sets[1].writes.insert("state:right".to_owned());
-    let mut hint_skips = vec![IndexSet::new(); 2];
+    let mut hint_skips = vec![IndexSet::new(); program.functions.len()];
+    for (skips, function) in hint_skips.iter_mut().zip(&program.functions) {
+        skips.insert(function.name.clone());
+        skips.insert("shared".to_owned());
+    }
     super::propagate_transitive_access_hints(&program, &mut access_sets, &mut hint_skips);
     for access in &access_sets {
         assert!(access.reads.contains("state:left"));
         assert!(access.writes.contains("state:right"));
     }
+    // The direct callees precede their leaves. Both branches reach the same
+    // leaf, and every function contributes the shared reason.
+    assert_eq!(
+        hint_skips[0].iter().map(String::as_str).collect::<Vec<_>>(),
+        ["left", "shared", "right", "middle", "leaf", "tail"],
+    );
 }
 #[test]
 fn unresolved_and_indirect_calls_are_conservative() {
