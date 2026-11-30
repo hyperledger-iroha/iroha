@@ -14,15 +14,12 @@
 //! transform per column or lane on their own worker pool. The result depends
 //! only on the input and the domain, never on worker count or cache state.
 //!
-//! Inputs may be arbitrary `u64` representatives. The first stage normalizes
-//! them, so every output is the canonical value of the exact transform.
+//! Nontrivial transforms accept arbitrary `u64` representatives. Butterflies
+//! carry unreduced sums between stages and normalize the final output.
 
 use std::sync::{Arc, Mutex};
 
-use crate::field::{
-    GOLDILOCKS_MODULUS_V1 as GOLDILOCKS_MODULUS, add_base, add_canonical, mul_base, sub_base,
-    sub_canonical,
-};
+use crate::field::{GOLDILOCKS_MODULUS_V1 as GOLDILOCKS_MODULUS, add_base, mul_base, sub_base};
 
 /// Rows transformed together before the wider stages sweep the whole column.
 /// Thirty-two KiB of words stay inside a first-level data cache.
@@ -70,6 +67,9 @@ pub fn fft(values: &mut [u64], domain: Domain) {
     }
     let roots = root_powers(domain);
     transform(values, domain.log_size, &roots);
+    for value in values {
+        *value %= GOLDILOCKS_MODULUS;
+    }
 }
 
 /// Interpolate evaluations at the powers of the domain generator, in place.
@@ -114,8 +114,7 @@ fn transform(values: &mut [u64], log_size: u32, roots: &[u64]) {
     }
 }
 
-/// Width-two stage, whose only root is one. It accepts arbitrary
-/// representatives and leaves canonical values for every later stage.
+/// Width-two stage, whose only root is one. Both inputs may be arbitrary words.
 fn normalizing_stage(values: &mut [u64]) {
     for pair in values.as_chunks_mut::<2>().0 {
         let [even, odd] = *pair;
@@ -123,7 +122,7 @@ fn normalizing_stage(values: &mut [u64]) {
     }
 }
 
-/// One stage of width `len` over canonical values.
+/// One stage of width `len` over arbitrary representatives.
 fn stage(values: &mut [u64], len: usize, stride: usize, roots: &[u64]) {
     let half = len / 2;
     for chunk in values.chunks_exact_mut(len) {
@@ -134,11 +133,34 @@ fn stage(values: &mut [u64], len: usize, stride: usize, roots: &[u64]) {
             .zip(roots.iter().step_by(stride))
         {
             let twisted = mul_base(*odd, root);
-            let sum = add_canonical(*even, twisted);
-            *odd = sub_canonical(*even, twisted);
-            *even = sum;
+            (*even, *odd) = butterfly(*even, twisted);
         }
     }
+}
+
+/// Sum and difference as single-word residues. The even branch can hold any
+/// `u64`. Twiddle multiplication has already reduced the odd branch below p.
+#[inline]
+fn butterfly(even: u64, odd: u64) -> (u64, u64) {
+    // 2^64 is congruent to epsilon = 2^32 - 1. On carry the wrapped sum
+    // is at most p-2, so adding epsilon fits. On borrow the wrapped
+    // difference is at least epsilon+1, so subtracting epsilon fits.
+    // Without carry or borrow, even values >= p are already valid residues.
+    const EPSILON: u64 = GOLDILOCKS_MODULUS.wrapping_neg();
+    let (sum, carry) = even.overflowing_add(odd);
+    let (difference, borrow) = even.overflowing_sub(odd);
+    (
+        if carry {
+            sum.wrapping_add(EPSILON)
+        } else {
+            sum
+        },
+        if borrow {
+            difference.wrapping_sub(EPSILON)
+        } else {
+            difference
+        },
+    )
 }
 
 /// Swap every index with its `log_size`-bit reversal.
@@ -250,6 +272,42 @@ mod tests {
 
     fn residue(value: u128) -> u64 {
         u64::try_from(value % u128::from(GOLDILOCKS_MODULUS)).expect("residue is below p")
+    }
+
+    #[test]
+    fn butterfly_preserves_residues_at_carry_borrow_and_modulus_boundaries() {
+        let p = GOLDILOCKS_MODULUS;
+        for odd in [0, 1, 2, 1 << 32, p / 2, p - 2, p - 1] {
+            let carry_boundary = odd.wrapping_neg();
+            for even in [
+                0,
+                1,
+                p - 1,
+                p,
+                p + 1,
+                u64::MAX,
+                carry_boundary.wrapping_sub(1),
+                carry_boundary,
+                carry_boundary.wrapping_add(1),
+                odd.wrapping_sub(1),
+                odd,
+                odd + 1,
+            ] {
+                let (sum, difference) = butterfly(even, odd);
+                assert_eq!(sum % p, residue(u128::from(even) + u128::from(odd)));
+                assert_eq!(
+                    difference % p,
+                    residue(u128::from(even) + u128::from(p) - u128::from(odd))
+                );
+            }
+        }
+        // A later stage may receive p on its even branch.
+        assert_eq!(butterfly(p - 1, 1).0, p);
+        assert_eq!(butterfly(p, 0), (p, p));
+        // In the last stage 1 + (p-1) must be returned as canonical zero.
+        let mut words = [1, 0, p - 1, 0];
+        fft(&mut words, domain(2));
+        assert_eq!(words, [0, 2, 0, 2]);
     }
 
     /// The definition: one independent `u128` reduction per term.

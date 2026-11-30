@@ -1886,10 +1886,16 @@ occurrence before reading its value.
 Lexical preflight and unescaped key reads scan ordinary string content eight
 bytes at a time. Preflight limits each scan to the first byte that could exceed
 the decoded string budget, preserving the exact refusal offset and byte count.
-The ordinary string and object-key writers copy UTF-8 runs up to the next ASCII
-escape. NEON and AVX2 builds can skip whole blocks before locating that byte.
+The ordinary string writer and both passes of the bounded writer process UTF-8
+runs up to the next ASCII escape, including in object keys. The portable scanner
+checks eight bytes at a time. NEON and AVX2 builds can skip larger blocks.
 Controls without a short escape use a fixed six-byte lowercase Unicode escape.
-The unbounded writer appends it in one operation.
+On a byte-limit refusal, the bounded writer preserves the same partial escape
+or UTF-8 prefix as scalar writes. `bounded_json_value_len_at_depth` uses this
+counter to size a native value inside an envelope, including the envelope's
+already occupied nesting levels.
+The exact boxed sink appends whole UTF-8 slices or encoded characters, so the
+release writer can return the completed buffer without a UTF-8 validation pass.
 Integer writers share a decimal formatter that emits two digits per division
 by 100. Checked writers send a leading minus sign separately, write zero as
 a single character, and send each nonzero magnitude as a single string.

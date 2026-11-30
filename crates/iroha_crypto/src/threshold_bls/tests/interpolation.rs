@@ -65,13 +65,27 @@ fn checked_interpolation_has_no_allocation_and_preserves_every_accepted_subset()
     assert_eq!(accepted, 11, "six pairs, four triples and the complete set");
 }
 
+fn direct_lagrange_weight(index: u16, indices: &[u16]) -> Scalar {
+    let x = Scalar::from(u64::from(index));
+    let mut numerator = Scalar::ONE;
+    let mut denominator = Scalar::ONE;
+    for &other in indices {
+        if other != index {
+            let y = Scalar::from(u64::from(other));
+            numerator *= -y;
+            denominator *= x - y;
+        }
+    }
+    numerator * denominator.invert().unwrap()
+}
+
 #[test]
-fn borrowed_lagrange_indices_preserve_minimum_maximum_and_sparse_geometry() {
+fn batch_lagrange_weights_match_individual_inversions_and_reconstruct_polynomials() {
     let all: [u16; THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1 as usize] =
         core::array::from_fn(|index| u16::try_from(index + 1).unwrap());
     let sparse: [u16; THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1 as usize] =
         core::array::from_fn(|index| u16::try_from(index * 2 + 1).unwrap());
-    for committee in [4_usize, 7, usize::from(THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1)] {
+    for committee in (4..=usize::from(THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1)).step_by(3) {
         let threshold = (committee - 1) / 3 + 1;
         for indices in [
             &all[..threshold],
@@ -80,18 +94,27 @@ fn borrowed_lagrange_indices_preserve_minimum_maximum_and_sparse_geometry() {
             &all[..committee],
         ] {
             assert!(indices.iter().all(|index| usize::from(*index) <= committee));
+            let weights = without_allocations(|| lagrange_weights_at_zero(indices.iter().copied()));
+            assert_eq!(weights.len(), indices.len());
+            for (&index, weight) in indices.iter().zip(&weights) {
+                assert_eq!(*weight, direct_lagrange_weight(index, indices));
+            }
             for degree in 0..threshold {
                 // p(x) = 1 + 2x + ... + (degree + 1)x^degree.
                 // Reconstructing p(0) must yield one for every permitted size,
                 // including sparse seats and accepted supersets of threshold.
                 let constant = without_allocations(|| {
-                    indices.iter().fold(Scalar::from(0_u64), |sum, index| {
-                        let x = Scalar::from(u64::from(*index));
-                        let value = (0..=degree).rev().fold(Scalar::from(0_u64), |acc, power| {
-                            acc * x + Scalar::from(u64::try_from(power + 1).unwrap())
-                        });
-                        sum + value * lagrange_at_zero(*index, indices.iter().copied()).unwrap()
-                    })
+                    indices.iter().zip(&weights).fold(
+                        Scalar::from(0_u64),
+                        |sum, (index, weight)| {
+                            let x = Scalar::from(u64::from(*index));
+                            let value =
+                                (0..=degree).rev().fold(Scalar::from(0_u64), |acc, power| {
+                                    acc * x + Scalar::from(u64::try_from(power + 1).unwrap())
+                                });
+                            sum + value * weight
+                        },
+                    )
                 });
                 assert_eq!(constant, Scalar::from(1_u64));
             }
@@ -127,6 +150,14 @@ fn interpolation_keeps_count_session_order_and_proof_error_precedence() {
         combine(&[forged, partials[1], partials[1]]),
         Err(ThresholdBlsError::InvalidPartialSignatureProof)
     );
+    // Every proof is still checked once the shared message and generators
+    // have been initialized by an earlier valid share.
+    let mut forged_later = partials[1];
+    forged_later.z_u = (decode_scalar(&forged_later.z_u).unwrap() + Scalar::ONE).to_bytes_be();
+    assert_eq!(
+        combine(&[partials[0], forged_later]),
+        Err(ThresholdBlsError::InvalidPartialSignatureProof)
+    );
     // Count rejection still precedes the first proof.
     assert_eq!(
         combine(&[forged]),
@@ -144,6 +175,19 @@ fn interpolation_keeps_count_session_order_and_proof_error_precedence() {
     assert_eq!(
         combine(&[absent, partials[1]]),
         Err(ThresholdBlsError::NonCanonicalPartialSignatureSet)
+    );
+    let oversized = vec![0_u8; THRESHOLD_BLS_MAX_MESSAGE_PAYLOAD_BYTES_V1 + 1];
+    assert_eq!(
+        fixture
+            .transcript
+            .combine_partial_signatures(&oversized, &[absent, partials[1]]),
+        Err(ThresholdBlsError::NonCanonicalPartialSignatureSet)
+    );
+    assert_eq!(
+        fixture
+            .transcript
+            .combine_partial_signatures(&oversized, &[partials[0], absent]),
+        Err(ThresholdBlsError::MessageTooLarge)
     );
     absent.index = fixture.transcript.session().committee_size() + 1;
     assert_eq!(

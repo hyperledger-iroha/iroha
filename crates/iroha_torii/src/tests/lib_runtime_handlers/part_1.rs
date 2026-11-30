@@ -2856,6 +2856,7 @@ fn mk_app_state_for_tests_with_native_scope(
         mcp,
         mcp_rate_limiter,
         mcp_tools,
+        mcp_discovery_catalog: std::sync::OnceLock::new(),
         mcp_dispatch_inflight,
         mcp_long_poll_inflight,
         mcp_inflight_requests: Arc::new(mcp::McpInflightRegistry::default()),

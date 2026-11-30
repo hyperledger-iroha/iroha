@@ -1152,7 +1152,7 @@ pub(super) mod tests {
         .unwrap();
         let prove_start = std::time::Instant::now();
         let bytes = plan
-            .build(source, &mut StdRng::seed_from_u64(0x375_077))
+            .build(|| Ok(source), &mut StdRng::seed_from_u64(0x375_077))
             .unwrap();
         let proving = prove_start.elapsed();
         // Both the physical witness and consumed clearing trace owner are gone.

@@ -40,7 +40,7 @@
 //! attests only that these public cryptographic checks ran; it is not a theorem
 //! certificate or an operational release approval.
 
-use core::{fmt, marker::PhantomData};
+use core::{cell::LazyCell, fmt, marker::PhantomData};
 use std::vec::Vec;
 
 #[cfg(feature = "pqc")]
@@ -50,7 +50,11 @@ use crate::{
 };
 use arrayvec::ArrayVec;
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
-use group::{Curve as _, Group as _, ff::Field as _, prime::PrimeCurveAffine as _};
+use group::{
+    Curve as _, Group as _,
+    ff::{BatchInverter, Field as _},
+    prime::PrimeCurveAffine as _,
+};
 use hkdf::Hkdf;
 use rand::rngs::SysRng;
 use rand_core::TryCryptoRng;
@@ -1555,50 +1559,72 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
         payload: &[u8],
         partial: &DasRenPartialSignature<P>,
     ) -> Result<(), ThresholdBlsError> {
-        if partial.session_id != *self.session().session_id() {
-            return Err(ThresholdBlsError::SessionMismatch);
+        self.partial_verifier(payload)(partial)
+    }
+
+    /// Bind a verifier to one immutable transcript and payload. Initialize shared
+    /// points at their original place in the checks so a malformed earlier
+    /// share still returns its own error before a later share is inspected.
+    fn partial_verifier<'a>(
+        &'a self,
+        payload: &'a [u8],
+    ) -> impl Fn(&DasRenPartialSignature<P>) -> Result<(), ThresholdBlsError> + 'a {
+        let message_points = LazyCell::new(move || -> Result<_, ThresholdBlsError> {
+            let message = self.session().borrowed_signing_message(payload)?;
+            Ok((message.h0(), message.h1()))
+        });
+        let generators = LazyCell::new(move || -> Result<_, ThresholdBlsError> {
+            Ok((self.parameters.h_point()?, self.parameters.v_point()?))
+        });
+        move |partial| {
+            if partial.session_id != *self.session().session_id() {
+                return Err(ThresholdBlsError::SessionMismatch);
+            }
+            let share = self
+                .public_shares
+                .get(usize::from(partial.index.saturating_sub(1)))
+                .filter(|share| share.index == partial.index)
+                .ok_or(ThresholdBlsError::UnknownParticipant)?;
+            if share.parameters_digest != self.parameters.digest() {
+                return Err(ThresholdBlsError::SessionMismatch);
+            }
+            let (message_h0, message_h1) = (*message_points)?;
+            let sigma = decode_g1(&partial.sigma)?;
+            let proof_x = decode_g2(&partial.proof_x)
+                .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
+            let proof_y = decode_g1(&partial.proof_y)
+                .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
+            let z_s = decode_scalar(&partial.z_s)?;
+            let z_r = decode_scalar(&partial.z_r)?;
+            let z_u = decode_scalar(&partial.z_u)?;
+            let challenge =
+                partial_proof_challenge(self, &message_h0, &message_h1, share, partial)?;
+            let (h, v) = (*generators)?;
+            let lhs_g2 = (G2Projective::generator() * z_s
+                + G2Projective::from(h) * z_r
+                + G2Projective::from(v) * z_u)
+                .to_affine();
+            let rhs_g2 = (G2Projective::from(proof_x)
+                + G2Projective::from(share.point()?) * challenge)
+                .to_affine();
+            let lhs_g1 = (G1Projective::from(message_h0) * z_s
+                + G1Projective::from(message_h1) * z_r)
+                .to_affine();
+            let rhs_g1 =
+                (G1Projective::from(proof_y) + G1Projective::from(sigma) * challenge).to_affine();
+            if lhs_g2 != rhs_g2 || lhs_g1 != rhs_g1 {
+                return Err(ThresholdBlsError::InvalidPartialSignatureProof);
+            }
+            Ok(())
         }
-        let share = self
-            .public_shares
-            .get(usize::from(partial.index.saturating_sub(1)))
-            .filter(|share| share.index == partial.index)
-            .ok_or(ThresholdBlsError::UnknownParticipant)?;
-        if share.parameters_digest != self.parameters.digest() {
-            return Err(ThresholdBlsError::SessionMismatch);
-        }
-        let message = self.session().borrowed_signing_message(payload)?;
-        let message_h0 = message.h0();
-        let message_h1 = message.h1();
-        let sigma = decode_g1(&partial.sigma)?;
-        let proof_x = decode_g2(&partial.proof_x)
-            .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
-        let proof_y = decode_g1(&partial.proof_y)
-            .map_err(|_| ThresholdBlsError::InvalidPartialSignatureProof)?;
-        let z_s = decode_scalar(&partial.z_s)?;
-        let z_r = decode_scalar(&partial.z_r)?;
-        let z_u = decode_scalar(&partial.z_u)?;
-        let challenge = partial_proof_challenge(self, &message_h0, &message_h1, share, partial)?;
-        let lhs_g2 = (G2Projective::generator() * z_s
-            + G2Projective::from(self.parameters.h_point()?) * z_r
-            + G2Projective::from(self.parameters.v_point()?) * z_u)
-            .to_affine();
-        let rhs_g2 = (G2Projective::from(proof_x) + G2Projective::from(share.point()?) * challenge)
-            .to_affine();
-        let lhs_g1 = (G1Projective::from(message_h0) * z_s + G1Projective::from(message_h1) * z_r)
-            .to_affine();
-        let rhs_g1 =
-            (G1Projective::from(proof_y) + G1Projective::from(sigma) * challenge).to_affine();
-        if lhs_g2 != rhs_g2 || lhs_g1 != rhs_g1 {
-            return Err(ThresholdBlsError::InvalidPartialSignatureProof);
-        }
-        Ok(())
     }
 
     /// Verify, interpolate, and final-verify a canonical threshold subset.
     ///
     /// The returned standard BLS signature carries no reconstruction bitmap;
     /// all valid threshold subsets interpolate to the same group signature.
-    /// Interpolation borrows those checked partials without allocating an index buffer.
+    /// Each share verifies against the same message points and generators. Interpolation
+    /// computes all Lagrange weights with one scalar-field inversion and bounded stack scratch.
     ///
     /// # Errors
     ///
@@ -1614,6 +1640,7 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
         {
             return Err(ThresholdBlsError::NonCanonicalPartialSignatureSet);
         }
+        let verify_partial = self.partial_verifier(payload);
         let mut previous = 0_u16;
         for partial in partials {
             if partial.index <= previous
@@ -1622,7 +1649,7 @@ impl<P: ThresholdBlsPurpose> AdaptiveThresholdBlsPublicTranscript<P> {
             {
                 return Err(ThresholdBlsError::NonCanonicalPartialSignatureSet);
             }
-            self.verify_partial_signature(payload, partial)?;
+            verify_partial(partial)?;
             previous = partial.index;
         }
         let combined = interpolate_partial_signatures(partials)?;
@@ -2059,35 +2086,45 @@ fn partial_proof_challenge<P: ThresholdBlsPurpose>(
 fn interpolate_partial_signatures<P: ThresholdBlsPurpose>(
     partials: &[DasRenPartialSignature<P>],
 ) -> Result<G1Projective, ThresholdBlsError> {
+    let weights = lagrange_weights_at_zero(partials.iter().map(|partial| partial.index));
     let mut combined = G1Projective::identity();
-    for partial in partials {
-        let coefficient =
-            lagrange_at_zero(partial.index, partials.iter().map(|entry| entry.index))?;
-        combined += G1Projective::from(decode_g1(&partial.sigma)?) * coefficient;
+    for (partial, weight) in partials.iter().zip(weights.iter()) {
+        combined += G1Projective::from(decode_g1(&partial.sigma)?) * weight;
     }
     Ok(combined)
 }
 
-fn lagrange_at_zero(
-    index: u16,
-    indices: impl Iterator<Item = u16>,
-) -> Result<Scalar, ThresholdBlsError> {
-    let x_i = Scalar::from(u64::from(index));
-    let mut numerator = Scalar::from(1_u64);
-    let mut denominator = Scalar::from(1_u64);
-    for other in indices {
-        if other == index {
-            continue;
+/// Lagrange weights for the caller's checked, strictly increasing, nonzero seats.
+fn lagrange_weights_at_zero(
+    indices: impl Iterator<Item = u16> + Clone,
+) -> ArrayVec<Scalar, { THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1 as usize }> {
+    // λ_i(0) = (∏ x_j) / (x_i · ∏_{j ≠ i}(x_j − x_i)). For each pair of
+    // seats, update both denominators with the same difference. Earlier seats
+    // supply exactly `position` negative factors to the new denominator.
+    let mut denominators = ArrayVec::new();
+    let mut numerator = Scalar::ONE;
+    for (position, index) in indices.clone().enumerate() {
+        let mut denominator = Scalar::from(u64::from(index));
+        numerator *= denominator;
+        for (previous, previous_denominator) in indices.clone().zip(&mut denominators) {
+            let difference = Scalar::from(u64::from(index - previous));
+            *previous_denominator *= difference;
+            denominator *= difference;
         }
-        let x_j = Scalar::from(u64::from(other));
-        numerator *= -x_j;
-        denominator *= x_i - x_j;
+        denominators.push(if position % 2 == 0 {
+            denominator
+        } else {
+            -denominator
+        });
     }
-    let inverse = denominator
-        .invert()
-        .into_option()
-        .ok_or(ThresholdBlsError::NonCanonicalPartialSignatureSet)?;
-    Ok(numerator * inverse)
+
+    let mut scratch = [Scalar::ZERO; THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1 as usize];
+    let len = denominators.len();
+    BatchInverter::invert_with_external_scratch(&mut denominators, &mut scratch[..len]);
+    for weight in &mut denominators {
+        *weight *= numerator;
+    }
+    denominators
 }
 
 fn derive_beacon_seed(

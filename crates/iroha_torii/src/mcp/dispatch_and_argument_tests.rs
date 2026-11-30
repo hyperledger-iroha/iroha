@@ -769,6 +769,14 @@ fn musubi_mcp_dispatch_requires_a_fresh_exact_target_account_proof() {
 fn find_tool_spec_by_name_accepts_only_listed_exact_names() {
     let cfg = iroha_config::parameters::actual::ToriiMcp::default();
     let tools = build_tool_specs(&cfg);
+    assert!(tools.windows(2).all(|pair| pair[0].name < pair[1].name));
+    for expected in &tools {
+        let actual = find_tool_spec_by_name(&tools, &expected.name).expect("listed tool");
+        assert!(std::ptr::eq(actual, expected));
+    }
+    assert!(find_tool_spec_by_name(&[], "iroha.health").is_none());
+    assert!(find_tool_spec_by_name(&tools, "").is_none());
+    assert!(find_tool_spec_by_name(&tools, "zzzz").is_none());
     assert!(find_tool_spec_by_name(&tools, "torii.healthCheck").is_none());
     let tool = find_tool_spec_by_name(&tools, "torii.get_health")
         .expect("the exact tools/list name should resolve to the health tool");
@@ -2837,7 +2845,7 @@ fn collection_tools_advertise_the_shared_collection_query_controls() {
         arguments.insert("select".to_owned(), Value::from("id"));
         arguments.insert("limit".to_owned(), Value::from(5_u64));
         arguments.insert("cursor".to_owned(), Value::from("c1_A-z"));
-        validate_tool_arguments(tool, &arguments)
+        validate_tool_arguments(tool, &Value::Object(arguments.clone()))
             .unwrap_or_else(|error| panic!("{name} rejected canonical arguments: {error}"));
         if fixed_order {
             for (control, value) in [
@@ -2851,7 +2859,7 @@ fn collection_tools_advertise_the_shared_collection_query_controls() {
                 let mut unsupported = arguments.clone();
                 unsupported.insert(control.to_owned(), value);
                 assert!(
-                    validate_tool_arguments(tool, &unsupported).is_err(),
+                    validate_tool_arguments(tool, &Value::Object(unsupported)).is_err(),
                     "{name} must reject unsupported `{control}`"
                 );
             }
@@ -2860,14 +2868,14 @@ fn collection_tools_advertise_the_shared_collection_query_controls() {
             let mut retired_arguments = arguments.clone();
             retired_arguments.insert(retired.to_owned(), Value::from(1_u64));
             assert!(
-                validate_tool_arguments(tool, &retired_arguments).is_err(),
+                validate_tool_arguments(tool, &Value::Object(retired_arguments)).is_err(),
                 "{name} must reject retired `{retired}`"
             );
         }
         let mut zero_limit = arguments.clone();
         zero_limit.insert("limit".to_owned(), Value::from(0_u64));
         assert!(
-            validate_tool_arguments(tool, &zero_limit).is_err(),
+            validate_tool_arguments(tool, &Value::Object(zero_limit)).is_err(),
             "{name} must reject `limit: 0`"
         );
     }
@@ -3118,7 +3126,7 @@ async fn explorer_feed_tools_send_the_shared_query_to_their_routes() {
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             "iroha.instructions.list",
-            retired.as_object().expect("retired arguments"),
+            &retired,
         )
         .await;
         assert_eq!(
@@ -3137,9 +3145,7 @@ async fn explorer_feed_tools_send_the_shared_query_to_their_routes() {
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             name,
-            norito::json!({ "filter": filter, "select": "kind,block", "limit": 2 })
-                .as_object()
-                .expect("feed arguments"),
+            &norito::json!({ "filter": filter, "select": "kind,block", "limit": 2 }),
         )
         .await;
         assert_eq!(

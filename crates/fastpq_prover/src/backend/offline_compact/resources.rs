@@ -33,7 +33,7 @@ pub struct QuantityArtifactResources {
     pub trace_cells_per_segment: usize,
     /// Base-field trace cells processed sequentially across all segments.
     pub total_trace_cells: usize,
-    /// Fixed replay payload including source, coefficients, entropy and one stripe.
+    /// Fixed replay payload including the in-place source/coefficient matrix, entropy and one stripe.
     ///
     /// Digest trees, quotient/FRI workspace, codec and allocator/runtime overhead
     /// are outside this subtotal.

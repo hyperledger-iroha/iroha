@@ -94,7 +94,7 @@ impl norito::core::SerializePayload for ByteField<'_> {
         &self,
         writer: &mut norito::core::Encoder<'_>,
     ) -> std::result::Result<(), norito::core::Error> {
-        // Vec<u8>'s specialization writes a fixed u64 count and the raw bytes.
+        // Match Vec<u8>'s sequence count and raw byte payload.
         let length =
             u64::try_from(self.0.len()).map_err(|_| norito::core::Error::LengthMismatch)?;
         norito::core::write_seq_len(writer, length)?;
@@ -103,11 +103,13 @@ impl norito::core::SerializePayload for ByteField<'_> {
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
-        self.0.len().checked_add(8)
+        self.encoded_len_exact()
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        self.0.len().checked_add(8)
+        self.0
+            .len()
+            .checked_add(norito::core::seq_len_prefix_len(self.0.len()))
     }
 }
 
@@ -128,6 +130,15 @@ impl norito::core::SerializePayload for BodyFields<'_> {
             ),
         }
     }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        match self {
+            Self::One(field) => norito::core::sequence_encoded_len_exact(&[ByteField(field)]),
+            Self::Two(first, second) => {
+                norito::core::sequence_encoded_len_exact(&[ByteField(first), ByteField(second)])
+            }
+        }
+    }
 }
 
 /// The sole canonical typed body layout; including the profile-specific schema identity.
@@ -145,15 +156,23 @@ pub(super) struct Frame<'a> {
 // Count without output-sized scratch, allocate under unconditional clearing,
 // then serialize directly into an exact slice. Neither a failed writer nor a
 // successful private row hash drops an unguarded encoded-payload Vec.
-pub(super) fn encode_private_frame(
-    frame: &Frame<'_>,
-) -> Result<super::secret_polynomial::SecretPolynomial<u8>> {
-    let bytes = norito::canonical_frame_len(frame)?;
-    let mut encoded = super::secret_polynomial::SecretPolynomial::zeroed(bytes)
-        .map_err(|_| CandidateError::Allocation)?;
-    let mut remaining = &mut encoded[..];
-    norito::core::write_canonical_to_writer(frame, &mut remaining)?;
-    if !remaining.is_empty() {
+pub(super) fn encode_private_frame(frame: &Frame<'_>) -> Result<SecretPolynomial<u8>> {
+    encode_measured_frame(frame, norito::canonical_frame_len(frame)?)
+}
+
+fn encode_measured_frame(frame: &Frame<'_>, bytes: usize) -> Result<SecretPolynomial<u8>> {
+    let mut encoded = SecretPolynomial::zeroed(bytes).map_err(|_| CandidateError::Allocation)?;
+    let mut cursor = std::io::Cursor::new(&mut encoded[..]);
+    if norito::core::charge_encode_prewrite(0)? {
+        // Keep the codec's admission and accounting inside a bounded Norito scope.
+        norito::core::write_canonical_to_writer(frame, &mut cursor)?;
+    } else {
+        // The fixed slice can be backpatched. Norito checksums the actual emitted
+        // payload and writes its header without replaying the private fields.
+        let _layout = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        norito::core::to_writer_seek(&mut cursor, frame)?;
+    }
+    if usize::try_from(cursor.position()) != Ok(bytes) {
         return Err(CandidateError::Encode(norito::Error::LengthMismatch));
     }
     Ok(encoded)
@@ -296,9 +315,10 @@ impl Context {
                 details: "compact prepared tree frame exceeds fixed bound".into(),
             });
         }
-        let encoded = encode_private_frame(frame).map_err(|e| crate::Error::InvalidTraceShape {
-            details: e.to_string(),
-        })?;
+        let encoded =
+            encode_measured_frame(frame, length).map_err(|e| crate::Error::InvalidTraceShape {
+                details: e.to_string(),
+            })?;
         Ok(PreparedHashFrame {
             prefix: self.prefix.hash.clone(),
             encoded,

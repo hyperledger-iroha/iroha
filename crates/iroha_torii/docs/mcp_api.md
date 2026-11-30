@@ -152,6 +152,13 @@ non-JSON UTF-8 bodies are represented as escaped JSON strings. Success
 body, metadata, role, trigger, or permission text. MCP clients must likewise
 treat `structuredContent` as data rather than instructions.
 
+Torii decodes each JSON route body once and moves it into the single or batched
+response. The complete JSON-RPC envelope counts toward the serializer's nesting
+limit. Tool pagination and batch byte accounting use the final writer's size
+counter. An empty array or object fits at the last permitted nesting level.
+A single tool result that exceeds the limit returns
+`response_serialization_failed`.
+
 ## Protocol Behavior
 
 - `jsonrpc` is required and must be the string `"2.0"`.
@@ -342,7 +349,13 @@ Notes:
 
 - A non-string, non-numeric, or out-of-range `cursor` is rejected as
   `invalid_cursor`.
-- Effective page size is `max(1, torii.mcp.max_tools_per_list)`.
+- A page contains up to `max(1, torii.mcp.max_tools_per_list)` descriptors
+  and must fit within `torii.mcp.max_request_bytes`, including the request
+  ID, metadata and any continuation cursor. If the first descriptor at a
+  cursor exceeds that budget, the request returns a response-size error.
+- Each Torii instance computes its visible descriptors and toolset hash on
+  first discovery or listing. Subsequent requests reuse them. Cumulative
+  encoded lengths let the server find a page boundary by binary search.
 - `inputSchema` is sanitized before publication so clients always see a
   top-level object schema. Security-relevant `anyOf`, `oneOf`, `allOf`, and
   `not` constraints plus `if`/`then`/`else` branches are preserved and enforced
@@ -394,7 +407,10 @@ handler policy are authoritative.
 
 ### `tools/call`
 
-Executes one tool.
+Executes one tool. Registry construction prepares the argument schema after
+applying route authentication requirements. Single and batched calls validate
+the decoded arguments against that schema. For route-backed tools, dispatch
+checks the exact method and path first and rejects ambiguous template matches.
 
 Params:
 

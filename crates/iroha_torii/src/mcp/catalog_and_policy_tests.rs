@@ -122,11 +122,150 @@ fn catalog_dispatch_prefers_exact_paths_and_rejects_ambiguous_templates() {
         routes: ROUTES,
         enabled_features: EnabledFeatures::none(),
     }];
-    let exact = catalog_descriptor_for_dispatch(&groups, &Method::GET, "/v1/test/fixed")
+    let index = dispatch_routes::DispatchRouteIndex::new(&groups);
+    let exact = index
+        .resolve(&Method::GET, "/v1/test/fixed")
         .expect("exact static route wins");
     assert_eq!(exact.stable_route_id(), "test.dispatch.exact");
-    assert!(catalog_descriptor_for_dispatch(&groups, &Method::GET, "/v1/test/other").is_err());
+    assert!(index.resolve(&Method::GET, "/v1/test/other").is_err());
 }
+
+/// Reference the declaration-order scan for comparison with the indexed matcher.
+fn linear_dispatch_descriptor(
+    groups: &[CatalogProjectionGroup],
+    method: &Method,
+    target: &str,
+) -> Result<&'static RouteDescriptor, String> {
+    let method = catalog_method(method)
+        .ok_or_else(|| format!("MCP dispatch method is not catalogable: {method}"))?;
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let routes = groups.iter().flat_map(|group| group.routes);
+    if let Some(route) = routes
+        .clone()
+        .find(|route| route.method() == method && route.path() == path)
+    {
+        return Ok(route);
+    }
+    let mut matches = routes
+        .filter(|route| route.method() == method && route_template_matches(route.path(), path));
+    let method_name = method.as_str();
+    let first = matches
+        .next()
+        .ok_or_else(|| format!("MCP dispatch target is not cataloged: {method_name} {path}"))?;
+    if let Some(second) = matches.next() {
+        return Err(format!(
+            "MCP dispatch target is ambiguous between `{}` and `{}`: {method_name} {path}",
+            first.path(),
+            second.path()
+        ));
+    }
+    Ok(first)
+}
+
+#[test]
+fn indexed_dispatch_matches_every_compiled_route_and_its_concrete_path() {
+    for group in CATALOG_PROJECTION_GROUPS {
+        for route in group.routes {
+            let method = Method::from_bytes(route.method().as_str().as_bytes()).unwrap();
+            assert_eq!(
+                DISPATCH_ROUTE_INDEX.exact(&method, route.path()),
+                catalog_descriptor_for_method_path(
+                    CATALOG_PROJECTION_GROUPS,
+                    &method,
+                    route.path()
+                ),
+            );
+            let path = route
+                .path()
+                .split('/')
+                .map(|part| {
+                    if part.starts_with("{*") && part.ends_with('}') {
+                        "a/b"
+                    } else if part.starts_with('{') && part.ends_with('}') {
+                        "a%2Fb"
+                    } else {
+                        part
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            for target in [route.path(), &path, &format!("//{path}?k=v")] {
+                assert_eq!(
+                    DISPATCH_ROUTE_INDEX.resolve(&method, target),
+                    linear_dispatch_descriptor(CATALOG_PROJECTION_GROUPS, &method, target),
+                    "{method} {target}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_dispatch_preserves_ambiguity_and_duplicate_order_across_groups() {
+    const fn get(id: &'static str, path: &'static str) -> RouteDescriptor {
+        RouteDescriptor::new(
+            id,
+            CatalogHttpMethod::Get,
+            path,
+            ApiSurface::Public,
+            route_catalog::Listener::Torii,
+            RouteEffect::ReadOnly,
+            AdmissionPolicy::Public,
+        )
+    }
+    const GROUPS: &[CatalogProjectionGroup] = &[
+        CatalogProjectionGroup {
+            routes: &[
+                get("wide", "/{root}/test/{*tail}"),
+                get("fixed", "/v1/test/{id}"),
+            ],
+            enabled_features: EnabledFeatures::none(),
+        },
+        CatalogProjectionGroup {
+            routes: &[
+                get("second", "/v1/{kind}/{id}"),
+                get("literal", "/v1/test/literal"),
+                get("duplicate", "/v1/test/{id}"),
+                get("short", "/v1/test"),
+            ],
+            enabled_features: EnabledFeatures::none(),
+        },
+    ];
+    let index = dispatch_routes::DispatchRouteIndex::new(GROUPS);
+    assert_eq!(
+        index
+            .exact(&Method::GET, "/v1/test/{id}")
+            .unwrap()
+            .stable_route_id(),
+        "fixed"
+    );
+    assert!(index.exact(&Method::GET, "//v1/test/literal").is_none());
+    for method in [Method::GET, Method::DELETE, Method::OPTIONS] {
+        for target in [
+            "/",
+            "/v1/test",
+            "/v1/test/{id}",
+            "/v1/test/a",
+            "/v1/test/a/b",
+            "/v1/test/a//b",
+            "/v1/test/",
+            "/v1//a",
+            "/v1/test/literal?x=/y",
+            "///v1/test/literal",
+            "v1/test/a?b=c",
+            "/other/test/a",
+            "/v1/kind/a",
+            "/v1/test/a%2Fb",
+        ] {
+            assert_eq!(
+                index.resolve(&method, target),
+                linear_dispatch_descriptor(GROUPS, &method, target),
+                "{method} {target}"
+            );
+        }
+    }
+}
+
 #[test]
 fn target_policy_requires_inner_canonical_proof_only_for_canonical_route() {
     assert_eq!(
@@ -822,7 +961,7 @@ async fn tool_dispatch_fails_fast_when_inflight_capacity_is_exhausted() {
         app,
         &HeaderMap::new(),
         "iroha.health",
-        &Map::new(),
+        &Value::Object(Map::new()),
     )
     .await;
     assert_eq!(
@@ -842,6 +981,105 @@ async fn tool_dispatch_fails_fast_when_inflight_capacity_is_exhausted() {
     );
 }
 #[tokio::test]
+async fn single_and_batched_calls_preserve_argument_shape_and_validation_errors() {
+    let mut app = mk_app_state_for_tests();
+    let state = Arc::get_mut(&mut app).expect("unique state");
+    state.mcp_tools = Arc::new(vec![iroha_health_tool()]);
+    state.mcp_dispatch_inflight = Arc::new(tokio::sync::Semaphore::new(0));
+    let headers = HeaderMap::new();
+    let calls = [
+        norito::json!({ "name": "iroha.health" }),
+        norito::json!({ "name": "iroha.health", "arguments": {} }),
+        norito::json!({ "name": "iroha.health", "arguments": { "extra": true } }),
+        norito::json!({ "name": "iroha.health", "arguments": [] }),
+    ];
+    let params = Map::from([("calls".into(), Value::Array(calls.to_vec()))]);
+    let batch = handle_tools_call_batch(None, app.clone(), &headers, &params).await;
+    let results = batch
+        .pointer("/result/results")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(results.len(), calls.len());
+    for (i, call) in calls.iter().enumerate() {
+        let single =
+            handle_tools_call(None, app.clone(), &headers, call.as_object().unwrap()).await;
+        if i < 3 {
+            assert_eq!(single.get("error"), results[i].get("error"));
+            let expected = if i < 2 {
+                "dispatch_capacity_exhausted"
+            } else {
+                "tool_schema_validation_failed"
+            };
+            assert_eq!(
+                single
+                    .pointer("/error/data/error_code")
+                    .and_then(Value::as_str),
+                Some(expected)
+            );
+        } else {
+            assert_eq!(
+                single.pointer("/error/message").and_then(Value::as_str),
+                Some("tools/call params.arguments must be an object")
+            );
+            assert_eq!(
+                results[i].pointer("/error/message").and_then(Value::as_str),
+                Some("batch item `arguments` must be an object")
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn batch_moves_mixed_results_without_changing_wire_bytes_or_admission() {
+    let mut app = mk_app_state_for_tests();
+    Arc::get_mut(&mut app).unwrap().mcp_tools = Arc::new(vec![iroha_health_tool()]);
+    let router = axum::Router::new().route(
+        "/health",
+        axum::routing::get(|| async {
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"values":[-9223372036854775808,18446744073709551615,340282366920938463463374607431768211455,-0.0,1e-300,"line\n⛄"]}"#,
+            )
+        }),
+    );
+    let _router_owner = app.mcp_dispatch_router.install(router);
+    let calls = [
+        norito::json!({ "name": "iroha.health" }),
+        norito::json!({ "name": "unknown.tool" }),
+    ];
+    let headers = HeaderMap::new();
+    let mut items = Vec::new();
+    for (call, field) in calls.iter().zip(["result", "error"]) {
+        let single =
+            handle_tools_call(None, app.clone(), &headers, call.as_object().unwrap()).await;
+        let value = single.get(field).unwrap();
+        if field == "result" {
+            assert_eq!(
+                value
+                    .pointer("/structuredContent/body/values/2")
+                    .and_then(Value::as_u128),
+                Some(u128::MAX)
+            );
+            items.push(norito::json!({ "result": value }));
+        } else {
+            items.push(norito::json!({ "error": value }));
+        }
+    }
+    let exact = json::to_string(&items).unwrap().len();
+    let id = Some(Value::from("batch-1"));
+    let expected = jsonrpc_result_response(id.clone(), norito::json!({ "results": items }));
+    let params = Map::from([("calls".into(), Value::Array(calls.into()))]);
+    Arc::get_mut(&mut app).unwrap().mcp.max_request_bytes = exact;
+    let actual = handle_tools_call_batch(id.clone(), app.clone(), &headers, &params).await;
+    assert_eq!(
+        json::to_vec(&actual).unwrap(),
+        json::to_vec(&expected).unwrap()
+    );
+    Arc::get_mut(&mut app).unwrap().mcp.max_request_bytes = exact - 1;
+    let rejected = handle_tools_call_batch(id.clone(), app, &headers, &params).await;
+    assert_eq!(rejected, jsonrpc_response_too_large(id, exact - 1));
+}
+
+#[tokio::test]
 async fn long_poll_quota_preserves_capacity_for_bounded_tools() {
     assert_eq!(long_poll_dispatch_capacity(32), 8);
     assert_eq!(long_poll_dispatch_capacity(1), 0);
@@ -851,10 +1089,10 @@ async fn long_poll_quota_preserves_capacity_for_bounded_tools() {
         state.mcp.max_inflight_dispatches = std::num::NonZeroUsize::new(2).expect("nonzero");
         state.mcp.profile = ToriiMcpProfile::Writer;
         state.mcp_tools = std::sync::Arc::new(vec![
-            iroha_health_tool(),
-            iroha_transactions_wait_tool(),
-            iroha_transactions_submit_and_wait_tool(),
             iroha_contracts_call_and_wait_tool(),
+            iroha_health_tool(),
+            iroha_transactions_submit_and_wait_tool(),
+            iroha_transactions_wait_tool(),
         ]);
         state.mcp_dispatch_inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         state.mcp_long_poll_inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -881,13 +1119,12 @@ async fn long_poll_quota_preserves_capacity_for_bounded_tools() {
             norito::json!({ "body": {} }),
         ),
     ] {
-        let arguments = arguments.as_object().expect("object arguments");
         let wait_response = handle_named_tool_call(
             Some(Value::from(id)),
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             name,
-            arguments,
+            &arguments,
         )
         .await;
         assert_eq!(
@@ -905,7 +1142,7 @@ async fn long_poll_quota_preserves_capacity_for_bounded_tools() {
         app,
         &HeaderMap::new(),
         "iroha.health",
-        &Map::new(),
+        &Value::Object(Map::new()),
     )
     .await;
     assert!(
@@ -974,7 +1211,6 @@ async fn real_long_poll_cannot_starve_bounded_dispatch_and_releases_both_permits
         "timeout_ms": 1,
         "poll_interval_ms": 100
     });
-    let wait_arguments = wait_arguments.as_object().expect("wait arguments").clone();
     let wait_app = std::sync::Arc::clone(&app);
     let first_wait = tokio::spawn(async move {
         handle_named_tool_call(
@@ -1002,9 +1238,7 @@ async fn real_long_poll_cannot_starve_bounded_dispatch_and_releases_both_permits
         std::sync::Arc::clone(&app),
         &HeaderMap::new(),
         "iroha.transactions.wait",
-        second_wait_arguments
-            .as_object()
-            .expect("second wait arguments"),
+        &second_wait_arguments,
     )
     .await;
     assert_eq!(
@@ -1020,7 +1254,7 @@ async fn real_long_poll_cannot_starve_bounded_dispatch_and_releases_both_permits
         std::sync::Arc::clone(&app),
         &HeaderMap::new(),
         "iroha.health",
-        &Map::new(),
+        &Value::Object(Map::new()),
     )
     .await;
     assert!(health.get("result").is_some());
@@ -1300,9 +1534,7 @@ async fn faucet_tools_reject_noncanonical_argument_shapes_before_dispatch() {
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             name,
-            invalid_arguments
-                .as_object()
-                .expect("invalid arguments object"),
+            &invalid_arguments,
         )
         .await;
         assert_eq!(
@@ -1901,25 +2133,50 @@ fn anonymous_or_invalid_tokens_have_no_cancellation_identity() {
     );
 }
 #[test]
-fn stateless_discovery_includes_toolset_version() {
-    let tool = sample_tool("iroha.health", Method::GET, ToolEffect::Read);
-    let refs = vec![&tool];
-    let payload = modern_discovery_payload(&refs);
-    let toolset_version = payload
-        .get("capabilities")
-        .and_then(|caps| caps.get("extensions"))
-        .and_then(|extensions| extensions.get("org.hyperledger.iroha/tools"))
-        .and_then(|tools| tools.get("toolsetVersion"))
-        .and_then(Value::as_str)
-        .expect("toolsetVersion");
-    assert!(
-        !toolset_version.is_empty(),
-        "toolsetVersion must not be empty"
-    );
-    assert_eq!(
-        payload.get("supportedVersions"),
-        Some(&norito::json!([(protocol::MODERN_PROTOCOL_VERSION)]))
-    );
+fn discovery_reuses_each_nodes_visible_descriptors_and_exact_version() {
+    let tools = Arc::new(vec![iroha_health_tool(), iroha_parameters_get_tool()]);
+    let mut all = mk_app_state_for_tests();
+    Arc::get_mut(&mut all).expect("unique state").mcp_tools = Arc::clone(&tools);
+    let mut restricted = mk_app_state_for_tests();
+    let state = Arc::get_mut(&mut restricted).expect("unique state");
+    state.mcp_tools = Arc::clone(&tools);
+    state.mcp.deny_tool_prefixes = vec!["iroha.parameters.".into()];
+
+    for (app, visible) in [(&all, &tools[..]), (&restricted, &tools[..1])] {
+        let expected: Vec<_> = visible.iter().map(ToolSpec::descriptor).collect();
+        let mut bytes = Vec::new();
+        for descriptor in &expected {
+            bytes.extend_from_slice(json::to_string(descriptor).unwrap().as_bytes());
+            bytes.push(b'\n');
+        }
+        let version = blake3::hash(&bytes).to_hex().to_string();
+        assert!(app.mcp_discovery_catalog.get().is_none());
+        let page = handle_tools_list(None, app, &Map::new());
+        let catalog = app
+            .mcp_discovery_catalog
+            .get()
+            .expect("first list initialized catalog");
+        assert!(std::ptr::eq(catalog, discovery_catalog(app)));
+        assert_eq!(catalog.descriptors, expected);
+        assert_eq!(catalog.toolset_version, version);
+        assert_eq!(page.pointer("/result/tools"), Some(&Value::Array(expected)));
+        assert_eq!(
+            page.pointer("/result/_meta/iroha/toolsetVersion")
+                .and_then(Value::as_str),
+            Some(version.as_str())
+        );
+        let payload = modern_discovery_payload(&catalog.toolset_version);
+        assert_eq!(
+            payload
+                .pointer("/capabilities/extensions/org.hyperledger.iroha~1tools/toolsetVersion")
+                .and_then(Value::as_str),
+            Some(version.as_str())
+        );
+        assert_eq!(
+            payload.get("supportedVersions"),
+            Some(&norito::json!([(protocol::MODERN_PROTOCOL_VERSION)]))
+        );
+    }
 }
 #[test]
 fn origin_and_protocol_headers_reject_ambiguous_values() {
@@ -2009,9 +2266,37 @@ fn sanitize_tool_input_schema_preserves_top_level_combinators() {
     );
 }
 #[test]
+fn prepared_validation_schema_follows_catalog_auth_overlays() {
+    let mut tool = ToolSpec::route(
+        "iroha.tests.release".into(),
+        "test".into(),
+        ToolEffect::Operator,
+        Method::GET,
+        route_catalog::runtime_governance::RUNTIME_RELEASE
+            .path()
+            .into(),
+        norito::json!({ "type": "object", "properties": {} }),
+    );
+    let initial = tool.validation_schema();
+    assert!(std::ptr::eq(initial, tool.validation_schema()));
+    assert!(initial.get("required").is_none());
+    let empty = Value::Object(Map::new());
+    assert!(validate_tool_arguments(&tool, &empty).is_ok());
+
+    apply_catalog_auth_schemas_to_tools(std::slice::from_mut(&mut tool), CATALOG_PROJECTION_GROUPS);
+    let expected = sanitize_tool_input_schema(&tool.input_schema);
+    assert_eq!(tool.validation_schema(), &expected);
+    assert_eq!(expected.get("required"), Some(&norito::json!(["headers"])));
+    assert_eq!(
+        expand_advertised_schema_refs(&tool.descriptor()["inputSchema"]),
+        expected
+    );
+    assert!(validate_tool_arguments(&tool, &empty).is_err());
+}
+#[test]
 fn tool_argument_schema_validation_enforces_security_relevant_keywords() {
     let mut tool = sample_tool("iroha.schema-test", Method::POST, ToolEffect::Write);
-    tool.input_schema = norito::json!({
+    *tool.input_schema.source_mut() = norito::json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["label", "count"],
@@ -2027,7 +2312,7 @@ fn tool_argument_schema_validation_enforces_security_relevant_keywords() {
         ]
     });
     let valid = norito::json!({ "label": "ok", "count": 2, "alpha": "yes" });
-    assert!(validate_tool_arguments(&tool, valid.as_object().expect("object")).is_ok());
+    assert!(validate_tool_arguments(&tool, &valid).is_ok());
     for invalid in [
         norito::json!({ "label": "UP", "count": 2, "alpha": "yes" }),
         norito::json!({ "label": "ok", "count": 4, "alpha": "yes" }),
@@ -2035,7 +2320,7 @@ fn tool_argument_schema_validation_enforces_security_relevant_keywords() {
         norito::json!({ "label": "ok", "count": 2, "alpha": "yes", "hidden": true }),
     ] {
         assert!(
-            validate_tool_arguments(&tool, invalid.as_object().expect("object")).is_err(),
+            validate_tool_arguments(&tool, &invalid).is_err(),
             "invalid arguments passed: {invalid:?}"
         );
     }
@@ -2043,7 +2328,7 @@ fn tool_argument_schema_validation_enforces_security_relevant_keywords() {
 #[test]
 fn conditional_schema_validation_selects_nested_or_flat_branch() {
     let mut tool = sample_tool("iroha.schema-test", Method::POST, ToolEffect::Write);
-    tool.input_schema = norito::json!({
+    *tool.input_schema.source_mut() = norito::json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["headers"],
@@ -2070,7 +2355,7 @@ fn conditional_schema_validation_selects_nested_or_flat_branch() {
         norito::json!({ "body": { "value": "nested" }, "headers": {} }),
         norito::json!({ "value": "flat", "headers": {} }),
     ] {
-        validate_tool_arguments(&tool, valid.as_object().expect("object"))
+        validate_tool_arguments(&tool, &valid)
             .unwrap_or_else(|error| panic!("valid conditional branch failed: {error}"));
     }
     for invalid in [
@@ -2078,7 +2363,7 @@ fn conditional_schema_validation_selects_nested_or_flat_branch() {
         norito::json!({ "headers": {} }),
     ] {
         assert!(
-            validate_tool_arguments(&tool, invalid.as_object().expect("object")).is_err(),
+            validate_tool_arguments(&tool, &invalid).is_err(),
             "invalid conditional branch passed: {invalid:?}"
         );
     }
@@ -2086,7 +2371,7 @@ fn conditional_schema_validation_selects_nested_or_flat_branch() {
 #[test]
 fn nonzero_hex_pattern_is_enforced_without_regex_lookaround() {
     let mut tool = sample_tool("iroha.schema-test", Method::POST, ToolEffect::Write);
-    tool.input_schema = norito::json!({
+    *tool.input_schema.source_mut() = norito::json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["signature"],
@@ -2097,13 +2382,63 @@ fn nonzero_hex_pattern_is_enforced_without_regex_lookaround() {
     for invalid in ["0000", "0A0", "0a0b", "GG"] {
         let arguments = norito::json!({ "signature": invalid });
         assert!(
-            validate_tool_arguments(&tool, arguments.as_object().expect("object")).is_err(),
+            validate_tool_arguments(&tool, &arguments).is_err(),
             "invalid signature passed: {invalid}"
         );
     }
     let valid = norito::json!({ "signature": "000A" });
-    assert!(validate_tool_arguments(&tool, valid.as_object().expect("object")).is_ok());
+    assert!(validate_tool_arguments(&tool, &valid).is_ok());
 }
+#[test]
+fn string_length_bounds_preserve_unicode_scalars_and_first_error() {
+    for text in ["", "ascii", "éé", "漢字", "🦀🦀", "aé漢🦀", "e\u{0301}"] {
+        let value = Value::from(text);
+        let count = text.chars().count() as u64;
+        for min in 0..=6_u64 {
+            for max in 0..=6_u64 {
+                let schema = norito::json!({ "minLength": min, "maxLength": max });
+                let expected = if count < min {
+                    Err("x is shorter than the advertised minimum")
+                } else if count > max {
+                    Err("x is longer than the advertised maximum")
+                } else {
+                    Ok(())
+                };
+                let result = validate_json_schema_value(&schema, &value, "x");
+                assert_eq!(
+                    result.as_ref().map(|_| ()).map_err(String::as_str),
+                    expected,
+                    "text={text:?} min={min} max={max}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn one_of_requires_exactly_one_matching_branch_in_any_position() {
+    let value = Value::from("accepted");
+    for mask in 0..16_u32 {
+        let branches = (0..4)
+            .map(|i| {
+                norito::json!({
+                    "const": (if mask & (1 << i) == 0 { "different" } else { "accepted" })
+                })
+            })
+            .collect::<Vec<_>>();
+        let result =
+            validate_json_schema_value(&norito::json!({ "oneOf": (branches) }), &value, "x");
+        if mask.count_ones() == 1 {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "x must match exactly one advertised schema"
+            );
+        }
+    }
+}
+
 #[test]
 fn fixed_header_patterns_match_regex_for_ascii_and_unicode() {
     for pattern in ["^[!-~]+$", "^(0|[1-9][0-9]*)$"] {
@@ -2227,7 +2562,7 @@ fn fixed_header_fast_paths_preserve_other_patterns_and_errors() {
 #[test]
 fn unsupported_schema_pattern_fails_registry_validation() {
     let mut tool = sample_tool("iroha.schema-test", Method::POST, ToolEffect::Write);
-    tool.input_schema = norito::json!({
+    *tool.input_schema.source_mut() = norito::json!({
         "type": "object",
         "properties": {
             "value": { "type": "string", "pattern": "(?=unsupported)" }
@@ -2242,7 +2577,7 @@ fn unsupported_schema_pattern_fails_registry_validation() {
 #[test]
 fn unresolved_input_schema_ref_fails_registry_validation() {
     let mut tool = sample_tool("iroha.schema-test", Method::POST, ToolEffect::Write);
-    tool.input_schema = norito::json!({
+    *tool.input_schema.source_mut() = norito::json!({
         "type": "object",
         "properties": {
             "body": { "$ref": "#/components/schemas/Missing" }
@@ -2497,16 +2832,16 @@ async fn disabled_faucet_tools_are_omitted_and_rejected_at_runtime() {
     assert!(state.account_faucet.is_none());
     state.mcp.profile = ToriiMcpProfile::Writer;
     state.mcp_tools = std::sync::Arc::new(vec![
-        iroha_health_tool(),
         iroha_accounts_faucet_policy_tool(),
         iroha_accounts_faucet_prepare_tool(),
         iroha_accounts_faucet_submit_tool(),
+        iroha_health_tool(),
     ]);
-    let visible = visible_tools_for_app(&app);
     assert_eq!(
-        visible
+        discovery_catalog(&app)
+            .descriptors
             .iter()
-            .map(|tool| tool.name.as_str())
+            .map(|descriptor| descriptor["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["iroha.health"]
     );
@@ -2520,7 +2855,7 @@ async fn disabled_faucet_tools_are_omitted_and_rejected_at_runtime() {
             std::sync::Arc::clone(&app),
             &HeaderMap::new(),
             name,
-            &Map::new(),
+            &Value::Object(Map::new()),
         )
         .await;
         assert_eq!(
@@ -2569,11 +2904,11 @@ fn raw_body_tool_requires_the_body_object() {
         "manifest": { "payload_hash": "ABC" },
         "chunk": [1, 2, 3]
     });
-    validate_tool_arguments(&tool, payload.as_object().expect("object"))
+    validate_tool_arguments(&tool, &payload)
         .expect_err("top-level payload fields are not a request body");
     let arguments = norito::json!({ "body": (payload.clone()) });
+    validate_tool_arguments(&tool, &arguments).expect("body matches advertised schema");
     let arguments = arguments.as_object().expect("object");
-    validate_tool_arguments(&tool, arguments).expect("body matches advertised schema");
     let body = build_required_object_body(arguments).expect("body is an object");
     let encoded = encode_mcp_json_body(&body, "test body").expect("encode body");
     let decoded: Value = json::from_slice(&encoded).expect("decode body");
@@ -2746,7 +3081,12 @@ fn get_tools_follow_exact_catalog_operator_authorization() {
             catalog_descriptor_for_method_path(CATALOG_PROJECTION_GROUPS, method, path_template)
                 .is_some_and(catalog_route_requires_operator);
         let expected = catalog_requires_operator || effect == ToolEffect::Operator;
-        assert_eq!(tool_requires_operator(tool), expected, "{}", tool.name);
+        assert_eq!(
+            tool_semantics(tool).authority() == AuthorityClass::Operator,
+            expected,
+            "{}",
+            tool.name
+        );
     }
     for route in CATALOG_PROJECTION_GROUPS
         .iter()
@@ -2763,7 +3103,7 @@ fn get_tools_follow_exact_catalog_operator_authorization() {
                     .is_some_and(|(_, method, path_template)| {
                         method == Method::GET
                             && path_template == route.path()
-                            && tool_requires_operator(tool)
+                            && tool_semantics(tool).authority() == AuthorityClass::Operator
                     })
             }),
             "compiled operator GET is missing an operator-only MCP tool: {}",
@@ -3027,11 +3367,11 @@ fn generated_projection_schema_bounds_selector_work() {
     );
 
     let mut tool = sample_tool("iroha.projection-test", Method::GET, ToolEffect::Read);
-    tool.input_schema = schema;
+    *tool.input_schema.source_mut() = schema;
     let validate_projection = |projection| {
         let mut arguments = Map::new();
         arguments.insert("project".to_owned(), projection);
-        validate_tool_arguments(&tool, &arguments)
+        validate_tool_arguments(&tool, &Value::Object(arguments))
     };
     assert!(validate_projection(norito::json!(["id", "name"])).is_ok());
     assert!(validate_projection(norito::json!(["id", "id"])).is_err());
@@ -3136,12 +3476,12 @@ fn faucet_policy_tool_is_read_only_and_runtime_gated() {
     assert_eq!(method, &Method::GET);
     assert_eq!(path, "/v1/accounts/faucet/policy");
     assert!(is_tool_allowed_by_policy(&cfg, policy));
-    assert!(validate_tool_arguments(policy, &Map::new()).is_ok());
+    assert!(validate_tool_arguments(policy, &Value::Object(Map::new())).is_ok());
     for field in ["authority", "private_key", "amount", "body", "url"] {
         let mut arguments = Map::new();
         arguments.insert(field.to_owned(), Value::String("untrusted".to_owned()));
         assert!(
-            validate_tool_arguments(policy, &arguments).is_err(),
+            validate_tool_arguments(policy, &Value::Object(arguments)).is_err(),
             "{field}"
         );
     }

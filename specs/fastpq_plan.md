@@ -99,9 +99,11 @@ owners. Unknown device completion quarantines retained buffers and blocks new
 proof admission for the rest of that process; recovery requires a fresh process.
 
 Same-attempt internal-node caches are bound to immutable context and original
-roots. Selected leaves and siblings are recomputed after queries are chosen
-(rows at their own points, coefficient oracles by stripe); each opening
-reconstructs the committed root. The resource plan includes
+roots. The prover retains odd internal levels and the root, and checks write
+coverage at every level. After query selection it regenerates selected leaves
+(rows at their own points, coefficient oracles by stripe) and reconstructs
+each omitted internal sibling from its two retained children. Every opening
+must reconstruct the committed root. The resource plan includes
 retained nodes, coverage, pending owners and opening scratch together. The cache
 does not change entropy order, committed polynomials, transcript or proof bytes.
 

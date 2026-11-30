@@ -37,18 +37,20 @@ use std::{
     fmt::Write as _,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, LazyLock, Mutex, RwLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 use tower::ServiceExt as _;
 mod collection_query_tools;
 mod connect_session_tools;
 mod contract_view_tools;
+mod dispatch_routes;
 mod governance_ballot_tools;
 mod protocol;
 mod registry;
 mod resources;
 mod response;
+mod tool_pages;
 mod transaction_artifacts;
 use collection_query_tools::{
     CollectionQueryShape, collection_get_route, collection_post_body, collection_query_tool,
@@ -308,7 +310,37 @@ pub struct ToolSpec {
     pub(crate) name: String,
     pub(crate) description: String,
     backing: ToolBacking,
-    pub(crate) input_schema: Value,
+    input_schema: ToolInputSchema,
+}
+
+/// Registry overlays edit the source. Dispatch and discovery share its prepared validation schema.
+#[derive(Debug, Clone)]
+struct ToolInputSchema {
+    source: Value,
+    validation: OnceLock<Value>,
+}
+
+impl ToolInputSchema {
+    fn new(source: Value) -> Self {
+        Self {
+            source,
+            validation: OnceLock::new(),
+        }
+    }
+
+    /// A catalog overlay can change both the advertised and enforced constraints.
+    fn source_mut(&mut self) -> &mut Value {
+        let _ = self.validation.take();
+        &mut self.source
+    }
+}
+
+impl std::ops::Deref for ToolInputSchema {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.source
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolEffect {
@@ -587,7 +619,7 @@ impl ToolSpec {
                 method,
                 path_template,
             },
-            input_schema,
+            input_schema: ToolInputSchema::new(input_schema),
         }
     }
 
@@ -596,7 +628,7 @@ impl ToolSpec {
             name: tool.name().to_owned(),
             description,
             backing: ToolBacking::InProcess(tool),
-            input_schema,
+            input_schema: ToolInputSchema::new(input_schema),
         }
     }
 
@@ -616,6 +648,12 @@ impl ToolSpec {
         Some((*effect, method, path_template.as_str()))
     }
 
+    fn validation_schema(&self) -> &Value {
+        self.input_schema
+            .validation
+            .get_or_init(|| sanitize_tool_input_schema(&self.input_schema))
+    }
+
     pub(crate) fn descriptor(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("name".into(), Value::String(self.name.clone()));
@@ -625,7 +663,7 @@ impl ToolSpec {
         );
         obj.insert(
             "inputSchema".into(),
-            advertised_tool_input_schema(&self.input_schema),
+            advertised_tool_input_schema(self.validation_schema()),
         );
         obj.insert("outputSchema".into(), default_tool_output_schema());
         let semantics = tool_semantics(self);
@@ -642,8 +680,7 @@ impl ToolSpec {
 
 fn tool_route_auth_metadata(tool: &ToolSpec) -> Option<Value> {
     let (_, method, path_template) = tool.route_backing()?;
-    let descriptor =
-        catalog_descriptor_for_method_path(CATALOG_PROJECTION_GROUPS, method, path_template)?;
+    let descriptor = DISPATCH_ROUTE_INDEX.exact(method, path_template)?;
     Some(norito::json!({
         "schemaVersion": (descriptor.auth_metadata_schema_version()),
         "stableRouteId": (descriptor.stable_route_id()),
@@ -660,8 +697,7 @@ fn tool_semantics(tool: &ToolSpec) -> ToolSemantics {
             path_template,
         } => (*effect, method, path_template.as_str()),
     };
-    let route =
-        catalog_descriptor_for_method_path(CATALOG_PROJECTION_GROUPS, method, path_template);
+    let route = DISPATCH_ROUTE_INDEX.exact(method, path_template);
     let operation = match effect {
         ToolEffect::Read => OperationKind::Observe,
         ToolEffect::BuildInstruction => OperationKind::Construct,
@@ -755,7 +791,7 @@ fn visit_schema_children(schema: &mut Map, depth: usize, mut visit: impl FnMut(&
     }
 }
 
-fn advertised_tool_input_schema(schema: &Value) -> Value {
+fn advertised_tool_input_schema(sanitized: &Value) -> Value {
     // Norito permits 32 nested JSON containers. Keep each schema segment within
     // 12 containers, including its root/$defs placement, leaving space for the
     // descriptor, JSON-RPC envelope, and literal keyword values. Literal data
@@ -819,8 +855,7 @@ fn advertised_tool_input_schema(schema: &Value) -> Value {
         }
     }
 
-    let original = sanitize_tool_input_schema(schema);
-    let mut advertised = original.clone();
+    let mut advertised = sanitized.clone();
     let mut reserved = advertised
         .get("$defs")
         .and_then(Value::as_object)
@@ -839,7 +874,7 @@ fn advertised_tool_input_schema(schema: &Value) -> Value {
     // Registry schemas are expanded and ref-free. Preserve any future resource
     // identifiers verbatim rather than changing their reference resolution base.
     if scoped_references {
-        return original;
+        return sanitized.clone();
     }
     if !definitions.is_empty() {
         let root = advertised.as_object_mut().expect("factored schema object");
@@ -980,7 +1015,7 @@ static VALIDATED_MCP_ROUTE_CATALOG: LazyLock<()> = LazyLock::new(|| {
         }
     }
 });
-/// Build the MCP tool registry from `OpenAPI` operations.
+/// Build the MCP tool registry in strictly increasing tool-name order for dispatch and pagination.
 pub fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp) -> Vec<ToolSpec> {
     LazyLock::force(&VALIDATED_MCP_ROUTE_CATALOG);
     let mut tools = Vec::new();
@@ -1344,16 +1379,6 @@ fn operator_auth_headers_schema() -> Value {
         "description": "Complete exact-network operator signature tuple for the exact target method, path, query, and body."
     })
 }
-fn visible_tools_for_policy<'a>(
-    cfg: &iroha_config::parameters::actual::ToriiMcp,
-    tools: &'a [ToolSpec],
-) -> Vec<&'a ToolSpec> {
-    tools
-        .iter()
-        .filter(|tool| is_tool_allowed_by_policy(cfg, tool))
-        .collect()
-}
-
 fn tool_is_runtime_available(app: &SharedAppState, tool: &ToolSpec) -> bool {
     if matches!(
         tool.name.as_str(),
@@ -1369,11 +1394,39 @@ fn tool_is_runtime_available(app: &SharedAppState, tool: &ToolSpec) -> bool {
     true
 }
 
-fn visible_tools_for_app(app: &SharedAppState) -> Vec<&ToolSpec> {
-    visible_tools_for_policy(&app.mcp, app.mcp_tools.as_slice())
-        .into_iter()
-        .filter(|tool| tool_is_runtime_available(app, tool))
-        .collect()
+fn visible_tools_for_app(app: &SharedAppState) -> impl Iterator<Item = &ToolSpec> {
+    app.mcp_tools.iter().filter(|tool| {
+        is_tool_allowed_by_policy(&app.mcp, tool) && tool_is_runtime_available(app, tool)
+    })
+}
+
+/// Advertised descriptors for one node's immutable tool registry, policy and runtime configuration.
+pub(super) struct DiscoveryCatalog {
+    descriptors: Vec<Value>,
+    page_index: tool_pages::PageIndex,
+    toolset_version: String,
+}
+
+fn discovery_catalog(app: &SharedAppState) -> &DiscoveryCatalog {
+    app.mcp_discovery_catalog.get_or_init(|| {
+        let mut hasher = Blake3Hasher::new();
+        let descriptors: Vec<_> = visible_tools_for_app(app)
+            .map(|tool| {
+                let descriptor = tool.descriptor();
+                match norito::json::to_string(&descriptor) {
+                    Ok(rendered) => hasher.update(rendered.as_bytes()),
+                    Err(_) => hasher.update(tool.name.as_bytes()),
+                };
+                hasher.update(b"\n");
+                descriptor
+            })
+            .collect();
+        DiscoveryCatalog {
+            page_index: tool_pages::PageIndex::new(&descriptors),
+            descriptors,
+            toolset_version: hasher.finalize().to_hex().to_string(),
+        }
+    })
 }
 
 fn server_info_payload() -> Map {
@@ -1385,8 +1438,7 @@ fn server_info_payload() -> Map {
     );
     server_info
 }
-fn modern_discovery_payload(tools: &[&ToolSpec]) -> Value {
-    let toolset_version = compute_toolset_version(tools);
+fn modern_discovery_payload(toolset_version: &str) -> Value {
     let mut tools_capability = Map::new();
     tools_capability.insert("listChanged".into(), Value::Bool(false));
     let mut capabilities = Map::new();
@@ -1431,27 +1483,17 @@ fn default_tool_output_schema() -> Value {
         "additionalProperties": true
     })
 }
-fn compute_toolset_version(tools: &[&ToolSpec]) -> String {
-    let mut hasher = Blake3Hasher::new();
-    for tool in tools {
-        let rendered =
-            norito::json::to_string(&tool.descriptor()).unwrap_or_else(|_| tool.name.clone());
-        hasher.update(rendered.as_bytes());
-        hasher.update(&[0x0a]);
-    }
-    hasher.finalize().to_hex().to_string()
-}
 fn is_tool_allowed_by_policy(
     cfg: &iroha_config::parameters::actual::ToriiMcp,
     tool: &ToolSpec,
 ) -> bool {
     use iroha_config::parameters::actual::ToriiMcpProfile;
-    if tool_requires_operator(tool)
+    let semantics = tool_semantics(tool);
+    if semantics.authority() == AuthorityClass::Operator
         && !(cfg.expose_operator_routes && cfg.profile == ToriiMcpProfile::Operator)
     {
         return false;
     }
-    let semantics = tool_semantics(tool);
     let profile_allowed = match (cfg.profile, semantics.operation(), semantics.authority()) {
         (ToriiMcpProfile::Writer, _, AuthorityClass::Operator)
         | (ToriiMcpProfile::ReadOnly, OperationKind::Mutate, _) => false,
@@ -1922,10 +1964,9 @@ pub async fn handle_validated_jsonrpc_request(
                 .and_then(Value::as_object)
                 .is_some_and(|params| params.len() == 1 && params.contains_key("_meta"));
             if only_meta {
-                let visible_tools = visible_tools_for_app(&app);
                 JsonRpcRequestOutcome::Response(jsonrpc_result_response(
                     id,
-                    modern_discovery_payload(&visible_tools),
+                    modern_discovery_payload(&discovery_catalog(&app).toolset_version),
                 ))
             } else {
                 JsonRpcRequestOutcome::Response(jsonrpc_error_response(
@@ -2169,13 +2210,14 @@ fn is_jsonrpc_id(id: &Value) -> bool {
     }
 }
 fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> Value {
-    let visible_tools = visible_tools_for_app(app);
-    let toolset_version = compute_toolset_version(&visible_tools);
+    let catalog = discovery_catalog(app);
+    let visible_tools = &catalog.descriptors;
+    let toolset_version = catalog.toolset_version.as_str();
     let list_changed = params
         .get("toolsetVersion")
         .and_then(Value::as_str)
         .is_some_and(|client| client != toolset_version);
-    let requested_start = match params.get("cursor") {
+    let start = match params.get("cursor") {
         None => 0,
         Some(Value::String(cursor)) => match cursor.parse::<usize>() {
             Ok(start) if start <= visible_tools.len() => start,
@@ -2197,75 +2239,71 @@ fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> V
             );
         }
     };
-    let start = requested_start;
-    let page_size = app.mcp.max_tools_per_list.max(1);
-    let limit = start.saturating_add(page_size).min(visible_tools.len());
-    let mut tools = Vec::new();
-    let mut tools_bytes = 0_usize;
     let mut response =
-        tools_list_page_response(id.clone(), Vec::new(), None, &toolset_version, list_changed);
-    for (index, tool) in visible_tools.iter().enumerate().take(limit).skip(start) {
-        let next_cursor = (index + 1 < visible_tools.len()).then_some(index + 1);
-        let mut candidate = tools_list_page_response(
+        tools_list_page_response(id.clone(), Vec::new(), None, toolset_version, list_changed);
+    if start == visible_tools.len() {
+        return response;
+    }
+    let max_bytes = app.mcp.max_request_bytes;
+    let limit = start
+        .saturating_add(app.mcp.max_tools_per_list.max(1))
+        .min(visible_tools.len());
+    let envelope_bytes = bounded_json_value_len(&response, usize::MAX)
+        .expect("tools/list envelope contains only fixed metadata and a validated scalar id");
+    let end =
+        catalog
+            .page_index
+            .fitting_end(start, limit, max_bytes.saturating_sub(envelope_bytes));
+
+    if end < limit && catalog.page_index.is_unmeasurable(end) {
+        // Preserve the first refusal from the bounded writer: a small byte cap
+        // can be reached before an unsupported nested value in the same tool.
+        let descriptor = &visible_tools[end];
+        let candidate = tools_list_page_response(
             id.clone(),
-            vec![tool.descriptor()],
-            next_cursor,
-            &toolset_version,
+            vec![descriptor.clone()],
+            (end + 1 < visible_tools.len()).then_some(end + 1),
+            toolset_version,
             list_changed,
         );
-        // Measure each descriptor at its actual JSON nesting depth, with the
-        // exact id, cursor and protocol metadata. Previously admitted tool bytes
-        // contribute additively, so pagination never repeatedly serializes them.
-        let separator = usize::from(!tools.is_empty());
-        let remaining = app
-            .mcp
-            .max_request_bytes
-            .checked_sub(tools_bytes)
-            .and_then(|remaining| remaining.checked_sub(separator));
-        let measured = remaining
-            .ok_or(BoundedJsonError::BodyTooLarge)
-            .and_then(|remaining| bounded_json_value_len(&candidate, remaining));
-        let candidate_bytes = match measured {
-            Ok(bytes) => bytes,
-            Err(BoundedJsonError::BodyTooLarge) if !tools.is_empty() => break,
-            Err(BoundedJsonError::BodyTooLarge) => {
-                return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
-            }
-            Err(error) => {
-                let error_class = match error {
-                    BoundedJsonError::Unsupported => "unsupported",
-                    BoundedJsonError::LengthMismatch => "length_mismatch",
-                    BoundedJsonError::AllocationFailed
-                    | BoundedJsonError::DecodeResource(_)
-                    | BoundedJsonError::ScopedDecodeResource(_) => "allocation_failed",
-                    BoundedJsonError::BodyTooLarge => unreachable!("handled above"),
-                };
-                return jsonrpc_error_response(
-                    id,
-                    JSONRPC_INTERNAL_ERROR,
-                    "MCP tool descriptor cannot be serialized within its response envelope",
-                    Some(norito::json!({
-                        "error_code": "response_serialization_failed",
-                        "tool": (tool.name.as_str()),
-                        "serialization_error": error_class
-                    })),
-                );
-            }
+        let remaining = max_bytes - catalog.page_index.bytes_before_next(start, end);
+        let error = bounded_json_value_len(&candidate, remaining)
+            .expect_err("unmeasurable descriptor in its tools/list envelope");
+        let error_class = match error {
+            BoundedJsonError::BodyTooLarge => None,
+            BoundedJsonError::Unsupported => Some("unsupported"),
+            BoundedJsonError::LengthMismatch => Some("length_mismatch"),
+            BoundedJsonError::AllocationFailed
+            | BoundedJsonError::DecodeResource(_)
+            | BoundedJsonError::ScopedDecodeResource(_) => Some("allocation_failed"),
         };
-        let descriptor = candidate
-            .pointer_mut("/result/tools")
-            .and_then(Value::as_array_mut)
-            .and_then(Vec::pop)
-            .expect("one measured tool descriptor");
-        let envelope_bytes = bounded_json_value_len(&candidate, app.mcp.max_request_bytes)
-            .expect("removing a measured descriptor cannot exceed its envelope bounds");
-        tools_bytes += separator + candidate_bytes - envelope_bytes;
-        tools.push(descriptor);
-        response = candidate;
+        if let Some(error_class) = error_class {
+            return jsonrpc_error_response(
+                id,
+                JSONRPC_INTERNAL_ERROR,
+                "MCP tool descriptor cannot be serialized within its response envelope",
+                Some(norito::json!({
+                    "error_code": "response_serialization_failed",
+                    "tool": (descriptor["name"].as_str().expect("advertised tool name")),
+                    "serialization_error": error_class
+                })),
+            );
+        }
     }
-    *response
-        .pointer_mut("/result/tools")
-        .expect("tools-list response has its exact tools slot") = Value::Array(tools);
+    if end == start {
+        return jsonrpc_response_too_large(id, max_bytes);
+    }
+    let result = response
+        .get_mut("result")
+        .and_then(Value::as_object_mut)
+        .expect("tools/list result");
+    result.insert(
+        "tools".into(),
+        Value::Array(visible_tools[start..end].to_vec()),
+    );
+    if end < visible_tools.len() {
+        result.insert("nextCursor".into(), Value::String(end.to_string()));
+    }
     response
 }
 
@@ -2308,10 +2346,10 @@ async fn handle_tools_call(
             None,
         );
     };
-    let empty_arguments = Map::new();
+    let empty_arguments = Value::Object(Map::new());
     let arguments = match params.get("arguments") {
         None => &empty_arguments,
-        Some(Value::Object(arguments)) => arguments,
+        Some(arguments @ Value::Object(_)) => arguments,
         Some(_) => {
             return jsonrpc_error_response(
                 id,
@@ -2329,7 +2367,7 @@ async fn handle_named_tool_call(
     app: SharedAppState,
     inbound_headers: &HeaderMap,
     name: &str,
-    arguments: &Map,
+    arguments: &Value,
 ) -> Value {
     let Some(tool_spec) = find_tool_spec_by_name(app.mcp_tools.as_slice(), name) else {
         return jsonrpc_error_response(
@@ -2366,6 +2404,9 @@ async fn handle_named_tool_call(
             })),
         );
     }
+    let arguments = arguments
+        .as_object()
+        .expect("validated tool arguments are an object");
     let _long_poll_permit = if is_long_poll_tool(name) {
         match app.mcp_long_poll_inflight.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
@@ -3091,9 +3132,8 @@ fn select_purpose_built_tool_dispatch<'a>(
         }),
     }
 }
-fn validate_tool_arguments(tool: &ToolSpec, arguments: &Map) -> Result<(), String> {
-    let schema = sanitize_tool_input_schema(&tool.input_schema);
-    validate_json_schema_value(&schema, &Value::Object(arguments.clone()), "arguments")
+fn validate_tool_arguments(tool: &ToolSpec, arguments: &Value) -> Result<(), String> {
+    validate_json_schema_value(tool.validation_schema(), arguments, "arguments")
 }
 fn validate_json_schema_value(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     let Some(schema) = schema.as_object() else {
@@ -3115,6 +3155,7 @@ fn validate_json_schema_value(schema: &Value, value: &Value, path: &str) -> Resu
         && branches
             .iter()
             .filter(|branch| validate_json_schema_value(branch, value, path).is_ok())
+            .take(2)
             .count()
             != 1
     {
@@ -3161,18 +3202,21 @@ fn validate_json_schema_value(schema: &Value, value: &Value, path: &str) -> Resu
         }
     }
     if let Some(text) = value.as_str() {
-        let length = text.chars().count() as u64;
-        if schema
-            .get("minLength")
-            .and_then(Value::as_u64)
-            .is_some_and(|minimum| length < minimum)
+        // A UTF-8 scalar occupies one to four bytes. Count scalars only when
+        // the interval [ceil(bytes / 4), bytes] straddles a requested bound.
+        let bytes = text.len() as u64;
+        let lower = bytes.div_ceil(4);
+        let mut exact = None;
+        let mut scalars = || *exact.get_or_insert_with(|| text.chars().count() as u64);
+        if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
+            && minimum > lower
+            && (minimum > bytes || scalars() < minimum)
         {
             return Err(format!("{path} is shorter than the advertised minimum"));
         }
-        if schema
-            .get("maxLength")
-            .and_then(Value::as_u64)
-            .is_some_and(|maximum| length > maximum)
+        if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
+            && maximum < bytes
+            && (maximum < lower || scalars() > maximum)
         {
             return Err(format!("{path} is longer than the advertised maximum"));
         }
@@ -3491,10 +3535,10 @@ async fn handle_tools_call_batch(
                 }
                 continue;
             };
-            let empty_arguments = Map::new();
+            let empty_arguments = Value::Object(Map::new());
             let arguments = match call_obj.get("arguments") {
                 None => &empty_arguments,
-                Some(Value::Object(arguments)) => arguments,
+                Some(arguments @ Value::Object(_)) => arguments,
                 Some(_) => {
                     let result = norito::json!({
                         "error": {
@@ -3511,36 +3555,23 @@ async fn handle_tools_call_batch(
             };
             let response =
                 handle_named_tool_call(None, app.clone(), inbound_headers, name, arguments).await;
-            let Value::Object(mut response) = response else {
-                let result = norito::json!({
+            let item = match response {
+                Value::Object(mut fields) => fields
+                    .remove_entry("result")
+                    .or_else(|| fields.remove_entry("error")),
+                _ => None,
+            };
+            if let Some(item) = item {
+                Value::Object(Map::from([item]))
+            } else {
+                norito::json!({
                     "error": {
                         "code": JSONRPC_INTERNAL_ERROR,
                         "message": "batch item returned malformed response",
                         "data": { "error_code": "internal_error" }
                     }
-                });
-                if results.try_push(result).is_err() {
-                    return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
-                }
-                continue;
-            };
-            response.remove("result").map_or_else(
-                || {
-                    response.remove("error").map_or_else(
-                        || {
-                            norito::json!({
-                                "error": {
-                                    "code": JSONRPC_INTERNAL_ERROR,
-                                    "message": "batch item returned malformed response",
-                                    "data": { "error_code": "internal_error" }
-                                }
-                            })
-                        },
-                        |error| norito::json!({ "error": error }),
-                    )
-                },
-                |result| norito::json!({ "result": result }),
-            )
+                })
+            }
         } else {
             norito::json!({
                 "error": {
@@ -3554,8 +3585,8 @@ async fn handle_tools_call_batch(
             return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
         }
     }
-    let results = results.into_values();
-    jsonrpc_result_response(id, norito::json!({ "results": (results) }))
+    let batch = Map::from([("results".into(), Value::Array(results.into_values()))]);
+    jsonrpc_result_response(id, Value::Object(batch))
 }
 fn mcp_tool_success(structured: Value) -> Value {
     let status = structured.get("status").and_then(Value::as_u64);
@@ -3573,19 +3604,10 @@ fn mcp_tool_success(structured: Value) -> Value {
         Some(code) => format!("http {code}"),
         None => "ok".to_owned(),
     };
-    norito::json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text
-            }
-        ],
-        "isError": is_http_error,
-        "structuredContent": structured
-    })
+    mcp_tool_result(text, is_http_error, structured)
 }
+
 fn mcp_tool_error(message: &str) -> Value {
-    let error_message = message.to_owned();
     let error_code = match message {
         TARGET_RESPONSE_TOO_LARGE_MESSAGE => MCP_RESPONSE_TOO_LARGE_CODE,
         TARGET_RESPONSE_READ_FAILED_MESSAGE => MCP_RESPONSE_READ_FAILED_CODE,
@@ -3594,21 +3616,25 @@ fn mcp_tool_error(message: &str) -> Value {
     };
     let envelope = error_envelope_value(
         error_code,
-        &error_message,
-        Some(norito::json!({
-            "layer": "mcp"
-        })),
+        message,
+        Some(Value::Object(Map::from([(
+            "layer".into(),
+            Value::from("mcp"),
+        )]))),
     );
-    norito::json!({
-        "content": [
-            {
-                "type": "text",
-                "text": message
-            }
-        ],
-        "isError": true,
-        "structuredContent": envelope
-    })
+    mcp_tool_result(message.to_owned(), true, envelope)
+}
+
+fn mcp_tool_result(text: String, is_error: bool, structured: Value) -> Value {
+    let content = Value::Object(Map::from([
+        ("type".into(), Value::from("text")),
+        ("text".into(), Value::String(text)),
+    ]));
+    Value::Object(Map::from([
+        ("content".into(), Value::Array(vec![content])),
+        ("isError".into(), Value::Bool(is_error)),
+        ("structuredContent".into(), structured),
+    ]))
 }
 fn parse_parameters(spec: &Value, value: Option<&Value>) -> Vec<ParameterInfo> {
     let Some(array) = value.and_then(Value::as_array) else {
@@ -3994,9 +4020,6 @@ fn catalog_route_requires_operator(route: &RouteDescriptor) -> bool {
                 | AuthenticationPolicy::OperatorCredentialExchange
         )
 }
-fn tool_requires_operator(tool: &ToolSpec) -> bool {
-    tool_semantics(tool).authority() == AuthorityClass::Operator
-}
 fn is_audited_protocol_handshake_tool(tool: &ToolSpec) -> bool {
     let Some((_, method, path_template)) = tool.route_backing() else {
         return false;
@@ -4036,7 +4059,7 @@ fn apply_catalog_auth_schemas_to_tools(tools: &mut [ToolSpec], groups: &[Catalog
         else {
             continue;
         };
-        let Some(schema) = tool.input_schema.as_object_mut() else {
+        let Some(schema) = tool.input_schema.source_mut().as_object_mut() else {
             continue;
         };
         let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
@@ -4123,13 +4146,13 @@ fn validate_tool_registry(
 ) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for tool in tools {
-        let advertised_schema = sanitize_tool_input_schema(&tool.input_schema);
+        let advertised_schema = tool.validation_schema();
         validate_advertised_schema_patterns(
-            &advertised_schema,
+            advertised_schema,
             &format!("tool `{}` input schema", tool.name),
         )?;
         reject_unresolved_schema_refs(
-            &advertised_schema,
+            advertised_schema,
             &format!("tool `{}` input schema", tool.name),
         )?;
         if !names.insert(tool.name.as_str()) {
@@ -4633,38 +4656,10 @@ fn catalog_descriptor_for_method_path(
         .flat_map(|group| group.routes)
         .find(|route| route.method() == method && route.path() == path)
 }
-fn catalog_descriptor_for_dispatch(
-    groups: &[CatalogProjectionGroup],
-    method: &Method,
-    path_and_query: &str,
-) -> Result<&'static RouteDescriptor, String> {
-    let method = catalog_method(method)
-        .ok_or_else(|| format!("MCP dispatch method is not catalogable: {method}"))?;
-    let path = path_and_query
-        .split_once('?')
-        .map_or(path_and_query, |(path, _)| path);
-    let routes = groups.iter().flat_map(|group| group.routes);
-    if let Some(exact) = routes
-        .clone()
-        .find(|route| route.method() == method && route.path() == path)
-    {
-        return Ok(exact);
-    }
-    let mut matches = routes
-        .filter(|route| route.method() == method && route_template_matches(route.path(), path));
-    let method_name = method.as_str();
-    let first = matches
-        .next()
-        .ok_or_else(|| format!("MCP dispatch target is not cataloged: {method_name} {path}"))?;
-    if let Some(second) = matches.next() {
-        return Err(format!(
-            "MCP dispatch target is ambiguous between `{}` and `{}`: {method_name} {path}",
-            first.path(),
-            second.path()
-        ));
-    }
-    Ok(first)
-}
+static DISPATCH_ROUTE_INDEX: LazyLock<dispatch_routes::DispatchRouteIndex> = LazyLock::new(|| {
+    LazyLock::force(&VALIDATED_MCP_ROUTE_CATALOG);
+    dispatch_routes::DispatchRouteIndex::new(CATALOG_PROJECTION_GROUPS)
+});
 fn route_template_matches(template: &str, path: &str) -> bool {
     let mut template_segments = template.trim_start_matches('/').split('/');
     let mut path_segments = path.trim_start_matches('/').split('/');
@@ -4775,7 +4770,10 @@ fn generated_operation_id(method: &str, path: &str) -> String {
     out.trim_matches('_').to_owned()
 }
 fn find_tool_spec_by_name<'a>(tools: &'a [ToolSpec], requested_name: &str) -> Option<&'a ToolSpec> {
-    tools.iter().find(|tool| tool.name == requested_name)
+    let index = tools
+        .binary_search_by(|tool| tool.name.as_str().cmp(requested_name))
+        .ok()?;
+    Some(&tools[index])
 }
 async fn dispatch_openapi_tool(
     app: &SharedAppState,
@@ -7571,8 +7569,7 @@ fn target_extra_header_policy(
     method: &Method,
     path_and_query: &str,
 ) -> Result<ExtraHeaderPolicy, String> {
-    let descriptor =
-        catalog_descriptor_for_dispatch(CATALOG_PROJECTION_GROUPS, method, path_and_query)?;
+    let descriptor = DISPATCH_ROUTE_INDEX.resolve(method, path_and_query)?;
     Ok(match descriptor.authentication() {
         AuthenticationPolicy::CanonicalAccountSignature => {
             ExtraHeaderPolicy::CanonicalAccountAuthentication
@@ -9414,6 +9411,7 @@ fn iroha_gov_post_tool_with_fields(
     let mut tool = iroha_gov_post_tool(name, description, path_template);
     let body = tool
         .input_schema
+        .source_mut()
         .as_object_mut()
         .and_then(|schema| schema.get_mut("properties"))
         .and_then(Value::as_object_mut)
@@ -10277,7 +10275,7 @@ mod tests {
                 .expect("simple manual GET tool must be route-backed");
             assert_eq!(effect, manual_tool_effect_from_name(&tool.name));
             assert_eq!(method, &Method::GET);
-            assert_eq!(tool.input_schema, expected_schema);
+            assert_eq!(*tool.input_schema, expected_schema);
             assert!(!tool.name.is_empty());
             assert!(!tool.description.is_empty());
             assert!(path_template.starts_with('/'));

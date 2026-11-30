@@ -19,7 +19,10 @@
 //! own owners. TODO: Independently qualify the complete composition argument.
 
 use super::polynomial_field::PolynomialField;
-use crate::{Error, Result, field::GoldilocksFp4V1 as F};
+use crate::{
+    Error, Result,
+    field::{GoldilocksFp4V1 as F, dot_base, mul_base},
+};
 
 /// Exact projected trace width for the proposed one-delta relation.
 pub(super) const TRACE_COLUMNS: usize = super::compact_public_columns::COMMITTED_COLUMN_COUNT;
@@ -92,8 +95,20 @@ impl OodInterpolation {
 #[derive(Clone, Debug)]
 pub(super) struct DeepComposition {
     points: OodPair,
-    trace: Vec<OodInterpolation>,
+    trace: Vec<[F; 2]>,
     quotient_ood: [F; 2],
+}
+
+/// One challenge-bound linear combination used at every base-field query.
+pub(super) struct QueryComposition {
+    points: [F; 2],
+    // Lane-major powers of lambda² give four contiguous base-field dot products.
+    weights: [[u64; TRACE_COLUMNS]; 4],
+    interpolation: OodInterpolation,
+    lambda: F,
+    lambda_squared: F,
+    quotient_weight: F,
+    quotient_ood: F,
 }
 
 impl DeepComposition {
@@ -123,12 +138,38 @@ impl DeepComposition {
         let trace = trace_current
             .iter()
             .zip(trace_next)
-            .map(|(&first, &second)| points.interpolate(first, second))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(&first, &second)| [first, second])
+            .collect();
         Ok(Self {
             points,
             trace,
             quotient_ood: [quotient_ood[0], quotient_ood[1]],
+        })
+    }
+
+    /// Batch the OOD answers and interpolate their weighted sum once, after lambda is bound.
+    pub(super) fn for_challenge(&self, lambda: F) -> Result<QueryComposition> {
+        lambda.validate("deep_composition_challenge", &[])?;
+        let lambda_squared = lambda.mul(lambda);
+        let mut weight = F::ONE;
+        let mut answers = [F::ZERO; 2];
+        let mut weights = [[0; TRACE_COLUMNS]; 4];
+        for (column, &[first, second]) in self.trace.iter().enumerate() {
+            for (lane, word) in weights.iter_mut().zip(weight.coefficients()) {
+                lane[column] = word;
+            }
+            answers[0] = answers[0].add(weight.mul(first));
+            answers[1] = answers[1].add(weight.mul(second));
+            weight = weight.mul(lambda_squared);
+        }
+        Ok(QueryComposition {
+            points: self.points.points(),
+            weights,
+            interpolation: self.points.interpolate(answers[0], answers[1])?,
+            lambda,
+            lambda_squared,
+            quotient_weight: weight,
+            quotient_ood: self.quotient_ood[0].add(lambda_squared.mul(self.quotient_ood[1])),
         })
     }
 
@@ -151,52 +192,6 @@ impl DeepComposition {
         for (part, &value) in quotient.iter().enumerate() {
             value.validate("deep_quotient_opening", &[part])?;
         }
-        self.batch_at(
-            point,
-            trace.iter().copied(),
-            [quotient[0], quotient[1]],
-            lambda,
-        )
-    }
-
-    /// Evaluate a base-field row without allocating or widening a row buffer.
-    pub(super) fn base_value_at(
-        &self,
-        point: u64,
-        trace: &[u64],
-        quotient: &[F],
-        lambda: F,
-    ) -> Result<F> {
-        if trace.len() != TRACE_COLUMNS || quotient.len() != 2 {
-            return Err(shape(
-                "DEEP evaluation requires 301 trace values and two quotient halves",
-            ));
-        }
-        point.validate("deep_evaluation_point", &[])?;
-        lambda.validate("deep_composition_challenge", &[])?;
-        for (column, &value) in trace.iter().enumerate() {
-            value.validate("deep_trace_opening", &[column])?;
-        }
-        for (part, &value) in quotient.iter().enumerate() {
-            value.validate("deep_quotient_opening", &[part])?;
-        }
-        self.batch_at(
-            F::embed_base(point),
-            trace.iter().map(|&value| F::embed_base(value)),
-            [quotient[0], quotient[1]],
-            lambda,
-        )
-    }
-
-    // Inputs are canonical and exact-width at both callers. One inverse serves
-    // every trace and quotient term, and no component vector is allocated.
-    fn batch_at(
-        &self,
-        point: F,
-        trace: impl Iterator<Item = F>,
-        quotient: [F; 2],
-        lambda: F,
-    ) -> Result<F> {
         let first_factor = point.sub(self.points.points[0]);
         let second_factor = point.sub(self.points.points[1]);
         let inverse_pair = first_factor
@@ -211,18 +206,67 @@ impl DeepComposition {
             result = result.add(power.mul(component));
             power = power.mul(lambda);
         };
-        for (value, interpolation) in trace.zip(&self.trace) {
+        for (&value, &[first, second]) in trace.iter().zip(&self.trace) {
+            let interpolation = self.points.interpolate(first, second)?;
             let interpolated = interpolation.slope.mul(point).add(interpolation.constant);
             let h = value.sub(interpolated).mul(inverse_pair);
             absorb(h);
             absorb(squared_point.mul(h));
         }
-        for (value, ood_value) in quotient.into_iter().zip(self.quotient_ood) {
+        for (&value, ood_value) in quotient.iter().zip(self.quotient_ood) {
             let t = value.sub(ood_value).mul(inverse_first);
             absorb(t);
             absorb(point.mul(t));
         }
         Ok(result)
+    }
+}
+
+impl QueryComposition {
+    /// Evaluate the fixed 606-component batch from a canonical base row and two quotient openings.
+    pub(super) fn base_value_at(&self, point: u64, trace: &[u64], quotient: &[F]) -> Result<F> {
+        if trace.len() != TRACE_COLUMNS || quotient.len() != 2 {
+            return Err(shape(
+                "DEEP evaluation requires 301 trace values and two quotient halves",
+            ));
+        }
+        point.validate("deep_evaluation_point", &[])?;
+        for (column, &value) in trace.iter().enumerate() {
+            value.validate("deep_trace_opening", &[column])?;
+        }
+        for (part, &value) in quotient.iter().enumerate() {
+            value.validate("deep_quotient_opening", &[part])?;
+        }
+        // For r=lambda² the trace numerator is (1+lambda*x²) times
+        // sum_j r^j (A_j(x)-I_j(x)). Linearity gives the interpolant of the
+        // two batched answers at x without evaluating 301 interpolants.
+        let row = F::new(self.weights.each_ref().map(|lane| dot_base(trace, lane)))
+            .expect("base-field dot products are canonical");
+        let interpolated = self
+            .interpolation
+            .slope
+            .mul_base(point)
+            .add(self.interpolation.constant);
+        let trace_factor = F::ONE.add(self.lambda.mul_base(mul_base(point, point)));
+        let trace_numerator = row.sub(interpolated).mul(trace_factor);
+
+        // The two quotient pairs begin at r^301, have the shift 1+lambda*x,
+        // and divide by x-z. Lift them to the trace's common denominator.
+        let x = F::embed_base(point);
+        let second_factor = x.sub(self.points[1]);
+        let inverse = x
+            .sub(self.points[0])
+            .mul(second_factor)
+            .inverse()
+            .ok_or_else(|| shape("DEEP evaluation point coincides with an OOD point"))?;
+        let quotient_value = quotient[0].add(self.lambda_squared.mul(quotient[1]));
+        let quotient_factor = self
+            .quotient_weight
+            .mul(F::ONE.add(self.lambda.mul_base(point)));
+        let quotient_numerator = quotient_value.sub(self.quotient_ood).mul(quotient_factor);
+        Ok(trace_numerator
+            .add(quotient_numerator.mul(second_factor))
+            .mul(inverse))
     }
 }
 

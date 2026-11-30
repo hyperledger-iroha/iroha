@@ -270,9 +270,8 @@ fn segments<R: DeepRelation>(
     let mut total = 0;
     for (ordinal, (statement, private)) in statements.iter().zip(private).enumerate() {
         let relation = relation(ordinal)?;
-        let columns = columns(statement, private)?;
         let proof = ProducerPlan::new(&relation, producer_limits)?
-            .build(columns, &mut rand::rngs::SysRng)?;
+            .build(|| columns(statement, private), &mut rand::rngs::SysRng)?;
         let length = proof.len();
         check(
             "max_proof_bytes",

@@ -1117,23 +1117,31 @@ fn committed_result_is_unavailable_for_decoded_but_unauthenticated_carriers() {
     preflight(&relation, bytes.len(), limits).unwrap();
     assert!(deep_proof::decode(&bytes, bytes.len()).is_ok());
     assert!(verify_committed(&relation, &bytes, VerifierLimits::for_segment(segment, 0)).is_err());
-    assert!(verify_committed(&relation, &bytes, limits).is_err());
+    // These canonical openings also have an invalid OOD identity. Their
+    // query mismatch must be rejected before the verifier evaluates the AIR.
+    assert!(matches!(
+        verify_committed(&relation, &bytes, limits),
+        Err(Error::InvalidTraceShape { details })
+            if details == "DEEP opening positions differ from the exact derived query set"
+    ));
 }
 
 #[test]
 fn hand_built_frames_with_another_commitment_or_round_count_are_rejected_not_indexed() {
-    // No decoder runs here, so nothing has fixed the vector lengths: the
-    // transcript replay itself must refuse them before indexing a commitment.
+    // Only a checked immutable DTO reaches transcript replay.
     let relation = policy_relation();
-    let binding = Context::for_relation(&relation).unwrap();
-    let (proof, _, _) = constant_fixture(&queries(true));
+    let (proof, _, _) = constant_fixture(&queries(false));
     for roots in [0, 1, 5, 7] {
         let mut altered = proof.clone();
         altered
             .fri_roots
             .resize(roots, WireDigest::from_bytes([0x37; 32]));
         assert!(
-            verify_bound(&relation, &altered, 0, &binding).is_err(),
+            matches!(
+                verify(&relation, &norito::encode_canonical(&altered).unwrap(), usize::MAX),
+                Err(Error::InvalidTraceShape { details })
+                    if details == "DEEP proof has another FRI commitment or round count"
+            ),
             "{roots} FRI commitments"
         );
     }
@@ -1147,7 +1155,11 @@ fn hand_built_frames_with_another_commitment_or_round_count_are_rejected_not_ind
             },
         );
         assert!(
-            verify_bound(&relation, &altered, 0, &binding).is_err(),
+            matches!(
+                verify(&relation, &norito::encode_canonical(&altered).unwrap(), usize::MAX),
+                Err(Error::InvalidTraceShape { details })
+                    if details == "DEEP proof has another FRI commitment or round count"
+            ),
             "{rounds} FRI rounds"
         );
     }

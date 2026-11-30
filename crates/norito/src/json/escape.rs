@@ -1,8 +1,18 @@
-//! Canonical JSON string escaping for ordinary string destinations.
+//! Canonical JSON string escaping for ordinary and bounded destinations.
 use super::preflight;
 
-/// Append content up to each ASCII escape as one UTF-8 slice.
-pub(super) fn write_content(mut text: &str, out: &mut String) {
+pub(super) fn write_content(text: &str, out: &mut String) {
+    let Ok(()) = try_write_content(text, |chunk| {
+        out.push_str(chunk);
+        Ok::<(), std::convert::Infallible>(())
+    });
+}
+
+/// Emit plain UTF-8 runs and canonical ASCII escapes in wire order.
+pub(super) fn try_write_content<E>(
+    mut text: &str,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
     // Fixed-width spellings let the uncommon controls use a single six-byte append.
     const CONTROL_HEX: &str = concat!(
         r"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007",
@@ -13,28 +23,32 @@ pub(super) fn write_content(mut text: &str, out: &mut String) {
     while !text.is_empty() {
         let end = plain_prefix(text.as_bytes());
         let (plain, rest) = text.split_at(end);
-        out.push_str(plain);
+        if !plain.is_empty() {
+            emit(plain)?;
+        }
         text = rest;
         // Consume adjacent escapes together. Each one is ASCII, so the suffix
         // always starts at a UTF-8 scalar boundary.
         while let Some(&byte) = text.as_bytes().first() {
-            match byte {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                8 => out.push_str("\\b"),
-                12 => out.push_str("\\f"),
+            let escape = match byte {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                8 => "\\b",
+                12 => "\\f",
                 control @ 0..=31 => {
                     let start = usize::from(control) * 6;
-                    out.push_str(&CONTROL_HEX[start..start + 6]);
+                    &CONTROL_HEX[start..start + 6]
                 }
                 _ => break,
-            }
+            };
+            emit(escape)?;
             text = &text[1..];
         }
     }
+    Ok(())
 }
 
 fn plain_prefix(bytes: &[u8]) -> usize {

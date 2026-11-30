@@ -183,12 +183,10 @@ async fn tools_list_writer_catalog_roundtrips_through_modern_http_byte_limit() {
         assert_eq!(app.mcp.max_request_bytes, 1_048_576);
         assert_eq!(app.mcp.max_tools_per_list, 500);
         let expected = visible_tools_for_app(&app)
-            .iter()
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>();
         assert!(!expected.is_empty());
         let expected_schemas = visible_tools_for_app(&app)
-            .iter()
             .map(|tool| {
                 (
                     tool.name.clone(),
@@ -314,10 +312,10 @@ fn advertised_schema_factoring_preserves_subschemas_and_literal_values() {
         .expect("dependencies")
         .insert("names".into(), norito::json!(["other"]));
     let sanitized = sanitize_tool_input_schema(&schema);
-    let advertised = advertised_tool_input_schema(&schema);
+    let advertised = advertised_tool_input_schema(&sanitized);
     assert_eq!(
         advertised,
-        advertised_tool_input_schema(&schema),
+        advertised_tool_input_schema(&sanitized),
         "deterministic definitions"
     );
     assert_eq!(
@@ -342,9 +340,10 @@ fn advertised_schema_factoring_preserves_subschemas_and_literal_values() {
             )])),
         ),
     ]));
+    let sanitized_tuple = sanitize_tool_input_schema(&tuple);
     assert_eq!(
-        expand_advertised_schema_refs(&advertised_tool_input_schema(&tuple)),
-        sanitize_tool_input_schema(&tuple)
+        expand_advertised_schema_refs(&advertised_tool_input_schema(&sanitized_tuple)),
+        sanitized_tuple
     );
     // Moving schemas across a resource identifier would alter reference scope.
     let mut scoped = schema;
@@ -352,9 +351,10 @@ fn advertised_schema_factoring_preserves_subschemas_and_literal_values() {
         .as_object_mut()
         .expect("schema")
         .insert("$id".into(), Value::from("https://example.invalid/schema"));
+    let sanitized_scoped = sanitize_tool_input_schema(&scoped);
     assert_eq!(
-        advertised_tool_input_schema(&scoped),
-        sanitize_tool_input_schema(&scoped)
+        advertised_tool_input_schema(&sanitized_scoped),
+        sanitized_scoped
     );
 }
 
@@ -367,13 +367,12 @@ fn tools_list_byte_budget_includes_envelope_and_rejects_oversized_single_tool() 
         state.mcp.max_tools_per_list = 500;
     }
     let id = Some(Value::from("quoted request \" id"));
-    let visible = visible_tools_for_app(&app);
-    let version = compute_toolset_version(&visible);
+    let catalog = discovery_catalog(&app);
     let expected = tools_list_page_response(
         id.clone(),
-        vec![visible[0].descriptor()],
+        vec![app.mcp_tools[0].descriptor()],
         Some(1),
-        &version,
+        &catalog.toolset_version,
         false,
     );
     let exact = bounded_json_value_len(&expected, usize::MAX).expect("one decorated tool");
@@ -406,6 +405,47 @@ fn tools_list_byte_budget_includes_envelope_and_rejects_oversized_single_tool() 
     assert!(
         rejected.get("result").is_none(),
         "one oversized tool cannot become an empty success page"
+    );
+}
+
+#[test]
+fn tools_list_preserves_byte_and_depth_refusal_order_for_unmeasurable_descriptors() {
+    let mut app = mk_app_state_for_tests();
+    let mut deep = Value::Null;
+    for _ in 0..json::MAX_JSON_VALUE_NESTING_DEPTH {
+        deep = Value::Array(vec![deep]);
+    }
+    let mut invalid = iroha_parameters_get_tool();
+    invalid
+        .input_schema
+        .source_mut()
+        .as_object_mut()
+        .expect("schema")
+        .insert("default".into(), deep);
+    Arc::get_mut(&mut app).unwrap().mcp_tools = Arc::new(vec![iroha_health_tool(), invalid]);
+    let catalog = discovery_catalog(&app);
+    let first = tools_list_page_response(
+        None,
+        vec![catalog.descriptors[0].clone()],
+        Some(1),
+        &catalog.toolset_version,
+        false,
+    );
+    let first_bytes = bounded_json_value_len(&first, usize::MAX).unwrap();
+    Arc::get_mut(&mut app).unwrap().mcp.max_request_bytes = first_bytes;
+    assert_eq!(handle_tools_list(None, &app, &Map::new()), first);
+
+    Arc::get_mut(&mut app).unwrap().mcp.max_request_bytes = usize::MAX;
+    let error = handle_tools_list(None, &app, &Map::new());
+    assert_eq!(
+        error
+            .pointer("/error/data/serialization_error")
+            .and_then(Value::as_str),
+        Some("unsupported")
+    );
+    assert_eq!(
+        error.pointer("/error/data/tool").and_then(Value::as_str),
+        Some("iroha.parameters.get")
     );
 }
 
@@ -526,6 +566,44 @@ async fn bounded_modern_response_uses_an_application_error_code() {
             .and_then(Value::as_str),
         Some(MCP_RESPONSE_TOO_LARGE_CODE)
     );
+}
+
+#[tokio::test]
+async fn routed_tool_results_enforce_depth_on_the_complete_http_envelope() {
+    use http_body_util::BodyExt as _;
+
+    const DEPTH: usize = json::MAX_JSON_VALUE_NESTING_DEPTH;
+    // The JSON-RPC, tool result and route result objects precede the body.
+    for levels in [DEPTH - 4, DEPTH - 3, DEPTH - 1] {
+        let body = format!("{}null{}", "[".repeat(levels), "]".repeat(levels));
+        let route = Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let structured = response_to_value(route, 4096).await.unwrap();
+        assert!(structured.get("body").unwrap().is_array());
+        let result =
+            jsonrpc_result_response(Some(Value::from("depth")), mcp_tool_success(structured));
+        let response = bounded_modern_jsonrpc_http_response(result, 4096);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let response: Value = json::from_slice(&bytes).unwrap();
+        assert_eq!(response.get("id").and_then(Value::as_str), Some("depth"));
+        if levels == DEPTH - 4 {
+            assert!(
+                response
+                    .pointer("/result/structuredContent/body")
+                    .unwrap()
+                    .is_array()
+            );
+        } else {
+            assert_eq!(
+                response
+                    .pointer("/error/data/error_code")
+                    .and_then(Value::as_str),
+                Some("response_serialization_failed")
+            );
+        }
+    }
 }
 
 #[tokio::test]

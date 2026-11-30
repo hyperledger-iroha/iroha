@@ -24,8 +24,8 @@ pub(super) fn replay_plan() -> Result<MaskedReplayPlan> {
 /// Charge a necessary structural floor plus complete bound context and framing.
 pub(super) fn segment_charge(statement_bytes: usize, child_frame_bytes: usize) -> Result<usize> {
     let mut charge = replay_plan()?.payload_bytes;
-    // Logical/physical witness growth and guarded source columns. The exact
-    // producer plan separately counts its borrowed physical source matrix.
+    // Conservative logical/physical witness expansion and conversion allowance.
+    // Replay accounts for the projected allocation reused by interpolation.
     add(&mut charge, &[5, COLUMN_COUNT, PHYSICAL_ROW_COUNT, 8])?;
     add(&mut charge, &[8, statement_bytes])?;
     add(&mut charge, &[8, child_frame_bytes])?;

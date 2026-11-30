@@ -22,7 +22,10 @@ fn small(
     let source: Vec<Vec<u64>> = (0..width)
         .map(|column| {
             let mut values: Vec<u64> = (0..rows)
-                .map(|degree| ((column + 3) * 7919 + degree * degree * 17 + degree * 13) as u64)
+                .map(|degree| {
+                    let degree = degree as u64;
+                    (column as u64 + 3) * 7919 + degree * degree * 17 + degree * 13
+                })
                 .collect();
             cyclotomic::fft(&mut values, plan.trace_domain);
             values
@@ -50,6 +53,102 @@ fn explicit_columns(replay: &MaskedTraceReplay) -> Vec<Vec<u64>> {
                 .collect()
         })
         .collect()
+}
+
+// The original coefficient-by-coefficient Horner path is an independent oracle
+// for both the virtual mask expansion and the out-of-domain evaluation order.
+fn horner_pair(replay: &MaskedTraceReplay, points: [F; 2]) -> Vec<[F; 2]> {
+    (0..replay.width())
+        .into_par_iter()
+        .map(|column| {
+            (0..replay.coefficient_extent())
+                .rev()
+                .fold([F::ZERO; 2], |sums, degree| {
+                    let c = F::embed_base(replay.coefficient(column, degree));
+                    core::array::from_fn(|i| sums[i].mul(points[i]).add(c))
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn masked_ood_answers_match_expanded_horner_in_both_points_and_column_order() {
+    let (replay, _) = small(256, 7, 129, 1);
+    let points = [
+        F::new([9, 1, 3, 7]).unwrap(),
+        F::new([11, 5, 13, 2]).unwrap(),
+    ];
+    assert_eq!(
+        replay.evaluate_trace_at(points),
+        horner_pair(&replay, points)
+    );
+}
+
+#[test]
+#[ignore = "manual timing of two OOD evaluations on eight production-length columns"]
+fn benchmark_masked_ood_against_horner() {
+    use std::{hint::black_box, time::Instant};
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let (replay, _) = small(TRACE_ROWS, 8, TRACE_MASK_COEFFICIENTS, 1);
+    let z = F::new([17, 23, 29, 31]).unwrap();
+    let points = [z, z.mul_base(replay.plan.trace_domain.generator)];
+    pool.install(|| {
+        assert_eq!(replay.evaluate_trace_at(points), horner_pair(&replay, points));
+        let mut times = [[std::time::Duration::ZERO; 9]; 2];
+        for sample in 0..9 {
+            for step in 0..2 {
+                let method = (sample + step) % 2;
+                let start = Instant::now();
+                let answers = if method == 0 {
+                    horner_pair(black_box(&replay), black_box(points))
+                } else {
+                    black_box(&replay).evaluate_trace_at(black_box(points))
+                };
+                black_box(answers);
+                times[method][sample] = start.elapsed();
+            }
+        }
+        for samples in &mut times {
+            samples.sort_unstable();
+        }
+        eprintln!("8 columns, 65,536 rows, two OOD points, median of 9, single worker: Horner {:?}, blocked {:?}", times[0][4], times[1][4]);
+    });
+}
+
+#[test]
+fn shared_stripe_twists_match_horner_for_single_and_parallel_columns() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for (width, mask) in [(1, 1), (1, 16), (7, 5), (7, 16)] {
+            let (mut replay, _) = small(16, width, mask, 1);
+            let columns = explicit_columns(&replay);
+            let mut visited = Vec::new();
+            replay
+                .replay_selected(
+                    |stripe| matches!(stripe, 0 | 1 | 127),
+                    |stripe| {
+                        visited.push(stripe.stripe_index());
+                        let mut row = vec![0; width];
+                        for at in 0..stripe.rows() {
+                            stripe.fill_row(at, &mut row)?;
+                            for (&value, column) in row.iter().zip(&columns) {
+                                assert_eq!(value, horner(column, stripe.point(at)));
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(visited, [0, 1, 127]);
+        }
+    });
 }
 
 #[test]
@@ -276,12 +375,11 @@ fn masked_entropy_is_unbiased_bounded_and_preflight_precedes_reads() {
     assert_eq!(plan.entropy_attempts, 5);
     assert_eq!(plan.coefficient_bytes, 301 * 65_536 * 8);
     assert_eq!(plan.stripe_bytes, plan.coefficient_bytes);
-    assert_eq!(plan.source_bytes, 342 * 65_536 * 8);
     assert_eq!(plan.entropy_bytes, 301 * 162 * 8 + 78 * 32 + 131_072 * 32);
     // 77 queried rows and at most 77 leaf siblings retain 301 values each.
     assert_eq!(plan.max_selected, 154);
     assert_eq!(plan.selected_bytes, 154 * 301 * 8);
-    assert_eq!(plan.payload_bytes, 499_885_600);
+    assert_eq!(plan.payload_bytes, 320_579_104);
     assert_eq!(plan.maximum_column_transforms, 301 * (1 + 4 * 128));
     assert!(
         MaskedReplayPlan::new(ReplayLimits {

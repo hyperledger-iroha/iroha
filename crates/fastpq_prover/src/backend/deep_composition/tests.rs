@@ -224,6 +224,7 @@ fn base_row_evaluation_matches_extension_and_independent_coefficients() {
     let (trace, quotient) = fixture(true);
     let owner = prepared(points, &trace, &quotient);
     let lambda = dense(41);
+    let batch = owner.for_challenge(lambda).unwrap();
     let polynomial = coefficient_batch(
         &coefficient_components(&trace, &quotient, points.points()),
         lambda,
@@ -243,7 +244,7 @@ fn base_row_evaluation_matches_extension_and_independent_coefficients() {
             })
             .collect::<Vec<_>>();
         let q = quotient.each_ref().map(|p| horner(p, extended_point));
-        let value = owner.base_value_at(point, &base, &q, lambda).unwrap();
+        let value = batch.base_value_at(point, &base, &q).unwrap();
         assert_eq!(
             value,
             owner
@@ -251,6 +252,39 @@ fn base_row_evaluation_matches_extension_and_independent_coefficients() {
                 .unwrap()
         );
         assert_eq!(value, horner(&polynomial, extended_point));
+    }
+}
+
+#[test]
+fn one_challenge_batch_matches_all_606_components_across_77_queries() {
+    let points = OodPair::new(dense(13), root()).unwrap();
+    let current: Vec<_> = (0..TRACE_COLUMNS)
+        .map(|column| dense(3 + column as u64))
+        .collect();
+    let next: Vec<_> = (0..TRACE_COLUMNS)
+        .map(|column| dense(17 + 11 * column as u64))
+        .collect();
+    let owner = DeepComposition::new(points, &current, &next, &[dense(23), dense(29)]).unwrap();
+    let domain = crate::backend::deep_geometry::DeepGeometry::new()
+        .unwrap()
+        .domain();
+    let queries = crate::backend::deep_geometry::QUERY_COUNT;
+    for lambda in [F::ZERO, F::ONE, dense(41), F::new([0, 0, 0, 1]).unwrap()] {
+        let batch = owner.for_challenge(lambda).unwrap();
+        for query in 0..queries {
+            let point = domain.point(query * (crate::backend::deep_geometry::LDE_ROWS / queries));
+            let row = core::array::from_fn::<_, TRACE_COLUMNS, _>(|column| {
+                GOLDILOCKS_MODULUS - 1 - (1 + query * column) as u64
+            });
+            let extension_row = row.map(F::embed_base);
+            let quotient = [dense(5 + 3 * query as u64), dense(101 - query as u64)];
+            assert_eq!(
+                batch.base_value_at(point, &row, &quotient).unwrap(),
+                owner
+                    .value_at(F::embed_base(point), &extension_row, &quotient, lambda)
+                    .unwrap()
+            );
+        }
     }
 }
 
@@ -304,18 +338,19 @@ fn fixed_widths_are_required_at_every_boundary() {
     let row = vec![F::ZERO; TRACE_COLUMNS];
     let q = [F::ZERO; 2];
     let owner = DeepComposition::new(points, &row, &row, &q).unwrap();
+    let batch = owner.for_challenge(F::ONE).unwrap();
     for width in [0, TRACE_COLUMNS - 1, TRACE_COLUMNS + 1, 342] {
         let malformed = vec![F::ZERO; width];
         assert_shape(&DeepComposition::new(points, &malformed, &row, &q));
         assert_shape(&DeepComposition::new(points, &row, &malformed, &q));
         assert_shape(&owner.value_at(F::ONE, &malformed, &q, F::ONE));
-        assert_shape(&owner.base_value_at(1, &vec![0; width], &q, F::ONE));
+        assert_shape(&batch.base_value_at(1, &vec![0; width], &q));
     }
     for count in [0, 1, 3] {
         let malformed = vec![F::ZERO; count];
         assert_shape(&DeepComposition::new(points, &row, &row, &malformed));
         assert_shape(&owner.value_at(F::ONE, &row, &malformed, F::ONE));
-        assert_shape(&owner.base_value_at(1, &[0; TRACE_COLUMNS], &malformed, F::ONE));
+        assert_shape(&batch.base_value_at(1, &[0; TRACE_COLUMNS], &malformed));
     }
 }
 
@@ -360,6 +395,7 @@ fn all_query_inputs_are_checked_even_with_zero_challenge_or_singular_point() {
     let zero = vec![F::ZERO; TRACE_COLUMNS];
     let q = [F::ZERO; 2];
     let owner = DeepComposition::new(points, &zero, &zero, &q).unwrap();
+    let batch = owner.for_challenge(F::ZERO).unwrap();
     for column in 0..TRACE_COLUMNS {
         for lane in 0..4 {
             let mut changed = zero.clone();
@@ -373,7 +409,7 @@ fn all_query_inputs_are_checked_even_with_zero_challenge_or_singular_point() {
         let mut changed = [0; TRACE_COLUMNS];
         changed[column] = GOLDILOCKS_MODULUS;
         assert_noncanonical(
-            owner.base_value_at(0, &changed, &q, F::ZERO),
+            batch.base_value_at(0, &changed, &q),
             "deep_trace_opening",
             &[column],
         );
@@ -390,7 +426,7 @@ fn all_query_inputs_are_checked_even_with_zero_challenge_or_singular_point() {
             &[lane],
         );
         assert_noncanonical(
-            owner.base_value_at(1, &[0; TRACE_COLUMNS], &q, bad(lane)),
+            owner.for_challenge(bad(lane)),
             "deep_composition_challenge",
             &[lane],
         );
@@ -403,14 +439,14 @@ fn all_query_inputs_are_checked_even_with_zero_challenge_or_singular_point() {
                 &[part, lane],
             );
             assert_noncanonical(
-                owner.base_value_at(1, &[0; TRACE_COLUMNS], &changed, F::ZERO),
+                batch.base_value_at(1, &[0; TRACE_COLUMNS], &changed),
                 "deep_quotient_opening",
                 &[part, lane],
             );
         }
     }
     assert_noncanonical(
-        owner.base_value_at(GOLDILOCKS_MODULUS, &[0; TRACE_COLUMNS], &q, F::ZERO),
+        batch.base_value_at(GOLDILOCKS_MODULUS, &[0; TRACE_COLUMNS], &q),
         "deep_evaluation_point",
         &[],
     );
@@ -418,9 +454,7 @@ fn all_query_inputs_are_checked_even_with_zero_challenge_or_singular_point() {
         assert_shape(&owner.value_at(point, &zero, &q, F::ZERO));
     }
     assert_eq!(
-        owner
-            .base_value_at(0, &[0; TRACE_COLUMNS], &q, F::ZERO)
-            .unwrap(),
+        batch.base_value_at(0, &[0; TRACE_COLUMNS], &q).unwrap(),
         F::ZERO
     );
 }

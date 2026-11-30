@@ -110,12 +110,17 @@ pub(super) fn base_values(index: PhysicalRowIndex) -> [u64; PUBLIC_COLUMN_COUNT]
 /// LDE or extension opening must instead use [`PublicColumnReconstruction::reconstruct_at`].
 /// Every input cell is canonical before any cell is dropped; projection alone
 /// does not establish the remaining hash/SMT AIR or authenticate a statement.
-#[cfg(test)]
 pub(super) fn project_base_row(
     index: PhysicalRowIndex,
     complete: &[u64],
 ) -> Result<[u64; COMMITTED_COLUMN_COUNT]> {
-    let complete = checked_cells::<u64, COLUMN_COUNT>(complete, "compact_public_base_row")?;
+    let complete: &[u64; COLUMN_COUNT] =
+        complete.try_into().map_err(|_| Error::InvalidTraceShape {
+            details: format!("compact_public_base_row needs exactly {COLUMN_COUNT} cells"),
+        })?;
+    for (column, value) in complete.iter().copied().enumerate() {
+        value.validate("deep_source_trace", &[column, index.get()])?;
+    }
     for (&column, expected) in PUBLIC_COLUMNS.iter().zip(base_values(index)) {
         if complete[column] != expected {
             return Err(Error::InvalidTraceShape {
@@ -131,16 +136,13 @@ pub(super) fn project_base_row(
     }))
 }
 
-/// Borrowed, completely checked physical columns for the private DEEP producer.
-///
-/// The existing quantity producer owns the 342 source columns. This view checks
-/// their complete base-domain shape and every canonical cell before exposing the
-/// 301 retained columns, and checks the omitted public cells at every physical
-/// row. It does not establish the AIR, a quotient, hiding, or a commitment.
+/// Independent, borrowed column-major source validator for replay equivalence tests.
+#[cfg(test)]
 pub(super) struct SourceTraceColumns<'a> {
     columns: &'a [&'a [u64]],
 }
 
+#[cfg(test)]
 impl<'a> SourceTraceColumns<'a> {
     /// Reject an incomplete or inconsistent source before any DEEP transform.
     pub(super) fn new(columns: &'a [&'a [u64]]) -> Result<Self> {

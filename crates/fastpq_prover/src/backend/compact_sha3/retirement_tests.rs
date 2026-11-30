@@ -58,7 +58,7 @@ fn assert_owned_body_bytes(frame: &Frame<'_>) {
 #[test]
 fn borrowed_byte_fields_match_vector_payloads_for_all_layouts_and_boundaries() {
     use norito::core::SerializePayload;
-    for flags in valid_layouts() {
+    for flags in valid_layouts().chain([norito::core::WireLayout::Dense.code()]) {
         let _flags = norito::core::DecodeFlagsGuard::enter(flags);
         for len in [0, 1, 7, 8, 48, 119, 120, 127, 128, 2736, 29_584] {
             // The byte pattern is the index modulo 256.
@@ -92,6 +92,7 @@ fn borrowed_byte_fields_match_vector_payloads_for_all_layouts_and_boundaries() {
                     norito::core::encoded_payload_len(&fields).unwrap(),
                     expected.len()
                 );
+                assert_eq!(fields.encoded_len_exact(), Some(expected.len()));
             }
         }
     }
@@ -311,15 +312,62 @@ fn private_frame_storage_is_exact_guarded_and_preserves_canonical_bytes() {
         ] {
             let frame = context.frame(1, 1, 0, 0, u32::MAX, 32, fields);
             let expected = norito::encode_canonical(&frame).unwrap();
-            let encoded = encode_private_frame(&frame).unwrap();
-            assert_eq!(&*encoded, expected);
-            assert_eq!(encoded.len(), norito::canonical_frame_len(&frame).unwrap());
-            let mut short = SecretPolynomial::<u8>::zeroed(encoded.len() - 1).unwrap();
-            let mut writer = &mut short[..];
-            assert!(norito::core::write_canonical_to_writer(&frame, &mut writer).is_err());
+            let size = expected.len();
+            for layout in [
+                norito::core::WireLayout::Fixed,
+                norito::core::WireLayout::Compact,
+                norito::core::WireLayout::Dense,
+            ] {
+                let _layout = norito::core::WireLayoutGuard::enter(layout);
+                let encoded = encode_private_frame(&frame).unwrap();
+                assert_eq!(&*encoded, expected);
+                assert_eq!(encoded.len(), norito::canonical_frame_len(&frame).unwrap());
+                assert!(encode_measured_frame(&frame, size - 1).is_err());
+                assert!(encode_measured_frame(&frame, size + 1).is_err());
+                assert_eq!(norito::core::effective_layout(), layout);
+            }
         }
     }
 }
+
+#[test]
+fn private_frame_encoding_preserves_the_enclosing_norito_work_scope() {
+    use norito::core::{BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal};
+
+    let context = Context::new(b"bounded private frame").unwrap();
+    let frame = context.frame(1, 1, 0, 0, 2, 32, BodyFields::One(b"payload"));
+    let bytes = norito::canonical_frame_len(&frame).unwrap();
+    let outer = PrefixFrame {
+        version: 1,
+        catalog: vec![],
+        construction: vec![],
+        profile: vec![],
+        context: vec![],
+    };
+    let mut prepared = false;
+    let result = norito::core::write_canonical_payload_bounded::<PrefixFrame, _, _, _>(
+        &outer,
+        &mut std::io::sink(),
+        EncodeWorkLimits {
+            max_frame_bytes: 1024,
+            max_byte_visits: 65_536,
+            max_operations: 1024,
+            max_depth: 32,
+        },
+        |_, _| {
+            prepared = true;
+            // Frame declares its identity dynamically, which bounded Norito rejects.
+            assert!(encode_measured_frame(&frame, bytes).is_err());
+            Ok(())
+        },
+    );
+    assert!(prepared);
+    assert!(matches!(
+        result,
+        Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::Source))
+    ));
+}
+
 #[test]
 fn every_typed_coordinate_binds_hash_while_prefix_custody_stays_constant() {
     let context = Context::new(b"one immutable shared prefix").unwrap();

@@ -4545,6 +4545,12 @@
       "depends_on": [
         "fastpq_isi"
       ]
+    },
+    {
+      "manifest": "xtask/Cargo.toml",
+      "depends_on": [
+        "fastpq_isi"
+      ]
     }
   ],
   "roles_without_an_engine": [

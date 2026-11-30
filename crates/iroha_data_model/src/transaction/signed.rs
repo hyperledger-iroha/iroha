@@ -48,7 +48,7 @@ use norito::{
 };
 pub use ordered_intent::ORDERED_INTENT_DIGEST_DOMAIN_V1;
 use std::{
-    collections::BTreeMap,
+    cell::LazyCell,
     convert::TryFrom,
     iter::IntoIterator,
     num::{NonZeroU32, NonZeroU64},
@@ -69,19 +69,15 @@ pub use wire_v1::{
 /// [`crate::parameter::TransactionParameters::max_time_to_live_ms`]. This
 /// default matches the default client transaction lifetime.
 pub const DEFAULT_TRANSACTION_TIME_TO_LIVE: Duration = Duration::from_secs(100);
-fn verify_typed_signature_for_signer<T: Encode>(
+fn verify_typed_signature_for_signer<T>(
     signature: &SignatureOf<T>,
     signer: &PublicKey,
-    payload: &T,
+    payload_hash: &HashOf<T>,
 ) -> Result<(), iroha_crypto::Error> {
     // The shared admission relation borrows the existing signature. Parsing into an
     // owned Signature here would reserve and copy bytes only to discard them before
     // verification, turning a local decoder refusal into a bad-signature verdict.
-    iroha_crypto::verify_signature_for_admission(
-        signature,
-        signer,
-        iroha_crypto::HashOf::new(payload).as_ref(),
-    )
+    iroha_crypto::verify_signature_for_admission(signature, signer, payload_hash.as_ref())
 }
 #[model]
 mod model {
@@ -1936,7 +1932,7 @@ impl SignedTransaction {
                 if self.multisig_signatures.is_some() {
                     return Err(TransactionSignatureError::UnexpectedMultisigSignatures);
                 }
-                verify_typed_signature_for_signer(signature, signatory, &self.payload)
+                verify_typed_signature_for_signer(signature, signatory, &HashOf::new(&self.payload))
                     .map_err(TransactionSignatureError::from)
             }
             AccountController::Multisig(policy) => self.verify_multisig_signatures(policy),
@@ -2021,10 +2017,12 @@ impl SignedSealedTransactionCommitment {
     #[inline]
     pub fn verify_signature(&self) -> Result<(), TransactionSignatureError> {
         match self.payload.authority.controller() {
-            AccountController::Single(signatory) => {
-                verify_typed_signature_for_signer(&self.signature, signatory, &self.payload)
-                    .map_err(TransactionSignatureError::from)
-            }
+            AccountController::Single(signatory) => verify_typed_signature_for_signer(
+                &self.signature,
+                signatory,
+                &HashOf::new(&self.payload),
+            )
+            .map_err(TransactionSignatureError::from),
             AccountController::Multisig(_) => {
                 Err(TransactionSignatureError::UnsupportedMultisigAuthority)
             }
@@ -2118,18 +2116,16 @@ impl SignedTransaction {
         if &bundle.signatures[0].signature != primary_signature {
             return Err(TransactionSignatureError::NonCanonicalMultisigSignatures);
         }
-        let mut weights = BTreeMap::new();
-        for member in policy.members() {
-            weights.insert(member.public_key().clone(), member.weight());
-        }
+        // Signers share a preimage. Defer encoding until a policy member needs verification.
+        let payload_hash = LazyCell::new(|| HashOf::new(&self.payload));
         let mut collected: u32 = 0;
         for entry in &bundle.signatures {
-            let Some(weight) = weights.get(&entry.signer) else {
+            let Some(weight) = policy.member_weight(&entry.signer) else {
                 return Err(TransactionSignatureError::UnknownMultisigSigner);
             };
-            verify_typed_signature_for_signer(&entry.signature, &entry.signer, &self.payload)
+            verify_typed_signature_for_signer(&entry.signature, &entry.signer, &payload_hash)
                 .map_err(TransactionSignatureError::from)?;
-            collected = collected.saturating_add(u32::from(*weight));
+            collected = collected.saturating_add(u32::from(weight));
         }
         if collected < u32::from(policy.threshold()) {
             return Err(TransactionSignatureError::InsufficientMultisigWeight {
@@ -2243,11 +2239,12 @@ impl MultisigSignatures {
         payload: &TransactionPayload,
         signers: impl IntoIterator<Item = &'a iroha_crypto::PrivateKey>,
     ) -> Result<Self, TransactionSignatureError> {
+        let payload_hash = LazyCell::new(|| HashOf::new(payload));
         let signatures: Vec<MultisigSignature> = signers
             .into_iter()
             .map(|private_key| {
                 let signer = PublicKey::from(private_key.clone());
-                let signature = SignatureOf::try_new(private_key, payload)
+                let signature = SignatureOf::try_from_hash(private_key, *payload_hash)
                     .map_err(TransactionSignatureError::from)?;
                 Ok(MultisigSignature::new(signer, signature))
             })
@@ -2848,12 +2845,11 @@ impl TransactionBuilder {
     ) -> Result<SignedTransaction, TransactionSignatureError> {
         self.validate_payload_state()?;
         let payload = self.payload;
-        let mut bundle = self
-            .multisig_signatures
-            .unwrap_or_else(|| MultisigSignatures::new(Vec::new()));
-        let produced = MultisigSignatures::from_signers(&payload, signers)?;
-        bundle.signatures.extend(produced.signatures);
-        bundle = MultisigSignatures::new(bundle.signatures);
+        let mut bundle = MultisigSignatures::from_signers(&payload, signers)?;
+        if let Some(existing) = self.multisig_signatures {
+            bundle.signatures.extend(existing.signatures);
+            bundle = MultisigSignatures::new(bundle.signatures);
+        }
         bundle.validate_canonical()?;
         let primary_signature = bundle
             .signatures

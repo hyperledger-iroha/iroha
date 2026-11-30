@@ -61,7 +61,27 @@ fn bench_json(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(all(feature = "json", feature = "bench-internal"))]
-criterion_group!(benches, bench_json);
+fn bench_bounded_strings(c: &mut Criterion) {
+    use norito::json::{Value, to_json_bounded_boxed};
+
+    let mut group = c.benchmark_group("bounded_json_string");
+    for (name, text) in [
+        ("short", String::from("http 200")),
+        ("ascii", "abcZ9+/6".repeat(8192)),
+        ("utf8", "日本語abc🔑".repeat(4096)),
+        ("escapes", "\"\\\t\n\0".repeat(4096)),
+    ] {
+        let value = Value::from(text);
+        let wire_bytes = to_json_bounded_boxed(&value, usize::MAX).unwrap().len();
+        group.throughput(Throughput::Bytes(wire_bytes as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| to_json_bounded_boxed(std::hint::black_box(&value), wire_bytes).unwrap())
+        });
+    }
+    group.finish();
+}
+#[cfg(all(feature = "json", feature = "bench-internal"))]
+criterion_group!(benches, bench_json, bench_bounded_strings);
 #[cfg(all(feature = "json", feature = "bench-internal"))]
 criterion_main!(benches);
 #[cfg(not(all(feature = "json", feature = "bench-internal")))]

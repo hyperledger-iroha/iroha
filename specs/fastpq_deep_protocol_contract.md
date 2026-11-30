@@ -260,6 +260,21 @@ defines `h_j=(A_j-I_j)/((X-z)(X-omega*z))` and
 `lambda,lambda^2,...,lambda^606`; only the independent mask has weight one. Both shifts are required for the reconstructed degree
 obligations; dropping them is a different protocol.
 
+After the transcript fixes `lambda`, the verifier sets `r=lambda^2` and
+interpolates the two weighted OOD sums `sum_j r^j A_j(z)` and
+`sum_j r^j A_j(omega*z)` once. At each of the 77 queries, four base-field dot
+products recover the extension value `sum_j r^j A_j(x)`. The trace numerator
+has the common factor `1+lambda*x^2`; the quotient pair begins at `r^301`
+and has the common factor `1+lambda*x`. The verifier combines both terms over
+`(x-z)(x-omega*z)` before applying the outer weight `lambda` and adding `R(x)`.
+
+For each of the two OOD points, the producer computes the first 64 powers once.
+Each consecutive block of base-field coefficients is evaluated as four dot
+products against those powers, one per extension coordinate. Horner evaluation
+of the blocks at `x^64` gives the full value. Applying this to both the
+unmasked column `C` and its mask `r` gives `C(x) + (x^N - 1)r(x)` directly.
+The same two public power tables serve all 301 columns.
+
 [`deep_prover`](../crates/fastpq_prover/src/backend/deep_prover.rs) constructs this
 composition in coefficient space with exact division before evaluating its LDE.
 It computes the AIR numerator on the shared 4N interpolation domain and exactly
@@ -271,11 +286,24 @@ are evaluated in the base field and only their weighting by the alphas is in
 numerator stripes is evaluated by 32 contiguous jobs, a fixed count that does
 not depend on the worker pool, and each job owns one charged workspace.
 Private coefficient/evaluation buffers use the existing erased-storage owner.
-Base trace replay retains the source, coefficients, masks and one N-row stripe;
-it visits 128 stripes per complete row pass. The numerator uses only its four
-nested stripes. Q0/Q1/R and all FRI layers use coefficient replay too. The first
-commitment passes retain internal Merkle nodes under the same immutable attempt
-context. Once the transcript chooses queries, the row oracle evaluates the
+During witness conversion the producer checks all 342 field cells and all 41
+public schedule values at each physical row. It transposes the 301 committed
+cells directly into a 157,810,688-byte clearing allocation. An in-place inverse
+FFT turns each column into coefficients in that same allocation. Base trace
+replay retains those coefficients, the masks and one N-row stripe. It visits
+128 stripes per complete row pass. Every column in a stripe has the same
+coset offset. The producer computes its powers once in the first output
+column, uses them to transform the other 300 columns in parallel, then
+transforms the first column in place. The fixed masked replay charge is
+320,579,104 bytes, including the opening buffer for 154 rows. The numerator
+uses only its four nested stripes. Q0/Q1/R and all FRI layers use coefficient
+replay too. The first commitment pass records coverage for every internal Merkle
+node and retains digests at levels 1, 3, 5 and so on, plus the root. The seven
+caches use 372,066,160 bytes for digests and coverage. Each missing internal
+sibling is one parent hash over its retained children, bound to the original
+oracle, level, position and attempt. Across the seven trees the plan charges
+at most 2,336 such hashes. Once the transcript chooses
+queries, the row oracle evaluates the
 queried rows and their leaf-level siblings at their own domain points, directly
 from the retained coefficients and masks: at most 154 rows, with no stripe. The
 coefficient oracles regenerate only stripes containing queried leaves or
@@ -285,13 +313,15 @@ exposing values. Entropy, challenges, leaf/parent
 framing and proof encoding remain unchanged. No complete 20,199,768,064-byte base
 LDE or full leaf-digest array is retained.
 
-The whole `ProducerPlan` charges source, coefficients, masks, maximum selected
-rows, active stripe, quotient/FRI coefficients, all retained internal-node caches,
+The whole `ProducerPlan` charges the shared source/coefficient allocation,
+masks, maximum selected rows, active stripe, quotient/FRI coefficients,
+all retained internal-node caches,
 coverage, shared immutable prefixes, canonical bodies, executor scratch and
 codec/self-verification buffers. SHA3 nodes have 32 bytes. Keccak permutation
 charges distinguish logical H/G queries from internal work, including public
-readiness KATs and retained device pools. Native current-plan measurements are
-pending; old six-lane plan totals do not describe this candidate. The prior full
+readiness KATs and retained device pools. The
+[q77 proof measurements](../docs/validation/fastpq/q77-cpu-replay.md) record
+the current CPU preflight charge and fixture-specific process peaks. The prior full
 replay work remains charged even when only selected stripes are evaluated.
 It preflights payload, arithmetic/inspection work, hash calls and proof bytes
 before private transforms. The offline wrapper also checks source conversion,
@@ -339,8 +369,12 @@ hashes/folds the complete original fiber. No proof-selected omission, vector
 count or per-value framing is accepted. Every index/frontier is derived.
 
 [`deep_engine::verify_committed`](../crates/fastpq_prover/src/backend/deep_engine.rs)
-performs one bounded canonical decode, the OOD identity, authenticated opening
-checks and at most 385 fold checks. Shared fibers preserve every distinct
+performs one bounded canonical decode and retains the opening plans validated
+against that immutable frame. The verifier compares all 77 initial indices in
+order with its own transcript challenge before evaluating the OOD identity.
+Those positions determine every folded group and minimal frontier, so the same
+plans drive the authenticated opening checks and at most 385 fold checks.
+Shared fibers preserve every distinct
 incoming equality before authentication and deduplication; the exact count is
 77 plus the distinct fiber counts in rounds zero through three. Fiber `j` at length `M`
 and arity `r` contains positions `j+k*(M/r)`, not adjacent positions. Domains

@@ -16,7 +16,7 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
-use norito::json::{self, BoundedJsonError, FastJsonWrite, JsonWriteSink, Map, Value};
+use norito::json::{self, BoundedJsonError, Map, Value};
 
 /// Build the common structured error envelope embedded in MCP failures.
 pub(super) fn error_envelope_value(code: &str, message: &str, details: Option<Value>) -> Value {
@@ -29,69 +29,12 @@ pub(super) fn error_envelope_value(code: &str, message: &str, details: Option<Va
     Value::Object(envelope)
 }
 
-struct BoundedJsonSizeCounter {
-    encoded_bytes: usize,
-    max_bytes: usize,
-    depth: usize,
-}
-
-impl BoundedJsonSizeCounter {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            encoded_bytes: 0,
-            max_bytes,
-            depth: 0,
-        }
-    }
-
-    fn admit(&mut self, additional: usize) -> Result<(), BoundedJsonError> {
-        let next = self
-            .encoded_bytes
-            .checked_add(additional)
-            .ok_or(BoundedJsonError::BodyTooLarge)?;
-        if next > self.max_bytes {
-            return Err(BoundedJsonError::BodyTooLarge);
-        }
-        self.encoded_bytes = next;
-        Ok(())
-    }
-}
-
-impl JsonWriteSink for BoundedJsonSizeCounter {
-    fn push(&mut self, value: char) -> Result<(), BoundedJsonError> {
-        self.admit(value.len_utf8())
-    }
-
-    fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError> {
-        self.admit(value.len())
-    }
-
-    fn begin_container(&mut self) -> Result<(), BoundedJsonError> {
-        let next = self
-            .depth
-            .checked_add(1)
-            .ok_or(BoundedJsonError::Unsupported)?;
-        if next >= json::MAX_JSON_VALUE_NESTING_DEPTH {
-            return Err(BoundedJsonError::Unsupported);
-        }
-        self.depth = next;
-        Ok(())
-    }
-
-    fn end_container(&mut self) {
-        debug_assert!(self.depth > 0);
-        self.depth = self.depth.saturating_sub(1);
-    }
-}
-
 /// Measure the exact compact JSON using the final HTTP serializer's byte/depth bounds.
 pub(super) fn bounded_json_value_len(
     value: &Value,
     max_bytes: usize,
 ) -> Result<usize, BoundedJsonError> {
-    let mut counter = BoundedJsonSizeCounter::new(max_bytes);
-    value.write_json_to(&mut counter)?;
-    Ok(counter.encoded_bytes)
+    json::bounded_json_value_len_at_depth(value, max_bytes, 0)
 }
 
 /// Accumulate one JSON array without allowing retained response values to grow
@@ -172,15 +115,10 @@ pub fn bounded_modern_jsonrpc_http_response(
     max_response_bytes: usize,
 ) -> Response {
     remap_modern_application_error(&mut payload);
-    bounded_jsonrpc_http_response_inner(&(payload), max_response_bytes)
-}
-
-fn bounded_jsonrpc_http_response_inner(payload: &Value, max_response_bytes: usize) -> Response {
-    let response_id = payload.get("id").cloned();
-    let encoded = match json::to_json_bounded_boxed(payload, max_response_bytes) {
+    let encoded = match json::to_json_bounded_boxed(&payload, max_response_bytes) {
         Ok(encoded) => encoded.into_vec(),
         Err(BoundedJsonError::BodyTooLarge) => {
-            let mut error = compact_jsonrpc_response_too_large(response_id);
+            let mut error = compact_jsonrpc_response_too_large(payload.get("id").cloned());
             remap_modern_application_error(&mut error);
             let Ok(encoded) = json::to_json_bounded_boxed(&error, max_response_bytes) else {
                 return private_no_store_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -193,7 +131,7 @@ fn bounded_jsonrpc_http_response_inner(payload: &Value, max_response_bytes: usiz
             | BoundedJsonError::ScopedDecodeResource(_),
         ) => {
             let error = jsonrpc_error_response(
-                response_id,
+                payload.get("id").cloned(),
                 JSONRPC_INTERNAL_ERROR,
                 "failed to allocate MCP response storage",
                 Some(norito::json!({ "error_code": "allocation_failed" })),
@@ -202,7 +140,7 @@ fn bounded_jsonrpc_http_response_inner(payload: &Value, max_response_bytes: usiz
         }
         Err(BoundedJsonError::Unsupported | BoundedJsonError::LengthMismatch) => {
             let error = jsonrpc_error_response(
-                response_id,
+                payload.get("id").cloned(),
                 JSONRPC_INTERNAL_ERROR,
                 "failed to serialize MCP response",
                 Some(norito::json!({ "error_code": "response_serialization_failed" })),

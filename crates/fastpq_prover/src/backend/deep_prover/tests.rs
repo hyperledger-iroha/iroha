@@ -512,7 +512,7 @@ fn build_complete_masked_proof(
     let mut rng = StdRng::from_seed([83; 32]);
     let charges = (plan.payload_bytes, plan.work_units, plan.hash_calls);
     let started = std::time::Instant::now();
-    let proof = plan.build(columns, &mut rng).unwrap();
+    let proof = plan.build(|| Ok(columns), &mut rng).unwrap();
     let elapsed = started.elapsed().as_secs_f64();
     eprintln!(
         "complete fixed-SMT DEEP proof: bytes={}; build_and_self_check_seconds={:.3}; proof_hash={}",
