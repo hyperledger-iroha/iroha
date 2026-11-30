@@ -1200,6 +1200,8 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: sora-parliament-lifecycle
+          # Partial cache hits prune this directory. Keep each run's evidence outside it.
+          workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"
       - name: Test Parliament crypto benchmark evidence checker
         if: always()
         run: python3 -m pytest -q scripts/tests/check_sora_parliament_crypto_bench_test.py

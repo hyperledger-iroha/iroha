@@ -416,7 +416,7 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
     let directory = tempfile::tempdir().unwrap();
     let mut store = BlockStore::new(directory.path());
     store.create_files_if_they_do_not_exist().unwrap();
-    let hashes: Vec<_> = (0..2 * WINDOW + 1)
+    let hashes: Vec<_> = (0..=2 * WINDOW)
         .map(|height| HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())))
         .collect();
     store.overwrite_block_hashes(&hashes).unwrap();
@@ -426,7 +426,7 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
     assert!(store.checkpoint_hashes_match(&source, &hashes).unwrap());
     assert!(
         store
-            .checkpoint_hashes_match(&source, &hashes[..WINDOW + 1])
+            .checkpoint_hashes_match(&source, &hashes[..=WINDOW])
             .unwrap()
     );
 

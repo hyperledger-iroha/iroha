@@ -1029,10 +1029,16 @@ class KotodamaPerfGateTests(unittest.TestCase):
         ):
             PERF.validate_candidate_provenance(candidate, revision)
 
-    def test_baseline_wrapper_limits_warning_to_the_frozen_proc_macro(self) -> None:
+    def test_baseline_version_derive_semicolon_warning_is_scoped(self) -> None:
+        self.check_baseline_proc_macro_warning("iroha_version_derive")
+
+    def test_baseline_telemetry_derive_semicolon_warning_is_scoped(self) -> None:
+        self.check_baseline_proc_macro_warning("iroha_telemetry_derive")
+
+    def check_baseline_proc_macro_warning(self, crate_name: str) -> None:
         wrapper = ROOT / "scripts/kotodama_baseline_rustc.py"
         compiler_args = runpy.run_path(str(wrapper))["compiler_args"]
-        package = self.root / "crates/iroha_version_derive"
+        package = self.root / "crates" / crate_name
         source = package / "src/lib.rs"
         source.parent.mkdir(parents=True)
         source.write_text(
@@ -1056,7 +1062,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         dep_lib = self.root / "libdep.rlib"
         subprocess.run([rustc, "--crate-type", "rlib", str(dep), "-o", str(dep_lib)], check=True)
         args = [
-            "--crate-name", "iroha_version_derive", "--crate-type", "proc-macro",
+            "--crate-name", crate_name, "--crate-type", "proc-macro",
             "--extern", f"dep={dep_lib}", "-Dfuture-incompatible", "--emit", "metadata",
             "--out-dir", str(self.root), str(source),
         ]
@@ -1075,7 +1081,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("warning: trailing semicolon", result.stderr)
             for original, replacement in (
-                ("iroha_version_derive", "another_crate"),
+                (crate_name, "another_crate"),
                 ("proc-macro", "rlib"),
                 (str(source), str(self.root / "candidate/src/lib.rs")),
             ):

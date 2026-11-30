@@ -836,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:fa417204bedc77e9166f1f7f5065ae3a16f4394d3c88c83d7c0a3bae7b57f993",
+    "manifest_fingerprint": "sha256:abf38339807c6ef29ce8898f29f32d2e0c32813ee8a8b9e343a4ff46b3aeee91",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [
@@ -863,14 +863,14 @@
     "iroha-cli-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1110,
-        "declared_external_dependency_edges": 626,
+        "declared_dependency_edges": 1111,
+        "declared_external_dependency_edges": 627,
         "declared_external_packages": 150,
         "declared_local_packages": 95,
         "declared_path_packages": 4,
         "declared_workspace_packages": 91,
-        "required_dependency_edges": 972,
-        "required_external_dependency_edges": 516,
+        "required_dependency_edges": 973,
+        "required_external_dependency_edges": 517,
         "required_external_packages": 109,
         "required_local_packages": 90,
         "required_path_packages": 3,
@@ -943,14 +943,14 @@
     "iroha3d-shipping": {
       "include_root_dev_dependencies": false,
       "limits": {
-        "declared_dependency_edges": 1109,
-        "declared_external_dependency_edges": 636,
+        "declared_dependency_edges": 1110,
+        "declared_external_dependency_edges": 637,
         "declared_external_packages": 159,
         "declared_local_packages": 92,
         "declared_path_packages": 4,
         "declared_workspace_packages": 88,
-        "required_dependency_edges": 941,
-        "required_external_dependency_edges": 520,
+        "required_dependency_edges": 942,
+        "required_external_dependency_edges": 521,
         "required_external_packages": 118,
         "required_local_packages": 85,
         "required_path_packages": 3,
@@ -963,14 +963,14 @@
     "workspace-all-targets": {
       "include_root_dev_dependencies": true,
       "limits": {
-        "declared_dependency_edges": 2200,
-        "declared_external_dependency_edges": 1137,
+        "declared_dependency_edges": 2202,
+        "declared_external_dependency_edges": 1139,
         "declared_external_packages": 197,
         "declared_local_packages": 141,
         "declared_path_packages": 4,
         "declared_workspace_packages": 137,
-        "required_dependency_edges": 2025,
-        "required_external_dependency_edges": 1007,
+        "required_dependency_edges": 2027,
+        "required_external_dependency_edges": 1009,
         "required_external_packages": 157,
         "required_local_packages": 140,
         "required_path_packages": 3,

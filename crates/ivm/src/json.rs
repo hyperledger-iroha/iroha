@@ -1326,11 +1326,12 @@ mod tests {
     }
     #[test]
     fn native_json_state_conversion_is_bounded_and_stack_safe_at_256_schema_nodes() {
+        // Construct the VM on the harness stack. The worker bounds JSON traversal and cleanup.
+        let mut vm = Box::new(IVM::new(u64::MAX));
         std::thread::Builder::new()
             .name("json-state-small-stack".to_owned())
             .stack_size(128 * 1024)
-            .spawn(|| {
-                let mut vm = IVM::new(u64::MAX);
+            .spawn(move || {
                 let (list_schema, list_handle) = nested_list_fixture(
                     &mut vm,
                     MAX_STATE_VALUE_NODES - 1,
@@ -1430,11 +1431,12 @@ mod tests {
     }
     #[test]
     fn build_json_deep_success_and_later_invalid_sibling_cleanup_are_stack_safe() {
+        // Construct the VM on the harness stack. The worker bounds JSON traversal and cleanup.
+        let mut vm = Box::new(IVM::new(u64::MAX));
         std::thread::Builder::new()
             .name("json-build-small-stack".to_owned())
             .stack_size(128 * 1024)
-            .spawn(|| {
-                let mut vm = IVM::new(u64::MAX);
+            .spawn(move || {
                 let nesting = njson::MAX_JSON_VALUE_NESTING_DEPTH - 1;
                 let expected = Json::from_raw_json(format!(
                     "{}true{}",

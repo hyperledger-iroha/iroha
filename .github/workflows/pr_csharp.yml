@@ -66,7 +66,7 @@ jobs:
             target: x86_64-apple-darwin
             rid: osx-x64
             library_name: libconnect_norito_bridge.dylib
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             rid: osx-arm64
             library_name: libconnect_norito_bridge.dylib
@@ -604,6 +604,8 @@ jobs:
 
   native-package-smoke:
     needs: build-test-pack
+    # Run all five consumer checks when a verified package exists, even if an ARM retry was skipped.
+    if: ${{ !cancelled() && needs.build-test-pack.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -620,7 +622,7 @@ jobs:
             target: x86_64-apple-darwin
             rid: osx-x64
             library_name: libconnect_norito_bridge.dylib
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             rid: osx-arm64
             library_name: libconnect_norito_bridge.dylib

@@ -493,6 +493,8 @@ the host's supported runtime identifier (`linux-x64`, `linux-arm64`, `osx-x64`,
 consumer through `PackageReference`, verifies its staged native artifact, and
 runs the managed and native smoke checks. It rejects `ProjectReference` so a
 source build cannot substitute for the package being released.
+Run the Windows gate in Git Bash. It writes the native Windows path of the
+verified local package directory into the NuGet configuration.
 
 Repository layout:
 

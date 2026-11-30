@@ -544,6 +544,7 @@ SORANET_POW_REQUIRED_OVERRIDE = (
     '["network","soranet_handshake","pow","required"]'
 )
 PARLIAMENT_CRYPTO_WORKFLOW_MARKERS = (
+    'workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"',
     "SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR: target/sora-parliament-crypto-evidence-",
     'readonly evidence_dir="$PWD/$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"',
     "pytest==9.0.3",

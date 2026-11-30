@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 WARNINGS = {
+    ("iroha_telemetry_derive", "proc-macro"): "-Wsemicolon-in-expressions-from-non-local-macros",
     ("iroha_version_derive", "proc-macro"): "-Wsemicolon-in-expressions-from-non-local-macros",
     ("iroha_data_model", "lib"): "-Wambiguous-import-visibilities",
 }
