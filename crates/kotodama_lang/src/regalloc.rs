@@ -677,25 +677,12 @@ fn fused_relational_operands(block: &BasicBlock) -> Option<(Temp, Temp)> {
         None
     }
 }
-fn collect_split_candidates(
-    func: &Function,
-    home: &Allocation,
-    clobbers: &ArgumentRegisterClobbers,
-) -> Vec<SplitCandidate> {
-    let mut candidates = Vec::new();
-    let mut position = 0usize;
-    // Literal-like values may be materialized directly by code generation, so
-    // their nominal IR use count is not proof of repeated spill traffic. Leave
-    // them to the rematerialization paths instead of scheduling speculative
-    // stack reads.
-    let instructions = func
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instrs)
-        .collect::<Vec<_>>();
-    let mut rematerializable = instructions
-        .iter()
-        .filter_map(|instruction| match *instruction {
+/// Find every temp reachable from a literal-like definition through a copy or
+/// pointer conversion. A temp can have multiple definitions after SSA destruction.
+fn rematerializable_temps(blocks: &[BasicBlock]) -> HashSet<Temp> {
+    let instructions = || blocks.iter().flat_map(|block| &block.instrs);
+    let mut reached = instructions()
+        .filter_map(|instruction| match instruction {
             Instr::Const { dest, .. }
             | Instr::StringConst { dest, .. }
             | Instr::DataRef { dest, .. }
@@ -703,22 +690,64 @@ fn collect_split_candidates(
             _ => None,
         })
         .collect::<HashSet<_>>();
-    loop {
-        let mut changed = false;
-        for instruction in &instructions {
-            match *instruction {
-                Instr::Copy { dest, src } | Instr::PointerFromString { dest, src, .. }
-                    if rematerializable.contains(src) =>
-                {
-                    changed |= rematerializable.insert(*dest);
-                }
-                _ => {}
+    if reached.is_empty() {
+        return reached;
+    }
+    let aliases = || {
+        instructions().filter_map(|instruction| match instruction {
+            Instr::Copy { src, dest } | Instr::PointerFromString { src, dest, .. } => {
+                Some((*src, *dest))
             }
-        }
-        if !changed {
-            break;
+            _ => None,
+        })
+    };
+    let mut saw_unresolved = false;
+    let mut recheck = false;
+    for (src, dest) in aliases() {
+        if reached.contains(&src) {
+            if reached.insert(dest) && saw_unresolved {
+                recheck = true;
+            }
+        } else if src != dest && !reached.contains(&dest) {
+            saw_unresolved = true;
         }
     }
+    // Ordered chains and unseeded components need no edge storage. Build
+    // adjacency only if a later definition actually unlocked an earlier copy.
+    if !recheck || !aliases().any(|(src, dest)| reached.contains(&src) && !reached.contains(&dest))
+    {
+        return reached;
+    }
+    let mut dependents = HashMap::<Temp, Vec<Temp>>::new();
+    let mut worklist = Vec::new();
+    for (src, dest) in aliases() {
+        if src == dest || reached.contains(&dest) {
+            continue;
+        }
+        if reached.contains(&src) {
+            worklist.push(dest);
+        } else {
+            dependents.entry(src).or_default().push(dest);
+        }
+    }
+    while let Some(temp) = worklist.pop() {
+        if reached.insert(temp)
+            && let Some(users) = dependents.remove(&temp)
+        {
+            worklist.extend(users);
+        }
+    }
+    reached
+}
+fn collect_split_candidates(
+    func: &Function,
+    home: &Allocation,
+    clobbers: &ArgumentRegisterClobbers,
+) -> Vec<SplitCandidate> {
+    let mut candidates = Vec::new();
+    let mut position = 0usize;
+    // Code generation may materialize these values directly at a use site.
+    let rematerializable = rematerializable_temps(&func.blocks);
     for block in &func.blocks {
         let mut open = HashMap::<Temp, SplitCandidate>::new();
         let fused = fused_relational_operands(block);
@@ -2991,6 +3020,51 @@ mod tests {
             segments
                 .iter()
                 .all(|segment| { !(segment.start <= 2 && 2 < segment.end) })
+        );
+    }
+    #[test]
+    fn rematerialization_reaches_reverse_copies_and_only_seeded_cycles() {
+        let [literal, a, b, pointer, tail, x, y] = [0, 1, 2, 3, 4, 5, 6].map(Temp);
+        let mut blocks = [
+            BasicBlock {
+                label: Label(0),
+                instrs: vec![
+                    Instr::Copy {
+                        dest: tail,
+                        src: pointer,
+                    },
+                    Instr::PointerFromString {
+                        dest: pointer,
+                        src: b,
+                        kind: ir::DataRefKind::Name,
+                    },
+                    Instr::Copy { dest: a, src: b },
+                    Instr::Copy { dest: b, src: a },
+                    Instr::Copy { dest: x, src: y },
+                    Instr::Copy { dest: y, src: x },
+                ],
+                terminator: Terminator::Return(None),
+            },
+            BasicBlock {
+                label: Label(1),
+                instrs: vec![
+                    Instr::Copy {
+                        dest: a,
+                        src: literal,
+                    },
+                    Instr::MapNew { dest: a },
+                ],
+                terminator: Terminator::Return(None),
+            },
+        ];
+        assert!(rematerializable_temps(&blocks).is_empty());
+        blocks[1].instrs.push(Instr::StringConst {
+            dest: literal,
+            value: "test".into(),
+        });
+        assert_eq!(
+            rematerializable_temps(&blocks),
+            HashSet::from([literal, a, b, pointer, tail])
         );
     }
     #[test]
