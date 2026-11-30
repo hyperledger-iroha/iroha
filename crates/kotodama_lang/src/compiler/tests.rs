@@ -8012,6 +8012,56 @@ fn every_builtin_codegen_matches_its_registry_operation_syscalls() {
 }
 
 #[test]
+fn message_entries_preserve_order_and_reuse_owned_strings() {
+    use crate::ast::{MessageEntry, MessageTranslation};
+
+    let entries = vec![
+        MessageEntry {
+            msg_id: "notice".into(),
+            translations: vec![
+                MessageTranslation {
+                    lang: "ja".into(),
+                    text: "完了".into(),
+                },
+                MessageTranslation {
+                    lang: "fr".into(),
+                    text: "terminé".into(),
+                },
+            ],
+        },
+        MessageEntry {
+            msg_id: "empty".into(),
+            translations: vec![],
+        },
+    ];
+    let id = entries[0].msg_id.as_ptr();
+    let lang = entries[0].translations[0].lang.as_ptr();
+    let text = entries[0].translations[0].text.as_ptr();
+    let source = "seiyaku Notice { view fn status() authorize(anyone) -> int { 1 } }";
+    let mut typed = analyze(&crate::parser::parse(source).unwrap()).unwrap();
+    typed.message_entries = entries.clone();
+    let result = super::build_message_entries(entries);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].msg_id, "notice");
+    assert_eq!(result[0].msg_id.as_ptr(), id);
+    assert_eq!(result[0].translations[0].lang.as_ptr(), lang);
+    assert_eq!(result[0].translations[0].text.as_ptr(), text);
+    let translations: Vec<_> = result[0]
+        .translations
+        .iter()
+        .map(|entry| (entry.lang.as_str(), entry.text.as_str()))
+        .collect();
+    assert_eq!(translations, [("ja", "完了"), ("fr", "terminé")]);
+    assert_eq!(result[1].msg_id, "empty");
+    assert!(result[1].translations.is_empty());
+    let compiled = crate::session::CompilerSession::c10()
+        .build_typed_program(typed, Some("notice.ko"))
+        .unwrap();
+    assert_eq!(compiled.contract_interface.kotoba, result);
+    assert_eq!(compiled.manifest.kotoba.as_deref(), Some(result.as_slice()));
+}
+
+#[test]
 fn declared_authorization_inventory_is_authenticated_in_artifact_and_manifest() {
     use iroha_data_model::smart_contract::manifest::{
         ContractPermissionScopeV1, EntrypointAuthorizationV1,

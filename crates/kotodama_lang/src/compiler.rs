@@ -8834,9 +8834,15 @@ impl Compiler {
             &state_descriptors,
             include_hints,
         )?;
-        // Release the IR before assembling the interface and literal table.
-        drop(ir_prog);
-        let message_entries = build_message_entries(&typed.message_entries);
+        // The descriptors now own the information needed from the typed HIR and IR.
+        // Release their bodies and lookup tables before encoding the artifact.
+        drop((
+            ir_prog,
+            typed.items,
+            typed.hir_nodes,
+            typed.states,
+            typed.triggers,
+        ));
         let mut feature_bits = if meta.mode & metadata::mode::ZK != 0 {
             CONTRACT_FEATURE_BIT_ZK
         } else {
@@ -8847,18 +8853,18 @@ impl Compiler {
         }
         let contract_interface = EmbeddedContractInterfaceV1 {
             callables,
-            seiyaku_name: typed.unit.name.clone(),
+            seiyaku_name: typed.unit.name,
             compiler_fingerprint: COMPILER_FINGERPRINT.to_owned(),
             abi_hash: profile.abi_hash(),
             features_bitmap: feature_bits,
             access_set_hints,
-            permissions: typed.permissions.clone(),
-            events: typed.events.clone(),
-            kotoba: message_entries,
+            permissions: typed.permissions,
+            events: typed.events,
+            kotoba: build_message_entries(typed.message_entries),
             entrypoints: entrypoint_descriptors,
-            error_types: typed.error_types.clone(),
-            enum_types: typed.enum_types.clone(),
-            error_messages: typed.error_messages.clone(),
+            error_types: typed.error_types,
+            enum_types: typed.enum_types,
+            error_messages: typed.error_messages,
             states: state_descriptors,
         };
         // Production contracts use `[header | CNTR | LTLB? | code]`; local
@@ -9427,20 +9433,20 @@ fn collect_dynamic_access_hints(
     ))
 }
 fn build_message_entries(
-    entries: &[super::ast::MessageEntry],
+    entries: Vec<super::ast::MessageEntry>,
 ) -> Vec<iroha_data_model::smart_contract::manifest::KotobaTranslationEntry> {
     entries
-        .iter()
+        .into_iter()
         .map(
             |entry| iroha_data_model::smart_contract::manifest::KotobaTranslationEntry {
-                msg_id: entry.msg_id.clone(),
+                msg_id: entry.msg_id,
                 translations: entry
                     .translations
-                    .iter()
+                    .into_iter()
                     .map(|translation| {
                         iroha_data_model::smart_contract::manifest::KotobaTranslation {
-                            lang: translation.lang.clone(),
-                            text: translation.text.clone(),
+                            lang: translation.lang,
+                            text: translation.text,
                         }
                     })
                     .collect(),
