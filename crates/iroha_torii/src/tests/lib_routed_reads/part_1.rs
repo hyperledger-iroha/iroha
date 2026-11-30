@@ -1194,6 +1194,7 @@ async fn execute_torii_read_request_locally_alias_resolve_uses_route_local_alias
     let route = resolve_torii_route_for_dataspace_id(app.as_ref(), DataSpaceId::UNIVERSAL)
         .expect("universal route");
     let body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@universal".to_string(),
     })
     .expect("encode request");
@@ -1245,10 +1246,12 @@ async fn routed_alias_resolve_sanitizer_rejects_forged_account_payload() {
     let route = resolve_torii_route_for_dataspace_id(app.as_ref(), DataSpaceId::UNIVERSAL)
         .expect("universal route");
     let request_body = norito::json::to_vec(&routing::AliasResolveRequestDto {
+        rekey_from_account_id: None,
         alias: "merchant@universal".to_owned(),
     })
     .expect("encode request");
     let forged_body = norito::json::to_vec(&routing::AliasResolveResponseDto {
+        rekey_from_account_id: None,
         alias: "merchant@universal".to_owned(),
         account_id: forged.to_string(),
         index: None,
@@ -1275,6 +1278,141 @@ async fn routed_alias_resolve_sanitizer_rejects_forged_account_payload() {
             .and_then(|value| value.to_str().ok()),
         Some("invalid_proxy_response")
     );
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn anchored_alias_resolve_accepts_native_rekeys_and_refuses_alias_reassignment() {
+    use iroha_data_model::account::rekey::AccountRekeyRecord;
+    let old = routed_read_test_account(0xb1);
+    let middle = routed_read_test_account(0xb2);
+    let active = routed_read_test_account(0xb3);
+    let foreign = routed_read_test_account(0xb4);
+    for variant in 0..6 {
+        let app = mk_app_state_for_tests_with_world(world_with_account(&active));
+        let literal = "treasury@universal";
+        bind_account_alias_for_test(&app, &active, literal);
+        let label =
+            AccountAlias::from_literal(literal, &app.state.nexus_snapshot().dataspace_catalog)
+                .expect("alias");
+        let record = AccountRekeyRecord::new(label.clone(), old.clone());
+        let mut record = if variant == 1 {
+            record.reassign_alias_to_account(middle.clone()).unwrap()
+        } else {
+            record.repoint_for_account_id_rekey(middle.clone()).unwrap()
+        }
+        .repoint_for_account_id_rekey(active.clone())
+        .unwrap();
+        if variant == 2 {
+            record.transition_provenance.pop();
+        }
+        if variant == 3 {
+            record.previous_account_ids[0] = active.clone();
+        }
+        if variant == 4 {
+            record.previous_account_ids[0] = middle.clone();
+        }
+        let height = app
+            .state
+            .latest_block_header_fast()
+            .map_or(1, |header| header.height().get().saturating_add(1));
+        let mut block = app.state.block(BlockHeader::new(
+            std::num::NonZeroU64::new(height).unwrap(),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        tx.world_mut_for_testing()
+            .replace_account_rekey_record_for_testing(record);
+        tx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit lineage");
+        let route = resolve_torii_route_for_dataspace_id(app.as_ref(), DataSpaceId::UNIVERSAL)
+            .expect("route");
+        let anchor = if variant == 5 { &foreign } else { &old };
+        let request = routing::AliasResolveRequestDto {
+            alias: literal.into(),
+            rekey_from_account_id: Some(anchor.to_string()),
+        };
+        let routed = execute_alias_resolve_local_read(&app, route, &request);
+        let unrouted = execute_alias_resolve_unrouted_local_read(
+            &app,
+            literal,
+            &label,
+            request.rekey_from_account_id.as_deref(),
+        );
+        for result in [routed, unrouted] {
+            match variant {
+                0 => {
+                    let response = result.expect("proven multi-hop rekey");
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = response_json(response).await;
+                    assert_eq!(
+                        body["account_id"].as_str(),
+                        Some(active.to_string().as_str())
+                    );
+                    assert_eq!(
+                        body["rekey_from_account_id"].as_str(),
+                        Some(old.to_string().as_str())
+                    );
+                }
+                1 | 5 => assert_eq!(result.unwrap().status(), StatusCode::NOT_FOUND),
+                _ => assert!(
+                    result.is_err(),
+                    "malformed/cyclic/duplicate lineage must fail"
+                ),
+            }
+        }
+        // Proxy responses must echo the constraint and pass the local native lineage check.
+        for echo_anchor in [false, true] {
+            let request_body = norito::json::to_vec(&request).unwrap();
+            let response = alias_resolve_ok(
+                literal,
+                &active.to_string(),
+                None,
+                "active_sns",
+                echo_anchor.then_some(anchor.to_string()).as_deref(),
+            )
+            .unwrap();
+            let checked = sanitize_exact_alias_route_response(
+                &app,
+                route,
+                ToriiReadEndpointV1::AliasResolve,
+                &request_body,
+                response,
+            )
+            .await;
+            assert_eq!(
+                checked.status(),
+                if variant == 0 && echo_anchor {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_GATEWAY
+                }
+            );
+        }
+    }
+}
+
+#[cfg(feature = "app_api")]
+#[test]
+fn anchored_alias_resolve_accepts_current_account_and_rejects_noncanonical_anchor() {
+    let active = routed_read_test_account(0xb5);
+    let app = mk_app_state_for_tests_with_world(world_with_account(&active));
+    let literal = "treasury@universal";
+    bind_account_alias_for_test(&app, &active, literal);
+    let label =
+        AccountAlias::from_literal(literal, &app.state.nexus_snapshot().dataspace_catalog).unwrap();
+    assert!(
+        account_alias_rekey_anchor_matches(&app, &label, Some(&active.to_string()), &active)
+            .unwrap()
+    );
+    for anchor in ["".to_owned(), format!(" {}", active), "invalid".to_owned()] {
+        assert!(account_alias_rekey_anchor_matches(&app, &label, Some(&anchor), &active).is_err());
+    }
 }
 #[cfg(feature = "app_api")]
 #[tokio::test]
@@ -1428,6 +1566,7 @@ async fn protected_alias_reads_ignore_unsigned_public_upstream() {
         (
             ToriiReadEndpointV1::AliasResolve,
             norito::json::to_vec(&routing::AliasResolveRequestDto {
+                rekey_from_account_id: None,
                 alias: "merchant@universal".to_owned(),
             })
             .expect("encode alias request"),
@@ -1522,6 +1661,7 @@ fn exact_alias_resolve_rejects_expired_authoritative_lease() {
         &app,
         route,
         &routing::AliasResolveRequestDto {
+            rekey_from_account_id: None,
             alias: alias_literal.to_owned(),
         },
     )
@@ -1566,6 +1706,7 @@ fn exact_alias_resolve_rejects_rekey_index_split_brain() {
         &app,
         route,
         &routing::AliasResolveRequestDto {
+            rekey_from_account_id: None,
             alias: alias_literal.to_owned(),
         },
     )
@@ -1718,6 +1859,7 @@ fn execute_alias_resolve_local_read_rejects_empty_alias() {
             &app,
             route,
             &routing::AliasResolveRequestDto {
+                rekey_from_account_id: None,
                 alias: alias.to_owned(),
             },
         )
@@ -1746,6 +1888,7 @@ fn execute_alias_resolve_local_read_returns_not_found_for_route_mismatch() {
         &app,
         route,
         &routing::AliasResolveRequestDto {
+            rekey_from_account_id: None,
             alias: "merchant@secondary".to_string(),
         },
     )

@@ -614,6 +614,7 @@ Contracts API (locally signed deployment)
 Alias Service
 - POST `/v1/aliases/resolve`
   - Request: { "alias": "merchant@paynet" }
+  - Optional `rekey_from_account_id` pins native controller continuity to an exact canonical account. A successful response must echo that anchor; ordinary alias reassignment does not satisfy it. See [SNS read visibility](sns/registrar_api.md#read-visibility).
   - Response: { "alias": "merchant@paynet", "account_id": "<i105-account-id>", "index": 12, "source": "on_chain" }
   - Notes: This is an exact public mapping, not a search endpoint. The request must contain the canonical fully-qualified alias. Torii routes through the alias dataspace, independently rate-limits the route, and accepts unsigned requests. If canonical-signature headers are supplied they must verify; invalid or partial signing headers never downgrade to anonymous access. Returns `404` for an unknown exact alias and `503` when its authoritative route cannot be reached.
 - POST `/v1/aliases/resolve-index`
