@@ -15433,6 +15433,48 @@
     ],
     "excluded": [
       {
+        "path": "crates/iroha_core/src/gossiper.rs",
+        "reason": "The frame byte quantum and maximum resend windows pace repeated delivery to each peer. The gossip worker retains eligible transactions across turns.",
+        "symbols": [
+          "MAX_GOSSIP_RESEND_WINDOWS",
+          "GOSSIP_RESEND_PACING_QUANTUM_BYTES"
+        ],
+        "exprs": {
+          "MAX_GOSSIP_RESEND_WINDOWS": "4",
+          "GOSSIP_RESEND_PACING_QUANTUM_BYTES": "256 * 1024"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/kura/journal_scan.rs",
+        "reason": "Kura reads journal records in bounded I/O batches and visits every requested record, including a partial final batch.",
+        "symbols": [
+          "BATCH_BYTES"
+        ],
+        "exprs": {
+          "BATCH_BYTES": "8 * 1024"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/kura.rs",
+        "reason": "Kura scans the full requested prefix in successive windows of fixed-width block indices.",
+        "symbols": [
+          "WINDOW"
+        ],
+        "exprs": {
+          "WINDOW": "journal_scan::BATCH_BYTES / BlockIndex::SIZE_USIZE"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/driver/payload_worker.rs",
+        "reason": "The payload worker limits recipient attempts per turn and queues unfinished deliveries for later turns.",
+        "symbols": [
+          "MAX_RECIPIENTS_PER_TURN"
+        ],
+        "exprs": {
+          "MAX_RECIPIENTS_PER_TURN": "4"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/sumeragi/certified_chain.rs",
         "reason": "The process-local cache retains at most four verified finality prefixes per chain and sixteen across all chains. Eviction affects reuse. A cache miss runs the ordinary certified history reader.",
         "symbols": [
@@ -27382,6 +27424,17 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
+        {
+          "reason": "A Unix storage test probes whether the fixture volume leaves a 64 KiB hole sparse. Allocated 512-byte sectors below 32 KiB establish this filesystem capability for the extent test.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura/sidecar_index_extents.rs",
+              "sites": {
+                "probe.metadata()?.blocks() * 512 < 32 * 1024": 1
+              }
+            }
+          ]
+        },
         {
           "reason": "Block heights and generations compared with the first heights after genesis (2 is the first block that follows genesis): a reader that serves no evidence at the genesis height, a proof whose window opens after genesis, a generation that has a predecessor. They select which history exists and bound no size, count or work. Runtime records (keyed State and lifecycle activation heights, the retirement history start, the Taira activation effective height, keyed-row and lifecycle-runtime witnesses), the game-partition capture, checkpoint transfer, the certified current cut, the KAGEMUSHA suffix custody record and the ledger State-rows and SNS lease readers compare heights with 2 in the same way. The native provider capture of a retained World also starts at the first height after genesis.",
           "files": [

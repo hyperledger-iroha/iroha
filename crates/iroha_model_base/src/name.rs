@@ -10,7 +10,6 @@ use norito::core::{DecodeFromSlice, Error as NoritoError};
 use sha2::{Digest as _, Sha256};
 use std::{
     borrow::{Borrow, Cow},
-    format,
     str::FromStr,
     string::String,
     sync::OnceLock,

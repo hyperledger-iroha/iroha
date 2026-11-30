@@ -5,7 +5,7 @@ use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{format, string::String, vec::Vec};
+use std::{string::String, vec::Vec};
 /// Account metadata key storing the v1 asset-transfer control store.
 pub const ASSET_TRANSFER_CONTROL_METADATA_KEY: &str = "asset_transfer_controls";
 /// Maximum UTF-8 byte length of an asset-transfer availability reason.

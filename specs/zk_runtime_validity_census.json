@@ -3100,7 +3100,7 @@
    "attribution": "read",
    "note": "`BgvError::EncodingUnavailable` (the plaintext modulus admits no slot encoding in the ring) and `NttPlanError::UnsupportedDegree` / the profile's degree check (a ring degree outside the supported set), in crates/iroha_fhe/src/bgv and ntt_plan.rs. Validation of carried parameters, identical on every validator; none of the sites is an unfinished operation.",
    "sites": [
-    ["crates/iroha_fhe/src/bgv/encoding.rs", "unavailable", "unavailable", 5],
+    ["crates/iroha_fhe/src/bgv/encoding.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_fhe/src/bgv/mod.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_fhe/src/bgv/profile.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_fhe/src/ntt_plan.rs", "unavailable", "unsupported", 4]
@@ -7351,8 +7351,8 @@
    "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 49},
    "rand": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "rayon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 31},
-   "sm-ccm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 13},
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 33},
+   "sm-ccm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 9},
    "sm-ffi-openssl": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 14},
    "sm-neon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "sm-neon-force": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."}

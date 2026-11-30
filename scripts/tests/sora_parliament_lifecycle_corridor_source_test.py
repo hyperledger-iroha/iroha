@@ -608,7 +608,7 @@ def validate_workflow(source: str) -> None:
     require(job is not None, "PR workflow does not schedule the Parliament corridor")
     body = job.group("body")
     for marker in (
-        "runs-on: [self-hosted, Linux, iroha2]",
+        "runs-on: ubuntu-24.04",
         "CARGO_TARGET_DIR: target/sora-parliament-lifecycle",
         "python3 -I -S scripts/tests/sora_parliament_lifecycle_corridor_source_test.py",
         "bash ci/check_sora_parliament_lifecycle.sh",

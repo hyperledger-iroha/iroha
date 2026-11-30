@@ -25,7 +25,7 @@ jobs:
         runner:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - macos-14
+          - macos-latest
           - windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -37,6 +37,7 @@ jobs:
           cache-on-failure: "true"
           shared-key: numeric-v1-${{ matrix.runner }}
       - name: Verify canonical numeric fixtures and consensus behavior
+        shell: bash
         run: |
           cargo test --locked -p ivm --test ivm_group_06 numeric_
           cargo test --locked -p ivm --test ivm_group_01 abi_hash_versions::

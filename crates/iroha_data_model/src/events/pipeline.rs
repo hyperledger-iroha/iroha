@@ -10,7 +10,7 @@ use iroha_macro::FromVariant;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{boxed::Box, format, num::NonZeroU64, string::String, vec::Vec};
+use std::{boxed::Box, num::NonZeroU64, string::String, vec::Vec};
 #[model]
 mod model {
     use super::*;
