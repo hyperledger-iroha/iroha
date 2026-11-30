@@ -329,7 +329,10 @@ jobs:
                   "target_dir": os.environ["CARGO_TARGET_DIR"],
                   "baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-baseline"),
                   "criterion_home": os.environ["CRITERION_HOME"],
-                  "baseline_proc_macro_warning": "iroha_version_derive: -Wsemicolon-in-expressions-from-non-local-macros",
+                  "baseline_rustc_warnings": {
+                      "iroha_version_derive": "-Wsemicolon-in-expressions-from-non-local-macros",
+                      "iroha_data_model": "-Wambiguous-import-visibilities",
+                  },
                   "toolchain": os.environ["RUSTUP_TOOLCHAIN"],
               },
           }

@@ -558,6 +558,10 @@ jobs:
           echo "0dc2e9a6860f06bf10bd8fadc03e35d9eeb4df46e33763a7e480e987758f385c  $archive" | sha256sum --check
           tar -xzf "$archive"
           printf '%s\n' "$RUNNER_TEMP/${archive%.tar.gz}/bin" >> "$GITHUB_PATH"
+      - name: Install native font libraries for the Mochi GUI checks
+        if: matrix.lane == 'services'
+        shell: bash
+        run: bash ci/install_arch_fontconfig.sh
       - name: Enforce data-model compile-unit budget
         if: matrix.lane == 'execution'
         run: >-

@@ -293,9 +293,10 @@ required workload identities. Its original `Cargo.lock` is present and pinned
 by SHA-256
 `0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222`.
 Rust 1.99.1 diagnoses the original `manyhow::bail!` expansion in
-`iroha_version_derive`. During baseline compilation, a compiler
-wrapper verifies the revision, proc-macro source, manifest and compiler,
-then reports that diagnostic as a warning.
+`iroha_version_derive` and ambiguous import visibility in the original
+`iroha_data_model` re-exports. During baseline compilation, a compiler
+wrapper verifies the revision, package tree and compiler, then reports
+each diagnostic as a warning in the affected crate.
 
 ```console
 # Set CRITERION_HOME to the same absolute path for both checkouts.

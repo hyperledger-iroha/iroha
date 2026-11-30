@@ -1096,6 +1096,54 @@ class KotodamaPerfGateTests(unittest.TestCase):
                     compiler_args(rustc, args)
                 path.write_bytes(original)
 
+    def test_baseline_import_visibility_warning_requires_original_model_modules(self) -> None:
+        compiler_args = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))["compiler_args"]
+        package = self.root / "crates/iroha_data_model"
+        source = package / "src/lib.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text("pub mod domain;\npub mod prelude { pub use crate::domain::prelude::*; }\n")
+        module = source.with_name("domain.rs")
+        module.write_text(
+            "pub use self::model::*;\nuse crate::prelude::*;\n"
+            "mod model { pub struct Domain; }\npub mod prelude { pub use super::Domain; }\n"
+        )
+        (package / "Cargo.toml").write_text('[package]\nname = "iroha_data_model"\n')
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "crates"], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=Kotodama test", "-c", "user.email=kotodama@example.invalid",
+             "commit", "-qm", "model fixture"], check=True,
+        )
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        rustc = subprocess.check_output(
+            ["rustup", "which", "--toolchain", "1.99.1", "rustc"], text=True
+        ).strip()
+        args = [
+            "--crate-name", "iroha_data_model", "--crate-type", "lib", "--edition", "2024",
+            "-Dfuture-incompatible", "--emit", "metadata", "--out-dir", str(self.root), str(source),
+        ]
+        strict = subprocess.run([rustc, *args], capture_output=True, text=True)
+        self.assertNotEqual(strict.returncode, 0)
+        self.assertIn("error: ambiguous import visibility", strict.stderr)
+        with (
+            mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(self.root),
+                            CARGO_MANIFEST_DIR=str(package)),
+            mock.patch.object(PERF, "BASELINE_SHA", revision),
+        ):
+            normalized = compiler_args(rustc, args)
+            self.assertEqual(normalized, [*args, "-Wambiguous-import-visibilities"])
+            result = subprocess.run([rustc, *normalized], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning: ambiguous import visibility", result.stderr)
+            test_binary = ["bin" if arg == "lib" else arg for arg in args]
+            self.assertEqual(compiler_args(rustc, test_binary), test_binary)
+            with mock.patch.dict(os.environ, CARGO_MANIFEST_DIR=str(self.root / "candidate")):
+                self.assertEqual(compiler_args(rustc, args), args)
+            module.write_text(module.read_text() + "\n")
+            with self.assertRaisesRegex(PERF.GateError, "source drift"):
+                compiler_args(rustc, args)
+
     def test_cargo_executes_both_revisions_under_workflow_target_layout(self) -> None:
         """An older candidate source must never inherit the fresh base executable."""
         workflow = (ROOT / ".github/workflows/kotodama_perf.yml").read_text()
@@ -1272,6 +1320,10 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         self.assertIn("KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline", base_step)
         self.assertIn('      - "scripts/kotodama_baseline_rustc.py"', workflow)
+        for (crate, _), warning in runpy.run_path(
+            str(ROOT / "scripts/kotodama_baseline_rustc.py")
+        )["WARNINGS"].items():
+            self.assertIn(f'"{crate}": "{warning}"', workflow)
         self.assertEqual(workflow.count(candidate_marker), 1)
         self.assertLess(
             workflow.index(lock_marker), workflow.index(candidate_marker)
