@@ -70,12 +70,12 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
     let base = usize::try_from(IMM14_MAX).unwrap() + 1;
     for restore in [false, true] {
         let mut scalar = Vec::new();
-        let scalar_fixups = LiteralFixups::default();
+        let scalar_literals = LiteralPool::new(Isa::C10);
         with_scalar_frame_emission(|| {
             emit_saved_registers(
                 Isa::C10,
                 &mut scalar,
-                &scalar_fixups,
+                &scalar_literals,
                 &registers,
                 base,
                 restore,
@@ -83,11 +83,11 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
         })
         .unwrap();
         let mut windows = Vec::new();
-        let window_fixups = LiteralFixups::default();
+        let window_literals = LiteralPool::new(Isa::C10);
         emit_saved_registers(
             Isa::C10,
             &mut windows,
-            &window_fixups,
+            &window_literals,
             &registers,
             base,
             restore,
@@ -98,7 +98,7 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
         } else {
             instruction::wide::memory::STORE64
         };
-        let accesses = |code: &[u8]| {
+        let instructions = |code: &[u8], opcode: u8| {
             code.as_chunks::<4>()
                 .0
                 .iter()
@@ -106,25 +106,31 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
                 .filter(|word| instruction::wide::opcode(*word) == opcode)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(accesses(&scalar).len(), registers.len());
-        assert_eq!(accesses(&windows).len(), registers.len());
-        assert_eq!(scalar_fixups.borrow().len(), registers.len());
-        assert_eq!(window_fixups.borrow().len(), 1);
+        assert_eq!(instructions(&scalar, opcode).len(), registers.len());
+        assert_eq!(instructions(&windows, opcode).len(), registers.len());
+        assert_eq!(
+            instructions(&scalar, instruction::wide::memory::LDI64).len(),
+            registers.len()
+        );
+        assert_eq!(
+            instructions(&windows, instruction::wide::memory::LDI64).len(),
+            1
+        );
         assert_eq!(scalar.len() - windows.len(), (registers.len() - 1) * 8);
         let window_anchor = i64::try_from(base).unwrap() - i64::from(IMM14_MIN);
-        let fixups = window_fixups.borrow();
-        assert_eq!(fixups[0].0, 0);
-        assert_eq!(fixups[0].1, LITERAL_SHIFT_REG);
-        assert_eq!(
-            fixups[0].2,
-            DataKey(DataKind::I64, window_anchor.to_string())
-        );
+        let keys = window_literals.finish([]).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0], DataKey::I64(window_anchor));
         let words = windows
             .as_chunks::<4>()
             .0
             .iter()
             .map(|bytes| u32::from_le_bytes(*bytes))
             .collect::<Vec<_>>();
+        assert_eq!(
+            words[0],
+            encoding::wide::encode_literal(instruction::wide::memory::LDI64, LITERAL_SHIFT_REG, 0)
+        );
         assert_eq!(
             words[1],
             encoding::wide::encode_rr(
@@ -149,7 +155,7 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            accesses(&windows),
+            instructions(&windows, opcode),
             expected,
             "every exact slot, source/destination register and memory-access order"
         );
@@ -158,16 +164,18 @@ fn saved_register_windows_keep_every_ordered_memory_access_and_amortize_literal_
     // large slots: fewer than four large accesses never open a window.
     for base in [0, base - 24, base - 16, base - 8] {
         let mut scalar = Vec::new();
-        let a = LiteralFixups::default();
+        let a = LiteralPool::new(Isa::C10);
         with_scalar_frame_emission(|| {
             emit_saved_registers(Isa::C10, &mut scalar, &a, &registers[..3], base, false)
         })
         .unwrap();
         let mut ordinary = Vec::new();
-        let b = LiteralFixups::default();
+        let b = LiteralPool::new(Isa::C10);
         emit_saved_registers(Isa::C10, &mut ordinary, &b, &registers[..3], base, false).unwrap();
         assert_eq!(scalar, ordinary);
-        assert_eq!(*a.borrow(), *b.borrow());
+        let scalar_keys = a.finish([]).unwrap();
+        let ordinary_keys = b.finish([]).unwrap();
+        assert!(scalar_keys.iter().eq(ordinary_keys.iter()));
     }
 }
 #[test]
@@ -178,12 +186,12 @@ fn saved_slot_overflow_and_reserved_scratch_aliases_refuse_before_emission() {
     }
     for (registers, base) in cases {
         let mut code = Vec::new();
-        let fixups = LiteralFixups::default();
+        let literals = LiteralPool::new(Isa::C10);
         assert!(
-            emit_saved_registers(Isa::C10, &mut code, &fixups, registers, base, false).is_err()
+            emit_saved_registers(Isa::C10, &mut code, &literals, registers, base, false).is_err()
         );
         assert!(code.is_empty());
-        assert!(fixups.borrow().is_empty());
+        assert!(literals.finish([]).unwrap().is_empty());
     }
 }
 #[test]
@@ -208,6 +216,57 @@ fn canonical_dlmm_frame_emission_measures_same_compiler_full_artifact_and_exact_
     let old = ProgramMetadata::parse(&before.artifact).unwrap();
     let new = ProgramMetadata::parse(&after.artifact).unwrap();
     assert!(after.artifact.len() < before.artifact.len());
+    let code = &after.artifact[new.code_offset..];
+    for name in ["bin_price", "min_quantity", "swap_output_from_gross"] {
+        let budget = after
+            .report
+            .budget_report
+            .iter()
+            .find(|f| f.function_name == name)
+            .unwrap();
+        let words = code[budget.pc_start as usize..budget.pc_end as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect::<Vec<_>>();
+        assert_eq!(words.last(), Some(&Isa::C10.encode_return()), "{name}");
+        let sp_adjustment = words.len() - 2;
+        assert_eq!(
+            instruction::wide::opcode(words[sp_adjustment]),
+            instruction::wide::arithmetic::ADDI
+        );
+        let restores = words[..sp_adjustment]
+            .iter()
+            .rev()
+            .take_while(|word| {
+                instruction::wide::opcode(**word) == instruction::wide::memory::LOAD64
+            })
+            .count();
+        assert!(restores >= 2, "{name} shares saved-register restores");
+        let restore_start = sp_adjustment - restores;
+        let result_count = words[restore_start - 1];
+        assert_eq!(
+            (
+                instruction::wide::opcode(result_count),
+                Isa::C10.rd(result_count)
+            ),
+            (instruction::wide::memory::LDI64, 11),
+            "{name} falls through after publishing its result count"
+        );
+        assert!(
+            words[..restore_start - 1]
+                .iter()
+                .enumerate()
+                .any(|(at, &word)| {
+                    instruction::wide::opcode(word) == instruction::wide::control::JAL
+                        && Isa::C10.rd(word) == 0
+                        && at.checked_add_signed(Isa::C10.jal_offset(word) as isize)
+                            == Some(restore_start)
+                }),
+            "{name} earlier return must reach the same restore"
+        );
+    }
     eprintln!(
         "dlmm_frame_emission before_bytes={} after_bytes={} saved_bytes={} before_code={} after_code={} before_cntr={} after_cntr={} before_ltlb={} after_ltlb={} before_hash={} after_hash={}",
         before.artifact.len(),
