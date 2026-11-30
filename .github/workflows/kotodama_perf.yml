@@ -32,6 +32,7 @@ on:
       - "scripts/sorafs_javascript_native_cache.mjs"
       - "crates/irohad/src/soracloud_runtime.rs"
       - "scripts/check_kotodama_perf.py"
+      - "scripts/kotodama_baseline_rustc.py"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/check_kotodama_docs.py"
       - "scripts/regenerate_kotodama_goldens.py"
@@ -123,6 +124,7 @@ jobs:
       CARGO_BUILD_JOBS: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf
+      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - name: Check out candidate
@@ -172,9 +174,10 @@ jobs:
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          cache-workspace-crates: "false"
           workspaces: |
             candidate -> ../target-kotodama-perf
-            baseline -> ../target-kotodama-perf
+            baseline -> ../target-kotodama-baseline
 
       - name: Test regression checker
         working-directory: candidate
@@ -218,6 +221,12 @@ jobs:
 
       - name: Measure base revision
         working-directory: baseline
+        # Cargo can reuse workspace executables from another checkout with
+        # identical package metadata. Only the Criterion samples are shared.
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline
+          KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline
+          RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
         run: |
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
@@ -318,6 +327,9 @@ jobs:
                   "build_jobs": os.environ["CARGO_BUILD_JOBS"],
                   "incremental": os.environ["CARGO_INCREMENTAL"],
                   "target_dir": os.environ["CARGO_TARGET_DIR"],
+                  "baseline_target_dir": str(Path(os.environ["GITHUB_WORKSPACE"]) / "target-kotodama-baseline"),
+                  "criterion_home": os.environ["CRITERION_HOME"],
+                  "baseline_proc_macro_warning": "iroha_version_derive: -Wsemicolon-in-expressions-from-non-local-macros",
                   "toolchain": os.environ["RUSTUP_TOOLCHAIN"],
               },
           }

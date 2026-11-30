@@ -7,6 +7,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -1026,6 +1029,105 @@ class KotodamaPerfGateTests(unittest.TestCase):
         ):
             PERF.validate_candidate_provenance(candidate, revision)
 
+    def test_baseline_wrapper_limits_warning_to_the_frozen_proc_macro(self) -> None:
+        wrapper = ROOT / "scripts/kotodama_baseline_rustc.py"
+        compiler_args = runpy.run_path(str(wrapper))["compiler_args"]
+        package = self.root / "crates/iroha_version_derive"
+        source = package / "src/lib.rs"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            'fn _probe(x: bool) -> u32 { match x { true => 1, false => dep::bail!(), } }'
+        )
+        manifest = package / "Cargo.toml"
+        manifest.write_text('[lib]\nproc-macro = true\n')
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "crates"], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=Kotodama test", "-c", "user.email=kotodama@example.invalid",
+             "commit", "-qm", "proc-macro fixture"], check=True,
+        )
+        revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        rustc = subprocess.check_output(
+            ["rustup", "which", "--toolchain", "1.99.1", "rustc"], text=True
+        ).strip()
+        dep = self.root / "dep.rs"
+        dep.write_text('#[macro_export] macro_rules! bail { () => { return 42; }; }')
+        dep_lib = self.root / "libdep.rlib"
+        subprocess.run([rustc, "--crate-type", "rlib", str(dep), "-o", str(dep_lib)], check=True)
+        args = [
+            "--crate-name", "iroha_version_derive", "--crate-type", "proc-macro",
+            "--extern", f"dep={dep_lib}", "-Dfuture-incompatible", "--emit", "metadata",
+            "--out-dir", str(self.root), str(source),
+        ]
+        strict = subprocess.run([rustc, *args], capture_output=True, text=True)
+        self.assertNotEqual(strict.returncode, 0)
+        self.assertIn("error: trailing semicolon", strict.stderr)
+        warning = "-Wsemicolon-in-expressions-from-non-local-macros"
+        with (
+            mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(self.root),
+                            CARGO_MANIFEST_DIR=str(package)),
+            mock.patch.object(PERF, "BASELINE_SHA", revision),
+        ):
+            normalized = compiler_args(rustc, args)
+            self.assertEqual(normalized, [*args, warning])
+            result = subprocess.run([rustc, *normalized], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning: trailing semicolon", result.stderr)
+            for original, replacement in (
+                ("iroha_version_derive", "another_crate"),
+                ("proc-macro", "rlib"),
+                (str(source), str(self.root / "candidate/src/lib.rs")),
+            ):
+                changed = [replacement if arg == original else arg for arg in args]
+                self.assertEqual(compiler_args(rustc, changed), changed)
+            with mock.patch.dict(os.environ, CARGO_MANIFEST_DIR=str(self.root / "candidate")):
+                self.assertEqual(compiler_args(rustc, args), args)
+            with mock.patch.object(PERF, "BASELINE_SHA", "f" * 40):
+                with self.assertRaisesRegex(SystemExit, "revision mismatch"):
+                    compiler_args(rustc, args)
+            with mock.patch("subprocess.check_output", return_value="rustc 1.100.0"):
+                with self.assertRaisesRegex(SystemExit, "compiler mismatch"):
+                    compiler_args(rustc, args)
+            for path in (source, manifest):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(PERF.GateError, "source drift"):
+                    compiler_args(rustc, args)
+                path.write_bytes(original)
+
+    def test_cargo_executes_both_revisions_under_workflow_target_layout(self) -> None:
+        """An older candidate source must never inherit the fresh base executable."""
+        workflow = (ROOT / ".github/workflows/kotodama_perf.yml").read_text()
+        job = workflow.split("  representative-regression:\n", 1)[1]
+        job_env = job.split("    steps:", 1)[0]
+        target = re.compile(r"^ +CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}/([^\s]+)$", re.M)
+        default_target = target.search(job_env)
+        self.assertIsNotNone(default_target)
+        for revision in ("candidate", "baseline"):
+            source = self.root / revision / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text(f'fn main() {{ println!("{revision}"); }}\n')
+            (source.parent.parent / "Cargo.toml").write_text(
+                '[package]\nname = "paired_fixture"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            # Both checkouts precede compilation. Identical crate metadata
+            # and older inputs let Cargo incorrectly hit a shared build unit.
+            os.utime(source, (1_700_000_000, 1_700_000_000))
+
+        for revision, step_name in (("baseline", "Measure base revision"),
+                                     ("candidate", "Measure candidate revision")):
+            step = job.split(f"      - name: {step_name}\n", 1)[1].split("      - name:", 1)[0]
+            target_dir = self.root / (target.search(step) or default_target).group(1)
+            result = subprocess.run(
+                ["cargo", "run", "--quiet", "--offline", "--target-dir", str(target_dir)],
+                cwd=self.root / revision,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.stdout.strip(), revision)
+
     def test_release_workflow_runs_the_complete_artifact_gate(self) -> None:
         workflow = (
             ROOT / ".github" / "workflows" / "kotodama_perf.yml"
@@ -1033,6 +1135,10 @@ class KotodamaPerfGateTests(unittest.TestCase):
         representative_job = workflow.split(
             "  representative-regression:\n", 1
         )[1]
+        self.assertIn("      CRITERION_HOME: ${{ github.workspace }}/target-kotodama-perf/criterion", representative_job)
+        self.assertIn("      CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-perf\n", representative_job)
+        self.assertIn("            baseline -> ../target-kotodama-baseline", representative_job)
+        self.assertIn('          cache-workspace-crates: "false"', representative_job)
         self.assertIn("    runs-on: ubuntu-24.04", representative_job)
         self.assertNotIn("self-hosted", representative_job)
         self.assertIn("candidate/ci/provision_hosted_build_swap.py", representative_job)
@@ -1158,6 +1264,14 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
 
         candidate_marker = "      - name: Measure candidate revision\n"
+        self.assertIn("          CARGO_TARGET_DIR: ${{ github.workspace }}/target-kotodama-baseline", base_step)
+        self.assertEqual(workflow.count("RUSTC_WRAPPER:"), 1)
+        self.assertIn(
+            "RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py",
+            base_step,
+        )
+        self.assertIn("KOTODAMA_BASELINE_ROOT: ${{ github.workspace }}/baseline", base_step)
+        self.assertIn('      - "scripts/kotodama_baseline_rustc.py"', workflow)
         self.assertEqual(workflow.count(candidate_marker), 1)
         self.assertLess(
             workflow.index(lock_marker), workflow.index(candidate_marker)

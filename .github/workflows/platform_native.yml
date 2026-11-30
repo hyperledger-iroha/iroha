@@ -144,6 +144,27 @@ jobs:
               assert (root / "file-link").is_symlink()
               assert (root / "directory-link").is_symlink()
           PY
+      - name: Prepare the current-user known folder on hosted Windows
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          # The image may assign its profile leaf to SYSTEM or Administrators.
+          # The filesystem tests require a real, current-user-owned local data directory.
+          $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $item = Get-Item -LiteralPath $folder -Force -ErrorAction Stop
+          if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Expected the OS-selected local data folder to be a real directory'
+          }
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $sidType = [Security.Principal.SecurityIdentifier]
+          $acl = Get-Acl -LiteralPath $folder
+          if ($acl.GetOwner($sidType).Value -ne $user.Value) {
+            $acl.SetOwner($user)
+            Set-Acl -LiteralPath $folder -AclObject $acl -ErrorAction Stop
+          }
+          if ((Get-Acl -LiteralPath $folder).GetOwner($sidType).Value -ne $user.Value) {
+            throw 'The local data folder owner differs from the current user'
+          }
       - name: Exercise native filesystem custody and documentation contracts
         run: |
           set -euo pipefail
@@ -320,10 +341,10 @@ jobs:
         run: |
           set -euo pipefail
           # Give fixture callers a valid explicit compiler environment; refusal tests inject overrides.
-          # setup-python exports its pkg-config search path on hosted Linux.
-          # setup-rust-toolchain exports a dev-debug override even when it equals our default.
-          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN PKG_CONFIG_PATH
-          unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
+          # The hosted setup actions export developer Cargo settings and Python library paths.
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN RUST_BACKTRACE
+          unset PKG_CONFIG_PATH LD_LIBRARY_PATH CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
+          unset CARGO_UNSTABLE_SPARSE_REGISTRY CARGO_REGISTRIES_CRATES_IO_PROTOCOL
           export IROHA_TEST_PROCESS_BRIDGE_LIBRARY="$(python -c 'import os; from pathlib import Path; print((Path("target/debug") / ("iroha_process_bridge.dll" if os.name == "nt" else "libiroha_process_bridge.so")).resolve(), end="")')"
           export IROHA_TEST_PROVENANCE_EMITTER="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/examples/provenance_fixture" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
           python -m pytest -q --junitxml=target/platform-native/release-process-python.xml \

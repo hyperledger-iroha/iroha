@@ -2608,7 +2608,7 @@ unsafe fn dot_row_moments(
         dst[0] = (vgetq_lane_s32::<0>(totals), vgetq_lane_s32::<2>(totals));
         dst[1] = (vgetq_lane_s32::<1>(totals), vgetq_lane_s32::<3>(totals));
     }
-    if row.len() % 2 != 0 {
+    if !row.len().is_multiple_of(2) {
         let column = row.len() - 1;
         row[column] = block_moments(samples, reference, stride, column);
     }
@@ -2663,7 +2663,7 @@ unsafe fn predicted_moments(
             }
         }
     }
-    if out.len() % 2 != 0 {
+    if !out.len().is_multiple_of(2) {
         let i = out.len() - 1;
         out[i] = block_moments(src, Some(pred), stride, i);
     }
@@ -3277,9 +3277,10 @@ fn fold_vectors(row: impl Fn(usize) -> std::arch::aarch64::int16x8_t) -> FoldedB
     // SAFETY: AArch64 has baseline NEON. Each load covers a full eight-sample
     // row, and each store writes one complete four-lane row of a parity group.
     unsafe {
-        for y in 0..4 {
+        const HALF: usize = BLOCK_SIZE / 2;
+        for (y, mirror_y) in (0..HALF).zip((HALF..BLOCK_SIZE).rev()) {
             let upper = row(y);
-            let lower = row(7 - y);
+            let lower = row(mirror_y);
             let (a, b) = (vget_low_s16(upper), vrev64_s16(vget_high_s16(upper)));
             let (c, d) = (vget_low_s16(lower), vrev64_s16(vget_high_s16(lower)));
             let (upper_sum, lower_sum) = (vaddl_s16(a, b), vaddl_s16(c, d));
@@ -5490,14 +5491,19 @@ impl<'a> BundleStreamRecorder<'a> {
             let slot = ZIG_ZAG[order];
             let coeff = coeffs[slot];
             let (bundle_type, bits, bit_len) = bundle_bits(coeff, self.width);
-            let offset = CONTEXT_POSITION[order]
-                + 4 * usize::from(neighbors[slot].min(3))
-                + usize::from(level_bucket(prev_level_abs));
             let context = if DEFAULT {
+                let offset = ac_context_offset(order, neighbors[slot], prev_level_abs);
                 BundleContextId(table[usize::from(coeff != 0)][offset] ^ order as u16)
             } else {
-                let prefix = CONTEXT_PREFIX[state][bundle_type.as_u8() as usize][offset];
-                self.map_context(finish_context(prefix, tile, coeff != 0, order))
+                self.map_context(ac_context(
+                    state,
+                    bundle_type,
+                    tile,
+                    order,
+                    neighbors[slot],
+                    coeff,
+                    prev_level_abs,
+                ))
             };
             if zero_run > 0 && (coeff != 0 || context != zero_context) {
                 self.emit_zero_run_bundle(zero_context, zero_run);
@@ -6246,6 +6252,28 @@ const SPARSE_CONTEXT_OFFSETS: [[u16; ZERO_TAIL_ORDER - 1]; 64] = {
     }
     offsets
 };
+
+#[inline]
+fn ac_context_offset(order: usize, neighbors: u8, previous: u8) -> usize {
+    CONTEXT_POSITION[order]
+        + 4 * usize::from(neighbors.min(3))
+        + usize::from(level_bucket(previous))
+}
+
+#[inline]
+fn ac_context(
+    state: usize,
+    kind: BundleType,
+    tile: u8,
+    order: usize,
+    neighbors: u8,
+    coeff: i16,
+    previous: u8,
+) -> BundleContextId {
+    let offset = ac_context_offset(order, neighbors, previous);
+    let prefix = CONTEXT_PREFIX[state][kind.as_u8() as usize][offset];
+    finish_context(prefix, tile, coeff != 0, order)
+}
 
 const fn finish_context(prefix: u16, tile: u8, nonzero: bool, order: usize) -> BundleContextId {
     let hash = hash_mix(prefix as u32, tile as u32);

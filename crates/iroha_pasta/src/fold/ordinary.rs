@@ -71,8 +71,11 @@ pub(super) fn wallet_components(d: &GlvDecomposition) -> Option<(i128, i128)> {
     if !wallet.contains(&d.k1) || !wallet.contains(&d.k2) {
         return None;
     }
-    let signed = |n: u128, negative| if negative { -(n as i128) } else { n as i128 };
-    Some((signed(d.k1, d.k1_neg), signed(d.k2, d.k2_neg)))
+    let signed = |n: i128, negative| if negative { -n } else { n };
+    Some((
+        signed(i128::try_from(d.k1).ok()?, d.k1_neg),
+        signed(i128::try_from(d.k2).ok()?, d.k2_neg),
+    ))
 }
 
 fn index(a: i8, b: i8) -> usize {

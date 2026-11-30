@@ -59,9 +59,8 @@ jobs:
     if: needs.rust_changes.outputs.has_binaries == 'true'
     needs: [rust_changes, ci_image]
     runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci_image.outputs.image }}
-    timeout-minutes: 30
+    # Build the shipping and private-settlement stacks in separate release directories.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -71,21 +70,23 @@ jobs:
         with:
           cache: "false"
           toolchain: 1.99.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: ./.github/actions/start-core-test-container
         with:
-          python-version: "3.11"
+          image: ${{ needs.ci_image.outputs.image }}
       - name: Build selected release binaries
         env:
           REQUIRED_BINARIES: ${{ needs.rust_changes.outputs.binaries }}
         run: |
-          python3 scripts/rust_ci.py build-binaries \
+          docker exec --env CARGO_BUILD_WARNINGS=deny iroha-core-tests \
+            python3 scripts/rust_ci.py build-binaries \
             --binaries "$REQUIRED_BINARIES" \
-            --output-dir target/release/pre_build
+            --output-dir prebuilt-binaries
       - name: Upload binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: bins
-          path: target/release/pre_build
+          path: prebuilt-binaries
+          if-no-files-found: error
           retention-days: 1
 
   consistency:
@@ -404,6 +405,8 @@ jobs:
           python-version: "3.11"
       - name: Install pinned router-test dependency
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3
+      - name: Verify build-efficiency provenance before resolving dependencies
+        run: python3 -I -S scripts/check_build_efficiency_provenance.py
       - name: Provision the normal Linux observer prerequisites
         run: |
           set -euo pipefail

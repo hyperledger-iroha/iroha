@@ -209,28 +209,28 @@ impl ProductShape {
         if observations < missing {
             return Err(ProductError::Insufficient);
         }
-        let n = missing as u64;
-        let (r, c, v, h) = (
-            self.data_rows as u64,
-            self.data_columns as u64,
-            self.parity_rows as u64,
-            self.parity_columns as u64,
-        );
+        let missing = missing as u64;
+        let sources = sources as u64;
+        let parity_rows = self.parity_rows as u64;
+        let parity_columns = self.parity_columns as u64;
         let bytes = self.shard_bytes as u64;
-        let cells = (r + v) * (c + h);
-        let generator_work = 4 * (r * r * (r + v) + c * c * (c + h));
-        let matrix_work = generator_work + (observations as u64) * n * (n + 2) + 6 * n * n * n;
+        let cells = (width * height) as u64;
+        let column_generator_work = (self.data_columns as u64).pow(2) * width as u64;
+        let row_generator_work = (self.data_rows as u64).pow(2) * height as u64;
+        let generator_work = 4 * (row_generator_work + column_generator_work);
+        let matrix_work =
+            generator_work + observations as u64 * missing * (missing + 2) + 6 * missing.pow(3);
         // Each non-systematic coordinate is recomputed from the corresponding product terms.
-        let verify_terms = r * c * (h + v + h * v);
-        let row_terms = verify_terms + n * (r * c + 1) + n * n;
+        let verify_terms = sources * (parity_columns + parity_rows + parity_columns * parity_rows);
+        let row_terms = verify_terms + missing * (sources + 1) + missing.pow(2);
         // One source read, one destination read and one write per term conservatively
         // cover the grouped kernels. Include a zero-result write for every kernel call,
         // zero-initializing RHS/output/scratch, two reads for each received-row comparison,
         // and one verifier pass across every padded shard (BLAKE3 over the committed prefix
         // plus the padding check). This counts logical row-buffer traffic, not CPU cache
         // effects or work an arbitrary caller adds inside its verifier.
-        let passes = 3 * row_terms + (cells + 2 * n) + (2 * n + 1) + 3 * cells;
-        if (2 * n + 1) * bytes > MAX_BUFFER_BYTES
+        let passes = 3 * row_terms + (cells + 2 * missing) + (2 * missing + 1) + 3 * cells;
+        if (2 * missing + 1) * bytes > MAX_BUFFER_BYTES
             || matrix_work > MAX_FIELD_WORK
             || row_terms > MAX_ROW_TERMS
             || passes * bytes > MAX_ROW_WORK_BYTES
@@ -450,14 +450,14 @@ mod tests {
         let codeword = codeword();
         let mut counts = [0_usize; 2];
         // A row permutation selects one received coordinate from each row and column.
-        for a in 0..4 {
-            for b in 0..4 {
-                for c in 0..4 {
-                    if a == b || a == c || b == c {
+        for first in 0..4 {
+            for second in 0..4 {
+                for third in 0..4 {
+                    if first == second || first == third || second == third {
                         continue;
                     }
-                    let d = 6 - a - b - c;
-                    let cols = [a, b, c, d];
+                    let fourth = 6 - first - second - third;
+                    let cols = [first, second, third, fourth];
                     // Four distinct evaluation points span [1,x,y,xy] precisely when
                     // the cross ratios of their x and y coordinates are different.
                     let [w, x, y, z] = cols.map(|col| 1u16 << col);
@@ -465,18 +465,19 @@ mod tests {
                         == mul(mul(1 ^ 8, 2 ^ 4), mul(w ^ y, x ^ z));
                     let mut received = [None; 16];
                     for (row, col) in cols.into_iter().enumerate() {
-                        let i = row * 4 + col;
-                        received[i] = Some(codeword[i].as_slice());
+                        let position = row * 4 + col;
+                        received[position] = Some(codeword[position].as_slice());
                     }
-                    let result = shape().recover(&received, |i, row| row == codeword[i]);
+                    let result =
+                        shape().recover(&received, |position, row| row == codeword[position]);
                     if same_cross_ratio {
                         assert_eq!(result, Err(ProductError::Insufficient));
                     } else {
                         let restored = result.unwrap();
                         let expected: Vec<_> = [0, 1, 4, 5]
                             .into_iter()
-                            .filter(|&i| received[i].is_none())
-                            .map(|i| (i, codeword[i].to_vec()))
+                            .filter(|&position| received[position].is_none())
+                            .map(|position| (position, codeword[position].to_vec()))
                             .collect();
                         assert_eq!(restored, expected);
                     }

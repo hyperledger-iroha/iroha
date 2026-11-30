@@ -152,10 +152,11 @@ pub(super) fn mul_add<const LIMBS: usize>(
     // of ones reaching the top bit produces +1 in the extra column.
     let (positive_g, carry_g) = scalar_g.carrying_add(&scalar_g.shr_vartime(1), Limb::ZERO);
     let (positive_q, carry_q) = scalar_q.carrying_add(&scalar_q.shr_vartime(1), Limb::ZERO);
-    let mut acc = JacobianPoint::infinity(curve.field_params());
-    if carry_g != Limb::ZERO {
-        acc = curve.generator();
-    }
+    let mut acc = if carry_g != Limb::ZERO {
+        curve.generator()
+    } else {
+        JacobianPoint::infinity(curve.field_params())
+    };
     if carry_q != Limb::ZERO {
         acc = add_signed_affine(&acc, Addend::Public(point_q), false);
     }
@@ -236,7 +237,7 @@ fn signed_step<const LIMBS: usize>(
     let zero_x = matches!(point, Addend::Generator(curve) if LIMBS == crypto_bigint::U256::LIMBS && curve.generator_x() == 0);
     // For the 256-C generator choose H = X and reverse R as well. This
     // negates both the resulting Y and Z, preserving the affine point.
-    let (mut h, mut r) = if zero_x {
+    let (mut h, mut numerator) = if zero_x {
         (acc.x, acc.y.sub(&scaled_y))
     } else {
         let u = match point {
@@ -248,7 +249,7 @@ fn signed_step<const LIMBS: usize>(
     };
     let tangent = bool::from(h.is_zero());
     if tangent {
-        if !bool::from(r.is_zero()) || bool::from(acc.y.is_zero()) {
+        if !bool::from(numerator.is_zero()) || bool::from(acc.y.is_zero()) {
             return if step == MixedStep::DoubleAndAdd {
                 *acc
             } else {
@@ -257,39 +258,39 @@ fn signed_step<const LIMBS: usize>(
         }
         // Substitute the tangent denominator and numerator for P = Q.
         h = acc.y.double();
-        r = acc.x.sub(&zz).mul(&acc.x.add(&zz)).triple();
+        numerator = acc.x.sub(&zz).mul(&acc.x.add(&zz)).triple();
     }
     // At the common Jacobian scale ZH, P has coordinates (V,YH³)
     // and P + Q has coordinates (X,R(V-X)-YH³).
     let mut z = acc.z.mul(&h);
     let hh = h.square();
     h = h.mul(&hh);
-    let (mut v, mut x) = if zero_x && !tangent {
+    let (mut scaled_x, mut x) = if zero_x && !tangent {
         // U2 = 0 and V = X H² = H³, so X3 = R² - V.
-        (h, r.square().sub(&h))
+        (h, numerator.square().sub(&h))
     } else {
-        let v = acc.x.mul(&hh);
-        let mut x = r.square().sub(&v.double());
+        let scaled_x = acc.x.mul(&hh);
+        let mut x = numerator.square().sub(&scaled_x.double());
         if !tangent {
             x = x.sub(&h);
         }
-        (v, x)
+        (scaled_x, x)
     };
     let mut y = h.mul(&acc.y);
     if step == MixedStep::DoubleAndAdd {
         // The second secant joins P to P + Q. Its denominator is D = X-V
         // and its numerator is -(RD+2YH³). A zero D gives projective Z = 0.
-        x = x.sub(&v);
-        r = r.mul(&x).add(&y.double());
+        x = x.sub(&scaled_x);
+        numerator = numerator.mul(&x).add(&y.double());
         z = z.mul(&x);
         h = x.square();
         x = h.mul(&x);
-        v = h.mul(&v);
-        h = r.square().sub(&x).sub(&v.double());
-        y = r.mul(&h.sub(&v)).sub(&x.mul(&y));
+        scaled_x = h.mul(&scaled_x);
+        h = numerator.square().sub(&x).sub(&scaled_x.double());
+        y = numerator.mul(&h.sub(&scaled_x)).sub(&x.mul(&y));
         JacobianPoint { x: h, y, z }
     } else {
-        y = r.mul(&v.sub(&x)).sub(&y);
+        y = numerator.mul(&scaled_x.sub(&x)).sub(&y);
         JacobianPoint { x, y, z }
     }
 }

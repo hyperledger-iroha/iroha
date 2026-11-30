@@ -1,6 +1,10 @@
 //! Fixed-width modular corrections and Montgomery reduction.
 use crypto_bigint::{Limb, Uint, Word};
 
+#[expect(
+    clippy::inline_always,
+    reason = "keep the fixed-width borrow chain inline in modular corrections"
+)]
 #[inline(always)]
 fn difference<const N: usize>(a: &Uint<N>, b: &Uint<N>) -> (Uint<N>, bool) {
     let mut out = Uint::ZERO;
@@ -17,6 +21,10 @@ fn difference<const N: usize>(a: &Uint<N>, b: &Uint<N>) -> (Uint<N>, bool) {
 }
 
 // The final carry selects a single mask for all words of the correction.
+#[expect(
+    clippy::inline_always,
+    reason = "keep constant-time mask selection inline in each correction"
+)]
 #[inline(always)]
 fn mask(bit: bool) -> Word {
     Word::from(subtle::Choice::from(u8::from(bit)).unwrap_u8()).wrapping_neg()
@@ -24,6 +32,10 @@ fn mask(bit: bool) -> Word {
 
 // The widened value carry*R + low is below 2p. Keep low only when the
 // full value is below p. Otherwise the wrapping difference is canonical.
+#[expect(
+    clippy::inline_always,
+    reason = "keep the single-subtraction correction inline at each arithmetic boundary"
+)]
 #[inline(always)]
 fn reduce_once<const N: usize>(low: Uint<N>, carry: bool, p: &Uint<N>) -> Uint<N> {
     let (mut reduced, borrow) = difference(&low, p);
