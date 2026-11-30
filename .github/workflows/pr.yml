@@ -543,6 +543,18 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: rust-lane-1.99.1-${{ matrix.lane }}
+      - name: Install CMake for the bundled libopus build
+        if: matrix.lane == 'foundation'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=cmake-3.31.12-linux-x86_64.tar.gz
+          curl --fail --location --silent --show-error --retry 3 --output "$archive" \
+            "https://github.com/Kitware/CMake/releases/download/v3.31.12/$archive"
+          echo "0dc2e9a6860f06bf10bd8fadc03e35d9eeb4df46e33763a7e480e987758f385c  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          printf '%s\n' "$RUNNER_TEMP/${archive%.tar.gz}/bin" >> "$GITHUB_PATH"
       - name: Enforce data-model compile-unit budget
         if: matrix.lane == 'execution'
         run: >-
@@ -1139,7 +1151,8 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          readonly evidence_dir="$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"
+          # Cargo runs each benchmark in its package directory.
+          readonly evidence_dir="$PWD/$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"
           readonly allocation_evidence="$evidence_dir/allocations.tsv"
           readonly criterion_dir="$evidence_dir/criterion"
 

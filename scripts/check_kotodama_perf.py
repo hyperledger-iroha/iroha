@@ -33,7 +33,7 @@ BASELINE_CARGO_LOCK_SHA256 = (
     "0ddb3f3938cf32035371317100674cd1601c3cb41232237f7a7d28b3aeab6222"
 )
 CANDIDATE_CARGO_LOCK_SHA256 = (
-    "d5b8bf5efbdc3ce2a8b1c0d2d75e1c5d1a343a072f836cfb76205bc6ea4cf15f"
+    "dd97bcc8bf33280214d7c425111172fe3215640ac8285601f14864071c921144"
 )
 EVIDENCE_SCHEMA = "iroha.kotodama.performance.v1"
 LIST_SUGAR_BENCHMARK = "kotodama_list_comprehension_runtime_64"
@@ -219,7 +219,7 @@ BASELINE_TIMED_BODY_SHA256: Mapping[str, str] = {
     "kotodama_runtime_phase_prepare_validate_predecode": "3b5096d7b272453fcf8b4bf902c9f7f6516dc0bdb2cdbf9fb4bf57acbb77c903",
     "kotodama_runtime_phase_argument_decode": "a6c94994ede14bd3a5163e5740a51aefef43aeb282335b02a0a721a5cca27ef5",
     "kotodama_runtime_phase_load_prepared": "fd31c6a28d828a5d854793c9b7d56f571d39f33aac88735d359957b6b5c07fef",
-    "kotodama_runtime_phase_dirty_reset": "1e6472e2a84d0c08990d3e1d3a2f3e599d164c9f0df0b2f33c7049d5e6705503",
+    "kotodama_runtime_phase_dirty_reset": "eeac94120c46d1bfc846470f5e1d4ed3f94e2105cc5ecc07051e4ddd8311fd79",
     "kotodama_runtime_phase_execute_prepared": "d7cdaf57b514b5d2012878cfec365a2ceccf0cb0364981112ce7f696f3775030",
     "kotodama_runtime_cold_add": "effde7658da204115d374e68fa2e445962920ee412b56fcb37f97a64ba3ee365",
     "kotodama_runtime_warm_add": "ef0b880de04e2d9bf0ffa528688e2721aab6791f7b776b2f943787f28f212776",
@@ -734,6 +734,19 @@ def _canonicalize_comparable_timed_body(
 ) -> str:
     """Normalize one API-only spelling while preserving workload identity."""
 
+    if name == "kotodama_runtime_phase_dirty_reset":
+        # The original closure borrows an outer template. A VM-bound template
+        # is passed with each candidate VM and returned to Criterion, which
+        # destroys the output after timing. The reset and VM drop stay timed.
+        original = (
+            '|mut dirty| { dirty .reset_from_runtime_template(&template) '
+            '.expect("dirty-reset benchmark geometry must match"); '
+            'std::hint::black_box(dirty.register(10)); }'
+        )
+        per_vm = original.replace("|mut dirty|", "|(mut dirty, template)|").replace(
+            "; }", "; template }"
+        )
+        return original if body == per_vm else body
     if name != CORE_RUNTIME_WARM_BENCHMARK:
         return body
     if body.count(".checkout_runtime(") != 1:
@@ -985,7 +998,17 @@ def _typed_query_raw_entity_contract(
                 f"reordered: {marker}"
             )
         cursor = offset + len(marker)
-    return contract
+    # Both revisions start the same query with the same parameters. The newer
+    # constructor checks the canonical query mapping and renamed the query
+    # for asset definitions. Neither change alters the measured response.
+    return contract.replace(
+        'QueryRequest::Start( QueryWithParams::new(&boxed, params.clone()) '
+        '.expect("benchmark query type has a canonical mapping"), )',
+        "QueryRequest::Start(QueryWithParams::new(&boxed, params.clone()))",
+    ).replace(
+        "request_for!(AssetDefinition, FindAssetDefinitions)",
+        "request_for!(AssetDefinition, FindAssetsDefinitions)",
+    )
 
 
 def validate_typed_query_raw_entity_contract(

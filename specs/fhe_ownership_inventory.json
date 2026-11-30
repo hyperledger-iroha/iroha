@@ -2424,10 +2424,7 @@
      "symbol": "NegacyclicPlan::pointwise_mul_add_assign",
      "role": "canonical",
      "callers_exhaustive": true,
-     "callers": {
-      "crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"],
-      "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_evaluation_product"]
-     }
+     "callers": {"crates/iroha_fhe/src/bgv/eval.rs": ["BgvProfile::key_switch"], "crates/iroha_fhe/src/bgv/poly.rs": ["RnsPoly::add_evaluation_product"]}
     },
     {
      "path": "crates/iroha_fhe/src/ntt_plan.rs",
@@ -2796,7 +2793,9 @@
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_decompose"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_ntt"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "reduce32"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"}
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"}
    ]
   },
   {
@@ -2945,6 +2944,11 @@
    "path": "crates/iroha_core_privacy/src/privacy_engines/jindo/protocol.rs",
    "symbol": "coefficients_have_unique_inner_balanced_lift",
    "reason": "Bound predicate on balanced coefficients of the Jindo response; it lifts nothing."
+  },
+  {
+   "path": "crates/iroha_pasta/src/field/mod.rs",
+   "symbol": "impl_pasta_field::montgomery_low_word",
+   "reason": "The Pasta prime-field hash projection takes the low 32 bits of the stored Montgomery representation. It performs no ring multiplication or transform."
   }
  ],
  "protocol_logic": [
@@ -12685,6 +12689,10 @@
      "path": "vendor/nearby/third_party/ukey2/ukey2/src/securemessage/src/securemessage/crypto_ops.cc",
      "purpose": "Vendored Nearby advertisement or UKEY2/securemessage HKDF key derivation and API; unrelated to RAM-LFE. SwiftPM dependency edge: vendor/nearby/Package.swift.",
      "evidence": "unique_ptr<ByteBuffer> CryptoOps::HkdfSha256Extract("
+    },
+    {
+     "path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock",
+     "purpose": "Dependency resolution for the Spartan device fixture records the hkdf crate."
     }
    ]
   },
@@ -15128,10 +15136,11 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic. Algorithm-specific; not consolidated.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic. The NEON source contains separate forward and inverse transforms. The crate currently calls the scalar module.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "patterns": ["ntt"]}
    ]
   },
   {
@@ -15970,7 +15979,8 @@
     {"path": "ci/rust_lanes.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_core_privacy/Cargo.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_fhe/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "ntt", "rns"]},
-    {"path": "crates/iroha_zkp_halo2/Cargo.toml", "patterns": ["fhe"]}
+    {"path": "crates/iroha_zkp_halo2/Cargo.toml", "patterns": ["fhe"]},
+    {"path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock", "patterns": ["fhe", "hkdf"]}
    ]
   },
   {

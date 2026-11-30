@@ -281,8 +281,8 @@ An authenticated second build in the same pipeline must report every source as
 `fresh` and preserve every generated file's modification time, proving that a
 no-op graph performs zero compilation and zero rewrites.
 
-Capture the untouched current baseline and final candidate on the same quiet,
-controlled runner. Use one shared `CARGO_TARGET_DIR`, but separate baseline and
+Capture the untouched baseline and candidate serially on the same GitHub-hosted
+Ubuntu 24.04 VM. Use one shared `CARGO_TARGET_DIR`, but separate baseline and
 candidate checkouts. Each checkout runs its own revision-native benchmark
 source; the candidate harness is never copied into the baseline checkout.
 
@@ -317,10 +317,13 @@ The checker fails closed on missing/malformed samples or benchmark coverage
 changes. It extracts and whitespace-normalizes the actual Criterion timed
 closure for all 46 identities, binds each closure to
 the audited baseline SHA-256 inventory, and requires exact base/candidate
-body equality. Shared rounded-Quantity and typed-query loops also bind each
+body equality after two API adaptations. The dirty-reset benchmark returns its
+per-VM template for disposal after timing. The warm-cache checkout uses the
+explicit original maximum heap. Shared rounded-Quantity and typed-query loops also bind each
 name to its mode or family declaration. The typed-query contract separately
 requires exact base/candidate equality for the full-entity `QueryResponse`
-generator and its encoded-byte measurement, so inflating the raw comparator
+generator and its encoded-byte measurement after accounting for the checked
+query constructor and renamed asset-definition query. Inflating the raw comparator
 cannot make the projection-size assertion pass. Its threshold cannot be
 loosened above 5%; a stable release runner may set a tighter threshold with
 `--threshold`.

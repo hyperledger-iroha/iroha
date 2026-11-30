@@ -67,7 +67,7 @@ declares its existing `qualified_runner` and retains that runner's owned binary
 construction and provenance checks. It does not download the PR shipping
 bundle. Ordinary prose and foundation-only changes do not run this corridor;
 direct corridor inputs, affected non-foundation owners and full selection do.
-The required result checks both Rust matrices, binary production,
+The required result checks the repository source guards, both Rust matrices, binary production,
 and every selected consumer, accepting a skipped job only when classification
 explicitly did not select it. Classifier failure never becomes a passing skip.
 
@@ -145,9 +145,8 @@ provide the required history locally. The PR workflow and
 limits in `ci/dependency_budget.json`. The checked-in scopes cover source
 graphs rooted at the shipping crates `iroha_model_base`, `iroha`, `iroha_data_model`, `irohad`, and
 `iroha_cli`, plus a whole-workspace/all-targets scope whose roots include
-development dependencies. CI runs this source-only check before classifying
-affected Rust lanes, so it does not fetch crates, invoke Cargo, depend on the
-host target, or rewrite `Cargo.lock`.
+development dependencies. The repository source guard job measures the manifests
+independently of lane classification. The measurement uses local files only.
 
 The ratchet resolves workspace inheritance, local path dependencies, and root
 path patches directly from the Cargo manifests. “Required” metrics count
@@ -218,7 +217,7 @@ does not refresh the source seal or the release pipeline's helper pins; those
 require review of the complete final source.
 
 `python3 scripts/sdk_operation_inventory.py` checks the complete Torii route
-inventory before lane classification. It compiles only the `std`-based route
+inventory in the repository source guard job. It compiles only the `std`-based route
 descriptors and requires no node binaries. The [SDK inventory guide](../docs/sdk_inventory.md)
 describes the authentication, transport, and feature metadata used for migration.
 
@@ -260,7 +259,7 @@ Five fast, read-only checks keep structural and provisioning debt from returning
   exact-network identities.
 
 Their focused regression tests live under `scripts/tests/` and
-`pytests/scripts/`; the PR classifier runs them before selecting Rust lanes.
+`pytests/scripts/`. The repository source guard job runs them alongside the Rust lanes.
 
 ## Reproducible Cargo profiling
 

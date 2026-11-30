@@ -545,6 +545,7 @@ SORANET_POW_REQUIRED_OVERRIDE = (
 )
 PARLIAMENT_CRYPTO_WORKFLOW_MARKERS = (
     "SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR: target/sora-parliament-crypto-evidence-",
+    'readonly evidence_dir="$PWD/$SORA_PARLIAMENT_CRYPTO_EVIDENCE_DIR"',
     "pytest==9.0.3",
     "scripts/tests/check_sora_parliament_crypto_bench_test.py",
     "IROHA_PARLIAMENT_CRYPTO_ALLOCATION_EVIDENCE_V1",

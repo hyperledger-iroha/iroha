@@ -3243,9 +3243,9 @@ type FoldedBlock = [[[i32; 4]; 4]; 4];
 fn fold_scalar(row: impl Fn(usize) -> [i16; BLOCK_SIZE]) -> FoldedBlock {
     const HALF: usize = BLOCK_SIZE / 2;
     let mut folded = [[[0_i32; HALF]; HALF]; 4];
-    for y in 0..HALF {
+    for (y, mirror_y) in (0..HALF).zip((HALF..BLOCK_SIZE).rev()) {
         let upper = row(y);
-        let lower = row(BLOCK_SIZE - 1 - y);
+        let lower = row(mirror_y);
         for x in 0..HALF {
             let mirror = BLOCK_SIZE - 1 - x;
             let a = i32::from(upper[x]);
@@ -3347,7 +3347,7 @@ fn visit_ac(
             let slot = projection.slot;
             let value = if G < 2 && slot < BLOCK_SIZE {
                 dot_axis(&horizontal, &projection.axis)
-            } else if G % 2 == 0 && slot % BLOCK_SIZE == 0 {
+            } else if G.is_multiple_of(2) && slot.is_multiple_of(BLOCK_SIZE) {
                 dot_axis(&vertical, &projection.axis)
             } else {
                 folded_dot(samples, &projection.factors)
@@ -5479,6 +5479,7 @@ impl<'a> BundleStreamRecorder<'a> {
         orders: std::ops::Range<usize>,
     ) {
         let table = &Q16_TILE_HASH[frame_type.as_byte() as usize][tile as usize];
+        let state = usize::from(self.quantizer_bucket) * 2 + usize::from(frame_type.as_byte());
         let neighbors = neighbor_counts(coeffs);
         let slots = orders.len() as u64;
         let (mut nonzero, mut negative, mut odd, mut geq2) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -5489,21 +5490,14 @@ impl<'a> BundleStreamRecorder<'a> {
             let slot = ZIG_ZAG[order];
             let coeff = coeffs[slot];
             let (bundle_type, bits, bit_len) = bundle_bits(coeff, self.width);
+            let offset = CONTEXT_POSITION[order]
+                + 4 * usize::from(neighbors[slot].min(3))
+                + usize::from(level_bucket(prev_level_abs));
             let context = if DEFAULT {
-                let offset = CONTEXT_POSITION[order]
-                    + 4 * usize::from(neighbors[slot].min(3))
-                    + usize::from(level_bucket(prev_level_abs));
                 BundleContextId(table[usize::from(coeff != 0)][offset] ^ order as u16)
             } else {
-                self.map_context(self.compute_context(
-                    bundle_type,
-                    tile,
-                    order,
-                    neighbors[slot],
-                    coeff,
-                    prev_level_abs,
-                    frame_type,
-                ))
+                let prefix = CONTEXT_PREFIX[state][bundle_type.as_u8() as usize][offset];
+                self.map_context(finish_context(prefix, tile, coeff != 0, order))
             };
             if zero_run > 0 && (coeff != 0 || context != zero_context) {
                 self.emit_zero_run_bundle(zero_context, zero_run);
@@ -5572,23 +5566,6 @@ impl<'a> BundleStreamRecorder<'a> {
             );
             run = run.saturating_sub(consumed);
         }
-    }
-    fn compute_context(
-        &self,
-        bundle_type: BundleType,
-        block_tile: u8,
-        zigzag_order: usize,
-        neighbor_nz: u8,
-        coeff: i16,
-        prev_level_abs: u8,
-        frame_type: FrameType,
-    ) -> BundleContextId {
-        let class = CONTEXT_POSITION[zigzag_order];
-        let prev = level_bucket(prev_level_abs) as usize;
-        let state = usize::from(self.quantizer_bucket) * 2 + usize::from(frame_type.as_byte());
-        let prefix = CONTEXT_PREFIX[state][bundle_type.as_u8() as usize]
-            [class + usize::from(neighbor_nz.min(3)) * 4 + prev];
-        finish_context(prefix, block_tile, coeff != 0, zigzag_order)
     }
 }
 impl BundledHooks for BundleStreamRecorder<'_> {

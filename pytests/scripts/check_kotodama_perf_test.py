@@ -555,6 +555,49 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 (query_source,), (mutated,)
             )
 
+    def test_dirty_reset_keeps_template_destruction_outside_the_timed_body(self) -> None:
+        name = "kotodama_runtime_phase_dirty_reset"
+        text = PERF.IVM_BENCHMARK_SOURCE.read_text(encoding="utf-8")
+        invocation = PERF._criterion_invocation(text, f'c.bench_function("{name}",', "test", name)
+        body = PERF._criterion_timed_closure(invocation, "test", name)
+        canonical = PERF._canonicalize_comparable_timed_body(name, body, "candidate")
+        self.assertEqual(hashlib.sha256(canonical.encode()).hexdigest(), PERF.BASELINE_TIMED_BODY_SHA256[name])
+        self.assertTrue(canonical.startswith("|mut dirty|"))
+        for mutation in (
+            body.replace("; template }", "; }"),
+            body.replace("&template", "&other_template"),
+            body.replace("dirty.register(10)", "dirty.register(9)"),
+        ):
+            self.assertNotEqual(mutation, body)
+            self.assertNotEqual(PERF._canonicalize_comparable_timed_body(name, mutation, "candidate"), canonical)
+
+    def test_raw_query_mapping_preserves_the_original_request_and_entity(self) -> None:
+        source = PERF.BENCHMARK_SOURCES[2]
+        text = source.read_text(encoding="utf-8")
+        checked = (
+            'QueryRequest::Start(\n                QueryWithParams::new(&boxed, params.clone())\n'
+            '                    .expect("benchmark query type has a canonical mapping"),\n            )'
+        )
+        self.assertEqual(text.count(checked), 1)
+        original = text.replace(checked, "QueryRequest::Start(QueryWithParams::new(&boxed, params.clone()))")
+        original = original.replace("request_for!(AssetDefinition, FindAssetDefinitions)",
+                                    "request_for!(AssetDefinition, FindAssetsDefinitions)")
+        path = self.root / "original_queries.rs"
+        path.write_text(original, encoding="utf-8")
+        PERF.validate_typed_query_raw_entity_contract((path,), (source,))
+        malformed = self.root / "altered_queries.rs"
+        for mutation in (
+            text.replace(checked, checked.replace("params.clone()", "other.clone()")),
+            text.replace("request_for!(AssetDefinition, FindAssetDefinitions)", "request_for!(AssetDefinition, FindAssets)"),
+        ):
+            malformed.write_text(mutation, encoding="utf-8")
+            with self.assertRaisesRegex(PERF.GateError, "raw-entity baseline drift"):
+                PERF.validate_typed_query_raw_entity_contract((path,), (malformed,))
+
+    def test_candidate_lock_pin_matches_the_checkout(self) -> None:
+        self.assertEqual(hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+                         PERF.CANDIDATE_CARGO_LOCK_SHA256)
+
     def test_core_runtime_explicit_max_heap_preserves_baseline_identity(
         self,
     ) -> None:
@@ -990,6 +1033,11 @@ class KotodamaPerfGateTests(unittest.TestCase):
         representative_job = workflow.split(
             "  representative-regression:\n", 1
         )[1]
+        self.assertIn("    runs-on: ubuntu-24.04", representative_job)
+        self.assertNotIn("self-hosted", representative_job)
+        self.assertIn("candidate/ci/provision_hosted_build_swap.py", representative_job)
+        self.assertIn('install -m 700 -- "$original" "$tool_dir/$tool"', representative_job)
+        self.assertIn('cmp -- "$original" "$tool_dir/$tool"', representative_job)
         self.assertIn('      CARGO_BUILD_JOBS: "1"', representative_job)
         self.assertIn('      RUSTUP_TOOLCHAIN: "1.99.1"', representative_job)
 
@@ -1196,10 +1244,10 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertIn("scripts/regenerate_kotodama_goldens.py", release_gate)
         self.assertIn("--check", release_gate)
         self.assertIn(
-            "--koto ../target-kotodama-perf/debug/koto", release_gate
+            '--koto "$KOTODAMA_RELEASE_TOOLS/koto"', release_gate
         )
         self.assertIn(
-            "--admission-tool ../target-kotodama-perf/debug/ivm_artifact_admit", release_gate
+            '--admission-tool "$KOTODAMA_RELEASE_TOOLS/ivm_artifact_admit"', release_gate
         )
         self.assertNotIn("--skip-runtime-manifest-check", release_gate)
         self.assertNotIn("--skip-contract-tests", release_gate)
@@ -1223,7 +1271,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         self.assertIn("python3 scripts/check_kotodama_docs.py", build_step)
         self.assertIn(
-            "--koto ../target-kotodama-perf/debug/koto", build_step
+            '--koto "$KOTODAMA_RELEASE_TOOLS/koto"', build_step
         )
         self.assertIn("bash scripts/check_no_legacy_codec.sh", workflow)
         self.assertIn("npm test --prefix javascript/iroha_js", workflow)
