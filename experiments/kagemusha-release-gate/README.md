@@ -181,8 +181,9 @@ test invocation, can supply this evidence.
     names it. A group beside the receipt must not lead outside it, and group
     names must be plain names.
   - Each listed file is re-hashed, and every file present in a group must be
-    listed, so no input escapes hashing. Symlinks are refused.
-  - A receipt `sourceTree` or `sourceCommit`, when given, must be the
+    listed, so no input escapes hashing. Symlinks are refused, the group
+    directory itself included.
+  - A `sourceTree` or `sourceCommit` in any supplied receipt must be the
     producing run's tree and the revision.
 
   The test-scheme manifest signature is not checked here.
@@ -202,9 +203,10 @@ test invocation, can supply this evidence.
     checked: a stage record must name a test its log runs, the revision as
     `sourceCommit`, its tree, and a pass. A `result.json` must name the
     revision as `source`, exit 0 and, when it names a program, the
-    candidate.
+    candidate. A record that is not a regular file fails.
   - Both the compile and the rederive invocation must be covered: by the
-    stage record of that test, or by the log's `result.json`.
+    stage record of that test, or by a `result.json` that names the log's
+    digest (`logSha256`) and that test in `stages`.
   - When they sit in two logs, their stage records must show one run: the
     same compiler image, and a rederive that read this compile's last round
     and final bundle.
@@ -242,6 +244,10 @@ test invocation, can supply this evidence.
 
 ### Limits
 
+- **The seed tuple is not recorded.** A written history A, B, B, B passes
+  even if the seed was A, which would have stopped the compiler at round 2.
+- **Repeat runs are not separate builds.** A reproduction may use the
+  producing run's compiler image.
 - **The gate reads a document.**
   - A hand-written JSON bundle can claim any outcome. Before trusting a PASS,
     run `five_kind_evidence.py verify` on the bundle.
