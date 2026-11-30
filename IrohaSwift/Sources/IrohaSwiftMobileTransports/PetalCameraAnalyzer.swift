@@ -128,7 +128,11 @@ public enum PetalCameraFrame {
                     let b = UInt32(row[x * 4])
                     let g = UInt32(row[x * 4 + 1])
                     let r = UInt32(row[x * 4 + 2])
-                    luma[target + x] = UInt8(truncatingIfNeeded: (299 * r + 587 * g + 114 * b + 500) / 1_000)
+                    let weightedRed: UInt32 = 299 * r
+                    let weightedGreen: UInt32 = 587 * g
+                    let weightedBlue: UInt32 = 114 * b
+                    let weightedSum = weightedRed + weightedGreen + weightedBlue
+                    luma[target + x] = UInt8(truncatingIfNeeded: (weightedSum + 500) / 1_000)
                 }
             }
         }

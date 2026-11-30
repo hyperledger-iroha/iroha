@@ -35,6 +35,22 @@ final class KagemushaWalletSuffixUnloadV1Tests: XCTestCase {
     XCTAssertThrowsError(try KagemushaWalletSuffixUnloadRequestV1(requestID: requestID, amount: .init(low: 0, high: 0)))
   }
 
+  func testRequestNormalizesSlicedChargeInputs() throws {
+    let quote = Data([0, 1]).dropFirst()
+    let certificates = Data([0, 2]).dropFirst()
+    let beneficiary = Data([0, 3]).dropFirst()
+    let request = try KagemushaWalletSuffixUnloadRequestV1(
+      requestID: requestID, amount: amount, quote: quote,
+      certificates: certificates, beneficiary: beneficiary)
+
+    XCTAssertEqual(request.quote, Data([1]))
+    XCTAssertEqual(request.certificates, Data([2]))
+    XCTAssertEqual(request.beneficiary, Data([3]))
+    XCTAssertEqual(request.quote?.startIndex, 0)
+    XCTAssertEqual(request.certificates?.startIndex, 0)
+    XCTAssertEqual(request.beneficiary?.startIndex, 0)
+  }
+
   func testMalformedProjectionCannotBecomeDisplayTerms() throws {
     for bytes in [Data(), Data(repeating: 0, count: 48), Data(repeating: 0, count: 12_289)] {
       XCTAssertThrowsError(try KagemushaWalletSuffixUnloadReviewProjectionV1(bytes))

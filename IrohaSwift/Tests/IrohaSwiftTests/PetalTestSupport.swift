@@ -102,7 +102,11 @@ enum PetalTestSupport {
 
     /// The first `count` bits of `bitmap`, most significant bit of byte 0 first.
     static func bits(_ bitmap: [UInt8], count: Int) -> [Bool] {
-        (0..<count).map { (bitmap[$0 / 8] >> (7 - $0 % 8)) & 1 == 1 }
+        (0..<count).map { index in
+            let byte = bitmap[index / 8]
+            let bitOffset = 7 - index % 8
+            return ((byte >> bitOffset) & 1) == 1
+        }
     }
 
     /// Inflates a zlib (RFC 1950) stream of exactly `expectedLength` bytes.

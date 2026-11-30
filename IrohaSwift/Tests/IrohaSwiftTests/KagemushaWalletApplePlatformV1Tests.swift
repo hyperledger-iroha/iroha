@@ -527,10 +527,11 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
 
     XCTAssertEqual(KagemushaWalletAppleSlotV1(applicationTag: slot.applicationTag), slot)
     let hex = kagemushaWalletAppleHex(slot.bytes)
-    for tag in [
-      "kgm-w1-" + hex.uppercased(), "kgm-w1-" + hex.dropLast(2), "kgm-w1-" + hex + "00",
+    let invalidTags: [String] = [
+      "kgm-w1-" + hex.uppercased(), "kgm-w1-" + String(hex.dropLast(2)), "kgm-w1-" + hex + "00",
       "kgm-w2-" + hex, "kgm-w1:" + hex, "kgm-w1-" + String(repeating: "0", count: 64), "",
-    ] {
+    ]
+    for tag in invalidTags {
       XCTAssertNil(KagemushaWalletAppleSlotV1(applicationTag: Data(tag.utf8)), tag)
     }
   }
@@ -543,12 +544,13 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
       KagemushaWalletAppleKeyGenerationRequestV1(label: request(.secureElement).label)?.profile,
       .secureElement)
     let digest = String(repeating: "c4", count: 32)
-    for label in [
+    let invalidLabels: [String] = [
       "kgm-w1-binding:2:" + digest, "kgm-w1-binding:3:" + digest, "kgm-w1-binding:0:" + digest,
       "kgm-w1-binding:1:" + digest.uppercased(), "kgm-w1-binding:1-" + digest,
-      "kgm-w1-binding:1:" + digest.dropLast(2), "kgm-w1-binding:1:" + digest + "00",
+      "kgm-w1-binding:1:" + String(digest.dropLast(2)), "kgm-w1-binding:1:" + digest + "00",
       "kgm-w1-bindinG:1:" + digest, "",
-    ] {
+    ]
+    for label in invalidLabels {
       XCTAssertNil(KagemushaWalletAppleKeyGenerationRequestV1(label: label), label)
     }
     XCTAssertNil(

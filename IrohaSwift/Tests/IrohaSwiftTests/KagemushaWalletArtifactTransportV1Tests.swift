@@ -50,9 +50,10 @@ final class KagemushaWalletArtifactTransportV1Tests: XCTestCase {
         XCTAssertThrowsError(try KagemushaWalletArtifactTransportV1.decode(Data([0xc3])))
     }
     func testRejectsExcessiveDepthAndNodesBeforeMaterializingJSON() {
-        for input in [String(repeating: "[", count: 50000) + "0" + String(repeating: "]", count: 50000),
-            "[" + Array(repeating: "0", count: 100000).joined(separator: ",") + "]",
-            "[" + Array(repeating: "{}", count: 12291).joined(separator: ",") + "]"] {
+        let deepInput = String(repeating: "[", count: 50000) + "0" + String(repeating: "]", count: 50000)
+        let scalars = Array(repeating: "0", count: 100000).joined(separator: ",")
+        let objects = Array(repeating: "{}", count: 12291).joined(separator: ",")
+        for input in [deepInput, "[\(scalars)]", "[\(objects)]"] {
             XCTAssertThrowsError(try decode(input))
         }
     }
